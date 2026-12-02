@@ -564,6 +564,13 @@ run, so nothing is queued to apply unseen behind it. `control.pending` belongs t
 connection: a new connection has nothing pending. The bridged MCP server does this itself
 ([mcp.md](mcp.md#long-running-requests)).
 
+When SolidCraft detects that a client has hung up, it releases the connection slot (#24359).
+Input that is still waiting to be read can delay detection. Closing only the sending side
+counts as hanging up. Keep both sides of the connection open until you read the reply.
+An ordinary request still runs after the client hangs up, and a change still applies, as after
+a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
+the connection.
+
 `control.pending` answers only for its own connection, but both it and `control.running` add a
 `background` list while the app runs work no connection owns that holds others out: a plugin package
 job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
@@ -571,8 +578,8 @@ job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archi
 install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
-answered yet, oldest first, from any connection, including a timed-out one whose connection has
-since closed:
+answered yet, oldest first, from any connection, including one whose connection has since
+closed:
 
 ```text
 {"id":1,"method":"control.running","token":"…"}
@@ -681,7 +688,7 @@ a menu (neither describes the open one).
 | `document.revision` | — | `{document_id, revision}`: the active design's id and a number that moves whenever the design changes, for programs that follow it ([Following the design](#following-the-design)) |
 | `document.selection` | — | `{selection}`: what the user has selected, as the block of text the chat's Attach selection sends (faces and edges with the names and indices the tools take, features and bodies by name, at most 64 items with the rest counted); `null` when nothing is selected. The MCP server adds it to every tool reply |
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
-| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
+| `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
 | `document.export` | — | `{name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `revision` is the one `document.revision` answers for this state. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
@@ -1293,7 +1300,7 @@ tab matches …`, without naming the tab.
 
 One setting per line, sorted by name. A change that adds a setting adds its own line in order, so two such changes only meet when their settings are neighbours.
 
-- `accent` (default `""`: the theme's own; `#rrggbb`: that accent over a theme that sets `accepts_accent`, for the accent, its soft tint, the selected row, chips, the primary action, the selection in the view and the File view's primary action; the tabs' own accents stay the theme's; any other theme ignores it and keeps the value; anything else is an error)
+- `accent` (retired: a `#rrggbb` is folded into the accent option of the theme in use as a Custom hue and vividness inside that theme's limits, `""` resets it; a theme that opted out or offers no Custom keeps its own colours; anything else is an error. Set the accent with `theme_options` instead: `{"theme_options": {"onyx": {"accent": 1}}}` picks a swatch by position, `{"accent": {"hue": 212, "vividness": 55}}` a Custom colour, and the reply's `theme_accent` is the resolved `#rrggbb`)
 - `angle_decimals`
 - `assembly_move_handles` (default true): explicit Assembly Move uses the permitted joint-motion handles; false keeps the previous Move panel.
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)

@@ -1,6 +1,6 @@
 use crate::vec::{Bounds, Vec3Ops};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 /// Column-major 4×4 matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -267,6 +267,10 @@ impl Develop for Solidcore {
         ops::zone_middle(zone)
     }
 
+    fn region_extent_along(&self, region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
+        ops::region_extent_along(region, direction, eps)
+    }
+
     fn zones_cross(&self, a: &Zone, b: &Zone) -> bool {
         ops::zones_cross(a, b)
     }

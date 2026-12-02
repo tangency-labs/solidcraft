@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 
 #[test]
 fn break_preview_is_read_only_and_reports_empty_gap_picks() {

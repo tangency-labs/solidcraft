@@ -238,6 +238,7 @@ impl AgentCursor {
             reply: job.reply,
             started: Arc::new(std::sync::atomic::AtomicBool::new(job.ahead.is_some())),
             chat_turn: job.chat_turn,
+            design_guard: None,
             app_only: job.app_only,
             connection: None,
             ticket: job.ticket,
@@ -405,7 +406,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let (method, params, reply) = (req.method.as_str(), &req.params, &req.reply);
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
-    if !s.show || params.get("animate").and_then(Value::as_bool) == Some(false) {
+    if !s.show || req.design_guard.is_some() || params.get("animate").and_then(Value::as_bool) == Some(false) {
         return false;
     }
     let stops: VecDeque<_> = match method {

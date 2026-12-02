@@ -30,6 +30,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
+use solidcore::error::FitMeasure;
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -468,6 +469,10 @@ fn bead_bodies(
     (bead.unwrap(), bodies)
 }
 
+/// The whole edge as a span: a bead given it is the foot blend's, as one given any span is
+/// (`bead_body` takes the planar bead only where no span is named).
+const WHOLE: &[BeadSpan] = &[BeadSpan::WHOLE];
+
 /// The bead's body along the whole edge.
 fn bead_body(k: &mut Kernel, alpha: f64, h: f64) -> (BeadDefinition, Brep) {
     let (bead, mut bodies) = bead_bodies(k, alpha, h, &[BeadSpan::WHOLE]);
@@ -708,6 +713,37 @@ fn a_bead_apart_is_its_own_body_and_leaves_the_corner() {
             (volume(&k, &mut b) - before).abs() <= 1e-9 * before,
             "{adeg} {h}: the corner's volume changed"
         );
+    }
+}
+
+/// The one entry point (`bead_body`) builds a bead that meets no other, square at both ends
+/// along its whole edge, straight between two planes, as the planar bead: exact, the same
+/// body as [`beads_apart`]'s byte for byte, convex, concave, overhanging its toe and flat, at
+/// 60, 90 and 120 degrees; the corner is left as it was.
+#[test]
+fn a_square_bead_straight_between_planes_is_the_planar_bead() {
+    for (adeg, h) in [
+        (90.0_f64, 1.0),
+        (90.0, -1.0),
+        (90.0, 3.0),
+        (60.0, 0.0),
+        (120.0, 2.6),
+    ] {
+        let mut k = kernel();
+        let (mut b, at) = corner(&mut k, adeg.to_radians());
+        let before = smb(&k, &b);
+        let edge = pick(&k, &b, at);
+        let size = ChamferSize::Distances([SETBACK; 2]);
+        let apart = beads_apart(&mut k, &mut b, &[edge], &[size], h, &[])
+            .unwrap()
+            .remove(0);
+        let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], h, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{adeg} {h}: {e:?}"));
+        assert!(
+            smb(&k, &body) == smb(&k, &apart),
+            "{adeg} {h}: not the planar bead"
+        );
+        assert!(smb(&k, &b) == before, "{adeg} {h}: the corner changed");
     }
 }
 
@@ -1810,7 +1846,9 @@ fn a_bead_face_keeps_the_foot_blend_and_rebuilds_from_its_record() {
         let (mut b, at) = corner(&mut k, FRAC_PI_2);
         let edge = pick(&k, &b, at);
         let size = ChamferSize::Distances([4.0, 6.0]);
-        let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], h, &[], &[], SQUARE).unwrap();
+        // a span named (the whole edge) is the foot blend's: with none, a square bead straight
+        // between two planes is the planar bead
+        let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], h, &[], WHOLE, SQUARE).unwrap();
         drop(b);
         cases.push((format!("plates h {h}"), body, 1, h, [4.0, 6.0]));
     }
@@ -1871,7 +1909,9 @@ fn a_flat_bead_united_with_a_block_keeps_its_record() {
         let (mut b, at) = corner(&mut k, FRAC_PI_2);
         let edge = pick(&k, &b, at);
         let size = ChamferSize::Distances([4.0, 6.0]);
-        let bead = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], SQUARE).unwrap();
+        // the whole edge named: the foot blend's bead (none named: the planar bead's)
+        let bead =
+            weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], WHOLE, SQUARE).unwrap();
         drop(b);
         let block = create_box(
             &mut k,
@@ -1945,7 +1985,8 @@ fn a_changed_foot_blend_record_is_refused() {
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
     let size = ChamferSize::Distances([5.0; 2]);
-    let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], 1.0, &[], &[], SQUARE).unwrap();
+    // the whole edge named: the foot blend's bead (none named: the planar bead's)
+    let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], 1.0, &[], WHOLE, SQUARE).unwrap();
     let (_, s) = foot_faces(&body).remove(0);
     let rec = foot_blend_to_record(&k, &s).unwrap();
     assert!(foot_blend_rebuild(&k, &rec).is_ok());
@@ -2858,6 +2899,40 @@ fn assert_span_too_short(err: &SolidError, what: &str) {
     );
 }
 
+/// A sagitta too large on a span with shaped ends names a fit only where the span is long
+/// enough for its ends at that fit (#23931): a taper's zone is the bead's height, which the
+/// sagitta sets. Between the plates (square corner, legs 5: the chord 3.54 from the root, the
+/// convex bound 3.54 tan 67.5 deg = 8.54, so the bead 12.07 high at its fit and two tapers
+/// 24.1 long): on a span 15 long a convex sagitta of 20 is refused for the span's length,
+/// not for a sagitta whose retry the span would refuse; on a span 40 long it is refused for
+/// its sagitta, with the fit, and the retry at the fit builds. The plates do not change.
+#[test]
+fn a_sagitta_fit_is_named_only_where_the_span_holds_its_ends_at_it() {
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let before = smb(&k, &b);
+    let edge = pick(&k, &b, at);
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    let ends = [BeadEnd::Taper; 2];
+    let short = BeadSpan::along(&[(0.4, 0.55)]).unwrap();
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 20.0, &[], &short, ends)
+        .err()
+        .unwrap_or_else(|| panic!("a sagitta of 20 was built on a span 15 long"));
+    assert_span_too_short(&err, "a span 15 long, a sagitta of 20");
+    let long = BeadSpan::along(&[(0.3, 0.7)]).unwrap();
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 20.0, &[], &long, ends)
+        .err()
+        .unwrap_or_else(|| panic!("a sagitta of 20 was built on a span 40 long"));
+    let fit = err
+        .fit()
+        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+        .unwrap_or_else(|| panic!("a span 40 long: {err:?}"));
+    assert!(fit.size < 20.0, "{fit:?}");
+    weld_bead_body(&mut k, &mut b, &[edge], &[size], fit.size, &[], &long, ends)
+        .unwrap_or_else(|e| panic!("the retry at {}: {e:?}", fit.size));
+    assert!(smb(&k, &b) == before, "the plates changed");
+}
+
 /// Shaped ends on any joint, one entry point: round the T-joint, two spans each with a taper
 /// at its start and a round at its end make one sound body (three section faces a span, the
 /// zones with their leg laws), less than the square-ended spans and more than half of them;
@@ -2933,7 +3008,8 @@ fn a_moved_bead_keeps_its_motion_and_a_scale_or_mirror_leaves_its_definition() {
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
     let size = ChamferSize::Distances([SETBACK; 2]);
-    let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], 1.0, &[], &[], SQUARE).unwrap();
+    // the whole edge named: the foot blend's bead (none named: the planar bead's)
+    let body = weld_bead_body(&mut k, &mut b, &[edge], &[size], 1.0, &[], WHOLE, SQUARE).unwrap();
     let mut turn = Axis2Placement::IDENTITY;
     turn.rotate_about_axis(0.7, Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0));
     turn.translate(Vec3::new(5.0, -3.0, 7.0));
@@ -3744,9 +3820,28 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         for face in edge::faces(&b, joint, None).unwrap() {
             let size = ChamferSize::Distances([leg, 5.0]);
             let along = [Some(pair_first(&b, joint, face))];
-            let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &along, &[], SQUARE)
-                .err()
-                .unwrap();
+            // with no span the planar bead's refusal: no room, exact
+            let planar =
+                weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &along, &[], SQUARE)
+                    .err()
+                    .unwrap();
+            assert!(
+                matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
+                "{leg} along {face:?}, planar: {planar:?}"
+            );
+            // the whole edge named: the foot blend's
+            let err = weld_bead_body(
+                &mut k,
+                &mut b,
+                &[joint],
+                &[size],
+                0.0,
+                &along,
+                WHOLE,
+                SQUARE,
+            )
+            .err()
+            .unwrap();
             assert!(
                 matches!(
                     err.blend_failure(),
@@ -3765,7 +3860,15 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         );
     }
     let size = ChamferSize::Distances([1.0, 5.0]);
-    let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], &[], SQUARE)
+    // with no span the planar bead's no room; the whole edge named, the foot blend's
+    let planar = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
+        "planar: {planar:?}"
+    );
+    let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], WHOLE, SQUARE)
         .err()
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");

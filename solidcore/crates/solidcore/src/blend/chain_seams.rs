@@ -40,7 +40,11 @@
 //! middle, not only where it lies in the band: the band's width on the face is the session's to
 //! find (a round's contact runs off the edge by its radius over the tangent of half the faces'
 //! angle, which varies along the chain), so no test before the session tells which seams it
-//! reaches. A blend beside a turned seam that built before builds the same solid, its seam put
+//! reaches. So the blend runs first with the seams where they are, and the turns are made only
+//! when it fails as a rail across a seam fails (status 1006, or the closed round's "Corner Edge
+//! Computation Failure"), for one more pass: a blend that never reaches a seam is built on the
+//! body's own parameterisation and pays nothing for the turn (solidcore-ops `blend::pass`). A
+//! blend beside a turned seam that built before builds the same solid, its seam put
 //! back on the input's ruling; the seam edge and the vertices it ends at are made again. The
 //! turn splits and joins only edges of the turned face off the chain, none of which meets it,
 //! and keeps the identities of the chain's edges and vertices (their trim curves on the face are

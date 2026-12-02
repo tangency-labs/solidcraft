@@ -446,6 +446,12 @@ impl CachedFitGap {
 pub(crate) struct FitGapMemo {
     gaps: std::collections::BTreeMap<ContentId, CachedFitGap>,
     order: std::collections::VecDeque<ContentId>,
+    /// The largest-gap samples (edge parameter, face parameters) of
+    /// [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`]'s gap functions, keyed by
+    /// [`gap_sample_key`]: whichever of the fit and the model check samples an edge on a face
+    /// first, the other takes its sample.
+    samples: std::collections::BTreeMap<ContentId, (f64, Point2)>,
+    sample_order: std::collections::VecDeque<ContentId>,
 }
 
 impl FitGapMemo {
@@ -477,6 +483,50 @@ impl FitGapMemo {
     pub(crate) fn len(&self) -> usize {
         self.gaps.len()
     }
+
+    /// The largest-gap sample remembered for `key`, if any.
+    pub(crate) fn sample(&self, key: ContentId) -> Option<(f64, Point2)> {
+        self.samples.get(&key).copied()
+    }
+
+    /// Remembers the largest-gap sample `at` for `key`, evicting the oldest entry past
+    /// [`FIT_GAP_MEMO_CAPACITY`].
+    pub(crate) fn insert_sample(&mut self, key: ContentId, at: (f64, Point2)) {
+        if let Some(existing) = self.samples.get_mut(&key) {
+            *existing = at;
+            return;
+        }
+        while self.sample_order.len() >= FIT_GAP_MEMO_CAPACITY {
+            match self.sample_order.pop_front() {
+                Some(old) => {
+                    self.samples.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.sample_order.push_back(key);
+        self.samples.insert(key, at);
+    }
+}
+
+/// The key of the largest-gap sample of edge `e`'s curve over its interval on face `f`'s
+/// surface in [`FitGapMemo`]: what [`fit_gap_edge_digest`] and [`fit_gap_surface_key`] read,
+/// apart from the fit's own gaps. `None` when the memo is off or a part has no digest.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub(crate) fn gap_sample_key(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    f: FaceId,
+) -> Result<Option<ContentId>> {
+    let Some(mut d) = fit_gap_edge_digest(k, b, e)? else {
+        return Ok(None);
+    };
+    d.tag(0x5A_3D1E);
+    fit_gap_surface_key(d, b, f)
 }
 
 /// Maximum number of drops kept by [`UvDropMemo`]; oldest evicted first.
@@ -6091,7 +6141,7 @@ mod tests {
         let mut pb_surface = Surface::from(pb);
         pb_surface.set_owner(owner);
         pb_surface.set_owner_zone_tol_3d(owner_tol);
-        assert!(pb_surface.content(&mut Digest::new()).is_none());
+        assert!(pb_surface.content(&mut Digest::new()).is_some());
         assert!(pb_surface.eval_content(&mut Digest::new()).is_some());
         b.face_mut(face).unwrap().surface = Some(pb_surface);
 

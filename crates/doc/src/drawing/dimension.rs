@@ -791,6 +791,45 @@ impl Document {
         Ok([apply_point(&frame, start), apply_point(&frame, end)])
     }
 
+    /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
+    /// on that body even when another body touches the same point (#25108).
+    pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<Vec<usize>> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let (body_name, candidates) = {
+            let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+            let record = b.body.record();
+            let ends = record.edges.get(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?.vertices;
+            let candidates: [Vec<usize>; 2] =
+                ends.map(|v| record.edges.iter().enumerate().filter(|(_, e)| e.vertices.contains(&v)).map(|(i, _)| i).collect());
+            (b.name.clone(), candidates)
+        };
+        let mut last_err = DocError::Invalid(format!("edge {edge} of `{body_name}` has no corner uniquely named by its edges"));
+        for incident in candidates {
+            if incident.len() < 2 {
+                continue;
+            }
+            if incident.len() <= MAX_VERTEX_EDGES {
+                match picker.meeting(body, &incident) {
+                    Ok(()) => return Ok(incident),
+                    Err(e) => last_err = e,
+                }
+            } else {
+                for &other in &incident {
+                    if other == edge {
+                        continue;
+                    }
+                    let pair = [edge, other];
+                    match picker.meeting(body, &pair) {
+                        Ok(()) => return Ok(pair.to_vec()),
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
     /// plane and its normal, in the design's frame, exactly (the body's planar face, never its mesh).
     /// A face that isn't flat is refused.

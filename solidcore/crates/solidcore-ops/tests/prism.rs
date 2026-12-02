@@ -3156,3 +3156,90 @@ fn circular_readback_pieces_never_claim_the_other_authored_half() {
         }
     }
 }
+
+/// A plate of 16 slots, each 6 by 4, in a 4 by 4 grid, `width` wide and 60 high.
+#[cfg(feature = "profile")]
+fn slotted_plate(width: f64) -> Region2 {
+    let slot = |x: f64, y: f64| {
+        Loop2::polygon(&[v(x, y), v(x, y + 4.0), v(x + 6.0, y + 4.0), v(x + 6.0, y)])
+    };
+    Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(width, 0.0), v(width, 60.0), v(0.0, 60.0)]),
+        holes: (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| slot(10.0 + 20.0 * f64::from(i), 10.0 + 12.0 * f64::from(j)))
+            })
+            .collect(),
+    }
+}
+
+/// How many times the kernel ran a scope named `name` in `calls`.
+#[cfg(feature = "profile")]
+fn scope_runs(calls: &[session::CallProfile], name: &str) -> u64 {
+    calls
+        .iter()
+        .flat_map(|c| &c.profile.scopes)
+        .filter(|s| s.name == name)
+        .map(|s| s.calls)
+        .sum()
+}
+
+/// Two slotted plates, one a millimetre wider, meet in the narrower plate with all its slots
+/// (the area is the plate's less the slots'). Each plate's slots lie apart from each other and
+/// from its outline, so each plate is made as one face with its slots as holes: the planar
+/// boolean runs one 2D boolean, of the two plates. Uniting each plate's slots and cutting them
+/// out took a 2D boolean a slot, 16 a plate, and the call 33 (a pattern of slots in sheet
+/// metal, tangency-labs/solidcraft: hundreds of slots, each read back with booleans as large).
+#[cfg(feature = "profile")]
+#[test]
+fn a_plates_slots_apart_are_one_face_not_a_boolean_each() {
+    all_fixes();
+    let (narrow, wide) = (slotted_plate(100.0), slotted_plate(101.0));
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            std::slice::from_ref(&narrow),
+            std::slice::from_ref(&wide),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].holes.len(), 16);
+    assert!((area(&out[0]) - (100.0 * 60.0 - 16.0 * 24.0)).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// The slots of a plate as regions of their own, apart, are made at once (their union, as
+/// the panel's holes are read): one 2D boolean against the plate's outline, where uniting
+/// them took one a slot.
+#[cfg(feature = "profile")]
+#[test]
+fn regions_apart_are_made_at_once_not_united_one_by_one() {
+    all_fixes();
+    let plate = slotted_plate(100.0);
+    let slots: Vec<Region2> = plate
+        .holes
+        .iter()
+        .map(|h| Region2 {
+            outer: h.clone(),
+            holes: vec![],
+        })
+        .collect();
+    let outline = Region2 {
+        outer: plate.outer.clone(),
+        holes: vec![],
+    };
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            &slots,
+            std::slice::from_ref(&outline),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 16, "{out:?}");
+    assert!((out.iter().map(area).sum::<f64>() - 16.0 * 24.0).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}

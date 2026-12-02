@@ -13,6 +13,7 @@
 //!
 //! Deviations: methods become functions over arena ids; see the unit modules.
 
+pub(crate) mod bounds_memo;
 pub mod p1;
 pub mod p2;
 pub mod p3;

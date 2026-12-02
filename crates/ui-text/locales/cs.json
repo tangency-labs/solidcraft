@@ -1,8 +1,5 @@
 {
   "policy.set_by_organization": "Nastaveno vaší organizací",
-  "prefs.accent": "Zvýrazňovací barva",
-  "prefs.accent_locked": "Tento motiv si ponechává vlastní zvýrazňovací barvu",
-  "prefs.accent_theme": "Podle motivu",
   "prefs.anti_aliasing_amd_dx12": "Vyhlazování hran používá 1×, protože při úvodní kontrole se s multisamplingem nevykreslilo nic, zatímco při 1× kontrola prošla. Výše můžete zvolit jiné nastavení; pokud kontrola projde, použije se po restartu.",
   "prefs.appearance.colour": "Barva",
   "prefs.appearance.colour_vision_help": "Mění barvy, které nesou význam: stavy náčrtu, osy, ohyby, analýzy a ikony.",
