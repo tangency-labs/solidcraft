@@ -565,7 +565,7 @@ impl ProceduralSweep {
     /// weights not positive, fewer than two stations, stations not finite or not strictly
     /// ascending, not one half angle per span, a half angle out of `(0, MAX_HALF_ANGLE]`,
     /// or a bound not certified finite; those of reading the profile.
-    pub(crate) fn create(
+    pub fn create(
         profile: &BSplineCurve,
         motion: ScrewMotion,
         stations: &[f64],

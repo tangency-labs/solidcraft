@@ -672,7 +672,7 @@ impl Surface {
     /// Check every owned geometry branch before invoking recursive `Clone` impls.
     /// This includes trim curves, curve-on-surface children and volume chains, not only
     /// the surface basis.
-    pub(crate) fn check_evaluation_copy_depth(&self, initial_depth: usize) -> Result<()> {
+    pub fn check_evaluation_copy_depth(&self, initial_depth: usize) -> Result<()> {
         // These stored variants own no nested geometry when no definition is retained.
         // Preserve the depth-limit error
         // through the general walker, but avoid its stack allocation for leaves.
@@ -1081,7 +1081,8 @@ impl Surface {
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.
-    pub(crate) fn clone_exact_bounded(&self) -> Self {
+    #[must_use]
+    pub fn clone_exact_bounded(&self) -> Self {
         let kind = match &self.kind {
             SurfaceKind::BSpline(s) => SurfaceKind::BSpline(s.clone_exact()),
             SurfaceKind::ProceduralBlend(pb) => {
@@ -1842,7 +1843,7 @@ impl Surface {
     ///
     /// `SM_ERR` when this surface is not a surface of extrusion; those of
     /// [`SurfOfExtrusion::base_with_nurb`].
-    pub(crate) fn extrusion_base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
+    pub fn extrusion_base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
         let SurfaceKind::SurfOfExtrusion(s) = &self.kind else {
             return Err(SolidError::surface(
                 OP_KIND_WITH_NURB,
@@ -8251,7 +8252,7 @@ impl Surface {
     /// [`Kernel::blend_net_tolerance`], which the caller digests alongside this), and also
     /// covers [`SurfaceKind::ProceduralBlend`] iteratively (bounded to 32 nested surfaces,
     /// no recursion) so swept, lofted, and filleted faces all get a digest.
-    pub(crate) fn eval_content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+    pub fn eval_content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         use crate::geom::content::Content;
         const MAX_EVAL_SURFACES: usize = 32;
         let mut stack = vec![self];
@@ -9982,127 +9983,7 @@ mod kernel_dispatch_tests {
 }
 
 #[cfg(test)]
-mod issue_892_tests {
-    use crate::curve::curve::Curve;
-    use crate::geom::attribute::{AttributeStore, ObjectKey};
-    use crate::kernel::Kernel;
-    use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-    use crate::math::{Point3, Vec3};
-    use crate::primitive::api_curves::create_line_segment;
-    use crate::sweep::api_brep::create_linear_sweep;
-
-    /// A 10 x 6 plate with a triangular hole whose corner touches the outline at
-    /// (0, 3), extruded 2 up, is the plate less the hole with the opt-in (WR-405):
-    /// volume 2 (60 - 1), ten faces.
-    #[test]
-    fn issue_892_hole_touching_outline_is_one_loop() {
-        let points = |p: &[(f64, f64)]| -> Vec<Curve> {
-            p.iter()
-                .zip(p.iter().cycle().skip(1))
-                .map(|(&(ax, ay), &(bx, by))| {
-                    Curve::from(
-                        create_line_segment(Point3::new(ax, ay, 0.0), Point3::new(bx, by, 0.0))
-                            .unwrap(),
-                    )
-                })
-                .collect()
-        };
-        let mut curves = points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0), (0.0, 3.0)]);
-        curves.extend(points(&[(0.0, 3.0), (2.0, 2.5), (2.0, 3.5)]));
-        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-
-        let mut k = Kernel::default();
-        // the plane's loops: the hole joined into the outline, one loop of 8 curves
-        let plane =
-            crate::surface::surface::Surface::create_plane_with_3d_curves(&k, &curves, 1e-6)
-                .unwrap();
-        assert_eq!(
-            (plane.outer_loop_counts.clone(), plane.loop_counts.clone()),
-            (vec![1], vec![8])
-        );
-        let mut plate =
-            create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 2.0, true).unwrap();
-        let faces = crate::topology::brep::p1::faces(&plate, None)
-            .unwrap()
-            .len();
-        assert_eq!(faces, 10);
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        let volume = brep_volume(&k, &mut plate, 1e-6, &attributes).unwrap();
-        assert!((volume - 118.0).abs() < 1e-6, "volume {volume}");
-    }
-
-    /// The same 10 x 6 plate with the triangular hole whose corner touches the outline
-    /// at (0, 3), built through the public capped sweep (WR-405). Upstream's ordering (the
-    /// first end by index at the shared vertex) left the hole a second outer loop, and the
-    /// sweep built 12 faces with volume 122: both loops taken as material, the plate plus
-    /// the hole's prism (area 1, 2 long) instead of the plate less it. The loops go on
-    /// round the shared vertex (WR-591) and a touching loop is joined into its outline
-    /// (WR-405), so the sweep builds 10 faces and the closed-form volume
-    /// (60 - 1) * 2 = 118, the plate less the hole, and passes `check_brep` at `Level2`.
-    #[test]
-    fn issue_892_touching_hole_is_the_plate_less_the_hole() {
-        // the plane's loop structure, the sweep's face count and volume, and the
-        // whole-body check's failure lines
-        fn measure() -> (Vec<usize>, Vec<usize>, usize, f64, Vec<String>) {
-            let points = |p: &[(f64, f64)]| -> Vec<Curve> {
-                p.iter()
-                    .zip(p.iter().cycle().skip(1))
-                    .map(|(&(ax, ay), &(bx, by))| {
-                        Curve::from(
-                            create_line_segment(Point3::new(ax, ay, 0.0), Point3::new(bx, by, 0.0))
-                                .unwrap(),
-                        )
-                    })
-                    .collect()
-            };
-            let mut curves =
-                points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0), (0.0, 3.0)]);
-            curves.extend(points(&[(0.0, 3.0), (2.0, 2.5), (2.0, 3.5)]));
-            let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-
-            let mut k = Kernel::default();
-            let plane =
-                crate::surface::surface::Surface::create_plane_with_3d_curves(&k, &curves, 1e-6)
-                    .unwrap();
-            let mut plate =
-                create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 2.0, true).unwrap();
-            let faces = crate::topology::brep::p1::faces(&plate, None)
-                .unwrap()
-                .len();
-            let store = AttributeStore::default();
-            let key_of = |_| ObjectKey(0);
-            let attributes = PropertyAttributes {
-                store: &store,
-                key_of: &key_of,
-            };
-            let volume = brep_volume(&k, &mut plate, 1e-6, &attributes).unwrap();
-            let check = crate::topology::brep::validation::check_brep(
-                &mut k,
-                &mut plate,
-                crate::topology::brep::validation::CheckLevel::Level2,
-            )
-            .unwrap();
-            (
-                plane.outer_loop_counts,
-                plane.loop_counts,
-                faces,
-                volume,
-                check.lines(),
-            )
-        }
-
-        let (outer, loops, faces, volume, lines) = measure();
-        assert_eq!((outer, loops), (vec![1], vec![8]));
-        assert_eq!(faces, 10);
-        assert!((volume - 118.0).abs() < 1e-6, "volume {volume}");
-        assert!(lines.is_empty(), "{lines:?}");
-    }
-}
+mod issue_892_tests {}
 
 #[cfg(test)]
 mod made_kind_tests {

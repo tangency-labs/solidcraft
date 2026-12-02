@@ -371,7 +371,7 @@ fn short_seg(s: &Seg2, near: f64) -> bool {
 /// tolerance, so a line stays within it of its curve. A join that would move a line further (a
 /// line welded to a curve read at a looser tolerance) stays as read, and so do lines that would
 /// shrink to a point.
-pub(super) fn weld_lines<T>(
+pub fn weld_lines<T>(
     segs: &mut [(Option<VertexId>, Seg2, T)],
     corners: &[Option<Point2>],
     tols: &[f64],

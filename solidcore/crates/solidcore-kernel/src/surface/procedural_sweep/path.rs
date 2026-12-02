@@ -1078,7 +1078,7 @@ pub fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
 
 /// Two unit tangents meet G1 where they are at most this far apart (docs/procedural-sweep.md
 /// section 3.1): the one rule for a path's joints, here and in `sweep::stations`.
-pub(crate) const G1_TANGENTS: f64 = 1e-8;
+pub const G1_TANGENTS: f64 = 1e-8;
 
 /// The unit tangent of `path` at `t`, from the left or the right.
 fn unit_tangent(path: &BSplineCurve, t: f64, from_left: bool) -> Result<Vec3> {

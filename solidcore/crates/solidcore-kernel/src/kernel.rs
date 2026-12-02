@@ -150,7 +150,7 @@ pub struct Caches {
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
-    pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    pub fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
     /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
     /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when

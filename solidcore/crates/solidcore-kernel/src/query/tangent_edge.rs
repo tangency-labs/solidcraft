@@ -281,10 +281,10 @@ pub const MAX_CELL_DEPTH: u32 = 48;
 /// Subdivisions of one Bernstein polynomial while isolating its roots: its pieces are then
 /// 2^-48 of a pcurve span, where a root left unisolated (a pcurve touching a knot line) ends a
 /// piece there.
-pub(crate) const MAX_DEPTH: u32 = 48;
+pub const MAX_DEPTH: u32 = 48;
 /// Subdivisions one root isolation may make: a root that touches its knot line (a double
 /// root, the only kind that keeps two sign changes as the pieces shrink) costs one a level.
-pub(crate) const MAX_SUBDIVISIONS: usize = 4096;
+pub const MAX_SUBDIVISIONS: usize = 4096;
 /// Halvings of one piece [`tube_regularity`] makes before leaving it undecided: a piece is
 /// then 2^-16 of one between the pcurves' knots. A work budget (#13685).
 pub(crate) const MAX_TUBE_HALVINGS: u32 = 16;
@@ -1247,7 +1247,7 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
 /// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
 /// Crate-visible for `sweep::stations`' rail crossings.
-pub(crate) fn bernstein_roots(
+pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
     hi: f64,

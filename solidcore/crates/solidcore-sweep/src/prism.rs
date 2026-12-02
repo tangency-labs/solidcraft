@@ -25,12 +25,12 @@ pub mod circles;
 pub mod extrude;
 pub mod fill;
 pub mod fit;
-pub mod measure;
-pub mod placement;
-pub mod profile;
-pub mod read;
+pub use solidcore_kernel::prism::measure;
+pub use solidcore_kernel::prism::placement;
+pub use solidcore_kernel::prism::profile;
+pub use solidcore_kernel::prism::read;
 pub mod recognition;
-pub mod sheet;
+pub use solidcore_kernel::prism::sheet;
 pub mod transform;
 
 #[cfg(test)]

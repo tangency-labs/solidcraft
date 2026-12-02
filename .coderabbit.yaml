@@ -129,7 +129,7 @@ reviews:
         reach, arrangement, winding-number cavity rule, extraction) is the design; flag work that
         extends the old executive instead of it.
 
-    - path: "solidcore/crates/solidcore-kernel/src/sweep/**"
+    - path: "solidcore/crates/solidcore-sweep/src/sweep/**"
       instructions: |
         Swept surfaces and threads: docs/procedural-sweep.md. A sweep is its definition (profile,
         path, frame); its net is exact where the doc says so and certified otherwise. Check a

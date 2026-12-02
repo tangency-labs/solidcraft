@@ -5,7 +5,7 @@
 //! `SmRotationalSweepGeometry`, `SmTopologySweep` in `source/SMLib`, and the sweep
 //! entry points of `SM_API/SmApiBrep` and `SM_API/SmApiSurfaces`.
 
-pub mod analytic_revolution;
+pub use solidcore_kernel::sweep::analytic_revolution;
 pub mod api_brep;
 pub mod api_surfaces;
 pub mod cornered;
@@ -14,13 +14,13 @@ pub mod extrude;
 pub mod loft_rails;
 pub mod loft_sections;
 pub mod point_dome;
-pub mod rotational_sweep_geometry;
+pub use solidcore_kernel::sweep::rotational_sweep_geometry;
 pub mod screw;
-pub mod section_blend;
+pub use solidcore_kernel::sweep::section_blend;
 pub mod segments;
-pub mod skin_ends;
+pub use solidcore_kernel::sweep::skin_ends;
 pub mod skin_flat_walls;
 pub mod skin_planar_g1;
 pub mod stations;
-pub mod topology_sweep;
-pub mod trans_sweep_geometry;
+pub use solidcore_kernel::sweep::topology_sweep;
+pub use solidcore_kernel::sweep::trans_sweep_geometry;

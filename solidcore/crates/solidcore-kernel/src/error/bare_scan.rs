@@ -345,7 +345,7 @@ pub(in crate::error) fn library_files(area: &str, least: usize) -> Vec<(String, 
 }
 
 /// The kernel's layer crates, which hold the areas cut out of `solidcore-kernel`.
-const LAYER_CRATES: [&str; 2] = ["solidcore-blend", "solidcore-offset"];
+const LAYER_CRATES: [&str; 3] = ["solidcore-blend", "solidcore-offset", "solidcore-sweep"];
 
 /// The library files of a whole crate, everything under `<crate_dir>/src`, as
 /// (path relative to `src` with `/` separators, text with LF line ends), sorted by path,

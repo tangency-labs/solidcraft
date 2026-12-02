@@ -15,6 +15,7 @@ mod kernel_tests;
 
 pub(crate) use solidcore_kernel::{
     boolean, curve, error, eval, geom, heal, intersect, kernel, mass, math, nurbs, offset,
-    primitive, prism, profile, query, surface, sweep, topology,
+    primitive, profile, query, surface, topology,
 };
 pub(crate) use solidcore_kernel::{Brep, EntityRef, Kernel, Point3, Result, SolidError, Vec3};
+pub(crate) use solidcore_sweep::{prism, sweep};

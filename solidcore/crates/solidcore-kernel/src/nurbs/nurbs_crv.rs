@@ -2341,7 +2341,7 @@ pub(crate) fn crv_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, 
 ///
 /// Not upstream.
 #[must_use]
-pub(crate) fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+pub fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
     let (p, n) = (cur.degree(), cur.n());
     let knots = cur.knots();
     nonempty_spans(knots, p, n)?;

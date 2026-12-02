@@ -15,5 +15,6 @@ pub mod topology;
 pub(crate) use solidcore_blend::blend;
 pub(crate) use solidcore_kernel::{
     boolean, curve, error, geom, heal, intersect, kernel, mass, math, nurbs, primitive, profile,
-    query, surface, sweep, Result, SolidError,
+    query, surface, Result, SolidError,
 };
+pub(crate) use solidcore_sweep::sweep;
