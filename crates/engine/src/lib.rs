@@ -5128,6 +5128,23 @@ impl Session {
         doc::joints::resolve_origin(&self.doc, &self.model.state(), &origin).map_err(Into::into)
     }
 
+    /// What the app draws to edit a loft's shape (#16528): for the loft `command` (`solid.loft`
+    /// or `surface.loft`) would make with `params` (a dialog's preview parameters, or those of an
+    /// existing feature), every section's outline, every connector the loft shows with its point
+    /// on every section (as a connector point stores it), and the arrows at the first and the last
+    /// section ([`doc::LoftHandles`]). Read only: the work is done on a scratch copy.
+    pub fn loft_handles(&self, command: &str, params: &serde_json::Value) -> Result<doc::LoftHandles> {
+        cmd::loft_handles(self, command, params)
+    }
+
+    /// [`Session::loft_handles`] of the existing loft or surface loft named `feature`, as it is
+    /// stored, read against the model after it is built.
+    pub fn loft_handles_of(&self, feature: &str) -> Result<doc::LoftHandles> {
+        let f = self.doc.find_feature(feature).ok_or_else(|| EngineError::Other(format!("no feature `{feature}`")))?;
+        let st = self.model.state();
+        Ok(doc::loft_handles(&self.doc, &st, &f.kind, f.component)?)
+    }
+
     /// Live preview: run `commands` (id, parameters) on a scratch copy and return the model
     /// before and after. Nothing in this session changes (document, undo history, selection).
     /// A `timeline.redefine` is shown even while the timeline is rolled back to the feature

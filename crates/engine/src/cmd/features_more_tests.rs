@@ -6040,3 +6040,91 @@ fn emboss_and_deboss_wrap_onto_a_tube_with_slots_cut_across_its_end() {
     // The slot lies along X at the top (z 10 to 20): the wall at +Y is cut by it only above the badge.
     check_wrapped_badge(s, 20.0);
 }
+
+/// A 20 mm square at z = 0 (lines `s1` to `s4`, `s1` along y = −10 from x = −10 to 10) and a
+/// circle `c` of radius 10 at z = 20: the sections of the loft shape control tests (#16528).
+fn square_and_circle() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, -10], [10, -10], [10, 10], [-10, 10]], "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The parameters of the loft `cmd` (`solid.loft` or `surface.loft`) from the square to the
+/// circle, with `extra`.
+fn square_to_circle_params(cmd: &str, extra: Value) -> Value {
+    let mut p = if cmd == "surface.loft" {
+        json!({"sections": [{"sketch": "Square", "curves": ["s1", "s2", "s3", "s4"]}, {"sketch": "Circle", "curves": ["c"]}], "body_name": "Loft"})
+    } else {
+        json!({"sections": [{"sketch": "Square"}, {"sketch": "Circle"}], "operation": "new", "body_name": "Loft"})
+    };
+    for (k, v) in extra.as_object().unwrap() {
+        p[k.as_str()] = v.clone();
+    }
+    p
+}
+
+/// The loft `cmd` from the square to the circle with `extra`, on a copy of `s`: its volume (a
+/// solid's) or area (a sheet's), its face count and what is wrong with it.
+fn square_to_circle(s: &Session, cmd: &str, extra: Value) -> Result<(f64, usize, Vec<String>), String> {
+    let mut copy = s.scratch();
+    copy.execute(cmd, &square_to_circle_params(cmd, extra)).map_err(|e| e.to_string())?;
+    let st = copy.model.state();
+    let body = &st.body("Loft").unwrap().body;
+    let m = solidcraft_kernel::measure(body).unwrap();
+    Ok((if cmd == "surface.loft" { m.area } else { m.volume }, body.face_count(), body.validity()))
+}
+
+/// With no connector and no end angle given, or given empty, Loft and Surface Loft build the
+/// square-to-circle loft exactly as without the keys; one connector that pairs the middle of
+/// `s1` with the circle 45 degrees on turns the walls into a valid body of another size (#16528).
+#[test]
+fn a_loft_connector_turns_the_square_to_circle_walls_and_none_change_nothing() {
+    let s = square_and_circle();
+    let turned = json!({"connectors": [[{"curve": "s1", "at": 0.5}, {"curve": "c", "at": 0.875}]]});
+    for cmd in ["solid.loft", "surface.loft"] {
+        let plain = square_to_circle(&s, cmd, json!({})).unwrap();
+        let empty = square_to_circle(&s, cmd, json!({"connectors": [], "leave": [null, null]})).unwrap();
+        assert_eq!((plain.0.to_bits(), plain.1), (empty.0.to_bits(), empty.1), "{cmd}");
+        let twisted = square_to_circle(&s, cmd, turned.clone()).unwrap();
+        assert!(twisted.2.is_empty(), "{cmd}: {:?}", twisted.2);
+        assert!((twisted.0 - plain.0).abs() > 1e-3 * plain.0, "{cmd}: {} vs {}", twisted.0, plain.0);
+    }
+}
+
+/// An end angle of 20 degrees at the square turns the walls outwards where they leave it: a
+/// valid solid that holds more than the plain loft (#16528).
+#[test]
+fn a_loft_end_angle_turns_the_walls_out_of_the_square() {
+    let s = square_and_circle();
+    let plain = square_to_circle(&s, "solid.loft", json!({})).unwrap();
+    let leaning = square_to_circle(&s, "solid.loft", json!({"leave": [{"angle": 20}, null]})).unwrap();
+    assert!(leaning.2.is_empty(), "{:?}", leaning.2);
+    assert!(leaning.0 > plain.0 * (1.0 + 1e-3), "{} vs {}", leaning.0, plain.0);
+}
+
+/// The handles of the square-to-circle loft, worked out from the command's parameters as a
+/// dialog's preview has them: the four corners of the square, each paired by the loft with a
+/// point of the circle, every point on its section and its curve (#16528).
+#[test]
+fn the_square_to_circle_loft_shows_four_connectors_on_both_sections() {
+    let s = square_and_circle();
+    let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
+    assert_eq!(h.connectors.len(), 4, "{h:?}");
+    for c in &h.connectors {
+        assert_eq!(c.stored, None);
+        let [square, circle] = c.points.as_slice() else { panic!("one point a section: {c:?}") };
+        let [x, y, z] = square.at;
+        assert!(z.abs() < 1e-9 && (x.abs().max(y.abs()) - 10.0).abs() < 1e-6, "{square:?}");
+        assert!(square.curve.as_deref().is_some_and(|id| id.starts_with('s')), "{square:?}");
+        let [x, y, z] = circle.at;
+        assert!((z - 20.0).abs() < 1e-9 && ((x * x + y * y).sqrt() - 10.0).abs() < 1e-6, "{circle:?}");
+        assert_eq!(circle.curve.as_deref(), Some("c"));
+    }
+    assert_eq!(h.sections.len(), 2);
+    assert_eq!(h.ends.len(), 2);
+}

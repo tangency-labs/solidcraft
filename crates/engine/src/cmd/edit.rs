@@ -3719,6 +3719,26 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
     }
+    // A redefine that names no connectors or end leaves keeps the stored ones (#16528), the
+    // connectors where the sections are as many: a window that does not show them never drops
+    // them.
+    let shape = match &old.kind {
+        FeatureKind::Loft { sections, connectors, leave, .. } if cid == "solid.loft" => Some((sections.len(), connectors, leave)),
+        FeatureKind::SurfaceLoft { sections, connectors, leave, .. } if cid == "surface.loft" => Some((sections.len(), connectors, leave)),
+        _ => None,
+    };
+    if let Some((count, connectors, leave)) = shape
+        && let Some(parameters) = params.as_object_mut()
+    {
+        let same_sections = parameters.get("sections").and_then(Value::as_array).is_some_and(|a| a.len() == count);
+        if same_sections && !connectors.is_empty() {
+            let points: Vec<&Vec<solidcraft_doc::LoftConnectorPoint>> = connectors.iter().map(|c| &c.points).collect();
+            parameters.entry("connectors").or_insert_with(|| json!(points));
+        }
+        if leave.iter().any(Option::is_some) {
+            parameters.entry("leave").or_insert_with(|| json!(leave));
+        }
+    }
     // A redefine keeps what the feature's result was (#21969): a surface body where it closes,
     // or a solid there in a feature saved before `stays_surface`.
     let stays = match &old.kind {
