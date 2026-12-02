@@ -807,18 +807,22 @@ pub fn segment_distance(seg: &Seg2, p: Vec2) -> Option<f64> {
 }
 
 /// Whether the circles `a` and `b` (centre and radius) are one hole: their centres and their radii
-/// each less than `tol` apart ([`solidcore::develop::same_circle`]).
+/// each less than `tol` apart ([`solidcore::prism::circles::same_circle`]).
 #[must_use]
 pub fn same_circle(a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
-    solidcore::develop::same_circle((convert::vec2(a.0), a.1), (convert::vec2(b.0), b.1), tol)
+    solidcore::prism::circles::same_circle(
+        (convert::vec2(a.0), a.1),
+        (convert::vec2(b.0), b.1),
+        tol,
+    )
 }
 
 /// Where a note `height` high stands to name the circle `at` (centre and radius), level with its
 /// centre and clear of its rim on the right: its lower left corner
-/// ([`solidcore::develop::note_beside`]).
+/// ([`solidcore::prism::circles::note_beside`]).
 #[must_use]
 pub fn note_beside(at: (Vec2, f64), height: f64) -> Vec2 {
-    convert::record_vec2(solidcore::develop::note_beside(
+    convert::record_vec2(solidcore::prism::circles::note_beside(
         (convert::vec2(at.0), at.1),
         height,
     ))
@@ -925,7 +929,7 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
 /// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
 /// ([`kp::loop_crosses`]): what a loop moved past a neck does
-/// ([`crate::develop::offset_closed_contour`]). `None` for a loop with a segment other than a
+/// (`solidcraft_develop::ops::offset_closed_contour`). `None` for a loop with a segment other than a
 /// line or an arc, or a `tol` that is not positive and finite.
 #[must_use]
 pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {

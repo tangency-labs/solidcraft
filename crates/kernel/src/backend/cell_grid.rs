@@ -1,12 +1,12 @@
 //! solidcore's cell grids ([`CellGrid`]): each the solidcore-ops call this crate made before the
 //! interface existed, its refusal's words kept whole.
 
-use solidcore_ops::cell_grid as ops;
-use solidcore_ops::cell_grid_wall as wall_ops;
 use solidcore_record::brep::Brep;
 use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 use solidcore_record::cell_grid_wall::{CylinderWall, WallCellPlan, WallDepth};
 use solidcore_record::{Loop2, Region2, Vec2, Vec3};
+use solidcraft_features_cell_grid::ops::cell_grid as ops;
+use solidcraft_features_cell_grid::ops::cell_grid_wall as wall_ops;
 use solidcraft_kernel_api::{CellGrid, CellGridLimits};
 
 use super::Solidcore;

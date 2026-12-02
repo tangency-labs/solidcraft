@@ -54,7 +54,7 @@ SSI_ENGINE=ssi-rs SSI_RUNNER=target/release/ssi_corpus_runner python3 -I <ssi-co
 
 The scorer needs numpy. Results land in `<ssi-corpus>/results/score_ssi-rs_fs_1e-6.json`. The SMLib column
 is the corpus's own runner on SMLib (1.0.0, then 1.0.1); Solidcore's report on the same corpus commit
-(`reports/ssi-corpus.json`) has the C++ at 81 and the port at 78, with 9 cases deferred.
+(2026-10-22, at the tag `port-history`) has the C++ at 81 and the port at 78, with 9 cases deferred.
 
 | Date | Pass (of 119) | SMLib | Notes |
 |---|---|---|---|
