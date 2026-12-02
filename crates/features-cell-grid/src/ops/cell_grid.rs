@@ -7,9 +7,8 @@
 //! It computes no geometric quantity.
 
 use crate as kernel;
-use solidcore_convert as convert;
-use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
-use solidcore_record::{Loop2, Region2, Vec2};
+use solidcraft_kernel_api::record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use solidcraft_kernel_api::{Loop2, Region2, Vec2};
 
 pub use crate::{CellGridError, FLATTEN_TOL, MAX_CELL_REACH, MAX_CELL_SEGMENTS, MAX_CELLS, MAX_COORD, MAX_SIDES, MAX_SNAP_INSET, MIN_SIZE};
 
@@ -50,7 +49,7 @@ pub fn plan_sketch_cell_grid(field: &[Loop2], cell: &SketchCell, spec: &CellGrid
 ///
 /// [`CellGridError`] when a parameter is refused.
 pub fn sketch_cell_center(spec: &CellGridSpec, cell: &SketchCell, i: i64, j: i64) -> Result<Vec2, CellGridError> {
-    kernel::sketch_cell_center(&crate::convert::spec(spec), &crate::convert::sketch_cell(cell), i, j).map(convert::record_vec2)
+    kernel::sketch_cell_center(&crate::convert::spec(spec), &crate::convert::sketch_cell(cell), i, j).map(crate::convert::record_vec2)
 }
 
 /// The opening of `cell` as regions: each counter-clockwise loop an outer loop, each clockwise
@@ -61,7 +60,7 @@ pub fn sketch_cell_center(spec: &CellGridSpec, cell: &SketchCell, i: i64, j: i64
 /// [`CellGridError`] when a loop has no decided orientation or a hole lies in no outer loop.
 pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>, CellGridError> {
     let k = crate::convert::cell(cell);
-    Ok(k.regions()?.iter().map(convert::record_region2).collect())
+    Ok(k.regions()?.iter().map(crate::convert::record_region2).collect())
 }
 
 /// The centre, in the sketch plane, of lattice cell `(i, j)` of the grid `spec`.
@@ -70,7 +69,7 @@ pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>, CellGridError> {
 ///
 /// [`CellGridError`] when a parameter is refused.
 pub fn cell_center(spec: &CellGridSpec, i: i64, j: i64) -> Result<Vec2, CellGridError> {
-    kernel::cell_center(&crate::convert::spec(spec), i, j).map(convert::record_vec2)
+    kernel::cell_center(&crate::convert::spec(spec), i, j).map(crate::convert::record_vec2)
 }
 
 #[cfg(test)]
@@ -103,11 +102,12 @@ mod tests {
     #[test]
     fn a_sketched_cell_is_planned_in_record_types_and_snap_is_refused() {
         let cell = SketchCell { profile: square(10.0), origin: None, pitch_x: 12.0, pitch_y: 12.0, stagger: 0.0, cell_angle: 0.0, flip: false };
-        let spec = CellGridSpec { clip: solidcore_record::cell_grid::Clip::Whole, web: 2.0, anchor: Vec2::new(5.0, 5.0), ..default_spec() };
+        let spec =
+            CellGridSpec { clip: solidcraft_kernel_api::record::cell_grid::Clip::Whole, web: 2.0, anchor: Vec2::new(5.0, 5.0), ..default_spec() };
         // Cell i covers [12 i, 12 i + 10]: i = 0..=2 fit in [0, 40] (the last ends at 34).
         let plan = plan_sketch_cell_grid(&[square(40.0)], &cell, &spec).unwrap();
         assert_eq!((plan.whole, plan.partial), (9, 0));
-        let snap = CellGridSpec { clip: solidcore_record::cell_grid::Clip::Snap, ..spec };
+        let snap = CellGridSpec { clip: solidcraft_kernel_api::record::cell_grid::Clip::Snap, ..spec };
         assert!(matches!(plan_sketch_cell_grid(&[square(40.0)], &cell, &snap), Err(CellGridError::Parameter(_))));
         let c = sketch_cell_center(&spec, &cell, 2, 1).unwrap();
         assert_eq!((c.x, c.y), (29.0, 17.0));

@@ -50,9 +50,9 @@
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, cross2};
+use crate::profile::{Loop2, cross2};
+use crate::vec::Vec2;
+use crate::vec::det;
 
 use super::exact;
 use super::free::{self, Cell as FreeCell, intersections};

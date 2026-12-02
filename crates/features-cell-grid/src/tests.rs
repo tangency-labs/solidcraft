@@ -3,18 +3,18 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore::math::det;
+use crate::vec::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use crate::profile::{Loop2, Seg2};
+use crate::vec::Vec2;
 
 use crate::lattice::{CIRCLE_SIDES, Lattice};
+use crate::profile::cross2;
 use crate::region::{Bounds, Convex, EPS, Loop, Prim, Region, clip_halfplane, poly_area};
 use crate::snap::{piece_hits, simple, snap_loop as snap_loop_by};
 use crate::vec::{Vec2Ext, ring_next, ring_prev};
 use crate::*;
-use solidcore::prism::profile::cross2;
 
 /// A vector turned a quarter turn counter-clockwise (tests only).
 trait Perp {
@@ -1493,7 +1493,7 @@ fn a_curve_that_needs_more_than_the_piece_cap_is_refused() {
 
 #[test]
 fn a_bezier_of_degree_two_is_a_curve_like_any_other() {
-    let mut p = [v(0.0, 0.0); solidcore::prism::profile::MAX_BEZIER_CTRL];
+    let mut p = [v(0.0, 0.0); crate::profile::MAX_BEZIER_CTRL];
     p[1] = v(10.0, 8.0);
     p[2] = v(20.0, 0.0);
     let field = Loop2 { segs: vec![Seg2::Bezier { n: 2, p }, Seg2::Line { a: v(20.0, 0.0), b: v(0.0, 0.0) }] };

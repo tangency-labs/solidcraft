@@ -48,7 +48,7 @@
 //!
 //! Not upstream: SolidCraft's cell grid planner, a kernel primitive because it computes
 //! geometry any client could use (docs/layers.md §1). The field is the kernel's own planar profile
-//! ([`solidcore::prism::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
+//! ([`crate::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
 //! the kernel has no exact clip of a free-form loop against a cell. No recursion.
 //!
 //! Inputs are hostile: sizes and the field are checked, and a field that would reach more than
@@ -62,18 +62,19 @@ mod exact;
 mod free;
 mod gap;
 pub(crate) mod lattice;
+pub mod profile;
 pub(crate) mod region;
 mod sketch;
 pub(crate) mod snap;
-mod vec;
+pub mod vec;
 pub(crate) mod voronoi;
 
 #[cfg(test)]
 mod tests;
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use crate::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use crate::vec::Vec2;
+use crate::vec::det;
 
 use free::Cell as FreeCell;
 use lattice::Lattice;

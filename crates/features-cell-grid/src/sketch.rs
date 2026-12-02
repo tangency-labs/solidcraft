@@ -40,11 +40,11 @@
 //! refused: it moves field edges onto the cell's own chords, which a sketched cell does not have.
 //! The nearness of a spline edge is measured as for the built-in cells (see [`super::exact`]).
 
-use solidcore::math::det;
+use crate::vec::det;
 use std::f64::consts::TAU;
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use crate::profile::{Loop2, Seg2};
+use crate::vec::Vec2;
 
 use super::exact::ExactField;
 use super::free::{self, Cell as FreeCell};
