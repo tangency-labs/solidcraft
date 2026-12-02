@@ -291,7 +291,7 @@ fn compare(
     let feature = s.doc.feature(link.feature).filter(|f| f.component == comp).ok_or_else(gone)?;
     let FeatureKind::Import { step, records, .. } = &feature.kind else { return Err(gone()) };
     let shown = file.display().to_string();
-    let held_names = old_source_body_names(step, records.as_deref(), &shown, solidcraft_io::StepNames::default())
+    let held_names = old_source_body_names(step, records.as_deref(), &shown, solidcraft_io::StepNames::default(), false)
         .filter(|names| !names.is_empty())
         .ok_or_else(|| "this design holds none of its bodies (it was saved without them): run component.update_links".to_string())?;
     let held = held_bodies(step, records.as_deref(), held_names);
@@ -300,7 +300,7 @@ fn compare(
     // each component's first placement only, so the file's bodies are taken the same way.
     let structure = super::tree::Keep::of(link.tree.as_ref()).structure();
     let ((_, read, _, _, properties, _, notes), _, _) =
-        source_bodies(&file, &bytes, link, false, validation, structure, false).map_err(|e| e.to_string())?;
+        source_bodies(&file, &bytes, link, super::StepImportMode::default(), validation, structure, false).map_err(|e| e.to_string())?;
     check.warnings.extend(read.warnings.iter().cloned());
     check.warnings.extend(notes);
     let file_bodies = held_of_import(&read.import, read.body_names.clone());
@@ -458,43 +458,6 @@ pub(super) fn realign_request(p: &Value, cmd: &str) -> Result<(RealignState, boo
     Ok((RealignState { names, materials, ..Default::default() }, dry_run))
 }
 
-/// What the update does with the order of a link's bodies.
-pub(super) enum Order {
-    /// Not decided here: the update works the order out as it always did.
-    Unknown,
-    /// Every body keeps its place.
-    Stays,
-    /// `order[j]` is the place the design's body `j` had when the link last read it.
-    Moved(Vec<usize>),
-}
-
-/// Where each body of a linked design was when the link last read it, for a design that kept its
-/// number of bodies: the bodies told apart by their name, else by their geometry, one to one
-/// (see [`pair_bodies`]). A body that cannot be told keeps the place the update gives it, by
-/// position, as it always did, and is noted as refused. `old` is the payload the link held,
-/// `old_names` the names this design gave its bodies, `new_kind` and `new_names` what the design
-/// gives now.
-pub(super) fn realign_order(
-    state: &mut RealignState,
-    comp: u64,
-    cname: &str,
-    old: &ImportSource,
-    new_import: &solidcraft_kernel::StepImport,
-    file: &str,
-    old_names: &[String],
-    new_names: &[String],
-) -> Order {
-    if old_names.len() != new_names.len() {
-        return Order::Unknown;
-    }
-    let Some(places) = identity_places(state, comp, cname, old, new_import, file, old_names, new_names) else { return Order::Unknown };
-    let taken: HashSet<usize> = places.iter().flatten().copied().collect();
-    let mut free = (0..old_names.len()).filter(|k| !taken.contains(k));
-    let order: Option<Vec<usize>> = places.iter().map(|place| place.or_else(|| free.next())).collect();
-    let Some(order) = order else { return Order::Unknown };
-    if order.iter().enumerate().any(|(j, k)| j != *k) { Order::Moved(order) } else { Order::Stays }
-}
-
 /// For each body the design gives now (`new_names`, built in `new_import`), the place the body it
 /// is had in `old_names` when the link last read it, told by its name or its geometry
 /// ([`pair_bodies`]); `None` for a body nothing says. Notes what it followed and what it refused.
@@ -509,7 +472,7 @@ pub(super) fn identity_places(
     old_names: &[String],
     new_names: &[String],
 ) -> Option<Vec<Option<usize>>> {
-    let was = old_source_body_names(&old.0, old.1.as_deref(), file, solidcraft_io::StepNames::default())?;
+    let was = old_source_body_names(&old.0, old.1.as_deref(), file, solidcraft_io::StepNames::default(), false)?;
     if was.len() != old_names.len() {
         return None;
     }
@@ -639,7 +602,7 @@ fn rename_bodies(
     let file = resolve(s.path.as_deref(), &link.path).display().to_string();
     let sources = match s.doc.feature(link.feature).map(|f| &f.kind) {
         Some(FeatureKind::Import { step, records, .. }) => {
-            old_source_body_names(step, records.as_deref(), &file, solidcraft_io::StepNames::default())
+            old_source_body_names(step, records.as_deref(), &file, solidcraft_io::StepNames::default(), false)
         }
         _ => None,
     };

@@ -1314,7 +1314,8 @@ features whose inputs and targets stay strictly inside their own component: boxe
 embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
 extrudes (without To/From Object or picked placements), revolves (without To Object or external
 axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
-neutral planes), holes (without To Object or reference edges), patterns and mirrors (without
+neutral planes), holes (without To Object or reference edges), threads (faces, target bodies and
+the bodies they mark or cut all their own; Up To a local plane), patterns and mirrors (without
 component patterns, picked placements, external axes or foreign sources), moves (without model
 rotation axes), scales (fixed origin or centre), splits (local plane, own sketch or own tool
 bodies), combines of own bodies, local sheet-metal features (`SheetBase`, `SheetContour`,

@@ -3,9 +3,9 @@
 //! line that cuts it), drives it, follows its parameter, and survives undo and reopening.
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::Session;
 

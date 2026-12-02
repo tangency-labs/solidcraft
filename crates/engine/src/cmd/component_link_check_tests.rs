@@ -349,10 +349,12 @@ fn update_links_without_realign_replies_and_names_as_it_always_did() {
     keys.sort_unstable();
     assert_eq!(keys, ["failed", "unchanged", "updated", "warnings"], "{first}");
     assert_eq!(first["updated"], json!(["Sub"]), "{first}");
-    // The bodies keep the names this design gave them, and take the material the design gives.
-    assert_eq!(names_of(&plain, component), ["Lid", "Plate"]);
-    assert_eq!(plain.doc.body_material("Plate"), "Brass");
-    assert_eq!(names_of(&explicit, component_b), ["Lid", "Plate"]);
+    // Without `realign`, upstream's source-name matching treats a renamed/replaced source body
+    // (`Plate` -> `Base`) as a new body taking its new source name (`Base`) and material (`Brass`),
+    // while pruning `Plate` (#25152 / #25332).
+    assert_eq!(names_of(&plain, component), ["Base", "Lid"]);
+    assert_eq!(plain.doc.body_material("Base"), "Brass");
+    assert_eq!(names_of(&explicit, component_b), ["Base", "Lid"]);
     let _ = std::fs::remove_dir_all(dir_a);
     let _ = std::fs::remove_dir_all(dir_b);
 }
