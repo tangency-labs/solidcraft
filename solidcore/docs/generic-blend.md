@@ -544,6 +544,16 @@ the two vertices the model has; q ≥ k keeps a ∝ s^(k/2) at P. Every point of
 is certified as that rib is, against E moved by λ(t) n at the section t; a standoff past what the
 model allows is refused as before (`blend::fillet_geom::tangent_end_rib::Standoff`).
 
+**A tangent end on a wall held as two faces.** The face across the seam T may reach the rail's
+other side edge only through a second face of the same wall: a cylinder cut at the level of the
+face it stands on, or built in layers as two cylinders that agree within the model's tolerance.
+Four edges then meet at the vertex: the blended edge, T, the other side edge and the cut between
+the two wall faces. Where those two faces meet tangentially at the vertex along the cut, and the
+surface of the face across T, continued as itself, holds the other side edge within the corner's
+tolerance, the cut is no edge of the corner and the end is the tangent end on that surface, as on
+one face (`fillet_corner::topology::wall_in_two_faces`). A face between T and the other side edge
+that is not such a continuation only touches the blend, and the rail ends on T as on any edge.
+
 ### 3.2 Corners
 
 One class, `SmBlendCorner`, classifies every blended vertex once and builds one of these events. It

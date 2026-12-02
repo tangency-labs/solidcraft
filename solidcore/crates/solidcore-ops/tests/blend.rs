@@ -12015,3 +12015,179 @@ fn distance_angle_chamfer_on_rounded_pocket_in_cylinder_keeps_coherent_chain_sid
         );
     }
 }
+
+/// #24512: a round along an arm's top edge ends on a taller cylinder that the arm's wall runs
+/// into, where the cylinder's wall is held as two faces: cut at the level of the arm's top, as
+/// a part built in layers holds it.
+///
+/// The body: a cylinder of radius 30 about the z axis, 7 tall, with an arm 3 tall along +x
+/// (to x = 55) whose side walls join the cylinder on concave arcs of radius 8. The arcs pass
+/// through the points where arcs tangent to the cylinder would touch it, turned about them by
+/// 2e-6 rad, as arcs drawn through three points are; the round's end curve then stays within
+/// the blend's tolerance of the tangent end's (it stands off it by theta / (1/8 + 1/30) =
+/// 1.3e-5), and the same body with the wall in one face builds. The cylinder's wall is then cut
+/// by the plane z = 3, so four edges meet at the touch point: the arm's top edge, the vertical
+/// seam between the arm's wall and the lower wall face, the foot of the upper wall face on the
+/// arm's top, and the cut between the two wall faces. The seam's face (the lower one) is not
+/// the face of the foot (the upper one), and the end was built as a plain end on the upper
+/// face by intersecting into the touch point, which failed.
+///
+/// A round of radius 0.8 on the arm's upper top edge (the arc and the straight wall) ends on
+/// the cylinder's wall carried down. With d the distance in from the edge, the round takes
+/// off the height h(d) = r - sqrt(2 r d - d^2) over the band 0 <= d <= r of the top face, and
+/// nothing under the cylinder: over the arc, about its centre A with rho = 8 + d, the band
+/// outside the cylinder ends at d*(phi) = min(r, -A.e - sqrt((A.e)^2 - |A|^2 + 30^2) - 8) along
+/// e = (cos phi, sin phi), and the volume is the integral over phi of H(d*) with
+/// H(d) the integral of h(x) (8 + x) from 0 to d, in closed form; along the straight wall it is
+/// (1 - pi/4) r^2 per unit length (the contact line is clear of the cylinder there: it comes
+/// out from under it 21.7 degrees round the arc, which spans 46.8).
+#[test]
+fn a_round_ends_on_a_taller_wall_held_as_two_faces() {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::brep::Surface as RecordSurface;
+
+    all_fixes();
+    let (r_big, rc, half, len, top, tall, r) =
+        (30.0_f64, 8.0_f64, 18.0_f64, 55.0, 3.0, 7.0, 0.8_f64);
+    let theta = 2e-6_f64;
+    // the arc's centre for an arc tangent to the cylinder, the touch point, and the centre
+    // turned about it by theta (away from the cylinder: the arc leaves it at that angle)
+    let ax = ((r_big + rc).powi(2) - (half + rc).powi(2)).sqrt();
+    let touch = [
+        ax * r_big / (r_big + rc),
+        (half + rc) * r_big / (r_big + rc),
+    ];
+    let out = [(ax - touch[0]) / rc, (half + rc - touch[1]) / rc];
+    let centre = [
+        touch[0] + rc * (out[0] * theta.cos() - out[1] * theta.sin()),
+        touch[1] + rc * (out[0] * theta.sin() + out[1] * theta.cos()),
+    ];
+    let wall_y = centre[1] - rc;
+    let at = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    // clockwise about `c` from angle `from` down to `to`
+    let clockwise = |c: [f64; 2], from: f64, to: f64| Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, -1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: rc,
+        start: -from,
+        end: -to,
+    };
+    let (low_touch, low_centre) = ([touch[0], -touch[1]], [centre[0], -centre[1]]);
+    let profile = vec![
+        clockwise(low_centre, at(low_centre, low_touch), PI / 2.0),
+        line([centre[0], -wall_y], [len, -wall_y]),
+        line([len, -wall_y], [len, wall_y]),
+        line([len, wall_y], [centre[0], wall_y]),
+        clockwise(centre, -PI / 2.0, at(centre, touch)),
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_big,
+            start: at([0.0; 2], touch),
+            end: at([0.0; 2], low_touch) + 2.0 * PI,
+        },
+    ];
+    let arm = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        top,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let cylinder = make_cylinder([0.0; 3], r_big, tall).unwrap();
+    let whole = boolean(arm, cylinder, BooleanOp::Union).unwrap().unwrap();
+    // bottom, arm's top, cylinder's top, its wall, two arcs, two side walls, the arm's end
+    assert_eq!(whole.counts().unwrap()[0], 9);
+    let (_, order) = whole.to_record().unwrap();
+    let wall = whole
+        .face_at(&order, [-r_big, 0.0, 1.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let cut = Tool {
+        surface: RecordSurface::Plane {
+            origin: [0.0, 0.0, top],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-100.0, 100.0], [-100.0, 100.0]],
+    };
+    let (body, _) = split_faces(&whole, &order, &[wall], &[cut])
+        .unwrap()
+        .unwrap();
+    // the wall is two faces
+    assert_eq!(body.counts().unwrap()[0], 10);
+
+    // int of (r - sqrt(r^2 - y^2)) (rc + r - y) dy: H(d) = f(r) - f(r - d), with y = r - x
+    let f = |y: f64| {
+        let q = (r * r - y * y).max(0.0).sqrt();
+        let i_sqrt = 0.5 * (y * q + r * r * (y / r).clamp(-1.0, 1.0).asin());
+        r * ((rc + r) * y - y * y / 2.0) - ((rc + r) * i_sqrt + q * q * q / 3.0)
+    };
+    let depth = |phi: f64| {
+        let along = centre[0] * phi.cos() + centre[1] * phi.sin();
+        let disc = along * along - (centre[0] * centre[0] + centre[1] * centre[1] - r_big * r_big);
+        if disc <= 0.0 {
+            r
+        } else {
+            (-along - disc.sqrt() - rc).clamp(0.0, r)
+        }
+    };
+    // Simpson over the arc's angle, from the straight wall to the touch point
+    let (from, to, steps) = (-PI / 2.0, at(centre, touch), 4000_u32);
+    let mut sum = 0.0;
+    for i in 0..=steps {
+        let phi = from + (to - from) * f64::from(i) / f64::from(steps);
+        let weight = if i == 0 || i == steps {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += weight * (f(r) - f(r - depth(phi)));
+    }
+    let over_arc = (to - from).abs() / f64::from(steps) / 3.0 * sum;
+    let along_wall = (1.0 - PI / 4.0) * r * r * (len - centre[0]);
+
+    let before = volume(&body);
+    let on_arc = 0.5 * (-PI / 2.0 + at(centre, touch));
+    let arc = edge_at(
+        &body,
+        [
+            centre[0] + rc * on_arc.cos(),
+            centre[1] + rc * on_arc.sin(),
+            top,
+        ],
+    );
+    let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+    assert_eq!(chain.members.len(), 2, "{:?}", chain.members);
+    let made = blend(
+        &body,
+        Blend::Round,
+        &chain.members,
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, [false, false]);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // the two rounds; the wall carried down is the lower wall face's
+    assert_eq!(body.counts().unwrap()[0], 12);
+    let removed = before - volume(&body);
+    assert!(
+        (removed - (over_arc + along_wall)).abs() < 1e-6,
+        "{removed} against {}",
+        over_arc + along_wall
+    );
+}

@@ -603,6 +603,72 @@ fn is_fillet_side_face(target: &Brep, filleted: EdgeuseId, face: Option<FaceId>)
     Ok(face == eu1::face(target, radial(target, filleted)?)?)
 }
 
+/// Whether the face across a tangent seam and the face of the other side edge are one wall
+/// held as two faces at `vertex` (a cylinder cut at the level of the face it stands on, or
+/// built as two cylinders that agree within the corner's tolerance), so that the seam closes
+/// the corner as it does where one face reaches from it to the other side edge.
+///
+/// `all` are the vertex's outward edge uses in order and `index` the blended one's place;
+/// `across` is the seam's edge use on the face across it from the blend and `other_side` the
+/// other side edge's. It holds where:
+/// - exactly one edge lies between the seam and the other side edge round the vertex (the
+///   vertex has four edges), and its two faces are the face across the seam and a face of the
+///   other side edge;
+/// - those two faces meet tangentially at the vertex along it
+///   ([`check_tangential_edgeuse_at_vertex`]): an edge that is no edge of the corner, as the
+///   side edges of that kind are passed below (WR-457);
+/// - the surface of the face across the seam, continued as itself, holds the whole of the
+///   other side edge within `tol_3d` ([`nx1_end::continued_face_holds_edge`]). The end rib
+///   and the cap are built on that surface from the seam to the other side edge, so they end
+///   on that edge within the tolerance whatever the surface of the face beyond it is.
+///
+/// # Errors
+/// Those of the topology lookups; `Unported` and a cancellation from the checks (any other
+/// failure of the continuation or the coincidence check answers `false`).
+#[allow(clippy::too_many_arguments)] // the corner's edge uses and its two tolerances
+fn wall_in_two_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    all: &[EdgeuseId],
+    index: usize,
+    across: EdgeuseId,
+    other_side: EdgeuseId,
+    vertex: VertexId,
+    tangency_tol_deg: f64,
+    tol_3d: f64,
+) -> Result<bool> {
+    let total = all.len();
+    if total != 4 {
+        return Ok(false);
+    }
+    // the one edge use that is neither the blended edge's nor a side edge's
+    let Some(&between) = all.get((index + 2) % 4) else {
+        return Ok(false);
+    };
+    let wall = eu1::face(target, across)?;
+    let beyond = [
+        eu1::face(target, other_side)?,
+        eu1::face(target, radial(target, other_side)?)?,
+    ];
+    let joined = [
+        eu1::face(target, between)?,
+        eu1::face(target, radial(target, between)?)?,
+    ];
+    let joins = wall.is_some()
+        && joined.contains(&wall)
+        && joined
+            .iter()
+            .any(|f| f.is_some() && *f != wall && beyond.contains(f));
+    if !joins || !check_tangential_edgeuse_at_vertex(k, target, between, vertex, tangency_tol_deg)?
+    {
+        return Ok(false);
+    }
+    // a check that cannot be made proves no wall in common: the corner stays as it was
+    or_false(nx1_end::continued_face_holds_edge(
+        k, target, across, other_side, tol_3d,
+    ))
+}
+
 pub(crate) fn new_corner_vertex(
     k: &Kernel,
     pseudo: &mut FilletBrep,
@@ -695,6 +761,10 @@ impl FilletCorner {
         // tangent into a round) nothing lies across the rail's end on that face, which
         // only touches the blend. The rail ends on the seam as on any edge of opposite
         // convexity, and the end face is the one past the other side edge (#2843).
+        // One wall held as two faces is no face between them (SolidCraft #24512): where the
+        // face across the seam meets the other side edge's face along the one edge between
+        // them at the vertex, tangentially there, and its surface continued holds the other
+        // side edge, the seam closes the corner as on one face (`wall_in_two_faces`).
         let mut seam_side = [false, false];
         if !closed_side && total > 3 {
             for kk in 0..2 {
@@ -706,14 +776,27 @@ impl FilletCorner {
                 }
                 let seam = *need(sides.get(kk), "side index")?;
                 let seam_face = eu1::face(target, seam)?;
-                let across = if is_fillet_side_face(target, filleted, seam_face)? {
-                    eu1::face(target, radial(target, seam)?)?
+                // the seam's edge use on the face across it from the blend
+                let seam_across = if is_fillet_side_face(target, filleted, seam_face)? {
+                    radial(target, seam)?
                 } else {
-                    seam_face
+                    seam
                 };
+                let across = eu1::face(target, seam_across)?;
                 let other_side = *need(sides.get(other), "side index")?;
                 if across != eu1::face(target, other_side)?
                     && across != eu1::face(target, radial(target, other_side)?)?
+                    && !wall_in_two_faces(
+                        k,
+                        target,
+                        all,
+                        index,
+                        seam_across,
+                        other_side,
+                        vertex,
+                        crate::math::rad_to_deg(self.tangency_tol_radians),
+                        self.approx_tol_3d,
+                    )?
                 {
                     *need(seam_side.get_mut(kk), "side index")? = true;
                     *need(same.get_mut(kk), "convexity index")? = false;
