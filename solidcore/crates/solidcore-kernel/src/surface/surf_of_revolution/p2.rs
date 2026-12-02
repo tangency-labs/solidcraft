@@ -1348,4 +1348,17 @@ mod tests {
             assert!(!is_off_generator(&other), "{other:?}");
         }
     }
+
+    /// The inversion's miss of its generator is its cause, a point not on the generator.
+    /// Another failure the inversion reports with the same status is no miss.
+    #[test]
+    fn off_generator_is_the_inversions_generator_miss() {
+        let miss = |op| SolidError::surface(op, SurfaceFailure::PointNotOnGenerator);
+        assert!(is_off_generator(&miss(OP_STEP_INV)));
+        assert!(!is_off_generator(&miss(OP_ADJUST)));
+        assert!(!is_off_generator(&SolidError::surface(
+            OP_STEP_INV,
+            SurfaceFailure::PointOnAxis
+        )));
+    }
 }

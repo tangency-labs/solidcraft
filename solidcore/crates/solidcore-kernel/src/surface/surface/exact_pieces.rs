@@ -3040,4 +3040,20 @@ mod tests {
             assert!(partials_or_subdivide(Err(other)).is_err());
         }
     }
+
+    /// The certificate's refusal that subdivides the span is its cause: a face's weights
+    /// not proved positive over a wide box. Another failure the certificate reports with
+    /// the same status (a box without pieces, a defect) passes on.
+    #[test]
+    fn certificate_subdivides_on_a_weight_not_proved_positive() {
+        use crate::error::blend::{BlendFailure, SectionProof};
+        let op = "blend::fillet_section::certificate";
+        let weight = SolidError::blend(
+            op,
+            BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
+        );
+        assert!(matches!(partials_or_subdivide(Err(weight)), Ok(None)));
+        let defect = crate::blend::fillet_section::certificate::no_part_of_the_box(op);
+        assert!(partials_or_subdivide(Err(defect)).is_err());
+    }
 }
