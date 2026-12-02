@@ -64,10 +64,12 @@
 //! the rim the round runs along, leaves the face the round rolls on a strip narrower than the
 //! round reaches, and the side edge at the rim's end (the tube's circle onto its cap) is cut
 //! 0.224 from the rim by the split's vertex, so the round's rail runs on past the side edge it
-//! must end on (#20980). At each end of a chain edge, a side edge that is not of the chain and
+//! must end on (#20980). At each vertex where the chain runs on from one of its edges into
+//! another (a corner of the chain; at an end of the chain the round ends on, or rolls over, the
+//! faces past it, #17345), a side edge that is not of the chain and
 //! is proved no longer than the blend reaches there, whose other end is a vertex of an edge
-//! between two faces of one cone or sphere, one of them a face of the chain edge
-//! ([`splits_beside`]): that split is joined as above.
+//! between two faces of one cone or sphere, one of them a face of both the chain edge and the
+//! side edge, the face the blend rolls on ([`splits_beside`]): that split is joined as above.
 //!
 //! Deviations: not a port. No recursion.
 //!
@@ -406,11 +408,12 @@ fn split_across(
     Ok(None)
 }
 
-/// The seams made an edge beside chain edge `e` at its end `at` (module docs): for each other
-/// edge S at `at` that is not of the chain `edges` and is proved no longer than `reach`, each
+/// The seams made an edge beside chain edge `e` at its end `at` (module docs), where the chain
+/// `edges` runs on through `at` into another of its edges: for each other edge S at `at` that is
+/// not of the chain and is proved no longer than `reach`, each
 /// edge X at S's other end between two faces G and H of one cone or sphere
-/// ([`one_closed_surface`]), one of them a face of `e`. `(X, [G, H])` each; empty for a
-/// closed S.
+/// ([`one_closed_surface`]), one of them a face of `e` and of S: the face the blend rolls on,
+/// which X narrows to a strip. `(X, [G, H])` each; empty for a closed S.
 ///
 /// # Errors
 /// Those of the topology walks, the surfaces' reads and the length enclosure.
@@ -424,7 +427,13 @@ fn splits_beside(
 ) -> Result<Vec<(EdgeId, [FaceId; 2])>> {
     let on_e = edge::faces(b, e, None)?;
     let mut found = Vec::new();
-    for side in vertex::edges(b, at, None)? {
+    let through = vertex::edges(b, at, None)?;
+    // a corner of the chain: it runs on through `at` into another of its edges (an end of the
+    // chain, where the round ends on or rolls over the faces past it, is left to those)
+    if !through.iter().any(|&x| x != e && edges.contains(&x)) {
+        return Ok(found);
+    }
+    for side in through {
         if edges.contains(&side) || edge::is_closed(b, side)? {
             continue;
         }
@@ -432,6 +441,7 @@ fn splits_beside(
             continue;
         };
         let far = if s == at { z } else { s };
+        let on_side = edge::faces(b, side, None)?;
         let mut beside = Vec::new();
         for x in vertex::edges(b, far, None)? {
             if x == side || edges.contains(&x) {
@@ -442,7 +452,11 @@ fn splits_beside(
             let &[g, h] = pair.as_slice() else {
                 continue;
             };
-            if g != h && (on_e.contains(&g) || on_e.contains(&h)) && one_closed_surface(b, g, h)? {
+            // the face the blend rolls on, which the split narrows: a face of `e`, of S and of X
+            let narrows = [g, h]
+                .iter()
+                .any(|f| on_e.contains(f) && on_side.contains(f));
+            if g != h && narrows && one_closed_surface(b, g, h)? {
                 beside.push((x, [g, h]));
             }
         }
