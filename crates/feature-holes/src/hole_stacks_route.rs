@@ -1,12 +1,11 @@
 //! The router's hole stacks ([`solidcraft_kernel_api::HoleStacks`]).
 
 use solidcore_record::brep::Brep;
-use solidcore_record::hole_stacks::{Options, Stacks};
+use crate::hole_stacks_data::{Options, Stacks};
 use solidcraft_kernel_api::hole_stacks::HoleStacksRefused;
 use solidcraft_kernel_api::{HoleStacks, OpKind};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 /// The hole stacks among `records`: every set of coaxial holes through two or more touching
 /// bodies, and the holes in no stack, shaped by `o`.
@@ -14,9 +13,7 @@ use crate::backend::Solidcore;
 /// # Errors
 /// The kernel's refusal, in its words.
 pub fn hole_stacks(records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksRefused> {
-    match which(OpKind::HoleStacks) {
-        Which::Solidcore => Solidcore.hole_stacks(records, o),
-    }
+    Solidcore.hole_stacks(records, o)
 }
 
 #[cfg(test)]
@@ -31,7 +28,7 @@ mod tests {
         let records = [a.record(), b.record()];
         let o = Options { touching: 0.1, axis_tolerance: 0.01, slots: true, diameters: Vec::new() };
         let routed = hole_stacks(&records, &o).unwrap();
-        assert_eq!(routed, solidcraft_feature_holes::ops::hole_stacks::hole_stacks(&records, &o).unwrap());
+        assert_eq!(routed, crate::ops::hole_stacks::hole_stacks(&records, &o).unwrap());
         assert!(routed.stacks.is_empty() && routed.lone.is_empty(), "two plain blocks have no holes: {routed:?}");
     }
 }

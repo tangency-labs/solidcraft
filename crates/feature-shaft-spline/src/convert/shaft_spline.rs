@@ -10,7 +10,7 @@ use crate::section as ksection;
 use crate::shaft_spline as ks;
 use solidcore::SolidError;
 use solidcore::error::teeth as kt;
-use solidcore_record::shaft_spline::{
+use crate::shaft_spline_data::{
     AxisGap, ChamferRefusal, ChamferSection, ChamferSize, ChordGap, CutterSection, EndChamfer, LoopPiece, MasterArc, MasterPlaced, OutlineLoop,
     OutlinePiece, PlanRefusal, ProfileWhy, RequiredUnit, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection, SpacedTooth, SplineCorner,
     SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan, SplineQuantity, SplineRefusal, ToothOutline, ToothRole, ToothWhy,

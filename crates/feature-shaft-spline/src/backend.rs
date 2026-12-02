@@ -1,16 +1,16 @@
 //! solidcore's shaft splines ([`ShaftSplines`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed; its values and refusals are the record's already.
 
-use solidcore_record::round_face::End;
-use solidcore_record::shaft_spline::{
+use crate::round_face_data::End;
+use crate::shaft_spline_data::{
     AxisGap, ChamferRefusal, ChamferSection, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection,
     SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
 use solidcore_record::{Plane, Vec3};
-use solidcraft_feature_shaft_spline::ops::{round_face, shaft_spline};
+use crate::ops::{round_face, shaft_spline};
 use solidcraft_kernel_api::shaft_spline::ShaftSplines;
 
-use super::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 impl ShaftSplines for Solidcore {
     fn plan(&self, numbers: &SplineNumbers) -> Result<SplinePlan, SplineRefusal> {

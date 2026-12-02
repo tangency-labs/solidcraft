@@ -1,16 +1,16 @@
 //! Shaft splines ([`ShaftSplines`]): a spline on a shaft and in its hub planned from plain numbers,
 //! what a caller needs of an outline to cut it, where a seat lies on a round face, and how the
 //! stretch past a round face's end is carried. The values and refusals are the record's
-//! (`solidcore_record::shaft_spline`, `solidcore_record::round_face`).
+//! (`crate::shaft_spline_data`, `crate::round_face_data`).
 
 use cad_values::{Plane, Vec3};
-use solidcore_record::round_face::End;
-use solidcore_record::shaft_spline::{
+use crate::round_face_data::End;
+use crate::shaft_spline_data::{
     AxisGap, ChamferRefusal, ChamferSection, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection,
     SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// The shaft-spline planning of one kernel ([`crate::OpKind::ShaftSpline`]).
 pub trait ShaftSplines: Backend {
@@ -117,7 +117,7 @@ pub trait ShaftSplines: Backend {
     ///
     /// # Errors
     ///
-    /// The kernel's refusal: `solidcore_record::shaft_spline::PlanRefusal::NotAProfile` for a curve
+    /// The kernel's refusal: `crate::shaft_spline_data::PlanRefusal::NotAProfile` for a curve
     /// that is not fitted or not a spline.
     fn outline_loop(&self, outline: &ToothOutline, turn: f64) -> Result<OutlineLoop, SplineRefusal>;
     /// The number of the tooth whose top is nearest the angle `at` (radians), for the names of an

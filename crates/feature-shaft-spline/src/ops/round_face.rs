@@ -17,8 +17,8 @@ use crate::convert::round_face as convert;
 use crate::round_face as kernel;
 use crate::seat::SeatFrame as KernelSeat;
 use solidcore_convert::record_plane;
-use solidcore_record::round_face::{End, Extent, GrowBlock, RoundFaceRefusal};
-use solidcore_record::shaft_spline::SeatFrame;
+use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
+use crate::shaft_spline_data::SeatFrame;
 use solidcore_record::{Loop2, Region2, Vec2};
 
 use solidcore_ops::boolean::{BooleanOp, boolean};

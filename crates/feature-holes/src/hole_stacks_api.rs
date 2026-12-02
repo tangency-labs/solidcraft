@@ -1,11 +1,11 @@
 //! Hole stacks ([`HoleStacks`]): the places a rivet, bolt or pin can pass through two or more
 //! touching bodies, read from their records' exact faces. The options and the answer are the
-//! record's (`solidcore_record::hole_stacks`).
+//! record's (`crate::hole_stacks_data`).
 
 use solidcore_record::brep::Brep;
-pub use solidcore_record::hole_stacks::{Options, Stacks};
+pub use crate::hole_stacks_data::{Options, Stacks};
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// A hole-stack query the kernel refuses, in its words: more holes than one call answers, or too
 /// many nearly coaxial holes to compare.

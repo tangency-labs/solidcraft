@@ -6,7 +6,7 @@
 //! sheet features and words a refusal for the user.
 //!
 //! The record's motions and bends take their maths as methods of extension traits: `use
-//! solidcraft_feature_sheet_metal::prelude::*` to call `place.region(&r)` or `bend.allowance(t, k)`.
+//! crate::prelude::*` to call `place.region(&r)` or `bend.allowance(t, k)`.
 //!
 //! [`Query`] answers exact questions of a B-rep record, as reading a sheet off a body asks them:
 //! where a point lies on the record's faces and which way they face there, how far it is from an
@@ -56,41 +56,41 @@ pub use crate::route::stretch_through;
 pub use crate::route::tear_slit;
 pub use crate::route::zone_middle;
 pub use crate::route::zones_cross;
-pub use solidcraft_kernel::api::record::develop::Anchor;
-pub use solidcraft_kernel::api::record::develop::Bead;
-pub use solidcraft_kernel::api::record::develop::BeadFace;
-pub use solidcraft_kernel::api::record::develop::BeadForm;
-pub use solidcraft_kernel::api::record::develop::BeadOutline;
-pub use solidcraft_kernel::api::record::develop::BeadPart;
-pub use solidcraft_kernel::api::record::develop::BeadSection;
-pub use solidcraft_kernel::api::record::develop::Bend;
-pub use solidcraft_kernel::api::record::develop::Corner;
-pub use solidcraft_kernel::api::record::develop::CornerRelief;
-pub use solidcraft_kernel::api::record::develop::Cut;
-pub use solidcraft_kernel::api::record::develop::Datum;
-pub use solidcraft_kernel::api::record::develop::Development;
-pub use solidcraft_kernel::api::record::develop::EdgeFrom;
-pub use solidcraft_kernel::api::record::develop::FlatPanel;
-pub use solidcraft_kernel::api::record::develop::FormEdge;
-pub use solidcraft_kernel::api::record::develop::FormFace;
-pub use solidcraft_kernel::api::record::develop::FormSurface;
-pub use solidcraft_kernel::api::record::develop::HoleMass;
-pub use solidcraft_kernel::api::record::develop::HolePanel;
-pub use solidcraft_kernel::api::record::develop::Joint;
-pub use solidcraft_kernel::api::record::develop::JointKind;
-pub use solidcraft_kernel::api::record::develop::Lap;
-pub use solidcraft_kernel::api::record::develop::Mismatch;
-pub use solidcraft_kernel::api::record::develop::Panel;
-pub use solidcraft_kernel::api::record::develop::Relief;
-pub use solidcraft_kernel::api::record::develop::Rigid2;
-pub use solidcraft_kernel::api::record::develop::Rigid3;
-pub use solidcraft_kernel::api::record::develop::Rip;
-pub use solidcraft_kernel::api::record::develop::Sheet;
-pub use solidcraft_kernel::api::record::develop::Surface;
-pub use solidcraft_kernel::api::record::develop::Tail;
-pub use solidcraft_kernel::api::record::develop::Trim;
-pub use solidcraft_kernel::api::record::develop::Zone;
-pub use solidcraft_kernel::api::record::develop::ZoneEnds;
+pub use solidcraft_kernel::api::crate::data::Anchor;
+pub use solidcraft_kernel::api::crate::data::Bead;
+pub use solidcraft_kernel::api::crate::data::BeadFace;
+pub use solidcraft_kernel::api::crate::data::BeadForm;
+pub use solidcraft_kernel::api::crate::data::BeadOutline;
+pub use solidcraft_kernel::api::crate::data::BeadPart;
+pub use solidcraft_kernel::api::crate::data::BeadSection;
+pub use solidcraft_kernel::api::crate::data::Bend;
+pub use solidcraft_kernel::api::crate::data::Corner;
+pub use solidcraft_kernel::api::crate::data::CornerRelief;
+pub use solidcraft_kernel::api::crate::data::Cut;
+pub use solidcraft_kernel::api::crate::data::Datum;
+pub use solidcraft_kernel::api::crate::data::Development;
+pub use solidcraft_kernel::api::crate::data::EdgeFrom;
+pub use solidcraft_kernel::api::crate::data::FlatPanel;
+pub use solidcraft_kernel::api::crate::data::FormEdge;
+pub use solidcraft_kernel::api::crate::data::FormFace;
+pub use solidcraft_kernel::api::crate::data::FormSurface;
+pub use solidcraft_kernel::api::crate::data::HoleMass;
+pub use solidcraft_kernel::api::crate::data::HolePanel;
+pub use solidcraft_kernel::api::crate::data::Joint;
+pub use solidcraft_kernel::api::crate::data::JointKind;
+pub use solidcraft_kernel::api::crate::data::Lap;
+pub use solidcraft_kernel::api::crate::data::Mismatch;
+pub use solidcraft_kernel::api::crate::data::Panel;
+pub use solidcraft_kernel::api::crate::data::Relief;
+pub use solidcraft_kernel::api::crate::data::Rigid2;
+pub use solidcraft_kernel::api::crate::data::Rigid3;
+pub use solidcraft_kernel::api::crate::data::Rip;
+pub use solidcraft_kernel::api::crate::data::Sheet;
+pub use solidcraft_kernel::api::crate::data::Surface;
+pub use solidcraft_kernel::api::crate::data::Tail;
+pub use solidcraft_kernel::api::crate::data::Trim;
+pub use solidcraft_kernel::api::crate::data::Zone;
+pub use solidcraft_kernel::api::crate::data::ZoneEnds;
 pub use solidcraft_kernel::query::Query;
 
 /// The maths of the record's motions, bends and laps (solidcore's), as methods.

@@ -7,7 +7,7 @@ use super::*;
 use crate::frame::{MemberRecord, Side, TrimEnd, TrimMemberRef, TrimTarget};
 use crate::frame_corners::EndCut;
 use kernel::Body;
-use solidcore_record::frame::{self as data, MemberData};
+use solidcraft_feature_frames::frame_data::{self as data, MemberData};
 use solidcraft_kernel::{MemberRefusal, TrimRefusal, TrimTarget as Target};
 
 /// The members a `FrameMember` feature lays out, before they are built.

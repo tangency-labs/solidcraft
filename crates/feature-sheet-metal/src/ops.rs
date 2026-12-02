@@ -1,5 +1,5 @@
 //! Sheet metal development: a sheet metal part's surfaces (the record's
-//! [`solidcore_record::develop::Sheet`]) laid out into its flat pattern ([`develop`]) and folded
+//! [`crate::data::Sheet`]) laid out into its flat pattern ([`develop`]) and folded
 //! back onto the part ([`fold`]), and the rigid motions and bend measures an application places
 //! panels with. Each call converts through `solidcore-convert`'s `develop` and runs the kernel's
 //! ([`crate::flat`]); nothing here computes.
@@ -19,7 +19,7 @@
 use crate::convert as cv;
 use crate::flat as k;
 use solidcore_convert::{record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3};
-use solidcore_record::develop::{
+use crate::data::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};

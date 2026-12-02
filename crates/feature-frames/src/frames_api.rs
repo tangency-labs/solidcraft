@@ -1,13 +1,13 @@
 //! Frames ([`Frames`]): frame-stock paths of lines and arcs (their pieces, traversal, section
 //! planes and bend clearance), straight members trimmed to planes and to each other, and gusset
 //! plates between two support faces. Their values are the record's
-//! (`solidcore_record::frame`); the refusals are mirrored here, so the application reads why
+//! (`crate::frame_data`); the refusals are mirrored here, so the application reads why
 //! without holding a kernel's types.
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, Side, SupportData, SupportFrames};
+use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, Side, SupportData, SupportFrames};
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// Why a frame-stock path or its section can't be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,11 +1,11 @@
 //! Round-tube copes ([`TubeCopes`]): a tube's straight end cut to fit the outside cylinders of
 //! mating tubes, and the cut unwrapped as a 1:1 template. The values are the record's
-//! (`solidcore_record::tube_cope`); the refusals are the kernel's, as data.
+//! (`crate::tube_cope_data`); the refusals are the kernel's, as data.
 
 use cad_values::{Plane, Vec3};
-use solidcore_record::tube_cope::{Box3, Cope, Fit, Mate, Template, Terminal};
+use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// Why a mate cannot cope a tube's end.
 #[derive(Clone, Copy, Debug, PartialEq)]

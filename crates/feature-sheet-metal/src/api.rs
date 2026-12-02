@@ -1,13 +1,13 @@
 //! Sheet development ([`Develop`]): a sheet metal part's surfaces laid out flat and folded back,
 //! the motions and bend measures panels are placed with, beads, contour flanges and the cubic
 //! pieces a curve is carried into the flat by. Sheets, developments, motions and beads are the
-//! record's (`solidcore_record::develop`); a fold, a bend in space and a smooth piece of a curve
+//! record's (`crate::data`); a fold, a bend in space and a smooth piece of a curve
 //! are the kernel's own forms ([`Develop::Fold`], [`Develop::Bent`], [`Develop::Smooth`]), held
 //! by the router; the refusals are mirrored here.
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::Curve;
-use solidcore_record::develop::{
+use crate::data::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 

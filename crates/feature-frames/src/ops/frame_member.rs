@@ -7,7 +7,7 @@ use crate::sweep_member as km;
 use solidcore_convert as convert;
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 
-pub use solidcore_record::frame::{PieceData, Segment};
+pub use crate::frame_data::{PieceData, Segment};
 
 use solidcore_ops::Error;
 use solidcore_ops::session::{Answer, run};

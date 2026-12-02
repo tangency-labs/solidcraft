@@ -2,13 +2,13 @@
 //! before the interface existed, its refusal's words kept whole.
 
 use solidcore_record::brep::Brep;
-use solidcore_record::hole_stacks::{Options, Stacks};
+use crate::hole_stacks_data::{Options, Stacks};
 use solidcraft_kernel_api::hole_stacks::{HoleStacks, HoleStacksRefused};
 
-use super::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 impl HoleStacks for Solidcore {
     fn hole_stacks(&self, records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksRefused> {
-        solidcraft_feature_holes::ops::hole_stacks::hole_stacks(records, o).map_err(|e| HoleStacksRefused(e.to_string()))
+        crate::ops::hole_stacks::hole_stacks(records, o).map_err(|e| HoleStacksRefused(e.to_string()))
     }
 }

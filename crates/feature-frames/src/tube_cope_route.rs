@@ -6,17 +6,14 @@ use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::tube_cope::TubeCopes;
 
-pub use solidcore_record::tube_cope::{Box3, Cope, Fit, Mate, Template, Terminal};
+pub use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
 pub use solidcraft_kernel_api::tube_cope::{CopeFailed, CopeRefusal as Refusal, TemplateRefusal};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 /// The kernel that runs copes.
 fn kernel() -> Solidcore {
-    match which(OpKind::TubeCope) {
-        Which::Solidcore => Solidcore,
-    }
+    Solidcore
 }
 
 /// The smallest joint sine a cope takes: the kernel's. This build holds solidcore only.
@@ -89,7 +86,7 @@ pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_feature_frames::ops::tube_cope as ops;
+    use crate::ops::tube_cope as ops;
 
     #[test]
     fn routed_copes_are_solidcores() {

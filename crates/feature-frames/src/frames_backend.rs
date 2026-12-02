@@ -1,15 +1,15 @@
 //! solidcore's frame geometry ([`Frames`]): each the solidcore-ops call this crate's callers made
 //! before the interface existed. A piece, member or support crosses the interface as its data
-//! (`solidcore_record::frame`) and is rebuilt into ops' handle from it field for field
+//! (`crate::frame_data`) and is rebuilt into ops' handle from it field for field
 //! (`from_data`), so every call is the one made before. Refusals keep the kernel's words whole.
 
 use solidcore_ops::Error;
-use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
+use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_frames::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
+use crate::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
 use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 
-use super::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 use crate::KernelError;
 
 /// A stock path's refusal, its kind and the kernel's words.

@@ -3,9 +3,9 @@
 
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
-use solidcraft_feature_mesh_fit::ops::mesh;
+use crate::ops::mesh;
 
-use super::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 impl Meshes for Solidcore {
     const FACE_ORDER_VERSION: u32 = mesh::FACE_ORDER_VERSION;

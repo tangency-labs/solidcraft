@@ -1,13 +1,13 @@
 //! solidcore's cell grids ([`CellGrid`]): each the solidcore-ops call this crate made before the
 //! interface existed, its refusal's words kept whole.
 
-use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 use solidcore_record::{Loop2, Region2};
-use solidcraft_feature_cell_grid::ops::cell_grid as ops;
+use crate::ops::cell_grid as ops;
 use solidcraft_kernel_api::{CellGrid, CellGridLimits};
 
-use super::Solidcore;
-use crate::{KernelError, Result};
+use solidcraft_kernel::backend::Solidcore;
+use solidcraft_kernel::{KernelError, Result};
 
 /// solidcore's refusal, its words as the kernel states them.
 fn refused(e: ops::CellGridError) -> KernelError {

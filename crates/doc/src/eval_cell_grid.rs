@@ -4,7 +4,7 @@
 //! set of target bodies they meet, so a cell joins only the bodies it touches.
 
 use super::*;
-use solidcore_record::cell_grid::CellGridSpec;
+use solidcraft_feature_cell_grid::data::CellGridSpec;
 
 /// The most cells one grid cuts. The cut still takes time that grows faster than the cell count
 /// (release, i7-8809G, square cells through a 3 mm plate: 256 cells 6 s, 506 cells 22 s, 992 cells
@@ -174,7 +174,7 @@ pub(crate) fn tools(
                 Some(e) => val(vals, e, Kind::Length),
                 None => Err(DocError::Invalid(format!("a sketched cell needs `{what}`"))),
             };
-            let cell = solidcore_record::cell_grid::SketchCell {
+            let cell = solidcraft_feature_cell_grid::data::SketchCell {
                 profile: cell_profile(
                     st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("cell sketch {id} (it must come earlier in the timeline)")))?,
                 )?,

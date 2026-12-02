@@ -31,6 +31,8 @@ pub use profile::Region2Geom;
 pub use profile::Seg2Geom;
 pub use profile::Similarity2;
 pub use profile::bezier;
+pub use profile::binom;
+pub use profile::coordinates;
 pub use profile::regions_apart;
 pub use rigid::{Rigid2, Rigid3};
 pub use unit_vec3::UnitVec3;

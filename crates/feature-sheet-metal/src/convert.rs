@@ -4,7 +4,7 @@
 //! values; `solidcore-ops`' `develop` converts here on the way in and out.
 
 use crate::flat as k;
-use solidcore_record::develop as r;
+use crate::data as r;
 
 use solidcore_convert::{record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3};
 

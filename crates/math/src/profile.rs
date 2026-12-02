@@ -105,7 +105,7 @@ fn require(condition: bool, message: &'static str) -> Result<(), &'static str> {
 
 /// Every value finite and at most `max_abs` in size: [`Seg2Geom::check`]'s rule for coordinates, which
 /// `section` applies to its planes and contacts too.
-pub(crate) fn coordinates(values: impl IntoIterator<Item = f64>, max_abs: f64) -> Result<(), &'static str> {
+pub fn coordinates(values: impl IntoIterator<Item = f64>, max_abs: f64) -> Result<(), &'static str> {
     require(values.into_iter().all(|v| v.is_finite() && v.abs() <= max_abs), "non-finite or excessive coordinate")
 }
 
@@ -136,7 +136,7 @@ fn casteljau(c: &[Vec2], t: f64) -> (Vec2, Vec<Vec2>, Vec<Vec2>) {
 
 /// Binomial coefficient `C(n, k)` for the small orders the derivative rules need (0 when
 /// `k > n`).
-pub(crate) fn binom(n: usize, k: usize) -> f64 {
+pub fn binom(n: usize, k: usize) -> f64 {
     if k > n {
         return 0.0;
     }
