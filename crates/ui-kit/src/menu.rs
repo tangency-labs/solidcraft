@@ -7,8 +7,11 @@ use serde_json::Value;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+#[path = "menu_grid.rs"]
+mod grid;
 #[path = "menu_popup.rs"]
 mod popup;
+pub use grid::GridPin;
 pub use popup::{MenuAnchor, MenuOutput, place};
 
 /// The picture on an [`Item`]: a name in the kit's icon set, or a host's own picture. An item
@@ -480,6 +483,21 @@ impl Menu {
         pos2(x, y)
     }
 
+    /// A group heading's text as every presentation of a menu writes it: translated, in
+    /// capitals, tracked.
+    pub(super) fn heading_galley(painter: &egui::Painter, label: &str) -> Arc<egui::Galley> {
+        let t = Tokens::get();
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            solidcraft_ui_text::tr_label(label).to_uppercase(),
+            crate::type_face::semibold(t.font_small),
+            t.form_dim,
+        );
+        for section in &mut job.sections {
+            section.format.extra_letter_spacing = t.font_small * t.font_section_tracking;
+        }
+        painter.layout_job(job)
+    }
+
     pub fn frame() -> egui::Frame {
         super::Container::menu_frame()
     }
@@ -510,15 +528,7 @@ impl Menu {
     pub fn heading(ui: &mut Ui, label: &str) {
         let t = Tokens::get();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_24), Sense::hover());
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            solidcraft_ui_text::tr_label(label).to_uppercase(),
-            crate::type_face::semibold(t.font_small),
-            t.form_dim,
-        );
-        for section in &mut job.sections {
-            section.format.extra_letter_spacing = t.font_small * t.font_section_tracking;
-        }
-        let galley = ui.painter().layout_job(job);
+        let galley = Self::heading_galley(ui.painter(), label);
         ui.painter().galley(pos2(r.left() + t.space_8, r.center().y - galley.size().y / 2.0), galley, t.form_dim);
     }
 

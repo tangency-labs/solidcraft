@@ -302,7 +302,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         });
                         let response = setting::legacy_surface_toolbar(app, ui).backing_on_hover_text(tr!(app, "prefs.legacy_surface_toolbar_hint"));
                         crate::scenario::publish_target("prefs:legacy_surface_toolbar", response.rect);
-
+                        // The ribbon's drop-downs as rows or as large icons (#4739, #25167).
+                        ui_kit::row(ui, tr!(app, "prefs.menus"), |ui| {
+                            let mut selected = usize::from(app.preferences.ribbon_icon_grid);
+                            if ui_kit::segmented(
+                                ui,
+                                &mut selected,
+                                &[tr!(app, "prefs.menu_list"), tr!(app, "prefs.menu_grid")],
+                                ui_kit::Segments { intrinsic: true, ..Default::default() },
+                            ) {
+                                app.preferences.ribbon_icon_grid = selected == 1;
+                            }
+                        });
                         let response = setting::construct_menu_groups(app, ui);
                         crate::scenario::publish_target("prefs:construct_menu_groups", response.rect);
                         ui_kit::row(ui, tr!(app, "prefs.toast_place"), |ui| {

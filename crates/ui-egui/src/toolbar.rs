@@ -2325,10 +2325,14 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 if let Some(revealed) = reveal.as_ref().filter(|revealed| revealed.preview) {
                     ui_kit::Menu::reveal(ui.ctx(), popup_id, &items, revealed.id);
                 }
-                let output = if open {
-                    ui_kit::Menu::popup(ui.ctx(), popup_id, ui_kit::MenuAnchor::Rect(lr), &items, opened)
-                } else {
-                    ui_kit::Menu::preview(ui.ctx(), popup_id, ui_kit::MenuAnchor::Rect(lr), &items)
+                // Large icons (#4739, #25167): the same items in a grid, with the same output.
+                let grid = app.preferences.ribbon_icon_grid && *panel != "SELECT";
+                let anchor = ui_kit::MenuAnchor::Rect(lr);
+                let output = match (open, grid) {
+                    (true, false) => ui_kit::Menu::popup(ui.ctx(), popup_id, anchor, &items, opened),
+                    (false, false) => ui_kit::Menu::preview(ui.ctx(), popup_id, anchor, &items),
+                    (true, true) => ui_kit::Menu::grid_popup(ui.ctx(), popup_id, anchor, &items, opened, &GRID_PIN),
+                    (false, true) => ui_kit::Menu::grid_preview(ui.ctx(), popup_id, anchor, &items, &GRID_PIN),
                 };
                 if let Some(rect) = output.rect {
                     popup_rect = Some(rect);
@@ -2342,7 +2346,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 if !sketch_create {
                     placed.retain(|(id, _)| crate::toolbar_custom::movable_in_menu(&tab, panel, id));
                     if let Some(layer) = output.rows.first().map(|(_, response)| response.layer_id)
-                        && let Some((id, before)) = menu_drop(ui, &placed, &|id| crate::toolbar_custom::group_index(&tab, panel, id), layer)
+                        && let Some((id, before)) = menu_drop(ui, &placed, grid, &|id| crate::toolbar_custom::group_index(&tab, panel, id), layer)
                     {
                         menu_move = Some((*panel, id, before));
                     }
@@ -2692,9 +2696,16 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     }
 }
 
+/// The corner pin of a large-icon drop-down's icon stands for these context actions.
+const GRID_PIN: ui_kit::GridPin<'static> = ui_kit::GridPin { pin: "ui.toolbarPin", unpin: "ui.toolbarRemove", handle: "dropdown_pin:" };
+
+/// A command of this drop-down dragged over it (#5080): a marker shows where it would go, before
+/// or after the command under the pointer (the nearer side: across in the large-icon grid, up or
+/// down in the list), and on release it goes there.
 fn menu_drop(
     ui: &egui::Ui,
     placed: &[(&'static str, Rect)],
+    grid: bool,
     group_of: &dyn Fn(&str) -> usize,
     layer: egui::LayerId,
 ) -> Option<(&'static str, Option<&'static str>)> {
@@ -2702,7 +2713,7 @@ fn menu_drop(
     let dragged = placed.iter().map(|(id, _)| *id).find(|id| *id == payload.id)?;
     let pointer = ui.ctx().pointer_latest_pos()?;
     let (at, &(target, rect)) = placed.iter().enumerate().find(|(_, (_, r))| r.is_positive() && r.contains(pointer))?;
-    let mut after = pointer.y > rect.center().y;
+    let mut after = if grid { pointer.x > rect.center().x } else { pointer.y > rect.center().y };
     let mut at = at;
     let mut rect = rect;
     // A command stays within its group: over another group's command, the marker shows at its
@@ -2718,9 +2729,14 @@ fn menu_drop(
     let t = Tokens::get();
     let painter = ui.ctx().layer_painter(layer);
     let stroke = Stroke::new(2.0, t.accent);
-    let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
-    painter.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], stroke);
-    crate::scenario::publish_handle("menu_drop_marker", pos2(rect.left(), rect.center().y));
+    if grid {
+        let x = if after { rect.right() - 1.0 } else { rect.left() + 1.0 };
+        painter.line_segment([pos2(x, rect.top() + 4.0), pos2(x, rect.bottom() - 4.0)], stroke);
+    } else {
+        let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+        painter.line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], stroke);
+    }
+    crate::scenario::publish_handle("menu_drop_marker", pos2(if grid { rect.center().x } else { rect.left() }, rect.center().y));
     if !ui.input(|i| i.pointer.any_released()) {
         return None;
     }
@@ -4895,7 +4911,11 @@ mod dropdown_tests {
             let before = order(&mut h);
             let at_box = crate::scenario::handle_at("dropdown:solid.box").unwrap();
             // The near side of Box: its left in the grid, its top in the list.
-            let to = at_box - vec2(0.0, (Tokens::get().control_height + Tokens::get().space_2) / 4.0);
+            let to = if grid {
+                at_box - vec2(ui_kit::Menu::GRID_CELL / 4.0, 0.0)
+            } else {
+                at_box - vec2(0.0, (Tokens::get().control_height + Tokens::get().space_2) / 4.0)
+            };
             let from = crate::scenario::handle_at("dropdown:solid.sphere").unwrap();
             h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 30, "hold_end": 10}));
             h.frames(4);
@@ -4926,9 +4946,14 @@ mod dropdown_tests {
                 h.frames(4);
                 h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
                 h.frames(4);
-                assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
-                h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
-                h.frames(4);
+                if grid {
+                    // The grid shows every mode under the Chamfer heading, as it shows families.
+                    assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "{id} is an icon of the grid");
+                } else {
+                    assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
+                    h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
+                    h.frames(4);
+                }
                 h.step(&json!({"click":{"handle":format!("dropdown:{id}")}})).unwrap();
                 let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
                     crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
@@ -4955,6 +4980,28 @@ mod dropdown_tests {
             let at = usable.iter().position(|item| item.id == "sketch_chamfer_family").expect("Chamfer is a usable row");
             h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
             h.frames(4);
+            if grid {
+                // In the grid each mode is an icon: Right steps through the enabled icons in order.
+                let enabled: Vec<_> = items
+                    .iter()
+                    .flat_map(|item| if item.children.is_empty() { vec![item] } else { item.children.iter().collect() })
+                    .filter(|item| item.enabled && !item.is_sep() && !item.is_heading())
+                    .collect();
+                let at = enabled.iter().position(|item| item.id == SKETCH_CHAMFERS[0]).expect("the first mode is an icon");
+                for _ in 0..=at {
+                    h.step(&json!({"key":"ArrowRight"})).unwrap();
+                }
+                h.frames(2);
+                let hot: Vec<String> = crate::scenario::handles("dropdown_hot:").into_iter().map(|(id, _)| id).collect();
+                assert_eq!(hot, [format!("dropdown_hot:{}", SKETCH_CHAMFERS[0])], "Right reaches the first mode");
+                h.step(&json!({"key":"Enter"})).unwrap();
+                let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+                    crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
+                    _ => None,
+                });
+                assert_eq!(command, Some(SKETCH_CHAMFERS[0]), "Enter starts the focused icon's mode");
+                continue;
+            }
             h.step(&json!({"key":"Home"})).unwrap();
             for _ in 0..at {
                 h.step(&json!({"key":"ArrowDown"})).unwrap();
@@ -5196,31 +5243,147 @@ mod dropdown_tests {
         assert_eq!(group_heading_text("Edges"), "Edges", "written as named, not in capitals");
     }
 
-    /// With `ribbon_icon_grid` on, a panel's drop-down shows the same commands as its list, as
-    /// large icons in rows of at most five; arrow keys move across and down; a click starts the
-    /// command, and a drag pins it, as from the list (#4739).
+    /// With `ribbon_icon_grid` on, a panel's drop-down shows the same commands as its list as
+    /// large icons, at most three rows high; arrow keys move across and down; a click starts the
+    /// command and closes the drop-down (#4739, #25167).
     #[test]
-    fn the_legacy_grid_preference_uses_the_shared_command_list() {
+    fn the_icon_grid_shows_the_lists_commands_and_acts_like_it() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":1000}));
-        let mut previous = None;
-        for legacy in [false, true] {
-            h.app.preferences.ribbon_icon_grid = legacy;
+        let open = |h: &mut crate::scenario::Harness| {
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+            h.frames(6);
+            let menu = crate::scenario::rect_of("toolbar_dropdown").expect("the drop-down is open");
+            (menu, crate::scenario::handles("dropdown:"))
+        };
+        let (_, list) = open(&mut h);
+        let ys = list.iter().map(|(_, at)| at.y.round() as i32).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ys.len(), list.len(), "the list keeps one command per row");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(!h.app.preferences.ribbon_icon_grid, "the list stays the default");
+        h.call("ui.prefs", json!({"ribbon_icon_grid": true}));
+        assert!(h.app.preferences.ribbon_icon_grid);
+        let (menu, grid) = open(&mut h);
+        let ids = |rows: &[(String, egui::Pos2)]| {
+            let mut ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&grid), ids(&list), "the grid shows the list's commands");
+        assert!(grid.len() > ui_kit::Menu::GRID_COLUMNS * ui_kit::Menu::GRID_ROWS, "MODEL CREATE is a big menu: {grid:?}");
+        for (id, at) in &grid {
+            assert!(menu.contains(*at), "{id} at {at:?} is outside the drop-down {menu:?}");
+        }
+        let ys: std::collections::BTreeSet<i32> = grid.iter().map(|(_, at)| at.y.round() as i32).collect();
+        assert!(ys.len() <= ui_kit::Menu::GRID_ROWS, "at most {} rows, growing to the right: {ys:?}", ui_kit::Menu::GRID_ROWS);
+
+        let hot = |h: &mut crate::scenario::Harness, key: &str| {
+            h.step(&json!({"key": key})).unwrap();
+            h.frames(3);
+            let hot = crate::scenario::handles("dropdown_hot:");
+            let [(_, at)] = hot.as_slice() else { panic!("one highlighted icon after {key}: {hot:?}") };
+            *at
+        };
+        let first = hot(&mut h, "ArrowRight");
+        let second = hot(&mut h, "ArrowRight");
+        assert!(second.x > first.x && (second.y - first.y).abs() < 1.0, "Right moves along the row: {first:?} → {second:?}");
+        let below = hot(&mut h, "ArrowDown");
+        assert!(below.y > second.y, "Down moves to the row below: {second:?} → {below:?}");
+
+        h.step(&json!({"click":{"handle":"dropdown:solid.box"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
+        assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "and starts the command");
+    }
+
+    /// Every command of every MODEL drop-down is an icon the grid shows whole, including a menu
+    /// opened near the window's right edge (Construct), whose groups stack or move left to fit.
+    #[test]
+    fn every_icon_of_a_grid_drop_down_is_shown() {
+        for width in [1600, 1000] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":width,"height":1000}));
+            h.app.preferences.ribbon_icon_grid = true;
+            h.frames(4);
+            let specs = solidcraft_engine::command_specs();
+            for panel in ["CREATE", "MODIFY", "CONSTRUCT"] {
+                let Some(handle) = [format!("panel:MODEL:{panel}"), format!("collapsed:MODEL:{panel}")]
+                    .into_iter()
+                    .find(|handle| crate::scenario::handle_at(handle).is_some())
+                else {
+                    continue;
+                };
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(6);
+                let (commands, _) = crate::workspace::layout("MODEL", panel, &specs).unwrap();
+                let shown = crate::scenario::handles("dropdown:");
+                let menu = crate::scenario::rect_of("toolbar_dropdown").expect("the drop-down is open");
+                assert_eq!(shown.len(), commands.len(), "{width}: MODEL {panel}: every command is an icon: {shown:?}");
+                for (id, at) in &shown {
+                    assert!(menu.contains(*at), "{width}: {id} at {at:?} is inside the drop-down {menu:?}");
+                }
+                h.step(&json!({"key":"Escape"})).unwrap();
+                h.frames(3);
+            }
+        }
+    }
+
+    /// A quick click on a grid icon's corner, where its pin appears after a rest, starts the
+    /// command instead of pinning it; after the rest the pin pins it and the drop-down stays open.
+    #[test]
+    fn the_grid_pin_takes_clicks_only_after_a_rest() {
+        let open = |h: &mut crate::scenario::Harness| {
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.app.preferences.ribbon_icon_grid = true;
             h.frames(4);
             h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
             h.frames(4);
-            let rows = crate::scenario::handles("dropdown:");
-            assert!(!rows.is_empty());
-            let ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-            if let Some(previous) = &previous {
-                assert_eq!(&ids, previous);
-            }
-            previous = Some(ids);
-            let ys = rows.iter().map(|(_, at)| at.y.round() as i32).collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(ys.len(), rows.len(), "each shared command occupies its own row");
-            h.step(&json!({"key":"Escape"})).unwrap();
+        };
+        let mut h = crate::scenario::Harness::new();
+        open(&mut h);
+        let corner = vec2(ui_kit::Menu::GRID_CELL / 2.0 - 7.0, -ui_kit::Menu::GRID_CELL / 2.0 + 7.0);
+        let at = crate::scenario::handle_at("dropdown:solid.box").unwrap() + corner;
+        h.step(&json!({"click":[at.x, at.y]})).unwrap();
+        h.frames(3);
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_none(), "not pinned");
+        assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "the command starts");
+
+        let mut h = crate::scenario::Harness::new();
+        open(&mut h);
+        h.step(&json!({"move":{"handle":"dropdown:solid.box"}})).unwrap();
+        h.frames((ui_kit::Menu::GRID_PIN_DELAY * 60.0) as usize + 5);
+        h.step(&json!({"click":{"handle":"dropdown_pin:solid.box"}})).unwrap();
+        h.frames(3);
+        assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_some(), "pinned from its corner");
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_some(), "the drop-down stays open");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "pinning does not run the command");
+    }
+
+    /// Sketch › Create in the grid shows every variant of each family (Line, Rectangle, …) as an
+    /// icon, where the list keeps its family submenus; a click starts the tool.
+    #[test]
+    fn sketch_create_in_the_grid_shows_every_variant() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        h.app.preferences.ribbon_icon_grid = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
+        h.frames(4);
+        let cells: Vec<String> = crate::scenario::handles("dropdown:").into_iter().map(|(id, _)| id).collect();
+        for id in ["sketch.line", "sketch.rectangle.center", "sketch.circle.three_point", "sketch.arc.tangent", "sketch.polygon.edge", "sketch.point"]
+        {
+            assert!(cells.iter().any(|c| *c == format!("dropdown:{id}")), "{id} is an icon of the grid: {cells:?}");
         }
+        h.step(&json!({"click":{"handle":"dropdown:sketch.rectangle.center"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.rectangle.center"), "and starts the tool");
     }
 
     /// A right-click on a drop-down's command, in the list and in the grid, opens its menu:
@@ -5254,10 +5417,16 @@ mod dropdown_tests {
                 h.frames(4);
                 h.step(&json!({"move":{"handle":"dropdown:solid.box"}})).unwrap();
                 h.frames(3);
-                h.step(&json!({"click":{"handle":"dropdown_more:solid.box"}})).unwrap();
-                h.frames(3);
-                let item = if pinned { "Pin to Toolbar" } else { "Remove from Toolbar" };
-                h.step(&json!({"widget": item})).unwrap_or_else(|e| panic!("{item}: {e}"));
+                if grid {
+                    // The grid has no ⋯: its corner pin takes a click after a rest.
+                    h.frames((ui_kit::Menu::GRID_PIN_DELAY * 60.0) as usize + 5);
+                    h.step(&json!({"click":{"handle":"dropdown_pin:solid.box"}})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":"dropdown_more:solid.box"}})).unwrap();
+                    h.frames(3);
+                    let item = if pinned { "Pin to Toolbar" } else { "Remove from Toolbar" };
+                    h.step(&json!({"widget": item})).unwrap_or_else(|e| panic!("{item}: {e}"));
+                }
                 h.frames(3);
                 h.step(&json!({"key":"Escape"})).unwrap();
                 assert_eq!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_some(), pinned, "grid {grid}");
@@ -5302,9 +5471,7 @@ mod dropdown_tests {
         h.frames(4);
         h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
         h.frames(4);
-        h.step(&json!({"move":{"handle":"dropdown:solid.loft"}})).unwrap();
-        h.frames(3);
-        h.step(&json!({"click":{"handle":"dropdown_more:solid.loft"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dropdown:solid.loft"},"button":"right"})).unwrap();
         h.frames(3);
         h.step(&json!({"widget":"Pin to Toolbar"})).unwrap();
         h.frames(3);
