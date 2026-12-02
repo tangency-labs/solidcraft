@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.53.0"
+version = "0.54.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -38,6 +38,8 @@ solidcraft-doc = { path = "crates/doc" }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io" }
+# FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
+solidcraft-cadmpeg = { path = "crates/cadmpeg" }
 solidcraft-exchange = { path = "crates/exchange" }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }

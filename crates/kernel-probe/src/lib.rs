@@ -285,7 +285,7 @@ impl HeldBody for ProbeBox {
         Some(Ok(std::sync::Arc::new(moved)))
     }
 
-    fn check(&self) -> Option<Result<Validity, BackendError>> {
+    fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<Validity, BackendError>> {
         Some(Ok(Validity::Valid))
     }
 

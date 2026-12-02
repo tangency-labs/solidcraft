@@ -3920,6 +3920,16 @@ fn add_copy_of_features(
     reply
 }
 
+fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
+    s.doc
+        .feature(reply["feature"].as_u64().unwrap_or(0))
+        .and_then(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116). Path
 /// occurrences stay one-shot beside the picked placement (main).
@@ -3955,6 +3965,15 @@ fn finish_pattern(
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
     if comps.is_empty() && paths.is_empty() {
+        let is_comp_pattern = bodies.is_empty()
+            && !features.is_empty()
+            && s.doc.classify_pattern_features(&features, s.doc.marker).map_err(|e| bad("pattern", e.to_string()))?;
+        if join && is_comp_pattern {
+            return Err(bad("pattern", "`join` joins bodies: a pattern of components places occurrences, which are not joined"));
+        }
+        if body_name_template.is_some() && is_comp_pattern {
+            return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
+        }
         let copied = bodies.clone();
         let sources = features.clone();
         let kind = FeatureKind::Pattern {
@@ -3980,6 +3999,9 @@ fn finish_pattern(
         // and they keep no look, as before. (Appearance copy from main.)
         if !copied.is_empty() && (!join || copied.len() == 1) {
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
+        }
+        if is_comp_pattern {
+            reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         }
         if let Some(note) = warning {
             append_reply_warning(&mut reply, &note);
@@ -4022,15 +4044,7 @@ fn finish_pattern(
                 join: false,
             },
         )?;
-        let made = s
-            .doc
-            .feature(reply["feature"].as_u64().unwrap_or(0))
-            .and_then(|f| match &f.kind {
-                FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        reply["occurrences"] = json!(made);
+        reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         return Ok(reply);
     }
     // A placement picked by its path is placed again beside itself, in the component holding it,
