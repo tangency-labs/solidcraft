@@ -83,6 +83,7 @@ fn plate() -> crate::Document {
         height: "3 mm".into(),
         operation: crate::Operation::NewBody,
         centred: false,
+        turn: None,
     };
     doc.add_feature(plate, Some("Plate")).unwrap();
     doc
