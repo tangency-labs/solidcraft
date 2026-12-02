@@ -57,8 +57,6 @@ pub fn adopt(k: &Kernel, b: &mut Brep, faces: &[(usize, &BlendDefinition)]) -> R
     Ok(())
 }
 
-impl crate::session::Answer for f64 {}
-
 /// The bound a record stores for an offset face whose definition is `definition` and whose net
 /// (its NURBS form, the face's `nurbs`) is `net`: the distance the record's reader proves on these
 /// very numbers (`offset_record_bound`), so a record moved outside the kernel, its numbers moved
