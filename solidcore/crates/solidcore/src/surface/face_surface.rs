@@ -634,7 +634,7 @@ fn turn_pieces(nurbs: &Record, v: [f64; 2]) -> Option<Vec<(Record, [[f64; 2]; 2]
         // the knots from the last `degree` of `t0` to the first `degree` of `t1`, one more
         // of each at the ends; the rows from the one at `t0` to the one at `t1`
         let inner = u_knots.get(i0 + n0 - degree..i1 + degree)?;
-        let mut knots = Vec::with_capacity(inner.len() + 2);
+        let mut knots = Vec::new();
         knots.push(t0);
         knots.extend_from_slice(inner);
         knots.push(t1);
@@ -680,7 +680,7 @@ pub fn wound_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Result<
     let Some(pieces) = turn_pieces(nurbs, domain[1]) else {
         return Ok(None);
     };
-    let mut nets = Vec::with_capacity(pieces.len());
+    let mut nets = Vec::new();
     for (piece, piece_domain) in &pieces {
         nets.push(spline(k, piece, *piece_domain)?.0);
     }
