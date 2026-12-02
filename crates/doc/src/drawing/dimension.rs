@@ -1461,11 +1461,9 @@ impl<'a> Lookup<'a> {
         if let Some((_, along)) = found.pieces.first().and_then(|(_, line)| as_line(line)) {
             let mut points: Vec<Vec3> = found.pieces.iter().flat_map(|(_, line)| line.iter().copied()).collect();
             points.sort_by(|p, q| p.dot(along).total_cmp(&q.dot(along)));
-            return match straight(&points) {
-                Some(ends) => Ok((ends, found.exact)),
-                None if found.whole => Err(not_straight()),
-                None => Err(Status::Ambiguous(edge_candidates(&edge.body, &found))),
-            };
+            if let Some(ends) = straight(&points) {
+                return Ok((ends, found.exact));
+            }
         }
         match self.edge_on(&found, basis) {
             Some(ends) => Ok((ends, found.exact)),
