@@ -126,11 +126,6 @@ pub trait Queries: Backend {
     /// within the face's parameter box.
     fn face_surface_closest(&self, surface: &Self::FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused>;
 
-    /// Whether face `face` of `record` has a NURBS form that turns its normal against the face's own
-    /// (so a shell's side is read `forward != turns`). `Some(false)` without a form; `None`
-    /// where the form does not evaluate or the face is not the record's.
-    fn face_form_turns(&self, record: &Brep, face: usize) -> Option<bool>;
-
     /// How far face `face` of `body` rises along `axis` (a unit vector) above the plane through
     /// `foot` normal to `axis`, inside the cylinder of `radius` about the line through `foot`
     /// along `axis`. `face_normal` is the face's outward unit normal at `foot`; `tolerance` is
