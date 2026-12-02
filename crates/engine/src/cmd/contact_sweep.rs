@@ -144,6 +144,111 @@ pub(super) struct ContactGeometry {
     step: f64,
 }
 
+/// The bodies under the occurrences whose placement path `keep` accepts, each with its
+/// tessellation (made once per body content through the session's mesh cache), its offset in
+/// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
+/// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
+fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64) -> Result<Vec<CachedBody>> {
+    let state = s.model.state();
+    let doc = s.doc.active_assembly();
+    let mut bodies = Vec::new();
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64)> = HashMap::new();
+    let mut stack = vec![(0, Vec::<u64>::new())];
+    let mut count = 0;
+    while let Some((component, path)) = stack.pop() {
+        count += 1;
+        if count > MAX_PLACEMENTS || path.len() > 64 {
+            return Err(limit("assembly exceeds contact sweep placement budget"));
+        }
+        for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
+            let mut child = path.clone();
+            child.push(occurrence.id);
+            stack.push((occurrence.component, child));
+            if stack.len() > MAX_PLACEMENTS {
+                return Err(limit("assembly exceeds contact sweep placement budget"));
+            }
+        }
+        if !keep(&path) {
+            continue;
+        }
+        for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
+            if body.body.is_mesh() {
+                return Err(limit("contact sweep does not support mesh bodies; disable their contact set to move them"));
+            }
+            if bodies.len() >= MAX_BODIES {
+                return Err(limit("too many bodies for a contact sweep"));
+            }
+            let (mesh, chord) = if let Some(cached) = meshes.get(&body.name) {
+                cached.clone()
+            } else {
+                let key = body.geometry_key();
+                let known = key.and_then(|k| s.contact_meshes.lock().ok().and_then(|c| c.0.get(&k).cloned()));
+                let made = match known {
+                    Some(made) => made,
+                    None => {
+                        let made = contact_mesh(body)?;
+                        if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
+                            if cache.0.len() >= MAX_CACHED_MESHES {
+                                cache.0.clear();
+                            }
+                            cache.0.insert(k, made.clone());
+                        }
+                        made
+                    }
+                };
+                *step = step.min(made.thickness * 0.25);
+                meshes.insert(body.name.clone(), (made.mesh.clone(), made.chord));
+                (made.mesh, made.chord)
+            };
+            bodies.push(CachedBody {
+                path: path.clone(),
+                offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
+                body: body.body.clone(),
+                exact_box: body.body.exact_bounds()?,
+                mesh,
+                size: body.body.size(),
+                chord,
+            });
+        }
+    }
+    Ok(bodies)
+}
+
+/// One body a route check measures its route's tube against: the body's tessellation in its own
+/// coordinates (with its chord tolerance), its offset in its component, the occurrence path
+/// placing it, and that occurrence's name.
+pub(super) struct AgainstBody {
+    pub(super) name: String,
+    pub(super) mesh: Arc<Mesh>,
+    pub(super) chord: f64,
+    pub(super) path: Vec<u64>,
+    pub(super) offset: Mat,
+}
+
+/// The bodies under `occurrences` (each with everything below it), for a check that measures
+/// against chosen parts without contact sets: `route.check` measures its tube against these.
+pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
+    let mut step = f64::INFINITY;
+    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step)?;
+    let name = |path: &[u64]| {
+        path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
+    };
+    Ok(bodies.into_iter().map(|b| AgainstBody { name: name(&b.path), mesh: b.mesh, chord: b.chord, path: b.path, offset: b.offset }).collect())
+}
+
+/// Where a body stands in the world of `doc`: the occurrences of its path, one after the other,
+/// then the body's offset.
+pub(super) fn path_frame(doc: &Document, path: &[u64], offset: &Mat) -> Result<Mat> {
+    let mut frame = IDENTITY;
+    for (k, id) in path.iter().enumerate() {
+        let occurrence = doc.occurrences.iter().find(|o| o.id == *id).ok_or_else(|| limit("contact occurrence disappeared"))?;
+        // Where the world shows it: inside a flexible occurrence of a linked subassembly,
+        // where that occurrence has its own copy.
+        frame = mat_mul(&frame, &doc.posed_local(path.get(..=k).unwrap_or_default(), occurrence));
+    }
+    Ok(mat_mul(&frame, offset))
+}
+
 impl ContactGeometry {
     pub(super) fn new(s: &Session) -> Result<Self> {
         let assembly = &s.doc.assembly;
@@ -158,71 +263,12 @@ impl ContactGeometry {
     /// The geometry of the bodies under `sets` (occurrence ids), paired as contact sets pair
     /// them: bodies under different members of one set.
     pub(super) fn of_sets(s: &Session, sets: &[Vec<u64>]) -> Result<Self> {
-        let mut out = Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY };
         if sets.is_empty() {
-            return Ok(out);
+            return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
-        let state = s.model.state();
-        let doc = s.doc.active_assembly();
-        let mut meshes: HashMap<String, (Arc<Mesh>, f64)> = HashMap::new();
-        let mut stack = vec![(0, Vec::<u64>::new())];
-        let mut count = 0;
-        while let Some((component, path)) = stack.pop() {
-            count += 1;
-            if count > MAX_PLACEMENTS || path.len() > 64 {
-                return Err(limit("assembly exceeds contact sweep placement budget"));
-            }
-            for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
-                let mut child = path.clone();
-                child.push(occurrence.id);
-                stack.push((occurrence.component, child));
-                if stack.len() > MAX_PLACEMENTS {
-                    return Err(limit("assembly exceeds contact sweep placement budget"));
-                }
-            }
-            if !sets.iter().any(|set| path.iter().any(|id| set.contains(id))) {
-                continue;
-            }
-            for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
-                if body.body.is_mesh() {
-                    return Err(limit("contact sweep does not support mesh bodies; disable their contact set to move them"));
-                }
-                if out.bodies.len() >= MAX_BODIES {
-                    return Err(limit("too many bodies for a contact sweep"));
-                }
-                let (mesh, chord) = if let Some(cached) = meshes.get(&body.name) {
-                    cached.clone()
-                } else {
-                    let key = body.geometry_key();
-                    let known = key.and_then(|k| s.contact_meshes.lock().ok().and_then(|c| c.0.get(&k).cloned()));
-                    let made = match known {
-                        Some(made) => made,
-                        None => {
-                            let made = contact_mesh(body)?;
-                            if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
-                                if cache.0.len() >= MAX_CACHED_MESHES {
-                                    cache.0.clear();
-                                }
-                                cache.0.insert(k, made.clone());
-                            }
-                            made
-                        }
-                    };
-                    out.step = out.step.min(made.thickness * 0.25);
-                    meshes.insert(body.name.clone(), (made.mesh.clone(), made.chord));
-                    (made.mesh, made.chord)
-                };
-                out.bodies.push(CachedBody {
-                    path: path.clone(),
-                    offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
-                    body: body.body.clone(),
-                    exact_box: body.body.exact_bounds()?,
-                    mesh,
-                    size: body.body.size(),
-                    chord,
-                });
-            }
-        }
+        let mut step = f64::INFINITY;
+        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step)?;
+        let mut out = Self { bodies, pairs: Vec::new(), step };
         let mut pairs = BTreeSet::new();
         for set in sets {
             let tagged: Vec<(usize, u64)> =
@@ -298,17 +344,10 @@ impl ContactGeometry {
         Self::frame_in(body, &s.doc)
     }
 
-    /// Where `body` stands in the world of `doc`: the occurrences of its path, one after the other,
-    /// then the body's offset. It takes a design and not the session because `travel` compares two.
+    /// Where `body` stands in the world of `doc`: [`path_frame`] of its path and offset. It
+    /// takes a design and not the session because `travel` compares two.
     fn frame_in(body: &CachedBody, doc: &Document) -> Result<Mat> {
-        let mut frame = IDENTITY;
-        for (k, id) in body.path.iter().enumerate() {
-            let occurrence = doc.occurrences.iter().find(|o| o.id == *id).ok_or_else(|| limit("contact occurrence disappeared"))?;
-            // Where the world shows it: inside a flexible occurrence of a linked subassembly,
-            // where that occurrence has its own copy.
-            frame = mat_mul(&frame, &doc.posed_local(body.path.get(..=k).unwrap_or_default(), occurrence));
-        }
-        Ok(mat_mul(&frame, &body.offset))
+        path_frame(doc, &body.path, &body.offset)
     }
 
     fn bounds(&self, s: &Session) -> Result<Aabb3> {

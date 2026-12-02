@@ -1,7 +1,8 @@
 //! Contracts and reply types for Route Check in `cmd/route_check.rs` (part of #24253). A route is
 //! the ordered anchors a cable, hose or wire runs between; the check reports what the motion asks
-//! of it: the length the route needs at every pose, and the turn at each anchor the route bends
-//! through.
+//! of it: the length the route needs at every pose, the turn at each anchor the route bends
+//! through, the slack loop a fixed cut length leaves, and the tube around the route's clearance
+//! to chosen parts.
 //!
 //! The anchors and the motion read as Motion Trace's point and motion, and whether an occurrence,
 //! study or joint exists stays the handler's to check, as `motion_trace.rs` explains.
@@ -10,9 +11,11 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::motion::PartRef;
 use super::motion::require;
 use super::motion_play::{ContactStop, LoopStop};
 use super::motion_trace::{TraceMotionParams, occurrence_schema, point_schema, some_occurrence, some_point};
+use super::types::present;
 
 /// The most anchors a route lists, as `cmd/route_check.rs` checks.
 pub const MAX_ANCHORS: usize = 64;
@@ -48,6 +51,24 @@ pub struct RouteCheckParams {
     /// The smallest bend radius every anchor without its own allows, in mm (above 0).
     #[serde(default)]
     pub radius: Option<f64>,
+    /// The cable's outside diameter, in mm (above 0). With it, the tube around the route is
+    /// checked against the parts `against` lists. The parts the route's anchors sit on usually
+    /// stay out of that list: the cable passes through their glands.
+    #[serde(default)]
+    pub od: Option<f64>,
+    /// With `od`: the parts the tube is checked against, each with everything below it. Give it
+    /// with `od`, or leave both out.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<PartRef>")]
+    pub against: Option<Vec<PartRef>>,
+    /// The length the cable is cut to, in mm (above 0). With it, the spare length at every pose
+    /// is reported, and the deepest slack loop a span forms with it.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
+    /// With `od`: seconds the clearance check runs for, at most a day. Past them it stops with
+    /// what it found, and the reply says where. Default: a work budget.
+    #[serde(default)]
+    pub budget_s: Option<f64>,
     #[serde(flatten)]
     pub motion: TraceMotionParams,
 }
@@ -64,9 +85,9 @@ pub struct RouteLength {
     pub swing_mm: f64,
 }
 
-/// The pose where the route is longest.
+/// A pose of the motion, by its sample, with the route's length there.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct RouteWorst {
+pub struct RoutePose {
     /// The sample, 0 first.
     pub sample: usize,
     /// The route's length there, in mm.
@@ -78,7 +99,8 @@ pub struct RouteWorst {
 pub struct RouteTurn {
     /// The anchor, by its place in `anchors` (0 first).
     pub anchor: usize,
-    /// The largest turn the route makes at the anchor over the motion, in degrees.
+    /// The largest turn the route makes at the anchor over the motion, in degrees: the change of
+    /// travel direction, 0 for a route that runs straight through, 180 for one that folds back.
     pub max_deg: f64,
     /// The sample where that largest turn is.
     pub at_sample: usize,
@@ -93,6 +115,36 @@ pub struct RouteTurn {
     pub bulge_mm: Option<f64>,
 }
 
+/// The deepest slack loop the spare length of a `cut_length` cable can form.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteSlackLoop {
+    /// The span the loop is deepest on: the anchors `span` and `span` + 1.
+    pub span: usize,
+    /// The pose the loop is deepest at.
+    pub at_sample: usize,
+    /// How far the loop reaches from the span's line, in mm.
+    pub depth_mm: f64,
+}
+
+/// The tube around the route, nearest to the parts it was checked against.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteClearance {
+    /// The smallest gap over the motion, in mm: the mesh distance less both chord tolerances, so
+    /// it is never more than the real gap. A bend's outside is chorded across, short of the
+    /// cable's real reach there by the bend's `bulge_mm`.
+    pub min_mm: f64,
+    /// The pose of the smallest gap.
+    pub at_sample: usize,
+    /// The part the tube came nearest to, by name.
+    pub part: String,
+    /// The nearest point on that part, world, in mm.
+    pub at: [f64; 3],
+    /// The sample the check stopped at, or `null`: it ran to the end of the motion. Past the
+    /// work or time budget it stops with what it found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<usize>,
+}
+
 /// What `route.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteChecked {
@@ -105,7 +157,9 @@ pub struct RouteChecked {
     /// The route's length envelope over the motion.
     pub length: RouteLength,
     /// The pose where the route is longest.
-    pub worst: RouteWorst,
+    pub worst: RoutePose,
+    /// The pose where the route is shortest.
+    pub shortest: RoutePose,
     /// The turn at each anchor the route bends through: every anchor but the first and last.
     pub turns: Vec<RouteTurn>,
     /// The sample where the motion stopped short, or `null`: the check ends there.
@@ -114,6 +168,17 @@ pub struct RouteChecked {
     pub stopped_by_loop: Option<LoopStop>,
     /// Where contact stopped the joints, or `null`.
     pub stopped_by_contact: Option<ContactStop>,
+    /// With `cut_length`: the spare length at every sample, in mm (negative: the cable cannot
+    /// reach that far).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excess_mm: Option<Vec<f64>>,
+    /// With `cut_length`: the deepest slack loop any span forms at any pose, every span checked
+    /// as if it held all the spare length (the worst case), or `null`: no spare length anywhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_loop: Option<RouteSlackLoop>,
+    /// With `od`: the tube's clearance to the parts `against` lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearance: Option<RouteClearance>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

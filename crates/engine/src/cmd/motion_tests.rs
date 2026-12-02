@@ -3388,6 +3388,8 @@ fn route_check_reports_the_length_envelope_over_a_full_turn() {
     assert_eq!(checked["samples"].as_u64(), Some(5));
     assert!(checked["worst"]["sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
     assert!((checked["worst"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+    assert!(checked["shortest"]["sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
+    assert!((checked["shortest"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
     assert!(checked["turns"].as_array().is_some_and(std::vec::Vec::is_empty), "{checked}");
     assert!(checked["stopped_at"].is_null(), "{checked}");
 }
@@ -3447,4 +3449,83 @@ fn route_check_refuses_what_is_no_route() {
     );
     // No motion to sample.
     assert!(s.execute("route.check", &json!({"anchors": [a, b]})).is_err());
+}
+
+#[test]
+fn route_check_reports_the_spare_length_and_its_deepest_loop() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [10, 0, 5]},
+                {"occurrence": "B", "point": [0, 15, 5]},
+                {"occurrence": "B", "point": [0, 30, 5]}
+            ],
+            "radius": 10,
+            "cut_length": 45,
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    // The route needs 20 mm where the anchors lie in line and 40 mm folded, so a cable cut at
+    // 45 mm has 25 mm spare at the short pose. The 15 mm span on the arm is where that spare
+    // loops deepest: 40 mm of cable on a 15 mm chord, about 14.4 mm deep.
+    let across = (325.0f64).sqrt() + 15.0;
+    let excess = checked["excess_mm"].as_array().unwrap();
+    for (got, want) in excess.iter().zip([45.0 - across, 5.0, 45.0 - across, 25.0, 45.0 - across]) {
+        assert!((got.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{checked}");
+    }
+    assert_eq!(checked["shortest"]["sample"].as_u64(), Some(3));
+    assert!((checked["shortest"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["slack_loop"]["span"].as_u64(), Some(1), "{checked}");
+    assert_eq!(checked["slack_loop"]["at_sample"].as_u64(), Some(3), "{checked}");
+    let depth = checked["slack_loop"]["depth_mm"].as_f64().unwrap_or(f64::NAN);
+    assert!((14.3..=14.6).contains(&depth), "{checked}");
+}
+
+#[test]
+fn route_check_reports_the_tubes_clearance_to_a_part() {
+    let mut s = arm();
+    // A wall the arm swings toward: its face 50 mm from the axis, the arm's end reaching 30 mm
+    // out. The tube ends flat at the arm's end, 20 mm from the wall where the arm points at it;
+    // the cross-section's chord comes off the reported gap, so it reads a little under 20 mm.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -50], "length": 10, "width": 100, "height": 100, "body_name": "Wall"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}],
+            "od": 6,
+            "against": ["Wall"],
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    let clearance = &checked["clearance"];
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
+    assert!(clearance["at_sample"].as_u64().is_some_and(|k| k == 1 || k == 3), "{checked}");
+    assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
+    assert!((clearance["at"][0].as_f64().unwrap_or(f64::NAN) - 50.0).abs() < 1e-6, "{checked}");
+    // The nearest point on the wall faces the tube's flat end, within its 3 mm radius of the
+    // arm's end at (0, 5).
+    let (y, z) = (clearance["at"][1].as_f64().unwrap_or(f64::NAN), clearance["at"][2].as_f64().unwrap_or(f64::NAN) - 5.0);
+    assert!(y * y + z * z <= 9.0 + 1e-6, "{checked}");
+    assert!(clearance["stopped_at"].is_null(), "{checked}");
+    // `od` and `against` come together.
+    assert!(
+        s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}], "od": 6, "joint": "Turn", "from": 0, "to": 360}))
+            .is_err()
+    );
+    assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "against": ["Wall"], "joint": "Turn", "from": 0, "to": 360})).is_err());
 }
