@@ -520,6 +520,45 @@ fn square_boss_inset_by_half_its_width_stays_solid() {
     assert!((got - want).abs() <= 1e-8 * want, "{got} vs {want}");
 }
 
+/// #25012: a 4.8 mm cube centred on the top of a cylinder of radius `r` and height `h`, shelled
+/// closed at `t`. At a wall over half the cube's width every point of the cube lies within the
+/// wall of its sides, so it holds no cavity and the cavity is the cylinder's alone, the
+/// cylinder inset by the wall: pi (r^2 h - (r - t)^2 (h - 2t)) + 4.8^3. The issue's sizes that
+/// were refused (30 x 60 at 2.5, 3 and 4; 30 x 30 and 31 x 62 at 3) with two that built
+/// (20 x 40 and 30 x 50 at 3), all against that closed form.
+#[test]
+fn a_cube_on_a_cylinder_thinner_than_twice_the_wall_stays_solid() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    let cases = [
+        (30.0, 60.0, 3.0),
+        (30.0, 60.0, 2.5),
+        (30.0, 60.0, 4.0),
+        (30.0, 30.0, 3.0),
+        (31.0, 62.0, 3.0),
+        (20.0, 40.0, 3.0),
+        (30.0, 50.0, 3.0),
+    ];
+    for (r, h, t) in cases {
+        let mut k = Kernel::default();
+        let cylinder = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, h).unwrap();
+        let cube = create_box(&mut k, Point3::new(-2.4, -2.4, h), 4.8, 4.8, 4.8).unwrap();
+        let body = boolean_union(&mut k, cylinder, cube).unwrap();
+        let mut b = shell(&mut k, body, -t, &[])
+            .unwrap_or_else(|e| panic!("cylinder {r} x {h}, wall {t}: {e}"));
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        let want = std::f64::consts::PI * (r * r * h - (r - t) * (r - t) * (h - 2.0 * t))
+            + 4.8 * 4.8 * 4.8;
+        let got = volume(&k, &mut b).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "cylinder {r} x {h}, wall {t}: {got} vs {want}"
+        );
+    }
+}
+
 /// #25010: a stepped boss, two 2 x 2 bosses side by side on a 20 x 20 x 10 block, one `high`
 /// tall at y in [-2, 0] and one `low` tall at y in [0, 2], shelled closed. The boss is not
 /// convex (its lower top meets the step at a concave edge), but every face of it, and the

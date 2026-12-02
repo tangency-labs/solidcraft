@@ -292,7 +292,9 @@ pub fn plane_point(plane: &Plane, point: Vec2) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::{board_drill, constraint, footprint, joint_turn as turn, paper_gaps, sketch_arc, stroke_runs as stroke};
+    use solidcore_ops::{constraint, footprint, joint_turn as turn, sketch_arc};
+    use solidcraft_features_drawing::ops::{paper_gaps, stroke_runs as stroke};
+    use solidcraft_features_holes::ops::board_drill;
 
     #[test]
     fn routed_planar_helpers_are_solidcores() {

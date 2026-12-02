@@ -13,7 +13,6 @@ use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactEx
 mod affine;
 mod cell_grid;
 mod curves;
-mod develop;
 mod dxf;
 pub(crate) mod exchange;
 mod frames;

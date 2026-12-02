@@ -33,7 +33,6 @@ pub use solidcore_record as record;
 pub mod affine;
 pub mod cell_grid;
 pub mod curves;
-pub mod develop;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
@@ -81,7 +80,7 @@ pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Po
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
-pub use regions::Regions;
+pub use regions::{RegionPlace, Regions};
 pub use runtime::{ErrorClass, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use shaft_spline::ShaftSplines;
@@ -148,7 +147,7 @@ pub enum OpKind {
     /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
-    /// ([`develop::Develop`]).
+    /// (`solidcraft_develop::api::Develop`).
     Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,
