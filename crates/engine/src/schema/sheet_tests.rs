@@ -1330,3 +1330,25 @@ fn a_bead_reply_matches_the_output_schema() {
     assert!(warned, "{r}");
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
 }
+
+#[test]
+fn flat_pattern_blank_fields_match_the_output_schema() {
+    let schema = output_schema_for::<FlatPatternResult>();
+    let schema = schema.as_value();
+    let mut s = sheet();
+    s.param_check = ParamCheck::Warn;
+    let plain = quiet(&mut s, "sheet.flat_pattern", json!({}));
+    assert!(conforms(schema, schema, &plain), "{plain}");
+    assert_eq!(plain["blank_axes"], "min_area");
+    assert!(plain["blank_size_mm"].is_array() && plain["blank_angle_deg"].is_number());
+    let summary = quiet(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    assert!(conforms(schema, schema, &summary), "{summary}");
+    for key in ["blank_size_mm", "blank_angle_deg", "blank_axes"] {
+        assert_eq!(summary[key], plain[key], "{key}");
+    }
+    let mut bent = worked_sheet();
+    bent.param_check = ParamCheck::Warn;
+    let r = quiet(&mut bent, "sheet.flat_pattern", json!({}));
+    assert!(conforms(schema, schema, &r), "{r}");
+    assert_eq!(r["blank_axes"], "bends");
+}

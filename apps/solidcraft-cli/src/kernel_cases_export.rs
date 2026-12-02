@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use solidcore_record::brep::Brep;
+use solidcraft_engine::kernel::api::record::brep::Brep;
 use solidcraft_engine::kernel::smlib_trace::Event;
 
 use crate::read_json;

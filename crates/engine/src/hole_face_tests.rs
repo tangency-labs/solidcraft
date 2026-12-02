@@ -2360,3 +2360,262 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
         }
     }
 }
+
+/// An oblique counterbore or countersink entering a convex cylindrical face opens the entire
+/// mouth, including the high side where the curved cylinder surface rises above the entry point
+/// (#10696).
+#[test]
+fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
+    let theta = 35.0_f64.to_radians();
+    let (r_cyl, h_cyl) = (20.0_f64, 40.0_f64);
+    let entry = Vec3::new(r_cyl * theta.cos(), r_cyl * theta.sin(), 20.0);
+
+    // 1. Oblique counterbore: exact volume and air on the high (-Y) side of the rim.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": r_cyl, "height": h_cyl, "body_name": "Shaft"}));
+    let base = body_volume(&mut s, "Shaft");
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [entry.x, entry.y, entry.z],
+            "direction": [-1, 0, 0],
+            "type": "counterbore",
+            "diameter": 6,
+            "cb_diameter": 14,
+            "cb_depth": 10,
+            "depth": 18,
+            "name": "CB",
+        }),
+    );
+    assert_eq!(said(&s, "CB"), "");
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    let floor_x = entry.x - 10.0;
+    let n = 10_000;
+    let dy_step = 14.0 / n as f64;
+    let cb_vol: f64 = (0..n)
+        .map(|i| {
+            let dy = -7.0 + (i as f64 + 0.5) * dy_step;
+            let chord_z = 2.0 * (49.0 - dy * dy).sqrt();
+            let x_surf = (r_cyl * r_cyl - (entry.y + dy).powi(2)).sqrt();
+            chord_z * (x_surf - floor_x) * dy_step
+        })
+        .sum();
+    let expected = cb_vol + pi() * 9.0 * 8.0;
+    let cut = base - body_volume(&mut s, "Shaft");
+    assert!((cut - expected).abs() < 0.05, "counterbore removed {cut} mm³, expected {expected} mm³");
+    assert!(!solid_at(&s, 18.5, 5.0, 20.0) && !solid_at(&s, 19.0, 6.0, 20.0), "high side of counterbore mouth must be open");
+    assert!(!solid_at(&s, 2.0, entry.y, 20.0) && solid_at(&s, -3.0, entry.y, 20.0));
+
+    // 2. Oblique countersink: high (-Y) side of the rim opens cleanly as well.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": r_cyl, "height": h_cyl, "body_name": "Shaft"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [entry.x, entry.y, entry.z],
+            "direction": [-1, 0, 0],
+            "type": "countersink",
+            "diameter": 6,
+            "cs_diameter": 14,
+            "cs_angle": "90 deg",
+            "depth": 18,
+            "name": "CS",
+        }),
+    );
+    assert_eq!(said(&s, "CS"), "");
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 18.5, 5.0, 20.0) && !solid_at(&s, 19.0, 6.0, 20.0), "high side of countersink mouth must be open");
+    assert!(!solid_at(&s, 2.0, entry.y, 20.0) && solid_at(&s, -3.0, entry.y, 20.0));
+}
+
+/// #10696 (concave cylinder bore): a radial hole or counterbore drilled outward from inside a
+/// tube's bore opens the rising concave wall around the mouth cleanly without leaving `bore:top`
+/// lips, and without cutting the opposite wall of the bore even on a long tube.
+#[test]
+fn radial_hole_and_counterbore_from_concave_tube_bore_open_mouth_lips() {
+    let (r_out, r_in) = (15.0_f64, 5.0_f64);
+    let make_tube = |s: &mut Session, height: f64| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r_in}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r_out}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Rings", "distance": height, "body_name": "Tube"}));
+    };
+
+    // 1. Exact #10696 tube bore repro: R15 / Ø10 tube, Ø8 radial hole from bore wall.
+    let mut s = Session::default();
+    make_tube(&mut s, 30.0);
+    let base = body_volume(&mut s, "Tube");
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 15], "direction": [1, 0, 0], "diameter": 8, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
+    let n = 20_000;
+    let dy_step = 8.0 / n as f64;
+    let expected: f64 = (0..n)
+        .map(|i| {
+            let y = -4.0 + (i as f64 + 0.5) * dy_step;
+            let chord_z = 2.0 * (16.0 - y * y).sqrt();
+            let len_x = (r_out * r_out - y * y).sqrt() - (r_in * r_in - y * y).sqrt();
+            chord_z * len_x * dy_step
+        })
+        .sum();
+    let cut = base - body_volume(&mut s, "Tube");
+    assert!((cut - expected).abs() < 0.05, "removed {cut} mm³, expected {expected} mm³");
+    for (x, y, z) in [(4.5, 3.8, 15.0), (4.5, -3.8, 15.0), (4.5, 0.0, 18.8), (4.5, 0.0, 11.2)] {
+        assert!(!solid_at(&s, x, y, z), "mouth lip remained at ({x}, {y}, {z})");
+    }
+    assert!(solid_at(&s, -10.0, 0.0, 15.0), "opposite wall of tube stays solid");
+
+    // 2. Concave counterbore from inside the bore: rim lips open cleanly.
+    let mut s = Session::default();
+    make_tube(&mut s, 30.0);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [5, 0, 15],
+            "direction": [1, 0, 0],
+            "type": "counterbore",
+            "diameter": 4,
+            "cb_diameter": 8,
+            "cb_depth": 4,
+            "depth": 10,
+            "name": "CB",
+        }),
+    );
+    assert_eq!(said(&s, "CB"), "");
+    assert!(!solid_at(&s, 4.5, 3.8, 15.0) && !solid_at(&s, 4.5, -3.8, 15.0) && !solid_at(&s, 11.0, 0.0, 15.0));
+    assert!(solid_at(&s, -10.0, 0.0, 15.0));
+
+    // 3. Long tube (size * 0.01 + rise > 2 * R_in): run-on still protects the opposite bore wall.
+    let mut s = Session::default();
+    make_tube(&mut s, 900.0);
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 450], "direction": [1, 0, 0], "diameter": 8, "name": "Long"}));
+    assert_eq!(said(&s, "Long"), "");
+    assert!(!solid_at(&s, 4.5, 3.8, 450.0) && !solid_at(&s, 4.5, -3.8, 450.0));
+    assert!(solid_at(&s, -5.5, 0.0, 450.0), "opposite wall of long tube must remain uncut");
+}
+
+/// #10696 (concave inside fillet): holes drilled into a stepped block's R5 inside fillet—both
+/// along the fillet normal and straight down into the curved arc—open the mouth lips cleanly.
+#[test]
+fn holes_into_concave_inside_fillet_open_mouth_lips() {
+    let make_bracket = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Bracket"}));
+        run(s, "solid.box", json!({"corner": [0, 0, 10], "length": 15, "width": 40, "height": 15, "operation": "join", "targets": ["Bracket"]}));
+        run(s, "solid.fillet", json!({"edges": [[15, 20, 10]], "radius": 5, "body": "Bracket"}));
+    };
+
+    // 1. Ø6 hole along the 45° fillet normal (center of R5 arc is (20, z=15)).
+    let mut s = Session::default();
+    make_bracket(&mut s);
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [20.0 - 5.0 * s2, 20.0, 15.0 - 5.0 * s2],
+            "direction": [-s2, 0.0, -s2],
+            "diameter": 6,
+            "depth": 8,
+            "name": "Norm",
+        }),
+    );
+    assert_eq!(said(&s, "Norm"), "");
+    assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
+    for deg in [15.0_f64, 75.0] {
+        let a = deg.to_radians();
+        assert!(!solid_at(&s, 20.0 - 5.2 * a.sin(), 20.0, 15.0 - 5.2 * a.cos()), "fillet lip at {deg}° remained");
+    }
+    assert!(solid_at(&s, 10.0, 20.0, 5.0));
+
+    // 2. Ø4 hole straight down into the fillet at 30° from vertical (high lip on -X side).
+    let mut s = Session::default();
+    make_bracket(&mut s);
+    let a30 = 30.0_f64.to_radians();
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [20.0 - 5.0 * a30.sin(), 20.0, 15.0 - 5.0 * a30.cos()],
+            "direction": [0, 0, -1],
+            "diameter": 4,
+            "depth": 8,
+            "name": "Down",
+        }),
+    );
+    assert_eq!(said(&s, "Down"), "");
+    assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 15.7, 20.0, 12.1), "high side lip of fillet mouth must be open");
+    assert!(!solid_at(&s, 17.5, 20.0, 5.0) && solid_at(&s, 17.5, 20.0, 1.0));
+}
+
+/// An overhanging flange above a curved entry face—whether a separate body or an upper arm of the
+/// same body—is kept uncut while the hole opens the curved entry face cleanly.
+#[test]
+fn overhanging_flange_above_curved_entry_face_stays_uncut() {
+    // 1. Separate flange inside a concave tube bore above the radial hole mouth, within the
+    // default run-on column of a tall tube (`low = 2.4 mm > rise = 2.0 mm`).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 400, "body_name": "Tube"}));
+    run(&mut s, "solid.box", json!({"corner": [1.5, -10, 180], "length": 1.1, "width": 20, "height": 40, "operation": "new", "body_name": "Flange"}));
+    let flange_vol = body_volume(&mut s, "Flange");
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 200], "direction": [1, 0, 0], "diameter": 8, "targets": ["Tube", "Flange"], "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    near(body_volume(&mut s, "Flange"), flange_vol);
+    assert!(!solid_at(&s, 4.5, 3.8, 200.0) && !solid_at(&s, 4.5, -3.8, 200.0));
+
+    // 2. Same-body C-bracket: R5 inside fillet on the lower arm, overhanging flange at z = 21..26
+    // above it, wide enough that the default run-on column reaches the upper flange.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -250, 0], "length": 30, "width": 500, "height": 15, "body_name": "Bracket"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-10, -250, 15], "length": 10, "width": 500, "height": 11, "operation": "join", "targets": ["Bracket"]}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [0, -250, 21], "length": 20, "width": 500, "height": 5, "operation": "join", "targets": ["Bracket"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5, "body": "Bracket"}));
+    let a30 = 30.0_f64.to_radians();
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [5.0 - 5.0 * a30.sin(), 0.0, 20.0 - 5.0 * a30.cos()],
+            "direction": [0, 0, -1],
+            "diameter": 4,
+            "depth": 8,
+            "name": "H",
+        }),
+    );
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 0.7, 0.0, 17.1), "fillet mouth lip must be open");
+    assert!(!solid_at(&s, 2.5, 0.0, 10.0));
+    assert!(solid_at(&s, 2.5, 0.0, 23.0), "overhanging upper flange on same body must stay uncut");
+}
+
+/// When a radial hole from inside a bore is wide enough that its run-on column spans across to
+/// the opposite bore wall while still connected around the bore perimeter, the opposite bore wall
+/// stays uncut and the entry mouth lips open cleanly.
+#[test]
+fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 600, "body_name": "Tube"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 300], "direction": [1, 0, 0], "diameter": 10, "depth": 4, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 3.0, 4.2, 300.0) && !solid_at(&s, 3.0, -4.2, 300.0), "entry lips must be open");
+    assert!(!solid_at(&s, 7.0, 0.0, 300.0), "hole bore must be drilled into entry wall");
+    assert!(solid_at(&s, -5.5, 0.0, 300.0), "opposite bore wall must stay uncut");
+}
