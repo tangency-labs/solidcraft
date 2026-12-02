@@ -36,7 +36,12 @@ seam goes through window 1, as two edges with the window between them.*
   path from a boundary to itself would cut a piece off. Here the cut is one ruling, its paths
   joining the rims through the windows it crosses, each window crossed once.
 - **Not taken:** a sphere's or a revolution's band (meridians, not rulings), and a ruling that
-  crosses one window twice (a window not convex in height along it).
-- **Tests:** `a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one`
-  (`crates/solidcore-step/src/topology_tests.rs`), and in SolidCraft
+  crosses one window twice (a window not convex in height along it). Where every ruling does,
+  the face is refused, naming it: "a band whose other loops leave its seam no angle, and no
+  ruling that crosses each of them once".
+- **Tests** (`crates/solidcore-step/src/topology_tests.rs`):
+  `a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one`,
+  `a_band_seam_runs_through_two_windows_from_one_to_the_next`,
+  `a_band_seam_never_crosses_one_window_twice`,
+  `a_band_whose_every_ruling_crosses_a_window_twice_is_refused`; and in SolidCraft
   `a_tube_whose_windows_together_cover_every_angle_imports_closed`.

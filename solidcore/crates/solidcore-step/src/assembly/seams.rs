@@ -7,7 +7,9 @@
 //! covers; on a surface of revolution, its profile turned to a quarter line (a multiple of a
 //! quarter turn from the profile), where the revolution's form starts, the loops split there.
 //! The loops merge into one: the first, the seam out, the second (or nothing at a pole), the seam
-//! back. A face on a B-spline surface that closes on itself around u (its first and
+//! back. On a cylinder or cone whose other loops reach every angle, the seam runs along one ruling
+//! through the loops it crosses, a seam edge for each stretch inside the face, and those loops
+//! merge into the one as well ([`Assembly::seam_through_loops`]). A face on a B-spline surface that closes on itself around u (its first and
 //! last control columns the same) gets a seam the same way, along the surface's own boundary
 //! column (u at the start of its knots), the loops split there where they have no vertex on it;
 //! the period is the width of its knots. One closed around v only gets it along its boundary row
@@ -2196,10 +2198,10 @@ impl Assembly<'_> {
                 if from == la { (k, at) } else { (at, k) }
             }
             None => {
-                let middle = match blocked.as_ref().map(|b| (b, b.widest_clear())) {
-                    Some((_, Some(m))) => m,
+                let middle = match blocked.as_ref().map(Blocked::widest_clear) {
+                    Some(Some(m)) => m,
                     // No ruling from rim to rim misses the other loops: the seam runs through them.
-                    Some((b, None)) if ax.kind == Kind::Ruled => return self.seam_through_loops(fi, la, lb, ax, eval, b, splits),
+                    Some(None) if ax.kind == Kind::Ruled => return self.seam_through_loops(fi, la, lb, ax, eval, splits),
                     _ => return Err(unsupported("a band whose other loops leave its seam no angle")),
                 };
                 let target = middle + offset;
@@ -2413,14 +2415,17 @@ impl Assembly<'_> {
     /// of `la`, two of each other loop it meets, one after the other, and one of `lb`, each further
     /// than the tolerance from the next. Between the two crossings of another loop the ruling is in
     /// that loop's hole, so the stretches it leaves in the face join `la`, each crossed loop once,
-    /// and `lb` in turn. The rulings tried are the middles of the ranges between the ends of the
-    /// `blocked` arcs, widest first: away from the loops' vertices and the joints of their pieces.
-    #[allow(clippy::too_many_arguments)]
-    fn seam_through_loops(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, blocked: &Blocked, splits: &mut usize) -> R<()> {
+    /// and `lb` in turn. The rulings tried are the middles of the ranges between the ends of all
+    /// the loops' pieces' arcs, padded as they block a seam ([`Piece::blocked`]), widest first: away
+    /// from the loops' vertices and the joints of their pieces.
+    fn seam_through_loops(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         let frame = Perpendicular::new(ax);
         let height = |p: Vec3| (p - ax.origin).dot(ax.z);
         let (loops, points) = self.uses_about(fi, &frame)?;
-        let mut ends: Vec<f64> = blocked.arcs.iter().flat_map(|[a, b]| [a.rem_euclid(TAU), b.rem_euclid(TAU)]).filter(|a| a.is_finite()).collect();
+        // The ends of every piece's arc, padded, and of every vertex loop's.
+        let arcs = loops.iter().flat_map(|(_, uses)| uses.iter().flat_map(|w| w.pieces.iter().map(Piece::blocked)));
+        let arcs = arcs.chain(points.iter().map(|&p| frame.point_arc(p, self.tol)));
+        let mut ends: Vec<f64> = arcs.flat_map(|[a, b]| [a.rem_euclid(TAU), b.rem_euclid(TAU)]).filter(|a| a.is_finite()).collect();
         ends.sort_by(f64::total_cmp);
         ends.dedup();
         // (width, middle) of each range between two ends, round the turn.
@@ -2470,7 +2475,8 @@ impl Assembly<'_> {
                 break;
             }
         }
-        let crossings = chosen.ok_or_else(|| unsupported("a band whose other loops leave its seam no angle"))?;
+        let crossings =
+            chosen.ok_or_else(|| unsupported("a band whose other loops leave its seam no angle, and no ruling that crosses each of them once"))?;
         // Each crossing's vertex: an end of its edge it is at, else a split of the edge there. An
         // edge met twice (a round hole of one closed edge) is split at its higher parameter first,
         // so it keeps the lower one.
