@@ -4126,6 +4126,63 @@ fn pattern_and_mirror_of_a_draft_draft_the_copied_face() {
     }
 }
 
+/// A pattern or mirror of a Combine combines a copy of its tool bodies with its target, with the
+/// Combine's operation, instead of failing with "Combine1 cannot be patterned or mirrored yet".
+/// The tools are taken as the Combine found them: a cut that did not keep its tools has removed
+/// them. A 10 x 10 x 10 peg at x = 10..20, z = 5..15 cuts a 10 x 10 x 5 notch out of a
+/// 100 x 40 x 10 plate; three copies 30 apart cut three notches, a mirror across x = 50 two. A
+/// join of the peg sitting on the plate adds 1000 mm³ for each copy. The copies make no body.
+#[test]
+fn pattern_and_mirror_of_a_combine_combine_the_copied_tools() {
+    let pattern = json!({"features": ["Combine1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30});
+    let mirror = json!({"features": ["Combine1"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}});
+    let cases = [
+        ("cut, pattern", "cut", false, 5, ("solid.pattern.rectangular", pattern.clone()), 40000.0 - 3.0 * 500.0, 1),
+        ("cut, mirror", "cut", false, 5, ("solid.mirror", mirror.clone()), 40000.0 - 2.0 * 500.0, 1),
+        ("cut keeping the peg, pattern", "cut", true, 5, ("solid.pattern.rectangular", pattern.clone()), 40000.0 - 3.0 * 500.0 + 1000.0, 2),
+        ("join, pattern", "join", false, 10, ("solid.pattern.rectangular", pattern.clone()), 40000.0 + 3.0 * 1000.0, 1),
+        ("join, mirror", "join", false, 10, ("solid.mirror", mirror), 40000.0 + 2.0 * 1000.0, 1),
+    ];
+    for (what, operation, keep_tools, z, (copy, params), want, bodies) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 15, z], "length": 10, "width": 10, "height": 10, "body_name": "Peg"}));
+        run(
+            &mut s,
+            "solid.combine",
+            json!({"target": "Plate", "tools": ["Peg"], "operation": operation, "keep_tools": keep_tools, "name": "Combine1"}),
+        );
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null(), "{what}: {r}");
+        assert!(rel(volume(&mut s), want) < 1e-6, "{what}: {} vs {want}", volume(&mut s));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], bodies, "{what}: {m}");
+    }
+}
+
+/// A circular pattern of a Combine cuts a groove for each copy of its tool round the axis: a
+/// stringer slot repeated round a fuselage. A 4 x 7 x 60 bar at |y| <= 2, z = 18..25, x = 20..80
+/// cuts a slot into a cylinder of radius 20 along X and stays (Keep tools). The slot's section is
+/// the part of the circle above z = 18 with |y| <= 2: 2 sqrt(396) + 400 asin(0.1) - 4 * 18.
+/// Six copies at 60 deg do not meet: the cylinder loses six slots, and the bar is still there.
+#[test]
+fn circular_pattern_of_a_combine_cuts_a_slot_round_the_axis() {
+    let section = 2.0 * 396.0_f64.sqrt() + 400.0 * 0.1_f64.asin() - 4.0 * 18.0;
+    let slot = 60.0 * section;
+    let (cylinder, bar) = (PI * 400.0 * 100.0, 4.0 * 7.0 * 60.0);
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 20, "height": 100, "body_name": "Fuselage"}));
+    run(&mut s, "solid.box", json!({"corner": [20, -2, 18], "length": 60, "width": 4, "height": 7, "body_name": "Stringer"}));
+    run(&mut s, "solid.combine", json!({"target": "Fuselage", "tools": ["Stringer"], "operation": "cut", "keep_tools": true, "name": "Slot"}));
+    assert!(rel(volume(&mut s), cylinder - slot + bar) < 1e-6, "one slot: {}", volume(&mut s));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Slot"], "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}, "count": 6}));
+    assert!(r["error"].is_null(), "{r}");
+    let want = cylinder - 6.0 * slot + bar;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 2, "{m}");
+}
+
 /// #18048: a pattern of a Draft drafts the copied face where the draft finds it now. The pad's
 /// side at x = 30 is drafted 5 deg about its bottom edge and the pad and draft are patterned
 /// 50 apart; making the pad 30 long moves that side to x = 40, so the copy's side is at x = 90,
