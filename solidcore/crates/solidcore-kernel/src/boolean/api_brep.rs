@@ -959,9 +959,9 @@ struct UnionItem {
 }
 
 fn union_two_breps_serial(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Brep> {
-    use crate::boolean::apart::{union_if_apart, Apart};
+    use crate::boolean::apart::{union_if_apart_or_edge_contact, Apart};
     crate::boolean::operand_tolerances::matched_tolerances(k, &mut a, &mut b)?;
-    let mut brep = match union_if_apart(k, a, b)? {
+    let mut brep = match union_if_apart_or_edge_contact(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(ba, bb) => boolean(k, *ba, *bb, BooleanOperation::Union)?.result,
     };

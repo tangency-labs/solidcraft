@@ -1153,6 +1153,9 @@ fn face_on_plane_side(
     }
     match fp.surface.kind() {
         SurfaceKind::Plane(plane) => {
+            if plane_eps == 0.0 {
+                return face_edges_max_along(brep, fp.face, p0, n, 0.0);
+            }
             let Ok(fnorm) = plane.position().z_axis().unitize() else {
                 return Ok(false);
             };
@@ -1283,6 +1286,41 @@ fn analytic_separating_plane_certifies_disjoint(
             && body_on_plane_side(k, b, pb, p0, n, plane_eps)?
         {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Certifies that two manifold solids can intersect only along a line or at a point.
+/// Two nonparallel separating planes confine their common set to their intersection.
+/// Unlike the contact query, this proof admits no positive slab tolerance: a thin
+/// shared face or volume must still go through the boolean.
+pub(crate) fn at_most_edge_contact(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    if !is_manifold_solid(a)? || !is_manifold_solid(b)? {
+        return Ok(false);
+    }
+    let Some(scale) = box_union_scale(body_box(k, a)?, body_box(k, b)?) else {
+        return Ok(false);
+    };
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let pa = Prepared::new(k, a, origin)?;
+    let pb = Prepared::new(k, b, origin)?;
+    let mut first: Option<Vec3> = None;
+    for (p0, n) in candidate_separating_planes(k, a, b, scale)? {
+        k.check_cancelled(OP)?;
+        let separates = (body_on_plane_side(k, a, &pa, p0, n, 0.0)?
+            && body_on_plane_side(k, b, &pb, p0, -n, 0.0)?)
+            || (body_on_plane_side(k, a, &pa, p0, -n, 0.0)?
+                && body_on_plane_side(k, b, &pb, p0, n, 0.0)?);
+        if separates {
+            if let Some(previous) = first {
+                // A well-conditioned independent pair; near-parallel planes prove nothing.
+                if previous.cross(n).length() > 0.5 {
+                    return Ok(true);
+                }
+            } else {
+                first = Some(n);
+            }
         }
     }
     Ok(false)

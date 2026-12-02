@@ -637,6 +637,51 @@ fn boxes_touching_along_an_edge_union_to_a_closed_body() {
     assert_eq!(u.solid_count().unwrap(), 2);
 }
 
+/// Two independent separating planes certify edge/point contact. One plane alone
+/// (face contact), and even a very thin volume overlap, must retain the boolean path.
+#[test]
+fn edge_contact_union_skips_face_intersections_but_not_face_or_volume_overlap() {
+    use solidcore::boolean::apart::{union_if_apart_or_edge_contact, Apart};
+    for (origin, shortcut) in [
+        ([1.0, 1.0, 0.0], true),
+        ([1.0, 1.0, 1.0], true),
+        ([1.0, 0.0, 0.0], false),
+        ([1.0 - 1e-6, 1.0 - 1e-6, 0.0], false),
+    ] {
+        let a = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let b = make_box(origin, [1.0; 3]).unwrap();
+        let mut k = solidcore::Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..solidcore::Kernel::default()
+        };
+        let (a, _) =
+            solidcore_convert::brep::to_kernel(&mut k, &a.to_record().unwrap().0, true).unwrap();
+        let (b, _) =
+            solidcore_convert::brep::to_kernel(&mut k, &b.to_record().unwrap().0, true).unwrap();
+        k.work_counters.reset();
+        let result = union_if_apart_or_edge_contact(&mut k, a, b).unwrap();
+        assert_eq!(
+            matches!(result, Apart::United(_)),
+            shortcut,
+            "{origin:?}"
+        );
+        assert_eq!(k.work_counters.face_pairs(), 0);
+        if shortcut {
+            let u = union_all_with(
+                vec![
+                    make_box([0.0; 3], [1.0; 3]).unwrap(),
+                    make_box(origin, [1.0; 3]).unwrap(),
+                ],
+                Contract::Proved,
+            )
+            .unwrap();
+            assert_eq!(u.solid_count().unwrap(), 2);
+            assert!(near(volume(&u), 2.0));
+            assert!(u.check(CheckLevel::All).unwrap().is_valid());
+        }
+    }
+}
+
 /// A 20 mm box with a closed void at its middle: a 10 mm cube void, or a sphere void of radius 5.
 fn box_with_void(cube: bool) -> Body {
     let tool = if cube {

@@ -88,6 +88,25 @@ pub fn union_if_apart(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Apart>
     Ok(Apart::United(Box::new(a)))
 }
 
+/// Union shortcut for disjoint solids and certified edge/point contacts. Face contacts
+/// still need a boolean to remove the shared face. An unavailable proof is not a refusal.
+pub fn union_if_apart_or_edge_contact(k: &mut Kernel, a: Brep, b: Brep) -> Result<Apart> {
+    match union_if_apart(k, a, b)? {
+        Apart::United(r) => Ok(Apart::United(r)),
+        Apart::NotProved(mut a, b) => {
+            if a.tolerance().partial_cmp(&b.tolerance()) == Some(core::cmp::Ordering::Equal)
+                && probe(crate::query::contact::at_most_edge_contact(k, &a, &b))? == Some(true)
+            {
+                side_by_side(k, &mut a, &b)?;
+                k.work_counters.add_apart_union();
+                Ok(Apart::United(a))
+            } else {
+                Ok(Apart::NotProved(a, b))
+            }
+        }
+    }
+}
+
 /// Whether solids `a` and `b` are proved apart ([`union_if_apart`]'s conditions after the
 /// gluing). Any failure of the proof gives `false`.
 ///

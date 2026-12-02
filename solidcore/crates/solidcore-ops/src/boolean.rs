@@ -14,7 +14,7 @@
 //! the result valid and facing out, refuses a result it cannot prove, and keeps the proof on
 //! the result for the next proved operation that takes it (#14830).
 
-use solidcore::boolean::apart::{union_if_apart, Apart};
+use solidcore::boolean::apart::{union_if_apart_or_edge_contact, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
@@ -486,7 +486,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 /// both routes leave the same tolerances for the next level.
 fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
     matched_tolerances(k, &mut a, &mut b)?;
-    let mut r = match union_if_apart(k, a, b)? {
+    let mut r = match union_if_apart_or_edge_contact(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => sm::boolean(k, *a, *b, BooleanOperation::Union)?.result,
     };
@@ -863,14 +863,14 @@ mod tests {
     }
 
     /// Copies of `a` and `b`: whether the kernel proves them apart, and, when it does, their
-    /// union by each route, side by side ([`union_if_apart`]) and by `SmApiBoolean` on fresh
+    /// union by each route, side by side ([`solidcore::boolean::apart::union_if_apart`]) and by `SmApiBoolean` on fresh
     /// copies, each with its record.
     fn both_routes(a: &Body, b: &Body) -> Option<[(Body, Record); 2]> {
         let route = |beside: bool| {
             let d = run_on("both_routes", &[("a", a), ("b", b)], |k| {
                 let ca = read_locked(a, |a| brep_copy(k, a))?;
                 let cb = read_locked(b, |b| brep_copy(k, b))?;
-                let united = match union_if_apart(k, ca, cb)? {
+                let united = match solidcore::boolean::apart::union_if_apart(k, ca, cb)? {
                     Apart::United(r) => *r,
                     Apart::NotProved(..) => return Ok(Done::Empty),
                 };
