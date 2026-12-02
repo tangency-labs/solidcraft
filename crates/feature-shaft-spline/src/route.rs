@@ -1,4 +1,4 @@
-//! The router's shaft splines ([`solidcraft_kernel_api::shaft_spline::ShaftSplines`]), as
+//! The router's shaft splines ([`crate::api::ShaftSplines`]), as
 //! `solidcraft_kernel::shaft_spline`: a spline on a shaft and in its hub planned from plain
 //! numbers, what a caller needs of an outline to cut it, where a seat lies on a round face, and how
 //! the stretch past a round face's end is carried.
@@ -10,7 +10,7 @@ use crate::shaft_spline_data::{
 };
 use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::shaft_spline::ShaftSplines;
+use crate::api::ShaftSplines;
 
 use solidcraft_kernel::backend::Solidcore;
 

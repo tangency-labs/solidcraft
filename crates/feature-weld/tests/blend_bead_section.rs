@@ -50,7 +50,7 @@ use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::edge;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId};
-use crate::weld_bead::{BeadEnd, bead_body as weld_bead_body, beads_apart, span_lengths};
+use solidcraft_feature_weld::weld_bead::{BeadEnd, bead_body as weld_bead_body, beads_apart, span_lengths};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
 /// Square ends at both ends of a span.
