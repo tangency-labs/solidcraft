@@ -15,9 +15,9 @@ use solidcore::nurbs::math::NOW;
 use solidcore::nurbs::nurbs_srf::split_srf;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use solidcore::surface::surface::{Surface, SurfaceKind};
-use solidcore_ssi_core::geom3::{Frame, V3};
-use solidcore_ssi_core::surface3::Surf;
-use solidcore_ssi_core::Patch;
+use crate::patches::geom3::{Frame, V3};
+use crate::patches::surface3::Surf;
+use crate::patches::Patch;
 
 use crate::Error;
 

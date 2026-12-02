@@ -569,7 +569,7 @@ fn runner_output(
             CurveType::RegionBoundary => "REGION_BOUNDARY",
         };
         let xyz = match ExactCurve::new(&c.curve) {
-            Ok(e) => params(c.interval).filter_map(|t| e.point(t)).map(|p| [p.x, p.y, p.z]).collect(),
+            Ok(e) => params(c.interval).filter_map(|t| e.point(t)).collect(),
             Err(e) => return Outcome::Crashed(format!("an intersection curve: {e}")),
         };
         let (uv1, s1_at_uv) = on(&c.uv_a, a);

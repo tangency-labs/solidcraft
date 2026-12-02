@@ -57,7 +57,7 @@ impl Curves for Solidcore {
     }
 
     fn curve_point(&self, curve: &Curve, t: f64) -> Option<Vec3> {
-        solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?.point(t)
+        solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?.point(t).map(Vec3::from)
     }
 
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {

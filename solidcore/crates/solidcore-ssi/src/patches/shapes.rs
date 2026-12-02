@@ -5,11 +5,11 @@
 //! degrees. Each patch also keeps its analytic surface (`Patch::analytic`), so
 //! its implicit equation can be read (STEP's forms, as `surface3` holds them).
 
-use crate::geom3::{Frame, V3 as Exact3};
-use crate::intersect::Options;
-use crate::piece::{add, cross, norm, scale, sub, unit, V3};
-use crate::surface3::Surf;
-use crate::Patch;
+use crate::patches::geom3::{Frame, V3 as Exact3};
+use crate::patches::intersect::Options;
+use crate::patches::piece::{add, cross, norm, scale, sub, unit, V3};
+use crate::patches::surface3::Surf;
+use crate::patches::Patch;
 use solidcore::math::det;
 
 /// A rational quadratic arc of the unit circle from a0 to a1 degrees, in

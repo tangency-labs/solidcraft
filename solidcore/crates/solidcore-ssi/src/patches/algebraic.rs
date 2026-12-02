@@ -16,9 +16,9 @@
 //! coefficient within 1e-11 of the terms' scale (`PROOF`). The fit proposes F; the
 //! composition decides.
 
-use crate::field::Bern;
-use crate::patch::Patch;
-use crate::piece::{norm, sub, Piece, V3};
+use crate::patches::field::Bern;
+use crate::patches::patch::Patch;
+use crate::patches::piece::{norm, sub, Piece, V3};
 use solidcore::math::det;
 
 /// An implicit polynomial of total degree `degree` in coordinates centered on

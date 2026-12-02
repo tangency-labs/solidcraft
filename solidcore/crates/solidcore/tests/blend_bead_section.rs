@@ -4491,7 +4491,7 @@ mod among {
     //! on which the volume's rule is exact, so it is held to the accuracy asked.
 
     use super::*;
-    use solidcraft_feature_weld::weld_bead::{BeadJoint, beads_among};
+    use solidcore::blend::weld_bead::{BeadJoint, beads_among};
 
     const L: f64 = 6.0;
 
@@ -4536,10 +4536,10 @@ mod among {
         let q = Point3::new(p[0], p[1], p[2]);
         let mut best = (f64::INFINITY, None);
         for &e in b.edge_list() {
-            if let Ok(c) = edge_closest_point(k, b, e, q)
-                && c.closest.distance < best.0
-            {
-                best = (c.closest.distance, Some(e));
+            if let Ok(c) = edge_closest_point(k, b, e, q) {
+                if c.closest.distance < best.0 {
+                    best = (c.closest.distance, Some(e));
+                }
             }
         }
         best.1.unwrap()

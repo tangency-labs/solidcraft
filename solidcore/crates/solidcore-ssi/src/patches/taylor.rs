@@ -12,8 +12,8 @@
 //! matters (`ImplicitCAM`'s lesson: per-cell formulas, read one per point, made
 //! its field jump where neighbors met, `docs/FREP_GLUING.md` there).
 
-use crate::field::{casteljau_level, Bern};
-use crate::piece::{cross, dot, norm, scale, sub, unit, Piece, V3};
+use crate::patches::field::{casteljau_level, Bern};
+use crate::patches::piece::{cross, dot, norm, scale, sub, unit, Piece, V3};
 use solidcore::math::det;
 
 /// A power series in (x, y) truncated at total order n: the coefficient of
@@ -872,9 +872,9 @@ mod tests {
 
     use super::test_json as json;
 
-    use crate::invert::Side;
-    use crate::trace2d::{critical, Inside};
-    use crate::Patch;
+    use crate::patches::invert::Side;
+    use crate::patches::trace2d::{critical, Inside};
+    use crate::patches::Patch;
 
     fn nurbs(s: &json::Json) -> Patch {
         let num = |k: &str| s.get(k).and_then(json::Json::num).unwrap();
@@ -1095,7 +1095,7 @@ mod tests {
                 (series.bernstein(-ha, ha, -hb, hb), error)
             })
             .collect();
-        let edge_roots = |g: &Bern, e: usize, band: f64| crate::field::roots(&g.edge(e), band);
+        let edge_roots = |g: &Bern, e: usize, band: f64| crate::patches::field::roots(&g.edge(e), band);
         let from_left = edge_roots(&fields[0].0, 1, fields[0].1);
         let from_right = edge_roots(&fields[1].0, 0, fields[1].1);
         // The separation itself along the edge: its sign changes, by bisection.
@@ -1162,6 +1162,6 @@ mod tests {
 // `tests` module, so its #[path] is relative to src/ (inside `tests` it went through the
 // nonexistent src/taylor/tests/, which fails to resolve on Linux).
 #[cfg(test)]
-#[path = "bin/ssi_corpus_runner/json.rs"]
+#[path = "../bin/ssi_corpus_runner/json.rs"]
 #[allow(dead_code)]
 mod test_json;

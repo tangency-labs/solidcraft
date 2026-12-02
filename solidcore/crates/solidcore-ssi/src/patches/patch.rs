@@ -6,10 +6,10 @@
 //! absent) and full knot vectors. Its domain is `[u_knots[p], u_knots[n + 1]]`
 //! by the same in v, clamped or not.
 
-use crate::surface3::{NurbsSurf, Surf};
+use crate::patches::surface3::{NurbsSurf, Surf};
 
-use crate::piece::{Piece, H, MAX_DEGREE};
-use crate::Error;
+use crate::patches::piece::{Piece, H, MAX_DEGREE};
+use crate::patches::Error;
 
 /// A tensor-product rational B-spline patch.
 #[derive(Clone, Debug)]
@@ -242,7 +242,7 @@ impl Patch {
             .chunks_exact(n)
             .map(|row| {
                 row.iter()
-                    .map(|p| crate::geom3::V3::new(p[0], p[1], p[2]))
+                    .map(|p| crate::patches::geom3::V3::new(p[0], p[1], p[2]))
                     .collect()
             })
             .collect();
