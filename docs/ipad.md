@@ -150,11 +150,14 @@ processing, export-compliance questions and beta review before assigning the bui
 The bundle deliberately has no encryption-exemption key until the final binary/dependency
 audit determines the correct declaration.
 
-The bundled privacy manifest declares no tracking or app-collected data for this offline host,
-whose native HTTP/download paths are excluded. It declares file timestamp access for files
-inside the app container (`C617.1`) and elapsed-time measurement (`35F9.1`). Recheck these claims
-if the host gains services. Apple TestFlight feedback and diagnostics are separate Apple
-services; see [the iPad privacy notes](ipad-privacy.md) and Apple's
+The bundled privacy manifest declares no tracking. It declares customer-support text and
+technical diagnostics for reports users choose to open and submit through GitHub. Published
+reports are associated with the reporter's GitHub account; they serve app functionality.
+The host excludes native HTTP/download paths and has no automatic diagnostic uploads.
+The manifest also declares file timestamp access inside the app container (`C617.1`) and
+elapsed-time measurement (`35F9.1`). Recheck these claims if the host gains services.
+Apple TestFlight feedback and diagnostics are separate Apple services; see
+[the iPad privacy notes](ipad-privacy.md) and Apple's
 [required-reason API documentation](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api).
 
 Before widening beta access, test on a physical iPad: first launch, Pencil/finger switching,

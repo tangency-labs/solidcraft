@@ -25,8 +25,18 @@ separate. Their retention depends on the destination and your Apple backup setti
 
 Links you select open in your browser. The destination website receives the browser's request
 and applies its own privacy policy. This includes this policy page hosted by GitHub.
-SolidCraft does not attach a design or diagnostic report to these links. Files you copy or
-share using Files or another app are handled by the provider you select.
+
+If you choose to report a problem, SolidCraft prepares an editable report. It may contain your
+design's name, modeling operations and selections, errors, recent messages, and app and device
+details. When you select "Open GitHub issue form", the title and, when it fits, report text are
+included in the browser URL. GitHub receives that information when the form opens, before you
+publish an issue. Review and remove private information before opening the form. Design files
+and screenshots require separate attachment. Publishing the issue requires submitting it on
+GitHub. Published issues are public and associated with your GitHub account. Project
+contributors use these reports to investigate problems. You can edit your submitted report
+on GitHub; GitHub manages the retention of information held by its service.
+
+Files you copy or share using Files or another app are handled by the provider you select.
 
 ## Apple's TestFlight service
 
