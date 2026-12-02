@@ -2825,6 +2825,87 @@ fn half_a_cylinders_side_moves_in_under_a_step() {
     moved_to(&b, &[[50.0, 0.0, 75.0]], -4.0, v, [5, 7, 4]);
 }
 
+/// A block 100 x 60 x 40 whose four top edges are rounded 28: the rounds' axes lie at
+/// z = 12, the top is left 44 x 4, and two rounds meet along a quarter ellipse from a corner
+/// of the top to a corner of the sides at z = 12.
+fn block_with_four_top_rounds() -> Body {
+    let b = make_box([-50.0, -30.0, 0.0], [100.0, 60.0, 40.0]).unwrap();
+    let edges = [
+        edge_at(&b, [-50.0, 0.0, 40.0]),
+        edge_at(&b, [0.0, -30.0, 40.0]),
+        edge_at(&b, [50.0, 0.0, 40.0]),
+        edge_at(&b, [0.0, 30.0, 40.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[28.0; 4], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`block_with_four_top_rounds`] with the round along y = -30 of radius `r`
+/// in place of 28, tangent to the top and to the side: at height z the body is the
+/// rectangle |x| <= X, -Ym <= y <= Yp, with X = 50 and Yp = 30 up to z = 12 and
+/// 22 + s, 2 + s above it (s = sqrt(28² - (z - 12)²), the three rounds of 28), and Ym = 30
+/// up to z = 40 - r and 30 - r + sqrt(r² - (z - 40 + r)²) above it (the round of `r`). The
+/// integral of 2 X (Yp + Ym) over the three stretches of z the two heights 12 and 40 - r cut.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn four_rounds_volume(r: f64) -> f64 {
+    let section = |z: f64| {
+        let s = (784.0 - (z - 12.0) * (z - 12.0)).max(0.0).sqrt();
+        let (x, yp) = if z <= 12.0 {
+            (50.0, 30.0)
+        } else {
+            (22.0 + s, 2.0 + s)
+        };
+        let ym = if z <= 40.0 - r {
+            30.0
+        } else {
+            30.0 - r + (r * r - (z - 40.0 + r) * (z - 40.0 + r)).max(0.0).sqrt()
+        };
+        2.0 * x * (yp + ym)
+    };
+    let (low, high) = (12.0_f64.min(40.0 - r), 12.0_f64.max(40.0 - r));
+    integral(0.0, low, section) + integral(low, high, section) + integral(high, 40.0, section)
+}
+
+/// Offset Face on a round changes its radius and keeps it tangent (solidcraft#23043). The
+/// round along y = -30 of [`block_with_four_top_rounds`], radius 28 on a convex edge, moved
+/// by -2 becomes the round of radius 26 between the same top and side, and by +2 the round
+/// of radius 30; its axis moves with the radius. Volumes: [`four_rounds_volume`].
+///
+/// The body keeps its 10 faces. With radius 26 the round leaves the side at z = 14, above
+/// the rounds beside it (z = 12), so on each end the side y = -30 meets the round beside
+/// it along a short arc from z = 12 to z = 14: 2 edges and 2 vertices more than the 20 and
+/// 12. With radius 30 it leaves the side at z = 10, below them, and it is the side x = +-50
+/// that meets the moved round along a short arc: 2 and 2 more again.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_picked_round_takes_the_radius_of_its_offset_and_stays_tangent() {
+    all_fixes();
+    let on_round = 28.0 * det::sin(PI / 4.0);
+    let at = [0.0, -2.0 - on_round, 12.0 + on_round];
+    let b = block_with_four_top_rounds();
+    assert!(rel(volume(&b), four_rounds_volume(28.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [10, 20, 12]);
+    moved_to(&b, &[at], -2.0, four_rounds_volume(26.0), [10, 22, 14]);
+    let b = block_with_four_top_rounds();
+    moved_to(&b, &[at], 2.0, four_rounds_volume(30.0), [10, 22, 14]);
+}
+
+/// [`a_picked_round_takes_the_radius_of_its_offset_and_stays_tangent`] on the body read back
+/// from its record, as an application holds it (its straight edges lines by definition, its
+/// tolerance the record's): the same two bodies.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face pick, not ops geometry
+fn a_picked_round_on_a_body_read_from_its_record_changes_its_radius_the_same() {
+    all_fixes();
+    let on_round = 28.0 * det::sin(PI / 4.0);
+    let at = [0.0, -2.0 - on_round, 12.0 + on_round];
+    let (record, _) = block_with_four_top_rounds().to_record().unwrap();
+    for (d, r) in [(-2.0, 26.0), (2.0, 30.0)] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        moved_to(&b, &[at], d, four_rounds_volume(r), [10, 22, 14]);
+    }
+}
+
 /// A cylinder's side split along its rulings (a round stored as two halves, the half at
 /// x > 0 in two by the seam) moved out 4 whole: one cylinder r 54, V = 2916 pi 100, with
 /// the split's 5 faces, 9 edges (three arcs on each cap, three rulings), 6 vertices.

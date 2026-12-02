@@ -505,17 +505,24 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
-blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
-face" is decided face by face against the new surfaces. A new surface is bounded to the extent
-of the face it was offset from, and a face the move grew reaches past it. An analytic one is
-measured by its implicit equation at nine points of the face, and any other kind but an implicit
-offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
-proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same
-distance (the definition it keeps), and over the box its domain shares with the offset's base
-the net must be within the tolerance of `S + d n` at every parameter, by the certificate the
-sheet's stored bound is proved with (§3.1). The net stands on the base's exact extension, which
-keeps the base's parameters, so its part over the base's own domain is a net of the new surface
-itself; past that domain the new surface does not exist and nothing is compared.
+blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
+face that is itself a round (a fillet of circular section and constant radius between two faces that
+meet at an angle, as `IdentifyFillet` finds it) is not moved: it is taken off and put back at the
+radius of its offset surface, `r + d` where its outward normals point away from its section's centre
+(a round on a convex edge) and `r − d` where they point at it (a fillet in a concave one), so it
+stays tangent to the two faces and its axis moves (`picked_rounds`). Moved onto its offset surface
+instead it would keep its axis and reach neither face moved in, and pass through both moved out. The
+rounds that meet it at its ends come off and go back with it at their own sizes, as a mitred group
+does (`with_rounds_at_their_ends`). "Moved no face" is decided face by face against the new
+surfaces. A new surface is bounded to the extent of the face it was offset from, and a face the move
+grew reaches past it. An analytic one is measured by its implicit equation at nine points of the
+face, and any other kind but an implicit offset by dropping those nine points onto it: sampled
+tests. An implicit offset is decided by a proof (`lies_on_offset`): the face's surface must be the
+net of an offset sheet of the same distance (the definition it keeps), and over the box its domain
+shares with the offset's base the net must be within the tolerance of `S + d n` at every parameter,
+by the certificate the sheet's stored bound is proved with (§3.1). The net stands on the base's
+exact extension, which keeps the base's parameters, so its part over the base's own domain is a net
+of the new surface itself; past that domain the new surface does not exist and nothing is compared.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
 vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
 edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
