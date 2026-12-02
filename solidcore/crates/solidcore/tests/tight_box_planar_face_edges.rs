@@ -325,3 +325,64 @@ fn curve_and_curved_face_tight_box_memos_hit_and_match_uncached() {
         "expected shared face Exact memo hit on torus, got {face_hits_before} -> {face_hits_after}"
     );
 }
+
+/// #25037: warming the face tight-box memo with a `Shared` query never hides
+/// `SolidError::PreparationRequired` (missing UV trims or trim-cache trees) from a later
+/// `LazyBrep::Prepared` query on the unprepared body.
+#[test]
+fn prepared_tight_box_matches_cold_and_warm_memo() {
+    use solidcore::error::SolidError;
+    use solidcore::primitive::api_primitives::create_torus;
+    use solidcore::query::brep::LazyBrep;
+
+    let mut k = Kernel {
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    let torus = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
+    let mut plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+    let hole = create_cylinder(&mut k, Point3::new(20.0, 15.0, -1.0), 3.0, 12.0).unwrap();
+    plate = boolean_difference(&mut k, plate, hole).unwrap();
+
+    for body in [&torus, &plate] {
+        let cold_brep = calculate_tight_bounding_box(&k, LazyBrep::Prepared(body));
+        let cold_faces: Vec<_> = bp1::faces(body, None)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                (
+                    f,
+                    qf3::calculate_tight_bounding_box(&k, LazyBrep::Prepared(body), f),
+                )
+            })
+            .collect();
+
+        // Warm the memo via Shared queries (which lazily prepare on a private copy).
+        let _ = calculate_tight_bounding_box(&k, body).unwrap();
+        for &(f, _) in &cold_faces {
+            let _ = qf3::calculate_tight_bounding_box(&k, body, f).unwrap();
+        }
+
+        let warm_brep = calculate_tight_bounding_box(&k, LazyBrep::Prepared(body));
+        match (&cold_brep, &warm_brep) {
+            (Ok(a), Ok(b)) => assert_eq!(corner_bits(a), corner_bits(b)),
+            (
+                Err(SolidError::PreparationRequired { .. }),
+                Err(SolidError::PreparationRequired { .. }),
+            ) => {}
+            _ => panic!("brep Prepared mismatch: cold={cold_brep:?}, warm={warm_brep:?}"),
+        }
+
+        for (f, cold_face) in cold_faces {
+            let warm_face = qf3::calculate_tight_bounding_box(&k, LazyBrep::Prepared(body), f);
+            match (&cold_face, &warm_face) {
+                (Ok(a), Ok(b)) => assert_eq!(corner_bits(a), corner_bits(b)),
+                (
+                    Err(SolidError::PreparationRequired { .. }),
+                    Err(SolidError::PreparationRequired { .. }),
+                ) => {}
+                _ => panic!("face {f:?} Prepared mismatch: cold={cold_face:?}, warm={warm_face:?}"),
+            }
+        }
+    }
+}

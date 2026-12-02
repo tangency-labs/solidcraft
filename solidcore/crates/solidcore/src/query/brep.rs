@@ -327,6 +327,7 @@ pub fn calculate_tight_bounding_box<'a>(
     }
 
     let coords_checked = all_verts_in_bound && all_edges_in_bound;
+    let prepared_only = matches!(lb, LazyBrep::Prepared(_));
     let memo_salt = bounds_memo::salt(k, b);
     let record_face_box = |lb: &LazyBrep<'_>, f: FaceId, entry: bounds_memo::FaceBox| {
         if let Some(after) = memo_salt.and_then(|s| bounds_memo::face_digest(lb.get(), f, s)) {
@@ -345,18 +346,20 @@ pub fn calculate_tight_bounding_box<'a>(
             continue;
         }
         // Not upstream (#25037): reuse an unchanged face's memoized tight box (or certified
-        // contained upper bound) from an earlier body.
-        let digest_before = memo_salt.and_then(|s| bounds_memo::face_digest(lb.get(), f, s));
-        if let Some(d) = digest_before {
-            if let Some(cached) = bounds_memo::lookup(k, d) {
-                match cached {
-                    bounds_memo::FaceBox::Exact(exact) => {
-                        brep_bbox = brep_bbox.union(&exact);
-                        continue;
-                    }
-                    bounds_memo::FaceBox::Contained(upper) => {
-                        if upper.is_contained_by(&brep_bbox, 0.0) {
+        // contained upper bound) from an earlier body. `LazyBrep::Prepared` skips the lookup so
+        // warm entries can never hide `PreparationRequired` (missing UV trims or trim-cache trees).
+        if !prepared_only {
+            if let Some(d) = memo_salt.and_then(|s| bounds_memo::face_digest(lb.get(), f, s)) {
+                if let Some(cached) = bounds_memo::lookup(k, d) {
+                    match cached {
+                        bounds_memo::FaceBox::Exact(exact) => {
+                            brep_bbox = brep_bbox.union(&exact);
                             continue;
+                        }
+                        bounds_memo::FaceBox::Contained(upper) => {
+                            if upper.is_contained_by(&brep_bbox, 0.0) {
+                                continue;
+                            }
                         }
                     }
                 }

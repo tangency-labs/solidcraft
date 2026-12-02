@@ -527,11 +527,15 @@ pub fn calculate_tight_bounding_box<'a>(
     f: FaceId,
 ) -> Result<Extent3d> {
     let mut lb = b.into();
+    let prepared_only = matches!(lb, LazyBrep::Prepared(_));
     let salt = super::bounds_memo::salt(k, lb.get());
-    let digest_before = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s));
-    if let Some(d) = digest_before {
-        if let Some(super::bounds_memo::FaceBox::Exact(exact)) = super::bounds_memo::lookup(k, d) {
-            return Ok(exact);
+    if !prepared_only {
+        if let Some(d) = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s)) {
+            if let Some(super::bounds_memo::FaceBox::Exact(exact)) =
+                super::bounds_memo::lookup(k, d)
+            {
+                return Ok(exact);
+            }
         }
     }
     let mut face_bbox = Extent3d::new();
