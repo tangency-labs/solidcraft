@@ -1718,6 +1718,27 @@ mod tests {
     }
 
     #[test]
+    fn full_width_digits_and_operators_read_as_ascii() {
+        // #25525: Japanese, Chinese and Korean input methods type full-width digits and symbols.
+        assert_eq!(ev("５", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("１２．５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("１２，５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("（１＋２）＊３", Kind::Unitless).unwrap(), 9.0);
+        assert_eq!(ev("width／２－１", Kind::Length).unwrap(), 19.0);
+        assert_eq!(ev("２＾３ ％ ５", Kind::Unitless).unwrap(), 3.0);
+        assert_eq!(ev("max（１，２）", Kind::Unitless).unwrap(), 2.0);
+        assert_eq!(ev("２　１／８ in", Kind::Length).unwrap(), 2.125 * 25.4);
+        assert!((ev("１e３ mm", Kind::Length).unwrap() - 1000.0).abs() < 1e-9);
+        assert!(is_bare_number("－１２．５"));
+        assert!(is_literal("１２．５ mm"));
+        // Names and units keep their rules: full-width letters are no unit, and a full-width
+        // digit in a name stays the name's, kept as typed when the expression is renamed.
+        assert!(ev("５ ｍｍ", Kind::Length).is_err());
+        assert_eq!(references("w１＋１"), vec!["w１".to_string()]);
+        assert_eq!(rename_reference("width＋１．５", "width", "w"), "w＋１．５");
+    }
+
+    #[test]
     fn inch_and_foot_marks() {
         // #1502: `1"` in a millimetre design is an inch, `2'` two feet, straight or as primes.
         assert_eq!(ev("1\"", Kind::Length).unwrap(), 25.4);
