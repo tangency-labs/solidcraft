@@ -7643,3 +7643,34 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
 }
+
+/// #25577: rotating a rim notch cannot change the shell's volume. The expected
+/// value integrates disc sections less their circular lens, as derived in the issue.
+#[test]
+fn a_cut_sphere_notched_beside_its_meridian_shells_like_a_rotated_notch() {
+    crate::test_corpus::rig_fixes();
+    for base in [
+        [15.87516142891883, 1.9948056561399259, 0.0],
+        [14.041320990245964, 7.670808617667248, 0.0],
+    ] {
+        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
+        let cutter = make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap();
+        let cut = crate::boolean::boolean(sphere, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let notch = make_cylinder(base, 2.0, 12.0).unwrap();
+        let body = crate::boolean::boolean(cut, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -0.8).unwrap();
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        assert!(body.is_manifold_solid().unwrap());
+        let got = volume(&body);
+        assert!((got - 3_235.719_686).abs() < 1e-5, "base {base:?}: {got}");
+    }
+}
