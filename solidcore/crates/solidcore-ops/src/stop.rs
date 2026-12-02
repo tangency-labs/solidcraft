@@ -252,7 +252,14 @@ fn listed(flags: &[bool], want: bool) -> Vec<usize> {
 
 /// The far end of an extension `long` of `original` (record `before`, order `border`): the
 /// boundary edges of `long` that the middle of no boundary edge of `original` lies on (within
-/// `accept`). An edge `original` keeps, lengthened or not, holds that middle.
+/// `accept`), less the sides. An edge `original` keeps, lengthened or not, holds that middle.
+///
+/// A side runs out from a corner of `original`'s boundary to the far end: a law strip's end
+/// ruling, or a natural extension's side run square to its edge, neither holding a middle. So an
+/// edge through a corner is a side when one of its ends is a vertex of an edge that is plainly
+/// far, through no middle and no corner. Elsewhere it stays far: the far meridian of a sphere's
+/// lune runs from pole to pole, and a cone patch's far ruling leaves its apex for the continued
+/// rim, which holds a middle.
 fn far_edges(
     long: &Body,
     original: &Body,
@@ -261,26 +268,45 @@ fn far_edges(
     accept: f64,
 ) -> Result<Vec<EdgeId>> {
     let mut middles = Vec::new();
+    let mut corners: Vec<[f64; 3]> = Vec::new();
     for (i, e) in before.edges.iter().enumerate() {
         if e.uses.len() == 1 {
             middles.push(original.edge_middle(border, i)?);
+            for v in e.vertices {
+                if let Some(p) = before.vertices.get(v as usize).map(|x| x.point) {
+                    if !corners.contains(&p) {
+                        corners.push(p);
+                    }
+                }
+            }
         }
     }
     let (record, order) = long.to_record()?;
-    let mut far = Vec::new();
-    for (i, e) in record.edges.iter().enumerate() {
-        if e.uses.len() != 1 {
-            continue;
-        }
-        let mut continues = false;
-        for &m in &middles {
+    let on = |i: usize, points: &[[f64; 3]]| -> Result<bool> {
+        for &m in points {
             let nearest = long.edge_closest_point(&order, i, m)?;
             if nearest.is_some_and(|n| n.distance <= accept) {
-                continues = true;
-                break;
+                return Ok(true);
             }
         }
-        if !continues {
+        Ok(false)
+    };
+    // The boundary edges holding no middle, each with whether it passes through a corner.
+    let mut open = Vec::new();
+    for (i, e) in record.edges.iter().enumerate() {
+        if e.uses.len() == 1 && !on(i, &middles)? {
+            open.push((i, e.vertices, on(i, &corners)?));
+        }
+    }
+    let plainly: Vec<u32> = open
+        .iter()
+        .filter(|(_, _, corner)| !corner)
+        .flat_map(|(_, v, _)| *v)
+        .collect();
+    let mut far = Vec::new();
+    for (i, vertices, corner) in open {
+        let side = corner && vertices.iter().any(|v| plainly.contains(v));
+        if !side {
             far.push(order::edge(&order, i)?);
         }
     }
@@ -887,6 +913,75 @@ mod tests {
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         // The bodies are unchanged.
         assert_eq!(roof.counts().unwrap()[0], 2);
+    }
+
+    /// An extension whose sides leave the surface's corners at an angle (a law strip's end
+    /// rulings) is no far end there: the square 0..10 x 0..10 with a strip sewn on its edge
+    /// x = 10 splaying out to y -20..30 at x = 100 (each side 2/9 out per unit), stopped at the
+    /// wall x = 30, keeps the square and the strip to x = 30, 10 + 2 * 20 * 2/9 = 18.889 wide
+    /// there: 100 + 20 * (10 + 18.889) / 2 = 300 + 800/9. A wall at x = 30 only from y = 0 to
+    /// 5 leaves most of the strip with nothing to stop at.
+    #[test]
+    fn an_extension_splaying_from_the_corners_stops_at_the_body() {
+        all_fixes();
+        let short = sheet([0.0; 3], [10.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0);
+        let line =
+            |start: [f64; 3], end: [f64; 3]| solidcore_record::brep::Curve::Line { start, end };
+        let strip = crate::surface::ruled(
+            &line([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+            &line([100.0, -20.0, 0.0], [100.0, 30.0, 0.0]),
+            false,
+        )
+        .unwrap();
+        let (strip, _) = Body::from_record(&strip, true).unwrap();
+        let long = crate::stitch::sew(&[&short, &strip], 1e-6).unwrap().body;
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[5.0, 5.0, 0.0]];
+        let wall = make_box([30.0, -50.0, -5.0], [10.0, 100.0, 10.0]).unwrap();
+        let s = stop_extension(&long, &order, &short, &inside, &wall)
+            .unwrap()
+            .unwrap();
+        let (b, _) = Body::from_record(&s.record, true).unwrap();
+        let area = b.area(1e-9).unwrap();
+        let want = 300.0 + 800.0 / 9.0;
+        assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
+        assert!((b.bounds().unwrap().1[0] - 30.0).abs() < 1e-6);
+        let part = make_box([30.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
+        assert!(stop_extension(&long, &order, &short, &inside, &part)
+            .unwrap()
+            .is_none());
+    }
+
+    /// An edge through corners of the surface is the far end where nothing plainly far meets it:
+    /// the far meridian of a sphere's lune runs from pole to pole. Drawn flat, the square
+    /// 0..10 x 0..10 with a pointed piece sewn on its edge x = 10, its far edge one polyline from
+    /// the corner (10, 0) out to (20, 5) and back to the corner (10, 10). A wall from x = 15 across
+    /// only y -1..4 cuts off the piece's lower corner (it spans y 2.5..7.5 at x = 15) and leaves
+    /// the rest of that far edge kept: part of the extension never meets the wall.
+    #[test]
+    fn a_far_edge_from_corner_to_corner_stays_the_far_end() {
+        all_fixes();
+        let short = sheet([0.0; 3], [10.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0);
+        let piece = crate::surface::ruled(
+            &solidcore_record::brep::Curve::Line {
+                start: [10.0, 0.0, 0.0],
+                end: [10.0, 10.0, 0.0],
+            },
+            &solidcore_record::brep::Curve::Polyline {
+                points: vec![[10.0, 0.0, 0.0], [20.0, 5.0, 0.0], [10.0, 10.0, 0.0]],
+            },
+            false,
+        )
+        .unwrap();
+        let (piece, _) = Body::from_record(&piece, true).unwrap();
+        let long = crate::stitch::sew(&[&short, &piece], 1e-6).unwrap().body;
+        let (_, order) = long.to_record().unwrap();
+        let wall = make_box([15.0, -1.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
+        assert!(
+            stop_extension(&long, &order, &short, &[[5.0, 5.0, 0.0]], &wall)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A wall 10 wide and 2 high, extended under a stair (5 of it at z = 20, 5 at z = 30) is

@@ -152,13 +152,14 @@ pub fn is_open(outline: &Loop2) -> bool {
     }
 }
 
-/// How far along `toward` from `end` its line leaves the box round a section, `rect` its
-/// rectangle's corners in order (mm). `None` for a zero `toward`, a degenerate `rect` or a line
-/// along the box.
+/// How far past `end` along `toward` any point of a member's end leaves the box round a
+/// section, `rect` its rectangle's corners in order: the farthest over `end` and the rectangles
+/// `sections` placed square to the line at `end` (mm). `None` for a zero `toward`, a degenerate
+/// `rect` or every line along the box.
 #[must_use]
-pub fn exit_through_box(end: Vec3, toward: Vec3, rect: [Vec3; 4]) -> Option<f64> {
+pub fn reach_through_box(end: Vec3, toward: Vec3, sections: &[[Vec3; 4]], rect: [Vec3; 4]) -> Option<f64> {
     match which(OpKind::Planar) {
-        Which::Solidcore => Solidcore.exit_through_box(end, toward, rect),
+        Which::Solidcore => Solidcore.reach_through_box(end, toward, sections, rect),
     }
 }
 
@@ -291,7 +292,9 @@ pub fn plane_point(plane: &Plane, point: Vec2) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::{board_drill, constraint, footprint, joint_turn as turn, paper_gaps, sketch_arc, stroke_runs as stroke};
+    use solidcore_ops::{constraint, footprint, joint_turn as turn, sketch_arc};
+    use solidcraft_features_drawing::ops::{paper_gaps, stroke_runs as stroke};
+    use solidcraft_features_holes::ops::board_drill;
 
     #[test]
     fn routed_planar_helpers_are_solidcores() {

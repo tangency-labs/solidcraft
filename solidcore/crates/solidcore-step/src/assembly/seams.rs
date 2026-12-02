@@ -28,10 +28,12 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
 use solidcore::nurbs::math::gamma;
+use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve as BCurve, Frame, Surface as BSurface, Vertex};
+use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
 use super::{Assembly, Bound, EdgeB, R, index, unsupported};
+use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
@@ -230,7 +232,7 @@ fn axis(s: &BSurface) -> Option<Axis> {
         }
         BSurface::Cone { frame: f, radius_at_origin, half_angle } => {
             let (origin, z) = frame(f);
-            let apex = origin + z * (-radius_at_origin / half_angle.tan());
+            let apex = origin + z * (-radius_at_origin / det::tan(*half_angle));
             let poles = if *half_angle > 0.0 { [Some(apex), None] } else { [None, Some(apex)] };
             Some(Axis { origin, z, kind: Kind::Ruled, poles, period: TAU })
         }
@@ -265,11 +267,18 @@ fn axis(s: &BSurface) -> Option<Axis> {
 /// parameter's ends collapse to (a pole), if they do.
 fn spline_axis(s: &BSurface, eval: &SurfaceEval) -> Option<Axis> {
     let dom = eval.domain();
-    let (dir, period) = match (dom.period[0], dom.period[1]) {
-        (Some(p), None) => (0, p),
-        (None, Some(p)) => (1, p),
+    let dir = match dom.period {
+        [Some(_), None] => 0,
+        [None, Some(_)] => 1,
         _ => return None,
     };
+    spline_axis_in(s, eval, dir)
+}
+
+/// The spline's seam frame for a loop winding in `dir`.
+fn spline_axis_in(s: &BSurface, eval: &SurfaceEval, dir: usize) -> Option<Axis> {
+    let dom = eval.domain();
+    let period = dom.period.get(dir).copied().flatten()?;
     let ((s0, s1), (o0, o1)) = if dir == 0 { (dom.range[0]?, dom.range[1]?) } else { (dom.range[1]?, dom.range[0]?) };
     // The control points at the start of the closed parameter, the knots clamped: the first
     // column (u index 0) or the first entry of every row (v index 0).
@@ -307,7 +316,7 @@ const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.
 
 /// `p` turned by `angle` about the axis through `o` along unit `k` (right-handed).
 fn turned(p: Vec3, o: Vec3, k: Vec3, angle: f64) -> Vec3 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = det::sin_cos(angle);
     let x = p - o;
     o + x * c + k.cross(x) * s + k * (k.dot(x) * (1.0 - c))
 }
@@ -494,17 +503,37 @@ impl Assembly<'_> {
             if periods.iter().all(Option::is_none) {
                 continue;
             }
-            let found = axis(&surface).or_else(|| spline_axis(&surface, &eval));
+            let mut found = axis(&surface).or_else(|| spline_axis(&surface, &eval));
             let poles: Vec<Vec3> = found.iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
             let mut up = Vec::new();
             let mut down = Vec::new();
             // On a torus a face may wind round its tube instead, and on a spline closed in v it
             // can only wind that way: its loops turn in v, not u. Counted as turns about the frame.
-            let v_turns = matches!(surface, BSurface::Torus { .. }) || found.as_ref().is_some_and(|ax| ax.kind.winds_in() == 1);
             let mut tube = false;
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
                 let mut w = self.winding(&eval, es, periods, &poles)?;
+                // A spline closed in both directions has two possible seam curves. The rims of
+                // the band tell us which parameter wraps. Both rims must wrap the same way.
+                if dom.iter().all(Option::is_some)
+                    && face.loops.len() == 2
+                    && matches!(surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. })
+                {
+                    let dir = match w {
+                        [1 | -1, 0] => Some(0),
+                        [0, 1 | -1] => Some(1),
+                        _ => None,
+                    };
+                    if let Some(dir) = dir {
+                        if found.as_ref().is_some_and(|ax| ax.kind.winds_in() != dir) {
+                            return Err(format!("face #{}: {}", face.origin, unsupported("bounds winding in different spline parameters")));
+                        }
+                        if found.is_none() {
+                            found = spline_axis_in(&surface, &eval, dir);
+                        }
+                    }
+                }
+                let v_turns = matches!(surface, BSurface::Torus { .. }) || found.as_ref().is_some_and(|ax| ax.kind.winds_in() == 1);
                 if v_turns && w[0] == 0 && w[1].abs() == 1 {
                     tube = true;
                     w = [w[1], 0];
@@ -722,7 +751,7 @@ impl Assembly<'_> {
                 let (da, db) = (pa - ax.origin, pb - ax.origin);
                 let (ra, rb) = (da - ax.z * da.dot(ax.z), db - ax.z * db.dot(ax.z));
                 let (z, x) = crate::kernel::square_frame(ax.z, if ra.len() >= rb.len() { da } else { db }).ok_or("a seam along the sphere's axis")?;
-                let latitude = |d: Vec3| d.dot(z).atan2(d.dot(x));
+                let latitude = |d: Vec3| det::atan2(d.dot(z), d.dot(x));
                 let (ta, tb) = (latitude(da), latitude(db));
                 if !(ta.abs() <= 0.5 * PI + 1e-9 && tb.abs() <= 0.5 * PI + 1e-9) {
                     return Err(unsupported("a seam between loops at opposite angles"));
@@ -745,7 +774,7 @@ impl Assembly<'_> {
                 let centre = ax.origin + x * *major;
                 let tube = |p: Vec3| {
                     let d = p - centre;
-                    d.dot(z).atan2(d.dot(x))
+                    det::atan2(d.dot(z), d.dot(x))
                 };
                 let (ta, tb) = (tube(pa), tube(pb));
                 let up = (tb - ta).rem_euclid(TAU);
@@ -765,7 +794,7 @@ impl Assembly<'_> {
                 let r = (da - z * h).len();
                 let y = z.cross(x);
                 let db = pb - ax.origin;
-                let back = (-(db.dot(y).atan2(db.dot(x)))).rem_euclid(TAU);
+                let back = (-(det::atan2(db.dot(y), db.dot(x)))).rem_euclid(TAU);
                 if !(back > 1e-9) {
                     return Err("a seam of no length".into());
                 }
@@ -773,8 +802,7 @@ impl Assembly<'_> {
                 (BCurve::Circle { frame: Frame { origin: arr(centre), x_axis: arr(x), y_axis: arr(y) }, radius: r }, [-back, 0.0], false)
             }
             Kind::Iso { line, dir, .. } => {
-                // Each vertex's parameter along the line, the one the surface is not closed in
-                // (a pole's from its end of that range).
+                // Each vertex's parameter along the seam (a pole's from its end of that range).
                 let across = 1 - dir;
                 let Some((v0, v1)) = eval.domain().range.get(across).copied().flatten() else {
                     return Err("a closed spline with no range across it".into());
@@ -786,7 +814,28 @@ impl Assembly<'_> {
                         _ => eval.project(p, None, f64::INFINITY).and_then(|q| q.get(across).copied()).ok_or("a seam vertex off its surface")?,
                     })
                 };
-                let (va, vb) = (v_of(pa)?, v_of(pb)?);
+                let (mut va, mut vb) = (v_of(pa)?, v_of(pb)?);
+                if eval.domain().period.get(across).is_some_and(Option::is_some) {
+                    // The face is on the left of the positive rim: increasing v for a rim in
+                    // +u, decreasing u for one in +v. At the end of the knot range the same
+                    // vertex has two parameters. Use the one on the band's side.
+                    if *dir == 0 && va > vb {
+                        if va == v1 {
+                            va = v0;
+                        } else if vb == v0 {
+                            vb = v1;
+                        }
+                    } else if *dir == 1 && va < vb {
+                        if va == v0 {
+                            va = v1;
+                        } else if vb == v1 {
+                            vb = v0;
+                        }
+                    }
+                    if (va < vb) != (*dir == 0) || va == vb {
+                        return Err(unsupported("a spline band whose seam crosses its knot range"));
+                    }
+                }
                 let along = va < vb;
                 (line.clone(), if along { [va, vb] } else { [vb, va] }, along)
             }
@@ -838,7 +887,15 @@ impl Assembly<'_> {
             }
         }
         let i = index(self.edges.len())?;
-        self.edges.push(EdgeB { curve, interval, vertices, tolerance: self.tol, pcurve_tolerance: self.pcurve_tolerance(), form: None });
+        self.edges.push(EdgeB {
+            curve,
+            interval,
+            vertices,
+            tolerance: self.tol,
+            pcurve_tolerance: self.pcurve_tolerance(),
+            form: None,
+            origin: None,
+        });
         Ok(i)
     }
 
@@ -940,15 +997,20 @@ impl Assembly<'_> {
     /// rest so: read as the patch turned over, the solid came in with both faces on the patch
     /// and no volume. Turning such a face over is still right where the file has its loop the
     /// wrong way round, so a face is completed only where a face it shares an edge with lies on
-    /// a torus facing the same way: then the patch is that face's, and this one is the rest. That
+    /// a torus facing the same way, or on a plane that settles the loop's way round
+    /// ([`Self::patch_beside`]): then the patch is that face's, and this one is the rest. That
     /// torus may be another: two rings joined into one body are each the torus less the disc of
     /// it inside the other (#20550). The face gets the torus's two seams (a circle round the axis and one round the
     /// tube, through a new vertex, in the middle of the widest stretches of longitude and tube
     /// angle its loops keep clear of, where its torus is turned to start) as its outer bound,
     /// and its loops become its holes. A face on a sphere is completed the same way
-    /// ([`Self::complete_sphere_outside`]). Returns how many faces were completed.
-    pub(crate) fn complete_outsides(&mut self) -> R<usize> {
+    /// ([`Self::complete_sphere_outside`]). `shells` are the solid's shells, each face with the
+    /// side it takes in its shell. Returns how many faces were completed.
+    pub(crate) fn complete_outsides(&mut self, shells: &[Vec<(u32, bool)>]) -> R<usize> {
         let mut completed = 0;
+        // Each face's side in its shell, where an oriented face takes the other one.
+        let sides: HashMap<usize, bool> = shells.iter().flatten().map(|&(f, side)| (f as usize, side)).collect();
+        let sides = &sides;
         // The faces each edge bounds, so a face's neighbours are found without a pass over all.
         let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
         for (fi, f) in self.faces.iter().enumerate() {
@@ -963,7 +1025,7 @@ impl Assembly<'_> {
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
             if let BSurface::Sphere { frame, radius } = face.surface.clone() {
-                if self.complete_sphere_outside(fi, &frame, radius, &users)? {
+                if self.complete_sphere_outside(fi, &frame, radius, &users, sides)? {
                     completed += 1;
                 }
                 continue;
@@ -989,7 +1051,7 @@ impl Assembly<'_> {
                 let d = p - o;
                 let h = d.dot(z);
                 let rho = (d - z * h).len();
-                [d.dot(y).atan2(d.dot(x)), h.atan2(rho - major_radius)]
+                [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, rho - major_radius)]
             };
             let mut samples: Vec<[f64; 2]> = Vec::new();
             let mut outside = true;
@@ -1035,7 +1097,7 @@ impl Assembly<'_> {
             // only beside a sphere, so a torus beside a sphere would be completed alone and the
             // pair would close as the torus less the sphere; such a pair stays refused.
             let same = |s: &BSurface| matches!(s, BSurface::Torus { .. });
-            if !outside || !self.patch_beside(fi, &loops, &users, same) {
+            if !outside || !self.patch_beside(fi, &loops, &users, sides, same) {
                 continue;
             }
             // The seams go through the middle of the widest stretch of longitude and of tube
@@ -1066,19 +1128,19 @@ impl Assembly<'_> {
         let o = Vec3::from(frame.origin);
         let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
         let z = x.cross(y);
-        let radial = x * u.cos() + y * u.sin();
-        let ring_radius = major_radius + minor_radius * w.cos();
-        let p = o + radial * ring_radius + z * (minor_radius * w.sin());
+        let radial = x * det::cos(u) + y * det::sin(u);
+        let ring_radius = major_radius + minor_radius * det::cos(w);
+        let p = o + radial * ring_radius + z * (minor_radius * det::sin(w));
         let v = index(self.vertices.len())?;
         self.vertices.push(Vertex { point: arr(p), tolerance: self.tol });
         // Round the axis the way u runs, round the tube the way v runs: the torus's whole
         // (u, v) box, counter-clockwise.
         let ring = BCurve::Circle {
-            frame: Frame { origin: arr(o + z * (minor_radius * w.sin())), x_axis: arr(radial), y_axis: arr(z.cross(radial)) },
+            frame: Frame { origin: arr(o + z * (minor_radius * det::sin(w))), x_axis: arr(radial), y_axis: arr(z.cross(radial)) },
             radius: ring_radius,
         };
-        let tube_x = radial * w.cos() + z * w.sin();
-        let tube_y = z * w.cos() - radial * w.sin();
+        let tube_x = radial * det::cos(w) + z * det::sin(w);
+        let tube_y = z * det::cos(w) - radial * det::sin(w);
         let tube = BCurve::Circle {
             frame: Frame { origin: arr(o + radial * major_radius), x_axis: arr(tube_x), y_axis: arr(tube_y) },
             radius: minor_radius,
@@ -1131,11 +1193,11 @@ impl Assembly<'_> {
                 if n.cross(z).len() <= 1e-9 {
                     // Round the axis: its tube angle.
                     let h = d.dot(z);
-                    w_at = Some(h.atan2((d - z * h).len() - major_radius));
+                    w_at = Some(det::atan2(h, (d - z * h).len() - major_radius));
                 } else if n.dot(z).abs() <= 1e-9 {
                     // Round the tube: its longitude.
                     let dc = c - o;
-                    u_at = Some(dc.dot(y).atan2(dc.dot(x)));
+                    u_at = Some(det::atan2(dc.dot(y), dc.dot(x)));
                 }
             }
             let mut surface = face.surface.clone();
@@ -1162,15 +1224,112 @@ impl Assembly<'_> {
     }
 
     /// A face sharing an edge with one of `loops` (of face `fi`; `users` the faces each edge
-    /// bounds) lies on a surface `same` takes for face `fi`'s, and faces the same way as face `fi`.
-    fn patch_beside(&self, fi: usize, loops: &[Vec<(u32, bool)>], users: &HashMap<u32, Vec<usize>>, same: impl Fn(&BSurface) -> bool) -> bool {
+    /// bounds) lies on a surface `same` takes for face `fi`'s, and faces the same way as face `fi`;
+    /// or it lies on a plane that settles the loops' way round (#25090): a ring or ball cut flat
+    /// is the flat and the rest of the torus or sphere round it. A plane face's outer loop runs
+    /// counter-clockwise about its normal, so a plane face whose outer loop does
+    /// ([`Self::plane_settled`]) has its loops the right way round; where, in the shell, it runs
+    /// every edge it shares with face `fi` against face `fi` (as two faces of a closed shell run
+    /// an edge they share), face `fi`'s loops are the right way round too. `sides` is each face's
+    /// side in its shell (the natural normal or not), where it differs from the face's own.
+    fn patch_beside(
+        &self,
+        fi: usize,
+        loops: &[Vec<(u32, bool)>],
+        users: &HashMap<u32, Vec<usize>>,
+        sides: &HashMap<usize, bool>,
+        same: impl Fn(&BSurface) -> bool,
+    ) -> bool {
         let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
-        loops
+        let mut planes: Vec<usize> = Vec::new();
+        for &(e, _) in loops.iter().flatten() {
+            for &gi in users.get(&e).into_iter().flatten() {
+                let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
+                if g.forward == forward && same(&g.surface) {
+                    return true;
+                }
+                if matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }) && !planes.contains(&gi) {
+                    planes.push(gi);
+                }
+            }
+        }
+        // A use's way in its shell: its way about the natural normal, turned where the shell
+        // takes the face's other side.
+        let side = |f: usize| sides.get(&f).copied().or_else(|| self.faces.get(f).map(|g| g.forward));
+        let Some(own) = side(fi) else { return false };
+        for gi in planes {
+            let (Some(g), Some(theirs)) = (self.faces.get(gi), side(gi)) else { continue };
+            let shared: Vec<bool> = g
+                .loops
+                .iter()
+                .filter_map(|l| match l {
+                    Bound::Edges(es) => Some(es),
+                    Bound::Vertex(_) => None,
+                })
+                .flatten()
+                .flat_map(|&(ge, gway)| loops.iter().flatten().filter(move |u| u.0 == ge).map(move |&(_, way)| (way == own) != (gway == theirs)))
+                .collect();
+            if !shared.is_empty() && shared.iter().all(|against| *against) && self.plane_settled(gi) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Face `gi`, on a plane, has its loops the right way round: the loop that certainly encloses
+    /// the most, by the areas integrated along the pcurves (the measure and the choice the reader
+    /// makes of every face's outer loop, [`super::largest_loop`]), runs counter-clockwise about
+    /// the plane's natural normal. The pcurves are those of the edges' NURBS forms
+    /// ([`nurbs_form`]), whose control points the plane's affine parameters map exactly (a circle
+    /// on a plane has no closed form of its own); a use with none settles nothing. The answer only
+    /// decides whether a face is completed, so pcurves that can't be made (an error of the pcurve
+    /// maker, such as a face past its limit on edge uses) settle nothing either, and the import
+    /// goes on with the face as read.
+    fn plane_settled(&self, gi: usize) -> bool {
+        let Some(g) = self.faces.get(gi) else { return false };
+        let edge_loops: Vec<Vec<(u32, bool)>> = g
+            .loops
             .iter()
-            .flatten()
-            .filter_map(|u| users.get(&u.0))
-            .flatten()
-            .any(|&gi| gi != fi && self.faces.get(gi).is_some_and(|g| g.forward == forward && same(&g.surface)))
+            .filter_map(|l| match l {
+                Bound::Edges(es) => Some(es.clone()),
+                Bound::Vertex(_) => None,
+            })
+            .collect();
+        let mut forms: Vec<Vec<(BCurve, [f64; 2], u32, bool, f64)>> = Vec::new();
+        for l in &edge_loops {
+            let mut loop_forms = Vec::new();
+            for &(e, way) in l {
+                let Some(edge) = self.edges.get(e as usize) else { return false };
+                let Some((curve, interval)) = nurbs_form(&edge.curve, edge.interval) else { return false };
+                loop_forms.push((curve, interval, e, way, edge.pcurve_tolerance));
+            }
+            forms.push(loop_forms);
+        }
+        let uses: Vec<Vec<pcurve::EdgeUse<'_>>> = forms
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|(curve, interval, edge, forward, tolerance)| pcurve::EdgeUse {
+                        edge: *edge,
+                        curve,
+                        interval: *interval,
+                        forward: *forward,
+                        tolerance: *tolerance,
+                        given: None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let Ok(exact) = pcurve::exact_pcurves(&g.surface, &uses, self.pcurve_tolerance(), None) else { return false };
+        let Some(pcs) = exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<Curve2>>>()).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let sizes: Vec<Option<(f64, f64)>> = edge_loops
+            .iter()
+            .zip(&pcs)
+            .map(|(l, pc)| super::loop_area(l, pc, [false, false]).and_then(|scale| super::loop_area_integrated(l, pc, scale.abs())))
+            .collect();
+        super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0)
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when it is the outside of its
@@ -1180,12 +1339,20 @@ impl Assembly<'_> {
     /// A ball written as two faces sharing one loop, a cap and the rest round it, has the rest
     /// so, and read as the cap turned over it came in with both faces on the cap and no mass.
     /// As on a torus, the face is completed only where a face it shares an edge with lies on the
-    /// same sphere facing the same way. Its sphere is turned (any frame about its centre is the
+    /// same sphere facing the same way, or on a plane that settles the loop's way round (a ball
+    /// cut flat). Its sphere is turned (any frame about its centre is the
     /// same surface) to put the upper pole inside the patch, towards the loop's mean point, and
     /// its x axis through the loop's first vertex: the loop then runs once round the axis the
     /// way u falls, so the face covers the lower pole, and gets its seam to it as a cap bounded
     /// by one circle does ([`Self::add_seams`]). Returns whether it was completed.
-    fn complete_sphere_outside(&mut self, fi: usize, frame: &Frame, radius: f64, users: &HashMap<u32, Vec<usize>>) -> R<bool> {
+    fn complete_sphere_outside(
+        &mut self,
+        fi: usize,
+        frame: &Frame,
+        radius: f64,
+        users: &HashMap<u32, Vec<usize>>,
+        sides: &HashMap<usize, bool>,
+    ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
         let [Bound::Edges(l)] = face.loops.as_slice() else { return Ok(false) };
         if l.is_empty() || super::seam_only(l) {
@@ -1209,7 +1376,7 @@ impl Assembly<'_> {
                 points.push(p);
                 let d = p - o;
                 let h = d.dot(z);
-                let q = [d.dot(y).atan2(d.dot(x)), h.atan2((d - z * h).len())];
+                let q = [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, (d - z * h).len())];
                 let q = match path.last() {
                     Some(l) => [l[0] + wrap(q[0] - l[0]), q[1]],
                     None => q,
@@ -1232,7 +1399,7 @@ impl Assembly<'_> {
         let tol = self.tol;
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
-        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, same) {
+        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same) {
             return Ok(false);
         }
         // The new axis, towards the loop's mean point, and the x axis through its first vertex.
@@ -1248,7 +1415,7 @@ impl Assembly<'_> {
         let mut prev: Option<f64> = None;
         for p in points.iter().chain(points.first()) {
             let d = *p - o;
-            let a = d.dot(ey).atan2(d.dot(ex));
+            let a = det::atan2(d.dot(ey), d.dot(ex));
             if let Some(b) = prev {
                 turned += wrap(a - b);
             }
@@ -1713,7 +1880,7 @@ impl Assembly<'_> {
             let y = n.cross(x);
             let y = if (pb - before).dot(y) >= 0.0 { y } else { -y };
             let d = pa - c;
-            let theta = d.dot(y).atan2(d.dot(x)).rem_euclid(TAU);
+            let theta = det::atan2(d.dot(y), d.dot(x)).rem_euclid(TAU);
             let radius = (pb - c).len();
             if !(theta * radius > self.tol) {
                 return Ok(None);
@@ -1991,7 +2158,12 @@ impl Assembly<'_> {
         if let Some((i, j)) = pair {
             if ax.kind == Kind::Ruled {
                 let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
-                self.seat_on_ruling(va, vb, d, eval)?;
+                let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
+                if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) {
+                    self.seat_on_ruling(vb, va, d, eval)?;
+                } else {
+                    self.seat_on_ruling(va, vb, d, eval)?;
+                }
             }
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
         }
@@ -2474,7 +2646,7 @@ impl Assembly<'_> {
             BCurve::Spline { .. } | BCurve::RationalSpline { .. } => x,
             curve => {
                 let c = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                let Some(t) = crate::topology::project(&c, lo, hi, &[], p) else { return Ok(None) };
+                let Some(t) = crate::topology::project(&c, lo, hi, &[], p, false) else { return Ok(None) };
                 if !c.point(t).is_some_and(|q| q.dist(p) <= self.tol) {
                     return Ok(None);
                 }
@@ -2491,7 +2663,7 @@ impl Assembly<'_> {
         let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
         let p = c.point(t).ok_or("split point")?;
         let (curve, [lo, hi], [a, b], tolerance) = (edge.curve.clone(), edge.interval, edge.vertices, edge.tolerance);
-        let pcurve_tolerance = edge.pcurve_tolerance;
+        let (pcurve_tolerance, origin) = (edge.pcurve_tolerance, edge.origin);
         if !(t > lo && t < hi) {
             return Err("a split outside its edge".into());
         }
@@ -2502,7 +2674,7 @@ impl Assembly<'_> {
             x.interval = [lo, t];
             x.vertices = [a, v];
         }
-        self.edges.push(EdgeB { curve, interval: [t, hi], vertices: [v, b], tolerance, pcurve_tolerance, form: None });
+        self.edges.push(EdgeB { curve, interval: [t, hi], vertices: [v, b], tolerance, pcurve_tolerance, form: None, origin });
         for f in &mut self.faces {
             for l in &mut f.loops {
                 let Bound::Edges(es) = l else { continue };
@@ -2576,7 +2748,7 @@ impl Perpendicular {
     /// `p`'s angle about the axis, right-handed.
     fn angle(&self, p: Vec3) -> f64 {
         let d = p - self.origin;
-        d.dot(self.y).atan2(d.dot(self.x))
+        det::atan2(d.dot(self.y), d.dot(self.x))
     }
 
     /// The Bézier pieces of a curve's NURBS form on `interval` (a line, circle or ellipse on its
@@ -2655,7 +2827,7 @@ impl Perpendicular {
                 return None;
             }
             let d = *p - self.origin;
-            let r = d.dot(self.x).hypot(d.dot(self.y));
+            let r = det::hypot(d.dot(self.x), d.dot(self.y));
             if !(r > 0.0) {
                 return None;
             }
@@ -2668,7 +2840,7 @@ impl Perpendicular {
         if !(hi - lo < PI) {
             return None;
         }
-        let r = least * (0.5 * (hi - lo)).cos();
+        let r = least * det::cos(0.5 * (hi - lo));
         let pad = gamma(16) * (PI + far) + if tol > 0.0 { tol / r } else { 0.0 };
         (pad.is_finite() && r > 0.0).then_some(([a0 + lo, a0 + hi], pad))
     }

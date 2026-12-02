@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("open")
         .noundo()
         .doc_only()
-        .params("drawing: id (from drawing.list) → as drawing.inspect. The drawing commands then change it; the model's wait until drawing.close"),
+        .params("drawing: id (from drawing.list) or name (one only one drawing has) → as drawing.inspect. The drawing commands then change it; the model's wait until drawing.close"),
     CommandSpec::new("drawing.close", "Close Drawing", close)
         .any_part()
         .icon("close")
@@ -95,7 +95,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .params("→ closed: the drawing's id, or null when none was open"),
     CommandSpec::new("drawing.delete", "Delete Drawing", delete).any_part().icon("delete").doc_only().params(
-        "drawing: id → deleted: its id; closed when it was open (one undo step of the model)",
+        "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
         "→ {id, name, units, projection, updates: automatic or deferred, language, font, line_group, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
@@ -143,10 +143,23 @@ fn text<'a>(cmd: &str, p: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
-/// The design's drawing `p.drawing` names, by id.
+/// The design's drawing `p.drawing` names, refused as `cmd`: by its id (drawing.list) first, else
+/// by a name only one drawing has, as a sheet is named. A name two drawings share is refused,
+/// naming their ids.
 fn named(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
-    let id = str_(p, "drawing").and_then(ids::decode).ok_or_else(|| bad(cmd, "`drawing` must be a drawing's id (drawing.list)"))?;
-    s.doc.drawing(id).map(|d| d.id).ok_or_else(|| bad(cmd, format!("the design has no drawing {}", ids::encode(id))))
+    let given = str_(p, "drawing").ok_or_else(|| bad(cmd, "`drawing` must be a drawing's id or name (drawing.list)"))?;
+    if let Some(d) = ids::decode(given).and_then(|id| s.doc.drawing(id)) {
+        return Ok(d.id);
+    }
+    let called: Vec<u64> = s.doc.drawings.iter().filter(|d| d.name == given).map(|d| d.id).collect();
+    match called.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(bad(cmd, format!("the design has no drawing `{given}`, by id or by name (drawing.list)"))),
+        many => {
+            let listed: Vec<String> = many.iter().map(|id| ids::encode(*id)).collect();
+            Err(bad(cmd, format!("{} drawings are called `{given}`: give one's id ({})", many.len(), listed.join(", "))))
+        }
+    }
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -422,7 +435,7 @@ pub(super) fn view_label(d: &Drawing, view: &View) -> String {
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
             }
-            ViewKind::Pictorial { parent, diagonal } => {
+            ViewKind::Pictorial { parent, diagonal, .. } => {
                 label.push_str(match diagonal {
                     Diagonal::AboveRight => "Pictorial above right of ",
                     Diagonal::AboveLeft => "Pictorial above left of ",
@@ -633,6 +646,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
         Note::Fit(Warning::Chars { count, max }) => json!({"fit": "chars", "count": count, "max": max}),
         Note::Fit(Warning::Height) => json!({"fit": "height"}),
         Note::Fit(Warning::Width) => json!({"fit": "width"}),
+        Note::Fit(Warning::Clipped) => json!({"fit": "clipped"}),
         Note::Refused(why) => json!({"refused": why}),
     };
     let cell = |shown: &CellText| {

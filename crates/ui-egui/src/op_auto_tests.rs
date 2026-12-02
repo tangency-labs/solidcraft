@@ -242,6 +242,24 @@ fn hidden_bodies_take_no_part() {
     assert_eq!(op(&mut h), NEW);
 }
 
+#[test]
+fn extrude_cut_dialog_omits_the_mesh_from_automatic_targets() {
+    let mut h = Harness::new();
+    let path = h.dir.join("scan.obj");
+    std::fs::write(&path, "v 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
+    let scan = h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    h.app.run("component.activate", json!({"component": scan["component"]})).unwrap();
+    for (name, x) in [("Block", 10), ("Hidden", 30)] {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    h.app.run("browser.visibility", json!({"items": ["Hidden"], "visible": false})).unwrap();
+    rect_sketch(&mut h, [0.0, 0.0], [15.0, 5.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    pick(&mut h, CUT);
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].1["targets"], json!(["Block"]));
+}
+
 /// Pipe and Thicken don't choose their operation, yet a Cut from their windows leaves a hidden
 /// body alone too: two 20 mm boxes, the second hidden, a path through both at half height.
 #[test]
@@ -342,7 +360,7 @@ fn an_emboss_with_no_target_face_from_its_window_leaves_hidden_bodies_alone() {
     }
     // The square over the hidden B meets no shown body. Joined, it goes into A as a separate
     // piece, as any Join tool that meets none of its targets does; that rule is not this test's.
-    let refusal = json!(solidcraft_ui_text::tr("dialog.no_shown_body_show_one").to_string());
+    let refusal = json!(tr!("dialog.no_shown_body_show_one").to_string());
     for (deboss, hidden, b, sent, kept) in &found {
         let ok = if *hidden == 1 {
             let shown = Some(json!(["A", "C"]));
@@ -462,7 +480,7 @@ fn a_new_body_edited_to_join_or_with_every_body_hidden_leaves_hidden_bodies_alon
     h.app.run("browser.visibility", json!({"items": ["A", "B"], "visible": false})).unwrap();
     edit(&mut h, Some(CUT));
     let refused = h.app.dialog.as_ref().map(|d| crate::dialogs::apply_commands(&h.app, d));
-    assert_eq!(refused, Some(Err(solidcraft_ui_text::tr("dialog.no_shown_body").to_string())));
+    assert_eq!(refused, Some(Err(tr!("dialog.no_shown_body").to_string())));
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     let kept = [volume(&h, "A"), volume(&h, "B"), volume(&h, "T")];

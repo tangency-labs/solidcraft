@@ -31,7 +31,7 @@ pub(crate) struct ExportForm {
 }
 
 fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 
 /// The `drawing.export` parameters for `form` on the sheet `sheet`, without the path.
@@ -77,9 +77,9 @@ pub(crate) fn outside_count(outside: &Value) -> usize {
 /// is, and how many objects lie outside the sheet when any do. The file is written either way.
 pub(crate) fn saved_status(path: &str, reply: &Value) -> String {
     match outside_count(&reply["outside_sheet"]) {
-        0 => solidcraft_ui_text::format("ui.saved_to", &[("path", path)]),
-        1 => solidcraft_ui_text::format("ui.drawing_export.saved_outside_one", &[("path", path)]),
-        count => solidcraft_ui_text::format("ui.drawing_export.saved_outside_other", &[("path", path), ("count", &count.to_string())]),
+        0 => tr!("ui.saved_to", path = path),
+        1 => tr!("ui.drawing_export.saved_outside_one", path = path),
+        count => tr!("ui.drawing_export.saved_outside_other", path = path, count = &count.to_string()),
     }
 }
 
@@ -106,17 +106,17 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let sheets = app.session.drawing("drawing.inspect").map(|d| d.sheets.len()).unwrap_or_default();
     let (cancel, go) = super::inset(ui, |ui| {
         let labels = FORMATS.map(|(label, _, _)| tr(label));
-        let r = ui_kit::choice_row(ui, tr("ui.drawing_export.format"), "drawing:export:format", &mut form.format, &labels);
+        let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.format"), "drawing:export:format", &mut form.format, &labels);
         crate::scenario::publish_handle("drawing:export:format", r.rect.center());
         if FORMATS[form.format.min(FORMATS.len() - 1)].1 == "pdf" {
             let mut pages = usize::from(form.all_sheets);
-            let options = [tr("ui.drawing_export.this_sheet"), tr("ui.drawing_export.all_sheets")];
-            let r = ui_kit::choice_row(ui, tr("ui.drawing_export.sheets"), "drawing:export:sheets", &mut pages, &options);
+            let options = [tr!("ui.drawing_export.this_sheet"), tr!("ui.drawing_export.all_sheets")];
+            let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.sheets"), "drawing:export:sheets", &mut pages, &options);
             crate::scenario::publish_handle("drawing:export:sheets", r.rect.center());
             form.all_sheets = pages == 1;
             let mut text = usize::from(form.text_outlines);
-            let options = [tr("ui.drawing_export.text_real"), tr("ui.drawing_export.text_outlines")];
-            let r = ui_kit::choice_row(ui, tr("ui.drawing_export.text"), "drawing:export:text", &mut text, &options);
+            let options = [tr!("ui.drawing_export.text_real"), tr!("ui.drawing_export.text_outlines")];
+            let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.text"), "drawing:export:text", &mut text, &options);
             crate::scenario::publish_handle("drawing:export:text", r.rect.center());
             form.text_outlines = text == 1;
             let note = if form.all_sheets && sheets > 1 { "ui.drawing_export.pdf_pages" } else { "ui.drawing_export.pdf_note" };
@@ -129,9 +129,9 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         ui.separator();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = ui_kit::button(ui, tr("ui.drawing_export.export"), Button::Normal);
+                let go = ui_kit::button(ui, tr!("ui.drawing_export.export"), Button::Normal);
                 crate::scenario::publish_handle("drawing:export:go", go.rect.center());
-                let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
+                let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
                 (cancel, go.clicked())
             })
             .inner
@@ -209,7 +209,7 @@ pub(super) mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "the panel closes");
         let path = h.dir.join("drawing.pdf").to_string_lossy().into_owned();
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, solidcraft_ui_text::format("ui.saved_to", &[("path", &path)]), "nothing off the sheet: the status as it was");
+        assert_eq!(said, tr!("ui.saved_to", path = &path), "nothing off the sheet: the status as it was");
     }
 
     /// With two tables off the paper the file is still written, and the status line says how many
