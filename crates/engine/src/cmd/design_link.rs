@@ -128,13 +128,18 @@ fn ordinary_windows_path(path: &str) -> Option<String> {
     let root_ok = if lead.is_empty() {
         names.next().is_some_and(|drive| matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())) && rest.len() > 2
     } else {
-        names.next().is_some_and(|server| !server.is_empty()) && names.next().is_some_and(|share| !share.is_empty())
+        names.next().zip(names.next()).is_some_and(|(server, share)| [server, share].into_iter().all(|n| !n.is_empty() && win32_name(n)))
     };
     (root_ok && names.filter(|name| !name.is_empty()).all(win32_name)).then(|| format!("{lead}{rest}"))
 }
 
-/// Whether a file or folder name means the same in an ordinary Windows path as in a verbatim one.
+/// Whether a file or folder name means the same in an ordinary Windows path as in a verbatim one:
+/// no character the ordinary form reads as a separator or wildcard, no trailing dot or space, no
+/// device name.
 fn win32_name(name: &str) -> bool {
+    if name.contains(['/', ':', '*', '?', '"', '<', '>', '|']) {
+        return false;
+    }
     let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
     let numbered = |kind: &str| {
         stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(kind))
@@ -156,10 +161,15 @@ pub(super) fn resolve(design: Option<&str>, link: &str) -> PathBuf {
 
 /// Whether `file` is in the folder of the design saved at `design`, or below it, with directory
 /// aliases resolved as a link's path is kept ([`link_target`]). An unsaved design has no folder.
+/// The folder is taken as written and as it really is ([`real_file`]): on Windows only the second
+/// matches a real path when the design was opened by a short name (`RUNNER~1`), in other letter
+/// case or through a mapped drive.
 pub(super) fn inside_design_folder(design: Option<&str>, file: &Path) -> bool {
-    base_dir(design)
-        .and_then(|base| relative(&base, &link_target(file)))
-        .is_some_and(|rel| !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, PathPart::Normal(_))))
+    let target = link_target(file);
+    let below = |base: &Path| {
+        relative(base, &target).is_some_and(|rel| !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, PathPart::Normal(_))))
+    };
+    base_dir(design).is_some_and(|base| below(&base) || real_file(&base).is_some_and(|real| real != base && below(&real)))
 }
 
 /// One link's path, kept for a design saved at `from`, as a design saved at `to` keeps it: the
@@ -843,6 +853,7 @@ mod tests {
         assert_eq!(ordinary_windows_path(r"\\?\C:\Users\a\board.kicad_pcb").as_deref(), Some(r"C:\Users\a\board.kicad_pcb"));
         assert_eq!(ordinary_windows_path(r"\\?\d:\").as_deref(), Some(r"d:\"));
         assert_eq!(ordinary_windows_path(r"\\?\UNC\server\share\x.sc").as_deref(), Some(r"\\server\share\x.sc"));
+        assert_eq!(ordinary_windows_path(r"\\?\UNC\server\share").as_deref(), Some(r"\\server\share"));
         for kept in [
             r"C:\Users\a.sc",
             "/home/a/board.kicad_pcb",
@@ -857,6 +868,13 @@ mod tests {
             r"\\?\C:\dir\COM1",
             r"\\?\C:\dir\lpt²",
             r"\\?\UNC\server\share\aux .sc",
+            r"\\?\C:\a\..\b.sc",
+            r"\\?\C:\a\.\b.sc",
+            r"\\?\C:\a\b.sc.",
+            r"\\?\C:\a\b.sc ",
+            r"\\?\C:\a/b.sc",
+            r"\\?\UNC\.\pipe\x",
+            r"\\?\UNC\?\C:\x",
         ] {
             assert_eq!(ordinary_windows_path(kept), None, "{kept}");
         }
