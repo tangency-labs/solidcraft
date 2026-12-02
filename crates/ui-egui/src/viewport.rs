@@ -13448,7 +13448,8 @@ mod tests {
         h.app.tool = crate::tools::Tool::for_command("sketch.line");
         h.frames(2);
         let start = h.app.viewport.rect.unwrap().center();
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
         let before = h.app.cam;
         h.frame_with(vec![egui::Event::PointerMoved(start), button(start, true)]);
