@@ -960,14 +960,12 @@ fn fillet_beside_a_modelled_thread_finishes() {
 /// long, and C12x1.75x60 (`Size`) on a d12 shaft 14 long.
 #[test]
 fn an_older_designs_custom_threads_open_and_build_as_they_did() {
-    use solidcraft_doc::thread_forms::ThreadItem;
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "Size", "expression": "Custom 12x1.75x60", "unit": "text"}));
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 15, "body_name": "A"}));
     run(&mut s, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 6, "height": 14, "body_name": "B", "operation": "new"}));
-    let wide =
-        run(&mut s, "solid.thread", json!({"face": [5, 0, 7.5], "designation": "Custom 10x1.5x90", "modeled": true}))["feature"].as_u64().unwrap();
-    let named = run(&mut s, "solid.thread", json!({"face": [46, 0, 7], "designation": "Size", "modeled": true}))["feature"].as_u64().unwrap();
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 7.5], "designation": "Custom 10x1.5x90", "modeled": true}));
+    run(&mut s, "solid.thread", json!({"face": [46, 0, 7], "designation": "Size", "modeled": true}));
     // What format 76 wrote: the `custom` form and the old designation, here and in the parameter.
     let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     old["format"] = json!("solidcraft/76");
@@ -985,9 +983,6 @@ fn an_older_designs_custom_threads_open_and_build_as_they_did() {
     let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     let errors: Vec<&String> = reopened.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
     assert!(errors.is_empty(), "{errors:?}");
-    let built = |id: u64| reopened.model.state().threads.iter().find(|t| t.feature == id).map(|t| (t.series, t.major_diameter, t.pitch));
-    assert_eq!(built(wide), Some((ThreadItem::Custom, 10.0, 1.5)));
-    assert_eq!(built(named), Some((ThreadItem::Custom, 12.0, 1.75)));
     for (body, r, len, d, p, angle) in [("A", 5.0, 15.0, 10.0, 1.5, 90.0), ("B", 6.0, 14.0, 12.0, 1.75, 60.0)] {
         let want = PI * r * r * len - len / p * ext_turn_at(d, p, r, angle);
         let (got, now) = (exact_volume(&reopened, body), exact_volume(&s, body));
@@ -998,6 +993,9 @@ fn an_older_designs_custom_threads_open_and_build_as_they_did() {
     let designations: Vec<&str> =
         saved["features"].as_array().unwrap().iter().filter(|f| f["type"] == "thread").filter_map(|f| f["designation"].as_str()).collect();
     assert_eq!(designations, ["Custom 10x1.5x90", "Size"]);
+    let series: Vec<&str> =
+        saved["features"].as_array().unwrap().iter().filter(|f| f["type"] == "thread").filter_map(|f| f["series"].as_str()).collect();
+    assert_eq!(series, ["custom", "custom"]);
     assert!(
         saved["text_params"].as_array().unwrap().iter().any(|p| p["name"] == "Size" && p["text"] == "Custom 12x1.75x60"),
         "{}",
