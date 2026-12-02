@@ -3844,6 +3844,74 @@ mod tests {
         net
     }
 
+    /// #17875: a cylinder r 10 x 10 chamfered by its radius keeps the chord of the circle
+    /// class on its cone to the apex: the net as built and a cone of its own made to the
+    /// same apex and rim certify; the net moved by (1, 1, 1) 1e-3, and the chord given a
+    /// sagitta, are refused.
+    #[test]
+    fn a_chamfer_round_a_circle_is_certified_on_its_cone_only() {
+        use crate::surface::procedural_blend::BlendRef;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let rim = *b
+            .edge_list()
+            .iter()
+            .min_by(|&&x, &&y| {
+                let d = |e| {
+                    crate::query::api_queries::edge_closest_point(
+                        &k,
+                        &b,
+                        e,
+                        Point3::new(0.0, 10.0, 10.0),
+                    )
+                    .unwrap()
+                    .closest
+                    .distance
+                };
+                d(x).total_cmp(&d(y))
+            })
+            .unwrap();
+        crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut b, &[rim], 10.0, 0, 1, 1.0)
+            .unwrap();
+        let (net, round) = b
+            .face_list()
+            .iter()
+            .find_map(|&f| {
+                let s = b.face(f).ok()?.surface.as_ref()?;
+                match s.procedural_blend() {
+                    Some(BlendRef::Exact { round, .. }) if round.class() == ExactClass::Chord => {
+                        Some((s.clone(), round.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .expect("the chamfer keeps the chord");
+        round.recertify(&k, &net).unwrap();
+        let own = Surface::from(
+            crate::primitive::api_primitives::create_cone_surface(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                0.0,
+                10.0,
+            )
+            .unwrap(),
+        );
+        round.recertify(&k, &own).unwrap();
+        assert!(round.recertify(&k, &moved(&k, &net, 1e-3)).is_err());
+        let bulged = round.clone().with_sagitta(0.5).unwrap();
+        assert!(bulged.recertify(&k, &net).is_err());
+    }
+
     /// A circle-class round's definition is the torus its net is on, a stated distance from
     /// the supports' class torus within the tolerance the class was read at (2e-5 here): the
     /// net as built is at 0, the net moved by (1, 1, 1) 1e-7 is at sqrt 3 1e-7, and the net
