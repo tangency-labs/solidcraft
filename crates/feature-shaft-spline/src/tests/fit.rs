@@ -16,8 +16,8 @@ use crate::fit::{
 };
 use crate::involute::{External, Fit, hub_for, spline_pair};
 use crate::outline::{distance, on_circle, rotated, space_section};
-use crate::{MAX_CURVE_POINTS, MAX_LENGTH, Outline, Pair, Part, Piece, Point, Role, in_range};
 use crate::teeth_error::{FIT_DISTANCE, TeethFailure, Why};
+use crate::{MAX_CURVE_POINTS, MAX_LENGTH, Outline, Pair, Part, Piece, Point, Role, in_range};
 use cad_values::MAX_BEZIER_CTRL;
 
 fn shaft_of(module: f64, teeth: u32, shift: f64) -> External {

@@ -13,15 +13,15 @@ use super::common::{Dice, HOSTILE, HOSTILE_COUNTS, failure, operation};
 use crate::involute::{External, Fit, Internal};
 use crate::master_spline::{self, Circle, Form as MasterForm};
 use crate::mesh::{Body, Material};
+use crate::round_face_body;
 use crate::shaft_spline::{
     self, INVOLUTE_FIT, INVOLUTE_SHAFT, Numbers, Reasons, SERRATION_SHAFT, STRAIGHT_FIT, STRAIGHT_SHAFT, SplineCorner, SplineForm, SplineMake,
     SplineMaster, SplineNumbers, master_refused, refused,
 };
-use crate::round_face_body;
 use crate::straight::{self, SerratedHub, Serration, StraightHub, StraightSpline, TipCorner};
-use crate::{Motion, Outline, Pair, Part, Piece, Point, Role, bspline, fit, involute, mesh};
 use crate::teeth_error::ErrorKind;
 use crate::teeth_error::{CHORD, FILLET_SEPARATION, FIT_DISTANCE, PlanRefusal, SplineQuantity, TeethFailure, Why};
+use crate::{Motion, Outline, Pair, Part, Piece, Point, Role, bspline, fit, involute, mesh};
 
 /// Every public function and method of the tooth modules, as `module::Type::name` for a method and
 /// `module::name` for a function, in the order of the sources.
@@ -676,15 +676,15 @@ fn a_serration_with_all_but_parallel_flanks_has_no_sharp_tip_to_give() {
 fn sweep_round_face(s: &mut Sweep) {
     use crate::round_face::{self, BandEdge, BandFace, End, Extent, Met, Round};
     use crate::seat::SeatFrame;
-    use cad_values::{Plane, Vec3};
     use crate::tests::common::plane_of;
+    use cad_values::{Plane, Vec3};
 
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
     let plain_frame = plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    let plain = SeatFrame { plane: plain_frame.clone(), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
+    let plain = SeatFrame { plane: plain_frame, inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
     for k in 0..HOSTILE.len() {
         let hostile_frame = plane_of(v(k), v(k + 3), v(k + 5));
-        let hostile = SeatFrame { plane: hostile_frame.clone(), inward: arg(k + 1), room: arg(k + 2), at: v(k + 4) };
+        let hostile = SeatFrame { plane: hostile_frame, inward: arg(k + 1), room: arg(k + 2), at: v(k + 4) };
         let extents = [Extent { low: -2.0, high: 30.0, across: 12.0 }, Extent { low: arg(k), high: arg(k + 1), across: arg(k + 2) }];
         let answers = [
             Met::Nothing,
@@ -720,7 +720,7 @@ fn sweep_round_face(s: &mut Sweep) {
                 let _ = s.call("round_face::grow_block", || round_face::grow_block(seat, arg(k), body, arg(k + 1), arg(k + 2), arg(k + 3)));
                 let _ = s.call("round_face::grow_block", || round_face::grow_block(seat, 10.0, body, 1.0, 0.5, 0.5));
             }
-            let round = |frame: &Plane, radius: f64| Some(Round { frame: frame.clone(), radius });
+            let round = |frame: &Plane, radius: f64| Some(Round { frame: *frame, radius });
             let faces = [
                 BandFace {
                     cylinder: round(&plain_frame, 10.0),
@@ -753,9 +753,10 @@ fn sweep_refusals_and_bodies(s: &mut Sweep) {
     use crate::tests::common::plane_of;
     use cad_values::Vec3;
 
-    let body = solidcraft_kernel::route::cylinder(Vec3::ZERO.into(), Vec3::Z.into(), 10.0, 30.0).ok();
+    let body = solidcraft_kernel::route::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
-    let plain = SeatFrame { plane: plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
+    let plain =
+        SeatFrame { plane: plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
     for k in 0..HOSTILE.len() {
         let refused = s.call("lib::Refused::teeth", || {
             Refused::teeth("hostile", TeethFailure::OutOfRange { what: "number", value: arg(k), above: arg(k + 1), up_to: arg(k + 2) })
@@ -767,7 +768,8 @@ fn sweep_refusals_and_bodies(s: &mut Sweep) {
         let Some(body) = &body else { continue };
         for seat in [&plain, &seat] {
             let _ = s.call("round_face_body::round_face_extent", || round_face_body::round_face_extent(body, seat));
-            let _ = s.call("round_face_body::round_face_past_end", || round_face_body::round_face_past_end(body, seat, arg(k), k % 2 == 0, arg(k + 1)));
+            let _ =
+                s.call("round_face_body::round_face_past_end", || round_face_body::round_face_past_end(body, seat, arg(k), k % 2 == 0, arg(k + 1)));
             let _ = s.call("round_face_body::round_face_stands_over", || {
                 round_face_body::round_face_stands_over(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
             });
@@ -826,19 +828,15 @@ fn hostile_numbers_through_every_public_function_never_panic_or_hang() {
 fn sweep_seat_and_section(s: &mut Sweep) {
     use crate::seat::{self, RoundFace};
     use crate::section::{self, EndChamfer};
-    use cad_values::Vec3;
     use crate::tests::common::plane_of;
+    use cad_values::Vec3;
 
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
     let plain_frame = plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let plain_face = RoundFace { axis_point: Vec3::ZERO, axis: Vec3::Z, radius: 10.0, start: 0.0, end: 30.0 };
     let tooth = [
         Piece::Arc { centre: [0.0, 0.0], radius: 10.0, start: -0.2, sweep: 0.4, role: Role::Tip },
-        Piece::Line {
-            from: [10.0 * 0.2_f64.cos(), 10.0 * 0.2_f64.sin()],
-            to: [8.0 * 0.3_f64.cos(), 8.0 * 0.3_f64.sin()],
-            role: Role::Flank,
-        },
+        Piece::Line { from: [10.0 * 0.2_f64.cos(), 10.0 * 0.2_f64.sin()], to: [8.0 * 0.3_f64.cos(), 8.0 * 0.3_f64.sin()], role: Role::Flank },
     ];
     for k in 0..HOSTILE.len() {
         let hostile_frame = plane_of(v(k), v(k + 3), v(k + 5));

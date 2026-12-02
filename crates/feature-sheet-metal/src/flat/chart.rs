@@ -51,11 +51,6 @@ impl Flatten {
         }
     }
 
-    /// The kernel's map.
-    pub(crate) fn map(&self) -> &FlatMap {
-        &self.0
-    }
-
     /// Where the panel's point of parameters `p` lies in the flat.
     pub(crate) fn point(&self, p: Vec2) -> Vec2 {
         dev::flat_point(&self.0, p)

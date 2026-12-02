@@ -18,8 +18,9 @@
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::prelude::*;
-use solidcraft_feature_sheet_metal::{Bead, BeadAgainst, BeadFace, BeadOutline, BeadPart, BeadRefusal, BeadSection, Fold, FormEdge, FormSurface, Surface};
+use solidcraft_feature_sheet_metal::{
+    Bead, BeadAgainst, BeadFace, BeadOutline, BeadPart, BeadRefusal, BeadSection, Fold, FormEdge, FormSurface, Surface,
+};
 use solidcraft_kernel::{EdgeSpec, FaceSpec, SurfSpec};
 
 use crate::sheet_surface::Piece;

@@ -4,11 +4,11 @@
 //! boolean union can't join: their faces would coincide).
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
-use solidcraft_kernel::affine::loop_crosses_itself;
 use solidcore_record::brep::{Brep, Curve, Frame, Surface};
 use solidcraft_geom::Ring;
-use solidcraft_math::prelude::*;
+use solidcraft_kernel::affine::loop_crosses_itself;
 pub use solidcraft_kernel::lip_refusal::LipRefusal;
+use solidcraft_math::prelude::*;
 
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};

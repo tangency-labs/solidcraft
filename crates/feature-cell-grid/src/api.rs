@@ -2,8 +2,8 @@
 //! outer loop is the field, a loop inside it a keep-out), each cell's opening as regions to cut
 //! or raise. The spec, the plan and the cells are the record's (`crate::data`).
 
-use cad_values::{Loop2, Region2};
 use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use cad_values::{Loop2, Region2};
 
 use solidcraft_kernel_api::Backend;
 

@@ -34,18 +34,9 @@ pub fn pair_tools(
             return Err(KernelError::Failed(format!("finger joint: the {which} body is not a manifold solid")));
         }
     }
-    let Some((first_tools, second_tools)) = crate::ops::finger_joint::pair_tools(
-        first,
-        second,
-        first_world,
-        second_world,
-        feature_world,
-        count,
-        clearance,
-        edge_offset,
-        inverted,
-    )
-    .map_err(|error| KernelError::Failed(format!("finger joint: {error}")))?
+    let Some((first_tools, second_tools)) =
+        crate::ops::finger_joint::pair_tools(first, second, first_world, second_world, feature_world, count, clearance, edge_offset, inverted)
+            .map_err(|error| KernelError::Failed(format!("finger joint: {error}")))?
     else {
         return Ok(None);
     };

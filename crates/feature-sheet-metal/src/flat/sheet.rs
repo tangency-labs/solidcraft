@@ -6,9 +6,8 @@
 //! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
-use crate::data::{Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip, Sheet, Surface, Tail, ZoneEnds};
-use cad_values::{Vec2, Vec3};
-use cad_values::{Region2, Seg2};
+use crate::data::{Bend, Datum, Lap};
+use cad_values::Vec3;
 
 use solidcraft_math::prelude::*;
 

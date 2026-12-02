@@ -39,10 +39,10 @@
 use std::f64::consts::TAU;
 
 use crate::MAX_TEETH;
+use crate::Refused;
 use crate::mesh::Material;
 use crate::outline::{Outline, Piece, Point, Role, rotated};
 use crate::pair::{Motion, Pair};
-use crate::Refused;
 use crate::teeth_error::{TeethFailure, Why};
 
 /// Which part gives up a tooth for the master spline.

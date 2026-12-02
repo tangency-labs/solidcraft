@@ -6,13 +6,13 @@
 pub mod board_drill;
 pub mod bore_copies;
 pub mod entry_rise;
+pub mod entry_rise_body;
 pub mod hole_spacing;
 pub mod hole_stacks;
-pub mod ops;
-pub mod hole_stacks_data;
 pub mod hole_stacks_api;
+pub mod hole_stacks_data;
 pub mod hole_stacks_route;
-pub mod entry_rise_body;
+pub mod ops;
 
 /// Why a hole helper refuses its input: the helper and the reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

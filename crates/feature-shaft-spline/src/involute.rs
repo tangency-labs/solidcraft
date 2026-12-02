@@ -22,14 +22,14 @@
 //! splines.
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use crate::Refused;
 use crate::bound::{Bend, atan_over, exact, half_width, magnitude, neg, off, pi, rotated_ivl, sqr, taylor, taylor_from_end};
 use crate::mesh::Material;
 use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, curve_tolerance, on_circle, sampled};
 use crate::pair::{Motion, Pair, Part};
-use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
-use crate::Refused;
-use solidcraft_math::interval::Ivl;
 use crate::teeth_error::{FILLET_SEPARATION, TeethFailure, Why};
+use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
+use solidcraft_math::interval::Ivl;
 use solidcraft_math::interval::next_up;
 
 /// The involute function `tan a - a` of an angle in radians.

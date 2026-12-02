@@ -14,10 +14,10 @@ use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 // offers the bound.
 use solidcraft_math::prelude::*;
 
-use crate::frame_data::Segment;
 /// A validated exact segment and its terminal data, independent of display polylines: the
 /// record's piece ([`crate::frame_data::PieceData`]), made and checked here.
 pub use crate::frame_data::PieceData as Piece;
+use crate::frame_data::Segment;
 pub use crate::frames_api::PathRefusal as Refusal;
 
 /// Minimum stock length and radius (mm), as the frame-member command has always used.
@@ -307,8 +307,9 @@ pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Vec2, turn: f6
     for (i, p) in path.iter().enumerate() {
         if let Segment::Arc { center, axis, angle, .. } = p.segment {
             let radial = unit(p.a - center).ok_or(Refusal::Arc)?;
-            let inward = solidcraft_kernel::affine::region_inward_bound_dotted(region, at, [x.x, x.y, x.z], [y.x, y.y, y.z], [radial.x, radial.y, radial.z])
-                .map_err(|_| Refusal::Profile)?;
+            let inward =
+                solidcraft_kernel::affine::region_inward_bound_dotted(region, at, [x.x, x.y, x.z], [y.x, y.y, y.z], [radial.x, radial.y, radial.z])
+                    .map_err(|_| Refusal::Profile)?;
             if p.a.distance(center) + inward <= MIN_LENGTH + 2e-3 {
                 return Err(Refusal::Bend(i));
             }

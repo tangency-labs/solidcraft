@@ -204,7 +204,13 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let shape = if is_sketch {
         solidcraft_feature_cell_grid::data::CellShape::Hexagon
     } else {
-        keyword(p, "shape", cmd, solidcraft_feature_cell_grid::data::CellShape::Hexagon, "hexagon, square, triangle, circle, polygon, voronoi or sketch")?
+        keyword(
+            p,
+            "shape",
+            cmd,
+            solidcraft_feature_cell_grid::data::CellShape::Hexagon,
+            "hexagon, square, triangle, circle, polygon, voronoi or sketch",
+        )?
     };
     // The parse above took `shape` exactly as the record's snake_case name, so the string tells.
     if p.get("shape").and_then(Value::as_str) != Some("voronoi") {
@@ -316,7 +322,8 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("`margin` must be 0 or more, not {v} mm")));
             }
             if v > 0.0
-                && (clip != solidcraft_feature_cell_grid::data::Clip::Whole || keepout_clip.is_some_and(|c| c != solidcraft_feature_cell_grid::data::Clip::Whole))
+                && (clip != solidcraft_feature_cell_grid::data::Clip::Whole
+                    || keepout_clip.is_some_and(|c| c != solidcraft_feature_cell_grid::data::Clip::Whole))
             {
                 return Err(bad(
                     cmd,

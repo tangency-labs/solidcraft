@@ -50,9 +50,9 @@
 
 use std::f64::consts::{PI, TAU};
 
+use cad_values::Loop2;
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
-use cad_values::Loop2;
 
 use super::exact;
 use super::free::{self, Cell as FreeCell, intersections};

@@ -45,7 +45,6 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -4427,7 +4426,11 @@ impl SurfaceSheet {
         // Two pieces that meet anywhere but where one runs on into the next would put the sheet's
         // material where it has some already.
         for (i, a) in segs.iter().enumerate() {
-            if segs.iter().skip(i + 2).any(|b| !solidcraft_feature_sheet_metal::crossings(std::slice::from_ref(a), std::slice::from_ref(b)).is_empty()) {
+            if segs
+                .iter()
+                .skip(i + 2)
+                .any(|b| !solidcraft_feature_sheet_metal::crossings(std::slice::from_ref(a), std::slice::from_ref(b)).is_empty())
+            {
                 return err("a contour flange's profile crosses itself");
             }
         }

@@ -6,8 +6,8 @@ use std::f64::consts::{PI, TAU};
 
 use super::common::{Dice, why};
 use crate::mesh::{Body, Material};
-use crate::{Outline, Piece, Point, Role};
 use crate::teeth_error::Why;
+use crate::{Outline, Piece, Point, Role};
 
 fn line(from: Point, to: Point) -> Piece {
     Piece::Line { from, to, role: Role::Flank }

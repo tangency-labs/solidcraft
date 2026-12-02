@@ -13,7 +13,6 @@
 use std::collections::HashSet;
 
 use solidcore_record::{Loop2, Region2, Vec2};
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
 
 use crate::{DocError, Result, SurfaceSheet};

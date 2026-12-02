@@ -29,12 +29,12 @@
 //! No proportions here are taken from a standard.
 use std::f64::consts::{PI, TAU};
 
+use crate::Refused;
 use crate::mesh::Material;
 use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, rotated};
 use crate::pair::{Motion, Pair, Part};
-use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
-use crate::Refused;
 use crate::teeth_error::{TeethFailure, Why};
+use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
 
 // -------------------------------------------------------------------------------------------------
 // Plane geometry

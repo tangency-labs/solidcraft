@@ -25,14 +25,7 @@ pub(super) struct WallFrame {
 /// (unit direction `axis`), on the wall of radius `radius`: `None` unless the plane is parallel
 /// to the axis and `tol` (times ten) from touching the wall. An exterior wall needs the normal
 /// pointing away from the axis; a bore takes either side.
-pub(super) fn wall_frame(
-    normal: Vec3,
-    w: Vec3,
-    axis: Vec3,
-    radius: f64,
-    convex: bool,
-    tol: f64,
-) -> Option<WallFrame> {
+pub(super) fn wall_frame(normal: Vec3, w: Vec3, axis: Vec3, radius: f64, convex: bool, tol: f64) -> Option<WallFrame> {
     if normal.dot(axis).abs() > 1e-8 {
         return None;
     }
@@ -49,23 +42,13 @@ pub(super) fn wall_frame(
         normal * if s < 0.0 { -1.0 } else { 1.0 }
     };
     let radial = unit(radial)?;
-    let tangent = if convex {
-        axis.cross(radial)
-    } else {
-        radial.cross(axis)
-    };
+    let tangent = if convex { axis.cross(radial) } else { radial.cross(axis) };
     Some(WallFrame { radial, tangent })
 }
 
 /// The angle of `p` about the axis through `o` (unit direction `axis`), from `radial` towards
 /// `tangent`, in (-pi, pi].
-pub(super) fn angle_about(
-    p: Vec3,
-    o: Vec3,
-    axis: Vec3,
-    radial: Vec3,
-    tangent: Vec3,
-) -> f64 {
+pub(super) fn angle_about(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
     let w = p - o;
     let w = w - axis * w.dot(axis);
     w.dot(tangent).atan2(w.dot(radial))
@@ -76,12 +59,7 @@ pub(super) fn angle_about(
 ///
 /// # Errors
 /// When `axis` is zero or not finite.
-pub(super) fn line_along_axis(
-    a: Vec3,
-    b: Vec3,
-    axis: Vec3,
-    tol: f64,
-) -> Result<bool, &'static str> {
+pub(super) fn line_along_axis(a: Vec3, b: Vec3, axis: Vec3, tol: f64) -> Result<bool, &'static str> {
     let axis = unit(axis).ok_or("the axis is not a direction")?;
     let d = b - a;
     Ok(d.cross(axis).length() <= 1e-7 * (1.0 + d.length()) + tol)
@@ -90,25 +68,13 @@ pub(super) fn line_along_axis(
 /// Whether the circle of `radius` with the frame `origin`, `x_axis`, `y_axis` is the circle of
 /// the wall of radius `r` round the axis through `o` (direction `axis`): the same radius, its
 /// plane square to the axis and its centre on it.
-pub(super) fn circle_round_axis(
-    origin: Vec3,
-    x_axis: Vec3,
-    y_axis: Vec3,
-    radius: f64,
-    o: Vec3,
-    axis: Vec3,
-    r: f64,
-) -> bool {
+pub(super) fn circle_round_axis(origin: Vec3, x_axis: Vec3, y_axis: Vec3, radius: f64, o: Vec3, axis: Vec3, r: f64) -> bool {
     let (Some(axis), Some(z)) = (unit(axis), unit(x_axis.cross(y_axis))) else {
         return false;
     };
     let c = origin - o;
     let off = c - axis * c.dot(axis);
-    r.is_finite()
-        && r > 0.0
-        && (radius - r).abs() <= 1e-7 * (1.0 + r)
-        && z.dot(axis).abs() >= 1.0 - 1e-9
-        && off.length() <= 1e-7 * (1.0 + r)
+    r.is_finite() && r > 0.0 && (radius - r).abs() <= 1e-7 * (1.0 + r) && z.dot(axis).abs() >= 1.0 - 1e-9 && off.length() <= 1e-7 * (1.0 + r)
 }
 
 /// The cosine `[zc, p, q]` (`y = zc + p cos φ + q sin φ`, φ the angle round the wall) that the
@@ -144,18 +110,11 @@ pub(super) fn ellipse_on_wall(
     // The map (cos t, sin t) -> wall point must be r times a rotation or reflection.
     let (n00, n01, n10, n11) = (a * xr, b * yr, a * xt, b * yt);
     let r2 = r * r;
-    let off = (n00 * n00 + n01 * n01 - r2)
-        .abs()
-        .max((n10 * n10 + n11 * n11 - r2).abs())
-        .max((n00 * n10 + n01 * n11).abs());
+    let off = (n00 * n00 + n01 * n01 - r2).abs().max((n10 * n10 + n11 * n11 - r2).abs()).max((n00 * n10 + n01 * n11).abs());
     if off > 1e-6 * r2 {
         return None;
     }
-    Some([
-        zc,
-        (a * a * xz * xr + b * b * yz * yr) / r,
-        (a * a * xz * xt + b * b * yz * yt) / r,
-    ])
+    Some([zc, (a * a * xz * xr + b * b * yz * yr) / r, (a * a * xz * xt + b * b * yz * yt) / r])
 }
 
 /// The box `[x_low, x_high, y_low, y_high]` round the cosine `y = zc + p cos(x / r) + q sin(x / r)`
@@ -191,9 +150,7 @@ mod angle_tests {
     #[test]
     fn the_angle_about_an_axis_runs_from_radial_towards_tangent() {
         let (z, x, y, o) = (Vec3::from([0.0, 0.0, 1.0]), Vec3::from([1.0, 0.0, 0.0]), Vec3::from([0.0, 1.0, 0.0]), Vec3::from([0.0; 3]));
-        assert!(
-            (angle_about(Vec3::from([0.0, 2.0, 5.0]), o, z, x, y) - std::f64::consts::FRAC_PI_2).abs() < 1e-12
-        );
+        assert!((angle_about(Vec3::from([0.0, 2.0, 5.0]), o, z, x, y) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
         assert!((angle_about(Vec3::from([-3.0, 0.0, -1.0]), o, z, x, y) - std::f64::consts::PI).abs() < 1e-12);
     }
 }
@@ -215,14 +172,8 @@ mod emboss_wall_tests {
     #[test]
     fn the_height_line_and_circle_helpers_follow_the_axis() {
         let (z, x, y, o) = (Vec3::from([0.0, 0.0, 1.0]), Vec3::from([1.0, 0.0, 0.0]), Vec3::from([0.0, 1.0, 0.0]), Vec3::from([0.0; 3]));
-        assert_eq!(
-            line_along_axis(Vec3::from([1.0, 1.0, 0.0]), Vec3::from([1.0, 1.0, 4.0]), z, 1e-9),
-            Ok(true)
-        );
-        assert_eq!(
-            line_along_axis(Vec3::from([1.0, 1.0, 0.0]), Vec3::from([2.0, 1.0, 4.0]), z, 1e-9),
-            Ok(false)
-        );
+        assert_eq!(line_along_axis(Vec3::from([1.0, 1.0, 0.0]), Vec3::from([1.0, 1.0, 4.0]), z, 1e-9), Ok(true));
+        assert_eq!(line_along_axis(Vec3::from([1.0, 1.0, 0.0]), Vec3::from([2.0, 1.0, 4.0]), z, 1e-9), Ok(false));
         assert!(circle_round_axis(Vec3::from([0.0, 0.0, 3.0]), x, y, 2.0, o, z, 2.0));
         assert!(!circle_round_axis(Vec3::from([1.0, 0.0, 3.0]), x, y, 2.0, o, z, 2.0));
     }
@@ -245,22 +196,22 @@ mod emboss_wall_tests {
         )
         .unwrap();
         // y = 1 + 2 cos(phi): at phi = 0 the plane z = x + 1 reaches x = 2, z = 3.
-        assert!(
-            (got[0] - 1.0).abs() < 1e-12 && (got[1] - 2.0).abs() < 1e-12 && got[2].abs() < 1e-12
-        );
+        assert!((got[0] - 1.0).abs() < 1e-12 && (got[1] - 2.0).abs() < 1e-12 && got[2].abs() < 1e-12);
         // A circle the wall does not hold is refused.
-        assert!(ellipse_on_wall(
-            Vec3::from([0.0; 3]),
-            Vec3::from([1.0, 0.0, 0.0]),
-            Vec3::from([0.0, 1.0, 0.0]),
-            [3.0, 2.0],
-            Vec3::from([0.0; 3]),
-            Vec3::from([0.0, 0.0, 1.0]),
-            Vec3::from([1.0, 0.0, 0.0]),
-            Vec3::from([0.0, 1.0, 0.0]),
-            2.0
-        )
-        .is_none());
+        assert!(
+            ellipse_on_wall(
+                Vec3::from([0.0; 3]),
+                Vec3::from([1.0, 0.0, 0.0]),
+                Vec3::from([0.0, 1.0, 0.0]),
+                [3.0, 2.0],
+                Vec3::from([0.0; 3]),
+                Vec3::from([0.0, 0.0, 1.0]),
+                Vec3::from([1.0, 0.0, 0.0]),
+                Vec3::from([0.0, 1.0, 0.0]),
+                2.0
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -268,51 +219,22 @@ mod emboss_wall_tests {
         let (z, x, y, o) = (Vec3::from([0.0, 0.0, 1.0]), Vec3::from([1.0, 0.0, 0.0]), Vec3::from([0.0, 1.0, 0.0]), Vec3::from([0.0; 3]));
         let s = std::f64::consts::SQRT_2;
         for r in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
-            assert!(
-                ellipse_on_wall(o, Vec3::from([s, 0.0, 0.0]), Vec3::from([0.0, s, 0.0]), [2.0, 2.0], o, z, x, y, r)
-                    .is_none()
-            );
+            assert!(ellipse_on_wall(o, Vec3::from([s, 0.0, 0.0]), Vec3::from([0.0, s, 0.0]), [2.0, 2.0], o, z, x, y, r).is_none());
         }
         // A wall of no radius has no unrolling: the box holds the cosine at any phase.
         let b = wave_bounds(-1.0, 1.0, 0.0, 0.0, 1.0, 0.0);
         assert_eq!(b, [-1.0, 1.0, -1.0, 1.0]);
-        assert!(wave_bounds(-1.0, 1.0, f64::NAN, 0.0, 1.0, 0.0)
-            .iter()
-            .all(|v| v.is_finite()));
+        assert!(wave_bounds(-1.0, 1.0, f64::NAN, 0.0, 1.0, 0.0).iter().all(|v| v.is_finite()));
         // A zero or non-finite axis is no direction.
         assert!(line_along_axis(o, Vec3::from([5.0, 0.0, 3.0]), Vec3::from([0.0; 3]), 1e-9).is_err());
         assert!(line_along_axis(o, Vec3::from([5.0, 0.0, 3.0]), Vec3::from([f64::NAN, 0.0, 1.0]), 1e-9).is_err());
         // A circle of another radius than the wall's, or tilted, is not the wall's circle.
         assert!(!circle_round_axis(Vec3::from([0.0, 0.0, 3.0]), x, y, 5.0, o, z, 2.0));
         let t = std::f64::consts::FRAC_1_SQRT_2;
-        assert!(!circle_round_axis(
-            Vec3::from([0.0, 0.0, 3.0]),
-            x,
-            Vec3::from([0.0, t, t]),
-            2.0,
-            o,
-            z,
-            2.0
-        ));
+        assert!(!circle_round_axis(Vec3::from([0.0, 0.0, 3.0]), x, Vec3::from([0.0, t, t]), 2.0, o, z, 2.0));
         // A frame longer than one is judged by its direction, not its length.
-        assert!(circle_round_axis(
-            Vec3::from([0.0, 0.0, 3.0]),
-            Vec3::from([5.0, 0.0, 0.0]),
-            Vec3::from([0.0, 5.0, 0.0]),
-            2.0,
-            o,
-            z,
-            2.0
-        ));
-        assert!(!circle_round_axis(
-            Vec3::from([0.0, 0.0, 3.0]),
-            Vec3::from([5.0, 0.0, 0.0]),
-            Vec3::from([0.0, 3.0, 4.0]),
-            2.0,
-            o,
-            z,
-            2.0
-        ));
+        assert!(circle_round_axis(Vec3::from([0.0, 0.0, 3.0]), Vec3::from([5.0, 0.0, 0.0]), Vec3::from([0.0, 5.0, 0.0]), 2.0, o, z, 2.0));
+        assert!(!circle_round_axis(Vec3::from([0.0, 0.0, 3.0]), Vec3::from([5.0, 0.0, 0.0]), Vec3::from([0.0, 3.0, 4.0]), 2.0, o, z, 2.0));
     }
 }
 

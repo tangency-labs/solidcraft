@@ -9,12 +9,12 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
-use solidcraft_feature_cell_grid::data::{CellShape, Clip, DotGrid};
 use solidcraft_engine::{
     Sel,
     doc::{CellGridMode, Direction, FeatureKind, ProfileSel, expr::Kind as ValueKind},
     geom::Vec3Geom as _,
 };
+use solidcraft_feature_cell_grid::data::{CellShape, Clip, DotGrid};
 
 /// The command's keywords, in the order of the choice rows.
 const SHAPES: [&str; 7] = ["hexagon", "square", "triangle", "circle", "polygon", "sketch", "voronoi"];

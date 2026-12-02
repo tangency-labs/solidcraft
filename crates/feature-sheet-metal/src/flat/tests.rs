@@ -6,8 +6,6 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use super::cut_holes;
-use solidcraft_math::prelude::*;
-use solidcraft_math::Box2;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel,
     Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds, develop, flat_hole_masses, fold, hole_masses,
@@ -16,6 +14,8 @@ use super::{
 use cad_values::Vec2;
 use cad_values::Vec3;
 use cad_values::{Loop2, Region2, Seg2};
+use solidcraft_math::Box2;
+use solidcraft_math::prelude::*;
 
 const T: f64 = 2.0;
 const R: f64 = 2.0;
@@ -906,7 +906,8 @@ fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
                 Seg2::Line { a: Vec2::new(r, -23.0), b: Vec2::new(r, 23.0) },
                 arc,
             ],
-        }.ccw(),
+        }
+        .ccw(),
         holes: Vec::new(),
     };
     let n = 33;
@@ -1127,8 +1128,10 @@ fn a_torn_end_no_spline_follows_within_its_tolerance_is_refused() {
 /// bend and the flange's at +3.
 fn slanted_bracket(relief: Relief) -> Sheet {
     let chart = Rigid2::onto(Vec2::ZERO, Vec2::X, Vec2::new(7.0, -3.0), Vec2::from_angle(1.1)).unwrap_or(Rigid2::IDENTITY);
-    let poly =
-        |pts: &[(f64, f64)]| Region2 { outer: (Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())).ccw(), holes: Vec::new() };
+    let poly = |pts: &[(f64, f64)]| Region2 {
+        outer: (Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())).ccw(),
+        holes: Vec::new(),
+    };
     let mut b = bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0));
     b.ends = ZoneEnds { near: (-3.0, 100.0), far: (3.0, 100.0) };
     b.tails = (Tail::Keep, Tail::Keep);

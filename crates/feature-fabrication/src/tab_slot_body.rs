@@ -7,8 +7,8 @@ pub use crate::ops::plate_contact::{
     TabSkip, TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
 };
 
-use crate::ops::plate_contact::PlateBody as _;
 use crate::Refused;
+use crate::ops::plate_contact::PlateBody as _;
 
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;

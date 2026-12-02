@@ -13,8 +13,8 @@
 mod aabb2;
 mod chain;
 pub mod interval;
-mod plane;
 pub mod planar;
+mod plane;
 mod profile;
 pub mod rigid;
 mod unit_vec3;
@@ -38,9 +38,9 @@ pub use profile::regions_apart;
 pub use rigid::{Rigid2, Rigid3};
 pub use unit_vec3::UnitVec3;
 pub use vec::UNIT_ZERO_SQ;
-pub use vec::{line_point_distance, span_along};
 pub use vec::Vec2Geom;
 pub use vec::Vec3Geom;
+pub use vec::{line_point_distance, span_along};
 
 /// What two lengths or coordinates may differ by and still be taken as equal.
 pub const EPS: f64 = 1e-9;

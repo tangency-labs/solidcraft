@@ -1,7 +1,6 @@
 //! The member and gusset tests that came with them from the kernel's prism tests.
 
 use cad_values::{Loop2, Seg2, Vec2};
-use solidcraft_math::prelude::*;
 
 /// The closed polygon through `pts` (the kernel prism tests' helper, which their other tests keep).
 fn polygon(pts: &[Vec2]) -> Loop2 {
@@ -54,7 +53,7 @@ mod member {
     fn a_line_without_length_or_a_section_without_area_is_degenerate() {
         let f = frame([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
         let p = Point3::new(0.0, 0.0, 0.0);
-        let r = Member::along(f.clone(), p, p, Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0));
+        let r = Member::along(f, p, p, Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0));
         assert_eq!(r.unwrap_err(), Refusal::Degenerate);
         let r = Member::along(f, p, Point3::new(1.0, 0.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, -1.0));
         assert_eq!(r.unwrap_err(), Refusal::Degenerate);
@@ -63,10 +62,10 @@ mod member {
     #[test]
     fn a_members_own_fields_make_it_again_and_others_are_degenerate() {
         let m = bar_along_x(-20.0, 80.0, 45.0);
-        let again = Member::from_parts(m.frame.clone(), m.dir, m.length, m.lo, m.hi);
-        assert_eq!(again, Ok(m.clone()));
+        let again = Member::from_parts(m.frame, m.dir, m.length, m.lo, m.hi);
+        assert_eq!(again, Ok(m));
         let frame_of = |x: [f64; 3], y: [f64; 3]| frame([-20.0, 0.0, 0.0], x, y);
-        let parts = |dir: Vec3, length: f64, lo: Vec2| Member::from_parts(m.frame.clone(), dir, length, lo, m.hi);
+        let parts = |dir: Vec3, length: f64, lo: Vec2| Member::from_parts(m.frame, dir, length, lo, m.hi);
         assert_eq!(parts(m.dir * 2.0, m.length, m.lo), Err(Refusal::Degenerate));
         let nan = Vec3::new(f64::NAN, 0.0, 0.0);
         assert_eq!(parts(nan, m.length, m.lo), Err(Refusal::Degenerate));
@@ -76,15 +75,15 @@ mod member {
         assert_eq!(parts(m.dir, f64::INFINITY, m.lo), Err(Refusal::Degenerate));
         let far = Vec2::new(f64::NEG_INFINITY, m.lo.y);
         assert_eq!(parts(m.dir, m.length, far), Err(Refusal::Degenerate));
-        let mut frame = m.frame.clone();
+        let mut frame = m.frame;
         frame.origin.y = f64::NAN;
         let r = Member::from_parts(frame, m.dir, m.length, m.lo, m.hi);
         assert_eq!(r, Err(Refusal::Degenerate));
         // a collapsed or skew section frame is refused, by along as by from_parts
-        let mut flat = m.frame.clone();
+        let mut flat = m.frame;
         flat.x = Vec3::ZERO;
         flat.y = Vec3::ZERO;
-        let r = Member::from_parts(flat.clone(), m.dir, m.length, m.lo, m.hi);
+        let r = Member::from_parts(flat, m.dir, m.length, m.lo, m.hi);
         assert_eq!(r, Err(Refusal::Degenerate));
         let (a, b) = (Point3::new(-20.0, 0.0, 0.0), Point3::new(80.0, 0.0, 0.0));
         let r = Member::along(flat, a, b, m.lo, m.hi);
@@ -93,7 +92,7 @@ mod member {
         let r = Member::along(skew, a, b, m.lo, m.hi);
         assert_eq!(r.unwrap_err(), Refusal::Degenerate);
         let open = Vec2::new(f64::INFINITY, m.hi.y);
-        let r = Member::along(m.frame.clone(), a, b, m.lo, open);
+        let r = Member::along(m.frame, a, b, m.lo, open);
         assert_eq!(r.unwrap_err(), Refusal::Degenerate);
     }
 
@@ -119,7 +118,7 @@ mod member {
     fn parallel_slanted_ends_leave_a_short_member_and_crossing_ends_are_refused() {
         let m = bar_along_x(0.0, 30.0, 45.0);
         let start = Some(plane([0.0; 3], [-FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0]));
-        let parallel = [start.clone(), Some(plane([30.0, 0.0, 0.0], [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0]))];
+        let parallel = [start, Some(plane([30.0, 0.0, 0.0], [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0]))];
         let e = extent(&m, &parallel).unwrap();
         assert!(e.cut == [true, true], "{e:?}");
         assert!(near(axis(&m, &parallel).unwrap().length, 30.0));

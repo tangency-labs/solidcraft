@@ -516,9 +516,7 @@ fn elementary_size(kind: Kind, aws: bool, g: f64) -> Result<(f64, f64)> {
         (Kind::SquareButt, true) => (0.6 * g, 1.2 * g),
         (Kind::SquareButt, false) => (0.5 * g, g),
         (Kind::SingleVButt, true) => (2.0 * g, g),
-        (Kind::SingleVButt, false) => {
-            (g, crate::symbol_mark::v_groove_height(g).map_err(|_| Invalid("V groove height is out of range"))?)
-        }
+        (Kind::SingleVButt, false) => (g, crate::symbol_mark::v_groove_height(g).map_err(|_| Invalid("V groove height is out of range"))?),
     })
 }
 

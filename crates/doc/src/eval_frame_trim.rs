@@ -134,7 +134,8 @@ pub(super) fn section(
 fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, bool)) -> Result<Traced> {
     // The extrusion range, and which ends are then cut at a slant (the kernel's: the ends must
     // leave the whole section between them).
-    let data::Extent { from, to, cut: [s_cut, e_cut] } = solidcraft_feature_frames::frames_route::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
+    let data::Extent { from, to, cut: [s_cut, e_cut] } =
+        solidcraft_feature_frames::frames_route::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
     let mut bodies = kernel::extrude(&m.plane, std::slice::from_ref(&m.region), from, to)?;
     let body = match (bodies.pop(), bodies.is_empty()) {
         (Some(body), true) => body,
@@ -434,27 +435,29 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let cuts = if targets.is_empty() {
             [None, None]
         } else {
-            solidcraft_feature_frames::frames_route::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(|why| match why {
-                TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
-                TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
-                    (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
-                        DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
-                    }
-                    (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
-                    (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
-                        DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
-                    }
-                    (_, why) => refused(&rec.line, why),
+            solidcraft_feature_frames::frames_route::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(
+                |why| match why {
+                    TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
+                    TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
+                        (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
+                            DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
+                        }
+                        (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
+                        (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
+                            DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
+                        }
+                        (_, why) => refused(&rec.line, why),
+                    },
+                    TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
+                        "targets {} and {} both trim the {} of `{}` (trim them in separate features)",
+                        tool_of(first) + 1,
+                        tool_of(second) + 1,
+                        if end == 0 { "start" } else { "end" },
+                        m.name
+                    )),
+                    TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
                 },
-                TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
-                    "targets {} and {} both trim the {} of `{}` (trim them in separate features)",
-                    tool_of(first) + 1,
-                    tool_of(second) + 1,
-                    if end == 0 { "start" } else { "end" },
-                    m.name
-                )),
-                TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
-            })?
+            )?
         };
         let mut moved = cuts.map(|c| c.is_some());
         let mut ends = current;
@@ -476,9 +479,15 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let b = c.body.exact_bounds()?;
             // The run-on reaches past the target grown by the gap.
             let grow = Vec3::new(gap, gap, gap);
-            let run =
-                solidcraft_feature_frames::frames_route::member_run_on(&laid.member, &ends, end_choice(*end), b.min - grow, b.max + grow, laid.region.interior_point())
-                    .map_err(|why| refused(&rec.line, why))?;
+            let run = solidcraft_feature_frames::frames_route::member_run_on(
+                &laid.member,
+                &ends,
+                end_choice(*end),
+                b.min - grow,
+                b.max + grow,
+                laid.region.interior_point(),
+            )
+            .map_err(|why| refused(&rec.line, why))?;
             if std::mem::replace(moved.get_mut(run.which).ok_or_else(|| DocError::Invalid("member end".into()))?, true) {
                 return Err(DocError::Invalid(format!(
                     "two targets both trim the {} of `{}` (trim them in separate features)",

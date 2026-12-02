@@ -26,7 +26,6 @@ use solidcraft_kernel::{KernelError, Result, guard};
 pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64) -> Result<Report> {
     body.require_brep("a machinability check")?;
     guard("machinability", || {
-        crate::ops::machinability::analyse(body.record(), setups, min_wall)
-            .map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
+        crate::ops::machinability::analyse(body.record(), setups, min_wall).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
     })
 }

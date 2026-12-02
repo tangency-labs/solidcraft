@@ -111,7 +111,13 @@ pub fn member_extent(m: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Extent
 }
 
 /// Where the ends of `member` are cut after trimming it to `targets`.
-pub fn trim_member(m: &MemberData, ends: &[Option<Plane>; 2], end: End, targets: &[TrimTarget<'_>], gap: f64) -> Result<[Option<Cut>; 2], TrimRefusal> {
+pub fn trim_member(
+    m: &MemberData,
+    ends: &[Option<Plane>; 2],
+    end: End,
+    targets: &[TrimTarget<'_>],
+    gap: f64,
+) -> Result<[Option<Cut>; 2], TrimRefusal> {
     let refused = |target: Option<usize>| move |why| TrimRefusal::Member { target, why };
     let trimmed = member(m).map_err(refused(None))?;
     // The target members checked first, each refusal naming its target as the trim's would.

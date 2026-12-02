@@ -6,7 +6,7 @@
 use crate::{Refused, Result};
 use solidcraft_kernel::affine::{self, AffineRefused, Matrix};
 use solidcraft_kernel::ops::{BoolOp, join_pieces, transform_matrix};
-use solidcraft_kernel::{Body, KernelError, box_solid, boolean};
+use solidcraft_kernel::{Body, KernelError, boolean, box_solid};
 use solidcraft_math::Vec3;
 use solidcraft_math::prelude::*;
 

@@ -9,15 +9,15 @@ pub mod prism_member;
 pub mod sweep_member;
 pub mod tube_cope;
 
+pub mod frame_data;
+pub mod frames_api;
+pub mod frames_backend;
+pub mod frames_route;
 #[cfg(test)]
 mod prism_tests;
-pub mod frame_data;
-pub mod tube_cope_data;
-pub mod frames_api;
 pub mod tube_cope_api;
-pub mod frames_backend;
 pub mod tube_cope_backend;
-pub mod frames_route;
+pub mod tube_cope_data;
 pub mod tube_cope_route;
 
 /// Why a frame helper refuses its input: the helper and the reason.

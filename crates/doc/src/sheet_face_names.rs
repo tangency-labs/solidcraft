@@ -4,7 +4,6 @@
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
 use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_geom::prelude::*;
 
 use solidcore_record::Region2;
@@ -597,7 +596,14 @@ fn sketch_line(sheet: &Sheet, curves: &[(String, String, Vec2, Vec2)], i: usize,
 /// [`RimEdge::End`] for one across it (at the anchors' origin where it lies nearer the origin
 /// than the middle of the bend), [`RimEdge::Past`] for a nearer one reaching past the bend's
 /// ends (which end the caller tells by the stretch). None for one within them.
-fn edge_of_bend(sheet: &Sheet, outline: &[(Vec2, Vec2)], an: solidcraft_feature_sheet_metal::Anchor, (lo, hi): (f64, f64), a: Vec2, b: Vec2) -> Option<RimEdge> {
+fn edge_of_bend(
+    sheet: &Sheet,
+    outline: &[(Vec2, Vec2)],
+    an: solidcraft_feature_sheet_metal::Anchor,
+    (lo, hi): (f64, f64),
+    a: Vec2,
+    b: Vec2,
+) -> Option<RimEdge> {
     let small = sheet.thickness * 1e-3;
     let along = |p: Vec2| (p - an.origin).dot(an.dir);
     // How far into the panel from its bend an edge along the bend lies: the panel's material lies

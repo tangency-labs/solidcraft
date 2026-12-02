@@ -29,12 +29,12 @@ use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
+use solidcore_record::{Loop2, Seg2};
 use solidcraft_feature_shaft_spline::round_face_data::End;
 use solidcraft_feature_shaft_spline::shaft_spline_data::{
     ChamferSection, ChamferSize, CutterSection, EndChamfer, LoopPiece, OutlinePiece as Piece, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,
     SpaceSection, ToothOutline as Outline, ToothRole as Role,
 };
-use solidcore_record::{Loop2, Seg2};
 
 use super::*;
 use crate::Expr;
@@ -941,10 +941,9 @@ fn grow_stretch(st: &mut ModelState, seat: &Seat, by: f64, before: f64, after: f
 /// Whether the body leaves the stretch just past the seat's end empty within `radius` of the axis: a chamfer
 /// that wide at a bore's step cuts into no wall there.
 fn beside_clear(st: &ModelState, seat: &Seat, radius: f64) -> bool {
-    st.bodies
-        .iter()
-        .find(|b| b.name == seat.body)
-        .is_some_and(|mb| solidcraft_feature_shaft_spline::round_face_body::round_face_beside_clear(&mb.body, &seat.frame(), seat.radius, radius).unwrap_or(false))
+    st.bodies.iter().find(|b| b.name == seat.body).is_some_and(|mb| {
+        solidcraft_feature_shaft_spline::round_face_body::round_face_beside_clear(&mb.body, &seat.frame(), seat.radius, radius).unwrap_or(false)
+    })
 }
 
 /// An angle about the axis that lies in a tooth space of the shaft (`hub`: of the hub), for the seam of a tool

@@ -124,7 +124,8 @@ impl Member {
     /// The member of these fields, when they are sound: the checks [`Member::along`] and
     /// [`Member::from_parts`] share.
     fn checked(frame: Plane, dir: Vec3, length: f64, lo: Vec2, hi: Vec2) -> Result<Self, Refusal> {
-        let finite = [frame.origin, frame.x, frame.y].iter().flat_map(|v| [v.x, v.y, v.z]).chain([length, lo.x, lo.y, hi.x, hi.y]).all(f64::is_finite);
+        let finite =
+            [frame.origin, frame.x, frame.y].iter().flat_map(|v| [v.x, v.y, v.z]).chain([length, lo.x, lo.y, hi.x, hi.y]).all(f64::is_finite);
         let (x, y) = (frame.x, frame.y);
         // NaN compares false, so a non-finite vector is refused here.
         let unit = |v: Vec3| (v.length() - 1.0).abs() <= FRAME_TOLERANCE;
