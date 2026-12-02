@@ -3,7 +3,7 @@
 //! wall coordinates (arc length round the wall from the sketch's radial, height along the axis)
 //! the plane past a seam at `x` is the strip from `x` on, laid flat: a point (s, z) on it is
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop};
 use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;

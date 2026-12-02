@@ -3,7 +3,7 @@
 
 use solidcore_ops::{affine as ops, prism};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad};
+use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad};
 
 use super::Solidcore;
 
@@ -192,6 +192,18 @@ impl Affine for Solidcore {
 
     fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
         prism::region_extent_along(region, d, eps)
+    }
+
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<LoopArea, AffineRefused> {
+        prism::loop_area(lp).map(|a| LoopArea { value: a.value, bound: a.bound }).map_err(AffineRefused)
+    }
+
+    fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool> {
+        prism::loop_crosses_itself(lp, tol)
+    }
+
+    fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64> {
+        solidcore_ops::line_split::points_along_segment(a, b, points, tol)
     }
 
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {

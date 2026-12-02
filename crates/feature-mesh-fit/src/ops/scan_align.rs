@@ -2,16 +2,14 @@
 //!
 //! All least-squares plane fitting, residual computation, projection, orthonormal right-handed
 //! frame construction, and proper rigid matrix computation live in [`crate::scan_frame`].
-//! This module only converts plain `[f64; 3]` / `[[f64; 4]; 4]` values across the `solidcore-ops`
-//! seam without performing floating-point arithmetic.
+//! This module only converts plain `[f64; 3]` / `[[f64; 4]; 4]` values without performing
+//! floating-point arithmetic.
 
 use crate::scan_frame::{
-    self, Frame3D as CoreFrame3D, PlaneFit as CorePlaneFit, ProjectedOrigin as CoreProjectedOrigin, RigidAlignment as CoreRigidAlignment,
+    self, Frame3D as CoreFrame3D, PlaneFit as CorePlaneFit, Point3, ProjectedOrigin as CoreProjectedOrigin, Result,
+    RigidAlignment as CoreRigidAlignment,
 };
-use solidcore::{Point3, Vec3};
-
-use solidcore_ops::Result;
-use solidcore_ops::error::status;
+use cad_values::Vec3;
 
 /// Default geometric tolerance (mm) for plane planarity and direction degeneracy checks.
 pub const DEFAULT_TOL: f64 = 1e-6;
@@ -118,10 +116,6 @@ fn from_vec(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn map_err(err: solidcore::SolidError) -> solidcore_ops::Error {
-    status(err)
-}
-
 fn from_plane_fit(p: CorePlaneFit) -> PlaneFit {
     PlaneFit {
         origin: from_vec(p.origin),
@@ -156,10 +150,10 @@ impl Frame3D {
 /// Fits a least-squares plane to `>= 3` points and reports unsigned RMS and max absolute residuals.
 ///
 /// # Errors
-/// Returns [`Error::Refused`] for `< 3` points, non-finite coordinates, or coincident/collinear samples.
+/// Returns [`scan_frame::Error::Refused`] for `< 3` points, non-finite coordinates, or coincident/collinear samples.
 pub fn fit_plane(points: &[[f64; 3]], tol: f64) -> Result<PlaneFit> {
     let pts: Vec<Point3> = points.iter().copied().map(to_pt).collect();
-    scan_frame::fit_plane(&pts, tol).map(from_plane_fit).map_err(map_err)
+    scan_frame::fit_plane(&pts, tol).map(from_plane_fit)
 }
 
 /// Validates and builds a right-handed target frame from `(origin, x_axis, z_axis)`.
@@ -167,7 +161,7 @@ pub fn fit_plane(points: &[[f64; 3]], tol: f64) -> Result<PlaneFit> {
 /// Projects `x_axis` into the plane orthogonal to `z_axis` and derives `y_axis = z_axis × x_axis`.
 ///
 /// # Errors
-/// Returns [`Error::Refused`] for degenerate, parallel, or non-finite inputs.
+/// Returns [`scan_frame::Error::Refused`] for degenerate, parallel, or non-finite inputs.
 pub fn build_frame(
     plane_origin: [f64; 3],
     plane_normal: [f64; 3],
@@ -177,9 +171,9 @@ pub fn build_frame(
     flip_direction: bool,
     tol: f64,
 ) -> Result<(Frame3D, ProjectedOrigin)> {
-    let plane = scan_frame::plane_from_origin_normal(to_pt(plane_origin), to_vec(plane_normal)).map_err(map_err)?;
+    let plane = scan_frame::plane_from_origin_normal(to_pt(plane_origin), to_vec(plane_normal))?;
     let (frame, origin) =
-        CoreFrame3D::from_plane_direction_origin(&plane, to_vec(direction), to_pt(raw_origin), flip_normal, flip_direction, tol).map_err(map_err)?;
+        CoreFrame3D::from_plane_direction_origin(&plane, to_vec(direction), to_pt(raw_origin), flip_normal, flip_direction, tol)?;
     Ok((from_frame(frame), from_projected_origin(origin)))
 }
 
@@ -187,7 +181,7 @@ pub fn build_frame(
 /// origin onto `target`, returning the rigid transform (`det = +1`) and fit/projection statistics.
 ///
 /// # Errors
-/// Returns [`Error::Refused`] if any input is incomplete, non-finite, or degenerate (collinear
+/// Returns [`scan_frame::Error::Refused`] if any input is incomplete, non-finite, or degenerate (collinear
 /// plane points, coincident direction points, or direction normal to the plane).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_alignment(
@@ -202,20 +196,20 @@ pub fn solve_alignment(
     let core_plane = match plane {
         PlaneInput::Points(pts) => {
             let owned: Vec<Point3> = pts.iter().copied().map(to_pt).collect();
-            scan_frame::fit_plane(&owned, tol).map_err(map_err)?
+            scan_frame::fit_plane(&owned, tol)?
         }
-        PlaneInput::Explicit { origin, normal } => scan_frame::plane_from_origin_normal(to_pt(origin), to_vec(normal)).map_err(map_err)?,
+        PlaneInput::Explicit { origin, normal } => scan_frame::plane_from_origin_normal(to_pt(origin), to_vec(normal))?,
     };
     let dir_vec = match direction {
         DirectionInput::Points { from, to } => {
-            scan_frame::project_points_direction_onto_plane(to_pt(from), to_pt(to), core_plane.normal, tol).map_err(map_err)?
+            scan_frame::project_points_direction_onto_plane(to_pt(from), to_pt(to), core_plane.normal, tol)?
         }
-        DirectionInput::Vector(v) => scan_frame::project_direction_onto_plane(to_vec(v), core_plane.normal, tol).map_err(map_err)?,
+        DirectionInput::Vector(v) => scan_frame::project_direction_onto_plane(to_vec(v), core_plane.normal, tol)?,
     };
     let (core_source, core_origin) =
-        CoreFrame3D::from_plane_direction_origin(&core_plane, dir_vec, to_pt(raw_origin), flip_normal, flip_direction, tol).map_err(map_err)?;
+        CoreFrame3D::from_plane_direction_origin(&core_plane, dir_vec, to_pt(raw_origin), flip_normal, flip_direction, tol)?;
     let CoreRigidAlignment { source, target, column_major, row_major, determinant, orthogonality_error } =
-        scan_frame::rigid_alignment(core_source, to_core_frame(target)).map_err(map_err)?;
+        scan_frame::rigid_alignment(core_source, to_core_frame(target))?;
 
     Ok(ScanAlignment {
         plane: from_plane_fit(core_plane),
@@ -238,7 +232,7 @@ pub fn compose_column_major(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::Error;
+    use crate::scan_frame::Error;
 
     #[test]
     fn large_distance_tolerance_does_not_reject_normalized_direction() {

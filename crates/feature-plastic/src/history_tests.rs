@@ -1,6 +1,6 @@
 //! The history tests of a raised band and an emboss that came from the kernel adapter's record tests, with the helpers they use.
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::history::BodyHistory as _;

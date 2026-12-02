@@ -3,7 +3,7 @@
 //! between seam lines i - 1 and i, seams in increasing x). A profile loop is cut into pieces, one
 //! per zone it passes through between crossings; [`trace`] closes the runs inside one zone into
 //! loops along the seam lines, as the classic clip of a region by a strip.
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
 use super::{crossings, fail};
@@ -164,7 +164,7 @@ pub(super) fn chord_seg(seams: &[f64], from: Crossing, to: Crossing) -> Seg2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Region2;
+    use cad_values::Region2;
 
     /// Region `reg` clipped to zone `zone` by seams `seams`, as loops of segments.
     fn clip(reg: &Region2, seams: &[f64], zone: usize) -> Vec<Loop2> {

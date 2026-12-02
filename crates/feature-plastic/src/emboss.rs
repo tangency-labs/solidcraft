@@ -19,8 +19,8 @@ mod chain;
 mod flat;
 mod strip;
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::brep::form;
 use solidcraft_geom::prelude::*;
@@ -76,7 +76,7 @@ fn wall_angles(b: &Brep, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent
         // turn, from the seam, for a wall in one piece). The ends are measured: `interval` is on
         // the circle's NURBS form where it has one, whose parameter is not the angle.
         let c = CurveEval::new(&e.curve).ok()?;
-        let [t0, t1] = solidcore_ops::label::edge_curve_interval(e)?;
+        let [t0, t1] = solidcraft_kernel::curves::edge_curve_interval(e)?;
         let (p0, p1) = (c.point(t0)?, c.point(t1)?);
         let am = angle(c.point(0.5 * (t0 + t1))?, o, axis, radial, tangent);
         if p0.dist(p1) <= 1e-9 * (1.0 + p0.len()) {
@@ -1090,7 +1090,7 @@ fn wall_outline(
     tol: f64,
 ) -> std::result::Result<Vec<WallLoop>, String> {
     let f = b.faces.get(face).ok_or("face")?;
-    let height = |p: Vec3| solidcore_ops::cylinder_wall::height_along(arr(p), arr(o), arr(axis));
+    let height = |p: Vec3| (p - o).dot(axis);
     let mut out = Vec::new();
     for lp in &f.loops {
         let Loop::Edges { edges } = lp else { return Err("the wall has a pole in it".into()) };
@@ -1131,7 +1131,7 @@ fn wall_outline(
                         _ => {}
                     }
                     let ev = CurveEval::new(&e.curve).map_err(|_| "edge curve".to_string())?;
-                    let [t0, t1] = solidcore_ops::label::edge_curve_interval(e).ok_or("edge interval")?;
+                    let [t0, t1] = solidcraft_kernel::curves::edge_curve_interval(e).ok_or("edge interval")?;
                     let n = 16;
                     let mut sum = 0.0;
                     let mut prev = angle(ev.point(t0).ok_or("edge point")?, o, axis, radial, tangent);
@@ -2131,7 +2131,7 @@ fn face_axial_bounds(b: &Brep, face: usize, o: Vec3, axis: Vec3) -> Result<Optio
                 let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
                 let (a, b) = (radii[0] * x.dot(axis), radii[1] * y.dot(axis));
                 let z = height(Vec3::from(frame.origin));
-                let Some([u0, u1]) = solidcore_ops::label::edge_curve_interval(edge) else { return Ok(None) };
+                let Some([u0, u1]) = solidcraft_kernel::curves::edge_curve_interval(edge) else { return Ok(None) };
                 let [_, _, zl, zh] = solidcore_ops::cylinder_wall::wave_bounds(u0, u1, 1.0, z, a, b);
                 add(zl, zh)?;
             }
@@ -2187,7 +2187,7 @@ fn profile_interval_overlaps(plane: &Plane, regions: &[Region2], o: Vec3, axis: 
                         add(p)?;
                     }
                 }
-                Seg2::Bezier { n, p } if (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(&n) => {
+                Seg2::Bezier { n, p } if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) => {
                     for p in p.iter().take(usize::from(n) + 1) {
                         add(*p)?;
                     }
@@ -2222,7 +2222,7 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
             continue;
         };
         let d = b - a;
-        let ts = solidcore_ops::line_split::points_along_segment(a, b, &ends, tol);
+        let ts = solidcraft_kernel::affine::points_along_segment(a, b, &ends, tol);
         let mut last = a;
         for t in ts.into_iter().chain(std::iter::once(1.0)) {
             let next = if t >= 1.0 { b } else { a + d * t };

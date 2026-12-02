@@ -35,7 +35,7 @@
 use solidcore::curve::curve::p2::evaluate_continuity;
 use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::error::EntityRef;
-pub use solidcore::error::dome::{DomeRefusal, DomeShape};
+pub use solidcraft_kernel::{DomeRefusal, DomeShape};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::geom_utility::p2::ContinuityType;
 use solidcore::geom::tol::ANG_TOL_DEG;

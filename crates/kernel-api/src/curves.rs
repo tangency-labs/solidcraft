@@ -52,6 +52,10 @@ pub trait Curves: Backend {
     /// The point of `curve` nearest the ray from `origin` along `direction`, within `tolerance`.
     fn closest_to_ray(&self, curve: &Curve, origin: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<Option<CurveRayPoint>, CurveRefused>;
     /// Exact arc length of `curve` over `interval` (or its natural range when `None`).
+    /// The interval of an edge on its own curve: `interval` is the edge's on `nurbs`, its NURBS
+    /// form, where it has one, and the answer is the same span in `curve`'s own parameter (a
+    /// circle's angles, a line's fraction). `None` where the two forms cannot be matched.
+    fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]>;
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused>;
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).

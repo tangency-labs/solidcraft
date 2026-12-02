@@ -5,15 +5,12 @@
 //! every joint agree on its coordinates exactly, so a loop welds its joints to one shared point
 //! and an arc keeps the end points it was given. (A circle's seam computed as sin 0 on one side
 //! and sin 2π on the other would otherwise lose a row of cells.)
-
-use solidcore::math::det;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore::math::Vec2;
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
-use super::vec::{Vec2Ext, ring_next, ring_prev};
-use solidcore::prism::profile::cross2;
 
 /// Boundary tolerance (mm): geometry closer than this to a boundary counts as on it.
 pub(crate) const EPS: f64 = 1e-6;
@@ -110,7 +107,7 @@ pub(crate) fn poly_area(poly: &[Vec2]) -> f64 {
     let mut a = 0.0;
     for k in 0..n {
         if let (Some(&p), Some(&q)) = (poly.get(k), poly.get(ring_next(k, n))) {
-            a += cross2(p - o, q - o);
+            a += (p - o).cross(q - o);
         }
     }
     0.5 * a
@@ -124,7 +121,7 @@ pub(crate) fn poly_centroid(poly: &[Vec2]) -> Vec2 {
     for k in 0..n {
         if let (Some(&p0), Some(&q0)) = (poly.get(k), poly.get(ring_next(k, n))) {
             let (p, q) = (p0 - o, q0 - o);
-            let w = cross2(p, q);
+            let w = p.cross(q);
             a += w;
             cx += (p.x + q.x) * w;
             cy += (p.y + q.y) * w;
@@ -278,7 +275,7 @@ pub(crate) enum Prim {
 }
 
 fn arc_point(c: Vec2, r: f64, a: f64) -> Vec2 {
-    Vec2::new(c.x + r * det::cos(a), c.y + r * det::sin(a))
+    Vec2::new(c.x + r * a.cos(), c.y + r * a.sin())
 }
 
 /// Angles `base + k * pi/2` strictly inside the open sweep `lo..hi`, up to 8 of them.
@@ -348,7 +345,7 @@ impl Prim {
 
     /// The piece moved by the rotation of `angle` radians about the origin and then by `shift`.
     pub fn moved(&self, angle: f64, shift: Vec2) -> Prim {
-        let (s, c) = det::sin_cos(angle);
+        let (s, c) = angle.sin_cos();
         let f = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y) + shift;
         match *self {
             Prim::Line { a, b, lattice } => Prim::Line { a: f(a), b: f(b), lattice },
@@ -386,8 +383,8 @@ impl Prim {
     /// sum is the same, but about a far origin a small loop's terms cancel to nothing).
     pub fn area_term(&self, o: Vec2) -> f64 {
         match *self {
-            Prim::Line { a, b, .. } => 0.5 * cross2(a - o, b - o),
-            Prim::Arc { r, sweep, p0, p1, .. } => 0.5 * cross2(p0 - o, p1 - o) + 0.5 * r * r * (sweep - det::sin(sweep)),
+            Prim::Line { a, b, .. } => 0.5 * (a - o).cross(b - o),
+            Prim::Arc { r, sweep, p0, p1, .. } => 0.5 * (p0 - o).cross(p1 - o) + 0.5 * r * r * (sweep - sweep.sin()),
         }
     }
 
@@ -420,7 +417,7 @@ impl Prim {
         let mut cuts = [0.0f64; 8];
         let mut nc = 0;
         for &a in quarters.iter().take(nq) {
-            if det::sin(a).abs() > 0.5
+            if a.sin().abs() > 0.5
                 && let Some(slot) = cuts.get_mut(nc)
             {
                 *slot = a;
@@ -442,7 +439,7 @@ impl Prim {
         for &a in cuts.iter() {
             if let (Some(sa), Some(sy)) = (angles.get_mut(n), ys.get_mut(n)) {
                 *sa = a;
-                *sy = c.y + if det::sin(a) > 0.0 { r } else { -r };
+                *sy = c.y + if a.sin() > 0.0 { r } else { -r };
                 n += 1;
             }
         }
@@ -482,7 +479,7 @@ impl Prim {
                     if (ya > p.y) != (yb > p.y) {
                         let dy = p.y - c.y;
                         let dx = (r * r - dy * dy).max(0.0).sqrt();
-                        let x = c.x + if det::cos(0.5 * (a + b)) > 0.0 { dx } else { -dx };
+                        let x = c.x + if (0.5 * (a + b)).cos() > 0.0 { dx } else { -dx };
                         if x > p.x {
                             count += 1;
                         }
@@ -508,7 +505,7 @@ impl Prim {
                     };
                     let (pts, m) = circle_segment_points(c, r, a, b);
                     for q in pts.iter().take(m) {
-                        if self.contains_angle(det::atan2(q.y - c.y, q.x - c.x), 1e-9) {
+                        if self.contains_angle((q.y - c.y).atan2(q.x - c.x), 1e-9) {
                             return true;
                         }
                     }
@@ -549,7 +546,7 @@ impl Prim {
             }
             Prim::Arc { c, r, p0, p1, .. } => {
                 let v = p - c;
-                if v.length() > 0.0 && self.contains_angle(det::atan2(v.y, v.x), 0.0) {
+                if v.length() > 0.0 && self.contains_angle(v.y.atan2(v.x), 0.0) {
                     (v.length() - r).abs()
                 } else {
                     p.distance(p0).min(p.distance(p1))
@@ -635,7 +632,7 @@ impl Loop {
             Prim::Arc { c, r, a0, sweep, .. } => {
                 let a = a0 + sweep * 0.5;
                 let s = if sweep > 0.0 { 1.0 } else { -1.0 };
-                (arc_point(c, r, a), Vec2::new(-det::sin(a) * s, det::cos(a) * s))
+                (arc_point(c, r, a), Vec2::new(-a.sin() * s, a.cos() * s))
             }
         };
         let ln = d.length();
@@ -823,7 +820,7 @@ pub(crate) fn union_tiles(tiles: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
             let mut inner: Vec<(f64, Vec2)> = Vec::new();
             for &q in &pts {
                 let s = (q - a).dot(d) / l2;
-                if 1e-9 < s && s < 1.0 - 1e-9 && cross2(d, q - a).abs() / l2.sqrt() < tol * 10.0 {
+                if 1e-9 < s && s < 1.0 - 1e-9 && d.cross(q - a).abs() / l2.sqrt() < tol * 10.0 {
                     inner.push((s, q));
                 }
             }
@@ -885,7 +882,7 @@ fn drop_collinear(lp: &[Vec2]) -> Vec<Vec2> {
         let (Some(&a), Some(&b), Some(&c)) = (lp.get(ring_prev(k, n)), lp.get(k), lp.get(ring_next(k, n))) else {
             continue;
         };
-        if cross2(b - a, c - b).abs() > 1e-12 * det::powi(a.distance(b) + b.distance(c), 2) {
+        if (b - a).cross(c - b).abs() > 1e-12 * (a.distance(b) + b.distance(c)).powi(2) {
             out.push(b);
         }
     }
@@ -894,6 +891,16 @@ fn drop_collinear(lp: &[Vec2]) -> Vec<Vec2> {
 
 /// Rotation by `angle` of the vector `v`.
 pub(crate) fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    let (s, c) = det::sin_cos(angle);
+    let (s, c) = angle.sin_cos();
     Vec2::new(c * v.x - s * v.y, s * v.x + c * v.y)
+}
+
+/// The index after `k` in a ring of `n` (0 after the last).
+pub(crate) fn ring_next(k: usize, n: usize) -> usize {
+    if k + 1 >= n { 0 } else { k + 1 }
+}
+
+/// The index before `k` in a ring of `n` (the last before 0).
+pub(crate) fn ring_prev(k: usize, n: usize) -> usize {
+    if k == 0 { n.saturating_sub(1) } else { k - 1 }
 }

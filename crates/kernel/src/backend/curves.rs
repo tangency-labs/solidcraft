@@ -52,6 +52,10 @@ impl Curves for Solidcore {
         curve::closest_to_ray(curve, origin, direction, tolerance).map_err(refused)
     }
 
+    fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
+        solidcore_ops::label::curve_interval(curve, nurbs, interval)
+    }
+
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
         curve::arc_length(curve, interval).map_err(refused)
     }

@@ -2,29 +2,17 @@
 //! two fields and hostile input.
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
-
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
+use cad_values::{Loop2, Seg2};
 
 use crate::lattice::{CIRCLE_SIDES, Lattice};
 use crate::region::{Bounds, Convex, EPS, Loop, Prim, Region, clip_halfplane, poly_area};
 use crate::snap::{piece_hits, simple, snap_loop as snap_loop_by};
-use crate::vec::{Vec2Ext, ring_next, ring_prev};
+use crate::region::{ring_next, ring_prev};
 use crate::*;
-use solidcore::prism::profile::cross2;
-
-/// A vector turned a quarter turn counter-clockwise (tests only).
-trait Perp {
-    fn perp(self) -> Vec2;
-}
-impl Perp for Vec2 {
-    fn perp(self) -> Vec2 {
-        Vec2::new(-self.y, self.x)
-    }
-}
 
 const S: f64 = 5.0;
 const W: f64 = 1.2;
@@ -144,7 +132,7 @@ fn random_polygon(rng: &mut Rng, ndirs: usize, size: f64, lo: usize, hi: usize) 
         .iter()
         .map(|&k| {
             let a = k as f64 * 2.0 * PI / ndirs as f64 + FRAC_PI_2;
-            ((det::cos(a), det::sin(a)), rng.range(0.35, 0.5) * size)
+            ((a.cos(), a.sin()), rng.range(0.35, 0.5) * size)
         })
         .collect();
     // The planes cut out of a large box, so a plane that touches nothing adds no corner.
@@ -170,7 +158,7 @@ fn edges_on_cell_lines(lat: &Lattice, cell: &GridCell) -> bool {
             let on_side = (0..outline.len()).any(|k| {
                 let (p, q) = (outline[k], outline[(k + 1) % outline.len()]);
                 let d = (q - p).normalized().unwrap();
-                cross2(d, la - p).abs() < 1e-6 && cross2(d, lb - p).abs() < 1e-6
+                d.cross(la - p).abs() < 1e-6 && d.cross(lb - p).abs() < 1e-6
             });
             on_chord || on_side
         })
@@ -303,7 +291,7 @@ fn the_chords_and_for_squares_and_triangles_the_sides_of_a_cell_are_lattice_line
                     }
                 }
                 for (nrm, off) in lines {
-                    let k = lat.direction_index(det::atan2(-nrm.x, nrm.y)).unwrap();
+                    let k = lat.direction_index((-nrm.x).atan2(nrm.y)).unwrap();
                     assert!(lat.on_line(k, off + nrm.dot(c), 1e-9), "{shape:?} cell ({i}, {j}): a side or chord is off the lattice");
                 }
             }
@@ -363,13 +351,13 @@ fn a_triangle_cell_is_only_ever_whole_and_alternates_up_and_down() {
     assert_eq!(lat.tiles(0).len(), 1);
     assert_eq!(lat.candidates(1).len(), 1);
     assert_eq!((lat.key(0, 0), lat.key(1, 0), lat.key(0, 1), lat.key(-1, 0)), (0, 1, 1, 1));
-    assert!((lat.cell_area - 3.0 * SQRT3 * det::powi(S / 2.0, 2)).abs() < 1e-12);
+    assert!((lat.cell_area - 3.0 * SQRT3 * (S / 2.0).powi(2)).abs() < 1e-12);
     for key in 0..2 {
         // The inscribed circle of each cell has diameter S.
         let o = lat.outline(key);
         for k in 0..o.len() {
             let (p, q) = (o[k], o[(k + 1) % o.len()]);
-            let dist = cross2((q - p).normalized().unwrap(), p).abs();
+            let dist = ((q - p).normalized().unwrap()).cross(p).abs();
             assert!((dist - S / 2.0).abs() < 1e-12);
         }
     }
@@ -386,7 +374,7 @@ fn circles_on_either_grid_are_a_web_apart_and_polygons_have_flats_a_web_apart_on
             .map(|(i, j)| c0.distance(lat.center(i, j)))
             .fold(f64::INFINITY, f64::min);
         assert!((nearest - P).abs() < 1e-12, "{grid:?}");
-        assert!((lat.cell_area - PI * det::powi(S / 2.0, 2)).abs() < 1e-12);
+        assert!((lat.cell_area - PI * (S / 2.0).powi(2)).abs() < 1e-12);
         assert!(!lat.snappable());
         assert_eq!(lat.outline(0).len(), CIRCLE_SIDES);
     }
@@ -528,7 +516,7 @@ fn notched_field_spec() -> CellGridSpec {
 fn notched_field() -> Loop2 {
     let (cx, r) = (-39.5, 7.1);
     let y = (r * r - 6.0 * 6.0_f64).sqrt();
-    let a = det::atan2(y, -6.0);
+    let a = y.atan2(-6.0);
     Loop2 {
         segs: vec![
             Seg2::Line { a: v(-45.5, -24.5), b: v(47.5, -24.5) },
@@ -602,9 +590,9 @@ fn line_meets_chords_of(arc: &Prim, line: &Prim) -> bool {
     let n = (sweep.abs() / (PI / 16.0)).ceil().max(1.0) as usize;
     let pt = |k: usize| {
         let a = a0 + sweep * k as f64 / n as f64;
-        c + v(r * det::cos(a), r * det::sin(a))
+        c + v(r * a.cos(), r * a.sin())
     };
-    let side = |a: Vec2, b: Vec2, x: Vec2| cross2(b - a, x - a) > 0.0;
+    let side = |a: Vec2, b: Vec2, x: Vec2| (b - a).cross(x - a) > 0.0;
     (0..n).any(|k| {
         let (p0, p1) = (pt(k), pt(k + 1));
         let (q0, q1) = (line.start(), line.end());
@@ -619,7 +607,7 @@ fn a_snapped_edge_that_cuts_an_arc_between_its_chord_samples_is_found_to_cross_i
     // chords (at pi/16) lie 0.048 inside the circle, so they never reach the edge.
     let (c, r) = (v(0.0, 0.0), 10.0);
     let arc = Prim::arc(c, r, 0.0, PI / 8.0);
-    let at = |radius: f64| v(radius * det::cos(PI / 32.0), radius * det::sin(PI / 32.0));
+    let at = |radius: f64| v(radius * (PI / 32.0).cos(), radius * (PI / 32.0).sin());
     let ring = [arc, Prim::line(arc.end(), c), Prim::line(c, arc.start()), Prim::line(at(r - 0.02), at(r + 0.02))];
     assert!(!line_meets_chords_of(&arc, &ring[3]), "the sampled test misses the crossing");
     assert!(!simple(&ring));
@@ -1158,7 +1146,7 @@ fn free_leaves_a_hole_where_a_keep_out_sits_inside_one_cell() {
     assert_eq!(cell.kind, CellKind::Free);
     assert_eq!(cell.loops.len(), 2);
     assert!((cell.area - (CELL_AREA - PI)).abs() < 1e-9);
-    let areas: Vec<f64> = cell.loops.iter().map(|l| l.signed_area().unwrap().value).collect();
+    let areas: Vec<f64> = cell.loops.iter().map(|l| l.signed_area()).collect();
     assert!(areas.iter().any(|&a| a > 0.0) && areas.iter().any(|&a| a < 0.0));
 }
 
@@ -1167,7 +1155,7 @@ fn free_trims_a_circle_cell_to_a_straight_edge_with_the_exact_segment_area() {
     let (r, d) = (S / 2.0, 1.0);
     let p = run(&[rect(-100.0, -100.0, d, 100.0)], &with_clip(CellShape::Circle, Clip::Free));
     let cell = p.cells.iter().find(|c| (c.i, c.j) == (0, 0)).unwrap();
-    let expect = r * r * det::acos(-d / r) + d * (r * r - d * d).sqrt();
+    let expect = r * r * (-d / r).acos() + d * (r * r - d * d).sqrt();
     assert!((cell.area - expect).abs() < 1e-9, "{} against {expect}", cell.area);
     assert!(cell.loops.first().unwrap().segs.iter().any(|s| matches!(s, Seg2::Arc { .. })));
 }
@@ -1179,7 +1167,7 @@ fn free_follows_a_round_field_with_arcs_and_matches_a_fine_polygon_of_it() {
     let lat = lattice(CellShape::Hexagon);
     let n = 2048;
     let disc: Vec<Vec2> =
-        (0..n).map(|k| v(cx + r * det::cos(2.0 * PI * k as f64 / n as f64), cy + r * det::sin(2.0 * PI * k as f64 / n as f64))).collect();
+        (0..n).map(|k| v(cx + r * (2.0 * PI * k as f64 / n as f64).cos(), cy + r * (2.0 * PI * k as f64 / n as f64).sin())).collect();
     let mut expect = 0.0;
     for i in -12..=12 {
         for j in -12..=12 {
@@ -1229,7 +1217,7 @@ fn a_grid_split_over_two_fields_has_every_cell_of_either_half_in_the_whole_field
         // The whole field is a rotated rectangle; each half is one side of a cut across it.
         let rot = |x: f64, y: f64| {
             let d = v(x, y) - s.anchor;
-            let (sn, cs) = det::sin_cos(angle);
+            let (sn, cs) = angle.sin_cos();
             (s.anchor.x + cs * d.x - sn * d.y, s.anchor.y + sn * d.x + cs * d.y)
         };
         let (x0, x1, y0, y1, cut) = (-20.0, 60.0, -10.0, 45.0, 17.3);
@@ -1244,7 +1232,7 @@ fn a_grid_split_over_two_fields_has_every_cell_of_either_half_in_the_whole_field
         let halves: std::collections::HashSet<_> = lo.cells.iter().chain(&hi.cells).map(key).collect();
         for c in whole.cells.iter().filter(|c| !halves.contains(&key(c))) {
             // Only cells the cut runs through are missing from the halves.
-            let local = (c.center - s.anchor).dot(v(-det::sin(angle), det::cos(angle)));
+            let local = (c.center - s.anchor).dot(v(-angle.sin(), angle.cos()));
             assert!((local - cut).abs() < S, "angle {angle}: ({}, {}) is missing away from the cut", c.i, c.j);
         }
     }
@@ -1288,7 +1276,7 @@ fn a_rotated_grid_over_a_rotated_field_gets_the_cells_of_the_unrotated_one() {
     for angle in [FRAC_PI_6, 0.7, -2.0] {
         let anchor = v(2.0, -3.0);
         let rot = |x: f64, y: f64| {
-            let (sn, cs) = det::sin_cos(angle);
+            let (sn, cs) = angle.sin_cos();
             (anchor.x + cs * x - sn * y, anchor.y + sn * x + cs * y)
         };
         let field = polygon(&[rot(x0, y0), rot(x1, y0), rot(x1, y1), rot(x0, y1)]);
@@ -1470,7 +1458,7 @@ fn a_loop_of_many_pieces_is_counted_once() {
     let pts: Vec<(f64, f64)> = (0..n)
         .map(|k| {
             let a = 2.0 * PI * f64::from(k) / f64::from(n);
-            (50.0 * det::cos(a), 50.0 * det::sin(a))
+            (50.0 * a.cos(), 50.0 * a.sin())
         })
         .collect();
     let p = run(&[polygon(&pts)], &with_clip(CellShape::Hexagon, Clip::Whole));
@@ -1493,7 +1481,7 @@ fn a_curve_that_needs_more_than_the_piece_cap_is_refused() {
 
 #[test]
 fn a_bezier_of_degree_two_is_a_curve_like_any_other() {
-    let mut p = [v(0.0, 0.0); solidcore::prism::profile::MAX_BEZIER_CTRL];
+    let mut p = [v(0.0, 0.0); cad_values::MAX_BEZIER_CTRL];
     p[1] = v(10.0, 8.0);
     p[2] = v(20.0, 0.0);
     let field = Loop2 { segs: vec![Seg2::Bezier { n: 2, p }, Seg2::Line { a: v(20.0, 0.0), b: v(0.0, 0.0) }] };
@@ -1762,7 +1750,7 @@ fn square_and_hexagon_cells_keep_their_margin_from_a_cubic_within_the_chords_bou
         (0..n)
             .map(|k| {
                 let a = turn + std::f64::consts::TAU * k as f64 / n as f64;
-                c + v(det::cos(a), det::sin(a)) * r
+                c + v(a.cos(), a.sin()) * r
             })
             .collect()
     };
@@ -1807,7 +1795,7 @@ fn a_conic_and_a_segment_are_measured_on_the_curve_not_its_samples() {
 #[test]
 fn a_segment_far_from_the_origin_keeps_its_clearance_from_an_arc() {
     use crate::exact::Edge;
-    let unit = |a: f64| v(det::cos(a), det::sin(a));
+    let unit = |a: f64| v(a.cos(), a.sin());
     let full = Edge::of(&Seg2::Arc { center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: std::f64::consts::TAU }).unwrap();
     let quarter = Edge::of(&Seg2::Arc { center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: FRAC_PI_2 }).unwrap();
     // The segment 2 mm off the centre, 5e8 long, turned to several sides: 1 mm clear of the
@@ -1846,7 +1834,7 @@ fn conic_chords_stay_within_the_chord_bound_of_the_curve_for_every_weight() {
     // the curve of a large weight a rounded `t` alone moves the point by more than the tolerance.
     let mut ts: Vec<(f64, f64)> = (0..=DENSE).map(|i| (1.0 - i as f64 / DENSE as f64, i as f64 / DENSE as f64)).collect();
     for k in 0..200 {
-        let e = det::powf(10.0_f64, -f64::from(k) / 8.0) * 0.5;
+        let e = 10.0_f64.powf(-f64::from(k) / 8.0) * 0.5;
         ts.extend([(1.0 - e, e), (e, 1.0 - e), (0.5 + e, 0.5 - e), (0.5 - e, 0.5 + e)]);
     }
     ts.sort_by(|p, q| p.1.total_cmp(&q.1));
@@ -1971,7 +1959,7 @@ fn voronoi_cells_are_convex_inside_the_field_and_a_web_apart() {
                 let n = pts.len();
                 for k in 0..n {
                     let (a, b, c) = (pts[k], pts[(k + 1) % n], pts[(k + 2) % n]);
-                    assert!(cross2(b - a, c - b) > -tol, "not convex: {cell:?}");
+                    assert!((b - a).cross(c - b) > -tol, "not convex: {cell:?}");
                     assert!(a.x > x0 - tol && a.x < x1 + tol, "{cell:?}");
                     assert!(a.y > y0 - tol && a.y < y1 + tol, "{cell:?}");
                 }
@@ -2060,7 +2048,7 @@ fn voronoi_cells_with_rounded_corners_are_smaller_and_at_least_as_many() {
         assert!(r.area < s.area && r.area > 0.0, "{r:?}");
         assert!(r.loops[0].segs.iter().any(|seg| matches!(seg, Seg2::Arc { .. })));
         // The loop closes and its area is the one reported.
-        let area = r.loops[0].signed_area().unwrap().value;
+        let area = r.loops[0].signed_area();
         assert!((area - r.area).abs() < 1e-6, "{area} {}", r.area);
     }
     // Every join closes: `signed_area` bridges a gap with a chord, so it would not show one.
@@ -2138,7 +2126,7 @@ fn a_rounded_voronoi_cell_with_a_short_side_keeps_its_corner_radius() {
                     }
                     Seg2::Line { a, b } => {
                         let (dx, dy) = (b.x - a.x, b.y - a.y);
-                        assert!(det::hypot(dx, dy) > 1e-6, "{seg:?}");
+                        assert!(dx.hypot(dy) > 1e-6, "{seg:?}");
                     }
                     _ => panic!("{seg:?}"),
                 }
@@ -2152,7 +2140,7 @@ fn a_rounded_voronoi_cell_with_a_short_side_keeps_its_corner_radius() {
                 })
                 .sum();
             assert!((turn - 2.0 * PI).abs() < 1e-9, "{turn}");
-            let area = cell.loops[0].signed_area().unwrap().value;
+            let area = cell.loops[0].signed_area();
             assert!((area - cell.area).abs() < 1e-6, "{area} {}", cell.area);
         }
         assert!(full > 0);
@@ -2172,7 +2160,7 @@ fn rim_of(cell: &GridCell, outline: &[Loop2]) -> f64 {
                 .iter()
                 .map(|f| {
                     let t = start + sweep * f;
-                    center + v(det::cos(t), det::sin(t)) * radius
+                    center + v(t.cos(), t.sin()) * radius
                 })
                 .collect(),
             _ => panic!("{seg:?}"),
@@ -2213,7 +2201,7 @@ fn cell_points(cell: &GridCell, n: usize) -> Vec<Vec2> {
                 Seg2::Line { a, b } => a + (b - a) * f,
                 Seg2::Arc { center, radius, start, sweep } => {
                     let t = start + sweep * f;
-                    center + v(det::cos(t), det::sin(t)) * radius
+                    center + v(t.cos(), t.sin()) * radius
                 }
                 _ => panic!("{seg:?}"),
             });
@@ -2286,7 +2274,7 @@ fn a_filled_voronoi_grid_leaves_no_rim_wider_than_one_web() {
             probes.push(v(d, d + (30.0 - 2.0 * d) * f));
             probes.push(v(40.0 - d, d + (30.0 - 2.0 * d) * f));
             let t = std::f64::consts::TAU * f;
-            probes.push(v(20.0, 15.0) + v(det::cos(t), det::sin(t)) * (4.0 + d));
+            probes.push(v(20.0, 15.0) + v(t.cos(), t.sin()) * (4.0 + d));
         }
         // Just inside the rim's inner edge: on a cell or in a web between two.
         for p in probes {
@@ -2733,7 +2721,7 @@ fn a_clipped_piece_is_the_cells_own_only_on_one_outline_piece_of_its_kind() {
     let half = p.distance(q) * 0.5;
     let toward = m * (-1.0 / m.length());
     let c2 = m + toward * (1001.0_f64 * 1001.0 - half * half).sqrt();
-    let (a, b) = (det::atan2(p.y - c2.y, p.x - c2.x), det::atan2(q.y - c2.y, q.x - c2.x));
+    let (a, b) = ((p.y - c2.y).atan2(p.x - c2.x), (q.y - c2.y).atan2(q.x - c2.x));
     let other = Prim::arc(c2, 1001.0, a, b - a);
     assert!(arc.distance(other.start()) <= EPS && arc.distance(other.end()) <= EPS);
     assert!(arc.distance(other.mid()) <= EPS, "{}", arc.distance(other.mid()));
@@ -2810,7 +2798,7 @@ fn a_very_shallow_arc_still_moves_the_default_origin_by_its_cap() {
     // (t the sweep) and its centroid lies 0.2 r (t / 2)^2 = 0.16 mm above the chord, so the
     // centroid of the cell is y = (4e7 * 500 + 10667 * 1000.16) / (4e7 + 10667) mm and x = 2e4.
     let (r, t) = (5e8_f64, 8e-5_f64);
-    let arc = Seg2::Arc { center: v(2e4, 1000.0 - r * det::cos(t / 2.0)), radius: r, start: FRAC_PI_2 - t / 2.0, sweep: t };
+    let arc = Seg2::Arc { center: v(2e4, 1000.0 - r * (t / 2.0).cos()), radius: r, start: FRAC_PI_2 - t / 2.0, sweep: t };
     let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
     let profile = Loop2 { segs: vec![line(v(0.0, 0.0), v(4e4, 0.0)), line(v(4e4, 0.0), arc.start()), arc, line(arc.end(), v(0.0, 0.0))] };
     let cap = r * r * t * t * t / 12.0;
@@ -2912,7 +2900,7 @@ fn a_cell_turned_on_its_own_stays_a_cell_about_its_origin() {
     }
     let first = &c.loops[0].segs[0];
     let d = first.end() - first.start();
-    let turn = det::atan2(d.y, d.x).rem_euclid(FRAC_PI_2);
+    let turn = d.y.atan2(d.x).rem_euclid(FRAC_PI_2);
     sk_close(turn, PI / 6.0);
 }
 
@@ -2978,7 +2966,7 @@ fn flip_mirrors_the_cells_with_i_plus_j_odd_and_lets_them_interlock() {
     // A mirrored loop is still counter-clockwise.
     for c in &plan.cells {
         for l in &c.loops {
-            assert!(l.signed_area().unwrap().value > 0.0);
+            assert!(l.signed_area() > 0.0);
         }
     }
     // The same pitch without the flip puts the cells 22 apart in a row, so the flip changed them.
@@ -3185,7 +3173,7 @@ fn hostile_sketched_cells_are_refused_and_never_panic() {
         let pts: Vec<(f64, f64)> = (0..300)
             .map(|k| {
                 let a = f64::from(k) / 300.0 * 2.0 * PI;
-                (5.0 * det::cos(a), 5.0 * det::sin(a))
+                (5.0 * a.cos(), 5.0 * a.sin())
             })
             .collect();
         c.profile = polygon(&pts);

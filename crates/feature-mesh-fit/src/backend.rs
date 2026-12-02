@@ -1,7 +1,7 @@
 //! solidcore's mesh rebuilding ([`Meshes`]): the solidcore-ops call this crate's callers made
 //! before the interface existed, its refusal's words kept whole.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use crate::api::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 use crate::ops::mesh;
 

@@ -24,14 +24,14 @@ pub struct Run {
 /// angle whose cosine is `smooth_turn_cos`.
 fn sharp(prev: Vec2, here: Vec2, next: Vec2, smooth_turn_cos: f64) -> bool {
     let (into, out) = (here - prev, next - here);
-    let scale = into.len() * out.len();
+    let scale = into.length() * out.length();
     !(scale > 0.0 && into.dot(out) >= smooth_turn_cos * scale)
 }
 
 /// Whether the last of `points` is closer than `min_step` to the first.
 fn repeats_start(points: &[Vec2], min_step: f64) -> bool {
     match (points.first(), points.last()) {
-        (Some(first), Some(last)) => last.dist(*first) < min_step,
+        (Some(first), Some(last)) => last.distance(*first) < min_step,
         _ => false,
     }
 }
@@ -46,7 +46,7 @@ fn repeats_start(points: &[Vec2], min_step: f64) -> bool {
 pub fn runs(points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f64) -> Vec<Run> {
     let mut distinct: Vec<Vec2> = Vec::new();
     for point in points.iter().copied().map(Vec2::from) {
-        let repeated = distinct.last().is_some_and(|last| last.dist(point) < min_step);
+        let repeated = distinct.last().is_some_and(|last| last.distance(point) < min_step);
         if !repeated {
             distinct.push(point);
         }
