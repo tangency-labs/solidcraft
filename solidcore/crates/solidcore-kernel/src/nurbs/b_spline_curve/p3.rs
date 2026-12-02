@@ -337,7 +337,7 @@ pub(crate) fn bounded_scale(size_xyz: f64, size_t: f64) -> (f64, f64) {
 /// the same verdict whatever interval its parameter runs over. Upstream holds it to the
 /// derivative tests' tolerance, the average speed over 10000 ([`bounded_scale`]), which
 /// is that length only on an interval of length 1.
-fn bounded_radius_tol(size: f64) -> f64 {
+pub(crate) fn bounded_radius_tol(size: f64) -> f64 {
     size / 10000.0
 }
 
@@ -1795,10 +1795,10 @@ impl BSplineCurve {
     /// The pieces are copies trimmed to consecutive intervals of the natural one
     /// ([`BSplineCurve::trim`]: knot insertion, the parameters kept), in order.
     ///
-    /// The test reads the radius against a ten-thousandth of the curve's average speed
-    /// ([`bounded_scale`]). A piece cut off at an end keeps the radius there, while its
-    /// tolerance tends to a ten-thousandth of the speed at that end as the piece shrinks;
-    /// so a turn sharp only against the whole curve's speed passes once cut off. The
+    /// The test reads the radius against a ten-thousandth of the curve's size, the diagonal of
+    /// its box ([`bounded_radius_tol`]). A piece cut off at an end keeps the radius there, while
+    /// its box, and so its tolerance, shrinks with it; so a turn sharp only against the whole
+    /// curve's size passes once cut off in a piece small enough. The
     /// longest such piece is cut off ([`BSplineCurve::cut_sharp_end`]), and the rest read
     /// again: cut again where it still fails at an end, at most [`SHARP_END_CUTS`] times.
     ///

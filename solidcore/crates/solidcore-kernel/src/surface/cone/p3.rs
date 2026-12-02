@@ -84,7 +84,7 @@ use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
-use crate::nurbs::b_spline_curve::p3::bounded_scale;
+use crate::nurbs::b_spline_curve::p3::bounded_radius_tol;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BoundingBoxRequest, LocationType};
 use crate::surface::plane::p2::PlaneOwner;
@@ -475,8 +475,8 @@ fn section_touching_a_rim(
 /// hyperbola `(a cosh u, b sinh u)` passes the radius test of `AssertValid` (13 on its
 /// trims, 14 on the curve): its smallest radius of curvature, `(a^2 sinh^2 u +
 /// b^2 cosh^2 u)^(3/2) / (a b)` at the `u` nearest the vertex, above a ten-thousandth of
-/// its average speed, the diagonal of its box over the length of `piece`
-/// ([`bounded_scale`], read as [`BSplineCurve::split_sharp_ends`] reads it). The radius at
+/// the diagonal of its box, the length the test holds a radius to ([`bounded_radius_tol`],
+/// as [`BSplineCurve::split_sharp_ends`] reads it), whatever the length of `piece`. The radius at
 /// the vertex is `b^2 / a`, `d tan(a)` of the cone, while the speed grows to `a sinh u`
 /// along the axis: a slender wall (slope 1e-3, radius 0.004) cut over its height reads as
 /// a kink, which the general intersector's pieces do not.
@@ -490,7 +490,7 @@ fn resolves_its_vertex(piece: Extent1d, u_range: Extent1d, a: f64, b: f64) -> bo
     let farthest = u0.abs().max(u1.abs());
     let along = a * (det::cosh(farthest) - det::cosh(nearest));
     let across = b * (det::sinh(u1) - det::sinh(u0));
-    let (tol, _) = bounded_scale(det::hypot(along, across), u1 - u0);
+    let tol = bounded_radius_tol(det::hypot(along, across));
     let (sh, ch) = (det::sinh(nearest), det::cosh(nearest));
     let speed_sq = a * a * sh * sh + b * b * ch * ch;
     let radius = speed_sq * sqrt(speed_sq) / (a * b);
@@ -1779,6 +1779,46 @@ impl Cone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #13763: the radius test holds a radius to a ten-thousandth of the curve's size, whatever
+    /// its parameter's interval. The hyperbola `(100 cosh u, sinh u)` over `u` in [-1.5, 1.5]
+    /// (an interval 3 long) has its smallest radius `b^2 / a = 0.01` at its vertex, and its arc's
+    /// box a diagonal of `hypot(100 (cosh 1.5 - 1), 2 sinh 1.5) = 135.27`: a tolerance of 0.0135,
+    /// which the box of its control points, the one the check reads, only makes larger. The
+    /// check refuses it (test 14). The predictor read the tolerance as the average speed over
+    /// 10000, `135.27 / 3 / 10000 = 0.0045`, and passed the piece.
+    #[test]
+    fn the_vertex_predictor_reads_the_check_s_radius_tolerance() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        let k = Kernel::default();
+        let range = Extent1d::from_min_max(-1.5, 1.5);
+        let failed = |a: f64, b: f64| {
+            let h = crate::curve::hyperbola::Hyperbola::new(
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                range,
+                a,
+                b,
+                3,
+            );
+            let mut list = AssertArray::new();
+            h.base
+                .assert_valid_on(&k, Some(&mut list), true, ObjectKey(5), None)
+                .unwrap();
+            (0..list.len())
+                .filter_map(|i| list.get(i).map(|r| r.test_index))
+                .collect::<Vec<u64>>()
+        };
+        let f = failed(100.0, 1.0);
+        assert!(f.contains(&14), "{f:?}");
+        assert!(!resolves_its_vertex(range, range, 100.0, 1.0));
+        // a vertex ten times rounder (radius 0.1, a tolerance of 0.0014) clears it, in the
+        // predictor as in the check
+        let f = failed(10.0, 1.0);
+        assert!(!f.contains(&14), "{f:?}");
+        assert!(resolves_its_vertex(range, range, 10.0, 1.0));
+    }
 
     fn cylinder(k: &Kernel, origin: Vec3, reverse: bool, swap: bool, inside: bool) -> Cone {
         let mut c = Cone::new_cylinder_bounded(
