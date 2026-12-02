@@ -207,6 +207,13 @@ and are not counted. Two cage faces that share a creased and an uncreased edge
 are not told apart by edge, so all their seams are counted by their kind, as
 are the seams of a sharp cage point (a vertex crease).
 
+At a smooth star point (no crease at the point or on its edges) Finish gives all
+patches one tangent plane: the seams leaving the point start in directions that
+lie in one plane, as on the subdivision surface, and next to such a point the fit
+samples the surface at least every 1/32 of a cage face where its budget allows.
+The patches' normals agree exactly at the star point and the seams beside it stay
+smooth, so Shell and Surface Thicken can offset a finished Form (#24961).
+
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement
 and extrusion steps using the same CAD conversion as the desktop command.

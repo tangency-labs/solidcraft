@@ -398,6 +398,48 @@ pub fn smooth_limit(
     (point * (n * n) + neighbors * 4.0 + diagonals) / (n * (n + 5.0))
 }
 
+/// Tangents of the curves leaving a smooth extraordinary vertex, made to share one plane.
+///
+/// `derivatives` are the end derivatives of the `n` curves along the vertex's edges, in
+/// cyclic order around it, as fitted independently; each result keeps only the first
+/// angular harmonic of that sequence, `t_j = (2/n) Σ_i cos(2π(i - j)/n) d_i`. All `t_j`
+/// lie in the plane of the harmonic's two coefficient vectors, so every patch corner
+/// spanned by two of them has the same normal. On a Catmull–Clark surface the
+/// limit tangent vectors along the edges form exactly such a first harmonic in the edge
+/// index (they come from the subdominant eigenvectors of the vertex's subdivision matrix,
+/// which are its first discrete Fourier modes), while a common tilt of all derivatives out of the tangent plane, the
+/// error of fitting a curved surface, is the zeroth harmonic and higher harmonics carry
+/// the surface's curvature: those are the parts removed. The map is linear in the
+/// derivatives. Valence 3 to 65.
+pub fn star_tangents(derivatives: &[Vec3]) -> crate::Result<Vec<Vec3>> {
+    let n = derivatives.len();
+    if !(3..=65).contains(&n) {
+        return Err(bad(
+            "a smooth extraordinary vertex has a valence of 3 to 65",
+        ));
+    }
+    if derivatives.iter().any(|d| !d.is_finite()) {
+        return Err(bad("edge derivatives must be finite"));
+    }
+    let count = n as f64;
+    let weights = (0..n)
+        .map(|k| crate::math::det::cos(std::f64::consts::TAU * k as f64 / count) * 2.0 / count)
+        .collect::<Vec<_>>();
+    (0..n)
+        .map(|j| {
+            let mut sum = Vec3::ZERO;
+            for (i, d) in derivatives.iter().enumerate() {
+                let k = if i >= j { i - j } else { i + n - j };
+                sum += *d
+                    * *weights
+                        .get(k)
+                        .ok_or_else(|| bad("invalid harmonic index"))?;
+            }
+            Ok(sum)
+        })
+        .collect()
+}
+
 /// Whether a semi-sharp corner's successive values have converged.
 pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
     current.distance(previous) < 1e-12 * current.length().max(1.0)
@@ -736,6 +778,54 @@ mod tests {
         assert!(trim_wall(&base, [Vec3::ZERO, Vec3::X], Vec3::X).is_err());
         assert!(trim_wall(&base, [Vec3::ZERO, Vec3::new(100_000.0, 0.0, 0.0)], Vec3::X).is_err());
         assert!(move_trim_wall(Vec3::Z, -Vec3::Z).is_err());
+    }
+
+    #[test]
+    fn star_tangents_keep_the_first_harmonic_and_share_one_plane() {
+        // Tangents a·(cos θ_j, sin θ_j, 0) plus a common tilt (zeroth harmonic) along z and,
+        // for valence 5, a second harmonic cos 2θ_j along z: only the first harmonic stays.
+        for n in [3_usize, 5, 6] {
+            let angle = |j: usize| std::f64::consts::TAU * j as f64 / n as f64;
+            let radial = |j: usize| {
+                Vec3::new(
+                    crate::math::det::cos(angle(j)),
+                    crate::math::det::sin(angle(j)),
+                    0.0,
+                ) * 2.5
+            };
+            let fitted = (0..n)
+                .map(|j| {
+                    radial(j)
+                        + Vec3::Z
+                            * (0.04
+                                + if n == 5 {
+                                    0.03 * crate::math::det::cos(2.0 * angle(j))
+                                } else {
+                                    0.0
+                                })
+                })
+                .collect::<Vec<_>>();
+            let shared = star_tangents(&fitted).unwrap();
+            for (j, t) in shared.iter().enumerate() {
+                assert!(t.distance(radial(j)) < 1e-14, "valence {n} edge {j}: {t:?}");
+            }
+        }
+        // Any input: every result lies in one plane through the vertex.
+        let fitted = [
+            Vec3::new(1.0, 0.2, 0.3),
+            Vec3::new(-0.4, 1.1, -0.2),
+            Vec3::new(-0.7, -0.9, 0.5),
+            Vec3::new(0.3, -1.2, 0.1),
+            Vec3::new(0.9, -0.1, -0.6),
+        ];
+        let shared = star_tangents(&fitted).unwrap();
+        let normal = shared[0].cross(shared[1]);
+        for t in &shared[2..] {
+            assert!(normal.dot(*t).abs() < 1e-13 * normal.length() * t.length());
+        }
+        assert!(star_tangents(&fitted[..2]).is_err());
+        assert!(star_tangents(&vec![Vec3::X; 66]).is_err());
+        assert!(star_tangents(&[Vec3::X, Vec3::Y, Vec3::new(f64::NAN, 0.0, 0.0)]).is_err());
     }
 
     #[test]

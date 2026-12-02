@@ -6970,4 +6970,31 @@ mod tests {
         assert_eq!(s.revision, rev);
         assert!(s.undo.is_empty());
     }
+
+    #[test]
+    fn finished_box_shells_into_a_closed_wall() {
+        // #24961: the patches of a finished Form met at each star point with different normals,
+        // and Shell refused the gap that left in the offset, even on the unedited Box.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        let outer = body(&mut s);
+        assert_eq!((outer["faces"].as_u64(), outer["edges"].as_u64(), outer["vertices"].as_u64()), (Some(6), Some(12), Some(8)));
+        s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
+        let shelled = body(&mut s);
+        assert_eq!(shelled["closed"], true);
+        // The outer patches and their six offsets, with a closed inner wall of the same 12 seams.
+        assert_eq!((shelled["faces"].as_u64(), shelled["edges"].as_u64(), shelled["vertices"].as_u64()), (Some(12), Some(24), Some(16)));
+        // In the kernel too: each inner seam is one edge, not split into pieces where the two
+        // faces' offsets part (they did at a level-5 fit: 240 edges, 232 vertices).
+        assert_eq!(shelled["kernel"], json!({"faces": 12, "edges": 24, "vertices": 16, "shells": 2}));
+        // The fitted Box is convex, so a wall of d between it and its inward offset holds a volume
+        // between d times the inner and d times the outer area (Steiner: V = A d - M d² + 4π d³/3).
+        let d = 0.8;
+        let area = outer["area_mm2"].as_f64().unwrap();
+        let inner = shelled["area_mm2"].as_f64().unwrap() - area;
+        let volume = shelled["volume_mm3"].as_f64().unwrap();
+        assert!(inner < area && inner * d < volume && volume < area * d, "inner {inner} outer {area} volume {volume}");
+    }
 }

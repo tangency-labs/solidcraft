@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(cells.len(), 6);
         assert_eq!(cells[0], [[0., 0.5], [0., 0.25]]);
         assert_eq!(cells[5], [[0.5, 1.], [0.75, 1.]]);
-        let many = (0..=17).map(|i| f64::from(i) / 17.).collect::<Vec<_>>();
+        let many = (0..=33).map(|i| f64::from(i) / 33.).collect::<Vec<_>>();
         assert!(atlas_domains(&[many.clone(), many], [[0., 1.], [0., 1.]]).is_err());
         assert!(trim(&[[0., 0.], [1., 0.], [f64::INFINITY, 1.]]).is_err());
     }

@@ -3513,7 +3513,9 @@ mod tests {
         // which the 8 at a corner face run beside a star point and the 4 round the centre are
         // regular, as are the 12 middle thirds of the box edges: 48 beside, 36 regular. Regular
         // seams are C2 as on the torus. #23996 measured the kink at this box's star points:
-        // 15.7° at 0.05% of the edge from the corner, past the 1° threshold.
+        // 15.7° at 0.05% of the edge from the corner, past the 1° threshold. The limit surface has
+        // one tangent plane at a smooth star point, and since #24961 Finish gives the patches its
+        // common plane there, so the seams that end at a corner stay under 0.2° as well.
         let parameters = Parameters { dimensions: [40.0; 3], segments: [3; 3], ..Default::default() };
         let cage = parameters.build().unwrap();
         let valence = valences(&cage);
@@ -3526,7 +3528,7 @@ mod tests {
         let ending = row(&rows, seams::SeamKind::EndingAtStarPoint);
         assert_eq!(ending.seams, 24, "{ending:?}");
         assert_eq!(row(&rows, seams::SeamKind::BesideStarPoint).seams, 48, "{rows:?}");
-        assert!(ending.max_normal_angle_deg > 10.0 && ending.over_threshold > 0, "{ending:?}");
+        assert!(ending.max_normal_angle_deg < 0.2 && ending.over_threshold == 0, "{ending:?}");
         let regular = row(&rows, seams::SeamKind::Regular);
         assert_eq!((regular.seams, regular.over_threshold), (36, 0), "{regular:?}");
         assert!(regular.max_normal_angle_deg <= equal_normals_read_deg() && regular.max_curvature_jump_per_mm < 1e-6, "{regular:?}");

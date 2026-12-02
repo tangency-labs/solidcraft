@@ -3,6 +3,7 @@
 //! The NURBS Book, algorithm A9.1.
 
 use crate::eval::plan::{basis_ders, span_of, MAX_SPLINE_DEGREE};
+use crate::eval::vec::VecExt;
 use crate::{Result, SolidError, Vec3};
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -45,31 +46,141 @@ pub fn cubic_tensor(samples: &[Vec3], parameters: &[f64]) -> Result<Interpolated
         ));
     }
     let system = System::new(parameters, 3)?;
-    let mut first = vec![[0.0; 3]; n * n];
-    let mut row = vec![[0.0; 3]; n];
-    for v in 0..n {
-        for (u, dst) in row.iter_mut().enumerate() {
-            *dst = samples
+    let data = samples.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+    let controls = system.solve_tensor(&data)?;
+    Ok(Interpolated {
+        knots: system.knots,
+        controls,
+    })
+}
+
+/// Where the extra knot of a [`cubic_tensor_with_end_tangents`] axis lies inside
+/// the first and last knot span, as a fraction of that span measured from the end.
+/// The end slope's correction is confined to the neighbourhood of its corner: a tenth keeps it
+/// within the first interpolation station of the Form root fits (#24961) without a sharp bend.
+const END_TANGENT_KNOT: f64 = 0.1;
+
+/// Derivatives of the cubic interpolant of `points` at its two ends, each with
+/// respect to a parameter that grows from that end into the curve. The ends are
+/// at the first and last of `parameters`.
+pub fn cubic_end_tangents(parameters: &[f64], points: &[Vec3]) -> Result<[Vec3; 2]> {
+    let system = System::new(parameters, 3)?;
+    let data = points.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+    let controls = system.solve(&data)?;
+    let [start, end] = system.end_rows()?;
+    let slope = |row: &[f64]| {
+        row.iter()
+            .zip(&controls)
+            .fold(Vec3::ZERO, |sum, (w, c)| sum + Vec3::from(*c) * *w)
+    };
+    Ok([slope(&start), -slope(&end)])
+}
+
+/// [`cubic_tensor`] with prescribed end tangents of the boundary curves at chosen
+/// corners. The corners are `(u, v)` = (0, 0), (1, 0), (1, 1), (0, 1) in that order;
+/// `tangents[c][0]` is the derivative of the boundary from corner `c` towards the
+/// next corner, `tangents[c][1]` towards the previous one, each with respect to a
+/// boundary parameter that grows away from corner `c` over the parameter range.
+///
+/// The surface still interpolates every sample. Each axis gains one knot inside
+/// its first and last knot span, and the two extra controls take Hermite data: the
+/// prescribed tangents, and for every other boundary datum (the cross-boundary
+/// slopes at each station, the remaining end tangents and the corner twists) the
+/// value of the plain interpolant, so without prescribed tangents the result is
+/// the plain interpolant itself, refined. The map from samples and tangents to
+/// controls stays linear, and a boundary curve depends only on the samples and
+/// tangents along it, so neighbouring grids that share a boundary and its tangents
+/// share the fitted curve.
+pub fn cubic_tensor_with_end_tangents(
+    samples: &[Vec3],
+    parameters: &[f64],
+    tangents: &[[Option<Vec3>; 2]; 4],
+) -> Result<Interpolated<3>> {
+    let plain = cubic_tensor(samples, parameters)?;
+    if tangents.iter().flatten().all(Option::is_none) {
+        return Ok(plain);
+    }
+    let n = parameters.len();
+    let old = System::new(parameters, 3)?;
+    let hermite = System::hermite(parameters)?;
+    // Weights of the plain basis for each Hermite datum: the stations, then the
+    // slope at the first and at the last parameter.
+    let mut weights = old.rows.clone();
+    weights.extend(old.end_rows()?);
+    let m = n + 2;
+    // `across[a][v]`: datum `a` along U of each plain control column.
+    let mut across = vec![[0.0; 3]; m * n];
+    for (a, w) in weights.iter().enumerate() {
+        for v in 0..n {
+            let mut sum = [0.0; 3];
+            for (u, weight) in w.iter().enumerate() {
+                let c = plain
+                    .controls
+                    .get(v * n + u)
+                    .ok_or_else(|| invalid("missing plain control"))?;
+                for (s, x) in sum.iter_mut().zip(c) {
+                    *s += weight * x;
+                }
+            }
+            *across
+                .get_mut(a * n + v)
+                .ok_or_else(|| invalid("missing Hermite column"))? = sum;
+        }
+    }
+    let mut data = vec![[0.0; 3]; m * m];
+    for a in 0..m {
+        for (b, w) in weights.iter().enumerate() {
+            let mut sum = [0.0; 3];
+            for (v, weight) in w.iter().enumerate() {
+                let c = across
+                    .get(a * n + v)
+                    .ok_or_else(|| invalid("missing Hermite column"))?;
+                for (s, x) in sum.iter_mut().zip(c) {
+                    *s += weight * x;
+                }
+            }
+            *data
+                .get_mut(a * m + b)
+                .ok_or_else(|| invalid("missing Hermite datum"))? = sum;
+        }
+    }
+    // The samples themselves at the stations, so they stay interpolated exactly.
+    for u in 0..n {
+        for v in 0..n {
+            *data
+                .get_mut(u * m + v)
+                .ok_or_else(|| invalid("missing Hermite datum"))? = samples
                 .get(u * n + v)
                 .ok_or_else(|| invalid("missing interpolation sample"))?
                 .to_array();
         }
-        for (u, point) in system.solve(&row)?.into_iter().enumerate() {
-            *first
-                .get_mut(u * n + v)
-                .ok_or_else(|| invalid("missing fitted row"))? = point;
+    }
+    // The datum of each corner tangent, as (U datum, V datum, sign): data are the
+    // stations 0..n, then the slope at the first (n) and the last (n + 1) parameter.
+    // From corner (1, 0), for example, the next corner (1, 1) is along +V and the
+    // previous one, (0, 0), along -U.
+    let (first, last, start, end) = (0, n - 1, n, n + 1);
+    let slots = [
+        [(start, first, 1.0), (first, start, 1.0)],
+        [(last, start, 1.0), (end, first, -1.0)],
+        [(end, last, -1.0), (last, end, -1.0)],
+        [(first, end, -1.0), (start, last, 1.0)],
+    ];
+    for (corner, pair) in tangents.iter().zip(slots) {
+        for (tangent, (a, b, sign)) in corner.iter().zip(pair) {
+            if let Some(t) = tangent {
+                if !t.is_finite() {
+                    return Err(invalid("a prescribed end tangent must be finite"));
+                }
+                *data
+                    .get_mut(a * m + b)
+                    .ok_or_else(|| invalid("missing Hermite datum"))? = (*t * sign).to_array();
+            }
         }
     }
-    let mut controls = vec![[0.0; 3]; n * n];
-    for (u, source) in first.chunks_exact(n).enumerate() {
-        for (v, point) in system.solve(source)?.into_iter().enumerate() {
-            *controls
-                .get_mut(v * n + u)
-                .ok_or_else(|| invalid("missing fitted column"))? = point;
-        }
-    }
+    let controls = hermite.solve_tensor(&data)?;
     Ok(Interpolated {
-        knots: system.knots,
+        knots: hermite.knots,
         controls,
     })
 }
@@ -122,6 +233,112 @@ impl System {
             }
         }
         Ok(Self { knots, rows })
+    }
+
+    /// The cubic system for values at `parameters` and slopes at both ends: the
+    /// averaged knots plus one knot inside the first and the last span.
+    fn hermite(parameters: &[f64]) -> Result<Self> {
+        let plain = Self::new(parameters, 3)?;
+        let n = parameters.len();
+        let at = |i: usize| {
+            plain
+                .knots
+                .get(i)
+                .copied()
+                .ok_or_else(|| invalid("missing interpolation knot"))
+        };
+        let (start, after) = (at(3)?, at(4)?);
+        let (before, end) = (at(n - 1)?, at(n)?);
+        let inner = [
+            start + END_TANGENT_KNOT * (after - start),
+            end - END_TANGENT_KNOT * (end - before),
+        ];
+        let mut knots = plain
+            .knots
+            .iter()
+            .chain(&inner)
+            .copied()
+            .collect::<Vec<_>>();
+        knots.sort_by(f64::total_cmp);
+        let mut system = Self {
+            knots,
+            rows: Vec::new(),
+        };
+        for &t in parameters {
+            system.rows.push(system.row(t, 0)?);
+        }
+        let [first, last] = system.end_rows()?;
+        system.rows.push(first);
+        system.rows.push(last);
+        Ok(system)
+    }
+
+    /// Basis values (`derivative` 0) or first derivatives (1) at `t`, one per control.
+    fn row(&self, t: f64, derivative: usize) -> Result<Vec<f64>> {
+        let degree = 3;
+        let count = self.knots.len().saturating_sub(degree + 1);
+        let span = span_of(&self.knots, degree, count, t);
+        let ders = basis_ders(&self.knots, span, degree, t)
+            .ok_or_else(|| invalid("cannot evaluate interpolation basis"))?;
+        let values = ders
+            .get(derivative)
+            .ok_or_else(|| invalid("unsupported interpolation derivative"))?;
+        let mut row = vec![0.0; count];
+        for (x, value) in row
+            .iter_mut()
+            .skip(span.saturating_sub(degree))
+            .zip(values.iter().take(degree + 1))
+        {
+            *x = *value;
+        }
+        Ok(row)
+    }
+
+    /// Derivative rows at the first and the last knot of the domain.
+    fn end_rows(&self) -> Result<[Vec<f64>; 2]> {
+        let first = *self
+            .knots
+            .first()
+            .ok_or_else(|| invalid("missing first interpolation knot"))?;
+        let last = *self
+            .knots
+            .last()
+            .ok_or_else(|| invalid("missing last interpolation knot"))?;
+        Ok([self.row(first, 1)?, self.row(last, 1)?])
+    }
+
+    /// Interpolate a square V-fast data grid along U, then along V; the controls are U-fast.
+    fn solve_tensor(&self, data: &[[f64; 3]]) -> Result<Vec<[f64; 3]>> {
+        let n = self.rows.len();
+        if data.len() != n * n {
+            return Err(invalid("a tensor interpolation requires a complete grid"));
+        }
+        let mut first = vec![[0.0; 3]; n * n];
+        let mut row = vec![[0.0; 3]; n];
+        for v in 0..n {
+            for (u, dst) in row.iter_mut().enumerate() {
+                *dst = *data
+                    .get(u * n + v)
+                    .ok_or_else(|| invalid("missing interpolation sample"))?;
+            }
+            for (u, point) in self.solve(&row)?.into_iter().enumerate() {
+                *first
+                    .get_mut(u * n + v)
+                    .ok_or_else(|| invalid("missing fitted row"))? = point;
+            }
+        }
+        let mut controls = vec![[0.0; 3]; n * n];
+        for u in 0..n {
+            let source = first
+                .get(u * n..(u + 1) * n)
+                .ok_or_else(|| invalid("missing fitted row"))?;
+            for (v, point) in self.solve(source)?.into_iter().enumerate() {
+                *controls
+                    .get_mut(v * n + u)
+                    .ok_or_else(|| invalid("missing fitted column"))? = point;
+            }
+        }
+        Ok(controls)
     }
 
     fn solve<const N: usize>(&self, points: &[[f64; N]]) -> Result<Vec<[f64; N]>> {
@@ -215,5 +432,133 @@ mod tests {
             );
         }
         assert!(curve(&[0.0, 0.0, 1.0], &[[0.0]; 3], 2).is_err());
+    }
+
+    // Value (0) or first derivative (1) along each axis of a fitted tensor.
+    fn eval(fit: &Interpolated<3>, [u, v]: [f64; 2], [du, dv]: [usize; 2]) -> Vec3 {
+        let n = fit.knots.len() - 4;
+        let row = |t: f64, d: usize| {
+            let span = span_of(&fit.knots, 3, n, t);
+            let ders = basis_ders(&fit.knots, span, 3, t).unwrap();
+            let mut row = vec![0.0; n];
+            for k in 0..4 {
+                row[span - 3 + k] = ders[d][k];
+            }
+            row
+        };
+        let (a, b) = (row(u, du), row(v, dv));
+        let mut sum = Vec3::ZERO;
+        for (j, wb) in b.iter().enumerate() {
+            for (i, wa) in a.iter().enumerate() {
+                sum += Vec3::from(fit.controls[j * n + i]) * (wa * wb);
+            }
+        }
+        sum
+    }
+
+    // A tensor polynomial of degree three in each variable: every cubic spline space
+    // with these end parameters contains it, so interpolation reproduces it exactly.
+    fn bicubic(u: f64, v: f64) -> Vec3 {
+        Vec3::new(
+            u + 0.3 * v * v,
+            v - 0.2 * u * u * u,
+            u * u * v + v * v * v - u * u * u,
+        )
+    }
+    fn bicubic_slope(u: f64, v: f64, axis: usize) -> Vec3 {
+        if axis == 0 {
+            Vec3::new(1.0, -0.6 * u * u, 2.0 * u * v - 3.0 * u * u)
+        } else {
+            Vec3::new(0.6 * v, 1.0, u * u + 3.0 * v * v)
+        }
+    }
+    const STATIONS: [f64; 9] = [0.0, 0.0625, 0.125, 0.25, 0.5, 0.75, 0.875, 0.9375, 1.0];
+    const CORNERS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+    // The partial derivative and its sign that a corner tangent prescribes: from corner
+    // `c` towards its next (`side` 0) or previous (1) corner, one coordinate changes.
+    fn slot(c: usize, side: usize) -> (usize, f64) {
+        let from = CORNERS[c];
+        let to = CORNERS[if side == 0 { (c + 1) % 4 } else { (c + 3) % 4 }];
+        let axis = usize::from(from[0] == to[0]);
+        (axis, to[axis] - from[axis])
+    }
+
+    #[test]
+    fn end_tangents_of_an_interpolated_cubic_are_its_derivatives() {
+        let c = |t: f64| Vec3::new(t, t * t, t * t * t);
+        let points = STATIONS.map(c);
+        let [start, end] = cubic_end_tangents(&STATIONS, &points).unwrap();
+        // C'(0) = (1, 0, 0); at the end the parameter runs backwards: -C'(1) = -(1, 2, 3).
+        assert!(start.distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-12);
+        assert!(end.distance(Vec3::new(-1.0, -2.0, -3.0)) < 1e-12);
+        assert!(cubic_end_tangents(&STATIONS, &points[..8]).is_err());
+    }
+
+    #[test]
+    fn prescribed_end_tangents_hold_at_their_corners_and_keep_every_sample() {
+        let n = STATIONS.len();
+        let samples: Vec<_> = STATIONS
+            .iter()
+            .flat_map(|&u| STATIONS.map(|v| bicubic(u, v)))
+            .collect();
+        let plain = cubic_tensor(&samples, &STATIONS).unwrap();
+        let none = cubic_tensor_with_end_tangents(&samples, &STATIONS, &[[None; 2]; 4]).unwrap();
+        assert_eq!(
+            (none.knots, none.controls),
+            (plain.knots.clone(), plain.controls)
+        );
+        // The surface's own corner slopes: the refined interpolant is the surface again.
+        let own: [[Option<Vec3>; 2]; 4] = std::array::from_fn(|c| {
+            std::array::from_fn(|side| {
+                let (axis, sign) = slot(c, side);
+                Some(bicubic_slope(CORNERS[c][0], CORNERS[c][1], axis) * sign)
+            })
+        });
+        let same = cubic_tensor_with_end_tangents(&samples, &STATIONS, &own).unwrap();
+        assert_eq!(same.knots.len(), plain.knots.len() + 2);
+        for i in 0..=16 {
+            for j in 0..=16 {
+                let (u, v) = (f64::from(i) / 16.0, f64::from(j) / 16.0);
+                assert!(eval(&same, [u, v], [0, 0]).distance(bicubic(u, v)) < 1e-12);
+            }
+        }
+        // Eight different tangents, one per slot.
+        let bent: [[Option<Vec3>; 2]; 4] = std::array::from_fn(|c| {
+            std::array::from_fn(|side| {
+                let k = (2 * c + side) as f64;
+                own[c][side].map(|t| t + Vec3::new(0.01 * k, -0.02, 0.03 - 0.005 * k))
+            })
+        });
+        let fit = cubic_tensor_with_end_tangents(&samples, &STATIONS, &bent).unwrap();
+        for (c, pair) in bent.iter().enumerate() {
+            for (side, tangent) in pair.iter().enumerate() {
+                let (axis, sign) = slot(c, side);
+                let d = if axis == 0 { [1, 0] } else { [0, 1] };
+                let slope = eval(&fit, CORNERS[c], d) * sign;
+                assert!(
+                    slope.distance(tangent.unwrap()) < 1e-10,
+                    "corner {c} side {side}"
+                );
+            }
+        }
+        for (i, &u) in STATIONS.iter().enumerate() {
+            for (j, &v) in STATIONS.iter().enumerate() {
+                assert!(eval(&fit, [u, v], [0, 0]).distance(samples[i * n + j]) < 1e-12);
+            }
+        }
+        // A boundary curve depends only on its own samples and end tangents.
+        let mut moved = samples.clone();
+        moved[4 * n + 4] += Vec3::new(0.5, -0.25, 1.0);
+        let other = cubic_tensor_with_end_tangents(&moved, &STATIONS, &bent).unwrap();
+        for k in 0..=32 {
+            let t = f64::from(k) / 32.0;
+            for uv in [[t, 0.0], [1.0, t], [t, 1.0], [0.0, t]] {
+                assert!(eval(&other, uv, [0, 0]).distance(eval(&fit, uv, [0, 0])) < 1e-12);
+            }
+        }
+        let mut infinite = bent;
+        infinite[1][0] = Some(Vec3::new(f64::INFINITY, 0.0, 0.0));
+        assert!(cubic_tensor_with_end_tangents(&samples, &STATIONS, &infinite).is_err());
     }
 }

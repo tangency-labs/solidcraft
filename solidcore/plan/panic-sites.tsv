@@ -583,7 +583,6 @@ crates/solidcore/src/geom/solution_array.rs	SolutionArray::swap	swap	1	proven	sw
 crates/solidcore/src/geom/spline_interpolation.rs	System::new	windows	2	proven	windows(degree)	The preceding entry guard requires 1<=degree<=MAX_SPLINE_DEGREE=16, so the window size is nonzero
 crates/solidcore/src/geom/spline_interpolation.rs	System::solve	swap	1	proven	swap(col, pivot)	a is a length-n clone and q has checked points.len()==n; col is in 0..n and pivot enumerates a from col, hence both indices are <n; neither vector changes length
 crates/solidcore/src/geom/spline_interpolation.rs	System::solve	swap	2	proven	swap(col, pivot)	a is a length-n clone and q has checked points.len()==n; col is in 0..n and pivot enumerates a from col, hence both indices are <n; neither vector changes length
-crates/solidcore/src/geom/spline_interpolation.rs	cubic_tensor	chunks	1	proven	chunks_exact(n)	The entry guard requires n in 4..=65 before allocation or chunking, so chunk size n is nonzero
 crates/solidcore/src/heal/face_props.rs	FaceProps::set_props_stage3_inner	int-rem	1	proven	total % 2	constant non-zero divisor
 crates/solidcore/src/heal/face_props.rs	LoopProps::set_props	int-div	1	proven	(this_touches.len() as u64) / 2	constant non-zero divisor
 crates/solidcore/src/heal/face_props.rs	LoopProps::set_props	int-div	2	proven	(this_touches.len() as u64) / 2	constant non-zero divisor
