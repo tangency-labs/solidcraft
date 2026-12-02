@@ -45,6 +45,9 @@ retain their feature sources, including features that created bodies, and
 patterns retain their placement controls and arbitrary direction vectors after
 save/reopen. Source edits recompute the copies. Undo and redo cover the whole edit.
 
+To repeat a variable chamfer, pattern or mirror the finished body rather than
+the chamfer feature.
+
 The command forms share sketch patterns' alignment names:
 
 ```json
