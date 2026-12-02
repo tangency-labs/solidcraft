@@ -3751,6 +3751,8 @@ pub(super) fn copy_keeps_appearance_for(
             }
             if let Some(meta) = s.doc.body_metadata.get(&source).cloned() {
                 s.doc_mut().body_metadata.insert(copy.clone(), meta);
+            } else {
+                s.doc_mut().body_metadata.remove(&copy);
             }
         }
         if !same_source && s.doc.materials.contains_key(&copy) {
