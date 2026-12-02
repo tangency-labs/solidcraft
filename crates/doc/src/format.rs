@@ -1004,12 +1004,44 @@ fn finish_decode(
         if [study.duration_s, study.sample_rate_hz].into_iter().flatten().any(|x| !x.is_finite() || x <= 0.0 || x > MAX_REAL) {
             return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid duration or sample rate", study.name)));
         }
+        if study.configs.len() > 256 {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many configuration keys", study.name)));
+        }
+        if study.params.len() > 1024 {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has too many parameter keys", study.name)));
+        }
+        for cfg in &study.configs {
+            if cfg.config.trim().is_empty() || cfg.config.len() > 128 {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid configuration key", study.name)));
+            }
+        }
+        if study.configs.windows(2).any(|w| w[1].step < w[0].step) {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has out-of-order configuration keys", study.name)));
+        }
+        for param in &study.params {
+            if param.name.trim().is_empty() || param.name.len() > 128 || param.value.trim().is_empty() || param.value.len() > 4096 {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an invalid parameter key", study.name)));
+            }
+        }
+        if study.params.windows(2).any(|w| w[1].step < w[0].step) {
+            return Err(DocError::Invalid(format!("damaged design: motion study `{}` has out-of-order parameter keys", study.name)));
+        }
         for key in &study.keys {
             if key.exprs.len() > key.points.len() {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));
             }
             if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
+            }
+            let max_segments = key.points.len().saturating_sub(1);
+            if key.easings.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more easings than segments", study.name)));
+            }
+            if key.curves.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more curve formulas than segments", study.name)));
+            }
+            if key.curves.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long curve formula", study.name)));
             }
         }
     }
@@ -1486,6 +1518,7 @@ mod tests {
                     height: "10 mm".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box 1"),
             )
@@ -1512,6 +1545,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -2019,6 +2053,7 @@ mod tests {
             height: "twice".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let length = doc.feature(id).unwrap().param_names[0].clone();
@@ -2449,6 +2484,7 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
                         from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
@@ -2472,6 +2508,7 @@ mod tests {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2491,6 +2528,8 @@ mod tests {
         // The extent is kept, and its From Object keeps starting at the face's level (#17639).
         let mut old_kind = old_kind;
         old_kind["extent"]["from_level"] = Value::Bool(true);
+        // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
+        old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
@@ -2747,6 +2786,7 @@ mod tests {
                     height: "5".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2854,6 +2894,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box1"),
             )
@@ -2944,6 +2985,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("Box{i}")),
             )
@@ -2975,6 +3017,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -3018,6 +3061,7 @@ mod tests {
             height: "10".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 
@@ -3963,5 +4007,30 @@ mod tests {
             "features": [],
         });
         assert!(read(&u64_max_legacy.to_string()).is_err());
+    }
+
+    #[test]
+    fn out_of_order_motion_study_configs_and_params_are_refused() {
+        let mut bad_cfg: Value = serde_json::from_str(&Document::new("bad-study-cfg").to_json()).unwrap();
+        bad_cfg["assembly"]["studies"] = serde_json::json!([{
+            "id": 1,
+            "name": "S",
+            "steps": 20,
+            "keys": [],
+            "configs": [{"step": 10, "config": "Open"}, {"step": 0, "config": "Closed"}],
+        }]);
+        let err_cfg = read(&bad_cfg.to_string()).unwrap_err().to_string();
+        assert!(err_cfg.contains("out-of-order configuration keys"), "{err_cfg}");
+
+        let mut bad_param: Value = serde_json::from_str(&Document::new("bad-study-param").to_json()).unwrap();
+        bad_param["assembly"]["studies"] = serde_json::json!([{
+            "id": 1,
+            "name": "S",
+            "steps": 20,
+            "keys": [],
+            "params": [{"step": 10, "name": "w", "value": "20 mm"}, {"step": 0, "name": "w", "value": "10 mm"}],
+        }]);
+        let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
+        assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
     }
 }

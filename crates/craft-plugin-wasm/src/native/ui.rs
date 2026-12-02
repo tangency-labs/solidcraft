@@ -234,6 +234,8 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     action: Option<&model::UiEvent>,
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
+    // A panel plugin may read folder fields as any command plugin does (#25305).
+    folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
@@ -330,7 +332,6 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         user_storage: false,
         folders: BTreeMap::new(),
         input_folders: BTreeMap::new(),
-        folder_bytes: 0,
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),
         created_dirs: Vec::new(),
@@ -351,6 +352,8 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
+            // The component instantiates with its `folders` import bound; describing grants no folder.
+            folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             panel_provider!(guest).call_describe(&mut store)
@@ -367,6 +370,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         validate(declarations(result), runtime)
     })();
+    let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;
-    (host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
+    (host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
 }

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::design_lock::{self, Lock, ProcessState, STALE_SECS};
 use solidcraft_io::vfs::{PathScope, scoped};
 

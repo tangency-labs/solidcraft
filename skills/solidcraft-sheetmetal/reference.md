@@ -66,7 +66,9 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
 - `sheet.perforate`: `diameter`, `pitch`, `margin?`, `pattern?` (`staggered`|`square`), `body?`,
-  `sketch?`+`profiles?`; holes go in the flat pattern, the DXF and the volume, not the B-rep.
+  `sketch?`+`profiles?`, `cut?`; holes go in the flat pattern, the DXF and the volume, and with
+  `cut: "model"` (margin at least 0.01) into the B-rep too, each hole on a flat panel clear of every
+  bend (a bend made later keeps the holes it runs through out of the B-rep).
 
 ### `sheet.hardware`
 - `sheet.hardware {"kind":"nut","thread":"M3","position":[x,y,z]}` (or `sketch`+`points?`, `single?`): the

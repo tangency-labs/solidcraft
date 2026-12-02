@@ -882,6 +882,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
+    // The timeline folders that hold something now: one the removal empties goes with it (#24529).
+    let held: std::collections::BTreeSet<u64> =
+        s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
     let removed = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
         solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
         e => e.into(),
@@ -935,11 +938,39 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
+    remove_emptied_folders(d, &held);
     let gone = removed.components;
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
     reply(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+}
+
+/// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
+/// features or joints before it) that now holds none and no folder, then each folder around one
+/// removed that is left empty by it. A folder that was empty before stays, as the user made it.
+fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collections::BTreeSet<u64>) {
+    let mut emptied: std::collections::BTreeSet<u64> = held.clone();
+    let mut gone: Vec<u64> = Vec::new();
+    loop {
+        let groups = &d.timeline_groups;
+        let empty: Vec<u64> = groups
+            .iter()
+            .filter(|g| emptied.contains(&g.id) && g.features.is_empty() && g.joints.is_empty())
+            .filter(|g| !groups.iter().any(|child| child.parent == Some(g.id)))
+            .map(|g| g.id)
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        // The folders these sat in may be left empty in turn.
+        emptied.extend(groups.iter().filter(|g| empty.contains(&g.id)).filter_map(|g| g.parent));
+        d.timeline_groups.retain(|g| !empty.contains(&g.id));
+        gone.extend(empty);
+    }
+    if !gone.is_empty() {
+        d.remove_configuration_folders(&gone);
+    }
 }
 
 /// The bodies of the component tree `root` that an Import feature outside it builds (#17578): an
@@ -1169,6 +1200,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
+    // What the source placement hides, the copy hides (#25107).
+    let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    let (before, hidden) = (s.placed_body_names(), s.visibility.hidden_bodies.clone());
+    s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 
@@ -2003,7 +2039,17 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        // A new box is square to its component: only its corner goes into the frame. The turn a
+        // box gets is for one that moves or is pasted into a turned component, which keeps its
+        // place in the world (`transform_geometry` on that path).
+        let box_turn = match kind {
+            FeatureKind::Box { turn, .. } => Some(*turn),
+            _ => None,
+        };
         kind.transform_geometry(&inv);
+        if let (Some(kept), FeatureKind::Box { turn, .. }) = (box_turn, kind) {
+            *turn = kept;
+        }
     }
 }
 

@@ -377,7 +377,7 @@ pub(super) fn read(s: &Session, p: &Value, cmd: &str, resample_hz: Option<f64>) 
         } else {
             times.iter().zip(&values).map(|(t, v)| (time_to_step(*t, rate), *v)).collect()
         };
-        keys.push(StudyKey { joint, index: 0, points, exprs: Vec::new() });
+        keys.push(StudyKey { joint, index: 0, points, exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() });
     }
     Ok(Trajectory { keys, rate_hz: rate, steps, duration_s: duration })
 }
