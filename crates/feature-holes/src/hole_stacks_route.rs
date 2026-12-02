@@ -1,8 +1,8 @@
-//! The router's hole stacks ([`solidcraft_kernel_api::HoleStacks`]).
+//! The router's hole stacks ([`crate::hole_stacks_api::HoleStacks`]).
 
 use solidcore_record::brep::Brep;
 use crate::hole_stacks_data::{Options, Stacks};
-use solidcraft_kernel_api::hole_stacks::HoleStacksRefused;
+use crate::hole_stacks_api::HoleStacksRefused;
 use solidcraft_kernel_api::{HoleStacks, OpKind};
 
 use solidcraft_kernel::backend::Solidcore;
@@ -23,8 +23,8 @@ mod tests {
 
     #[test]
     fn routed_hole_stacks_are_solidcores() {
-        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 2.0)).unwrap();
-        let b = crate::box_solid(Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 4.0)).unwrap();
+        let a = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let b = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 4.0)).unwrap();
         let records = [a.record(), b.record()];
         let o = Options { touching: 0.1, axis_tolerance: 0.01, slots: true, diameters: Vec::new() };
         let routed = hole_stacks(&records, &o).unwrap();

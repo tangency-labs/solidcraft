@@ -22,3 +22,6 @@ solidcore = { workspace = true }
 solidcore-convert = { workspace = true }
 solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -11,15 +11,12 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the panels are reached by a
 //! breadth-first walk over the joints, each joint followed once.
-
-use solidcore::math::det;
 use std::collections::VecDeque;
 
 use super::chart::Flatten;
-use super::plane::Planar;
+use solidcraft_math::prelude::*;
 use super::{Anchor, Bend, Development, JointKind, JointRefusal, Mismatch, Refusal, Rigid2, Rigid3, Sheet, Surface};
-use solidcore::eval::vec::VecExt;
-use solidcore::math::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 
 /// How far apart (mm) two points of a zone may lie along the joint and still be straight across
 /// the bend from each other.
@@ -85,7 +82,7 @@ impl Wrap {
     /// on the material's side where the bend turns toward it.
     pub(crate) fn at(&self, along: f64, phi: f64, depth: f64) -> Vec3 {
         let rho = self.sheet - self.sign * depth;
-        Vec3::new(along, self.sign * (self.sheet - rho * det::cos(phi)), rho * det::sin(phi) - self.setback)
+        Vec3::new(along, self.sign * (self.sheet - rho * phi.cos()), rho * phi.sin() - self.setback)
     }
 }
 
@@ -127,14 +124,14 @@ impl Bent {
         // In the frame, a point turned `phi` at radius `rho` lies at (along, sign (sheet -
         // rho cos phi), rho sin phi - setback); deeper, `rho` falls (sign 1) or grows.
         let (c, s) = (w.sheet - w.sign * q.y, q.z + w.setback);
-        let rho = det::hypot(c, s);
+        let rho = c.hypot(s);
         if !(rho > 0.0) {
             return None;
         }
-        let phi = det::atan2(s, c);
+        let phi = s.atan2(c);
         let (o, d) = self.flat;
         let flat = o + d * q.x + Vec2::new(d.y, -d.x) * (phi * w.neutral - w.setback);
-        let deeper = self.frame.vector(Vec3::new(0.0, det::cos(phi), -w.sign * det::sin(phi)));
+        let deeper = self.frame.vector(Vec3::new(0.0, phi.cos(), -w.sign * phi.sin()));
         Some((flat, (w.sheet - rho) * w.sign, deeper))
     }
 
@@ -330,7 +327,7 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
 /// line, less its setback back along the `b` panel.
 fn bent_across(bend: &Bend, thickness: f64, k_factor: f64) -> Rigid3 {
     let w = Wrap::of(bend, thickness, k_factor);
-    let (sin, cos) = det::sin_cos(bend.angle);
+    let (sin, cos) = bend.angle.sin_cos();
     let on = Vec3::new(0.0, w.sign * sin, cos);
     let up = Vec3::new(0.0, cos, -w.sign * sin);
     Rigid3 { x: Vec3::X, y: up, z: on, shift: w.at(0.0, bend.angle, 0.0) - on * w.setback }
@@ -358,14 +355,14 @@ fn embed(surface: &Surface, q: Vec2, depth: f64) -> Option<(Vec3, Vec3)> {
         Surface::Plane => Some((Vec3::new(q.x, q.y, depth), Vec3::Z)),
         Surface::Cylinder { radius, material_inward } => {
             let s = turn_sign(material_inward);
-            let out = Vec3::new(det::cos(q.y), s * det::sin(q.y), 0.0);
+            let out = Vec3::new(q.y.cos(), s * q.y.sin(), 0.0);
             let normal = out * -s;
             Some((out * radius + Vec3::Z * q.x + normal * depth, normal))
         }
         Surface::Cone { half_angle, material_inward } => {
             let s = turn_sign(material_inward);
-            let (sa, ca) = det::sin_cos(half_angle);
-            let out = Vec3::new(det::cos(q.y), s * det::sin(q.y), 0.0);
+            let (sa, ca) = half_angle.sin_cos();
+            let out = Vec3::new(q.y.cos(), s * q.y.sin(), 0.0);
             let normal = (out * ca - Vec3::Z * sa) * -s;
             Some(((out * sa + Vec3::Z * ca) * q.x + normal * depth, normal))
         }
@@ -383,7 +380,7 @@ pub(crate) fn metric(surface: &Surface, q: Vec2) -> [f64; 3] {
         Surface::Plane => [1.0, 0.0, 1.0],
         Surface::Cylinder { radius, .. } => [1.0, 0.0, radius * radius],
         Surface::Cone { half_angle, .. } => {
-            let round = q.x * det::sin(half_angle);
+            let round = q.x * half_angle.sin();
             [1.0, 0.0, round * round]
         }
     }
@@ -395,13 +392,13 @@ fn tangent(surface: &Surface, q: Vec2, dir: Vec2) -> Option<Vec3> {
         Surface::Plane => Vec3::new(dir.x, dir.y, 0.0),
         Surface::Cylinder { radius, material_inward } => {
             let s = turn_sign(material_inward);
-            Vec3::Z * dir.x + Vec3::new(-det::sin(q.y), s * det::cos(q.y), 0.0) * (radius * dir.y)
+            Vec3::Z * dir.x + Vec3::new(-q.y.sin(), s * q.y.cos(), 0.0) * (radius * dir.y)
         }
         Surface::Cone { half_angle, material_inward } => {
             let s = turn_sign(material_inward);
-            let (sa, ca) = det::sin_cos(half_angle);
-            let out = Vec3::new(det::cos(q.y), s * det::sin(q.y), 0.0);
-            (out * sa + Vec3::Z * ca) * dir.x + Vec3::new(-det::sin(q.y), s * det::cos(q.y), 0.0) * (q.x * sa * dir.y)
+            let (sa, ca) = half_angle.sin_cos();
+            let out = Vec3::new(q.y.cos(), s * q.y.sin(), 0.0);
+            (out * sa + Vec3::Z * ca) * dir.x + Vec3::new(-q.y.sin(), s * q.y.cos(), 0.0) * (q.x * sa * dir.y)
         }
     };
     along.normalized()
@@ -413,9 +410,9 @@ mod tests {
 
     use super::{embed, metric, tangent};
     use crate::flat::Surface;
-    use crate::flat::plane::{X, Y};
-    use solidcore::eval::vec::VecExt;
-    use solidcore::math::Vec2;
+    use solidcraft_math::prelude::*;
+    use solidcraft_math::prelude::*;
+    use cad_values::Vec2;
 
     /// A surface's first fundamental form is its closed form, and its own points bear it out: a
     /// parameter line along `u` runs √E per unit, the two ways are square (F = 0), and a line
@@ -439,7 +436,7 @@ mod tests {
         for (surface, q, want) in &cases {
             let got = metric(surface, *q);
             assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{surface:?} at {q:?}: {got:?} vs {want:?}");
-            let (Some(su), Some(sv)) = (tangent(surface, *q, X), tangent(surface, *q, Y)) else { panic!("{surface:?}") };
+            let (Some(su), Some(sv)) = (tangent(surface, *q, Vec2::X), tangent(surface, *q, Vec2::Y)) else { panic!("{surface:?}") };
             assert!(su.dot(sv).abs() < 1e-12, "{surface:?} at {q:?}: {}", su.dot(sv));
         }
         let apart = |s: &Surface, a: Vec2, b: Vec2| match (embed(s, a, 0.0), embed(s, b, 0.0)) {

@@ -4,7 +4,7 @@
 use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 use solidcore_record::{Loop2, Region2};
 use crate::ops::cell_grid as ops;
-use solidcraft_kernel_api::{CellGrid, CellGridLimits};
+use crate::api::{CellGrid, CellGridLimits};
 
 use solidcraft_kernel::backend::Solidcore;
 use solidcraft_kernel::{KernelError, Result};

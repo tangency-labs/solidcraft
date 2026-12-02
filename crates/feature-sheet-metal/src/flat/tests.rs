@@ -3,22 +3,19 @@
 
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
-
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use super::cut_holes;
-use super::plane::{Box2, Planar, X, Y, from_angle};
-use super::seg::{SegMeasure, area, ccw, polygon};
+use solidcraft_math::prelude::*;
+use solidcraft_math::Box2;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel,
     Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds, develop, flat_hole_masses, fold, hole_masses,
     overlap_across, shared_edge_ways, zone_middle, zones_cross,
 };
-use solidcore::eval::vec::VecExt;
-use solidcore::math::Vec2;
-use solidcore::math::Vec3;
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use cad_values::Vec2;
+use cad_values::Vec3;
+use cad_values::{Loop2, Region2, Seg2};
 
 const T: f64 = 2.0;
 const R: f64 = 2.0;
@@ -26,7 +23,7 @@ const K: f64 = 0.5;
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
     let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
-    Region2 { outer: ccw(polygon(&pts)), holes: Vec::new() }
+    Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() }
 }
 
 fn bounds(r: &Region2) -> Box2 {
@@ -38,7 +35,7 @@ fn near(a: Vec2, b: Vec2) -> bool {
 }
 
 fn same_motion(a: &Rigid2, b: &Rigid2) -> bool {
-    near(a.point(Vec2::ZERO), b.point(Vec2::ZERO)) && near(a.point(X), b.point(X))
+    near(a.point(Vec2::ZERO), b.point(Vec2::ZERO)) && near(a.point(Vec2::X), b.point(Vec2::X))
 }
 
 /// The edges of panel `panel`'s flat outline that are joint `joint`'s rip.
@@ -73,7 +70,7 @@ fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
 /// in a chart of its own, turned and shifted so that nothing about its flat place is given
 /// away. The flange's material lies on the right of its anchor.
 fn bracket(b: Bend) -> Sheet {
-    let chart = Rigid2::onto(Vec2::ZERO, X, Vec2::new(7.0, -3.0), from_angle(1.1)).unwrap_or(Rigid2::IDENTITY);
+    let chart = Rigid2::onto(Vec2::ZERO, Vec2::X, Vec2::new(7.0, -3.0), Vec2::from_angle(1.1)).unwrap_or(Rigid2::IDENTITY);
     Sheet {
         thickness: T,
         k_factor: K,
@@ -82,8 +79,8 @@ fn bracket(b: Bend) -> Sheet {
             Panel { name: "flange".into(), region: chart.region(&rect(0.0, -20.0, 100.0, 0.0)), ..Panel::default() },
         ],
         joints: vec![Joint {
-            a: Anchor { panel: 0, origin: Vec2::ZERO, dir: X },
-            b: Anchor { panel: 1, origin: chart.point(Vec2::ZERO), dir: chart.vector(X) },
+            a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+            b: Anchor { panel: 1, origin: chart.point(Vec2::ZERO), dir: chart.vector(Vec2::X) },
             kind: JointKind::Bend(b),
         }],
         corners: Vec::new(),
@@ -134,7 +131,7 @@ fn an_l_bracket_lays_out_with_its_bend_deduction() {
     let [zone] = dev.zones.as_slice() else { panic!("one zone: {dev:?}") };
     assert_eq!(zone.joint, 0);
     let z = bounds(&zone.region);
-    assert!((z.max.y - 4.0).abs() < 1e-9 && (z.min.y - (4.0 - ba)).abs() < 1e-9 && (area(&zone.region) - 100.0 * ba).abs() < 1e-9, "{z:?}");
+    assert!((z.max.y - 4.0).abs() < 1e-9 && (z.min.y - (4.0 - ba)).abs() < 1e-9 && (zone.region.area() - 100.0 * ba).abs() < 1e-9, "{z:?}");
     // The base loses what lies between its tangent line and the sharp along the zone, and keeps
     // its tail; the flange loses its own along the zone and past both ends.
     let base: Vec<&Region2> = dev.trims.iter().filter(|t| t.panel == 0).map(|t| &t.region).collect();
@@ -184,7 +181,7 @@ fn a_torn_end_slants_the_zone() {
     let dev = develop(&bracket(b), &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
     let ba = FRAC_PI_2 * (R + K * T);
     let [zone] = dev.zones.as_slice() else { panic!() };
-    assert!((area(&zone.region) - ba * (90.0 + 95.0) / 2.0).abs() < 1e-9, "{}", area(&zone.region));
+    assert!((zone.region.area() - ba * (90.0 + 95.0) / 2.0).abs() < 1e-9, "{}", zone.region.area());
 }
 
 /// A zone that stops short of the base's edge: past it the base keeps its tail, out to its sharp,
@@ -297,14 +294,14 @@ fn a_rip_cuts_back_each_stretch_of_its_edge_a_cut_left() {
         }
         let pts = [(0.0, 0.0), (x0, 0.0), (x0, 10.0), (x0 + 20.0, 10.0), (x0 + 20.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)];
         if let Some(base) = sheet.panels.get_mut(0) {
-            base.region = Region2 { outer: ccw(polygon(&pts.map(|(x, y)| Vec2::new(x, y)))), holes: Vec::new() };
+            base.region = Region2 { outer: (Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)))).ccw(), holes: Vec::new() };
         }
         let dev = match develop(&sheet, &[(0, Rigid2::IDENTITY)]) {
             Ok(dev) => dev,
             Err(e) => panic!("notch from {x0}: {e}"),
         };
         let Some(Some(base)) = dev.panels.first() else { panic!("the base is laid out") };
-        assert!((area(&base.region) - 5760.0).abs() < 1e-9, "notch from {x0}: {}", area(&base.region));
+        assert!((base.region.area() - 5760.0).abs() < 1e-9, "notch from {x0}: {}", base.region.area());
         let cut = rip_edges(&dev, 0, 0);
         let on_line = |s: &Seg2| matches!(s, Seg2::Line { a, b } if (a.y - 0.5).abs() < 1e-9 && (b.y - 0.5).abs() < 1e-9);
         let length: f64 = cut.iter().map(Seg2::length).sum();
@@ -367,7 +364,7 @@ fn a_roll_flattens_through_its_neutral_surface() {
 fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
     let half_angle: f64 = 0.5;
     let turn = std::f64::consts::TAU;
-    let sweep = turn * det::sin(half_angle);
+    let sweep = turn * half_angle.sin();
     let sheet = Sheet {
         thickness: T,
         k_factor: K,
@@ -382,7 +379,7 @@ fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
     };
     let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
     let Some(Some(flat)) = dev.panels.first() else { panic!("laid out: {dev:?}") };
-    let d = K * T / det::tan(half_angle);
+    let d = K * T / half_angle.tan();
     let arcs: Vec<(f64, f64)> =
         flat.region.outer.segs.iter().filter_map(|s| if let Seg2::Arc { radius, sweep, .. } = s { Some((*radius, *sweep)) } else { None }).collect();
     assert_eq!(arcs.len(), 2, "{:?}", flat.region.outer.segs);
@@ -441,7 +438,7 @@ fn a_hole_in_a_roll_flattens_to_an_exact_ellipse() {
     for s in &ellipse.segs {
         for t in [0.0, 0.3, 0.7, 1.0] {
             let p = s.point_at(t);
-            let e = det::powi((p.x - c.x) / hole, 2) + det::powi((p.y - c.y * k) / (hole * k), 2);
+            let e = ((p.x - c.x) / hole).powi(2) + ((p.y - c.y * k) / (hole * k)).powi(2);
             assert!((e - 1.0).abs() < 1e-12, "{e}");
         }
     }
@@ -618,8 +615,8 @@ fn corner(round: bool, flip: bool) -> Sheet {
         }
     } else {
         Joint {
-            a: Anchor { panel: 0, origin: Vec2::new(100.0, 0.0), dir: Y },
-            b: Anchor { panel: 2, origin: Vec2::ZERO, dir: X },
+            a: Anchor { panel: 0, origin: Vec2::new(100.0, 0.0), dir: Vec2::Y },
+            b: Anchor { panel: 2, origin: Vec2::ZERO, dir: Vec2::X },
             kind: JointKind::Bend(b),
         }
     };
@@ -633,8 +630,8 @@ fn corner(round: bool, flip: bool) -> Sheet {
         ],
         joints: vec![
             Joint {
-                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: X },
-                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: X },
+                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
                 kind: JointKind::Bend(a),
             },
             second,
@@ -660,7 +657,7 @@ fn a_corner_relief_is_centered_where_the_bends_cross() {
         let (plain, flipped) = (cut(false), cut(true));
         for c in [&plain, &flipped] {
             let b = bounds(c);
-            assert!((area(c) - want).abs() < 1e-9, "{round}: {}", area(c));
+            assert!((c.area() - want).abs() < 1e-9, "{round}: {}", c.area());
             assert!(b.min.dist(center - Vec2::new(4.0, 4.0)) < 1e-5 && b.max.dist(center + Vec2::new(4.0, 4.0)) < 1e-5, "{round}: {b:?}");
         }
     }
@@ -760,7 +757,7 @@ fn a_mitered_rip_keeps_both_panels_off_the_plane_between_them() {
 fn a_lapped_rip_covers_one_panel_with_the_other() {
     let (amount, gap) = (1.0, 0.5);
     let angle = 72.0_f64.to_radians();
-    let (sin, cos) = det::sin_cos(angle);
+    let (sin, cos) = angle.sin_cos();
     for (turn, covering, covered) in [
         (FRAC_PI_2, T - amount, T + gap),
         (-FRAC_PI_2, -amount, gap),
@@ -786,7 +783,7 @@ fn an_acute_overlap_keeps_the_requested_gap_between_the_cut_walls() {
     let gap = 0.5;
     for angle in [10.0_f64, 41.4, 60.0, 75.5, 89.99] {
         for turn in [angle.to_radians(), -angle.to_radians()] {
-            let (sin, cos) = det::sin_cos(turn);
+            let (sin, cos) = turn.sin_cos();
             let normal_a = Vec2::new(1.0, 0.0);
             let normal_b = Vec2::new(cos, -sin);
             for amount in [None, Some(0.5), Some(0.1)] {
@@ -853,8 +850,8 @@ fn a_lapped_rip_moves_each_panels_own_edge() {
                     panic!("both panels are laid out: {dev:?}")
                 };
                 let (a, b) = lap.cuts(turn, T);
-                assert!((area(&base.region) - 100.0 * (60.0 - a)).abs() < 1e-9, "{lap:?} at {turn}: the base is {}", area(&base.region));
-                assert!((area(&flange.region) - 100.0 * (20.0 - b)).abs() < 1e-9, "{lap:?} at {turn}: the flange is {}", area(&flange.region));
+                assert!((base.region.area() - 100.0 * (60.0 - a)).abs() < 1e-9, "{lap:?} at {turn}: the base is {}", base.region.area());
+                assert!((flange.region.area() - 100.0 * (20.0 - b)).abs() < 1e-9, "{lap:?} at {turn}: the flange is {}", flange.region.area());
                 assert!((bounds(&base.region).min.y - a).abs() < 1e-9, "{lap:?} at {turn}: {:?}", bounds(&base.region));
             }
         }
@@ -902,14 +899,14 @@ fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
     let (r, c) = (27.5, Vec2::new(0.0, 23.0));
     let arc = Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI };
     let plate = Region2 {
-        outer: ccw(Loop2 {
+        outer: Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(-r, 23.0), b: Vec2::new(-r, -23.0) },
                 Seg2::Line { a: Vec2::new(-r, -23.0), b: Vec2::new(r, -23.0) },
                 Seg2::Line { a: Vec2::new(r, -23.0), b: Vec2::new(r, 23.0) },
                 arc,
             ],
-        }),
+        }.ccw(),
         holes: Vec::new(),
     };
     let n = 33;
@@ -922,7 +919,7 @@ fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
         panels: vec![Panel { name: "plate".into(), region: plate, ..Panel::default() }, roll(r, true, 36.0, PI)],
         joints: vec![Joint {
             a: Anchor { panel: 0, origin: Vec2::new(r, 23.0), dir: Vec2::new(-1.0, 0.0) },
-            b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Y },
+            b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::Y },
             kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap }),
         }],
         corners: Vec::new(),
@@ -1129,9 +1126,9 @@ fn a_torn_end_no_spline_follows_within_its_tolerance_is_refused() {
 /// anchor's origin and (15, −20) there. The side crosses the plate's tangent line at −3 along the
 /// bend and the flange's at +3.
 fn slanted_bracket(relief: Relief) -> Sheet {
-    let chart = Rigid2::onto(Vec2::ZERO, X, Vec2::new(7.0, -3.0), from_angle(1.1)).unwrap_or(Rigid2::IDENTITY);
+    let chart = Rigid2::onto(Vec2::ZERO, Vec2::X, Vec2::new(7.0, -3.0), Vec2::from_angle(1.1)).unwrap_or(Rigid2::IDENTITY);
     let poly =
-        |pts: &[(f64, f64)]| Region2 { outer: ccw(polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())), holes: Vec::new() };
+        |pts: &[(f64, f64)]| Region2 { outer: (Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())).ccw(), holes: Vec::new() };
     let mut b = bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0));
     b.ends = ZoneEnds { near: (-3.0, 100.0), far: (3.0, 100.0) };
     b.tails = (Tail::Keep, Tail::Keep);
@@ -1148,8 +1145,8 @@ fn slanted_bracket(relief: Relief) -> Sheet {
             },
         ],
         joints: vec![Joint {
-            a: Anchor { panel: 0, origin: Vec2::ZERO, dir: X },
-            b: Anchor { panel: 1, origin: chart.point(Vec2::ZERO), dir: chart.vector(X) },
+            a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+            b: Anchor { panel: 1, origin: chart.point(Vec2::ZERO), dir: chart.vector(Vec2::X) },
             kind: JointKind::Bend(b),
         }],
         corners: Vec::new(),
@@ -1193,9 +1190,9 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
         let across = -p.y;
         // On the plate's half, `q` past its tangent line; on the flange's, past the flange's.
         let along = if across <= ba / 2.0 - 4.0 {
-            -3.0 + 0.75 * r * det::tan((across + 4.0) / rn)
+            -3.0 + 0.75 * r * ((across + 4.0) / rn).tan()
         } else {
-            3.0 - 0.75 * r * det::tan(((ba - 4.0) - across) / rn)
+            3.0 - 0.75 * r * (((ba - 4.0) - across) / rn).tan()
         };
         assert!((p.x - along).abs() < 2e-3, "({}, {}) is {} along the bend, not {along}", p.x, p.y, p.x);
     }
@@ -1204,7 +1201,7 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     let ends = zone.near.iter().chain(&zone.far).copied().collect::<Vec<_>>();
     assert!(ends.iter().any(|p| p.dist(Vec2::new(-3.0, 4.0)) < 1e-9) && ends.iter().any(|p| p.dist(Vec2::new(3.0, 4.0 - ba)) < 1e-9), "{ends:?}");
     // Leaving the plate's tangent line the end turns 9.30° off the side's slant.
-    let turn = det::atan(0.75 * r / rn) - det::atan(0.75f64);
+    let turn = (0.75 * r / rn).atan() - (0.75f64).atan();
     assert!((turn.to_degrees() - 9.2992).abs() < 1e-3, "{}", turn.to_degrees());
 }
 
@@ -1221,7 +1218,7 @@ fn slit_bracket(split: bool) -> Sheet {
         hole.push((-1.5, 2.0));
     }
     hole.extend([(-13.5, 18.0), (-15.0, 18.0), (0.0, -2.0), (0.0, -60.0), (100.0, -60.0), (100.0, -2.0)]);
-    let ring = |pts: &[(f64, f64)]| ccw(polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()));
+    let ring = |pts: &[(f64, f64)]| (Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())).ccw();
     if let Some(plate) = sheet.panels.get_mut(0) {
         plate.region = Region2 { outer: ring(&[(-60.0, -80.0), (140.0, -80.0), (140.0, 60.0), (-60.0, 60.0)]), holes: vec![ring(&hole).reversed()] };
     }
@@ -1277,7 +1274,7 @@ fn an_outline_that_turns_back_before_the_sharp_is_refused() {
     let mut sheet = slanted_bracket(Relief::Outline);
     if let Some(p) = sheet.panels.first_mut() {
         let pts = [(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-3.0, 4.0), (-2.0, 3.0), (-1.0, 5.0)];
-        p.region = Region2 { outer: ccw(polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())), holes: Vec::new() };
+        p.region = Region2 { outer: (Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>())).ccw(), holes: Vec::new() };
     }
     assert!(matches!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::OutlineEnd })));
 }
@@ -1290,7 +1287,7 @@ fn an_outline_that_turns_back_before_the_sharp_is_refused() {
 #[test]
 fn a_free_end_laid_out_too_far_to_carry_within_its_tolerance_is_refused() {
     let sheet = slanted_bracket(Relief::Outline);
-    let far = Rigid2::onto(Vec2::ZERO, X, Vec2::new(1e12, 0.0), X).unwrap_or(Rigid2::IDENTITY);
+    let far = Rigid2::onto(Vec2::ZERO, Vec2::X, Vec2::new(1e12, 0.0), Vec2::X).unwrap_or(Rigid2::IDENTITY);
     assert!(matches!(develop(&sheet, &[(0, far)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::OutlineFit })));
     assert!(develop(&sheet, &[(0, Rigid2::IDENTITY)]).is_ok());
 }
@@ -1558,7 +1555,7 @@ fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
     assert!(cut_holes(&panels, &material, &bends, &pair(2.5), &[]).is_ok());
     // A bead's footprint 3 wide beside the hole: one 1.5 from the hole's edge is clear of it.
     let footprint = |x: f64| Region2 {
-        outer: polygon(&[Vec2::new(x, 30.0), Vec2::new(x + 3.0, 30.0), Vec2::new(x + 3.0, 50.0), Vec2::new(x, 50.0)]),
+        outer: Loop2::polygon(&[Vec2::new(x, 30.0), Vec2::new(x + 3.0, 30.0), Vec2::new(x + 3.0, 50.0), Vec2::new(x, 50.0)]),
         holes: Vec::new(),
     };
     let one = [((base, 1.0), 7, true)];

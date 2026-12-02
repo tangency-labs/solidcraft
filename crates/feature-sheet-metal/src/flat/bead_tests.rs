@@ -1,20 +1,16 @@
 //! A bead on one flat panel, folded where it lies: its faces and what each is, its footprint in
 //! the flat, its outline and note, its refusals, its clearance test and where a sketch line on the
 //! panel's faces lies in the chart, each against the section's closed form.
-
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
-use super::super::plane::Planar;
-use super::super::seg::{ccw, polygon};
+use solidcraft_math::prelude::*;
 use super::super::{Panel, Rigid2, Rigid3, Sheet, Surface, develop, fold};
 use super::{
     Bead, BeadAgainst, BeadPart, BeadRefusal, BeadSection, Fold, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline,
     line_in_chart, segment_in_region,
 };
-use solidcore::eval::vec::VecExt;
-use solidcore::math::{Vec2, Vec3};
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use cad_values::{Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2};
 
 const T: f64 = 1.0;
 
@@ -24,7 +20,7 @@ fn plate() -> Fold {
     let sheet = Sheet {
         thickness: T,
         k_factor: 0.44,
-        panels: vec![Panel { name: "P".into(), surface: Surface::Plane, region: Region2 { outer: ccw(polygon(&pts)), holes: Vec::new() } }],
+        panels: vec![Panel { name: "P".into(), surface: Surface::Plane, region: Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() } }],
         joints: Vec::new(),
         corners: Vec::new(),
         cuts: Vec::new(),
@@ -54,9 +50,9 @@ fn along_y(far: bool) -> Bead {
 #[test]
 fn the_footprint_is_the_width_and_the_centreline_and_the_base_bends_setbacks() {
     let fp = bead_footprint(&along_y(false), T).unwrap();
-    let xf = 5.0 + det::tan(FRAC_PI_4 / 2.0);
-    let sq = det::atan(2.0f64 / 6.0) / 2.0;
-    let sq = det::tan(sq);
+    let xf = 5.0 + (FRAC_PI_4 / 2.0).tan();
+    let sq = (2.0f64 / 6.0).atan() / 2.0;
+    let sq = sq.tan();
     let xs: Vec<f64> = fp.iter().map(|p| p.x).collect();
     let ys: Vec<f64> = fp.iter().map(|p| p.y).collect();
     let (x0, x1) = (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max));
@@ -119,9 +115,9 @@ fn the_outline_gives_the_crown_and_a_note_that_reads_upright() {
     let fold = plate();
     let o = bead_outline(&fold, &along_y(false), T, false).unwrap();
     let ro = 1.0 + T;
-    let half = |a: f64| det::tan(a / 2.0);
-    let crown_width = 10.0 - 2.0 * (2.0 / det::tan(FRAC_PI_4) + ro * half(FRAC_PI_4));
-    let beta = det::atan(2.0f64 / 6.0);
+    let half = |a: f64| (a / 2.0).tan();
+    let crown_width = 10.0 - 2.0 * (2.0 / FRAC_PI_4.tan() + ro * half(FRAC_PI_4));
+    let beta = (2.0f64 / 6.0).atan();
     let crown_length = 320.0 - 2.0 * (6.0 + ro * half(beta));
     assert!((o.crown_width - crown_width).abs() < 1e-9 && (o.crown_length - crown_length).abs() < 1e-9, "{o:?}");
     assert!(o.start.dist(Vec2::new(50.0, 40.0)) < 1e-12 && o.end.dist(Vec2::new(50.0, 360.0)) < 1e-12);
@@ -174,7 +170,7 @@ fn sections_that_do_not_fit_are_refused() {
 
 /// A square `s` on a side from (x0, y0), counter-clockwise.
 fn square(x0: f64, y0: f64, s: f64) -> Loop2 {
-    polygon(&[Vec2::new(x0, y0), Vec2::new(x0 + s, y0), Vec2::new(x0 + s, y0 + s), Vec2::new(x0, y0 + s)])
+    Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x0 + s, y0), Vec2::new(x0 + s, y0 + s), Vec2::new(x0, y0 + s)])
 }
 
 /// A whole circle about `c`, `r` in radius.
@@ -187,7 +183,7 @@ fn circle(c: Vec2, r: f64) -> Loop2 {
 #[test]
 fn an_outline_is_placed_against_the_footprint_exactly() {
     let b = along_y(false);
-    let xf = 5.0 + det::tan(FRAC_PI_4 / 2.0);
+    let xf = 5.0 + (FRAC_PI_4 / 2.0).tan();
     let at = |l: &Loop2, near: f64| bead_against(&b, T, l, near).unwrap();
     assert_eq!(at(&square(70.0, 100.0, 10.0), 0.0), BeadAgainst::Clear);
     assert_eq!(at(&square(52.0, 100.0, 10.0), 0.0), BeadAgainst::Meets);

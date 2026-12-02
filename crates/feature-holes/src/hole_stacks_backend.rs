@@ -3,7 +3,7 @@
 
 use solidcore_record::brep::Brep;
 use crate::hole_stacks_data::{Options, Stacks};
-use solidcraft_kernel_api::hole_stacks::{HoleStacks, HoleStacksRefused};
+use crate::hole_stacks_api::{HoleStacks, HoleStacksRefused};
 
 use solidcraft_kernel::backend::Solidcore;
 

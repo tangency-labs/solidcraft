@@ -5,23 +5,21 @@
 //! Deviations: none (no upstream counterpart). No recursion: the pieces are laid out by a
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
-
-use solidcore::math::det;
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::chart::{Flatten, arc_as_conics};
 use super::fold::Wrap;
 use super::hermite;
-use super::plane::{Box2, Planar, X, Y};
-use super::seg::{SegMeasure, area, ccw, polygon};
+use solidcraft_math::prelude::*;
+use solidcraft_math::Box2;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind, JointRefusal, Lap, Mismatch, Panel, PanelRefusal,
     Refusal, Relief, Rigid2, Rip, RuleRefusal, Sheet, Surface, Tail, Trim, Zone,
 };
 use solidcore::eval::{Curve, Frame};
-use solidcore::math::{Vec2, Vec3};
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use cad_values::{Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2};
 
 /// How far from a unit vector an anchor's direction may be.
 const UNIT_TOL: f64 = 1e-9;
@@ -280,7 +278,7 @@ fn unplaced(placements: &[Option<Rigid2>], i: usize) -> bool {
 fn most_material(sheet: &Sheet, among: impl Iterator<Item = usize>) -> Option<usize> {
     among
         .filter_map(|i| Some((i, sheet.panels.get(i)?)))
-        .min_by(|(_, a), (_, b)| area(&b.region).total_cmp(&area(&a.region)).then_with(|| a.name.cmp(&b.name)))
+        .min_by(|(_, a), (_, b)| b.region.area().total_cmp(&a.region.area()).then_with(|| a.name.cmp(&b.name)))
         .map(|(i, _)| i)
 }
 
@@ -372,7 +370,7 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
 /// (counter-clockwise where above 0): at most the sweep round from the start, the way the arc
 /// turns.
 fn on_arc(d: Vec2, start: f64, sweep: f64) -> bool {
-    sweep.abs() >= TAU || ((det::atan2(d.y, d.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
+    sweep.abs() >= TAU || ((d.y.atan2(d.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
 }
 
 /// The parameters of curve `s` where its way runs square to `way`: where it reaches furthest
@@ -404,7 +402,7 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
             let (e1, e2) = (2.0 * (w - 1.0), 2.0 * (1.0 - w));
             // N′D − ND′ = n₁ + 2 n₂ t + (n₂ e₁ − n₁ e₂) t², on the Bernstein basis.
             let (c0, c1, c2) = (n1, 2.0 * n2, n2 * e1 - n1 * e2);
-            roots(&[c0, c0 + 0.5 * c1, c0 + c1 + c2], 16.0 * det::powi(1.0 + w.abs(), 2) * size([a, apex, b].as_slice()))
+            roots(&[c0, c0 + 0.5 * c1, c0 + c1 + c2], 16.0 * (1.0 + w.abs()).powi(2) * size([a, apex, b].as_slice()))
         }
     }
 }
@@ -415,7 +413,7 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
 /// sweep); a sure box that holds it where it has any other curve, whose control points' box it
 /// takes. Empty for a loop of no segments.
 pub(crate) fn loop_box(l: &Loop2) -> Box2 {
-    l.segs.iter().flat_map(|s| extremes(s, &[X, Y])).collect()
+    l.segs.iter().flat_map(|s| extremes(s, &[Vec2::X, Vec2::Y])).collect()
 }
 
 /// The sheet's thickness and K-factor are a rule's, bounded as the rule's own check bounds them:
@@ -1356,7 +1354,7 @@ fn add_zone(
         segs.extend(end(&bend.relief.0, (near.0, far.0))?.iter().rev().map(Seg2::reversed));
         out.zones.push(Zone {
             joint: j,
-            region: Region2 { outer: ccw(Loop2 { segs }), holes: Vec::new() },
+            region: Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() },
             near: [n0, n1],
             far: [f0, f1],
             panels: [joint.a.panel, joint.b.panel],
@@ -1442,7 +1440,7 @@ fn add_zone(
                 frame.at(at_end(1, true), line + depth),
                 frame.at(at_end(0, true), line + depth),
             ];
-            let region = Region2 { outer: ccw(polygon(&corners)), holes: Vec::new() };
+            let region = Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() };
             out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
         }
         // A bend relief where the panel runs on past an end: a slot past the end, from inside
@@ -1479,8 +1477,8 @@ fn add_zone(
             let l1 = if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) };
             let (l0, l1) = (line - depth.signum() * d.max(0.0), l1);
             let corners = [frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)];
-            let outer = if round { obround(frame, (s0, s1), (l0, l1), depth.signum()) } else { polygon(&corners) };
-            let region = Region2 { outer: ccw(outer), holes: Vec::new() };
+            let outer = if round { obround(frame, (s0, s1), (l0, l1), depth.signum()) } else { Loop2::polygon(&corners) };
+            let region = Region2 { outer: outer.ccw(), holes: Vec::new() };
             out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
         }
     }
@@ -1495,13 +1493,13 @@ fn obround(frame: &JointFrame, (s0, s1): (f64, f64), (l0, l1): (f64, f64), sign:
     let r = (s1 - s0).abs() / 2.0;
     let mid = l0 + sign * r;
     if !(r > 0.0 && (l1 - mid) * sign > EDGE_TOL) {
-        return polygon(&[frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)]);
+        return Loop2::polygon(&[frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)]);
     }
     let along = (s0 + s1) / 2.0;
     let (c, a, b, deep) = (frame.at(along, mid), frame.at(s0, mid), frame.at(s1, mid), frame.at(along, l0));
-    let start = det::atan2(b.y - c.y, b.x - c.x);
+    let start = (b.y - c.y).atan2(b.x - c.x);
     // The half turn from `b` to `a` through the slot's deepest point.
-    let halfway = |sweep: f64| c + Vec2::new(det::cos(start + sweep / 2.0), det::sin(start + sweep / 2.0)) * r;
+    let halfway = |sweep: f64| c + Vec2::new((start + sweep / 2.0).cos(), (start + sweep / 2.0).sin()) * r;
     let sweep = if halfway(PI).dist(deep) <= halfway(-PI).dist(deep) { PI } else { -PI };
     let (a1, b1) = (frame.at(s0, l1), frame.at(s1, l1));
     Loop2 {
@@ -1608,7 +1606,7 @@ impl BendMap {
     /// Where a point of a panel's surface `past` its tangent line toward the sharp lands in the
     /// flat, past the same tangent line.
     fn in_zone(&self, past: f64) -> f64 {
-        self.neutral * det::atan(past / self.surface_radius)
+        self.neutral * (past / self.surface_radius).atan()
     }
 
     /// Bounds on the lengths of the map's first four derivatives anywhere under the bend, as
@@ -1619,7 +1617,7 @@ impl BendMap {
     fn bounds(&self) -> [f64; 4] {
         let (k, r) = (self.neutral / self.surface_radius, self.surface_radius);
         let x2 = 1.0 - 2.0 / 5f64.sqrt();
-        let fourth = 24.0 * x2.sqrt() * (1.0 - x2) / det::powi(1.0 + x2, 4);
+        let fourth = 24.0 * x2.sqrt() * (1.0 - x2) / (1.0 + x2).powi(4);
         [k.max(1.0), k / r * 3.0 * 3f64.sqrt() / 8.0, k / (r * r) * 2.0, k / (r * r * r) * fourth].map(|g| g * (1.0 + hermite::ROUNDING))
     }
 
@@ -1855,7 +1853,7 @@ enum Walk {
 /// between two of its points is caught.
 fn first_meeting(s: &Seg2, frame: &JointFrame, levels: &[f64]) -> Option<(f64, usize)> {
     // Lines long enough to hold the segment, by a box round its points and control points.
-    let b: Box2 = extremes(s, &[X, Y]).into_iter().collect();
+    let b: Box2 = extremes(s, &[Vec2::X, Vec2::Y]).into_iter().collect();
     let far = (b.min - frame.origin).len() + b.size().len() + 1.0;
     let mut first: Option<(f64, usize)> = None;
     for (k, level) in levels.iter().enumerate() {
@@ -1886,7 +1884,7 @@ fn follow(s: &Seg2, frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec
     let g = map.bounds();
     // How large the numbers the pieces are made of can be: the furthest of the segment's points
     // and control points from the origin, and the frame's origin.
-    let size_of = |s: &Seg2| extremes(s, &[X, Y]).iter().map(|p| p.len()).fold(0.0, f64::max);
+    let size_of = |s: &Seg2| extremes(s, &[Vec2::X, Vec2::Y]).iter().map(|p| p.len()).fold(0.0, f64::max);
     let inputs = size_of(s) + frame.origin.len();
     let mut out = Vec::new();
     for piece in hermite::smooth_pieces(&curve, span)? {
@@ -2149,9 +2147,9 @@ fn corner_cut(dev: &Development, corner: &Corner) -> Option<Region2> {
     } else {
         // Its sides run along the two bends, each `r` from the center.
         let k = r / cross.abs();
-        polygon(&[c + (u + w) * k, c + (w - u) * k, c - (u + w) * k, c + (u - w) * k])
+        Loop2::polygon(&[c + (u + w) * k, c + (w - u) * k, c - (u + w) * k, c + (u - w) * k])
     };
-    Some(Region2 { outer: ccw(outer), holes: Vec::new() })
+    Some(Region2 { outer: outer.ccw(), holes: Vec::new() })
 }
 
 /// The angles round `c` at which the circle of radius `r` lies in the gap past the corner of
@@ -2170,7 +2168,7 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
         let way = if z.panels.first() == Some(shared) { far - near } else { near - far };
         let out = way.normalized()?;
         let d = (far - c).dot(out);
-        (d < r).then(|| (out.angle(), det::acos((d / r).max(-1.0))))
+        (d < r).then(|| (out.angle(), ((d / r).max(-1.0)).acos()))
     };
     let ((ta, wa), (tb, wb)) = (past(a)?, past(b)?);
     // `b`'s way taken within a half turn of `a`'s.
@@ -2244,7 +2242,7 @@ fn band_extent(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, 
             _ => {
                 // A line along the bend at each of the band's lines, far enough past the curve
                 // by a box that holds it (see [`extremes`]).
-                let b: Box2 = extremes(&s, &[X, Y]).into_iter().collect();
+                let b: Box2 = extremes(&s, &[Vec2::X, Vec2::Y]).into_iter().collect();
                 let far = (b.min - frame.origin).len() + b.size().len() + 1.0;
                 for level in [lo, hi] {
                     let o = frame.origin + frame.toward_b * level;
@@ -2284,14 +2282,13 @@ fn panel_reach(sheet: &Sheet, panel: usize) -> Result<f64, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use solidcore::math::det;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     use super::{JointFrame, band_extent, crossings};
-    use crate::flat::plane::{Planar, X};
+    use solidcraft_math::prelude::*;
     use crate::flat::{Panel, Rigid2, Sheet};
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+    use cad_values::Vec2;
+    use cad_values::{Loop2, Region2, Seg2};
 
     /// Where a panel's outline lies inside a band across a bend is read off its own curves. The
     /// bend runs along x from the origin, the other panel toward −y, so a band from `line` to
@@ -2313,12 +2310,12 @@ mod tests {
         ];
         let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
         let sheet = Sheet { panels: vec![Panel { region, ..Panel::default() }], ..Sheet::default() };
-        let frame = JointFrame { origin: Vec2::ZERO, along: X, toward_b: Vec2::new(0.0, -1.0) };
+        let frame = JointFrame { origin: Vec2::ZERO, along: Vec2::X, toward_b: Vec2::new(0.0, -1.0) };
         let near = |a: &Option<(f64, f64)>, b: (f64, f64)| a.is_some_and(|a| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
         let whole = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
         assert!(whole.as_ref().is_ok_and(|e| near(e, (0.0, 96.0))), "{whole:?}");
         let top = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -6.0, 1.0);
-        let reach = 93.0 + (9.0 - det::powi(2.0 - 1e-6f64, 2)).sqrt();
+        let reach = 93.0 + (9.0 - (2.0 - 1e-6f64).powi(2)).sqrt();
         assert!(top.as_ref().is_ok_and(|e| near(e, (0.0, reach))), "{top:?}");
     }
 
@@ -2341,7 +2338,7 @@ mod tests {
         ];
         let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
         let sheet = Sheet { panels: vec![Panel { region, ..Panel::default() }], ..Sheet::default() };
-        let frame = JointFrame { origin: Vec2::ZERO, along: X, toward_b: Vec2::new(0.0, -1.0) };
+        let frame = JointFrame { origin: Vec2::ZERO, along: Vec2::X, toward_b: Vec2::new(0.0, -1.0) };
         let near = |a: &Option<(f64, f64)>, b: (f64, f64), tol: f64| a.is_some_and(|a| (a.0 - b.0).abs() < tol && (a.1 - b.1).abs() < tol);
         let whole = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
         assert!(whole.as_ref().is_ok_and(|e| near(e, (0.0, 96.0), 1e-12)), "{whole:?}");
