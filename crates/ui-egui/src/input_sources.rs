@@ -664,7 +664,7 @@ mod tests {
 
         // A key typed before a whole tap in one frame holds the tap back a frame
         // (`hold_click_after_typing`); it still gets the pen's room when it replays.
-        let mut frame_at = |h: &mut crate::scenario::Harness, events: Vec<Event>, pens: Vec<PointerEvent>, t: f64| {
+        let frame_at = |h: &mut crate::scenario::Harness, events: Vec<Event>, pens: Vec<PointerEvent>, t: f64| {
             let mut raw = egui::RawInput { time: Some(t), events, ..Default::default() };
             h.app.raw_input_hook_with_input(&ctx, &mut raw, frame(pens));
             let mut clicked = false;
