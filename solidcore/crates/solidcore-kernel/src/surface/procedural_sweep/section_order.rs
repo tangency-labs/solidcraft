@@ -853,9 +853,9 @@ pub fn cap_slab(
     Ok((c + Ivl::new(-amplitude.hi, amplitude.hi)) / axial)
 }
 
-/// The exact common point of a normal-offset flank, a coaxial cylinder and a
-/// cap perpendicular to the screw axis. In the screw section the cylinder
-/// fixes the radius and the cap fixes the unwrapped turn through the pitch.
+/// Enclose the common point of a normal-offset flank, a coaxial cylinder and a
+/// transverse cap. The cylinder fixes the section radius. The cap slab and
+/// pitch bound the unwrapped turn, including a stored cap with a slight tilt.
 ///
 /// # Errors
 /// Invalid geometry or an inverse whose radial root cannot be isolated.
@@ -875,9 +875,6 @@ pub fn thread_cap_corner(
     let Some(radius) = coaxial_cylinder_radius(cylinder, origin, axis)? else {
         return Ok(None);
     };
-    if cap.x_axis().dot(axis) != 0.0 || cap.y_axis().dot(axis) != 0.0 {
-        return Ok(None);
-    }
     let [start, end] = source.points;
     let Some(radial) = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
         .into_iter()
@@ -923,7 +920,7 @@ pub fn thread_cap_corner(
         cancel: k.cancel.clone(),
     };
     let root = flank.inverse(domain, fixed(radius), Ivl::from(0.0))?;
-    let height = dot(subtract(boxed(cap.origin()), boxed(origin)), boxed(axis));
+    let height = cap_slab(cap, origin, axis, lead, radius.hi)?;
     let angle = (height - root.height) / lead;
     let profile = root.parameter();
     let phase = flank

@@ -1972,6 +1972,44 @@ mod tests {
                 let p = rail.evaluate_point(&k, parameter).unwrap() - origin;
                 assert!((p.dot(radial) - radius).abs() < 1e-10, "{p:?}");
             }
+            // The stored cap may be slightly tilted after a design round trip.
+            // A cylinder and that cap meet the wall at the meridian's first end
+            // when the cap is anchored there.
+            let target = rail.evaluate_point(&k, interval.min()).unwrap();
+            let cap = Axis2Placement::new(
+                target,
+                Vec3::new(1.0, 0.0, 4.6e-16),
+                Vec3::new(0.0, 1.0, 2.3e-16),
+            );
+            let mut cap_kernel = Kernel::default();
+            let cylinder = crate::primitive::api_primitives::create_cylinder(
+                &mut cap_kernel,
+                origin,
+                8.7,
+                1.0,
+            )
+            .unwrap();
+            let cylinder = cylinder
+                .faces()
+                .iter()
+                .find_map(|(_, face)| {
+                    let SurfaceKind::Cone(cone) = face.surface.as_ref()?.kind() else {
+                        return None;
+                    };
+                    cone.is_cylinder().then_some(cone)
+                })
+                .unwrap();
+            let corner =
+                solidcore_kernel::surface::procedural_sweep::section_order::thread_cap_corner(
+                    &k,
+                    a.kept_sweep().unwrap(),
+                    cylinder,
+                    &cap,
+                    1e-8,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(corner.distance(target) <= 1e-8, "{corner:?} {target:?}");
         }
     }
 
