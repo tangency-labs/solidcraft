@@ -2138,6 +2138,25 @@ pub enum FeatureKind {
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
+    /// An Endplate Connector: one end plate type (`mark`, `EP-n`) fitted to many frame member
+    /// ends of one variant, each end getting an end plate and, with `face`, a face plate, both
+    /// drilled with the shared `holes`.
+    FrameEndPlate {
+        mark: String,
+        variant: crate::end_plate::Variant,
+        ends: Vec<crate::end_plate::End>,
+        plate: crate::end_plate::Plate,
+        holes: Vec<crate::end_plate::Hole>,
+        #[walk(length = "Bolt")]
+        bolt: Expr,
+        /// The end plate's slot length, centre to centre; 0 = round holes.
+        #[walk(length = "Slot")]
+        slot: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<crate::end_plate::FacePlate>,
+        #[serde(default)]
+        direction: crate::end_cap::Direction,
+    },
     /// Turns one frame member about its own line: the step's `angle` is added to the member's own
     /// `angle` for that line, about the centre of the profile (`eval_frame::member_turns`, the
     /// latest active step winning); the member is rebuilt turned.
@@ -5167,6 +5186,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => "BoundingSolidFeature",
             FeatureKind::Pipe { .. } => "PipeFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
+            FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
             FeatureKind::FrameMemberTurn { .. } => "MemberTurnFeature",
             FeatureKind::FrameGusset { .. } => "GussetFeature",
             FeatureKind::FrameMember { .. } => "FrameMemberFeature",
@@ -5274,6 +5294,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => "bounding_solid",
             FeatureKind::Pipe { .. } => "pipe",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
+            FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
             FeatureKind::FrameMemberTurn { .. } => "frame_member_turn",
             FeatureKind::FrameGusset { .. } => "frame_gusset",
             FeatureKind::FrameMember { .. } => "frame_member",
@@ -5385,6 +5406,7 @@ impl FeatureKind {
             "BoundingSolidFeature" => "bounding_solid",
             "PipeFeature" => "pipe",
             "EndCapFeature" => "frame_end_cap",
+            "EndPlateFeature" => "frame_end_plate",
             "MemberTurnFeature" => "frame_member_turn",
             "FrameMemberFeature" => "frame_member",
             "FrameTrimFeature" => "frame_trim",
@@ -5504,6 +5526,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
+            FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
             FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
             FeatureKind::FrameGusset { .. } => DefaultFeatureKind::Gusset,
             FeatureKind::FrameMember { .. } => DefaultFeatureKind::Member,
@@ -5655,6 +5678,7 @@ define_default_feature_kinds!(
     BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
     Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
     EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
+    EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
     Gusset => ("Gusset", "feature_name.Gusset", Some("cmd.frame.gusset")),
     Member => ("Member", "feature_name.Member", Some("ui.rotate_member.member")),
