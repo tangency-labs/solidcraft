@@ -395,6 +395,99 @@ fn multiline_text_retains_focus_id_and_three_line_geometry() {
 }
 
 #[test]
+fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
+    use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};
+
+    for multiline in [false, true] {
+        let ctx = context();
+        let id = egui::Id::unique("text_overflow");
+        let original = if multiline {
+            (1..=20).map(|i| format!("Line {i:02}")).collect::<Vec<_>>().join("\n")
+        } else {
+            format!("Start {} End", "0123456789 ".repeat(12))
+        };
+        let mut value = original.clone();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 1.0 / 30.0;
+            let mut field = Rect::NOTHING;
+            let mut next = Rect::NOTHING;
+            let output = raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let at = Rect::from_min_size(ui.cursor().min + vec2(600.0, 0.0), vec2(280.0, 300.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                    scope(ui, |ui| {
+                        if multiline {
+                            field = multiline_text_field(ui, "Text", id, &mut value).rect;
+                        } else {
+                            row(ui, "Text", |ui| {
+                                // Finish is drawn right-to-left to leave space for its picker.
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_space(row_height());
+                                    scrollable_text_field(ui, &mut value, "");
+                                });
+                            });
+                            field = registry::rect_of("dialog:widget:Text").unwrap();
+                        }
+                        row(ui, "Next", |_| {});
+                        next = registry::rect_of("dialog:row:Next").unwrap();
+                    })
+                });
+            });
+            let text = text_shapes(&output).find(|text| text.galley.text() == original).unwrap();
+            (field, next, text.pos, text.galley.rect.size())
+        };
+        let wheel = |delta| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta,
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        };
+        let (field, _, first, _) = draw(vec![]);
+        assert!(first.x >= field.left() && first.x - field.left() < row_height(), "the first text starts at the left of the field");
+        let at = field.center();
+        draw(pointer(at, true));
+        draw(pointer(at, false));
+        let (field, next, start, _) = draw(vec![]);
+        let axis = usize::from(multiline);
+        assert_eq!(field.height(), row_height() * if multiline { 3.0 } else { 1.0 });
+        assert!(next.top() >= field.bottom() && next.top() - field.bottom() < row_height(), "the next row follows the viewport, not the text");
+        let (along, across) = if multiline { (vec2(0.0, -60.0), vec2(-60.0, 0.0)) } else { (vec2(-60.0, 0.0), vec2(0.0, -60.0)) };
+        draw(vec![wheel(across)]);
+        assert_eq!(draw(vec![]).2, start, "the other axis must not scroll the field");
+        draw(vec![wheel(along)]);
+        let (scrolled_field, scrolled_next, scrolled, _) = draw(vec![]);
+        assert_eq!((scrolled_field, scrolled_next), (field, next));
+        assert!(scrolled[axis] < start[axis], "wheel moves the text inside its fixed viewport, multiline={multiline}");
+
+        let modifiers = if multiline { Modifiers::CTRL | Modifiers::COMMAND } else { Modifiers::NONE };
+        let boundary = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        draw(boundary(Key::End));
+        for _ in 0..15 {
+            draw(vec![]);
+        }
+        let (_, _, end, text_size) = draw(vec![]);
+        assert!(end[axis] < scrolled[axis], "End scrolls to the caret, multiline={multiline}");
+        let last = end[axis] + text_size[axis];
+        assert!(last > field.min[axis] && last <= field.max[axis] + 1.0, "the end of the text is visible, multiline={multiline}");
+
+        for (key, away, wanted) in [(Key::End, -along, end), (Key::Home, along, start)] {
+            draw(boundary(key));
+            draw(vec![wheel(away * 10.0)]);
+            for _ in 0..15 {
+                draw(vec![]);
+            }
+            let hidden = draw(vec![]).2;
+            assert!((hidden[axis] - wanted[axis]).abs() > field.size()[axis]);
+            draw(boundary(key));
+            let revealed = draw(vec![]).2;
+            assert!((revealed[axis] - wanted[axis]).abs() < row_height(), "{key:?} reveals the unchanged caret, multiline={multiline}");
+        }
+        assert_eq!(value, original, "scrolling and caret motion do not edit the text");
+    }
+}
+
+#[test]
 fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
     for custom in [false, true] {
         let ctx = crate::test_support::context();
@@ -1156,6 +1249,56 @@ fn canvas_value_fields_grow_with_an_expression_up_to_three_times_their_width() {
     }
 }
 
+/// #21922: a value on the canvas is shown whole while it is edited, not slid left by a few
+/// pixels so its first digit is cut in half. The field is as wide as its text plus its own side
+/// margins and the cursor's room; a field too narrow for that slides its text left to keep the
+/// cursor at the end in view.
+#[test]
+fn a_canvas_value_being_edited_is_not_cut_off_at_its_left_edge() {
+    for case in ["canvas", "placement"] {
+        // Around the field's narrowest width, where the text first needs more than it, and a
+        // formula well past it.
+        for value in ["41.00 mm", "1234.5678 mm", "123456.789 mm", "Width / 2 + Wall"] {
+            let ctx = crate::test_support::context();
+            let id = egui::Id::unique(("cut_off", case));
+            let mut text = value.to_owned();
+            let mut draw = |ui: &mut Ui| {
+                egui::Area::new(egui::Id::unique("cut_off_area")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
+                    match case {
+                        "canvas" => canvas_value_field(ui, id, &mut text, false, ""),
+                        _ => placement_field(ui, id, &mut text, ""),
+                    };
+                });
+            };
+            let text_x = |output: &egui::FullOutput| {
+                let mut x = None;
+                for s in &output.shapes {
+                    each_shape(&s.shape, &mut |shape| {
+                        if let egui::Shape::Text(t) = shape
+                            && t.galley.text() == value
+                        {
+                            x = Some(t.pos.x);
+                        }
+                    });
+                }
+                x.unwrap_or_else(|| panic!("{case} {value:?}: the value is painted"))
+            };
+            // An area's first frame only measures it.
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let resting = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            ctx.memory_mut(|m| m.request_focus(id));
+            let end = value.chars().count();
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+            state.store(&ctx, id);
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let editing = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            assert!(ctx.memory(|m| m.has_focus(id)), "{case} {value:?}: the field is being edited");
+            assert!((editing - resting).abs() < 0.5, "{case} {value:?}: the text slid from x {resting} to {editing} while edited");
+        }
+    }
+}
+
 /// A canvas value field's hint is shown in the field while it is empty, and not beside a value.
 #[test]
 fn a_canvas_value_field_shows_its_hint_only_while_it_is_empty() {
@@ -1453,6 +1596,34 @@ fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
     }
 }
 
+/// The text menu names its four keys the way the platform names them, like every other menu:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn the_text_menu_names_its_keys_as_the_platform_names_them() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("text_menu_chord_labels");
+    let value = RefCell::new("12 mm".to_owned());
+    let rect = Cell::new(egui::Rect::NOTHING);
+    let mut draw = |ui: &mut Ui| {
+        rect.set(cell_editor(ui, id, &mut value.borrow_mut(), "", false).rect);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    right_click(&ctx, rect.get().center(), &mut draw);
+    let output = menu_frame(&ctx, vec![], &mut draw);
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    for chord in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"] {
+        let named = chord_label(chord);
+        assert!(texts.contains(&named), "the menu draws {chord} as {named}: {texts:?}");
+    }
+}
+
 #[test]
 fn paste_inserts_at_the_cursor_and_replaces_the_selection() {
     let ctx = crate::test_support::context();
@@ -1619,6 +1790,47 @@ fn a_right_click_on_a_value_box_over_the_canvas_does_not_reach_the_canvas() {
 }
 
 #[test]
+fn keyboard_text_menu_refreshes_clipboard_once_per_opening() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("keyboard_clipboard");
+    let value = RefCell::new(String::new());
+    let mut draw = |ui: &mut Ui| {
+        cell_editor(ui, id, &mut value.borrow_mut(), "", false);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    for text in ["first", "second"] {
+        set_clipboard(Some(text));
+        select(&ctx, id, 0, value.borrow().chars().count());
+        let modifiers = egui::Modifiers::SHIFT;
+        let events = vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: false, repeat: false, modifiers },
+        ];
+        registry::clear_handles();
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(280.0);
+                scope(ui, draw);
+            },
+        );
+        // The open menu uses its snapshot, even if another app changes the clipboard.
+        set_clipboard(Some("changed while open"));
+        menu_frame(&ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)], &mut draw);
+        pick(&ctx, "text_paste", &mut draw);
+        assert_eq!(*value.borrow(), text, "each keyboard opening refreshes the snapshot");
+    }
+}
+
+#[test]
 fn esc_closes_the_text_menu_alone() {
     set_clipboard(None);
     let ctx = crate::test_support::context();
@@ -1767,4 +1979,185 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
+}
+
+#[test]
+fn dropdown_marks_response_changed_only_when_selection_changes() {
+    for variant in ["choice_row", "dropdown_icons", "dropdown_previews"] {
+        let ctx = crate::test_support::context();
+        let selected = std::cell::Cell::new(0usize);
+        let changed = std::cell::Cell::new(false);
+        let mut draw = |ui: &mut Ui| {
+            let mut value = selected.get();
+            let response = match variant {
+                "choice_row" => crate::choice_row(ui, "Kind", "kind", &mut value, &["A", "B"]),
+                "dropdown_icons" => row(ui, "Kind", |ui| super::dropdown_icons(ui, "kind_icons", &mut value, &[("A", "a"), ("B", "b")])),
+                _ => row(ui, "Kind", |ui| super::dropdown_previews(ui, "kind_previews", &mut value, &["A", "B"], |_, _| {})),
+            };
+            selected.set(value);
+            changed.set(response.changed());
+        };
+        frame(&ctx, vec![], &mut draw);
+        assert!(!changed.get(), "{variant}: idle frame must not report changed");
+
+        // Opening the popup and picking the already-selected option must not report changed.
+        let trigger = registry::handle_at("dialog:Kind").unwrap();
+        frame(&ctx, pointer(trigger, true), &mut draw);
+        frame(&ctx, pointer(trigger, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert!(!changed.get(), "{variant}: opening the dropdown must not report changed");
+        let option_a = registry::handle_at("dialog:Kind:A").unwrap();
+        frame(&ctx, pointer(option_a, true), &mut draw);
+        frame(&ctx, pointer(option_a, false), &mut draw);
+        assert!(!changed.get(), "{variant}: re-picking the active option must not report changed");
+        assert_eq!(selected.get(), 0, "{variant}: active option stays selected");
+        frame(&ctx, vec![], &mut draw);
+
+        // Re-opening and picking a different option must mark the returned Response changed.
+        if registry::handle_at("dialog:Kind:B").is_none() {
+            let trigger = registry::handle_at("dialog:Kind").unwrap();
+            frame(&ctx, pointer(trigger, true), &mut draw);
+            frame(&ctx, pointer(trigger, false), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+        }
+        let option_b = registry::handle_at("dialog:Kind:B").unwrap();
+        frame(&ctx, pointer(option_b, true), &mut draw);
+        frame(&ctx, pointer(option_b, false), &mut draw);
+        assert!(changed.get(), "{variant}: picking a different option must mark response changed");
+        assert_eq!(selected.get(), 1, "{variant}: picked option updates selected index");
+
+        frame(&ctx, vec![], &mut draw);
+        assert!(!changed.get(), "{variant}: subsequent idle frame clears changed");
+    }
+}
+
+/// Lengths shown in a design unit as SolidCraft shows them: `scale` units per millimetre,
+/// `decimals` places, a bare number read in that unit.
+struct DisplayUnits {
+    scale: f64,
+    unit: &'static str,
+}
+
+impl Expressions for DisplayUnits {
+    fn is_literal(&self, text: &str) -> bool {
+        parse_number(text).is_some()
+    }
+
+    fn is_unit(&self, unit: &str) -> bool {
+        unit.trim().is_empty()
+    }
+
+    fn complete(&self, _: &mut Ui, _: &egui::Response, _: &mut String) -> bool {
+        false
+    }
+
+    fn unit_scale(&self, _: &str) -> (f64, &'static str) {
+        (self.scale, self.unit)
+    }
+
+    fn length_number(&self, mm: f64, _: &str, decimals: u8) -> String {
+        format!("{:.*}", usize::from(decimals), mm * self.scale)
+    }
+
+    fn parse_length_mm(&self, text: &str, scale: f64) -> Option<f64> {
+        parse_number(text).map(|number| number / scale)
+    }
+}
+
+/// Click a number field, do `edit` to it (text, `<end>`, `<back>`, `<up>` or `<down>`), then leave it with Enter. Returns the value after
+/// and whether any frame reported it changed.
+fn edit_number(value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
+    edit_number_in(crate::test_support::context(), value, add, handle, edit)
+}
+
+fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
+    let mut value = value;
+    let mut changed = false;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Value", |ui| {
+            changed |= add(ui, &mut value).changed();
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::rect_of(handle).unwrap_or_else(|| panic!("{handle}")).center();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert!(ctx.memory(|m| m.focused().is_some()), "{handle}: the click puts the keyboard in the field");
+    for text in edit {
+        let events = match *text {
+            "<end>" => key(egui::Key::End),
+            "<back>" => key(egui::Key::Backspace),
+            "<up>" => key(egui::Key::ArrowUp),
+            "<down>" => key(egui::Key::ArrowDown),
+            text => vec![egui::Event::Text(text.into())],
+        };
+        frame(&ctx, events, &mut draw);
+    }
+    for events in [key(egui::Key::Enter), vec![], vec![], vec![]] {
+        frame(&ctx, events, &mut draw);
+    }
+    assert!(ctx.memory(|m| m.focused().is_none()), "{handle}: Enter leaves the field");
+    (value, changed)
+}
+
+fn units_context(scale: f64, unit: &'static str) -> egui::Context {
+    let ctx = crate::test_support::context();
+    install_expressions(&ctx, std::sync::Arc::new(DisplayUnits { scale, unit }));
+    ctx
+}
+
+/// Reported by the CamCraft developers: in inches, selecting a length field set it to its
+/// rounded display (10 mm shown as 0.3937 in became 9.99998 mm) and reported an edit.
+/// Selecting and leaving it, or typing the shown text back, keeps the exact value.
+#[test]
+fn selecting_a_length_shown_rounded_keeps_its_exact_value_and_reports_no_change() {
+    let inches = 1.0 / 25.4;
+    let length = |ui: &mut Ui, value: &mut f64| length_field(ui, value, "in", 4);
+    let bounded = |ui: &mut Ui, value: &mut f64| bounded_length_field(ui, value, "in", 4, 0.0..=1000.0, 0.1);
+    for (name, add) in [("length", &length as &dyn Fn(&mut Ui, &mut f64) -> egui::Response), ("bounded", &bounded)] {
+        let run = |edit: &[&str]| edit_number_in(units_context(inches, "in"), 10.0, add, "dialog:length:Value", edit);
+        assert_eq!(run(&[]), (10.0, false), "{name}: select and leave");
+        assert_eq!(run(&["0.3937"]), (10.0, false), "{name}: the shown text typed over itself");
+        assert_eq!(run(&["<end>", "<back>", "7"]).0, 10.0, "{name}: an edit undone by hand gives the exact value back");
+        let (typed, changed) = run(&["0.5"]);
+        assert!((typed - 12.7).abs() < 1e-9 && changed, "{name}: a typed length is read in inches: {typed}");
+    }
+}
+
+/// The same in millimetres: 0.123456 mm shown with three decimals stays 0.123456 mm.
+#[test]
+fn selecting_a_metric_length_shown_rounded_keeps_its_exact_value() {
+    let add = |ui: &mut Ui, value: &mut f64| length_field(ui, value, "mm", 3);
+    let run = |ctx: egui::Context, edit: &[&str]| edit_number_in(ctx, 0.123456, add, "dialog:length:Value", edit);
+    assert_eq!(run(units_context(1.0, "mm"), &[]), (0.123456, false));
+    assert_eq!(run(units_context(1.0, "mm"), &["0.123"]), (0.123456, false));
+    // A host without expressions shows plain millimetres.
+    assert_eq!(run(crate::test_support::context(), &[]), (0.123456, false));
+    let (typed, changed) = run(units_context(1.0, "mm"), &["0.2"]);
+    assert!((typed - 0.2).abs() < 1e-12 && changed, "{typed}");
+}
+
+/// Every kit number field keeps an exact value its display rounds when it is only selected.
+#[test]
+fn selecting_any_number_field_keeps_a_value_its_display_rounds() {
+    let exact = 0.123456789;
+    let cases: [(&str, &str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 4] = [
+        ("scalar", "dialog:scalar:Value", &|ui, value| scalar_field(ui, value, 0.0..=1.0)),
+        ("angle", "dialog:angle:Value", &|ui, value| angle_field(ui, value)),
+        ("fraction", "dialog:fraction:Value", &|ui, value| fraction_field(ui, value)),
+        ("number", "dialog:widget:Value", &|ui, value| number_field(ui, value, 0.0..=1.0, 0.01, "")),
+    ];
+    for (name, handle, add) in cases {
+        assert_eq!(edit_number(exact, add, handle, &[]), (exact, false), "{name}");
+    }
+}
+
+/// An arrow-key step is kept when the field is left, even where its text is the text the field
+/// showed when it was selected (0.123456789 shows as 0.12; up then down is 0.12 exactly).
+#[test]
+fn an_arrow_key_step_back_to_the_shown_text_is_kept() {
+    let add = |ui: &mut Ui, value: &mut f64| fraction_field(ui, value);
+    let (stepped, changed) = edit_number(0.123456789, add, "dialog:fraction:Value", &["<up>", "<down>"]);
+    assert!((stepped - 0.12).abs() < 1e-12 && changed, "{stepped}");
 }
