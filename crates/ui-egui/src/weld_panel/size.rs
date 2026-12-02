@@ -11,9 +11,9 @@ fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
 }
 
 pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> {
-    let (source, letter) = if state.size_by_leg { (&state.size.z, "a") } else { (&state.size.a, "z") };
+    let (source, letter) = if state.size_by_leg { (&state.size.z, tr!("ui.weld.dim.a")) } else { (&state.size.a, tr!("ui.weld.dim.z")) };
     let value = equal_leg(source, state.size_by_leg)?;
-    Some(tr!("ui.weld.size.equal_leg", letter = tr(&format!("ui.weld.dim.{letter}")), value = &format!("{value:.3}")))
+    Some(tr!("ui.weld.size.equal_leg", letter = letter, value = &format!("{value:.3}")))
 }
 
 pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
