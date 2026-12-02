@@ -513,16 +513,30 @@ radius of its offset surface, `r + d` where its outward normals point away from 
 stays tangent to the two faces and its axis moves (`picked_rounds`). Moved onto its offset surface
 instead it would keep its axis and reach neither face moved in, and pass through both moved out. The
 rounds that meet it at its ends come off and go back with it at their own sizes, as a mitred group
-does (`with_rounds_at_their_ends`). "Moved no face" is decided face by face against the new
-surfaces. A new surface is bounded to the extent of the face it was offset from, and a face the move
-grew reaches past it. An analytic one is measured by its implicit equation at nine points of the
-face, and any other kind but an implicit offset by dropping those nine points onto it: sampled
-tests. An implicit offset is decided by a proof (`lies_on_offset`): the face's surface must be the
-net of an offset sheet of the same distance (the definition it keeps), and over the box its domain
-shares with the offset's base the net must be within the tolerance of `S + d n` at every parameter,
-by the certificate the sheet's stored bound is proved with (§3.1). The net stands on the base's
-exact extension, which keeps the base's parameters, so its part over the base's own domain is a net
-of the new surface itself; past that domain the new surface does not exist and nothing is compared.
+does (`with_rounds_at_their_ends`).
+
+![Left: a section across a convex edge with the sharp corner C. A round of radius r about its axis is tangent to the top and the side; a round of radius r + d about an axis further along the bisector from C is tangent to both too; the offset by d about the old axis, dashed, crosses the top and the side. The middles M and M' of the two rounds lie on the bisector, M' further from C. Right: one end of the round seen from above. The edge where the picked round meets the round beside it, a mitre before, is redrawn after the radius changes, and the top's edge moves back.](offset-and-shell/round-radius.svg)
+
+*Figure 5. Look at the axis: the round of radius r + d is tangent to the top and the side only
+because its axis moves along the bisector; and at the end, the edge both rounds share changes,
+which is why the round beside it comes off and goes back too.*
+
+On a right-angled edge the round of radius `ρ` has its axis `ρ√2` from the sharp corner along the
+bisector and its middle `(√2 − 1) ρ` from it, so the new radius moves the axis by `d√2` and the
+middle by `(√2 − 1) d`. For `d > 0` the middle of a convex round (`ρ = r + d`) moves away from
+the corner and that of a concave one (`ρ = r − d`) towards it: into the material both times,
+against the direction of the move, where the offset surface itself would move it by `d` with it.
+
+"Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
+extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
+measured by its implicit equation at nine points of the face, and any other kind but an implicit
+offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
+proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same distance
+(the definition it keeps), and over the box its domain shares with the offset's base the net must be
+within the tolerance of `S + d n` at every parameter, by the certificate the sheet's stored bound is
+proved with (§3.1). The net stands on the base's exact extension, which keeps the base's parameters,
+so its part over the base's own domain is a net of the new surface itself; past that domain the new
+surface does not exist and nothing is compared.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
 vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
 edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the

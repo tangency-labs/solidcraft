@@ -2906,6 +2906,97 @@ fn a_picked_round_on_a_body_read_from_its_record_changes_its_radius_the_same() {
     }
 }
 
+/// An L-shaped prism along x, 100 long: the block 100 x 60 x 40 less the corner y > 30,
+/// z > 20, its concave edge (y = 30, z = 20) filleted 10. The fillet's axis is the line
+/// y = 40, z = 30; it ends square on the two L-shaped ends. Counts: the prism's 8 faces,
+/// 18 edges and 12 vertices, with the fillet face for the concave edge, its two rails and
+/// an arc on each end in place of that edge, and each end's corner vertex two: 9, 21, 14.
+fn l_prism_with_a_concave_fillet() -> Body {
+    let block = make_box([0.0; 3], [100.0, 60.0, 40.0]).unwrap();
+    let corner = make_box([-1.0, 30.0, 20.0], [102.0, 31.0, 21.0]).unwrap();
+    let b = crate::boolean::boolean(block, corner, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edge = edge_at(&b, [50.0, 30.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[10.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume of [`l_prism_with_a_concave_fillet`] with length `length` and the fillet of
+/// radius `r`: the L's section, 60 x 40 less 30 x 20, plus the fillet's, the r x r square in
+/// the corner less its quarter disc.
+fn l_prism_volume(length: f64, r: f64) -> f64 {
+    length * (60.0 * 40.0 - 30.0 * 20.0 + (1.0 - PI / 4.0) * r * r)
+}
+
+/// A point in the middle of the fillet of [`l_prism_with_a_concave_fillet`], 10 from its
+/// axis towards the concave edge.
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn on_the_concave_fillet() -> [f64; 3] {
+    let s = 10.0 * det::sin(PI / 4.0);
+    [50.0, 40.0 - s, 30.0 - s]
+}
+
+/// A picked fillet in a concave edge takes the radius of its offset too, `r - d`: its
+/// outward normals point at its axis. [`l_prism_with_a_concave_fillet`] (radius 10) by +2
+/// becomes the fillet of radius 8 between the same two faces, by -2 the fillet of radius 12;
+/// the body keeps its 9 faces, 21 edges and 14 vertices. Volumes: [`l_prism_volume`].
+#[test]
+fn a_picked_concave_fillet_takes_the_radius_of_its_offset_and_stays_tangent() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+    for (d, r) in [(2.0, 8.0), (-2.0, 12.0)] {
+        let b = l_prism_with_a_concave_fillet();
+        moved_to(
+            &b,
+            &[on_the_concave_fillet()],
+            d,
+            l_prism_volume(100.0, r),
+            [9, 21, 14],
+        );
+    }
+}
+
+/// A pick of a round and a plane: the plane moves and the round changes its radius. The
+/// fillet of [`l_prism_with_a_concave_fillet`] and the end x = 100 it ends on, by +2: the
+/// prism is 102 long and the fillet, which runs on along the moved end, has radius 8. The
+/// same 9 faces, 21 edges and 14 vertices.
+#[test]
+fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let end = [100.0, 10.0, 10.0];
+    moved_to(
+        &b,
+        &[on_the_concave_fillet(), end],
+        2.0,
+        l_prism_volume(102.0, 8.0),
+        [9, 21, 14],
+    );
+}
+
+/// A picked round whose new radius would be zero is refused as a plain offset by the radius
+/// is: the fillet of [`l_prism_with_a_concave_fillet`] (radius 10) by +10 has the radius
+/// 10 - 10 = 0, and the body is left as it was.
+#[test]
+fn a_picked_fillet_moved_by_its_radius_is_refused() {
+    all_fixes();
+    let b = l_prism_with_a_concave_fillet();
+    let o = order(&b);
+    let f = through(&b, &o, on_the_concave_fillet());
+    match offset_faces(&b, &o, &[f], 10.0) {
+        Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::Phrase { class, .. },
+            ..
+        }) => assert_eq!(class, solidcore::error::ErrorKind::OffsetCollapses),
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+}
+
 /// A cylinder's side split along its rulings (a round stored as two halves, the half at
 /// x > 0 in two by the seam) moved out 4 whole: one cylinder r 54, V = 2916 pi 100, with
 /// the split's 5 faces, 9 edges (three arcs on each cap, three rulings), 6 vertices.
