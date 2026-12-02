@@ -195,9 +195,11 @@ pub struct Layer {
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
-    /// [`SETTINGS_PROFILE`]: one line, no control characters, at most
-    /// [`crate::theme_files::MAX_FOLLOW_PATH`] bytes, absolute, never empty.
-    pub settings_profile: Option<String>,
+    /// [`SETTINGS_PROFILE`] paths, highest priority first (a lower layer's follows the higher
+    /// one's, so [`apply_settings_profile`] can fall back when a file is unusable): each one
+    /// line, no control characters, at most [`crate::theme_files::MAX_FOLLOW_PATH`] characters,
+    /// absolute, never empty.
+    pub settings_profiles: Vec<String>,
 }
 
 impl Layer {
@@ -255,7 +257,8 @@ impl Layer {
                 None
             }
         };
-        Layer { settings, allowed, usage_statistics, organization: text(ORGANIZATION_NAME), settings_profile }
+        let settings_profiles = settings_profile.into_iter().collect();
+        Layer { settings, allowed, usage_statistics, organization: text(ORGANIZATION_NAME), settings_profiles }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -272,7 +275,7 @@ impl Layer {
             || !self.allowed.is_empty()
             || self.usage_statistics.is_some()
             || self.organization.is_some()
-            || self.settings_profile.is_some()
+            || !self.settings_profiles.is_empty()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -283,26 +286,36 @@ impl Layer {
         for (feature, on) in under.allowed {
             self.allowed.entry(feature).or_insert(on);
         }
+        let mut settings_profiles = self.settings_profiles;
+        for path in under.settings_profiles {
+            if !settings_profiles.contains(&path) {
+                settings_profiles.push(path);
+            }
+        }
         Layer {
             settings: self.settings,
             allowed: self.allowed,
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
             organization: self.organization.or(under.organization),
-            settings_profile: self.settings_profile.or(under.settings_profile),
+            settings_profiles,
         }
     }
 }
 
-/// `path` as the settings profile's path: trimmed, absolute, one line, within the followed-path
-/// limit. None (with one log line) for anything else.
+/// `path` as the settings profile's path: trimmed, absolute, one line, at most
+/// [`crate::theme_files::MAX_FOLLOW_PATH`] characters (the limit the template and the guide state,
+/// not bytes). None (with one log line) for anything else.
 fn profile_path(path: &str) -> Option<String> {
-    let valid = !path.chars().any(char::is_control)
-        && crate::theme_files::follow_path(path).ok().filter(|p| !p.is_empty() && std::path::Path::new(p).is_absolute()).is_some();
+    let path = path.trim();
+    let valid = !path.is_empty()
+        && path.chars().count() <= crate::theme_files::MAX_FOLLOW_PATH
+        && !path.chars().any(char::is_control)
+        && std::path::Path::new(path).is_absolute();
     if !valid {
         log::warn!("policy: {SETTINGS_PROFILE} is not an absolute path on one line; ignored");
         return None;
     }
-    Some(path.trim().to_string())
+    Some(path.to_string())
 }
 
 /// `value` as `kind` takes it; None when it is not one of the values `kind` takes.
@@ -586,13 +599,23 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
 /// let the mandatory values win over it. Applied once, because the start that follows has saved
 /// settings; a changed file is not applied again, so nothing the person changed is overwritten.
 /// Nothing locks: the profile's values are the person's own and stay changeable. A path that is
-/// missing, unreadable or not a profile counts as not set, with one log line.
+/// missing, unreadable or not a profile counts as not set, with one log line: the next layer's
+/// profile (user after machine) is tried instead, and the first usable one applies.
 pub fn apply_settings_profile(app: &mut SolveApp) {
-    let Some(path) = app.policy.mandatory.settings_profile.clone() else { return };
-    match crate::settings_profiles::apply_file(app, &path) {
-        Ok(skipped) if skipped.is_empty() => {}
-        Ok(skipped) => log::warn!("policy: {SETTINGS_PROFILE}: {} setting(s) kept their value: {}", skipped.len(), skipped.join(", ")),
-        Err(e) => log::warn!("policy: {SETTINGS_PROFILE} ignored: {e}"),
+    let paths = app.policy.mandatory.settings_profiles.clone();
+    if paths.is_empty() {
+        return;
+    }
+    for path in paths {
+        match crate::settings_profiles::apply_file(app, &path) {
+            Ok(skipped) => {
+                if !skipped.is_empty() {
+                    log::warn!("policy: {SETTINGS_PROFILE}: {} setting(s) kept their value: {}", skipped.len(), skipped.join(", "));
+                }
+                break;
+            }
+            Err(e) => log::warn!("policy: {SETTINGS_PROFILE} ignored: {e}"),
+        }
     }
     enforce_keeping(app, false);
 }
@@ -1008,9 +1031,12 @@ mod tests {
 
     #[test]
     fn the_settings_profile_is_one_line_absolute_path_and_anything_else_is_not_set() {
-        let set = |value: Value| layer(&[(SETTINGS_PROFILE, value)]).settings_profile;
-        assert_eq!(layer(&[]).settings_profile, None);
-        assert_eq!(set(Value::Text("  /etc/solidcraft/profile.json ".into())).as_deref(), Some("/etc/solidcraft/profile.json"));
+        let set = |value: Value| layer(&[(SETTINGS_PROFILE, value)]).settings_profiles.into_iter().next();
+        let absolute = if cfg!(windows) { r"C:\ProgramData\ACME\profile.json" } else { "/etc/solidcraft/profile.json" };
+        assert!(layer(&[]).settings_profiles.is_empty());
+        assert_eq!(set(Value::Text(format!("  {absolute} "))).as_deref(), Some(absolute));
+        let wide = format!("{}{}", if cfg!(windows) { r"C:\" } else { "/" }, "é".repeat(crate::theme_files::MAX_FOLLOW_PATH - 3));
+        assert_eq!(set(Value::Text(wide.clone())).as_deref(), Some(wide.as_str()), "the limit counts characters, not bytes");
         for hostile in [
             Value::Text(String::new()),
             Value::Text("  ".into()),
@@ -1022,7 +1048,7 @@ mod tests {
         ] {
             assert_eq!(set(hostile), None);
         }
-        assert!(Policy::from_json(r#"{"SettingsProfile": "/etc/solidcraft/profile.json"}"#).managed());
+        assert!(Policy::from_json(&serde_json::json!({ "SettingsProfile": absolute }).to_string()).managed());
     }
 
     fn profile_file(dir: &std::path::Path, preferences: serde_json::Value) -> String {
@@ -1032,10 +1058,29 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("solidcraft-policy-{name}-{}", std::process::id()));
+    /// A fresh directory of its own, removed when dropped (even when the test fails).
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("solidcraft-policy-{name}-{}-{unique}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch(dir)
     }
 
     #[test]
@@ -1090,6 +1135,24 @@ mod tests {
         let before = h.app.prefs();
         apply_settings_profile(&mut h.app);
         assert_eq!(h.app.prefs(), before, "no policy, no change");
+    }
+
+    #[test]
+    fn an_unusable_machine_profile_falls_back_to_the_users_valid_one() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-fallback");
+        let user = profile_file(&dir, json!({"show_donate_button": false}));
+        let missing = dir.join("missing.json").to_string_lossy().to_string();
+        let machine = layer(&[(SETTINGS_PROFILE, Value::Text(missing))]);
+        let both = machine.or(layer(&[(SETTINGS_PROFILE, Value::Text(user.clone()))]));
+        assert_eq!(both.settings_profiles.len(), 2, "the lower priority path stays a candidate");
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.policy.mandatory = both;
+        assert!(h.app.preferences.show_donate_button);
+        apply_settings_profile(&mut h.app);
+        assert!(!h.app.preferences.show_donate_button, "the user's profile applied");
     }
 
     #[test]
