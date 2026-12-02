@@ -114,6 +114,8 @@ pub enum PanelAction {
     OpenSettings,
     /// Preferences, adding an agent.
     AddAgent,
+    /// Switch back to the design tab (`index`) where a shared Assistant turn is running.
+    SwitchTab(usize),
 }
 
 /// Run one thing the panel recorded.
@@ -185,6 +187,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         }
         PanelAction::OpenSettings => crate::prefs::open_at(app, crate::prefs::PAGE_ASSISTANT),
         PanelAction::AddAgent => super::settings::open_add(app),
+        PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
     }
 }
 
@@ -262,6 +265,8 @@ pub struct PanelView {
     /// The host's file dialog chooses files and folders together (macOS): the + menu offers a
     /// coding agent one Choose files or folders… instead of Choose files… and Choose folders….
     pub mixed_picker: bool,
+    /// In shared-session mode, when a turn is busy on another tab, that working tab's `(index, name)`.
+    pub busy_other_tab: Option<(usize, String)>,
 }
 
 impl PanelView {
@@ -295,6 +300,7 @@ impl PanelView {
             shared: crate::panel_runtime::shared_content_measurement(ctx),
             composer_height: crate::panel_runtime::shared_content_composer_height(ctx),
             mixed_picker: app.services.pick_files_or_folders.is_some(),
+            busy_other_tab: super::busy_other_tab(app),
         }
     }
 }
@@ -1308,6 +1314,7 @@ struct ComposerOutcome {
     steer: bool,
     esc: bool,
     no_agent: bool,
+    locked: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1318,6 +1325,8 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     // the box are always in view.
     let edit_max = (ui.available_height() * 0.4).clamp(48.0, 160.0);
     let busy = state == State::Busy;
+    let busy_other = view.busy_other_tab.as_ref();
+    let input_enabled = busy_other.is_none();
     // An empty agent list cannot take a message. Keep typing available while setup opens, but
     // refuse Send and Enter until an agent is found (#18763).
     let no_agent = view.agents.is_empty() && chat.detecting.is_none() && !state.running();
@@ -1328,7 +1337,12 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     // read before the field sees them so no newline is typed.
     let focused = ui.memory(|m| m.has_focus(input_id()));
     let (steer, esc) = if focused {
-        ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        ui.input_mut(|i| {
+            (
+                input_enabled && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
+                busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        })
     } else {
         (false, false)
     };
@@ -1337,29 +1351,53 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     let composer = Container::new(ui.ctx(), Surface::Viewport).edge("sc_agent_chat_composer", Edge::Bottom);
     let composer = composer.resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
         let footer = ui_kit::assistant_composer_footer(ui, |ui| {
-            let boxed = ui_kit::assistant_composer(ui, focused, |ui| {
+            if let Some((tab_index, tab_name)) = busy_other {
+                let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Working, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tr!("ui.agent_chat_working_other_tab", tab = tab_name))
+                                .color(Tokens::get().text)
+                                .size(Tokens::get().font_small),
+                        );
+                        let jump = ui_kit::button(ui, tr!("ui.agent_chat_switch_to_tab"), ui_kit::Button::Small);
+                        solidcraft_ui_registry::publish_handle("agent_chat:switch_to_tab", jump.rect.center());
+                        if jump.clicked() {
+                            chat.actions.push(PanelAction::SwitchTab(*tab_index));
+                        }
+                    });
+                });
+                solidcraft_ui_registry::publish_rect("agent_chat:other_tab_banner", banner.response.rect);
+            }
+            let boxed = ui_kit::assistant_composer(ui, focused && input_enabled, |ui| {
                 // The files for the next message (#1744), as chips of their own.
-                attachment_chips(chat, ui);
+                ui.add_enabled_ui(input_enabled, |ui| attachment_chips(chat, ui));
                 // Ctrl/Cmd+V: files and pictures on the clipboard attach; text goes to the box below.
                 #[cfg(not(target_arch = "wasm32"))]
-                if focused && let Some(action) = super::paste::handle(chat, ui) {
+                if input_enabled
+                    && focused
+                    && let Some(action) = super::paste::handle(chat, ui)
+                {
                     chat.actions.push(action);
                 }
-                let r = egui::ScrollArea::vertical()
-                    .id_salt("sc_agent_chat_input_scroll")
-                    .max_height(edit_max)
-                    // Grow the bottom panel to the editor's scroll limit instead of letting
-                    // its previous short-message height clip the action rows below it.
-                    .min_scrolled_height(edit_max)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        pill_input(
-                            chat,
-                            view,
-                            ui,
-                            focused,
-                            tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
-                        )
+                let r = ui
+                    .add_enabled_ui(input_enabled, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sc_agent_chat_input_scroll")
+                            .max_height(edit_max)
+                            // Grow the bottom panel to the editor's scroll limit instead of letting
+                            // its previous short-message height clip the action rows below it.
+                            .min_scrolled_height(edit_max)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                pill_input(
+                                    chat,
+                                    view,
+                                    ui,
+                                    focused && input_enabled,
+                                    tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                )
+                            })
+                            .inner
                     })
                     .inner;
                 solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
@@ -1369,10 +1407,10 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 // window becomes active, so the text cursor shows and the first click places the caret.
                 let (chat_active, main_active) =
                     (ui.ctx().input(|i| i.viewport().focused), ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.viewport().focused));
-                if take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
+                if input_enabled && take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 if no_agent && !compact_setup {
                     ui.horizontal_wrapped(|ui| {
                         let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
@@ -1389,7 +1427,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_min_height(Tokens::get().control_height + Tokens::get().space_2);
-                        add_menu(chat, view, ui);
+                        ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
                         let mode = view.permission;
                         let permissions = ui
                             .allocate_ui(vec2(Tokens::get().space_24 * 4.0, Tokens::get().control_height), |ui| {
@@ -1419,21 +1457,21 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let action = ui_kit::assistant_send(
                                 ui,
-                                busy || (!reading && !no_agent),
+                                busy || (!reading && !no_agent && input_enabled),
                                 busy,
                                 tr_by_id(if busy { "ui.agent_chat_stop_turn_tip" } else { "ui.agent_chat_send" }),
                             );
                             if busy {
                                 solidcraft_ui_registry::publish_handle("agent_chat:stopturn", action.rect.center());
                                 stop_clicked = action.clicked();
-                                let queued = ui_kit::button(ui, tr!("ui.agent_chat_queue"), ui_kit::Button::Enabled(!reading));
+                                let queued = ui_kit::button(ui, tr!("ui.agent_chat_queue"), ui_kit::Button::Enabled(input_enabled && !reading));
                                 solidcraft_ui_registry::publish_rect("agent_chat:send", queued.rect);
                                 solidcraft_ui_registry::publish_handle("agent_chat:send", queued.rect.center());
-                                send_clicked = queued.clicked();
+                                send_clicked = input_enabled && queued.clicked();
                             } else {
                                 solidcraft_ui_registry::publish_rect("agent_chat:send", action.rect);
                                 solidcraft_ui_registry::publish_handle("agent_chat:send", action.rect.center());
-                                send_clicked = action.clicked();
+                                send_clicked = input_enabled && action.clicked();
                             }
                             if compact_setup {
                                 let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small)
@@ -1455,7 +1493,9 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         // A picture of the view goes with the message to agents that take pictures.
                         let images = chat.images || !state.running();
                         let attach = ui
-                            .add_enabled_ui(images, |ui| ui_kit::checkbox(ui, tr!("ui.agent_chat_attach_view"), &mut chat.attach_view))
+                            .add_enabled_ui(input_enabled && images, |ui| {
+                                ui_kit::checkbox(ui, tr!("ui.agent_chat_attach_view"), &mut chat.attach_view)
+                            })
                             .inner
                             .backing_on_hover_text(tr!("ui.agent_chat_attach_view_tip"))
                             .backing_on_disabled_hover_text(tr!("ui.agent_chat_no_images"));
@@ -1468,14 +1508,17 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         } else {
                             tr!("ui.agent_chat_attach_selection").to_string()
                         };
-                        let pick =
-                            ui_kit::checkbox(ui, &label, &mut chat.attach_selection).backing_on_hover_text(tr!("ui.agent_chat_attach_selection_tip"));
+                        let pick = ui
+                            .add_enabled_ui(input_enabled, |ui| ui_kit::checkbox(ui, &label, &mut chat.attach_selection))
+                            .inner
+                            .backing_on_hover_text(tr!("ui.agent_chat_attach_selection_tip"));
                         solidcraft_ui_registry::publish_handle("agent_chat:attach_selection", pick.rect.center());
                         // Choose faces, edges, features and bodies on purpose, then OK.
-                        let picker = ui_kit::button(ui, tr!("ui.agent_chat_pick_context"), ui_kit::Button::Enabled(!view.dialog_open))
-                            .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
+                        let picker =
+                            ui_kit::button(ui, tr!("ui.agent_chat_pick_context"), ui_kit::Button::Enabled(input_enabled && !view.dialog_open))
+                                .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
                         solidcraft_ui_registry::publish_handle("agent_chat:pick_context", picker.rect.center());
-                        pick_clicked = picker.clicked();
+                        pick_clicked = input_enabled && picker.clicked();
                         if let Some(turn) = &chat.turn {
                             let n = turn.changes.to_string();
                             let count = match view.turn_limit {
@@ -1506,7 +1549,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         // The pill goes where the caret is in the box.
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
-    ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent }
+    ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
 }
 
 /// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
@@ -1593,11 +1636,11 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
 
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
-    let ComposerOutcome { send_clicked, stop_clicked, enter, steer, esc, no_agent, .. } = outcome;
+    let ComposerOutcome { send_clicked, stop_clicked, enter, steer, esc, no_agent, locked, .. } = outcome;
     if esc || stop_clicked {
         chat.actions.push(PanelAction::Cancel);
     }
-    if no_agent {
+    if no_agent || locked {
         // Preserve the draft: setup can finish without the composer sending or losing words.
         return;
     }
@@ -2863,17 +2906,20 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         });
     }
     if !chat.pending.is_empty() && editing.is_none() {
-        ui.horizontal(|ui| {
-            if busy {
-                let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
-                    .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
-                solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
-                send_now_clicked = b.clicked();
-            } else {
-                let b = ui_kit::primary_button(ui, tr!("ui.agent_chat_send"));
-                solidcraft_ui_registry::publish_handle("agent_chat:send_queue", b.rect.center());
-                send_queue_clicked = b.clicked();
-            }
+        let can_send = view.busy_other_tab.is_none();
+        ui.add_enabled_ui(can_send, |ui| {
+            ui.horizontal(|ui| {
+                if busy {
+                    let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
+                        .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
+                    solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
+                    send_now_clicked = can_send && b.clicked();
+                } else {
+                    let b = ui_kit::primary_button(ui, tr!("ui.agent_chat_send"));
+                    solidcraft_ui_registry::publish_handle("agent_chat:send_queue", b.rect.center());
+                    send_queue_clicked = can_send && b.clicked();
+                }
+            });
         });
     }
     if let Some(start) = start_edit {
@@ -3643,7 +3689,16 @@ mod tests {
         assert!(app.agent_chat.actions.is_empty(), "the disabled button starts no send");
         finish_composer(
             &mut app.agent_chat,
-            ComposerOutcome { height: 0.0, send_clicked: false, stop_clicked: false, enter: true, steer: true, esc: false, no_agent: true },
+            ComposerOutcome {
+                height: 0.0,
+                send_clicked: false,
+                stop_clicked: false,
+                enter: true,
+                steer: true,
+                esc: false,
+                no_agent: true,
+                locked: false,
+            },
         );
         assert!(app.agent_chat.actions.is_empty(), "Enter and Ctrl+Enter also cannot send");
         assert_eq!(app.agent_chat.input, "Make a plate", "the draft stays until setup is complete");
@@ -3770,6 +3825,7 @@ mod tests {
             shared,
             composer_height: None,
             mixed_picker: false,
+            busy_other_tab: None,
         }
     }
 

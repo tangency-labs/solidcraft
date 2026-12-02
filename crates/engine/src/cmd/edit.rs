@@ -242,7 +242,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
@@ -1770,6 +1770,30 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }
 
+/// `direction: null` on a hole feature (#24113) clears its direction, back to its face's normal: the
+/// key leaves `set` (the edit sets the direction itself once the hole's position is known) and the
+/// answer says so. A hole at sketch points drills square to its sketch and has no direction to clear.
+/// On any other feature `null` stays in `set` and is merged as it always was (a field the
+/// feature has takes it or refuses it; one it hasn't is ignored).
+fn take_cleared_hole_direction(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<(Value, bool)> {
+    if !set.get("direction").is_some_and(Value::is_null) {
+        return Ok((set, false));
+    }
+    match kind {
+        FeatureKind::Hole { points: Some(_), .. } => Err(bad(
+            cmd,
+            "`direction: null`: a hole at sketch points (a single one too) keeps the direction it was given or the sketch's normal: there is no face direction to go back to",
+        )),
+        FeatureKind::Hole { .. } => {
+            if let Some(o) = set.as_object_mut() {
+                o.remove("direction");
+            }
+            Ok((set, true))
+        }
+        _ => Ok((set, false)),
+    }
+}
+
 /// A hole made with length expressions keeps them in `at`; its `position` is the point they
 /// evaluate to. `solid.hole` calls both `position`, so an expression given as `position` here goes
 /// to `at`, where it is read and followed (#19632). Numbers alone stay in `position`.
@@ -1823,6 +1847,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
+    let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let mut set = numbers_as_expressions(command_profiles(&set, cmd)?, &before);
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
@@ -1873,6 +1898,50 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    // A modelled thread of a design saved before modelled threads set their face to the thread's
+    // size keeps its face as drawn until it is edited: an edit that changes the Thread or the
+    // tapped Hole makes it as one made now, at the thread's size. No edit sets the mark.
+    if nf.kind != f.kind
+        && let FeatureKind::Thread { face_as_drawn, .. } | FeatureKind::Hole { face_as_drawn, .. } = &mut nf.kind
+    {
+        *face_as_drawn = false;
+    }
+    // A Thread of an older design that takes its series from its designation's words
+    // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
+    // series it is built in, that of the words its designation comes to now (or the series the edit
+    // names), and drops the mark, as `timeline.redefine` does. No edit sets the mark.
+    let took_series = matches!(f.kind, FeatureKind::Thread { series_from_designation: true, .. }) && !sets_path(set, "series");
+    if nf.kind != f.kind
+        && let FeatureKind::Thread { series_from_designation, series, designation, .. } = &mut nf.kind
+    {
+        if took_series {
+            let vals = s.doc.param_values().0;
+            let words = designation.as_deref().map(|text| s.doc.eval_thread_designation(text, &vals));
+            *series = solidcraft_doc::thread_forms::formless_series(words.as_deref());
+        }
+        *series_from_designation = false;
+    }
+    // A tapped hole of an older design keeps the drill it was saved with (`saved_drill_for`) while
+    // it keeps its size and that drill: an edit of another of its fields keeps the mark, one that
+    // gives it another drill, another size or another way of drilling (`auto_thread_diameter`)
+    // drops it, and no edit sets it.
+    if let FeatureKind::Hole { saved_drill_for, diameter, thread, auto_thread_diameter, .. } = &mut nf.kind {
+        let keeps = match &f.kind {
+            FeatureKind::Hole { saved_drill_for: Some(size), diameter: drill, thread: tapped, auto_thread_diameter: follows, .. } => {
+                let vals = s.doc.param_values().0;
+                let read = |t: &str| super::threads::tapped_thread(&s.doc.eval_thread_designation(t.trim(), &vals)).ok();
+                saved_drill_for.as_ref() == Some(size)
+                    && *diameter == *drill
+                    && *auto_thread_diameter == *follows
+                    && (*thread == *tapped || thread.as_deref().and_then(read).is_some_and(|t| t.designation == *size))
+            }
+            _ => false,
+        };
+        if !keeps {
+            *saved_drill_for = None;
+        }
+    }
+    solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -1949,6 +2018,33 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
             nf.edge_names = solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(id), &solidcraft_doc::plain(&points(a)));
         }
+    }
+    // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
+    // outward normal of the face its position lies on, kept as numbers like any direction.
+    if clear_direction && let FeatureKind::Hole { position, at, direction, .. } = &mut nf.kind {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "the face the hole starts on"));
+        }
+        let spot = match at {
+            Some(exprs) => {
+                let mut v = [0.0; 3];
+                for (slot, e) in v.iter_mut().zip(exprs.iter()) {
+                    *slot = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
+                }
+                v.into()
+            }
+            None => position.0,
+        };
+        // The bodies whose faces decide, as `solid.hole` chooses them: those named, every body for
+        // `*`, else the bodies a pick at the position met.
+        let scope: Vec<String> = match (nf.participants.iter().any(|b| b == "*"), nf.participants.is_empty()) {
+            (true, _) => Vec::new(),
+            (false, true) => super::features::picked_bodies(s, spot).unwrap_or_default(),
+            (false, false) => nf.participants.clone(),
+        };
+        let st = s.model.state_before(id);
+        let face = solidcraft_doc::hole_direction_at(&st, spot, &scope);
+        *direction = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
     }
     // New reference edges for a hole (#37), or reference edges re-sent: the names of the edges there now.
     if let (FeatureKind::Hole { references: a, position, .. }, FeatureKind::Hole { references: b, .. }) = (&nf.kind, &f.kind) {
@@ -2066,6 +2162,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.from_curved_level") {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
+    keep_scale_thread_records(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -2661,7 +2758,6 @@ fn select_clear(s: &mut Session, _p: &Value) -> Result<Value> {
 /// `select.boundary`: the edges round a set of faces, or a body's free edges, from the body's
 /// exact topology (#18098). See [`crate::schema::select::BoundaryParams`].
 fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
-    use solidcore_record::brep::Loop;
     use std::collections::BTreeSet;
     const CMD: &str = "select.boundary";
     let request: crate::schema::select::BoundaryParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -2760,7 +2856,6 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
 /// crosses to the edge's other use and goes on round that face's loop. So two loops that only
 /// meet at a vertex are two walks. `uses` holds every use of an edge in the set's loops.
 fn boundary_walks(record: &solidcore_record::brep::Brep, uses: &BTreeMap<usize, Vec<(usize, usize, usize)>>) -> Vec<Vec<usize>> {
-    use solidcore_record::brep::Loop;
     let loop_of = |f: usize, l: usize| match record.faces.get(f).and_then(|face| face.loops.get(l)) {
         Some(Loop::Edges { edges }) => edges.as_slice(),
         _ => &[],
@@ -3304,6 +3399,15 @@ fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after:
     }
 }
 
+/// A Scale keeps its thread-record marker through an edit or a redefine, in both directions: the
+/// format step sets it on a Scale saved before scaled bodies dropped their thread records, and no
+/// command sets or clears it.
+fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
+    if let (FeatureKind::Scale { keeps_thread_records: was, .. }, FeatureKind::Scale { keeps_thread_records, .. }) = (&before.kind, &mut after.kind) {
+        *keeps_thread_records = *was;
+    }
+}
+
 /// An old design's To, From and To2 picks keep their older reading (`pick_clamped`: moved clear of the
 /// face's edges) through an edit or a redefine that keeps every one of them as it was; a pick made again
 /// is a new pick, kept exactly where it was made, as a new extrude's is.
@@ -3483,7 +3587,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
     }
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
-    // when it is edited without naming one.
+    // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's
+    // or a tapped Hole's) is not carried over: the edited thread sets its face to the thread's size.
+    // Nor is a Thread's series taken from its designation's words (`series_from_designation`): the
+    // edited thread saves the series `solid.thread` gives it.
     if let FeatureKind::Thread { old_auto_size: true, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
@@ -3515,16 +3622,55 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
-    // The Hole window sends no tolerance class: an edit that gives none keeps the hole's while its
-    // new thread takes it, and drops it with a size that doesn't (#16336).
+    // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
+    // its position (#21556).
+    if let FeatureKind::Hole { measure_from: solidcraft_doc::HoleMeasure::Position, .. } = &old.kind
+        && cid == "solid.hole"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("measure_from").or_insert_with(|| json!("position"));
+    }
+    // An edit that sends no tolerance class keeps the hole's while its new thread takes it (one of
+    // the internal classes the thread service gives it), and drops it with a size that doesn't
+    // (#16336). The thread is the size it comes to, as `solid.hole` reads it: a text parameter or
+    // expression evaluated, a designation as written. A class the edit sends, an empty one
+    // included, is the hole's.
     if let FeatureKind::Hole { thread_class: Some(class), .. } = &old.kind
         && cid == "solid.hole"
         && let Some(parameters) = params.as_object_mut()
         && !parameters.contains_key("thread_class")
-        && let Some(tapped) = parameters.get("thread").and_then(Value::as_str).and_then(solidcraft_doc::parse_tapped_thread)
-        && tapped.check_class(class).is_ok()
+        && let Some(thread) = parameters.get("thread").and_then(Value::as_str)
+        && let Ok(tapped) = super::threads::tapped_thread(&s.doc.eval_thread_designation(thread.trim(), &s.doc.param_values().0))
+        && tapped.check_class(class, true).is_ok()
     {
         parameters.insert("thread_class".into(), json!(class));
+    }
+    // A tapped hole of an older design keeps the drill it was saved with (`saved_drill_for`: an
+    // older release's, which the thread service's range may not hold) through an edit that keeps
+    // its size and gives that drill, as its window sends it: the command is run without the drill,
+    // and the hole is given it back below with its mark and, while its thread is written as it
+    // was, whether its drill follows the thread. An edit that picks another size, or gives another
+    // drill or none, is the command's to drill and check, and drops the mark.
+    let saved_drill = match &old.kind {
+        FeatureKind::Hole { saved_drill_for: Some(size), diameter, thread, auto_thread_diameter, .. } if cid == "solid.hole" => {
+            let vals = s.doc.param_values().0;
+            let read = |t: &str| super::threads::tapped_thread(&s.doc.eval_thread_designation(t, &vals)).ok();
+            let length = solidcraft_doc::expr::Kind::Length;
+            let mm = |e: &str| s.doc.eval(&s.doc.with_design_unit(e, length), length).ok();
+            let given = params.get("thread").and_then(Value::as_str).map(str::trim);
+            let same_size = given.and_then(read).is_some_and(|t| t.designation == *size);
+            let given_mm = crate::params::expr(&params, "diameter").and_then(|e| mm(e.as_str()));
+            let same_drill = given_mm.zip(mm(diameter.as_str())).is_some_and(|(a, b)| (a - b).abs() <= 1e-9);
+            let clearance = params.get("clearance").is_some_and(|c| !c.is_null());
+            let follows = given == thread.as_deref().map(str::trim) && *auto_thread_diameter;
+            (same_size && same_drill && !clearance).then(|| (diameter.clone(), size.clone(), follows))
+        }
+        _ => None,
+    };
+    if saved_drill.is_some()
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.remove("diameter");
     }
     // Members keep their names through an edit, unless it gives them another name. A copy names
     // its members by position: they are pinned to their members first, so a member taken out
@@ -3640,6 +3786,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     trial.doc_mut().marker = Some(idx + 1);
     trial.refresh();
+    // The model the edited feature drills into: where a hole's entry is found again below.
+    let model_before = trial.model.state();
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
     if let Some(parameters) = params.as_object_mut() {
@@ -3676,8 +3824,49 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
     }
+    // A box moved or pasted into a turned component keeps its turn through an edit of its size:
+    // the edit rebuilds it square to the component, which would swing it (and its holes) back.
+    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. }) = (&old.kind, &mut new.kind) {
+        *after = *before;
+    }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // The older design's drill the edit keeps (above), with its mark.
+    if let Some((drill, size, follows)) = saved_drill
+        && let FeatureKind::Hole { diameter, saved_drill_for, auto_thread_diameter, .. } = &mut new.kind
+    {
+        *diameter = drill;
+        *saved_drill_for = Some(size);
+        *auto_thread_diameter = follows;
+    }
+    // The Hole window's Face pick is the entry a hole was snapped to, and OK sends it back as the
+    // position. A hole measured from its position (#21556) would then be measured from its entry
+    // and change depth: a position that is the entry of the old one, in the model now or the one
+    // before the hole, stays the old position (and its expressions).
+    if let (
+        FeatureKind::Hole {
+            position: was, at: was_at, direction: was_dir, measure_from: solidcraft_doc::HoleMeasure::Position, points: None, ..
+        },
+        FeatureKind::Hole { position, at, measure_from: solidcraft_doc::HoleMeasure::Position, points: None, references, .. },
+    ) = (&old.kind, &mut new.kind)
+        && references.is_empty()
+        && let Some(dir) = solidcraft_doc::literal_dir(was_dir)
+    {
+        let now = s.model.state();
+        let is_entry = [&model_before, &now].into_iter().any(|st| {
+            let (a, b) = (solidcraft_doc::hole_start(st, &old, was.0, dir), position.0);
+            (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4
+        });
+        if is_entry {
+            *position = *was;
+            *at = was_at.clone();
+            // The entry face's name the snapped point took would move the position back onto
+            // the face at every rebuild: the position keeps the name it had (its slot is first).
+            if let Some(name) = new.face_names.get_mut(0) {
+                *name = old.face_names.first().cloned().unwrap_or_default();
+            }
+        }
     }
     if matches!(new.kind, FeatureKind::CapturePosition { .. }) {
         trial.last_capture_state = trial.doc.replay_occurrence_transforms().ok();
@@ -3714,8 +3903,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // To Object out of an extrude that had none takes the new rule (#19671): what the old
     // extent had to say about the body it runs to was about nothing.
     if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind)
-        && after.to.is_some()
-        && before.to.is_some()
+        && (after.to.is_some() || after.to2.is_some())
+        && (before.to.is_some() || before.to2.is_some())
         && params.get("to_body_apart").is_none()
     {
         after.to_body_apart = before.to_body_apart;
@@ -3731,8 +3920,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *after = *before;
     }
+    // A Pattern on Path saved before its copies were measured from where the bodies sit keeps
+    // that through an edit (#22097). One made now keeps measuring from the bodies.
+    if let (
+        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: before, .. }, .. },
+        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: after, .. }, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
+        *after = *before;
+    }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    keep_scale_thread_records(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
@@ -3788,7 +3987,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
         match &f.kind {
             FeatureKind::SheetFlange { edges, .. } if f.edge_names.is_empty() => {
-                let points: Vec<solidcore_record::Vec3> = edges.iter().map(|e| e.point.0).collect();
+                let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
                 solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(old.id), &points)
             }
             _ => f.edge_names.clone(),
@@ -4012,8 +4211,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
-    let warning =
-        if rolled_back { r.get("warning").and_then(Value::as_str).map(str::to_string) } else { s.model.result(id).and_then(|r| r.warning.clone()) };
+    // A legacy Scale keeps its thread records, but the trial built it with the marker off and
+    // its warning says they were dropped; the warning comes from a build with the marker back on.
+    let legacy_scale = rolled_back && matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Scale { keeps_thread_records: true, .. }));
+    let warning = if legacy_scale {
+        let mut built = s.scratch();
+        built.doc_mut().marker = None;
+        built.refresh();
+        built.model.result(id).and_then(|r| r.warning.clone())
+    } else if rolled_back {
+        r.get("warning").and_then(Value::as_str).map(str::to_string)
+    } else {
+        s.model.result(id).and_then(|r| r.warning.clone())
+    };
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let note = rolled_back.then(|| {

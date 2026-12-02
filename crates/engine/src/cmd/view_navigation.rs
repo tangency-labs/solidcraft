@@ -689,11 +689,22 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
                 cam.looking_from(b * cos + toward * sin)
             }
         };
+        // A left or right step turns about the world's up axis alone: the yaw moves and the pitch
+        // stays. Turning toward the camera's right instead also tilts a pitched view, because
+        // that turn runs in a leaning plane (#12995). Left raises the yaw.
+        let step = |sign: f64| {
+            if quarter {
+                None
+            } else {
+                let yaw = cam.yaw + sign * sin.atan2(cos);
+                Some(Camera { yaw: yaw.sin().atan2(yaw.cos()), roll: 0.0, ..cam })
+            }
+        };
         // Screen axes for `rotate_in_view`: a turn about up moves the view toward the right.
         let (x, y) = (solidcore_record::Vec3::X, solidcore_record::Vec3::Y);
         match p.get("action").and_then(Value::as_str) {
-            Some("left") => cam = turn(-r, -y),
-            Some("right") => cam = turn(r, y),
+            Some("left") => cam = step(1.0).unwrap_or_else(|| turn(-r, -y)),
+            Some("right") => cam = step(-1.0).unwrap_or_else(|| turn(r, y)),
             Some("up") => cam = turn(u, -x),
             Some("down") => cam = turn(-u, x),
             Some("clockwise") => cam.roll = (cam.roll + FRAC_PI_2).rem_euclid(std::f64::consts::TAU),
@@ -1056,6 +1067,33 @@ mod tests {
         assert!(close(turn("left", Some(json!(15))).unwrap().yaw, -turn("right", Some(json!(15))).unwrap().yaw));
         for bad in [json!(0), json!(-15), json!(181), json!(f64::NAN.to_string()), json!("15"), json!(null)] {
             assert!(turn("left", Some(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    /// #12995: from a tilted view, a left or right arrow-key step changes only the yaw, by the
+    /// step; up and down change only the pitch. Before, left and right also moved the pitch.
+    #[test]
+    fn arrow_key_steps_from_a_tilted_view_change_one_angle() {
+        let mut s = Session::default();
+        let step = f64::to_radians(15.0);
+        let close = |a: f64, b: f64| {
+            let d = a - b;
+            d.sin().atan2(d.cos()).abs() < 1e-9
+        };
+        let (iso_yaw, iso_pitch) = StandardView::Iso.angles();
+        for (yaw, pitch) in [(iso_yaw, iso_pitch), (0.3, 0.61), (-2.0, -0.9), (3.0, 1.2), (0.0, std::f64::consts::FRAC_PI_2)] {
+            let cam = Camera { yaw, pitch, distance: 100.0, ..Default::default() };
+            for (action, dyaw, dpitch) in [("left", step, 0.0), ("right", -step, 0.0), ("up", 0.0, step), ("down", 0.0, -step)] {
+                // Up from a view this steep goes over the top; that turn is not what this test is about.
+                if action == "up" && pitch + step > std::f64::consts::FRAC_PI_2 {
+                    continue;
+                }
+                let result = s.execute("view.navigate", &json!({"camera": cam, "action": action, "degrees": 15})).unwrap();
+                let to: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
+                assert!(close(to.yaw, yaw + dyaw), "{action} from ({yaw}, {pitch}): yaw {} wanted {}", to.yaw, yaw + dyaw);
+                assert!((to.pitch - (pitch + dpitch)).abs() < 1e-6, "{action} from ({yaw}, {pitch}): pitch {} wanted {}", to.pitch, pitch + dpitch);
+                assert_eq!((to.target, to.distance, to.roll), (cam.target, cam.distance, 0.0));
+            }
         }
     }
 

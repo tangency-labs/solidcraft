@@ -1,6 +1,6 @@
 //! Prepared transactions preserve live state until accepted and reject stale sources.
 use crate::Session;
-use serde_json::json;
+use solidcraft_derive::json;
 use std::sync::Arc;
 
 fn commands() -> Vec<(String, serde_json::Value)> {

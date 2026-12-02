@@ -131,6 +131,28 @@ fn two_points_show_their_distance() {
     assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 1400f64.sqrt(), 1))), "{rows:?}");
 }
 
+/// A vertex and a tilted construction plane show the distance square to the plane, in either pick
+/// order; they used to show nothing, as planes were left out of quick measurement. A vertex and a
+/// flat face show theirs too.
+#[test]
+fn a_point_and_a_plane_show_the_distance_to_the_plane() {
+    let mut h = block();
+    h.app.run("construct.plane.at_angle", json!({"base": "XY", "axis": "Y", "angle": "45 deg", "name": "Tilted"})).unwrap();
+    h.frames(2);
+    // (0, 20, 30) lies 30 · cos 45° from a plane through the Y axis tilted 45° either way.
+    let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 20.0, 30.0) };
+    let plane = Sel::Plane { name: "Tilted".into() };
+    let distance = row("Distance", crate::prefs::show_mm(&h.app, 30.0 * std::f64::consts::FRAC_1_SQRT_2, 1));
+    for selection in [vec![vertex.clone(), plane.clone()], vec![plane, vertex]] {
+        h.app.session.selection = selection;
+        let rows = readout(&mut h);
+        assert!(rows.contains(&distance), "{rows:?}");
+    }
+    h.app.session.selection = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 0.0, 0.0) }, face_at_height(&h, 30.0)];
+    let rows = readout(&mut h);
+    assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
+}
+
 /// A circle and a line: the distance from the line to the circle's centre is named so.
 #[test]
 fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {

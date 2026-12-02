@@ -1,0 +1,517 @@
+//! The holes of the final bodies (`inspect.holes`, #23889): where each hole is, which way it
+//! runs, how wide and deep it is, whether it goes through, and the counterbore, countersink,
+//! thread and feature it comes with, ready for a hole table.
+//!
+//! The holes are read from the exact faces of the bodies as they are now, after mirrors,
+//! patterns and moves, whatever made them (a hole feature, a cut, a combine). Each body's round
+//! bores come from the kernel through [`solidcraft_kernel::hole_stacks`] (the same reading that
+//! finds the holes lining up through touching parts), one body at a time; here the bores that
+//! share an axis and meet end to end (a counterbore and the hole under it) are one hole, an end
+//! is open or closed by classifying points along the axis just past it (material within a
+//! radius or so means a floor, flat, rounded or pointed; a drill point's cone closes it too), a
+//! countersink is a coaxial cone found on the body's faces, and the host face's normal is the
+//! plane face the hole starts on. Dot products, offsets from a line, cone radii and the angle
+//! between directions come from the kernel ([`solidcraft_kernel::affine`] and the measure
+//! helpers `angle_between_deg`, `distance_to_line`, `cone_radius`); what stays here is
+//! choosing which faces and bores to compare, and bucketing. Nothing here meshes a body.
+//! The wall's face name traces the hole to its feature, whose thread it reports.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+use solidcore_record::Vec3;
+use solidcraft_doc::persistent_name::FaceName;
+use solidcraft_doc::{Document, FeatureKind, ModelBody};
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::hole_stacks::Options;
+use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
+
+use super::CommandSpec;
+use crate::params::{bad, num, str_};
+use crate::schema::holes::{
+    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleGroup, HoleThread, Holes, HolesParams, MAX_ANGLE_TOLERANCE_DEG, SourceFeature,
+    Unchecked,
+};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{Result, Session};
+
+const CONTRACT: TypedContract<HolesParams> = TypedContract::new();
+
+/// Most bodies one call looks at.
+const MAX_BODIES: usize = 20_000;
+/// Most bores one body is read for.
+const MAX_BORES: usize = 50_000;
+/// Two axes are parallel when their unit vectors' dot is this close to one either way round.
+const PARALLEL: f64 = 1.0 - 1e-7;
+/// Two bores share an axis when one's entry is this near the other's line, in mm, and meet end to
+/// end when their runs are this near, in mm.
+const COAXIAL_MM: f64 = 1e-3;
+/// How near a probe point must lie to a face to be on it, in mm.
+const ON_FACE_MM: f64 = 1e-4;
+/// The width of the cells bores are bucketed in to find those that share an axis, in mm.
+const CELL_MM: f64 = 1.0;
+/// A diameter is wider than another by more than this share of it, and a hole's widest part is a
+/// counterbore.
+const WIDER: f64 = 1e-3;
+
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspect Holes", crate::checked!("inspect.holes", holes))
+    .icon("measure")
+    .noundo()
+    .read_only()
+    .contract(&CONTRACT)
+    .output(output_schema_for::<Holes>)
+    .params(
+        "body?: name (default every solid body); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
+         → holes: [{body, center (the entry point), axis (unit, into the material), diameter, depth (from the entry, counterbore and countersink included, a drill point's cone not), through, \
+         thread?: {designation, hand, class?, modeled} (from the hole feature), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
+         source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
+         groups: [{diameter, depth, through, thread?, counterbore?, countersink?, quantity, holes: [indices into holes]}] (identical specifications, for a hole table); \
+         angle_tolerance_deg; unchecked: [{body, reason}] (mesh bodies). Read from the exact faces of the final bodies (after mirrors, patterns and moves), whatever made the holes; nothing is changed",
+    )];
+
+/// One round bore of a body, as the kernel reads it: its entry, axis (oriented the kernel's way,
+/// not necessarily into the material), diameter and the run of its wall along the axis.
+struct Bore {
+    at: Vec3,
+    axis: Vec3,
+    d: f64,
+    depth: f64,
+}
+
+/// A coaxial-capable cone face of a body.
+struct ConeFace {
+    face: usize,
+    apex: Vec3,
+    axis: Vec3,
+    half: f64,
+}
+
+/// A plane face of a body, with its outward normal.
+struct PlaneFace {
+    face: usize,
+    normal: Vec3,
+    point: Vec3,
+}
+
+/// The cone and plane faces of a body, read once for all its holes.
+struct BodyFaces {
+    cones: Vec<ConeFace>,
+    planes: Vec<PlaneFace>,
+}
+
+impl BodyFaces {
+    fn of(body: &Body) -> Self {
+        let mut out = BodyFaces { cones: Vec::new(), planes: Vec::new() };
+        for face in 0..body.face_count() {
+            match solidcraft_kernel::face_surface(body, face) {
+                Some(FaceSurface::Cone { apex, axis, half_angle }) => out.cones.push(ConeFace { face, apex, axis: axis.vec(), half: half_angle }),
+                Some(FaceSurface::Plane { normal, point }) => out.planes.push(PlaneFace { face, normal: normal.vec(), point }),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// A hole with the key its group is told by.
+struct Found {
+    hole: Hole,
+    key: String,
+}
+
+fn arr(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// How far from `origin`, along the unit `dir`, the foot of `p` lies: the kernel's dot product.
+fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+    affine::distance_along(arr(origin), arr(dir), arr(p))
+}
+
+/// The cosine of the angle between unit directions `a` and `b`.
+fn cosine(a: Vec3, b: Vec3) -> f64 {
+    along(Vec3::ZERO, b, a)
+}
+
+/// How far `p` lies from the line through `origin` along the unit `dir`.
+fn off_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+    solidcraft_kernel::distance_to_line(arr(origin), arr(dir), arr(p))
+}
+
+/// Millimetres to a nanometre, with no negative zero: readable output, far finer than any fit.
+fn round(x: f64) -> f64 {
+    (x * 1e6).round() / 1e6 + 0.0
+}
+
+fn round3(v: Vec3) -> [f64; 3] {
+    [round(v.x), round(v.y), round(v.z)]
+}
+
+/// A length to a micrometre as a whole number: the grain two holes' specifications compare at.
+fn micrometres(x: f64) -> i64 {
+    (x * 1e3).round() as i64
+}
+
+fn component(v: Vec3, k: usize) -> f64 {
+    match k {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+fn holes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.holes";
+    let tolerance = match p.get("angle_tolerance_deg") {
+        None | Some(Value::Null) => DEFAULT_ANGLE_TOLERANCE_DEG,
+        Some(_) => num(p, "angle_tolerance_deg")
+            .filter(|x| (0.0..=MAX_ANGLE_TOLERANCE_DEG).contains(x))
+            .ok_or_else(|| bad(cmd, format!("`angle_tolerance_deg` must be a number of degrees from 0 to {MAX_ANGLE_TOLERANCE_DEG}")))?,
+    };
+    let only = match p.get("body") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?),
+    };
+    let st = s.world_state()?;
+    if let Some(name) = only
+        && st.body(name).is_none()
+    {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    if st.bodies.len() > MAX_BODIES && only.is_none() {
+        return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `body`)")));
+    }
+    let mut found = Vec::new();
+    let mut unchecked = Vec::new();
+    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+        if b.body.is_mesh() {
+            unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
+            continue;
+        }
+        match body_holes(&s.doc, b, tolerance) {
+            Ok(v) => found.extend(v),
+            Err(reason) => unchecked.push(Unchecked { body: b.name.clone(), reason }),
+        }
+    }
+    let mut holes: Vec<Hole> = Vec::new();
+    let mut groups: Vec<HoleGroup> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for f in found {
+        let i = holes.len();
+        match at.get(&f.key).and_then(|g| groups.get_mut(*g)) {
+            Some(g) => {
+                g.quantity += 1;
+                g.holes.push(i);
+            }
+            None => {
+                at.insert(f.key.clone(), groups.len());
+                groups.push(HoleGroup {
+                    diameter: f.hole.diameter,
+                    depth: f.hole.depth,
+                    through: f.hole.through,
+                    thread: f.hole.thread.as_ref().map(|t| t.designation.clone()),
+                    counterbore: f.hole.counterbore.clone(),
+                    countersink: f.hole.countersink.clone(),
+                    quantity: 1,
+                    holes: vec![i],
+                });
+            }
+        }
+        holes.push(f.hole);
+    }
+    serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked }).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// The holes of one body, in coordinate order; the reason when the kernel can't read it.
+fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Result<Vec<Found>, String> {
+    let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
+    let read = solidcraft_kernel::hole_stacks(&[b.body.record()], &options).map_err(|e| e.to_string())?;
+    // One body makes no stack: every bore is a lone one.
+    let bores: Vec<Bore> = read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth }).collect();
+    if bores.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bores.len() > MAX_BORES {
+        return Err(format!("more than {MAX_BORES} bores"));
+    }
+    let faces = BodyFaces::of(&b.body);
+    let mut names = None;
+    let mut found: Vec<Found> =
+        coaxial_groups(&bores).iter().filter_map(|members| one_hole(doc, b, &faces, &bores, members, tolerance, &mut names)).collect();
+    found.sort_by(|a, c| {
+        let (p, q) = (a.hole.center, c.hole.center);
+        p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
+    });
+    Ok(found)
+}
+
+/// The cell of bore `b`'s line in the plane square to axis `k`, where it crosses: lines that
+/// share an axis land in one cell or a neighbour of it.
+fn cell(b: &Bore, k: usize) -> (usize, i64, i64) {
+    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+    let scale = component(b.at, k) / component(b.axis, k);
+    let foot = |m: usize| component(b.at, m) - component(b.axis, m) * scale;
+    (k, (foot(i) / CELL_MM).floor() as i64, (foot(j) / CELL_MM).floor() as i64)
+}
+
+/// The run of bore `b` along `a`'s axis, from `a`'s entry, low to high.
+fn run_on(a: &Bore, b: &Bore) -> [f64; 2] {
+    let start = along(a.at, a.axis, b.at);
+    if cosine(a.axis, b.axis) >= 0.0 { [start, start + b.depth] } else { [start - b.depth, start] }
+}
+
+/// Whether two bores share an axis and meet end to end (or overlap): a counterbore and its hole.
+fn joined(a: &Bore, b: &Bore) -> bool {
+    if cosine(a.axis, b.axis).abs() < PARALLEL || off_line(a.at, a.axis, b.at) > COAXIAL_MM {
+        return false;
+    }
+    let [lo, hi] = run_on(a, b);
+    lo <= a.depth + COAXIAL_MM && hi >= -COAXIAL_MM
+}
+
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while let Some(&up) = parent.get(i) {
+        if up == i {
+            break;
+        }
+        let grand = parent.get(up).copied().unwrap_or(up);
+        if let Some(slot) = parent.get_mut(i) {
+            *slot = grand;
+        }
+        i = grand;
+    }
+    i
+}
+
+/// The bores that make one hole each: those on one axis that meet end to end, by index.
+fn coaxial_groups(bores: &[Bore]) -> Vec<Vec<usize>> {
+    let mut parent: Vec<usize> = (0..bores.len()).collect();
+    let mut cells: HashMap<(usize, i64, i64), Vec<usize>> = HashMap::new();
+    for (i, b) in bores.iter().enumerate() {
+        let k = (0..3).max_by(|x, y| component(b.axis, *x).abs().total_cmp(&component(b.axis, *y).abs())).unwrap_or(2);
+        cells.entry(cell(b, k)).or_default().push(i);
+    }
+    for (i, a) in bores.iter().enumerate() {
+        // Every axis the line could have been bucketed by (a tilt near 45° may have gone either way).
+        for k in (0..3).filter(|k| component(a.axis, *k).abs() > 0.05) {
+            let (_, ci, cj) = cell(a, k);
+            for (di, dj) in (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (di, dj))) {
+                for &j in cells.get(&(k, ci + di, cj + dj)).into_iter().flatten() {
+                    let Some(b) = bores.get(j).filter(|_| j > i) else { continue };
+                    if joined(a, b) {
+                        let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                        if let Some(slot) = parent.get_mut(rj.max(ri)) {
+                            *slot = ri.min(rj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut of_root: HashMap<usize, usize> = HashMap::new();
+    for i in 0..bores.len() {
+        let root = find(&mut parent, i);
+        match of_root.get(&root).and_then(|g| groups.get_mut(*g)) {
+            Some(members) => members.push(i),
+            None => {
+                of_root.insert(root, groups.len());
+                groups.push(vec![i]);
+            }
+        }
+    }
+    groups
+}
+
+/// A bore's run along the hole's axis.
+struct Segment {
+    lo: f64,
+    hi: f64,
+    d: f64,
+    bore: usize,
+}
+
+/// The hole the bores `members` make, `None` for a closed void (both ends closed).
+fn one_hole(
+    doc: &Document,
+    b: &ModelBody,
+    faces: &BodyFaces,
+    bores: &[Bore],
+    members: &[usize],
+    tolerance: f64,
+    names: &mut Option<Arc<Vec<String>>>,
+) -> Option<Found> {
+    let first = bores.get(*members.first()?)?;
+    let axis = first.axis;
+    let segments: Vec<Segment> = members
+        .iter()
+        .filter_map(|&m| {
+            let bore = bores.get(m)?;
+            let [lo, hi] = run_on(first, bore);
+            Some(Segment { lo, hi, d: bore.d, bore: m })
+        })
+        .collect();
+    let lo = segments.iter().map(|s| s.lo).fold(f64::INFINITY, f64::min);
+    let hi = segments.iter().map(|s| s.hi).fold(f64::NEG_INFINITY, f64::max);
+    let narrowest = segments.iter().min_by(|a, c| a.d.total_cmp(&c.d))?;
+    let dmin = narrowest.d;
+    let radius_at = |end: f64, low_end: bool| {
+        segments.iter().filter(|s| ((if low_end { s.lo } else { s.hi }) - end).abs() <= COAXIAL_MM).map(|s| s.d * 0.5).fold(0.0, f64::max)
+    };
+    let (r_lo, r_hi) = (radius_at(lo, true), radius_at(hi, false));
+    let (end_lo, end_hi) = (first.at + axis * lo, first.at + axis * hi);
+    let closed_lo = closed(b, faces, end_lo, -axis, r_lo);
+    let closed_hi = closed(b, faces, end_hi, axis, r_hi);
+    if closed_lo && closed_hi {
+        return None;
+    }
+    let through = !closed_lo && !closed_hi;
+    // The way in: the open end of a blind hole; of a through one, the end with the counterbore or
+    // countersink, the first end otherwise.
+    let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r).is_some();
+    let from_hi = if through { dressed(end_hi, -axis, r_hi) && !dressed(end_lo, axis, r_lo) } else { closed_lo };
+    let (entry, into, entry_r) = if from_hi { (end_hi, -axis, r_hi) } else { (end_lo, axis, r_lo) };
+    let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
+    let counterbore = segments
+        .iter()
+        .filter(|s| s.d > dmin * (1.0 + WIDER) + 1e-6 && run(s)[0].abs() <= COAXIAL_MM)
+        .max_by(|a, c| a.d.total_cmp(&c.d))
+        .map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
+    let countersink =
+        countersink_at(b, faces, entry, into, entry_r).map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
+    // The face the hole starts on reaches out to the widest part at the entry.
+    let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
+        .into_iter()
+        .fold(0.0, f64::max);
+    let deviation = host_deviation(b, faces, entry, into, widest);
+    let (source_feature, thread) = match source_of(doc, b, bores.get(narrowest.bore)?, names) {
+        Some((f, t)) => (Some(f), t),
+        None => (None, None),
+    };
+    let hole = Hole {
+        body: b.name.clone(),
+        center: round3(entry),
+        axis: round3(into),
+        diameter: round(dmin),
+        depth: round(hi - lo),
+        through,
+        thread,
+        counterbore,
+        countersink,
+        source_feature,
+        normal_deviation_deg: deviation.map(|d| (d * 1e4).round() / 1e4 + 0.0),
+        off_normal: deviation.is_some_and(|d| d > tolerance),
+    };
+    let key = format!(
+        "{}|{}|{}|{:?}|{:?}|{:?}",
+        micrometres(hole.diameter),
+        micrometres(hole.depth),
+        hole.through,
+        hole.thread.as_ref().map(|t| (&t.designation, &t.hand, &t.class)),
+        hole.counterbore.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.depth))),
+        hole.countersink.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.angle_deg))),
+    );
+    Some(Found { hole, key })
+}
+
+/// Whether the end of a hole at `end` (`out` the way out of the material, `radius` the wall's
+/// there) is closed: a drill point (a cone on the axis that narrows away from the end and is as
+/// wide as the wall at it), or material just past the end, on the axis (a flat floor) or near
+/// the wall (a rounded or chamfered floor, which meets the wall's end tangentially). Only a few
+/// per cent of a radius past the end is looked at, so another wall in line beyond a gap (a
+/// fin, a clevis) never closes a hole; an open end costs two classifications.
+fn closed(b: &ModelBody, faces: &BodyFaces, end: Vec3, out: Vec3, radius: f64) -> bool {
+    let drill_point = faces.cones.iter().any(|c| {
+        let apex_out = along(end, out, c.apex);
+        cosine(c.axis, out).abs() >= PARALLEL
+            && off_line(end, out, c.apex) <= COAXIAL_MM
+            && apex_out > 0.0
+            && (solidcraft_kernel::cone_radius(apex_out, c.half) - radius).abs() <= 0.02 * radius + 1e-6
+    });
+    if drill_point {
+        return true;
+    }
+    let step = (radius * 0.05).clamp(1e-3, 0.5);
+    let past = end + out * step;
+    let inside = |p: Vec3| matches!(b.body.classify_point(p), Ok(PointClass::Inside));
+    inside(past) || inside(past + out.any_perp() * (radius * 0.98))
+}
+
+/// The countersink or chamfer a hole entered at `entry` (going `into` the material, `radius` the
+/// wall's) opens out of, as its diameter at the entry and its included angle in degrees. It is a
+/// cone on the hole's axis whose apex lies in the material and which is wider than the wall at the
+/// entry; the face is confirmed by a point on the cone's surface half way down it.
+fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<(f64, f64)> {
+    for c in &faces.cones {
+        if cosine(c.axis, into).abs() < PARALLEL || off_line(entry, into, c.apex) > COAXIAL_MM {
+            continue;
+        }
+        let apex_in = along(entry, into, c.apex);
+        let slope = c.half.tan();
+        if apex_in <= 0.0 || !(slope > 1e-6) {
+            continue;
+        }
+        let wide = solidcraft_kernel::cone_radius(apex_in, c.half);
+        if wide <= radius * (1.0 + WIDER) {
+            continue;
+        }
+        let length = (wide - radius) / slope;
+        let probe = entry + into * (length * 0.5) + into.any_perp() * ((wide + radius) * 0.5);
+        if b.body.face_and_dist_at(probe, ON_FACE_MM).is_some_and(|(_, face)| face == c.face) {
+            return Some((wide * 2.0, c.half.to_degrees() * 2.0));
+        }
+    }
+    None
+}
+
+/// The angle in degrees between a hole entered at `entry` going `into` the material and the
+/// inward normal of the plane face it starts on: among the plane faces that face the hole and
+/// lie within its radius of the entry, the nearest. `None` when there is none (a curved face).
+fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
+    let reach = radius * 1.001 + 1e-6;
+    let exact = |p: &PlaneFace| {
+        solidcraft_kernel::point_closest(entry, &b.body, Members::Faces(&[p.face])).ok().flatten().map_or(f64::INFINITY, |d| d.distance)
+    };
+    // The face must be the hole's own: its plane within the radius, and the face itself (trimmed)
+    // not far from the entry, so a plane that merely passes by does not count.
+    let (face, _) = faces
+        .planes
+        .iter()
+        .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
+        .map(|p| (p, exact(p)))
+        .filter(|(_, d)| *d <= reach * 2.0)
+        .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
+    let inward = -face.normal;
+    Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
+}
+
+/// The feature the narrowest bore's wall traces to by its face name, and its thread when that is
+/// a hole feature that taps it.
+fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, names: &mut Option<Arc<Vec<String>>>) -> Option<(SourceFeature, Option<HoleThread>)> {
+    let probe = bore.at + bore.axis * (bore.depth * 0.5) + bore.axis.any_perp() * (bore.d * 0.5);
+    let (_, face) = b.body.face_and_dist_at(probe, ON_FACE_MM)?;
+    let names = names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
+    let name = FaceName::parse(names.get(face)?).ok()?;
+    let id = name.made_by().or_else(|| name.feature())?.0;
+    let feature = doc.feature(id)?;
+    let thread = match &feature.kind {
+        FeatureKind::Hole { thread: Some(designation), hand, thread_class, modeled, .. } => Some(HoleThread {
+            designation: designation.clone(),
+            hand: match hand {
+                solidcraft_doc::thread_forms::ThreadHand::Right => "right",
+                solidcraft_doc::thread_forms::ThreadHand::Left => "left",
+                solidcraft_doc::thread_forms::ThreadHand::Both => "both",
+            }
+            .into(),
+            class: thread_class.clone(),
+            modeled: *modeled,
+        }),
+        _ => None,
+    };
+    Some((SourceFeature { id, name: feature.name.clone() }, thread))
+}
+
+#[cfg(test)]
+#[path = "holes_tests.rs"]
+mod tests;

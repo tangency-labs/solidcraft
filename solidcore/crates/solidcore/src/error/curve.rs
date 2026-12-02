@@ -102,6 +102,8 @@ pub enum CurveFailure {
         /// The break.
         at: f64,
     },
+    /// A point on a composite offset input curve exceeds the model coordinate ceiling. [`ErrorKind::InvalidInput`].
+    OffsetCurveOutsideModel,
     /// The span given to the span measure has `points` control points, fewer than the
     /// two its base line needs. [`ErrorKind::InvalidInput`].
     ControlPolygonTooShort {
@@ -787,7 +789,9 @@ impl CurveFailure {
             | Self::PolarConversionNotSetUp
             | Self::SolutionWithoutCurve { .. }
             | Self::TargetDistanceMissing => SM_ERR_NULL_POINTER,
-            Self::ZeroDirection(_) | Self::AuxiliaryAlongProjection => SM_ERR_INVALID_INPUT,
+            Self::ZeroDirection(_)
+            | Self::AuxiliaryAlongProjection
+            | Self::OffsetCurveOutsideModel => SM_ERR_INVALID_INPUT,
         }
     }
 
@@ -823,6 +827,7 @@ impl CurveFailure {
             | Self::CacheTypeNotCurve
             | Self::ContinuityUndefined { .. }
             | Self::ControlPolygonTooShort { .. }
+            | Self::OffsetCurveOutsideModel
             | Self::CurveNodeWithoutChild
             | Self::CurveNodeWithoutData
             | Self::IntervalOutsideBase
@@ -974,7 +979,8 @@ impl CurveFailure {
             Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
             | Self::LengthNotEnclosed { .. }
-            | Self::PieceOutsideSpan { .. } => false,
+            | Self::PieceOutsideSpan { .. }
+            | Self::OffsetCurveOutsideModel => false,
         }
     }
 }
@@ -982,6 +988,7 @@ impl CurveFailure {
 impl core::fmt::Display for CurveFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
+            Self::OffsetCurveOutsideModel => f.write_str("offset input curve coordinate above 1e150"),
             Self::LengthBelowFloor {
                 asked,
                 floor,

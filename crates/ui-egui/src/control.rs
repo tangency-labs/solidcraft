@@ -2109,9 +2109,14 @@ pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &
     }
 }
 
-/// Execute an admitted per-tab agent chat control request directly against a background `DocSlot`,
+/// Execute an admitted agent chat control request directly against a background `DocSlot`,
 /// never switching tabs or touching the foreground tab's session, camera, viewport, or undo stack.
-pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &mut BackgroundContext<'_>, req: &ControlRequest) -> Value {
+pub(crate) fn handle_background_slot(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    req: &ControlRequest,
+) -> Value {
     if chat_turn_cancelled(req.chat_turn.as_deref()) {
         return cancelled_chat_response();
     }
@@ -2119,13 +2124,14 @@ pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
+    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(agent_chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     });
-    agent_chat.clear_model_changes();
+    chat.clear_model_changes();
     session.set_background_checks(background);
     reply
 }

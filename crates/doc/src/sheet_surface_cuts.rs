@@ -389,7 +389,7 @@ fn lying(
         }
         if !(near && far) {
             return Err(format!(
-                "leaves walls that are not square to the sheet and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
+                "{NOT_SQUARE} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
             ));
         }
         if stray {
@@ -1387,6 +1387,26 @@ pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
 /// the sheet (see the module docs): the sheet's index, the sheet, and its body built again.
 /// Features that are sheet metal build their sheets themselves, and moves leave a sheet as it is.
 /// Checking each step (`weigh`), each body built again is weighed against the body cut.
+/// How a refusal of walls a cut leaves not square to the sheet begins: walls that lean into the
+/// fibers or don't run through the sheet from face to face. [`absorb`] words it for a fillet or a
+/// chamfer, which leaves such walls only on an edge of the sheet's outline across the thickness.
+pub(crate) const NOT_SQUARE: &str = "leaves walls that are not square to the sheet";
+
+/// Why fillet or chamfer `f` can't be kept on sheet `body`, when what it cut leaves walls not
+/// square to the sheet (#19688): it rounds or chamfers an edge of the sheet's outline across the
+/// thickness, which a sheet has no place for yet; a round through the thickness it does keep.
+fn outline_edge(body: &str, f: &Feature) -> Option<String> {
+    let did = match f.kind {
+        FeatureKind::Fillet { .. } => "rounds",
+        FeatureKind::Chamfer { .. } => "chamfers",
+        _ => return None,
+    };
+    Some(format!(
+        "`{body}`: {} {did} an edge of the sheet's outline across the thickness: a rounded or chamfered outline edge can't be kept in sheet metal yet, so round the corner through the thickness instead",
+        f.name
+    ))
+}
+
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
@@ -1403,7 +1423,8 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 | FeatureKind::Rest { .. }
                 | FeatureKind::BodyTransfer { .. }
                 | FeatureKind::SplitFace { .. }
-                | FeatureKind::Thread { modeled: false, .. }
+                // (a cosmetic thread only marks faces, unless it chamfers its ends)
+                | FeatureKind::Thread { modeled: false, tip: crate::thread_forms::ThreadTip::None, .. }
         )
     {
         return Ok(Vec::new());
@@ -1431,7 +1452,10 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         }
         match cut(&sk, &was, &now, weigh, drawn) {
             Ok((cut, built)) => out.push((i, Absorbed::Read(Box::new(cut), built))),
-            Err(e) => out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {e}", sk.body, f.name)))),
+            Err(e) => {
+                let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
+                out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));
+            }
         }
     }
     Ok(out)
@@ -1747,7 +1771,7 @@ fn onto_panels(
     let strict = walls.is_some();
     let dev = sk.develop().map_err(|e| e.to_string())?;
     let frames = frames(sk, &dev).map_err(|e| e.to_string())?;
-    let (qa, qb) = (Query::new(was.record()), Query::new(now.record()));
+    let (qa, qb) = (Query::of(was), Query::of(now));
     let t = sk.sheet.thickness;
     let tol = tolerance(was);
     let sag = (was.size() * 1e-4).max(1e-4);
@@ -1981,7 +2005,7 @@ fn onto_panels(
             return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
         } else {
             return Err(format!(
-                "leaves walls that are not square to the sheet on {}: not supported yet (a rounded or chamfered face edge, a drill point, a hole at a slant)",
+                "{NOT_SQUARE} on {}: not supported yet (a rounded or chamfered face edge, a drill point, a hole at a slant)",
                 panel.name
             ));
         };
@@ -2161,21 +2185,39 @@ fn held(
     let taken = gone.iter().find(|(i, _)| *i == p).map(|(_, g)| g);
     let (Some(taken), Some(at)) = (taken, dev.placements.get(p).copied().flatten()) else { return Ok(true) };
     let own: Vec<Region2> = pieces.iter().filter(|(piece, _)| *piece == Piece::Panel(p)).map(|(_, r)| r.clone()).collect();
-    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).collect();
-    let kept = planar_regions_boolean(&own, &taken, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
     let Some(d) = (b - a).normalized() else { return Ok(false) };
     // The panel's side of its tangent line: away from the zone's other line. What lies past the
     // line, beyond the zone's end, is no hold of the bend's.
     let across = Vec2::new(-d.y, d.x);
     let outward = if (c - a).dot(across) > 0.0 { across * -1.0 } else { across };
-    // Far enough that the region below holds all of the panel's pieces on that side.
-    let bounds = std::iter::once(zr).chain(&kept).map(|r| loop_box(&r.outer)).reduce(|x, y| x.union(&y));
+    // The zone lies on the line's other side, so the panel can share only a stretch of the line
+    // with it: what the panel keeps within a strip along the line, as wide as the zone (a
+    // millimetre at least), shares all the line it does. Long enough that the strip runs past
+    // all of the panel's pieces and the zone's along the line.
+    let bounds = std::iter::once(zr).chain(&own).map(|r| loop_box(&r.outer)).reduce(|x, y| x.union(&y));
     let reach = bounds.map_or(0.0, |x| x.size().len()) + (b - a).len() + (c - a).len() + 1.0;
-    let side = Region2 {
-        outer: Loop2::polygon(&[a - d * reach, b + d * reach, b + d * reach + outward * reach, a - d * reach + outward * reach]).ccw(),
+    let width = (c - a).dot(across).abs().max(1.0);
+    let strip = Region2 {
+        outer: Loop2::polygon(&[a - d * reach, b + d * reach, b + d * reach + outward * width, a - d * reach + outward * width]).ccw(),
         holes: Vec::new(),
     };
-    let kept = planar_regions_boolean(&kept, std::slice::from_ref(&side), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+    // A loop whose box (which holds it, see [`loop_box`]) lies clear of the strip's changes
+    // nothing of what is kept in the strip: left out of the booleans, the panel's holes and what
+    // was taken from it far from the line no longer cost them their time (a pattern of hundreds
+    // of cuts in a panel).
+    let window = loop_box(&strip.outer).inflated(tol * 100.0);
+    let reaches = |l: &Loop2| loop_box(l).meets(&window);
+    let own: Vec<Region2> = own
+        .into_iter()
+        .filter(|r| reaches(&r.outer))
+        .map(|mut r| {
+            r.holes.retain(|h| reaches(h));
+            r
+        })
+        .collect();
+    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).filter(|r| reaches(&r.outer)).collect();
+    let kept = planar_regions_boolean(&own, &taken, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
+    let kept = planar_regions_boolean(&kept, std::slice::from_ref(&strip), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
     if kept.is_empty() {
         return Ok(false);
     }

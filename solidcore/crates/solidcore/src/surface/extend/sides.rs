@@ -269,10 +269,28 @@ impl Surface {
                 current = Some(t.surface);
             }
         }
-        for ((&source_side, done), at) in BoxSide::ALL.iter().zip(sides.iter_mut()).zip(0..) {
+        // A procedural blend's spine extension requires its whole section `t in [0, 1]`,
+        // while extending across the section works after the spine has grown. Extend spine
+        // sides before section sides even when the definition map is swapped (`s` along `v`).
+        let side_order = match own.kind() {
+            SurfaceKind::ProceduralBlend(pb) if pb.definition_map().2 => [2usize, 3, 0, 1],
+            _ => [0, 1, 2, 3],
+        };
+        for at in side_order {
+            let Some(&source_side) = BoxSide::ALL.get(at) else {
+                continue;
+            };
             if !asked.contains(&source_side) || turned.get(at) == Some(&true) {
                 continue;
             }
+            let done = sides.get_mut(at).ok_or_else(|| {
+                SolidError::surface(
+                    OP,
+                    SurfaceFailure::Defect {
+                        why: "a side of the source's box has no result slot",
+                    },
+                )
+            })?;
             let side = *on.get(at).ok_or_else(|| {
                 SolidError::surface(
                     OP,

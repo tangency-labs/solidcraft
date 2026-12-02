@@ -2,7 +2,8 @@ use solidcraft_geom::{MeshGeom, Vec3Geom};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -136,6 +137,25 @@ fn a_mirror_meets_its_body_when_the_copy_touches_or_overlaps_it() {
     assert_eq!(slanted(25.0), Some(false), "slanted, apart");
     assert_eq!(s.mirror_meets(&json!({"features": ["Box1"], "plane": "YZ"})).unwrap(), None, "a Mirror of features");
     assert_eq!(s.model.state().bodies.len(), 1, "nothing is made");
+}
+
+/// The read-only Mirror operation choice must understand the same exact face
+/// picks as the command itself, without committing an attachment or adding a copy.
+#[test]
+fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30,0,0], "body_name": "Other"}));
+    let before = s.doc.to_json();
+    for fixed in [false, true] {
+        let on_face = json!({"bodies":["Block"],"plane":{"face":[10,5,5],"fixed":fixed}});
+        assert_eq!(s.mirror_meets(&on_face).unwrap(), Some(true));
+        let apart = json!({"bodies":["Block"],"plane":{"face":[30,5,5],"fixed":fixed}});
+        assert_eq!(s.mirror_meets(&apart).unwrap(), Some(false));
+    }
+    assert!(s.mirror_meets(&json!({"bodies":["Block"],"plane":{"face":[100,100,100]}})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.model.state().bodies.len(), 2);
 }
 
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
@@ -1566,14 +1586,28 @@ fn path_pattern_start_point_measures_the_copies_from_the_original() {
     let on_path = [on_circle(20.0, 90.0), on_circle(20.0, 135.0)];
     assert_centres(&pattern(json!({"start": "5 * pi"})), &on_path, "start as a distance");
     assert_centres(&pattern(json!({"start_fraction": 0.25})), &on_path, "start as a fraction");
-    // Without a start point the copies are measured from the path's start, (20, 0): the first
-    // moves by path(5π) − path(0) = (20 cos 45° − 20, 20 sin 45°), off the circle.
+    // No start point: the ball sits on the half circle at 45° (5π mm along it), so the copies
+    // are measured from there and stay on the circle (#22097).
     let ball = on_circle(20.0, 45.0);
     let moved = |deg: f64| {
         let (a, b) = (on_circle(20.0, deg), on_circle(20.0, 0.0));
         [ball[0] + a[0] - b[0], ball[1] + a[1] - b[1], 0.0]
     };
-    assert_centres(&pattern(json!({})), &[moved(45.0), moved(90.0)], "no start point");
+    assert_centres(&pattern(json!({})), &on_path, "no start point");
+    // A pattern saved before `from_seed` is still measured from the path's start, so those
+    // copies leave the circle.
+    let mut saved = ball_on_half_circle(0.0);
+    run(&mut saved, "solid.pattern.path", json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "spacing": "5 * pi"}));
+    let mut doc = (*saved.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed, .. }, .. } = &mut f.kind {
+            assert!(*from_seed, "a pattern made now measures from the bodies");
+            *from_seed = false;
+        }
+    }
+    saved.doc = std::sync::Arc::new(doc);
+    saved.refresh();
+    assert_centres(&copy_centres(&mut saved, "Ball"), &[moved(45.0), moved(90.0)], "saved before from_seed");
     // Flipped, the path runs from (−20, 0): three quarters of it from there is the 45° point
     // again, and the copies go on toward (20, 0).
     let flipped = pattern(json!({"start_fraction": 0.75, "flip": true, "count": 2}));
@@ -1630,6 +1664,67 @@ fn path_pattern_start_point_measures_the_copies_from_the_original() {
         ],
         "backwards",
     );
+}
+
+/// #22097: copies follow a closed path from where the body sits, and continue round past the
+/// end. A 6 × 2 × 2 bar centred at (40, 0, 1) on a 90 mm square (360 mm round) is copied four
+/// times 100 mm apart, with Path direction. The stations are 140, 240, 340 and 440 mm: 440 is
+/// 80 mm along, past the end and back onto the first side. Each copy lies along that side. On
+/// an open path the copies carry on straight past the end instead.
+#[test]
+fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 2, "height": 2, "corner": [37, -1, 0], "body_name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Loop"}));
+    for (id, a, b) in [("l1", [0, 0], [90, 0]), ("l2", [90, 0], [90, 90]), ("l3", [90, 90], [0, 90]), ("l4", [0, 90], [0, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "connect": false, "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"bodies": ["Bar"], "path_sketch": "Loop", "path": ["l1", "l2", "l3", "l4"], "count": 5, "spacing": 100, "orientation": "path"}),
+    );
+    let centre = |b: &[[f64; 3]; 2]| [0, 1, 2].map(|i| (b[0][i] + b[1][i]) / 2.0);
+    let boxes = body_boxes(&mut s);
+    let bars: Vec<_> = boxes.iter().filter(|b| centre(b)[2] < 5.0).collect();
+    assert_eq!(bars.len(), 5, "{boxes:?}");
+    let long = |b: &[[f64; 3]; 2], axis: usize| b[1][axis] - b[0][axis];
+    let want = [
+        ([40.0, 0.0, 1.0], 0), // the bar, along the first side
+        ([90.0, 50.0, 1.0], 1),
+        ([30.0, 90.0, 1.0], 0),
+        ([0.0, 20.0, 1.0], 1),
+        ([80.0, 0.0, 1.0], 0), // wrapped past the end
+    ];
+    for (at, axis) in want {
+        let found = bars.iter().find(|b| (0..3).all(|i| (centre(b)[i] - at[i]).abs() < 1e-4));
+        let Some(b) = found else { panic!("no bar at {at:?} in {boxes:?}") };
+        assert!((long(b, axis) - 6.0).abs() < 1e-4 && (long(b, 1 - axis) - 2.0).abs() < 1e-4, "the bar at {at:?} does not lie along the path: {b:?}");
+    }
+
+    // On an open path the copies carry on straight past its end. The bar sits 40 mm along an L
+    // of 100 mm along x then 50 mm up y (150 mm). Stations 40, 90, 140 and 190: 140 is 40 mm up
+    // the second side, and 190 is 40 mm past its end at (100, 50), straight on to (100, 90).
+    let mut open = Session::default();
+    run(&mut open, "solid.box", json!({"length": 6, "width": 2, "height": 2, "corner": [37, -1, 0], "body_name": "Bar"}));
+    run(&mut open, "sketch.create", json!({"plane": "XY", "name": "Ell"}));
+    for (id, a, b) in [("l1", [0, 0], [100, 0]), ("l2", [100, 0], [100, 50])] {
+        run(&mut open, "sketch.line", json!({"points": [a, b], "connect": false, "ids": [id]}));
+    }
+    run(&mut open, "sketch.finish", json!({}));
+    run(
+        &mut open,
+        "solid.pattern.path",
+        json!({"bodies": ["Bar"], "path_sketch": "Ell", "path": ["l1", "l2"], "count": 4, "spacing": 50, "orientation": "path"}),
+    );
+    let boxes = body_boxes(&mut open);
+    assert_eq!(boxes.len(), 4, "{boxes:?}");
+    for (at, axis) in [([40.0, 0.0, 1.0], 0), ([90.0, 0.0, 1.0], 0), ([100.0, 40.0, 1.0], 1), ([100.0, 90.0, 1.0], 1)] {
+        let found = boxes.iter().find(|b| (0..3).all(|i| (centre(b)[i] - at[i]).abs() < 1e-4));
+        let Some(b) = found else { panic!("no bar at {at:?} in {boxes:?}") };
+        assert!((long(b, axis) - 6.0).abs() < 1e-4 && (long(b, 1 - axis) - 2.0).abs() < 1e-4, "the bar at {at:?} does not lie along the path: {b:?}");
+    }
 }
 
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.
@@ -3935,6 +4030,32 @@ fn pattern_on_path_with_a_gap_is_still_refused() {
     }
 }
 
+/// #24969: a sketch picked with the features built from it is left out of a mirror or pattern,
+/// which copies those features, instead of failing with "Sketch cannot be patterned or mirrored
+/// yet". A pin of radius 3 and height 10 on a 100 x 40 x 10 plate is patterned 3 times 10 apart
+/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. A pick of the
+/// sketch alone still fails.
+#[test]
+fn mirror_and_pattern_leave_out_a_picked_sketch() {
+    let pin = std::f64::consts::PI * 9.0 * 10.0;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Boss"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Boss", "distance": 10, "operation": "join", "name": "Pin"}));
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss", "Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    assert!(r["error"].is_null(), "pattern: {r}");
+    assert!(rel(volume(&mut s), 40000.0 + 3.0 * pin) < 1e-6, "pattern: {}", volume(&mut s));
+    let plane = json!({"origin": [50, 0, 0], "normal": [1, 0, 0]});
+    let error = s.execute("solid.mirror", &json!({"features": ["Boss"], "plane": plane})).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("Boss"), "{error}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["Boss", "Pin", "Row"], "plane": plane}));
+    assert!(r["error"].is_null(), "mirror: {r}");
+    assert!(rel(volume(&mut s), 40000.0 + 6.0 * pin) < 1e-6, "mirror: {}", volume(&mut s));
+}
+
 /// #12585: a pattern or mirror of an Offset Face repeats it at the copied faces instead of
 /// failing with "cannot be patterned or mirrored yet". A 40 x 30 x 20 box whose top is split into
 /// strips at x = 10 and x = 30 has its left strip raised 5; the copy raises the right strip.
@@ -5388,6 +5509,58 @@ fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     assert!(!err.contains("did not make a feature"), "{err}");
     assert_eq!(s.doc, doc, "the refused edit leaves the design as it was");
     assert_eq!(s.doc.occurrences.len(), occurrences, "no placement is added");
+}
+
+#[test]
+fn a_mirror_across_a_picked_face_follows_the_source_parameter() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height", "expression":"10 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":"height","body_name":"Block"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[10,10,10]},"combine":true}));
+    let feature = s.doc.features.last().unwrap();
+    assert!(matches!(&feature.kind, solidcraft_doc::FeatureKind::Mirror { plane: solidcraft_doc::PlaneRef::Face { .. }, .. }));
+    let max_z = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        state.bodies[0].body.exact_bounds().unwrap().max.z
+    };
+    assert!((max_z(&s) - 20.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"15 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert!((max_z(&s) - 30.).abs() < 1e-6);
+}
+
+/// The feature owner changes from root to the component of the copied seed.
+/// The picked face and its anchor must both be authored in that frame.
+#[test]
+fn a_root_mirror_of_a_placed_feature_keeps_the_face_anchor_in_its_owner() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height","expression":"10 mm"}));
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":"height","corner":[0,0,0],"name":"Seed","body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,30],"capture":true}));
+    run(&mut s, "solid.mirror", json!({"features":["Seed"],"plane":{"face":[10,10,40]},"name":"FaceMirror"}));
+    let f = s.doc.find_feature("FaceMirror").unwrap();
+    assert_eq!(f.component, component);
+    let solidcraft_doc::FeatureKind::Mirror { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(anchor), .. }, .. } = &f.kind else {
+        panic!("expected a durable face reference");
+    };
+    assert_eq!(anchor.author_path, vec![occurrence]);
+    let max_z = |s: &Session| {
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2);
+        st.bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max)
+    };
+    assert!((max_z(&s) - 20.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"15 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((max_z(&s) - 30.).abs() < 1e-6);
+    let fresh = fresh_no_cache_model(&s.doc);
+    let bounds = fresh.state().bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max);
+    assert!((bounds - max_z(&s)).abs() < 1e-6);
 }
 
 #[test]

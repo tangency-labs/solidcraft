@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, ProfileSel};
 use solidcraft_geom::{MeshGeom, Vec2Geom};
 

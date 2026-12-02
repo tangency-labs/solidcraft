@@ -14,6 +14,26 @@ mod k {
     pub(super) use crate::hlr::body::{Brep, Edge, Face, Loop, OrientedEdge, Vertex};
 }
 
+#[test]
+fn a_descending_silhouette_keeps_the_gaps_between_covered_jog_spans() {
+    let clip = SilhouetteClip::new(
+        Vec3::new(37., 2., 0.),
+        Vec3::new(37., 38., 0.),
+        Vec3::Z,
+        vec![[2., 4.], [6., 8.]],
+        1e-6,
+    )
+    .unwrap();
+    let a = Vec3::new(37., 10., 10.);
+    let b = Vec3::new(37., 10., 0.);
+    // z = 10 (1 - t), so the covered heights remove t = 0.2..0.4 and 0.6..0.8.
+    let ranges = vec![[0., 0.5], [0.55, 1.]];
+    assert_eq!(
+        clip.remaining(a, b, ranges),
+        vec![[0., 0.2], [0.4, 0.5], [0.55, 0.6], [0.8, 1.]],
+    );
+}
+
 /// Worker threads for the tests: the kernel starts none itself.
 struct Threads;
 

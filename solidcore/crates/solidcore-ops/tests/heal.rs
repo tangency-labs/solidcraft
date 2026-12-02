@@ -1809,7 +1809,8 @@ fn repair_bad_gaps_refuses_excessive_short_edge_or_reaching_gaps() {
             && rep_over
                 .refused
                 .iter()
-                .any(|r| r.contains("exceeds repair limit"))
+                .any(|r| r.contains("could not be certified within repair limit")),
+        "{rep_over:?}"
     );
 
     // 2. Exceeds 1000x ratio limit (body = 1e-6 -> edge limit = 1e-3, gap = 2e-3)
@@ -1924,4 +1925,41 @@ fn repair_bad_gaps_returns_cancelled_when_stopped() {
         solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2)
     });
     assert!(matches!(res, Err(solidcore_ops::Error::Cancelled)));
+}
+
+#[test]
+fn repair_bad_gaps_rejects_invalid_face_order() {
+    let rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    let (body, mut order) = Body::from_record(&rec, true).unwrap();
+
+    // Missing face
+    let mut partial = order.clone();
+    partial.faces.pop();
+    assert!(matches!(
+        solidcore_ops::heal::repair_bad_gaps(&body, &partial, 0.2),
+        Err(solidcore_ops::Error::Argument)
+    ));
+
+    // Duplicate face (even if length matches or differs)
+    let mut dup = order.clone();
+    dup.faces[1] = dup.faces[0];
+    assert!(matches!(
+        solidcore_ops::heal::repair_bad_gaps(&body, &dup, 0.2),
+        Err(solidcore_ops::Error::Argument)
+    ));
+
+    // Out-of-range / non-existent face id
+    order.faces[0] = solidcore::topology::FaceId::from_index(999);
+    assert!(matches!(
+        solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2),
+        Err(solidcore_ops::Error::Argument)
+    ));
 }

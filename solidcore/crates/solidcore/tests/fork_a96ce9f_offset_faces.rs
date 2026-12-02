@@ -586,3 +586,81 @@ fn a_small_hole_into_the_rim_round_off_its_seam_follows_the_top_up() {
         assert!(near(got, want, 1e-9), "at {at}: volume {got}, want {want}");
     }
 }
+
+/// The rim-rounded cylinder r 20, 60 high, rim round r 2, with `feature` joined on its top
+/// (standing across the round's contact circle at rho 18), the top moved by `distance`
+/// (#22810): the top's plane with the feature's underside on it.
+fn feature_on_the_rim_round_moved(feature: Brep, k: &mut Kernel, distance: f64) -> Brep {
+    let part = rim_rounded(k, 20.0, 60.0, 2.0);
+    let mut b = boolean_union(k, part, feature).unwrap();
+    // the top: of the plane faces at z 60, the largest (the feature's underside past the
+    // contact circle lies there too, facing down)
+    let at_top: Vec<FaceId> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            is_plane(&b, f) && face_points(&b, f).iter().all(|p| (p.z - 60.0).abs() < 1e-9)
+        })
+        .collect();
+    let mut areas: Vec<(f64, FaceId)> = at_top
+        .into_iter()
+        .map(|f| (face_area(k, &mut b, f, 1e-9).unwrap(), f))
+        .collect();
+    areas.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let top = areas[0].1;
+    let mut ex = OffsetFacesExecutive::new();
+    let r = ex.offset_faces(k, &mut b, &[top], distance);
+    assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
+    assert_eq!(ex.followed_blends(), 1);
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    b
+}
+
+/// #22810's script: a boss r 2, 5 high, at x 17 on the top of the rim-rounded cylinder (it
+/// spans rho 15 to 19 across the round's contact circle at rho 18, its underside overhanging
+/// the round past it), the top moved up 2. The result is the part modelled 2 taller with
+/// the boss's top where it was: the rounded cylinder 62 high (Pappus, `rim_rounded_volume`)
+/// and the boss standing on the plane z 62, 3 high, overhanging the round as before:
+/// pi 20^2 62 - 2 pi [r^2 (R - r/2) - (pi r^2/4)(R - r + 4r/(3 pi))] + pi 2^2 3
+/// = 77806.037 + 37.699 = 77843.736.
+#[test]
+fn a_boss_standing_on_the_rim_round_follows_the_top_up() {
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) + PI * 4.0 * 3.0;
+    assert!(near(want, 77_843.736, 1e-8), "the closed form {want}");
+    // on the round's seam (at +X), and turned off it: SolidCraft's script, whose cylinders
+    // start their circles 0.6131 rad round from +X, and a quarter turn
+    for at in [0.0, -0.6131, PI / 2.0] {
+        let mut k = Kernel::default();
+        let centre = Point3::new(17.0 * det::cos(at), 17.0 * det::sin(at), 60.0);
+        let boss = create_cylinder(&mut k, centre, 2.0, 5.0).unwrap();
+        let mut b = feature_on_the_rim_round_moved(boss, &mut k, 2.0);
+        let got = volume(&k, &mut b);
+        assert!(near(got, want, 1e-9), "at {at}: volume {got}, want {want}");
+    }
+}
+
+/// The same boss with the top moved down 1: the part modelled 1 lower, the boss 6 high
+/// standing on the plane z 59.
+#[test]
+fn a_boss_standing_on_the_rim_round_follows_the_top_down() {
+    let mut k = Kernel::default();
+    let boss = create_cylinder(&mut k, Point3::new(17.0, 0.0, 60.0), 2.0, 5.0).unwrap();
+    let mut b = feature_on_the_rim_round_moved(boss, &mut k, -1.0);
+    let want = rim_rounded_volume(20.0, 59.0, 2.0) + PI * 4.0 * 6.0;
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// A pad 4 x 4, 5 high, x 15 to 19 and y -2 to 2, on the same top (its far corners at rho
+/// sqrt(19^2 + 2^2) = 19.1, inside the rim, past the contact circle), the top moved up 2:
+/// the rounded cylinder 62 high and the pad 3 high, 16 x 3 = 48.
+#[test]
+fn a_pad_standing_on_the_rim_round_follows_the_top_up() {
+    let mut k = Kernel::default();
+    let pad = create_box(&mut k, Point3::new(15.0, -2.0, 60.0), 4.0, 4.0, 5.0).unwrap();
+    let mut b = feature_on_the_rim_round_moved(pad, &mut k, 2.0);
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) + 48.0;
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}

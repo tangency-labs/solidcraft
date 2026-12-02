@@ -1,6 +1,6 @@
-//! Not upstream (solidcore#3353, acid-8 stage 5): a shell's cones and cylinders with their
-//! seams turned clear of the holes in them before the offset, and turned back after it on
-//! the faces the shell keeps as they were.
+//! Not upstream (solidcore#3353, acid-8 stage 5): turn the seams of a shell's cones,
+//! cylinders and ring-torus bands clear of features before the offset, and turn them
+//! back on the faces the shell keeps.
 //!
 //! The offset keeps each face's topology: an offset face has the loops of its face, a seam
 //! edge (both sides on one closed face) offsets to the seam of the offset surface, and each
@@ -13,10 +13,10 @@
 //! `SplitAtEdgeEnd`). The same hole 15° round, or a 1 mm wall, builds.
 //!
 //! A seam is the surface's parameterisation, not a feature of the body (#2864): the face is
-//! the same point set with its seam on any ruling. So before the shell each such face is
+//! the same point set with its seam at any azimuth. So before the shell each such face is
 //! given its own surface turned about its axis ([`turn_seam`]) so that the seam runs down the
-//! middle of the widest angle its inner loops leave free, as far from every hole as a ruling
-//! can be. After the shell, every face still on a turned surface (an input face the shell
+//! middle of the widest angle its inner loops leave free, as far from every hole as the
+//! seam can be. After the shell, every face still on a turned surface (an input face the shell
 //! kept: a closed shell's outside, an open shell's walls' outsides) is turned back, so the
 //! result's outside is parameterised as the input was; the offset faces keep the turned seam.
 //!
@@ -30,12 +30,27 @@
 //! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
 //! (a band between two rims, as an extruded circle makes, with a notch cut into a rim: no
 //! hole already crosses the seam), with one inner loop or more, or a feature on a rim, whose
-//! angles are enclosed, that leave a gap. A feature on a rim is its vertices and its edges
-//! that do not reach the seam's ends: the rim's pieces from the seam to the feature only run
-//! along the rim. Where the notch's rim grows in the offset (a Ø20 cylinder with a Ø2.4 notch
-//! on its top rim, shelled 1 in: the notch's corner moves from 6.9° to 11.9° round from its
-//! middle), a seam between the two angles has its end move off the rim onto the notch's
-//! floor, and the rim's piece between the seam and the notch closes to nothing (#18285).
+//! angles are enclosed, that leave a gap. The rim's pieces are the loop's edges on one
+//! parallel of the surface (a circle about its axis); a feature on a rim is every other edge
+//! of the loop and its vertices, a seam's end on the feature included. Where the notch's rim
+//! grows in the offset (a Ø20 cylinder with a Ø2.4 notch on its top rim, shelled 1 in: the
+//! notch's corner moves from 6.9° to 11.9° round from its middle), a seam between the two
+//! angles has its end move off the rim onto the notch's floor, and the rim's piece between
+//! the seam and the notch closes to nothing (#18285). A seam whose end lies on the feature
+//! fails too. On a frustum r 25 to r 10 × 50 with the same notch, whose floor lies inside the
+//! frustum, the notch wall's seam within 40° of its outward line ends on the dip the frustum's
+//! side cuts into the wall, and that end is a vertex of the dip; offset 1 in, it lies 0.19 to
+//! 1.6 above the offset floor. The merge of the offset faces then leaves the inner side's
+//! face running on past the top it is cut at, and the floor, whose one edge it already holds,
+//! goes unclassified and is left out (the offset is no solid), or where it is kept, the
+//! side's trims do not close (`FaceTrimsUnavailable`). The frustum's own seam on its dip
+//! fails as well (`LoopGapUncertified`). A feature edge whose angles span half a turn or
+//! more (the frustum's side cuts the notch's wall round 187° of the wall, so the wall's seam
+//! was not turned at all) is enclosed piece by piece.
+//! Where a notch crosses a ring torus's meridian, the gap at one side of the notch can
+//! land at the opposite end of the offset rim and trim its entire arc away. The same angular
+//! clearance applies to a toroidal band whose seam edges all run along meridians. Turning the surface
+//! about its axis moves that seam and leaves every parallel and the tube's parameter alone.
 //! Every other face is not one the module turns, and [`Leave`] says why: that is not a
 //! failure, and the face is passed by.
 //!
@@ -47,9 +62,9 @@
 //! its seam lies in the middle of the gap the two leave round the axis, and joined into one
 //! face across the split. Turning back a face the shell keeps splits it at its seam again.
 //!
-//! The rims' features and the seam splits are the [`Clearance::Features`] clearance; the
-//! shell asks for it only where the shell with the holes' clearance ([`Clearance::Holes`])
-//! is refused (`shell_brep_simple_reporting`, `offset_executive/p2.rs`). A seam turned
+//! The shell tries [`Clearance::Features`] after [`Clearance::Holes`] and, if still
+//! refused, [`Clearance::TorusRims`] on the same working copy
+//! (`shell_brep_simple_reporting`, `offset_executive/p2.rs`). A seam turned
 //! clear of a feature can meet another of the offset's limits where the input's seam did
 //! not (a frustum notched on its top rim), so the shell that already built keeps building
 //! as it did.
@@ -59,21 +74,26 @@
 //! the shell's [`SeamReport`] (the turn is tried on a copy, so the face keeps its seam). It
 //! does not refuse the shell: a seam turn moves no point of the body, so before the shell the
 //! face only keeps the seam it had (the shell builds, or is refused, as without the turn),
-//! and after it the result is the same valid body with that face's seam on the turned ruling.
+//! and after it the result is the same valid body with that face's seam at the turned azimuth.
 //! A cancellation or an unported step is passed on, as everywhere.
 
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::tol::is_zero;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, PI};
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p5;
 use crate::topology::brep::seam_turn::{join_split_ends, turn_seam};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
 use crate::topology::face::p4 as face4;
+use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "offset::shell_seams";
@@ -81,7 +101,7 @@ const OP: &str = "offset::shell_seams";
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
 
-/// A cone or cylinder face of the shell's input whose seam was turned: the surface it had
+/// A face of the shell's input whose seam was turned: the surface it had
 /// and the surface it was given.
 #[derive(Debug, Clone)]
 pub(crate) struct TurnedSeam {
@@ -93,10 +113,11 @@ pub(crate) struct TurnedSeam {
 /// not a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leave {
-    /// Not a face on a cone or cylinder that closes round its axis.
+    /// The face has no support that this clearance can turn about its axis: a closed
+    /// cone or cylinder, or (for rim features) a ring torus closed in that direction.
     NotAClosedCone,
-    /// Not a band: no upward face use, no seam edge, a seam's loop with an edge whose start
-    /// or end vertex is missing, or a seam whose start vertex is missing or on the axis.
+    /// No upward face use or seam, a missing rim vertex, a seam end on the axis, or a
+    /// toroidal seam that is not a meridian.
     NotABand,
     /// An inner loop or a rim's feature whose angles are not enclosed: an edge use without an
     /// edge, an edge with no trimmed B-spline or a weight that is not positive, or a vertex
@@ -104,9 +125,9 @@ pub enum Leave {
     LoopNotEnclosed,
     /// An inner loop, or an edge of a rim's feature, whose angles span half a turn or more.
     LoopSpansHalfTurn,
-    /// No inner loop and no feature on a rim: nothing for the seam to clear.
+    /// No hole or rim feature eligible for this clearance.
     NoHole,
-    /// The inner loops and the rims' features leave no gap round the axis.
+    /// No clear gap, or no chart distinguishable from the other torus faces in that gap.
     NoGap,
     /// The seam is already within a thousandth of a turn of the widest gap's middle.
     AlreadyClear,
@@ -140,7 +161,7 @@ pub struct SeamReport {
     /// seam, and the shell was built as without the turn.
     pub not_cleared: Vec<SeamNotTurned>,
     /// Faces of the result whose seam was not turned back: each is the input's face with
-    /// its seam on the ruling it was turned to, not the input's.
+    /// its seam at the azimuth it was turned to.
     pub not_restored: Vec<SeamNotTurned>,
 }
 
@@ -157,19 +178,22 @@ pub(crate) struct SeamsCleared {
 }
 
 /// What [`seams_clear_of_loops`] turns the seams clear of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Clearance {
     /// The inner loops of a band (its holes) only.
     Holes,
     /// The holes, the features that break a band's rims, and the seam splits, which are
     /// joined first ([`join_seam_splits`]).
     Features,
+    /// Ring-torus rim features at this shell distance. The turn must stay distinguishable
+    /// from the other toroidal supports in the result, including their offsets.
+    TorusRims(f64),
 }
 
-/// The seams of `b`'s cone and cylinder faces turned clear of their inner loops and their
-/// rims' features, after the seam splits of faces not `open` are joined (module docs), in
-/// place: the turns made, for [`seams_back`], and the faces whose placement, turn or join
-/// failed, each with its cause (it keeps its seam).
+/// Turn cone and cylinder seams clear of holes and rim features, and ring-torus meridians
+/// clear of rim features. Join cone and cylinder seam splits on faces outside `open` first
+/// (module docs). Return the turns made on `b` for [`seams_back`], together with the cause
+/// of each failed placement, turn or join.
 ///
 /// # Errors
 ///
@@ -396,7 +420,7 @@ fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Optio
 /// The seams [`seams_clear_of_loops`] turned, put back on `b` (a shell's result): each face
 /// whose surface is still one of the turned surfaces is given the surface it had. The faces
 /// whose turn back failed, each with its cause: such a face keeps the turned seam (the same
-/// face, parameterised from another ruling).
+/// face, parameterised from another azimuth).
 ///
 /// # Errors
 ///
@@ -412,17 +436,16 @@ pub(crate) fn seams_back(
         return Ok(not_restored);
     }
     for f in bp1::faces(b, None)? {
-        let Some(SurfaceKind::Cone(now)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        let Some(now) = b.face(f)?.surface.as_ref() else {
             continue;
         };
-        let Some(t) = turned
-            .iter()
-            .find(|t| matches!(t.turned.kind(), SurfaceKind::Cone(c) if c.approx_eq(now)))
-        else {
-            continue;
-        };
-        if let Some(cause) = turn_on_copy(k, b, f, t.was.clone())? {
-            not_restored.push(SeamNotTurned { face: f, cause });
+        for t in turned {
+            if t.turned.approx_eq(k, now)? {
+                if let Some(cause) = turn_on_copy(k, b, f, t.was.clone())? {
+                    not_restored.push(SeamNotTurned { face: f, cause });
+                }
+                break;
+            }
         }
     }
     b.refresh_cached_topology();
@@ -461,7 +484,11 @@ fn turn_on_copy(
 /// Those of the queries of `f`'s surface, loops, edges and vertices, of its edges' trimmed
 /// B-splines, and of placing the turned surface.
 pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
-    placement_with(k, b, f, Clearance::Features).map(|(placed, _)| placed)
+    let clearance = match b.face(f)?.surface.as_ref().map(Surface::kind) {
+        Some(SurfaceKind::Torus(_)) => Clearance::TorusRims(0.0),
+        _ => Clearance::Features,
+    };
+    placement_with(k, b, f, clearance).map(|(placed, _)| placed)
 }
 
 /// [`placement`] with the clearance `clearance`, and whether a rim's feature (not an inner
@@ -478,17 +505,29 @@ fn placement_with(
     clearance: Clearance,
 ) -> Result<(Placement, bool)> {
     let leave = |why| Ok((Placement::Leave(why), false));
-    let Some(surface) = b.face(f)?.surface.clone() else {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
         return leave(Leave::NotAClosedCone);
     };
-    let SurfaceKind::Cone(cone) = surface.kind() else {
-        return leave(Leave::NotAClosedCone);
+    let rev = match surface.kind() {
+        SurfaceKind::Cone(c) if !matches!(clearance, Clearance::TorusRims(_)) => c.rev(),
+        SurfaceKind::Torus(t)
+            if matches!(clearance, Clearance::TorusRims(_))
+                && t.major_radius() > t.minor_radius() =>
+        {
+            t.base()
+        }
+        _ => return leave(Leave::NotAClosedCone),
     };
-    let rev = cone.rev();
     if rev.anal_uv_domain.u_interval().length() < 360.0 {
         return leave(Leave::NotAClosedCone);
     }
     let position = *rev.position();
+    let sweep = if rev.swap_uv() {
+        SurfParamType::V
+    } else {
+        SurfParamType::U
+    };
+    let surface = surface.clone();
     let Some(fu) = face2::upward_faceuse(b, f)? else {
         return leave(Leave::NotABand);
     };
@@ -497,17 +536,29 @@ fn placement_with(
     let mut rim = false;
     for lu in b.faceuse(fu)?.loopuses.clone() {
         let mut edges: Vec<EdgeId> = Vec::new();
+        let mut seams = Vec::new();
         for u in eu::loopuse_edgeuses(b, lu)? {
             let Some(e) = eu::edge(b, u)? else {
                 return leave(Leave::LoopNotEnclosed);
             };
-            if !edges.contains(&e) {
-                edges.push(e);
+            if edges.contains(&e) {
+                continue;
             }
-        }
-        let mut seams = Vec::new();
-        for &e in &edges {
+            edges.push(e);
             if edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
+                // A torus also closes round its tube. Only a band with meridian seams
+                // can use this turn about the torus axis.
+                if matches!(clearance, Clearance::TorusRims(_)) {
+                    let Some(trim) = eu::uv_trim_curve(b, u)?.0 else {
+                        return leave(Leave::NotABand);
+                    };
+                    if !matches!(
+                        iso_curve_seam(k, &surface, trim)?,
+                        Some((side, _)) if side == sweep
+                    ) {
+                        return leave(Leave::NotABand);
+                    }
+                }
                 seams.push(e);
             }
         }
@@ -520,9 +571,11 @@ fn placement_with(
             continue;
         }
         // the seam's loop: seams, closed rims, and rims a feature breaks (a notch cut into
-        // the rim). The rim's pieces from the seam's ends to the feature only run along the
-        // rim; the feature's vertices, and its edges that do not reach a seam's end, are
-        // windows the seam keeps clear of, as an inner loop is.
+        // the rim). The rim's pieces lie on one parallel (a circle about the axis) and only
+        // run along the rim; every other edge is the feature's, and it and its vertices are
+        // windows the seam keeps clear of, as an inner loop is, a seam's end on the feature
+        // included (module docs: a seam's end on a notch's dip, its offset just above the
+        // notch's offset floor, breaks the merge of the offset faces).
         let mut ends: Vec<VertexId> = Vec::new();
         for &e in &seams {
             let (s, z) = edge::start_end_vertices(b, e)?;
@@ -545,11 +598,14 @@ fn placement_with(
             if clearance == Clearance::Holes {
                 return leave(Leave::NotABand);
             }
+            match on_a_parallel(k, b, &position, e)? {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return leave(Leave::LoopNotEnclosed),
+            }
             rim = true;
-            let mut reaches_seam = false;
             for v in [s, z] {
                 if ends.contains(&v) {
-                    reaches_seam = true;
                     continue;
                 }
                 let Some(a) = angle_about(&position, b.vertex(v)?.point) else {
@@ -557,11 +613,9 @@ fn placement_with(
                 };
                 windows.push((a, 0.0));
             }
-            if !reaches_seam {
-                match covered(k, b, &position, &[e])? {
-                    Ok(w) => windows.push(w),
-                    Err(why) => return leave(why),
-                }
+            match covered_in_pieces(k, b, &position, e)? {
+                Ok(w) => windows.extend(w),
+                Err(why) => return leave(why),
             }
         }
         seam = seam.or_else(|| seams.first().copied());
@@ -569,7 +623,7 @@ fn placement_with(
     let Some(seam) = seam else {
         return leave(Leave::NotABand);
     };
-    if windows.is_empty() {
+    if windows.is_empty() || (matches!(clearance, Clearance::TorusRims(_)) && !rim) {
         return leave(Leave::NoHole);
     }
     let Some(gap) = widest_gap(&mut windows) else {
@@ -581,15 +635,59 @@ fn placement_with(
     let Some(now) = angle_about(&position, b.vertex(from)?.point) else {
         return leave(Leave::NotABand);
     };
-    let to = gap.0 + 0.5 * gap.1;
-    let by = (to - now).rem_euclid(TURN);
-    // a seam already within a thousandth of a turn of the gap's middle stays
-    let off = by.min(TURN - by);
-    if off <= 1.0e-3 * TURN {
-        return leave(Leave::AlreadyClear);
+    // Prefer the middle of the clear gap. Only if another torus would have that chart,
+    // try the middle of either half of the same gap, still outside every feature window.
+    for (i, fraction) in [0.5, 0.25, 0.75].into_iter().enumerate() {
+        let by = (gap.0 + fraction * gap.1 - now).rem_euclid(TURN);
+        if by.min(TURN - by) <= 1.0e-3 * TURN {
+            if i == 0 {
+                return leave(Leave::AlreadyClear);
+            }
+            continue;
+        }
+        let placed = turned_by(k, &surface, &position, by)?;
+        if matches!((clearance, placed.kind()), (Clearance::TorusRims(wall), SurfaceKind::Torus(t))
+            if torus_chart_in_use(k, b, f, t, wall)?)
+        {
+            continue;
+        }
+        return Ok((Placement::Turn(Box::new(placed)), rim));
     }
-    let placed = turned_by(k, &surface, &position, by)?;
-    Ok((Placement::Turn(Box::new(placed)), rim))
+    leave(Leave::NoGap)
+}
+
+/// Whether restoring this chart by surface equality could also turn another toroidal
+/// band. Offsetting a torus keeps its major radius and changes its minor radius by the
+/// wall distance. Only when those radii can coincide do the offset supports need comparing.
+fn torus_chart_in_use(k: &Kernel, b: &Brep, f: FaceId, placed: &Torus, wall: f64) -> Result<bool> {
+    for other in b.faces().ids().filter(|&other| other != f) {
+        let Some(SurfaceKind::Torus(t)) = b.face(other)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let t = t.as_ref();
+        if placed.approx_eq(t) {
+            return Ok(true);
+        }
+        if wall == 0.0 || !is_zero(placed.major_radius() - t.major_radius()) {
+            continue;
+        }
+        for (source, target) in [(t, placed), (placed, t)] {
+            let from = source.minor_radius();
+            let to = target.minor_radius();
+            if !is_zero((from + wall) - to) && !is_zero((from - wall) - to) {
+                continue;
+            }
+            for distance in [wall, -wall] {
+                if source
+                    .create_offset_surface(k, distance, b.tolerance())?
+                    .is_some_and(|off| off.approx_eq(target))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `surface`, placed by `position`, turned about its axis by `by` radians.
@@ -638,6 +736,100 @@ fn covered(
         return Ok(Err(Leave::LoopSpansHalfTurn));
     }
     Ok(Ok(w))
+}
+
+/// Whether edge `e` of a surface of revolution placed by `position` lies on one of
+/// its parallels (a circle about the axis): its trimmed B-spline's control points all at one
+/// height along the axis, within the edge's tolerance (the curve lies in their convex hull,
+/// so in that plane, and the plane meets the surface in the parallel). `None` where the
+/// edge has no trimmed B-spline.
+///
+/// # Errors
+///
+/// Those of the edge's tolerance and trimmed B-spline.
+fn on_a_parallel(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    e: EdgeId,
+) -> Result<Option<bool>> {
+    let Some(points) = control_points(k, b, e)? else {
+        return Ok(None);
+    };
+    let within = edge::tolerance(b, e)?.max(k.tolerances.zone_tol_3d);
+    let height = |p: Point3| (p - position.origin()).dot(position.z_axis());
+    let Some(&first) = points.first() else {
+        return Ok(None);
+    };
+    let h0 = height(first);
+    Ok(Some(
+        points.iter().all(|&p| (height(p) - h0).abs() <= within),
+    ))
+}
+
+/// The deepest halving [`covered_in_pieces`] makes of an edge: 2^6 pieces.
+const PIECES_DEPTH: u32 = 6;
+
+/// Arcs (start, width) round `position`'s axis that together hold edge `e`'s angles, or
+/// why they are not enclosed: [`covered`] for an edge whose control points span less than
+/// half a turn; otherwise the edge's trimmed B-spline halved, each piece enclosed by the
+/// control points of the piece alone (`Curve::piece_hull_points`, each widened by its
+/// points' error bound) and halved again while it spans half a turn or more, at most
+/// [`PIECES_DEPTH`] times (a notch's wall on a frustum's rim, cut by the frustum's side
+/// round 187° of the wall: #18285).
+///
+/// # Errors
+///
+/// Those of the edge's queries and trimmed B-spline.
+fn covered_in_pieces(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    e: EdgeId,
+) -> Result<std::result::Result<Vec<(f64, f64)>, Leave>> {
+    match covered(k, b, position, &[e])? {
+        Ok(w) => return Ok(Ok(vec![w])),
+        Err(Leave::LoopSpansHalfTurn) => {}
+        Err(why) => return Ok(Err(why)),
+    }
+    let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+        return Ok(Err(Leave::LoopNotEnclosed));
+    };
+    let mut out = Vec::new();
+    let mut pieces = vec![(curve.natural_interval(), 0)];
+    while let Some((interval, depth)) = pieces.pop() {
+        let Some(points) = curve.piece_hull_points(&interval) else {
+            return Ok(Err(Leave::LoopNotEnclosed));
+        };
+        let mut angles = Vec::new();
+        for (p, error) in points {
+            let d = p - position.origin();
+            let r = det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()));
+            // a point within `error` of each coordinate is within `slack` = 2·error of `p`
+            // (√3 < 2), and, `r` at least four times `slack`, its angle within 2·slack / r
+            // of `p`'s (asin x < 2x for x <= 1/4)
+            let slack = 2.0 * error;
+            let Some(a) = angle_about(position, p).filter(|_| r > 4.0 * slack) else {
+                return Ok(Err(Leave::LoopNotEnclosed));
+            };
+            let da = 2.0 * slack / r;
+            angles.extend([(a - da).rem_euclid(TURN), (a + da).rem_euclid(TURN)]);
+        }
+        let Some(w) = covering_arc(&mut angles) else {
+            return Ok(Err(Leave::LoopNotEnclosed));
+        };
+        if w.1 < PI {
+            out.push(w);
+        } else if depth < PIECES_DEPTH {
+            let (lo, hi) = (interval.min(), interval.max());
+            let mid = 0.5 * (lo + hi);
+            pieces.push((Extent1d::from_min_max(lo, mid), depth + 1));
+            pieces.push((Extent1d::from_min_max(mid, hi), depth + 1));
+        } else {
+            return Ok(Err(Leave::LoopSpansHalfTurn));
+        }
+    }
+    Ok(Ok(out))
 }
 
 /// The Euclidean control points of edge `e`'s curve trimmed to the edge, `None` where it has

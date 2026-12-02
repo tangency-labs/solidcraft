@@ -19,6 +19,7 @@ pub mod optical_boundary;
 mod product;
 #[cfg(feature = "raytrace-cpu")]
 pub mod raytrace;
+pub mod screen_sheet;
 pub mod sheet_image;
 mod silhouette;
 pub mod stage;
