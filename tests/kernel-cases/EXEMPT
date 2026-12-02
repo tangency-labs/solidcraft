@@ -480,7 +480,7 @@ settings.profile.list             settings profiles: preferences saved, applied 
 settings.profile.rename           settings profiles: preferences saved, applied and shared
 settings.profile.save             settings profiles: preferences saved, applied and shared
 shaft_spline.insert               crates/engine/src/cmd/shaft_spline_tests.rs (volumes and faces against hand-derived values) and the tooth outline tests in crates/feature-shaft-spline/src/tests.rs
-sheet.bead                        formed beads pressed into a panel: crates/engine/src/cmd/sheet_surface_bead_tests.rs and crates/develop/src/flat/bead_tests.rs
+sheet.bead                        formed beads pressed into a panel: crates/engine/src/cmd/sheet_surface_bead_tests.rs and crates/feature-sheet-metal/src/flat/bead_tests.rs
 sheet.convert                     every face a panel: crates/engine/src/cmd/sheet_surface_convert_tests.rs and sheet_convert_tests.rs (thin solids are sheet.recognize, which the convert-named cases here run)
 sheet.corner_join                 named flange sources, overlap modes and atomic refusal: crates/doc/src/sheet_surface_features.rs
 sheet.hardware                    a hole in a sheet's flat, no kernel operation of its own: crates/engine/src/cmd/sheet_surface_cut_tests.rs and crates/ui-egui/src/dialogs_sheet_tests.rs

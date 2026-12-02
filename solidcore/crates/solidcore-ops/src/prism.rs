@@ -1003,7 +1003,7 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
 /// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
 /// ([`kp::loop_crosses`]): what a loop moved past a neck does
-/// (`solidcraft_develop::ops::offset_closed_contour`). `None` for a loop with a segment other than a
+/// (`solidcraft_feature_sheet_metal::ops::offset_closed_contour`). `None` for a loop with a segment other than a
 /// line or an arc, or a `tol` that is not positive and finite.
 #[must_use]
 pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {

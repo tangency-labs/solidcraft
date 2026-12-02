@@ -6,7 +6,7 @@
 //! sheet features and words a refusal for the user.
 //!
 //! The record's motions and bends take their maths as methods of extension traits: `use
-//! solidcraft_develop::prelude::*` to call `place.region(&r)` or `bend.allowance(t, k)`.
+//! solidcraft_feature_sheet_metal::prelude::*` to call `place.region(&r)` or `bend.allowance(t, k)`.
 //!
 //! [`Query`] answers exact questions of a B-rep record, as reading a sheet off a body asks them:
 //! where a point lies on the record's faces and which way they face there, how far it is from an

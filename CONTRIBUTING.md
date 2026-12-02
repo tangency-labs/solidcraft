@@ -34,7 +34,7 @@ go in it. The test: **would any CAD app need this operation, or is it one SolidC
   the fitting and evaluation of sketch splines: they stay in solidcore.
 - **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
   symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
-  It lives in a SolidCraft crate named for the feature (sheet metal in `crates/develop`, for
+  It lives in a SolidCraft crate named for the feature (sheet metal in `crates/feature-sheet-metal`, for
   example) and calls the kernel through `kernel-api`, so another kernel behind that interface never
   has to implement it. Neither solidcore nor `kernel-api` grows a feature's own operation.
 

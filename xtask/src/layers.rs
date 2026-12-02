@@ -41,6 +41,8 @@ impl Class {
 /// The layering table. Names are package names without the `solidcraft-`
 /// prefix.
 pub const TABLE: &[(&str, Class)] = &[
+    // SolidCraft's shared maths on plain values: every feature crate's, and no kernel's (cad-values only)
+    ("math", Class::Layer(0)),
     ("geom", Class::Layer(0)),
     ("kernel-services", Class::Layer(0)),
     // the kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md); solidcore-record only
@@ -60,7 +62,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("design-preview", Class::Standalone),
     ("sketch", Class::Layer(1)),
     // sheet development: solidcore's (solidcore-ops' develop and query) with SolidCraft's wording of its refusals
-    ("develop", Class::Layer(1)),
+    ("feature-sheet-metal", Class::Layer(1)),
     // feature maths that left solidcore, one crate a feature area: below the kernel adapter, whose interface families call them
     ("feature-cam", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),

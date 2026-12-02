@@ -44,7 +44,7 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// still calls it directly, so the ratchet does not count it. Stage B ports a crate onto
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
 pub const STAGE_A: &[&str] = &[
-    "crates/develop",
+    "crates/feature-sheet-metal",
     "crates/feature-cell-grid",
     "crates/feature-drawing",
     "crates/feature-fabrication",

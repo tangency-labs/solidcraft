@@ -87,11 +87,11 @@ fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
 
 /// The face's loop moved `w` into the face (to the left of its edges, as a face's boundary has
 /// its inside on the left), as the kernel moves a closed profile in the face's plane
-/// ([`solidcraft_develop::ops::offset_closed_contour`]): each line shifted and each arc's radius
+/// ([`solidcraft_feature_sheet_metal::ops::offset_closed_contour`]): each line shifted and each arc's radius
 /// changed, the moved pieces meeting again at every corner (at a sharp one beside an arc, where
 /// the moved curves cross).
 fn offset_loop(pieces: &[Piece], n: Vec3, w: f64, tol: f64) -> Result<Vec<Piece>> {
-    use solidcraft_develop::ops::{ContourRefusal, offset_closed_contour};
+    use solidcraft_feature_sheet_metal::ops::{ContourRefusal, offset_closed_contour};
     let origin = pieces.first().map(|p| p.a).ok_or_else(|| fail("piece"))?;
     let plane = Plane::from_normal(origin, n).ok_or_else(|| fail("rim plane"))?;
     // A corner turning through an angle parts the moved ends by about `w` times it: where that

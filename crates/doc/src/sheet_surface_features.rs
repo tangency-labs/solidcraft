@@ -16,10 +16,10 @@
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::Cut;
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::set_back_past;
-use solidcraft_develop::{
+use solidcraft_feature_sheet_metal::Cut;
+use solidcraft_feature_sheet_metal::prelude::*;
+use solidcraft_feature_sheet_metal::set_back_past;
+use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Datum, Development, Joint, JointKind, Lap, Panel, Relief, Rigid3, Rip, Sheet, Surface, Tail, ZoneEnds, develop,
 };
 use solidcraft_geom::prelude::*;
@@ -52,13 +52,13 @@ fn trace_tail(region: &Region2, work: &mut crate::sheet::FlatWork) -> bool {
             .segs
             .len()
             .checked_add(2)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<Option<[Option<solidcraft_develop::CornerTailParent>; 3]>>()))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<Option<[Option<solidcraft_feature_sheet_metal::CornerTailParent>; 3]>>()))
             .and_then(|n| n.checked_mul(3)),
     )
 }
 
 fn tail_origins(
-    outer: &[Option<[Option<solidcraft_develop::CornerTailParent>; 3]>],
+    outer: &[Option<[Option<solidcraft_feature_sheet_metal::CornerTailParent>; 3]>],
     input: RegionOrigins,
     work: &mut crate::sheet::FlatWork,
 ) -> RegionOrigins {
@@ -90,8 +90,8 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(DocError::Invalid(msg.into()))
 }
 
-fn corner_tail_message(reason: solidcraft_develop::CornerTailRefusal) -> &'static str {
-    use solidcraft_develop::CornerTailRefusal::*;
+fn corner_tail_message(reason: solidcraft_feature_sheet_metal::CornerTailRefusal) -> &'static str {
+    use solidcraft_feature_sheet_metal::CornerTailRefusal::*;
     match reason {
         NoLength => "the corner has no length",
         AlongBend => "the corner side runs along its bend",
@@ -544,7 +544,7 @@ impl SurfaceSheet {
         Ok(source)
     }
 
-    /// Changes the corner shared by two bend joints, as [`solidcraft_develop::Corner`] keys
+    /// Changes the corner shared by two bend joints, as [`solidcraft_feature_sheet_metal::Corner`] keys
     /// reliefs. The caller resolves saved source-edge identities to `joints` in the current
     /// build. `covering_joint` is one of those bends, never a panel name or pick index.
     /// An empty gap uses the rule's gap. Full overlap follows the sheet's thickness; partial
@@ -640,7 +640,7 @@ impl SurfaceSheet {
             let target = next.panels.get_mut(panel).ok_or_else(|| DocError::Invalid("the corner panel is no longer present".into()))?;
             let source = next_origins.get(panel).map(|source| copied_origins(source, &mut history_work)).unwrap_or_default();
             let (region, source) = if trace_tail(&target.region, &mut history_work) {
-                let result = solidcraft_develop::retarget_corner_tail_with_history(
+                let result = solidcraft_feature_sheet_metal::retarget_corner_tail_with_history(
                     &target.region,
                     [start, end],
                     anchor.origin,
@@ -654,7 +654,7 @@ impl SurfaceSheet {
                 (result.region, source)
             } else {
                 let region =
-                    solidcraft_develop::retarget_corner_tail(&target.region, [start, end], anchor.origin, anchor.dir, bend.length, old_cut, new_cut)
+                    solidcraft_feature_sheet_metal::retarget_corner_tail(&target.region, [start, end], anchor.origin, anchor.dir, bend.length, old_cut, new_cut)
                         .map_err(|reason| DocError::Invalid(corner_tail_message(reason).into()))?;
                 (region, RegionOrigins { outer: Vec::new(), holes: source.holes })
             };
@@ -3588,7 +3588,7 @@ impl SurfaceSheet {
         let mut breaks = vec![0.0, len];
         for r in &cuts {
             for l in std::iter::once(&r.outer).chain(&r.holes) {
-                breaks.extend(solidcraft_develop::crossings(&line, &l.segs).iter().map(|c| (c.4 - a_in).dot(d)));
+                breaks.extend(solidcraft_feature_sheet_metal::crossings(&line, &l.segs).iter().map(|c| (c.4 - a_in).dot(d)));
             }
         }
         breaks.retain(|s| (0.0..=len).contains(s));
@@ -3957,7 +3957,7 @@ pub(crate) fn close_corners_on(
             Some(into) if hf > h + 1e-9 && cut_f > 1e-12 => {
                 let mut work = crate::sheet::FlatWork::new();
                 if trace_tail(&rf, &mut work) {
-                    match solidcraft_develop::set_back_past_with_history(&rf, cf, mf, hf, h, into, cut_f) {
+                    match solidcraft_feature_sheet_metal::set_back_past_with_history(&rf, cf, mf, hf, h, into, cut_f) {
                         Some(result) => {
                             let source = tail_origins(&result.outer, of, &mut work);
                             (result.region, source)
@@ -3977,7 +3977,7 @@ pub(crate) fn close_corners_on(
             Some(into) if hw > h + 1e-9 && cut_w > 1e-12 => {
                 let mut work = crate::sheet::FlatWork::new();
                 if trace_tail(&rw, &mut work) {
-                    match solidcraft_develop::set_back_past_with_history(&rw, cw, mw, hw, h, into, cut_w) {
+                    match solidcraft_feature_sheet_metal::set_back_past_with_history(&rw, cw, mw, hw, h, into, cut_w) {
                         Some(result) => {
                             let source = tail_origins(&result.outer, ow, &mut work);
                             (result.region, source)
@@ -4417,10 +4417,10 @@ fn part_rip(
 /// Where a fold's `joint` puts one of its panels in space with the other at `at` (the `a` panel
 /// held where `held_a`, else the `b` panel), and its bend there: as the sheet's fold carries one
 /// from the other. Both panels' charts are the flat's.
-fn folded_joint(t: f64, k_factor: f64, joint: &Joint, at: Rigid3, held_a: bool) -> Option<(Rigid3, solidcraft_develop::Bent)> {
+fn folded_joint(t: f64, k_factor: f64, joint: &Joint, at: Rigid3, held_a: bool) -> Option<(Rigid3, solidcraft_feature_sheet_metal::Bent)> {
     let mut pair = joint.clone();
     (pair.a.panel, pair.b.panel) = (0, 1);
-    let sheet = solidcraft_develop::Sheet {
+    let sheet = solidcraft_feature_sheet_metal::Sheet {
         thickness: t,
         k_factor,
         panels: vec![Panel::default(), Panel::default()],
@@ -4428,8 +4428,8 @@ fn folded_joint(t: f64, k_factor: f64, joint: &Joint, at: Rigid3, held_a: bool) 
         ..Default::default()
     };
     let (held, other) = if held_a { (0, 1) } else { (1, 0) };
-    let dev = develop(&sheet, &[(held, solidcraft_develop::Rigid2::IDENTITY)]).ok()?;
-    let fold = solidcraft_develop::fold(&sheet, &dev, &[at]).ok()?;
+    let dev = develop(&sheet, &[(held, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).ok()?;
+    let fold = solidcraft_feature_sheet_metal::fold(&sheet, &dev, &[at]).ok()?;
     Some((fold.places.get(other).copied().flatten()?, fold.bends.first().copied().flatten()?))
 }
 
@@ -4445,7 +4445,7 @@ fn folded_joint(t: f64, k_factor: f64, joint: &Joint, at: Rigid3, held_a: bool) 
 fn keeps_clear(
     zone: &[Region2],
     piece: &Region2,
-    (bent, moved, here): (&solidcraft_develop::Bent, Rigid3, Rigid3),
+    (bent, moved, here): (&solidcraft_feature_sheet_metal::Bent, Rigid3, Rigid3),
     toward: bool,
     other: &Region2,
     there: Rigid3,
@@ -4503,7 +4503,7 @@ pub(crate) enum PieceMetal {
 /// linear in the depth), so least and greatest at their ends; and round the turn least and
 /// greatest at its ends, or where the arc faces along the axis (φ = atan2(b, a)) or against it
 /// (half a turn on), where that lies within the turn.
-fn bent_box(bent: &solidcraft_develop::Bent, region: &Region2, t: f64) -> solidcraft_geom::Aabb3 {
+fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f64) -> solidcraft_geom::Aabb3 {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let way = bent.flat_way();
     let (mut along, mut turn) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
@@ -4544,7 +4544,7 @@ fn bent_box(bent: &solidcraft_develop::Bent, region: &Region2, t: f64) -> solidc
 /// `depth` into the material, as `bent` folds it. Folded, `f` is `k + c·along + a·cos φ + b·sin φ`
 /// in the length `along` the bend and the turn `φ` round it, both linear along the edge: its
 /// greatest is at an end, or where its rate along the edge is nothing, found in closed form.
-fn bent_max(bent: &solidcraft_develop::Bent, f: &dyn Fn(Vec3) -> f64, (p, q): (Vec2, Vec2), depth: f64) -> f64 {
+fn bent_max(bent: &solidcraft_feature_sheet_metal::Bent, f: &dyn Fn(Vec3) -> f64, (p, q): (Vec2, Vec2), depth: f64) -> f64 {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let at = |along: f64, phi: f64| f(bent.at(along, phi, depth));
     let (f0, f_half, f_pi) = (at(0.0, 0.0), at(0.0, FRAC_PI_2), at(0.0, PI));
@@ -4691,7 +4691,7 @@ pub(crate) fn reaches(region: &Region2, band: &LapBand) -> Vec<(f64, f64)> {
                 along.push((sa.min(sb), sa.max(sb), inside.dot(band.into) > 0.0));
                 breaks.extend([sa, sb]);
             } else {
-                breaks.extend(solidcraft_develop::crossings(&line, std::slice::from_ref(s)).iter().map(|c| band.at(c.4).0));
+                breaks.extend(solidcraft_feature_sheet_metal::crossings(&line, std::slice::from_ref(s)).iter().map(|c| band.at(c.4).0));
             }
         }
     }
@@ -5043,7 +5043,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-    use solidcraft_develop::{
+    use solidcraft_feature_sheet_metal::{
         Anchor, Bend, CornerRelief, Datum, Joint, JointKind, Panel, Relief, Rigid2, Rigid3, Sheet, Tail, ZoneEnds, develop, fold,
     };
 
