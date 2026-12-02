@@ -259,6 +259,8 @@ pub struct Pointers {
     contacts: Vec<Contact>,
     /// The pen tip that pressed on the canvas, with every button held before its lift.
     pen_contact: Option<(i64, u16)>,
+    /// An eraser press, independent of the contact retained while a barrel button is held.
+    eraser_contact: Option<i64>,
     /// The latest hovering or held pointer's source, for tools that change with it.
     latest: Option<(Source, Pos2)>,
     /// This frame's events, kept for tools to read.
@@ -314,7 +316,10 @@ impl Pointers {
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
     pub fn begin_frame(&mut self, frame: PointerFrame, events: &[Event]) -> PlatformTaps {
-        let mut taps = PlatformTaps::default();
+        let mut taps = PlatformTaps {
+            stylus: stylus_touches(&self.contacts, self.pen_contact.map(|(id, _)| id), &mut self.eraser_contact, &frame, events),
+            ..Default::default()
+        };
         let mut pen_lift = None;
         let mut pen_seen = false;
         for e in &frame.events {
@@ -387,10 +392,64 @@ impl Pointers {
         }
         taps.pen_release = pen_lift.and_then(|at| matched_release(at, events));
         taps.pen_down = self.pen_contact.is_some() || pen_seen;
-        taps.stylus = frame.touch_sources.iter().filter(|(_, s)| matches!(s, Source::Pen | Source::Eraser)).map(|(id, _)| *id).collect();
         self.frame = frame;
         taps
     }
+}
+
+/// Keep a pen's mirrored touches with their contact even when the platform leaves the
+/// touch source unnamed. A touch starts at the contact's position; an explicitly named
+/// finger stays a finger. Include this frame's contact samples before its lift is applied,
+/// since a quick contact's touchstart and pen lift can arrive in one frame.
+fn stylus_touches(
+    contacts: &[Contact],
+    tip_contact: Option<i64>,
+    eraser_contact: &mut Option<i64>,
+    frame: &PointerFrame,
+    events: &[Event],
+) -> Vec<egui::TouchId> {
+    let mut stylus: Vec<_> =
+        frame.touch_sources.iter().filter(|(_, s)| matches!(s, Source::Pen | Source::Eraser)).take(MAX_TOUCH_SOURCES).map(|(id, _)| *id).collect();
+    if frame.lost {
+        *eraser_contact = None;
+        return stylus;
+    }
+    for e in frame.events.iter().filter(|e| e.is_pen()) {
+        if e.on_canvas && matches!(e.phase, Phase::Down | Phase::Move) && e.buttons & 32 != 0 {
+            *eraser_contact = Some(e.id);
+        } else if *eraser_contact == Some(e.id) && (e.buttons & 32 == 0 || e.phase == Phase::Cancel) {
+            *eraser_contact = None;
+        }
+    }
+    for (id, pos) in events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Touch { id, phase: egui::TouchPhase::Start, pos, .. } => Some((*id, *pos)),
+            _ => None,
+        })
+        .take(MAX_TOUCH_SOURCES)
+    {
+        if stylus.len() >= MAX_TOUCH_SOURCES {
+            break;
+        }
+        if stylus.contains(&id) || frame.touch_sources.iter().any(|(t, source)| *t == id && *source != Source::Unknown) {
+            continue;
+        }
+        // Mirrored starts coincide; allow only sub-point rounding, not release-click drift.
+        let at = |pen: Pos2| pen.is_finite() && pos.is_finite() && pen.distance(pos) <= 0.5;
+        let held = contacts.iter().any(|c| {
+            matches!(c.source, Source::Pen | Source::Eraser)
+                && (tip_contact == Some(c.id) || *eraser_contact == Some(c.id))
+                && c.on_canvas
+                && at(c.start)
+        });
+        let pressed =
+            frame.events.iter().any(|e| e.is_pen() && e.on_canvas && e.phase == Phase::Down && e.buttons & (1 | 32) != 0 && at(e.sample.pos));
+        if held || pressed {
+            stylus.push(id);
+        }
+    }
+    stylus
 }
 
 /// Whether a contact and an event are the same pointer: the same id from the same kind of device
@@ -434,6 +493,88 @@ mod tests {
             f.push(e);
         }
         f
+    }
+
+    #[test]
+    fn eraser_barrel_hover_does_not_claim_a_finger_touch() {
+        for barrel in [2, 4] {
+            let mut pointers = Pointers::default();
+            let touch =
+                |id| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase: egui::TouchPhase::Start, pos: P, force: None };
+            let eraser = |phase, buttons| PointerEvent {
+                button: (phase == Phase::Down).then_some(5),
+                buttons,
+                ..PointerEvent::new(Source::Eraser, 1, phase, P, 0.0)
+            };
+            let down = pointers.begin_frame(frame(vec![eraser(Phase::Down, 32)]), &[touch(7)]);
+            assert!(down.stylus.contains(&egui::TouchId(7)), "an eraser in contact owns its touch");
+            let held = pointers.begin_frame(PointerFrame::default(), &[touch(8)]);
+            assert!(held.stylus.contains(&egui::TouchId(8)), "contact can precede its touch's frame");
+            let lifted = pointers.begin_frame(frame(vec![eraser(Phase::Move, barrel)]), &[touch(9)]);
+            assert!(lifted.stylus.is_empty(), "a finger can start in the same frame as the eraser lifts");
+            assert_eq!(pointers.contacts().len(), 1, "the barrel retains the contact");
+            assert_eq!(pointers.contacts()[0].source, Source::Eraser);
+            let hover = pointers.begin_frame(PointerFrame::default(), &[touch(10)]);
+            assert!(hover.stylus.is_empty(), "a lifted eraser with barrel {barrel} held does not own a finger's touch");
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let tip = pointers.begin_frame(PointerFrame::default(), &[touch(11)]);
+            assert!(tip.stylus.contains(&egui::TouchId(11)), "the tip can press while the contact still retains its eraser source");
+        }
+    }
+
+    fn touch_start(id: u64, pos: Pos2) -> Event {
+        Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase: egui::TouchPhase::Start, pos, force: None }
+    }
+
+    #[test]
+    fn stylus_touch_matches_the_landing_point_after_the_pen_moves() {
+        for together in [false, true] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let start = touch_start(7, P + vec2(0.25, 0.0));
+            let touches = if together { vec![start.clone()] } else { Vec::new() };
+            let moved = pointers.begin_frame(frame(vec![pen(1, Phase::Move, P + vec2(40.0, 0.0), 1, true)]), &touches);
+            let taps = if together { moved } else { pointers.begin_frame(PointerFrame::default(), &[start]) };
+            assert!(taps.stylus.contains(&egui::TouchId(7)), "same frame {together}: a mirror starts where the pen landed");
+        }
+    }
+
+    #[test]
+    fn stylus_touch_does_not_claim_a_finger_at_the_moving_tip() {
+        for together in [false, true] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let at = P + vec2(40.0, 0.0);
+            let start = touch_start(7, at);
+            let touches = if together { vec![start.clone()] } else { Vec::new() };
+            let moved = pointers.begin_frame(frame(vec![pen(1, Phase::Move, at, 1, true)]), &touches);
+            let taps = if together { moved } else { pointers.begin_frame(PointerFrame::default(), &[start]) };
+            assert!(taps.stylus.is_empty(), "same frame {together}: the moving tip is not the touch's landing point");
+        }
+    }
+
+    #[test]
+    fn stylus_touch_keeps_a_named_finger_at_the_pen_position() {
+        let mut input = frame(vec![pen(1, Phase::Down, P, 1, true)]);
+        input.note_touch_source(egui::TouchId(7), Source::Touch);
+        let taps = Pointers::default().begin_frame(input, &[touch_start(7, P)]);
+        assert!(taps.stylus.is_empty(), "an explicit finger source wins over matching positions");
+    }
+
+    #[test]
+    fn stylus_touch_keeps_a_finger_near_the_landing_point() {
+        for held in [false, true] {
+            let mut pointers = Pointers::default();
+            let down = frame(vec![pen(1, Phase::Down, P, 1, true)]);
+            let input = if held {
+                pointers.begin_frame(down, &[]);
+                PointerFrame::default()
+            } else {
+                down
+            };
+            let taps = pointers.begin_frame(input, &[touch_start(7, P + vec2(2.0, 0.0))]);
+            assert!(taps.stylus.is_empty(), "held {held}: a nearby finger is not the pen's mirror");
+        }
     }
 
     /// Positions that are not numbers drop the event; every other number is clamped to its range
