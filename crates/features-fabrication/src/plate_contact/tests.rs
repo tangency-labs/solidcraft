@@ -763,3 +763,90 @@ fn an_arc_with_one_end_inside_is_measured_only_inside() {
     assert!((clipped_distance(&band, &disk, q) - 9.0).abs() < 1e-9);
     assert_eq!(clipped_distance(&disk, &band, Point2::new(3.0, 0.5)), 0.0);
 }
+
+/// Every face plane of a box `lo`–`hi`, outward.
+fn box_planes(lo: [f64; 3], hi: [f64; 3]) -> [Plane; 6] {
+    [
+        plane(lo[0], 0.0, 0.0, -1.0, 0.0, 0.0),
+        plane(hi[0], 0.0, 0.0, 1.0, 0.0, 0.0),
+        plane(0.0, lo[1], 0.0, 0.0, -1.0, 0.0),
+        plane(0.0, hi[1], 0.0, 0.0, 1.0, 0.0),
+        plane(0.0, 0.0, lo[2], 0.0, 0.0, -1.0),
+        plane(0.0, 0.0, hi[2], 0.0, 0.0, 1.0),
+    ]
+}
+
+/// #24937: Base (0,0,0)–(80,40,4), Wall 4 thick standing on its top (z = 4) at y ∈ [18, 22],
+/// 30 high, flush with Base's end at x = 0, at x = 80, at both, or at neither (x ∈ [10, 70],
+/// the case that always built). On P (z = 4) every Wall is a touch joint, 4 thick, its strip as
+/// long as the Wall. Every other face plane of Base is read without a refusal: Wall's end face
+/// lying in Base's end plane (x = 0 or 80) is T's section there, the face itself, 4 × 30 = 120,
+/// and it only meets Base's end face (y ∈ [0, 40], z ∈ [0, 4]) along the edge z = 4.
+#[test]
+fn a_wall_flush_with_the_slot_plates_edge_is_read() {
+    let mut k = solidcore::kernel::Kernel::default();
+    let (base_lo, base_hi) = ([0.0, 0.0, 0.0], [80.0, 40.0, 4.0]);
+    let base = box_solid(&mut k, base_lo, base_hi);
+    for (x0, x1) in [(0.0, 70.0), (10.0, 80.0), (0.0, 80.0), (10.0, 70.0)] {
+        let wall = box_solid(&mut k, [x0, 18.0, 4.0], [x1, 22.0, 34.0]);
+        let got = pair_at(&mut k, &wall, &base, plane(0.0, 0.0, 4.0, 0.0, 0.0, 1.0), TOL)
+            .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"))
+            .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"));
+        assert_eq!(got.contact, Contact::Touch { delta: 0.0 });
+        assert!((got.faces.thickness - 4.0).abs() < 1e-9, "{got:?}");
+        for p in box_planes(base_lo, base_hi) {
+            if let Err(e) = pair_at(&mut k, &wall, &base, p, TOL) {
+                panic!("{x0}..{x1} at {p:?}: {e:?}");
+            }
+        }
+        for x in [0.0, 80.0] {
+            let end = frame_at([x, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+            let got = footprint_across(&k, &wall, &end, TOL).unwrap_or_else(|e| panic!("{x0}..{x1} across x = {x}: {e:?}"));
+            let a = areas(&got);
+            if x == x0 || x == x1 {
+                assert!(a.len() == 1 && (a[0] - 120.0).abs() < 1e-9, "{a:?}");
+            } else {
+                assert!(a.is_empty(), "{a:?}");
+            }
+        }
+    }
+}
+
+/// #24937 (third case): an end panel (10,4,0)–(14,40,30) between sides as tall as it, here
+/// Side (0,0,0)–(100,4,30): End stands against Side's face y = 4 and is flush with Side's top
+/// (z = 30) and bottom (z = 0). Every face plane of Side is read without a refusal; End's top
+/// face lying in z = 30 is its section there, 4 × 36 = 144.
+#[test]
+fn a_panel_as_tall_as_its_slot_plate_is_read() {
+    let mut k = solidcore::kernel::Kernel::default();
+    let (lo, hi) = ([0.0, 0.0, 0.0], [100.0, 4.0, 30.0]);
+    let side = box_solid(&mut k, lo, hi);
+    let end = box_solid(&mut k, [10.0, 4.0, 0.0], [14.0, 40.0, 30.0]);
+    for p in box_planes(lo, hi) {
+        if let Err(e) = pair_at(&mut k, &end, &side, p, TOL) {
+            panic!("at {p:?}: {e:?}");
+        }
+    }
+    for z in [0.0, 30.0] {
+        let at = frame_at([0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let a = areas(&footprint_across(&k, &end, &at, TOL).expect("across"));
+        assert!(a.len() == 1 && (a[0] - 144.0).abs() < 1e-9, "z = {z}: {a:?}");
+    }
+}
+
+/// #24937: two 12 mm walls sharing a 12 x 12 corner column (A along x, B along y) overlap edge
+/// to edge at a corner, either one as the tab plate. A wall through the middle of the other, a
+/// wall butting the other's face and one beside its end are not such corners.
+#[test]
+fn corner_overlap_only_for_walls_ending_in_each_other() {
+    let a = ([0.0, 0.0, 0.0], [200.0, 12.0, 100.0]);
+    let b = ([0.0, 0.0, 0.0], [12.0, 150.0, 100.0]);
+    assert!(corner_overlap(b, a, TOL) && corner_overlap(a, b, TOL));
+    let through = ([90.0, 0.0, 0.0], [102.0, 150.0, 100.0]);
+    assert!(!corner_overlap(through, a, TOL));
+    let butt = ([0.0, 12.0, 0.0], [12.0, 150.0, 100.0]);
+    assert!(!corner_overlap(butt, a, TOL) && !corner_overlap(a, butt, TOL));
+    let beside = ([-12.0, 0.0, 0.0], [0.0, 150.0, 100.0]);
+    assert!(!corner_overlap(beside, a, TOL));
+    assert_eq!(PairSkip::CornerOverlap.reason_id(), "corner_overlap");
+}

@@ -26,8 +26,30 @@ pub struct TabSlotCut {
     pub plan: Vec<StretchPlan>,
 }
 
+/// The refusal of a joint whose tab plate's section across the slot plate's face does not
+/// close, near `at` (model space, mm): `names` are the tab and slot plates' names where the
+/// caller knows them (#25109).
+#[must_use]
+pub fn open_section_text(names: Option<(&str, &str)>, at: [f64; 3]) -> String {
+    let [x, y, z] = at;
+    match names {
+        Some((tab, slot)) => format!("{WHAT}: {tab} → {slot}: the section across {slot}'s face does not close near ({x:.2}, {y:.2}, {z:.2}) mm"),
+        None => format!("{WHAT}: the section across the slot plate's face does not close near ({x:.2}, {y:.2}, {z:.2}) mm"),
+    }
+}
+
+/// [`kernel_error`], naming the plates of a section left open: `names(joint)` gives the tab and
+/// slot plates' names of the joint the kernel names (or of the one joint, `None`).
+fn named_error<'a>(e: solidcore_ops::Error, names: impl Fn(Option<usize>) -> Option<(&'a str, &'a str)>) -> KernelError {
+    match e {
+        solidcore_ops::Error::SectionOpen { at, joint } => KernelError::Invalid(open_section_text(names(joint), at)),
+        e => kernel_error(e),
+    }
+}
+
 fn kernel_error(e: solidcore_ops::Error) -> KernelError {
     match e {
+        solidcore_ops::Error::SectionOpen { at, .. } => KernelError::Invalid(open_section_text(None, at)),
         solidcore_ops::Error::Empty => KernelError::Invalid(format!("{WHAT}: a plate has no size")),
         solidcore_ops::Error::Unsupported(m) => KernelError::Invalid(format!("{WHAT}: {m}")),
         e @ (solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument) => KernelError::Invalid(format!("{WHAT}: {e}")),
@@ -75,9 +97,25 @@ pub fn plan(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> R
 /// Those of [`plan`], and [`KernelError::Failed`] for a failed boolean or a result the record
 /// cannot carry.
 pub fn cut(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Result<core::result::Result<TabSlotCut, PairSkip>> {
+    cut_named(tab, slot, None, p, spec, tol)
+}
+
+/// [`cut`], with the tab and slot plates' `names` for its refusals (a section that does not
+/// close names both plates and where).
+///
+/// # Errors
+/// Those of [`cut`].
+pub fn cut_named(
+    tab: &Body,
+    slot: &Body,
+    names: Option<(&str, &str)>,
+    p: Plane,
+    spec: TabSlotSpec,
+    tol: f64,
+) -> Result<core::result::Result<TabSlotCut, PairSkip>> {
     let (t, s) = ops_pair(tab, slot)?;
     let (t, s) = (&t.0, &s.0);
-    guard(WHAT, || match t.tab_slot_cut(s, p, spec, tol).map_err(kernel_error)? {
+    guard(WHAT, || match t.tab_slot_cut(s, p, spec, tol).map_err(|e| named_error(e, |_| names))? {
         Err(skip) => Ok(Err(skip)),
         Ok(c) => Ok(Ok(TabSlotCut { tab_plate: back(&c.tab_plate)?, slot_plate: back(&c.slot_plate)?, plan: c.plan })),
     })
@@ -130,18 +168,26 @@ pub fn joints(plates: &[&Body], joints: &[(usize, usize, Plane)], spec: TabSlotS
 /// in thickness, so in their default tab width and overshoot, and each joint's skips are decided
 /// on the tabs it will cut.
 ///
+/// `names[i]` names `plates[i]` in its refusals (a section that does not close names the
+/// joint's two plates and where); a plate past `names` goes unnamed.
+///
 /// # Errors
 /// Those of [`joints`], and [`KernelError::Invalid`] when `specs` and `joints` differ in length.
 pub fn joints_each(
     plates: &[&Body],
+    names: &[String],
     joints: &[(usize, usize, Plane)],
     specs: &[TabSlotSpec],
     tol: f64,
 ) -> Result<(Vec<Option<JointSkip>>, Vec<usize>)> {
     let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
+    let pair = |j: Option<usize>| {
+        let &(t, s, _) = joints.get(j?)?;
+        Some((names.get(t)?.as_str(), names.get(s)?.as_str()))
+    };
     guard(WHAT, || {
         let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        solidcraft_features_fabrication::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error)
+        solidcraft_features_fabrication::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(|e| named_error(e, pair))
     })
 }
 
@@ -152,6 +198,16 @@ mod tests {
     use solidcore_record::Vec3;
 
     const TOL: f64 = 1.0e-3;
+
+    #[test]
+    fn open_section_names_both_plates_and_where() {
+        let at = [111.0, 171.826, 137.0];
+        let e = named_error(solidcore_ops::Error::SectionOpen { at, joint: Some(1) }, |j| (j == Some(1)).then_some(("Divider", "End A")));
+        let KernelError::Invalid(text) = e else { panic!("{e:?}") };
+        assert_eq!(text, "tab and slot: Divider → End A: the section across End A's face does not close near (111.00, 171.83, 137.00) mm");
+        let KernelError::Invalid(text) = kernel_error(solidcore_ops::Error::SectionOpen { at, joint: None }) else { panic!() };
+        assert_eq!(text, "tab and slot: the section across the slot plate's face does not close near (111.00, 171.83, 137.00) mm");
+    }
 
     /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top.
     fn fixture_f() -> (Body, Body, Plane) {

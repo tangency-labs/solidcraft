@@ -23,10 +23,12 @@
 //! | [`PairSkip`], [`PairJoint`], [`pair`] | none |
 //! | [`with_swap`]          | none     |
 //! | [`pair_at`]            | none     |
+//! | [`corner_overlap`]     | none     |
 
 use solidcore::error::{Result, SolidError};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
+use solidcore::topology::Brep;
 
 /// Two plane normals within this angle (radians) of each other are parallel; a normal within it
 /// of square to another is square. Picked well under any angle a person draws on purpose and well
@@ -34,6 +36,11 @@ use solidcore::math::{Point3, Vec3};
 pub const SQUARE_SLACK: f64 = 1.0e-6;
 
 const OP: &str = "plate_contact";
+
+/// What [`footprint_across`] refuses a section with whose curves do not join into closed loops:
+/// the [`solidcore::error::Reason::Failed`] phrase of its [`solidcore::error::Failure`], whose site is
+/// the point where the loop stays open (#25109).
+pub use solidcore::error::OPEN_SECTION;
 
 /// An oriented plane: the points `x` with `normal · x = offset`, `normal` a unit vector pointing
 /// out of the material of the face it was read from.
@@ -455,7 +462,7 @@ pub fn strip_defects(sigma: &solidcore::prism::profile::Region2, d: solidcore::m
 /// exactly in P; those of the topology walk.
 pub fn footprint_on(
     k: &solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
+    t: &Brep,
     frame: &solidcore::eval::Frame,
     tol: f64,
 ) -> Result<Vec<solidcore::prism::profile::Region2>> {
@@ -502,11 +509,13 @@ pub fn footprint_on(
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite; `Unsupported` for a section
-/// curve not read exactly in the frame, a section that does not close, or a loop whose turning or
-/// place is not decided; those of the section.
+/// curve not read exactly in the frame, or a loop whose turning or place is not decided;
+/// [`SolidError::Failed`] for a section that does not close ([`OPEN_SECTION`]), at the point in
+/// model space where its loop stays open (the [`solidcore::error::Site`]'s `at`), caused by the
+/// `Unsupported` it was refused with before; those of the section.
 pub fn footprint_across(
     k: &solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
+    t: &Brep,
     frame: &solidcore::eval::Frame,
     tol: f64,
 ) -> Result<Vec<solidcore::prism::profile::Region2>> {
@@ -530,9 +539,52 @@ pub fn footprint_across(
             runs.push(pieces);
         }
     }
+    // T's faces lying in P (a T flush with it, #24937): the section there is the face itself.
+    // Upstream's section gives only some of such a face's edges, an open run; the runs along
+    // those faces' edges are left out and the faces taken whole.
+    let in_plane = solidcore::prism::sheet::planar_face_regions(k, t, frame, tol, |face, normal| {
+        if normal.is_none() {
+            return Ok(false);
+        }
+        let loops = solidcore::query::api_queries::face_get_boundary_loops(t, face)?;
+        for &e in &loops.edges {
+            let ends = [solidcore::topology::edge::start_vertex(t, e)?, solidcore::topology::edge::end_vertex(t, e)?];
+            for v in ends.into_iter().flatten() {
+                let level = solidcore::prism::profile::height(frame, t.vertex(v)?.point);
+                if level.is_nan() || level.abs() > tol {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?
+    .regions;
+    let on_face_edge = |seg: &Seg2| {
+        let q = seg.point_at(0.5);
+        in_plane.iter().any(|r| std::iter::once(&r.outer).chain(&r.holes).any(|lp| lp.segs.iter().any(|s| seg_distance(s, q) <= tol)))
+    };
+    runs.retain(|r| !r.iter().all(on_face_edge));
     let near = |a: solidcore::math::Point2, b: solidcore::math::Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
     let start = |r: &[Seg2]| r.first().map(|s| s.point_at(0.0));
     let end = |r: &[Seg2]| r.last().map(|s| s.point_at(1.0));
+    // P touching a curved face of T along a line (P through a fillet's tangent seam, #25109)
+    // gives that line twice: from the flat face it bounds and from the curved face it touches.
+    // The copy adds no area and would leave its loop open; one copy is kept.
+    let same_run = |a: &[Seg2], b: &[Seg2]| {
+        let (Some(sa), Some(ea), Some(sb), Some(eb)) = (start(a), end(a), start(b), end(b)) else {
+            return false;
+        };
+        ((near(sa, sb) && near(ea, eb)) || (near(sa, eb) && near(ea, sb)))
+            && a.iter().all(|s| b.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
+            && b.iter().all(|s| a.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
+    };
+    let mut kept: Vec<Vec<Seg2>> = Vec::new();
+    for r in runs {
+        if !kept.iter().any(|k| same_run(k, &r)) {
+            kept.push(r);
+        }
+    }
+    let mut runs = kept;
     // join the curves end to end into closed loops
     let mut loops: Vec<Loop2> = Vec::new();
     while let Some(first) = runs.pop() {
@@ -548,11 +600,11 @@ pub fn footprint_across(
                 if near(at, begin) {
                     break;
                 }
-                return Err(refused("a section that does not close"));
+                return Err(open_section(frame, at));
             };
             // `swap_remove(i)` without a panic path: the last run takes the place of run i
             let Some(last) = runs.pop() else {
-                return Err(refused("a section that does not close"));
+                return Err(open_section(frame, at));
             };
             let run = match runs.get_mut(i) {
                 Some(slot) => std::mem::replace(slot, last),
@@ -606,6 +658,7 @@ pub fn footprint_across(
         hole.holes.push(lp.reversed());
     }
     let mut out: Vec<Region2> = regions.into_iter().flatten().collect();
+    out.extend(in_plane);
     solidcore::prism::sheet::canonical(&mut out, tol)?;
     Ok(out)
 }
@@ -624,13 +677,7 @@ pub fn footprint_across(
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite; `Unsupported` for a far face
 /// whose outward side is not decided, or a section and face whose overlap is not decided; those
 /// of the reads and the section.
-pub fn passes_through(
-    k: &solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
-    t: &solidcore::topology::Brep,
-    frame: &solidcore::eval::Frame,
-    tol: f64,
-) -> Result<bool> {
+pub fn passes_through(k: &solidcore::kernel::Kernel, s: &Brep, t: &Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<bool> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -710,11 +757,15 @@ pub enum PairSkip {
     PassesThrough,
     /// T meets S in several planes and no face pick (`near`) chooses one (design v2 4.2, 5.3).
     SeveralContacts,
+    /// T and S overlap edge to edge at a corner ([`corner_overlap`], #24937): each ends inside
+    /// the other's thickness, so a slot would open S's edge. That corner is a finger joint's.
+    CornerOverlap,
 }
 
 impl PairSkip {
     /// The skip's reason id of design v2 11.3 (pair level): `no_contact`, `end_not_flat`,
-    /// `not_a_plate`, `not_square`, `swapped`, `passes_through` or `several_contacts`. A touch or
+    /// `not_a_plate`, `not_square`, `swapped`, `passes_through`, `several_contacts` or
+    /// `corner_overlap`. A touch or
     /// an overlap, which [`pair`] never gives as a skip, reads `not_a_plate`.
     #[must_use]
     pub const fn reason_id(&self) -> &'static str {
@@ -726,6 +777,7 @@ impl PairSkip {
             Self::Swapped => "swapped",
             Self::PassesThrough => "passes_through",
             Self::SeveralContacts => "several_contacts",
+            Self::CornerOverlap => "corner_overlap",
         }
     }
 }
@@ -813,7 +865,7 @@ struct FaceRead {
 }
 
 /// Every face of `b` read over `frame` ([`FaceRead`]); nothing is changed and no region is built.
-fn read_faces(k: &solidcore::kernel::Kernel, b: &solidcore::topology::Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<Vec<FaceRead>> {
+fn read_faces(k: &solidcore::kernel::Kernel, b: &Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<Vec<FaceRead>> {
     let read = std::cell::RefCell::new(Vec::new());
     solidcore::prism::sheet::planar_face_regions(k, b, frame, tol, |face, normal| {
         let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
@@ -869,12 +921,7 @@ fn frame_of(p: Plane) -> Result<solidcore::eval::Frame> {
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane; those of the
 /// face reads.
-pub fn slot_face(
-    k: &mut solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<Vec<solidcore::prism::profile::Region2>> {
+pub fn slot_face(k: &mut solidcore::kernel::Kernel, s: &Brep, p: Plane, tol: f64) -> Result<Vec<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -886,7 +933,7 @@ pub fn slot_face(
 /// [`slot_face`] in `frame` (`p`'s, already checked).
 fn face_regions_in(
     k: &mut solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
+    s: &Brep,
     p: Plane,
     frame: &solidcore::eval::Frame,
     tol: f64,
@@ -911,13 +958,7 @@ fn face_regions_in(
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane;
 /// `Unsupported` for an overlap not decided; those of the reads and the section.
-pub fn strip(
-    k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<Option<solidcore::prism::profile::Region2>> {
+pub fn strip(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, tol: f64) -> Result<Option<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -975,7 +1016,7 @@ pub fn strip_across(sigma: &solidcore::prism::profile::Region2, d: solidcore::ma
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane; those of the
 /// face reads.
-pub fn slot_thickness(k: &mut solidcore::kernel::Kernel, s: &solidcore::topology::Brep, p: Plane, tol: f64) -> Result<Option<f64>> {
+pub fn slot_thickness(k: &mut solidcore::kernel::Kernel, s: &Brep, p: Plane, tol: f64) -> Result<Option<f64>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1013,7 +1054,7 @@ pub enum FarSide {
 /// placement cannot decide; those of the face reads.
 pub fn slot_thickness_under(
     k: &mut solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
+    s: &Brep,
     p: Plane,
     outline: &solidcore::prism::profile::Loop2,
     tol: f64,
@@ -1083,13 +1124,7 @@ fn boxes_apart(a: &solidcore::prism::profile::Loop2, b: &solidcore::prism::profi
 ///
 /// [`SolidError::InvalidInput`] for a bad plane, a `t_s` not finite and positive or an `over`
 /// not finite and non-negative; those of the extrusion.
-pub fn slot_prism(
-    k: &mut solidcore::kernel::Kernel,
-    p: Plane,
-    outline: &solidcore::prism::profile::Region2,
-    t_s: f64,
-    over: f64,
-) -> Result<solidcore::topology::Brep> {
+pub fn slot_prism(k: &mut solidcore::kernel::Kernel, p: Plane, outline: &solidcore::prism::profile::Region2, t_s: f64, over: f64) -> Result<Brep> {
     check_plane(p)?;
     if !(t_s.is_finite() && t_s > 0.0 && over.is_finite() && over >= 0.0) {
         return Err(invalid("the slot plate's thickness must be positive and the overshoot non-negative"));
@@ -1112,7 +1147,7 @@ pub fn tab_prism(
     d: solidcore::math::Vec2,
     outline: &solidcore::prism::profile::Region2,
     faces: (f64, f64),
-) -> Result<solidcore::topology::Brep> {
+) -> Result<Brep> {
     check_plane(p)?;
     if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
@@ -1145,8 +1180,8 @@ fn first_touch(t_faces: &[FaceRead], p: Plane, tol: f64) -> Result<Option<f64>> 
 /// from T's section by `p` (`across_has_area`); `frame` is `p`'s, already checked.
 fn sigma_of(
     k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
+    t: &Brep,
+    s: &Brep,
     p: Plane,
     frame: &solidcore::eval::Frame,
     touch: Option<f64>,
@@ -1208,13 +1243,7 @@ fn sigma_of(
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane;
 /// `Unsupported` for an overlap or a distance not decided, a face whose outward side is not
 /// decided; those of the reads, the section and [`pair`].
-pub fn pair_at(
-    k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<core::result::Result<PairJoint, PairSkip>> {
+pub fn pair_at(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, tol: f64) -> Result<core::result::Result<PairJoint, PairSkip>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1251,6 +1280,32 @@ pub fn pair_at(
 pub fn boxes_gap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), tol: f64) -> Option<f64> {
     let gap = a.0.iter().zip(&a.1).zip(b.0.iter().zip(&b.1)).map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0)).fold(0.0_f64, det::hypot);
     (gap > tol).then_some(gap)
+}
+
+/// Whether two plates' exact boxes (`t` the tab plate's, `s` the slot plate's, each least corner
+/// then greatest) overlap edge to edge at a corner (#24937): they share a volume (more than `tol`
+/// along every axis), and along one axis the overlap is all of T while S ends in it and runs on
+/// past its other side, and along another axis the overlap is all of S while T ends in it and
+/// runs on past its other side. Each plate's end then lies inside the other's thickness, as two
+/// walls meet at a box's corner, and a slot would open S's edge. A plate through the middle of
+/// the other (S runs on past both sides), a butt or a plate beside the other (no shared volume)
+/// is not such a corner.
+#[must_use]
+pub fn corner_overlap(t: ([f64; 3], [f64; 3]), s: ([f64; 3], [f64; 3]), tol: f64) -> bool {
+    let lo = [0, 1, 2].map(|i| t.0[i].max(s.0[i]));
+    let hi = [0, 1, 2].map(|i| t.1[i].min(s.1[i]));
+    if (0..3).any(|i| hi[i] - lo[i] <= tol) {
+        return false;
+    }
+    // Along axis `i` the overlap is all of `a`, and `b` ends at one side of it and runs on past
+    // the other.
+    let spans_and_ends = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), i: usize| {
+        let all_of_a = (a.0[i] - lo[i]).abs() <= tol && (a.1[i] - hi[i]).abs() <= tol;
+        let b_ends_low = (b.0[i] - lo[i]).abs() <= tol && b.1[i] > hi[i] + tol;
+        let b_ends_high = (b.1[i] - hi[i]).abs() <= tol && b.0[i] < lo[i] - tol;
+        all_of_a && (b_ends_low || b_ends_high)
+    };
+    (0..3).any(|i| spans_and_ends(t, s, i) && (0..3).any(|j| j != i && spans_and_ends(s, t, j)))
 }
 
 /// Which of several contacts a face pick `near` chooses (design v2 4.2): `distances` are each
@@ -1309,14 +1364,7 @@ fn seg_distance(seg: &solidcore::prism::profile::Seg2, q: solidcore::math::Point
 /// # Errors
 ///
 /// Those of [`strip`]; [`SolidError::InvalidInput`] for a `near` that is not finite.
-pub fn contact_distance(
-    k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    near: Point3,
-    tol: f64,
-) -> Result<Option<f64>> {
+pub fn contact_distance(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, near: Point3, tol: f64) -> Result<Option<f64>> {
     if !(near.x.is_finite() && near.y.is_finite() && near.z.is_finite()) {
         return Err(invalid("the face pick is not finite"));
     }
@@ -1466,6 +1514,15 @@ pub fn eased_edge(bounds: &[StripBound], n: Vec3, along: Vec3, t: f64, tol: f64)
 /// `1/√3`, so one always qualifies.
 fn leads(v: Vec3) -> bool {
     [v.x, v.y, v.z].into_iter().find(|c| c.abs() > SQUARE_SLACK).is_some_and(|c| c > 0.0)
+}
+
+/// [`footprint_across`]'s refusal of a section whose loop stays open at `at` (in `frame`'s
+/// plane): [`OPEN_SECTION`], sited at `at` in model space, caused by the `Unsupported` it was.
+fn open_section(frame: &solidcore::eval::Frame, at: solidcore::math::Point2) -> SolidError {
+    solidcore::error::Failure::new("plate_contact::footprint_across", solidcore::error::Reason::Failed(OPEN_SECTION))
+        .or_at(solidcore::error::Site::point(solidcore::prism::profile::to_world(frame, at, 0.0)))
+        .caused_by(SolidError::Unsupported { operation: OP, reason: OPEN_SECTION })
+        .into_error()
 }
 
 fn invalid(reason: &'static str) -> SolidError {
