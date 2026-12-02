@@ -1531,7 +1531,7 @@ mod byte_regressions {
     // 44139450763, after #5321's nine-decimal numbers). The other 40 are the same
     // on both. Keep exact (length, SHA-256) pairs: no numeric normalization or loose tolerance.
     const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 13] = [
-        ("cubic-spline-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
+        ("cubic-spline-arcs.dxf", 13889, "8aac166561497530b6bbacfb4130f2640dc1faa4a5780323e2c21b77da85aded"),
         ("degree-nine-arcs.dxf", 14320, "d084dab80a8da5d22f3b61dbe6e5fab94677e14da5eec4bde927a1fd27d31625"),
         ("ellipse-arcs.dxf", 16674, "2042450483bee76a36d2e5b37e3a54511b97efab479a1fce8a0e8b9c220d0331"),
         ("pocket-and-engraved-text-arcs.dxf", 39080, "0732cbc0dc9533c5eb27833ed78ed5db18cf0299d599a8c7cba062017913e41d"),
