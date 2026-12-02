@@ -545,6 +545,9 @@ mod tests {
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files","label":"Cut sheets"},
                 {"name":"list","kind":"exporter","extensions":["csv"]}
@@ -556,6 +559,7 @@ mod tests {
             shader_settings: Default::default(),
             pictures: Vec::new(),
             declarations: Default::default(),
+            panel_entries: Default::default(),
         };
         h.app.plugin_slots.inventory = Some(Inventory { root: None, plugins: vec![plugin], skipped: vec![] });
         let rows = export_slots(&h.app);
@@ -580,11 +584,15 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"report","effect":"read","slots":[
                     {"kind":"menu","name":"Manufacturing"}, {"kind":"menu","name":"Plugins"},

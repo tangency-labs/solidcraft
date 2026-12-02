@@ -264,11 +264,17 @@ fn a_polyline_has_a_segment_per_unit() {
 }
 
 fn quarter_form(o: [f64; 3], r: f64) -> Record {
+    quarter_ellipse_form(o, r, r)
+}
+
+/// The quarter of the ellipse of radii `rx` and `ry` along x and y about `o` from its x end to its
+/// y end, as the exact rational quadratic.
+fn quarter_ellipse_form(o: [f64; 3], rx: f64, ry: f64) -> Record {
     let w = core::f64::consts::FRAC_1_SQRT_2;
     let h = vec![
-        [o[0] + r, o[1], o[2], 1.0],
-        [(o[0] + r) * w, (o[1] + r) * w, o[2] * w, w],
-        [o[0], o[1] + r, o[2], 1.0],
+        [o[0] + rx, o[1], o[2], 1.0],
+        [(o[0] + rx) * w, (o[1] + ry) * w, o[2] * w, w],
+        [o[0], o[1] + ry, o[2], 1.0],
     ];
     Record::RationalSpline {
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -307,6 +313,34 @@ fn a_circle_on_its_form_keeps_it_and_a_moved_form_is_refused() {
         end: [1.0, 0.0, 0.0],
     };
     assert!(conic_on_form_if_proved(&k, &line, &on).is_err());
+}
+
+/// An ellipse on its NURBS form keeps it, over the angles of its ends, as a circle does. A form
+/// of the radii the other way round, or of one radius 1e-9 smaller, is not proved on the record's
+/// ellipse, and a reader drops the label (#23062).
+#[test]
+fn an_ellipse_on_its_form_keeps_it_and_a_form_off_it_is_not_proved() {
+    let k = k();
+    let ellipse = |radii: [f64; 2]| Record::Ellipse {
+        frame: frame([1.0, 2.0, 0.0]),
+        radii,
+    };
+    let on = quarter_ellipse_form([1.0, 2.0, 0.0], 3.0, 1.25);
+    let c = conic_on_form(&k, &ellipse([3.0, 1.25]), &on).unwrap();
+    let crate::curve::curve::CurveKind::Ellipse(e) = c.kind() else {
+        panic!("not a conic")
+    };
+    let ivl = e.base().natural_interval();
+    near(at(&k, &c, ivl.min()), [4.0, 2.0, 0.0], 1e-14);
+    near(at(&k, &c, ivl.max()), [1.0, 3.25, 0.0], 1e-14);
+    for radii in [[1.25, 3.0], [3.0 + 1e-9, 1.25], [3.0, 1.25 + 1e-9]] {
+        assert!(
+            conic_on_form_if_proved(&k, &ellipse(radii), &on)
+                .unwrap()
+                .is_none(),
+            "{radii:?}"
+        );
+    }
 }
 
 /// A pcurve's knots go affinely onto its edge's kernel interval; its points are the record's.

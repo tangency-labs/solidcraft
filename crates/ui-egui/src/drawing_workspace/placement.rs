@@ -2,7 +2,7 @@ use egui::{Stroke, vec2};
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
 use solidcraft_engine::doc::Document;
-use solidcraft_engine::doc::drawing::{Drawing, view::Beside};
+use solidcraft_engine::doc::drawing::{Drawing, fold::Axonometry, view::Beside};
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_engine::geom::drawing_view::ProjectedSide;
@@ -87,7 +87,13 @@ impl Placement {
 
     #[cfg(test)]
     pub(super) fn request(&self, drawing: &Drawing) -> Option<Value> {
-        self.target(drawing, Vec2::new(0.0, 0.0)).map(|(_, _, request)| request)
+        self.request_at(drawing, Vec2::new(0.0, 0.0))
+    }
+
+    /// The request the preview snapshots with the pointer at `cursor` on the sheet.
+    #[cfg(test)]
+    pub(super) fn request_at(&self, drawing: &Drawing, cursor: Vec2) -> Option<Value> {
+        self.target(drawing, cursor).map(|(_, _, request)| request)
     }
 
     fn orientation(&self) -> &str {
@@ -114,7 +120,8 @@ impl Placement {
         let beside = Beside::of_offset(cursor - centre)?;
         drawing.can_project_from(parent).ok()?;
         let resolved = drawing.resolve_view(parent).ok()?;
-        let basis = beside.basis(&resolved.basis, drawing.projection).ok()?;
+        // The tool places a diagonal's pictorial view isometric, as drawing.view.projected does by default.
+        let basis = beside.basis(&resolved.basis, drawing.projection, Axonometry::Isometric).ok()?;
         let at = match beside {
             Beside::Side(ProjectedSide::Left | ProjectedSide::Right) => Vec2::new(cursor.x, centre.y),
             Beside::Side(ProjectedSide::Above | ProjectedSide::Below) => Vec2::new(centre.x, cursor.y),

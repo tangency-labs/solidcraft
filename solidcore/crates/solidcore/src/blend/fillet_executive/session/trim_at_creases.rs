@@ -1063,7 +1063,8 @@ fn pieces_in_face_to_ends(
 /// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
 /// from a probe at least `clearance` from every edge of the piece, when its first probe
 /// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
-/// when `inner` is clear of them (its class stands) or no probe of the piece is.
+/// when `inner` is clear of them (its class stands) or no probe of the piece is, and the
+/// farthest lies on the boundary.
 ///
 /// The piece's edges are its creases and rails: each lies on a face of the target, within
 /// the trim's tolerance. A probe within the target's zone tolerance and the trim's `on_tol`
@@ -1076,7 +1077,9 @@ fn pieces_in_face_to_ends(
 /// taken instead is the sample of `face::p2::interior_line_samples` (at the middle of each
 /// interior interval of the same UV lines) farthest from the piece's edges, by the exact
 /// closest point on each edge's curve: a sample that far from every edge and still on the
-/// boundary is the piece itself lying on it, away from its creases.
+/// boundary is the piece itself lying on it, away from its creases. A piece with no sample
+/// that far takes its farthest sample's class when that sample is off the boundary
+/// (solidcore#3496), and `None` otherwise.
 fn classify_clear_of_piece_edges(
     k: &Kernel,
     sheet: &mut Brep,
@@ -1104,14 +1107,24 @@ fn classify_clear_of_piece_edges(
     let mut best: Option<(f64, Point3)> = None;
     for q in face::p2::interior_line_samples(k, sheet, p, 0.5)? {
         if let Some(d) = gap(q, sheet)? {
-            if d > clearance && best.is_none_or(|(b, _)| d > b) {
+            if best.is_none_or(|(b, _)| d > b) {
                 best = Some((d, q));
             }
         }
     }
-    match best {
-        Some((_, q)) => Ok(Some(in_material(k, target, q)?)),
-        None => Ok(None),
+    let Some((d, q)) = best else {
+        return Ok(None);
+    };
+    let class = in_material(k, target, q)?;
+    // solidcore#3496: a piece too small for any sample to clear `clearance` (on an imported
+    // part's 0.01 tolerance it is 0.2: a 0.39 x 0.55 corner of a chamfer past a bevel) is
+    // still classified by its sample farthest from its edges when that lies off the
+    // boundary: a piece lying on the boundary lies on it everywhere, not only beside its
+    // edges. One on the boundary there is no evidence either way.
+    if d > clearance || !class.1 {
+        Ok(Some(class))
+    } else {
+        Ok(None)
     }
 }
 

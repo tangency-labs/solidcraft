@@ -14,10 +14,6 @@ workspace = true
 name = "solidcraft-web"
 path = "src/main.rs"
 
-[[bin]]
-name = "solidcraft-compute-worker"
-path = "src/compute_worker.rs"
-
 [lib]
 path = "src/compute_protocol.rs"
 

@@ -11,7 +11,8 @@
 //! operand's boundary, cut where it crosses the other, never refitted.
 //!
 //! [`fill_channel`] is the kernel's channel fill (`solidcore::prism::fill`) in the record's
-//! types, its typed refusal with the size that builds returned as a value.
+//! types, its typed refusal with the size that builds returned as a value; [`bridge_walls`] the
+//! kernel's walls cut back to the line touching both (`solidcore::prism::bridge`), the same way.
 
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -23,7 +24,7 @@ use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{extrude, fill, measure, profile as kp, read, sheet};
+use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, read, sheet};
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
@@ -150,54 +151,158 @@ fn faces_working(
     tracked: bool,
     history: &mut BoundaryHistory,
 ) -> solidcore::Result<Vec<WorkingSheet>> {
-    let f = regions_frame();
     loops
         .iter()
-        .map(|lp| {
-            let curves = lp
-                .boundary
-                .segs
-                .iter()
-                .map(|s| kp::curve_on_frame(k, &f, 0.0, s))
-                .collect::<solidcore::Result<Vec<_>>>()?;
-            if !tracked {
-                return create_planar_faces(k, &curves).map(WorkingSheet::plain);
-            }
-            let (body, edges) = create_planar_faces_with_edges(k, &curves)?;
-            let mut sources = EdgeSources::new();
-            for (edge, curve) in edges {
-                let value = lp
-                    .data
-                    .get(curve)
-                    .copied()
-                    .flatten()
-                    .and_then(|id| history.original(id));
-                // The constructor maps production slots. A repeated edge from distinct
-                // slots has every source, while an unknown slot remains unknown.
-                match sources.get(&edge) {
-                    Some(Some(old)) => {
-                        let merged = history.united(Some(old.clone()), value);
-                        sources.insert(edge, merged);
-                    }
-                    Some(None) => {}
-                    None => {
-                        sources.insert(edge, value);
-                    }
-                }
-            }
-            for edge in solidcore::topology::brep::p1::edges(&body, None)? {
-                sources.entry(edge).or_insert(None);
-            }
-            Ok(WorkingSheet {
-                body,
-                sources: Some(sources),
-            })
-        })
+        .map(|lp| face_working(k, std::slice::from_ref(lp), tracked, history))
         .collect()
 }
 
+/// The planar faces the face maker bounds by all of `loops` at once (nested loops are
+/// voids), with their curves' sources when `tracked`.
+fn face_working(
+    k: &mut Kernel,
+    loops: &[sheet::LoopWithData<Option<usize>>],
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> solidcore::Result<WorkingSheet> {
+    let f = regions_frame();
+    let curves = loops
+        .iter()
+        .flat_map(|lp| &lp.boundary.segs)
+        .map(|s| kp::curve_on_frame(k, &f, 0.0, s))
+        .collect::<solidcore::Result<Vec<_>>>()?;
+    if !tracked {
+        return create_planar_faces(k, &curves).map(WorkingSheet::plain);
+    }
+    let data: Vec<Option<usize>> = loops
+        .iter()
+        .flat_map(|lp| lp.data.iter().copied())
+        .collect();
+    let (body, edges) = create_planar_faces_with_edges(k, &curves)?;
+    let mut sources = EdgeSources::new();
+    for (edge, curve) in edges {
+        let value = data
+            .get(curve)
+            .copied()
+            .flatten()
+            .and_then(|id| history.original(id));
+        // The constructor maps production slots. A repeated edge from distinct
+        // slots has every source, while an unknown slot remains unknown.
+        match sources.get(&edge) {
+            Some(Some(old)) => {
+                let merged = history.united(Some(old.clone()), value);
+                sources.insert(edge, merged);
+            }
+            Some(None) => {}
+            None => {
+                sources.insert(edge, value);
+            }
+        }
+    }
+    for edge in solidcore::topology::brep::p1::edges(&body, None)? {
+        sources.entry(edge).or_insert(None);
+    }
+    Ok(WorkingSheet {
+        body,
+        sources: Some(sources),
+    })
+}
+
+/// How far apart (mm) the loops of one region must be proved for its face to be made
+/// from all of them at once: ten times the tolerance the face maker joins curves within.
+const LOOPS_APART: f64 = 0.1;
+
+/// The faces of `loops` made at once, when the face maker made `faces` of them; else
+/// `None`, the booleans to decide (a face the maker refuses they may still make).
+fn made_at_once(
+    k: &mut Kernel,
+    loops: &[sheet::LoopWithData<Option<usize>>],
+    faces: usize,
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> Option<WorkingSheet> {
+    let sheet = face_working(k, loops, tracked, history).ok()?;
+    (sheet.body.face_list().len() == faces).then_some(sheet)
+}
+
+/// The material loop less those of its holes proved apart, made as one face, and the
+/// other holes: each such hole's box clear of every other hole's and of each segment of
+/// the material loop by [`LOOPS_APART`], and a point of it held by the material loop.
+/// Nothing the booleans would do changes those loops (no two meet, each lies in the
+/// material), and the face maker nests them itself: one face, where uniting the holes and
+/// subtracting them took a boolean for every hole, each over all the holes so far. The
+/// material less the other holes is the face less them. `None` where fewer than two holes
+/// are proved apart, or the face maker made other than one face: the booleans decide.
+fn apart_face_working<'a>(
+    k: &mut Kernel,
+    loops: &'a sheet::RegionLoopsWithData<Option<usize>>,
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> Option<(WorkingSheet, Vec<&'a sheet::LoopWithData<Option<usize>>>)> {
+    let [material] = loops.material.as_slice() else {
+        return None;
+    };
+    let holes: Vec<&kp::Loop2> = loops.holes.iter().map(|h| &h.boundary).collect();
+    let clear = sheet::holes_apart(&material.boundary, &holes, LOOPS_APART)?;
+    let (mut apart, mut rest) = (Vec::new(), Vec::new());
+    for (hole, clear) in loops.holes.iter().zip(clear) {
+        if clear {
+            apart.push(hole);
+        } else {
+            rest.push(hole);
+        }
+    }
+    if apart.len() < 2 {
+        return None;
+    }
+    let all: Vec<sheet::LoopWithData<Option<usize>>> =
+        std::iter::once(material).chain(apart).cloned().collect();
+    Some((made_at_once(k, &all, 1, tracked, history)?, rest))
+}
+
+/// Those of `regions` of one loop each that are proved apart from all the others (see
+/// [`sheet::loops_apart`]) made at once, and the places of the others: the face maker makes
+/// each its own face, where uniting them took a boolean for every region, each over all
+/// the regions so far (a panel's holes, read as regions). `None` where fewer than two are
+/// proved apart: the booleans decide.
+fn apart_regions_working(
+    k: &mut Kernel,
+    regions: &[sheet::RegionLoopsWithData<Option<usize>>],
+    tracked: bool,
+    history: &mut BoundaryHistory,
+) -> Option<(WorkingSheet, Vec<usize>)> {
+    fn single(
+        r: &sheet::RegionLoopsWithData<Option<usize>>,
+    ) -> Option<&sheet::LoopWithData<Option<usize>>> {
+        match (r.material.as_slice(), r.holes.is_empty()) {
+            ([one], true) => Some(one),
+            _ => None,
+        }
+    }
+    // Every region one loop, or the booleans decide.
+    let loops: Vec<&kp::Loop2> = regions
+        .iter()
+        .map(|r| single(r).map(|l| &l.boundary))
+        .collect::<Option<_>>()?;
+    let free = sheet::loops_apart(&loops, LOOPS_APART)?;
+    let mut apart = Vec::new();
+    let mut rest = Vec::new();
+    for (i, (region, free)) in regions.iter().zip(free).enumerate() {
+        match single(region) {
+            Some(lp) if free => apart.push(lp.clone()),
+            _ => rest.push(i),
+        }
+    }
+    if apart.len() < 2 {
+        return None;
+    }
+    let faces = apart.len();
+    Some((made_at_once(k, &apart, faces, tracked, history)?, rest))
+}
+
 /// Each region's material united less its holes, then the regions united. The
-/// normalization and boolean order are shared with the geometry-only recipe.
+/// normalization and boolean order are shared with the geometry-only recipe. Loops proved
+/// apart are made at once instead ([`apart_face_working`], [`apart_regions_working`]).
 fn sheet_of_working(
     k: &mut Kernel,
     regions: &[kp::Region2],
@@ -205,7 +310,8 @@ fn sheet_of_working(
     origins: Option<&[sheet::RegionWithData<usize>]>,
     history: &mut BoundaryHistory,
 ) -> solidcore::Result<std::result::Result<WorkingSheet, Error>> {
-    let mut sheets = Vec::new();
+    let tracked = origins.is_some();
+    let mut all_loops = Vec::with_capacity(regions.len());
     for (index, region) in regions.iter().enumerate() {
         let source = origins.and_then(|all| all.get(index));
         let outer: Vec<Option<usize>> = match source {
@@ -224,15 +330,32 @@ fn sheet_of_working(
                 .map(|h| h.segs.iter().map(|_| None).collect())
                 .collect(),
         };
-        let loops = sheet::region_loops_with_data(region, &outer, &holes, tol)?;
-        let material = faces_working(k, &loops.material, origins.is_some(), history)?;
-        let Some(material) = (match united_working(k, material, history)? {
-            Ok(m) => m,
-            Err(e) => return Ok(Err(e)),
-        }) else {
-            continue;
+        all_loops.push(sheet::region_loops_with_data(region, &outer, &holes, tol)?);
+    }
+    let mut sheets = Vec::new();
+    let rest: Vec<usize> = match apart_regions_working(k, &all_loops, tracked, history) {
+        Some((sheet, rest)) => {
+            sheets.push(sheet);
+            rest
+        }
+        None => (0..all_loops.len()).collect(),
+    };
+    for loops in rest.iter().filter_map(|&i| all_loops.get(i)) {
+        let (material, holes) = if let Some((face, rest)) =
+            apart_face_working(k, loops, tracked, history)
+        {
+            let rest: Vec<sheet::LoopWithData<Option<usize>>> = rest.into_iter().cloned().collect();
+            (face, faces_working(k, &rest, tracked, history)?)
+        } else {
+            let material = faces_working(k, &loops.material, tracked, history)?;
+            let Some(material) = (match united_working(k, material, history)? {
+                Ok(m) => m,
+                Err(e) => return Ok(Err(e)),
+            }) else {
+                continue;
+            };
+            (material, faces_working(k, &loops.holes, tracked, history)?)
         };
-        let holes = faces_working(k, &loops.holes, origins.is_some(), history)?;
         sheets.push(match united_working(k, holes, history)? {
             Ok(Some(holes)) => {
                 match combine_working(k, material, holes, BooleanOp::Subtract, history)? {
@@ -1003,4 +1126,62 @@ pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
         depth_normal: None,
     };
     Ok(run("fill_margin", |k| Ok(Margin(fill::margin(k, &channel))))?.0)
+}
+
+/// Two walls cut back to the line touching both from one side ([`bridge_walls`], the kernel's
+/// [`bridge::Bridge`] in the record's types).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgedWalls {
+    /// The left wall from its toe down to the root.
+    pub left: Vec<Seg2>,
+    /// The right wall from its toe down to the root.
+    pub right: Vec<Seg2>,
+    /// The toes, left then right.
+    pub toes: [Vec2; 2],
+    /// The touching line's unit normal, on the asked side.
+    pub normal: Vec2,
+    /// How far below the touching line the root lies.
+    pub depth: f64,
+}
+
+/// [`bridge_walls`]'s answer inside [`run`]: the walls or the refusal, neither an error.
+struct Bridging(std::result::Result<BridgedWalls, FillRefusal>);
+
+impl Answer for Bridging {}
+
+/// `left` and `right` (each one line or one arc) cut back to the line touching both from `up`'s
+/// side, the face `below` that line ([`bridge::bridge`]): each wall from its toe down to where
+/// the walls meet or come nearest, ready for [`fill_channel`]. A refusal the kernel types
+/// ([`FillFailure::NoTouchingLine`], [`FillFailure::FaceBelowRoot`]) comes back as `Ok(Err(..))`
+/// with its fit.
+///
+/// # Errors
+/// [`Error::Refused`] for walls, a side or a depth the kernel refuses as input; the kernel's
+/// other errors.
+pub fn bridge_walls(
+    left: &Seg2,
+    right: &Seg2,
+    up: Vec2,
+    below: f64,
+) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
+    let (l, r, u) = (convert::seg2(left), convert::seg2(right), convert::vec2(up));
+    let out = run("bridge_walls", |k| {
+        match bridge::bridge(k, &l, &r, u, below) {
+            Ok(b) => Ok(Bridging(Ok(BridgedWalls {
+                left: b.left.iter().map(convert::record_seg2).collect(),
+                right: b.right.iter().map(convert::record_seg2).collect(),
+                toes: b.toes.map(convert::record_vec2),
+                normal: convert::record_vec2(b.normal),
+                depth: b.depth,
+            }))),
+            Err(e) => match e.failure().map(|f| &f.reason) {
+                Some(&Reason::Fill(why)) => Ok(Bridging(Err(FillRefusal {
+                    why,
+                    fit: e.fit().map(|f| f.size),
+                }))),
+                _ => Err(e),
+            },
+        }
+    })?;
+    Ok(out.0)
 }

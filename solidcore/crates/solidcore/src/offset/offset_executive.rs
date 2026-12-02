@@ -13,7 +13,7 @@ mod attributes;
 mod cancel;
 mod cavity;
 mod clip;
-mod consumed;
+pub(in crate::offset) mod consumed;
 mod crossing_loops;
 mod edgeuse;
 mod empty;

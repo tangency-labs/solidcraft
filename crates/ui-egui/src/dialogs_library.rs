@@ -25,6 +25,14 @@ pub struct LocalLibrary {
     pub restored: bool,
 }
 
+/// Hand the kept local library (`Prefs::appearance_library`) to `session`, so
+/// `appearance.assign` finds its looks by name (#23643).
+pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::prefs::Prefs) {
+    if session.appearance_library.as_deref().unwrap_or_default() != prefs.appearance_library {
+        session.appearance_library = (!prefs.appearance_library.is_empty()).then(|| prefs.appearance_library.clone());
+    }
+}
+
 fn display_order(mut catalog: Catalog) -> Catalog {
     catalog.entries.sort_by(|a, b| a.definition.name().cmp(b.definition.name()).then_with(|| a.id.cmp(&b.id)));
     catalog

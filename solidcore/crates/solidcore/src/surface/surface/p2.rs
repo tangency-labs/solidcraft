@@ -294,6 +294,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::ball_patch::{BallPatch, BALL_PATCH_TYPE};
 use crate::surface::cone::Cone;
 use crate::surface::curve_bounded_surface::CurveBoundedSurface;
+use crate::surface::offset_definition::OffsetDefinition;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::p2::PlaneIntersectWarning;
 use crate::surface::plane::Plane;
@@ -836,6 +837,13 @@ pub(crate) fn any_nested_geometry(
                                 }
                                 push(Geometry::Surface(&mixed.common));
                             }
+                            CornerDefinition::TightCorner(tc) => {
+                                push(Geometry::Surface(&tc.base));
+                                push(Geometry::Surface(&tc.cylinder));
+                                for wall in &tc.walls {
+                                    push(Geometry::Surface(wall));
+                                }
+                            }
                             // Clone shares a Setback's fill instead of cloning its surfaces; a
                             // Ball holds a sphere and B-spline boundary curves, nothing nested.
                             CornerDefinition::Setback(_) | CornerDefinition::Ball(_) => {}
@@ -850,6 +858,7 @@ pub(crate) fn any_nested_geometry(
                             }
                         }
                         KeptDefinition::Draft(draft) => push(Geometry::Surface(&draft.source)),
+                        KeptDefinition::Offset(offset) => push(Geometry::Surface(&offset.base)),
                     }
                 }
                 match &surface.kind {
@@ -1322,7 +1331,7 @@ impl Surface {
                     net: self,
                 })
             }
-            Some(KeptDefinition::Sweep(_)) | None => {}
+            Some(KeptDefinition::Sweep(_) | KeptDefinition::Offset(_)) | None => {}
         }
         match self.kind() {
             SurfaceKind::ProceduralBlend(p) => Some(BlendRef::Procedural(p)),
@@ -1377,7 +1386,31 @@ impl Surface {
         if let Some(blend) = self.procedural_blend() {
             return Some(DefinitionRef::Blend(blend));
         }
+        if let Some(offset) = self.offset_definition() {
+            return Some(DefinitionRef::Offset(offset));
+        }
         self.procedural_sweep().map(DefinitionRef::Sweep)
+    }
+
+    /// The offset sheet's definition this surface is the net of: a B-spline net keeping
+    /// `S + d n` ([`crate::surface::offset_definition`]); `None` for any other surface.
+    #[must_use]
+    pub fn offset_definition(&self) -> Option<&OffsetDefinition> {
+        match (self.definition.as_deref(), self.kind()) {
+            (Some(KeptDefinition::Offset(offset)), SurfaceKind::BSpline(_)) => Some(offset),
+            _ => None,
+        }
+    }
+
+    /// The certified bound of the net from the definition it keeps, 0 when it keeps none.
+    #[must_use]
+    pub fn certified_bound(&self) -> f64 {
+        self.procedural_definition().map_or(0.0, |d| d.bound())
+    }
+
+    /// Keeps `offset` as the definition of this surface, a certified offset sheet's net.
+    pub(crate) fn set_offset_definition(&mut self, offset: OffsetDefinition) {
+        self.definition = Some(Box::new(KeptDefinition::Offset(offset)));
     }
 
     /// Keeps `sweep` as the definition of this surface, its net (#2572).
@@ -1442,7 +1475,10 @@ impl Surface {
     /// is carried too: a copy or piece of such a copy is still a fitted net.
     fn carry_definition(&self, mut piece: Self) -> Self {
         piece.fitted_net = self.fitted_net;
-        let sweep = matches!(self.definition.as_deref(), Some(KeptDefinition::Sweep(_)));
+        let sweep = matches!(
+            self.definition.as_deref(),
+            Some(KeptDefinition::Sweep(_) | KeptDefinition::Offset(_))
+        );
         if sweep && !matches!(piece.kind(), SurfaceKind::BSpline(_)) {
             piece.definition = None;
             // (the definition goes, what it says of the net stays)
@@ -3824,6 +3860,12 @@ impl Surface {
         }
         if drop_label {
             self.definition = None;
+        }
+        // and an offset sheet's, as a sweep's
+        if let (Some(KeptDefinition::Offset(offset)), SurfaceKind::BSpline(net)) =
+            (self.definition.as_deref_mut(), &self.kind)
+        {
+            offset.add_motion_rounding(net)?;
         }
         Ok(())
     }
@@ -8295,8 +8337,17 @@ impl crate::geom::content::Content for Surface {
             definition,
             fitted_net: _,
         } = self;
-        if definition.is_some() {
-            return None;
+        // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
+        // (a thread's or a coil's), written before its net with whether the net is fitted to
+        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
+        // their faces are never clean
+        if let Some(definition) = definition {
+            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
+                return None;
+            };
+            d.tag(0x5EE9);
+            sweep.content(d)?;
+            d.bool(self.net_is_fitted());
         }
         match self.kind() {
             SurfaceKind::BSpline(s) => {
@@ -8319,6 +8370,24 @@ impl crate::geom::content::Content for Surface {
                 d.tag(5);
                 s.content(d)
             }
+            // Not upstream: a procedural blend (a round rolled between two faces), as it
+            // evaluates and drops points ([`Surface::eval_content`]: its net and definition)
+            // with whether its net is fitted, and its two supports' own digests. So the faces
+            // and edges of a fillet a later operation leaves as they were are met again as clean,
+            // not measured again on the exact blend at every step after it. A support with no
+            // digest of its own (another blend among them) leaves the blend with none, as before.
+            SurfaceKind::ProceduralBlend(pb) => {
+                d.tag(8);
+                pb.eval_content_head(d)?;
+                d.bool(self.net_is_fitted());
+                for support in &pb.def.supports {
+                    if matches!(support.kind(), SurfaceKind::ProceduralBlend(_)) {
+                        return None;
+                    }
+                    support.content(d)?;
+                }
+                Some(())
+            }
             _ => None,
         }
     }
@@ -8327,6 +8396,75 @@ impl crate::geom::content::Content for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A procedural blend (a round rolled between two faces) has a content digest: the same for
+    /// its copy, another for a blend of another size or between other faces, and none when a
+    /// support is itself a blend. So the incremental check and the tolerance update after a
+    /// boolean meet a fillet a later operation left as it was as clean, instead of measuring its
+    /// edges' gaps on the exact blend again at every step after it.
+    #[test]
+    fn a_procedural_blend_has_a_digest_of_what_it_evaluates() {
+        use crate::geom::content::{Content, Digest};
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+
+        let k = Kernel::default();
+        let square = |z: f64| {
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, z),
+                Point3::new(10.0, 0.0, z),
+                Point3::new(0.0, 10.0, z),
+                Point3::new(10.0, 10.0, z),
+            )
+            .unwrap()
+        };
+        let line = || {
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap()
+        };
+        let (leader, seed0, seed1) = (line(), line(), line());
+        let blend = |s0: &Surface, s1: &Surface, offset: f64| {
+            let input = BlendDefinitionInput {
+                supports: [s0, s1],
+                sides: [1.0, -1.0],
+                offsets: [offset, offset],
+                law: None,
+                order: 1,
+                thumbweight: 0.0,
+                leader: &leader,
+                seeds: [&seed0, &seed1],
+                bound: 1e-6,
+                chamfer: None,
+            };
+            Surface::from(
+                ProceduralBlend::create(&k, &square(0.0), &input, |_, w| w < 1.0).unwrap(),
+            )
+        };
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let (s0, s1) = (Surface::from(square(0.0)), Surface::from(square(1.0)));
+        let round = blend(&s0, &s1, 2.0);
+        let id = digest(&round).expect("a blend between plain faces has a digest");
+        assert_eq!(digest(&round.clone()), Some(id), "its copy evaluates alike");
+        assert_ne!(digest(&blend(&s0, &s1, 3.0)), Some(id), "another size");
+        assert_ne!(
+            digest(&blend(&s0, &Surface::from(square(2.0)), 2.0)),
+            Some(id),
+            "other faces"
+        );
+        assert_eq!(
+            digest(&blend(&round, &s1, 2.0)),
+            None,
+            "a blend on a blend has none, as before"
+        );
+    }
     use crate::geom::extent3d::Extent3d;
     use crate::geom::tree::NodeId;
     use crate::geom::vector2d::Vec2;

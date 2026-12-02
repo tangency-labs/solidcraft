@@ -318,8 +318,10 @@ pub(crate) fn describe<H: PluginHost + 'static>(
     };
     let limits = &runtime.limits;
     // No command or filesystem authority while reading static approval declarations.
+    let stopped_at = super::stopped_clock(&host);
     let state = State {
         design_tokens: false,
+        stopped_at,
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
@@ -328,7 +330,6 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         user_storage: false,
         folders: BTreeMap::new(),
         input_folders: BTreeMap::new(),
-        folder_bytes: 0,
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),
         created_dirs: Vec::new(),
@@ -365,6 +366,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         validate(declarations(result), runtime)
     })();
+    let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;
-    (host, outcome.map_err(|error| with_limits(error, limits.deadline_ms)))
+    (host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
 }

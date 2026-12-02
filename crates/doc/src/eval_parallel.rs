@@ -175,10 +175,11 @@ pub(super) fn prefetch_imports(
         if f.suppressed || subset_imports.contains(&f.id) {
             continue;
         }
-        let FeatureKind::Import { step, records, .. } = &f.kind else {
+        let FeatureKind::Import { step, records, body_index, .. } = &f.kind else {
             continue;
         };
-        if records.is_none() && step.is_empty() {
+        // A selected read is made by the main loop, which knows the selection.
+        if body_index.is_some() || (records.is_none() && step.is_empty()) {
             continue;
         }
         // Skip imports that are already reusable from the previous evaluation, primed results,
@@ -621,7 +622,9 @@ fn stamp_local(
 ) {
     let mats = own_copies(doc, vals, before, f).unwrap_or_default();
     let mats = match &f.kind {
-        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+        FeatureKind::Pattern { features, bodies, components, .. }
+            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(f.id) =>
+        {
             copy_instances(doc, vals, before, f, features, &mats).unwrap_or(mats)
         }
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => copy_instances(doc, vals, before, f, features, &mats).unwrap_or(mats),
@@ -717,7 +720,14 @@ mod tests {
             } else {
                 step_box(Vec3::new(k as f64 * 25.0, 0.0, 0.0), Vec3::new(10.0 + k as f64, 12.0, 8.0), &format!("Imp{k}"))
             };
-            let kind = FeatureKind::Import { file: format!("imp_{k}.step"), step, components: Vec::new(), skip: Vec::new(), records: None };
+            let kind = FeatureKind::Import {
+                file: format!("imp_{k}.step"),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
             let fid = doc.add_feature(kind, Some(&format!("Import{k}"))).unwrap();
             let f = doc.feature_mut(fid).unwrap();
             f.component = comp;
@@ -736,7 +746,8 @@ mod tests {
                     axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),
                     start: 0.0,
                     end: 8.0,
-                    form: crate::thread_forms::ThreadForm::default(),
+                    series: crate::thread_forms::default_series(),
+                    class: None,
                     hand: crate::thread_forms::ThreadHand::default(),
                     starts: 1,
                 }]];
@@ -753,6 +764,7 @@ mod tests {
                 components: Vec::new(),
                 skip: Vec::new(),
                 records: Some(rec),
+                body_index: None,
             };
             let fid = doc.add_feature(kind, Some(&format!("RecImport{k}"))).unwrap();
             let f = doc.feature_mut(fid).unwrap();
@@ -774,6 +786,7 @@ mod tests {
                         height: format!("{}", 10 + k * 2).into(),
                         operation: Operation::NewBody,
                         centred: false,
+                        turn: None,
                     },
                     Some(&format!("Box{k}")),
                 )
@@ -874,7 +887,17 @@ mod tests {
             let comp = doc.add_component(Some(&format!("C{k}")), 0).unwrap();
             let step = step_box(Vec3::new(k as f64 * 20.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0), &format!("P{k}"));
             let fid = doc
-                .add_feature(FeatureKind::Import { file: format!("p{k}.step"), step, components: Vec::new(), skip: Vec::new(), records: None }, None)
+                .add_feature(
+                    FeatureKind::Import {
+                        file: format!("p{k}.step"),
+                        step,
+                        components: Vec::new(),
+                        skip: Vec::new(),
+                        records: None,
+                        body_index: None,
+                    },
+                    None,
+                )
                 .unwrap();
             let f = doc.feature_mut(fid).unwrap();
             f.component = comp;

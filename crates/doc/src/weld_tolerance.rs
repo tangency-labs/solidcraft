@@ -89,8 +89,9 @@ pub struct Sizes {
     pub t: f64,
     /// A fillet's throat a; from its leg when not given.
     pub a: Option<f64>,
-    /// The weld's own size across a gap, past which it is refused (Q227): a fillet's leg, an edge
-    /// cap's height, a fusion zone's depth, a stud collar's height, a projection's height.
+    /// The weld's own size across a gap, past which it is refused (Q227): an edge cap's height, a
+    /// fusion zone's depth, a stud collar's height, a projection's height. A fillet's leg gives its
+    /// throat when `a` is not given; a fillet's gap is refused past its standard instead (29 Nov).
     pub reach: Option<f64>,
     /// The shorter leg of an angle (ISO 13920 Table 2); 400 mm or less when not given.
     pub l: Option<f64>,
@@ -132,7 +133,11 @@ pub const FILLET_T_DEGREES: [f64; 2] = [70.0, 100.0];
 pub const FILLET_CORNER_DEGREES: [f64; 2] = [60.0, 120.0];
 
 const ISO_5817_GAP: &str = "ISO 5817:2023 Table 1 row 3.2 (617)";
-const AWS_GAP: &str = "AWS D1.1 7.21.1 (2000: 5.22.1)";
+const AWS_GAP: &str = "AWS D1.1:2020 7.21.1 (2000: 5.22.1)";
+/// AWS D1.1 7.21.1's 1/16 in (1.6 mm): a fillet's root opening up to it needs no larger leg.
+const AWS_FILLET_GAP_SILENT: f64 = 1.6;
+/// AWS D1.1 7.21.1's 3/16 in [5 mm]: the most root opening a fillet may have.
+const AWS_FILLET_GAP_MAX: f64 = 5.0;
 const ISO_13920: &str = "ISO 13920:2023 Table 2, class B";
 const ISO_13919: &str = "ISO 13919-1:2019 Table 1 row 3.2 (508)";
 
@@ -204,17 +209,18 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
     use Joint as J;
     let Sizes { t, reach, l, tube, .. } = sizes;
     Some(match (joint, deviation) {
-        (J::Fillet, D::Gap) => {
-            let b = match family {
-                Family::Iso => {
-                    let a = sizes.a.or(reach.map(|z| z / std::f64::consts::SQRT_2))?;
-                    band(fillet_gap_iso(level, t, a), Some(fillet_gap_iso(Level::D, t, a)), ISO_5817_GAP, false)
-                }
-                // shortcut: AWS's 8 mm for parts 75 mm or thicker on backing is not read, add it when backing is modelled
-                Family::Aws => band(2.0, Some(5.0), AWS_GAP, false),
-            };
-            Band { refused_past: reach, ..b }
-        }
+        // a root gap (Alexander, 29 Nov): silent within the document's own limit, built with both
+        // legs grown by the whole gap and a notice past it, refused past the standard's last limit
+        // (ISO 5817 level D; AWS's 5 mm), naming how far to close the gap
+        (J::Fillet, D::Gap) => match family {
+            Family::Iso => {
+                let a = sizes.a.or(reach.map(|z| z / std::f64::consts::SQRT_2))?;
+                let past = fillet_gap_iso(Level::D, t, a);
+                Band { refused_past: Some(past), ..band(fillet_gap_iso(level, t, a), None, ISO_5817_GAP, false) }
+            }
+            // shortcut: AWS's 8 mm for parts 75 mm or thicker on backing is not read, add it when backing is modelled
+            Family::Aws => Band { refused_past: Some(AWS_FILLET_GAP_MAX), ..band(AWS_FILLET_GAP_SILENT, None, AWS_GAP, false) },
+        },
         (J::Fillet, D::Tilt | D::Drift | D::Misalignment) => return None,
         // shortcut: "outside" on the throat a shortened leg loses (ISO 5817 5213, AWS Table 8.1) comes with the leg shortening
         (J::Fillet | J::Butt | J::Edge, D::Toe) => accuracy(),

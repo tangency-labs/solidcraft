@@ -11,6 +11,7 @@
 //! | [`compute_crvs_normal`]                           | `SmCurve::ComputeCrvsNormal` (static)            |
 //! | [`crvs_fix_gaps`], [`FixedGaps`]                  | `SmCurve::CrvsFixGaps` (static)                  |
 //! | [`Curve::find_parameter_at_arc_length`], [`ArcLengthParameter`] | `SmCurve::FindParameterAtArcLength` |
+//! | [`Curve::find_parameter_at_arc_length_within`] (a caller's accuracy, with its bound) | (none: solidcore) |
 //! | `Curve::find_parameter_at_arc_length_with_zone_tol` (crate helper) | `SmCurve::FindParameterAtArcLength` (edge-owned curve) |
 //! | [`Curve::local_point_solve`], [`PointSolveOptions`] | `SmCurve::LocalPointSolve`                     |
 //! | [`Curve::local_curve_solve`], [`local_curve_solve`] | `SmCurve::LocalCurveSolve`                     |
@@ -1056,6 +1057,43 @@ impl Curve {
         out.end_param = curr_t;
         Ok(out)
     }
+
+    /// The parameter `arc_length` (negative: backwards) along the curve from `start_param`,
+    /// enclosed to `accuracy`: a length, finite and positive, else `InvalidInput`. Returns the
+    /// parameter and a bound on how far along the curve it may lie from the exact one, proved
+    /// from [`Curve::length_bound`]'s brackets (see [`Curve::enclose_parameter_at_length`]), not
+    /// from an estimate of the length.
+    ///
+    /// `converged` is false when the parameter resolution ran out before the gap closed; the
+    /// caller judges the bound against its accuracy; a length provably past the curve's end returns the end with
+    /// `past_end` and the evaluation's rounding as its bound: the caller adds the overshoot's bound.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an accuracy not a positive length, an arc length not finite or a start
+    /// outside the curve; those of [`Curve::length_bound`] (a kind it does not enclose, a width
+    /// below its floor).
+    pub fn find_parameter_at_arc_length_within(
+        &self,
+        k: &Kernel,
+        start_param: f64,
+        arc_length: f64,
+        accuracy: f64,
+    ) -> Result<(ArcLengthParameter, f64)> {
+        if !(accuracy.is_finite() && accuracy > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_ARC,
+                "the accuracy is not a positive length",
+            ));
+        }
+        if !arc_length.is_finite() {
+            return Err(SolidError::invalid_input(
+                OP_ARC,
+                "the arc length is not finite",
+            ));
+        }
+        self.enclose_parameter_at_length(k, start_param, arc_length, accuracy)
+    }
 }
 
 // ---- SmFindPCExtremaEFO -----------------------------------------------------------------
@@ -1644,9 +1682,64 @@ impl Curve {
 
 // ---- LocalCurveSolve --------------------------------------------------------------------
 
+/// A necessary first-order condition for a constrained projected minimum.
+/// The slope has the caller's distance units, independent of tangent speed.
+/// At a boundary only the feasible direction is tested; interior points
+/// must be stationary in both directions.
+fn projected_minimum_slope_ok(
+    t: f64,
+    interval: &Extent1d,
+    gap: Vec3,
+    tangent: Vec3,
+    tol: f64,
+    from_left: bool,
+) -> bool {
+    if !t.is_finite() || !tol.is_finite() || tol < 0.0 || t < interval.min() || t > interval.max() {
+        return false;
+    }
+    let speed = tangent.length();
+    if !speed.is_finite() || speed == 0.0 {
+        return false;
+    }
+    let slope = gap.dot(tangent / speed);
+    slope.is_finite()
+        && if from_left {
+            slope <= tol
+        } else {
+            slope >= -tol
+        }
+}
+
+fn projected_minimum_stationary<C: CurveEvaluate + ?Sized>(
+    k: &Kernel,
+    curve: &C,
+    t: f64,
+    interval: &Extent1d,
+    gap: Vec3,
+    normal: Vec3,
+    tol: f64,
+) -> Result<bool> {
+    if !t.is_finite() || t < interval.min() || t > interval.max() {
+        return Ok(false);
+    }
+    // At an interior knot the two one-sided derivatives can differ. Test
+    // each feasible direction, without replacing a zero tangent.
+    for from_left in [true, false] {
+        if (from_left && t == interval.min()) || (!from_left && t == interval.max()) {
+            continue;
+        }
+        let values = eval_n::<2, _>(k, curve, t, 1, from_left, false)?;
+        let tangent = normal.cross(values[1]).cross(normal);
+        if !projected_minimum_slope_ok(t, interval, gap, tangent, tol, from_left) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The local curve/curve solve of every operation but
 /// [`SolverOperation::Signed3dDirectedMinimize`] (see [`local_curve_solve`]).
-fn curve_solve_newton<O: Copy, C1, C2>(
+pub(super) fn curve_solve_newton<O: Copy, C1, C2>(
     k: &Kernel,
     this: &C1,
     interval: &Extent1d,
@@ -1658,6 +1751,7 @@ fn curve_solve_newton<O: Copy, C1, C2>(
     opt_vectors: Option<&[Vec3]>,
     guesses: [f64; 2],
     objects: [Option<O>; 2],
+    rejected_feasible_distance: Option<&mut f64>,
 ) -> Result<(bool, Solution<O>)>
 where
     C1: CurveEvaluate + ?Sized,
@@ -1804,6 +1898,42 @@ where
         }
     }
 
+    // An unsuccessful Newton solve that hits a bound is not evidence that
+    // the other parameter has stopped descending (#14238). Keep the candidate
+    // in the result, but do not promote it when a feasible descent remains.
+    if !r.found && op == SolverOperation::ProjectedMinimize {
+        let normal = opt_vectors
+            .and_then(|v| v.first())
+            .copied()
+            .ok_or(SolidError::invalid_input(OP_CURVE, "missing option vector"))?;
+        let gap = normal.cross(pnt1 - pnt2).cross(normal);
+        if !projected_minimum_stationary(k, this, sol0, interval, gap, normal, dist_tol_3d)?
+            || !projected_minimum_stationary(
+                k,
+                other,
+                sol1,
+                other_interval,
+                -gap,
+                normal,
+                dist_tol_3d,
+            )?
+        {
+            found = false;
+            // A nonstationary pair is not a minimum, but its evaluated distance
+            // still bounds the minimum from above when both parameters are feasible.
+            let distance = solution.start.solution_value;
+            if let Some(best) = rejected_feasible_distance {
+                if interval.contains_value(sol0, 0.0)
+                    && other_interval.contains_value(sol1, 0.0)
+                    && distance.is_finite()
+                    && distance >= 0.0
+                {
+                    *best = best.min(distance);
+                }
+            }
+        }
+    }
+
     Ok((found, solution))
 }
 
@@ -1857,6 +1987,7 @@ where
         opt_vectors,
         guesses,
         objects,
+        None,
     )
 }
 
@@ -1899,6 +2030,7 @@ impl Curve {
                 opt_vectors,
                 guesses,
                 objects,
+                None,
             );
         }
 
@@ -2643,6 +2775,25 @@ mod tests {
             &Extent1d::from_min_max(a, b),
             &BoundedLineOptions::default(),
         ))
+    }
+
+    #[test]
+    fn projected_minimum_boundary_checks_each_feasible_direction() {
+        let k = Kernel::default();
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let c = line([0.0; 3], [1.0, 0.0, 0.0], 0.0, 1.0);
+        let normal = Vec3::Z;
+        let tol = 1e-6;
+        let stationary =
+            |t, gap| projected_minimum_stationary(&k, &c, t, &interval, gap, normal, tol).unwrap();
+        assert!(stationary(0.0, Vec3::X));
+        assert!(!stationary(0.0, -Vec3::X));
+        assert!(stationary(1.0, -Vec3::X));
+        assert!(!stationary(1.0, Vec3::X));
+        assert!(!stationary(0.5, Vec3::X));
+        assert!(!stationary(0.5, -Vec3::X));
+        assert!(stationary(0.5, Vec3::Y));
+        assert!(!stationary(1.5, Vec3::Y));
     }
 
     /// The curve property solver's status 1 (upstream `return TRUE`: a pseudo box corner

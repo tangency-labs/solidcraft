@@ -87,6 +87,10 @@ pub struct Plugin {
     pub groups: std::collections::BTreeSet<String>,
     pub entries: Vec<solidcraft_engine::plugin::Entry>,
     pub ribbon_groups: Vec<solidcraft_engine::plugin::RibbonGroup>,
+    /// The entries a docked panel of its `runtime.ui` runs (buttons, form changes, list and table
+    /// picks). The Plugins menu and the Model tab's Plugins group leave these out unless the entry
+    /// also declares a `menu` or `ribbon` slot (#22060).
+    pub panel_entries: std::collections::BTreeSet<String>,
     /// The images its entries and ribbon groups name, read from the package (`plugin_images`): each relative path
     /// with the icon name it is drawn by.
     pub images: std::collections::BTreeMap<String, String>,
@@ -107,6 +111,12 @@ pub struct Plugin {
     pub updates: Option<String>,
     /// Its colour themes (`themes@0.1`): key `plugin:id/theme`, name and theme file.
     pub themes: Vec<(String, String, String)>,
+    /// Its live screen (`screen@0.1`): the frames it draws on a face of the model.
+    pub screen: Option<solidcraft_engine::plugin::screen::ScreenSpec>,
+    /// The shader that draws its screen's picture, if one does: key (`plugin/shader`) and name.
+    pub screen_shader: Option<(String, String)>,
+    /// Its screen draws frames (`runtime.screen`); without them its shader draws it alone.
+    pub screen_frames: bool,
 }
 
 /// A folder under the plugins directory that is not a plugin.
@@ -173,6 +183,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         groups: Default::default(),
         entries: Vec::new(),
         ribbon_groups: Vec::new(),
+        panel_entries: Default::default(),
         images: Default::default(),
         declarations: Default::default(),
         swatches: Default::default(),
@@ -183,6 +194,9 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
+        screen_shader: None,
+        screen_frames: false,
     })
 }
 
@@ -239,6 +253,13 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     };
     let (shaders, tints) = (of(solidcraft_engine::plugin::shader::ShaderKind::Background), of(solidcraft_engine::plugin::shader::ShaderKind::Tint));
     let panels = of(solidcraft_engine::plugin::shader::ShaderKind::Panel);
+    let screen_shader = parsed
+        .screen
+        .as_ref()
+        .or(parsed.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref()))
+        .and_then(|screen| screen.shader.as_ref())
+        .and_then(|id| parsed.shaders.iter().find(|s| s.id == *id))
+        .map(|shader| (format!("{}/{}", parsed.id, shader.id), shader.name.clone()));
     let shader_settings =
         parsed.shaders.iter().filter(|s| !s.settings.is_empty()).map(|s| (format!("{}/{}", parsed.id, s.id), s.settings.clone())).collect();
     let pictures = parsed
@@ -267,11 +288,19 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     plugin.tints = tints;
     plugin.panels = panels;
     plugin.shader_settings = shader_settings;
+    plugin.screen_shader = screen_shader;
     plugin.pictures = pictures;
     plugin.updates = parsed.updates.map(|updates| updates.github);
     plugin.themes = themes;
     let executable = parsed.runtime.is_some();
+    // A screen drawn by a shader alone, or (below) one with frames.
+    plugin.screen = parsed.screen.clone();
     if let Some(runtime) = parsed.runtime {
+        if runtime.screen.is_some() {
+            plugin.screen = runtime.screen.clone();
+            plugin.screen_frames = true;
+        }
+        plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
         plugin.groups = runtime.permissions.command_groups;
@@ -279,6 +308,27 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     plugin.images = crate::plugin_images::load_with_groups(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups);
     plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
     Ok((plugin, executable))
+}
+
+/// The entry names the docked panels of `ui` run: buttons, toolbar buttons, form field changes,
+/// and list, tree and table picks or edits. Workspace hooks are not panel actions.
+pub(crate) fn panel_entries(ui: &solidcraft_engine::plugin::ui::Declarations) -> std::collections::BTreeSet<String> {
+    use solidcraft_engine::plugin::ui::Widget;
+    let mut names = std::collections::BTreeSet::new();
+    for node in ui.panels.iter().flat_map(|panel| &panel.layout.nodes) {
+        match &node.widget {
+            Widget::Button(button) => {
+                names.insert(button.entry.clone());
+            }
+            Widget::Toolbar(buttons) => names.extend(buttons.iter().map(|button| button.entry.clone())),
+            Widget::Form(form) => names.extend(form.fields.iter().filter_map(|field| field.on_change.clone())),
+            Widget::ItemList(list) => names.extend(list.on_select.clone()),
+            Widget::ItemTree(tree) => names.extend(tree.on_select.clone()),
+            Widget::Table(table) => names.extend(table.on_select.iter().chain(&table.on_edit).cloned()),
+            _ => {}
+        }
+    }
+    names
 }
 
 /// The plugins in `dir`, and the folders that were not. A missing directory is an empty list.
@@ -1098,7 +1148,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
 /// while its plugin is on.
 #[cfg(not(target_arch = "wasm32"))]
 fn plugin_settings(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, on: bool) {
-    if plugin.shaders.is_empty() && plugin.tints.is_empty() && plugin.panels.is_empty() {
+    if plugin.shaders.is_empty() && plugin.tints.is_empty() && plugin.panels.is_empty() && plugin.screen_shader.is_none() {
         return;
     }
     let label = tr!(app, "prefs.background_shader").to_owned();
@@ -1134,6 +1184,13 @@ fn plugin_settings(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin, on: b
                 if active {
                     shader_sliders(app, ui, plugin, key);
                 }
+            }
+            // A screen's shader is always on while its screen runs: its sliders only.
+            if let Some((key, name)) = &plugin.screen_shader
+                && plugin.shader_settings.contains_key(key)
+            {
+                ui.label(format!("{}: {name}", tr!(app, "prefs.screen_shader")));
+                shader_sliders(app, ui, plugin, key);
             }
             for (key, name) in &plugin.panels {
                 let active = on && app.preferences.panel_shader == *key;
@@ -2079,8 +2136,8 @@ mod tests {
     fn legacy_shader_plugins_show_no_picture_rows() {
         let mut h = crate::scenario::Harness::new();
         let dir = h.dir.join("public-plugins");
-        write(&dir, "dusk", include_str!("../../../docs/plugin-examples/dusk/plugin.json"));
-        write(&dir, "panorama", include_str!("../../../docs/plugin-examples/panorama/plugin.json"));
+        write(&dir, "dusk", solidcraft_engine::PLUGIN_DUSK_MANIFEST);
+        write(&dir, "panorama", solidcraft_engine::PLUGIN_PANORAMA_MANIFEST);
         crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
         let ctx = crate::fonts::test_context();
         for _ in 0..3 {
@@ -2500,6 +2557,7 @@ mod tests {
             groups: Default::default(),
             entries: Vec::new(),
             ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),
             swatches: Default::default(),
@@ -2510,6 +2568,9 @@ mod tests {
             pictures: Vec::new(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             id: "ftc-frc-parts".into(),
             name: "FTC and FRC parts".into(),
             version: "0.1.0".into(),

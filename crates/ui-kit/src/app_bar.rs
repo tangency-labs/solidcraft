@@ -795,10 +795,24 @@ pub fn chip_width(ctx: &egui::Context, label: Option<&str>) -> f32 {
 /// the bar's ink at the left and `label` in the semibold label font beside it, ending `trailing`
 /// points before the right edge (room for a pill's ×). With no label the icon is centred.
 pub fn paint_chip(ui: &egui::Ui, rect: Rect, fill: egui::Color32, icon: &str, label: Option<&str>, lift: f32, trailing: f32) {
+    paint_chip_with_ink(ui, rect, fill, Tokens::get().app_bar_text, icon, label, lift, trailing);
+}
+
+/// Paint a chip with the same foreground for its icon and label. Accent-filled offers use
+/// `on_accent`; chips on the application-bar surface use `app_bar_text`.
+pub fn paint_chip_with_ink(
+    ui: &egui::Ui,
+    rect: Rect,
+    fill: egui::Color32,
+    ink: egui::Color32,
+    icon: &str,
+    label: Option<&str>,
+    lift: f32,
+    trailing: f32,
+) {
     use crate::app_bar_layout::application::{CONTENT_PADDING, GAP};
     let t = Tokens::get();
-    let ink = t.app_bar_text;
-    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(ink, 0.08 * lift));
+    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(t.app_bar_text, 0.08 * lift));
     let icon_x = if label.is_some() || trailing > 0.0 { rect.left() + CONTENT_PADDING + PILL_ICON_SIZE / 2.0 } else { rect.center().x };
     let glyph = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(PILL_ICON_SIZE, PILL_ICON_SIZE));
     crate::icons::paint_ink(ui.painter(), glyph, icon, ink);
@@ -3825,12 +3839,32 @@ pub struct Switcher<'a> {
     pub handle_target: &'a str,
 }
 
+/// What the switcher was asked for in a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwitcherClick {
+    /// Clicked: the app opens its workspace menu from `ws`.
+    pub picked: bool,
+    /// Right-clicked, or Shift+F10 or the Menu key while it has the focus: the app opens the
+    /// workspace's options menu here.
+    pub options: Option<Pos2>,
+}
+
 /// Draws the switcher in `ws`; returns whether it was clicked (the app opens its workspace menu
-/// from `ws`).
-pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> bool {
+/// from `ws`) or asked for its options.
+pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> SwitcherClick {
     let t = Tokens::get();
     let painter = ui.painter().clone();
     let wresp = ui.interact(ws, ui.scope_id().with("workspace_switcher"), Sense::click());
+    let options = if wresp.secondary_clicked() {
+        Some(wresp.interact_pointer_pos().unwrap_or(ws.left_bottom()))
+    } else if wresp.has_focus()
+        && ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu))
+    {
+        Some(ws.left_bottom())
+    } else {
+        None
+    };
     if wresp.hovered() || data.open {
         painter.rect_filled(ws, if data.floating { t.radius_lg } else { 0 }, t.hover);
     }
@@ -3882,10 +3916,10 @@ pub fn switcher(ui: &mut egui::Ui, data: &Switcher, ws: Rect) -> bool {
         let arrow = pos2(ws.center().x - 6.0 + label_width / 2.0 + 7.0, ws.top() + if labels { 89.5 } else { 70.5 });
         crate::ribbon::dropdown_arrow(&painter, arrow, t.text_dim);
     }
-    let clicked = wresp.backing_on_hover_text(data.tip).clicked();
+    let picked = wresp.backing_on_hover_text(data.tip).clicked();
     solidcraft_ui_registry::publish_rect(data.handle_rect, ws);
     solidcraft_ui_registry::publish_target(data.handle_target, ws);
-    clicked
+    SwitcherClick { picked, options }
 }
 
 #[cfg(test)]

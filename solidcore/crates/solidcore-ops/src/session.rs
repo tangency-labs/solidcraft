@@ -178,6 +178,33 @@ pub fn set_thread_fixes<'a>(
     Ok(())
 }
 
+/// Runs `f` with this thread's calls on "Certify geometry" `on` (solidcore's
+/// `Kernel::certify_geometry`), restoring the thread's own setting afterwards, also when `f`
+/// panics. A thread outside it certifies (every proof, as before the setting): the application
+/// names the setting around the work of a design whose setting is off, nothing else does.
+pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CERTIFY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CERTIFY.with(|c| c.replace(on)));
+    f()
+}
+
+/// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
+/// giving the setting before, for the caller to put back.
+pub fn set_thread_certify(on: bool) -> bool {
+    CERTIFY.with(|c| c.replace(on))
+}
+
+/// Whether this thread's calls certify their geometry ([`certifying`]; `true` outside it).
+#[must_use]
+pub fn certifies() -> bool {
+    CERTIFY.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -330,6 +357,7 @@ where
         let fixes = k.fixes;
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
+        let certify = k.certify_geometry;
         let call = CURRENT.with(Cell::get);
         #[cfg(test)]
         let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
@@ -371,6 +399,7 @@ where
                     wk.fixes = fixes;
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
+                    wk.certify_geometry = certify;
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -450,6 +479,8 @@ struct Empty(Option<(u64, u64)>);
 thread_local! {
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
+    /// This thread's "Certify geometry" ([`certifying`]).
+    static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -727,6 +758,7 @@ fn run_with<T: Answer>(
     let mut k = take();
     start_clean(&mut k);
     k.fixes = current_fixes();
+    k.certify_geometry = certifies();
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
@@ -960,6 +992,44 @@ pub(crate) fn with_body<T: Answer>(
         let r = catch_unwind(AssertUnwindSafe(|| {
             b.with_rollback(
                 |br| f(k, br),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
+/// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
+/// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
+/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
+/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
+/// the proof and the template dropped, a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_rays<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, rays) = b.for_rays();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, rays),
                 |result| {
                     committed = kept(result);
                     committed

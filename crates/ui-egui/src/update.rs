@@ -48,6 +48,14 @@ fn is_release_url(url: &str) -> bool {
 
 /// While the app stays open, automatic checks run once a day (every start checks too).
 pub const CHECK_INTERVAL_S: f64 = 24.0 * 3600.0;
+/// Seconds between automatic checks while the app stays open: the policy's hours
+/// (`UpdateCheckInterval`, 1 to 168), else [`CHECK_INTERVAL_S`]. Any other number counts as unset.
+pub fn check_interval_s(policy_hours: Option<u32>) -> f64 {
+    match policy_hours {
+        Some(h) if (crate::policy::MIN_CHECK_HOURS..=crate::policy::MAX_CHECK_HOURS).contains(&h) => f64::from(h) * 3600.0,
+        _ => CHECK_INTERVAL_S,
+    }
+}
 /// Remind me later hides the button for three days.
 pub const REMIND_DELAY_S: f64 = 3.0 * 24.0 * 3600.0;
 /// Check now can't be pressed more often than this (GitHub allows 60 anonymous requests an hour).
@@ -471,8 +479,9 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
         InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", linux?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
         InstallKind::WindowsPortable => format!("solidcraft-windows-{}-portable.zip", windows?),
-        // Only x64 has the lone .exe; elsewhere the portable zip is the same thing.
-        InstallKind::WindowsExe if windows == Some("x64") => format!("SolidCraft-{version}-windows-x64.exe"),
+        // The lone .exe updates from the portable zip: the same solidcraft.exe, compressed (the
+        // raw x64 .exe is 2-3 times the download). Releases without the zip fall back to the .exe
+        // (`Release::asset_for`).
         InstallKind::WindowsExe => format!("solidcraft-windows-{}-portable.zip", windows?),
         InstallKind::MacApp(_) => "solidcraft-macos-universal.dmg".into(),
         InstallKind::Dev | InstallKind::Web | InstallKind::Other => return None,
@@ -555,7 +564,11 @@ impl Release {
     /// The asset that fits `kind` on `arch`, if this release has it.
     pub fn asset_for(&self, kind: &InstallKind, arch: &str) -> Option<&Asset> {
         let name = asset_name(kind, arch, self.version())?;
-        self.assets.iter().find(|a| a.name == name)
+        self.assets.iter().find(|a| a.name == name).or_else(|| {
+            // A release without the portable zip: the raw x64 .exe it has always had.
+            let lone = format!("SolidCraft-{}-windows-x64.exe", self.version());
+            (*kind == InstallKind::WindowsExe && arch == "x86_64").then(|| self.assets.iter().find(|a| a.name == lone)).flatten()
+        })
     }
 
     /// What Download opens: the fitting file, else the release page. Package-managed
@@ -593,8 +606,13 @@ impl Memo {
     /// this morning hears about today's release at the next start). GitHub's rate limit always
     /// holds. A clock set back by more than a day counts as due.
     pub fn due(&self, now: f64, launch: bool) -> bool {
+        self.due_every(now, launch, CHECK_INTERVAL_S)
+    }
+
+    /// [`Memo::due`] with `interval_s` between checks (see [`check_interval_s`]).
+    pub fn due_every(&self, now: f64, launch: bool, interval_s: f64) -> bool {
         let limited = now < self.rate_limited_until && self.rate_limited_until - now <= CHECK_INTERVAL_S;
-        !limited && (launch || now >= self.next_check || self.next_check - now > CHECK_INTERVAL_S)
+        !limited && (launch || now >= self.next_check || self.next_check - now > interval_s)
     }
 
     /// The Update button shows for `release`.
@@ -613,10 +631,15 @@ impl Memo {
     /// A check finished: the next one is a day later after a success, an hour after a failure,
     /// and after a rate limit as long as GitHub said (at least a minute, at most a day).
     pub fn checked(&mut self, now: f64, result: &Result<Release, FetchError>) {
+        self.checked_every(now, result, CHECK_INTERVAL_S);
+    }
+
+    /// [`Memo::checked`] with `interval_s` after a success; a failure and a rate limit wait as before.
+    pub fn checked_every(&mut self, now: f64, result: &Result<Release, FetchError>, interval_s: f64) {
         self.last_check = now;
         self.next_check = now
             + match result {
-                Ok(_) => CHECK_INTERVAL_S,
+                Ok(_) => interval_s,
                 Err(FetchError::Failed(_)) => RETRY_AFTER_FAILURE_S,
                 Err(FetchError::RateLimited { retry_after_s }) => (*retry_after_s as f64).clamp(60.0, CHECK_INTERVAL_S),
             };
@@ -736,7 +759,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.job.is_none()
         && app.updater.rx.is_none()
         && crate::policy::check_updates(app)
-        && app.preferences.update.due(now, launch)
+        && app.preferences.update.due_every(now, launch, check_interval_s(app.policy.mandatory.update_check_hours()))
         && available(app)
     {
         app.updater.launch_checked = true;
@@ -822,7 +845,8 @@ fn poll(app: &mut SolveApp) {
         Err(TryRecvError::Disconnected) => Err(FetchError::Failed("the check stopped".into())),
     };
     app.updater.rx = None;
-    app.preferences.update.checked(unix_now(), &result);
+    let interval = check_interval_s(app.policy.mandatory.update_check_hours());
+    app.preferences.update.checked_every(unix_now(), &result, interval);
     match result {
         Ok(release) => {
             let newer = is_newer(&release.tag, current_version());
@@ -1301,7 +1325,8 @@ pub enum Block {
 
 /// The Markdown GitHub release notes use, enough to read them: headings, paragraphs (soft line
 /// breaks joined), `-`/`*` lists, `|` tables, `**strong**`, `` `code` ``, `[links](…)` and bare
-/// pull-request URLs (shown as `#123`, linking to them). Anything else shows as written.
+/// pull-request URLs (shown as `#123`, linking to them). Disclosure tags are displayed as
+/// an expanded section, with the summary as a heading. Other HTML shows as written.
 pub fn parse_markdown(src: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut para = String::new();
@@ -1318,8 +1343,11 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
     for line in src.lines() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || matches!(trimmed.trim_end(), "<details>" | "</details>") {
             flush(&mut blocks, &mut para, &mut item);
+        } else if let Some(s) = trimmed.trim_end().strip_prefix("<summary>").and_then(|s| s.strip_suffix("</summary>")) {
+            flush(&mut blocks, &mut para, &mut item);
+            blocks.push(Block::Heading(inline(s.trim())));
         } else if let Some(row) = trimmed.strip_prefix('|') {
             flush(&mut blocks, &mut para, &mut item);
             let row = row.trim_end().strip_suffix('|').unwrap_or(row);

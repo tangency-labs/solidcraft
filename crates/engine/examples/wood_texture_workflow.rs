@@ -48,11 +48,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     let read = |name: &str, fallback: &[u8]| -> Result<Vec<u8>, Box<dyn Error>> {
         Ok(if let Some(source) = source { fs::read(source.join(name))? } else { fallback.to_vec() })
     };
-    fs::write(&map, read("base_color.png", include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png"))?)?;
+    fs::write(&map, read("base_color.png", solidcraft_doc::SURF_027_BASE_COLOR)?)?;
     let normal = output.join("normal-only-before-save.png");
-    fs::write(&normal, read("normal_open_gl.png", include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/normal_open_gl.png"))?)?;
+    fs::write(
+        &normal,
+        read(
+            "normal_open_gl.png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/materials/exports/SURF-027/normal_open_gl.png")),
+        )?,
+    )?;
     let roughness = output.join("roughness-only-before-save.png");
-    fs::write(&roughness, read("roughness.png", include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/roughness.png"))?)?;
+    fs::write(
+        &roughness,
+        read(
+            "roughness.png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/materials/exports/SURF-027/roughness.png")),
+        )?,
+    )?;
     let frame = if photographic {
         json!({"origin":[0,300,25],"u":[0,-1500,0],"v":[1500,0,0]})
     } else {

@@ -3,9 +3,15 @@
 //! Piegl and Tiller, The NURBS Book §§2, 5.2, 5.5 and 9.2. Ordered LU
 //! reduction and first-maximum pivot ownership retain the authoring operator's
 //! arithmetic. Basis evaluation and Boehm insertion reuse the existing evaluator.
+//!
+//! [`Monotone`] is a monotone piecewise cubic through increasing data, for reparameterising
+//! curves (the curve-network surface's, [`crate::nurbs::network`]): Fritsch and Carlson,
+//! "Monotone piecewise cubic interpolation", SIAM J. Numer. Anal. 17 (1980), with the weighted
+//! harmonic-mean slopes of Fritsch and Butland (1984).
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve::find_span;
 use crate::eval::plan::basis::{local_basis_array, Side};
+use crate::math::Vec3;
 use crate::{Result, SolidError};
 
 /// Most basis functions in a densely factored interpolation space.
@@ -79,6 +85,50 @@ impl Linear for [f64; 4] {
     }
     fn finite(self) -> bool {
         self.into_iter().all(f64::is_finite)
+    }
+}
+
+/// Numbers carried by the spline space, as its raw components `[x, 0, 0, 0]`.
+impl Linear for f64 {
+    fn zero() -> Self {
+        0.0
+    }
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    fn times(self, scalar: f64) -> Self {
+        self * scalar
+    }
+    fn to_h(self) -> [f64; 4] {
+        [self, 0.0, 0.0, 0.0]
+    }
+    fn from_h([x, ..]: [f64; 4]) -> Self {
+        x
+    }
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+}
+
+/// Points carried by the spline space, as its raw components `[x, y, z, 0]`.
+impl Linear for Vec3 {
+    fn zero() -> Self {
+        Vec3::ZERO
+    }
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    fn times(self, scalar: f64) -> Self {
+        self * scalar
+    }
+    fn to_h(self) -> [f64; 4] {
+        [self.x, self.y, self.z, 0.0]
+    }
+    fn from_h([x, y, z, _]: [f64; 4]) -> Self {
+        Vec3::new(x, y, z)
+    }
+    fn finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 }
 
@@ -364,6 +414,18 @@ impl Interpolant {
         Interpolant::new(Space::with_breaks(3, &breaks)?, conds)
     }
 
+    /// The complete cubic spline interpolant of a space with simple knots at `breaks`: values at
+    /// the breaks and first derivatives at both ends of the domain (NURBS Book §9.2.2, end
+    /// derivatives given). `space` must have as many basis functions as there are breaks and two
+    /// more, as a cubic space with those breaks does.
+    pub fn complete(space: Space, breaks: &[f64]) -> Result<Interpolant> {
+        let [a, b] = space.domain();
+        let mut conds: Vec<Cond> = breaks.iter().map(|&t| Cond { t, der: 0 }).collect();
+        conds.push(Cond { t: a, der: 1 });
+        conds.push(Cond { t: b, der: 1 });
+        Interpolant::new(space, conds)
+    }
+
     /// Space retained by the factored interpolation operator.
     pub fn space(&self) -> &Space {
         &self.space
@@ -573,6 +635,55 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> Result<Vec<T>> 
     Ok(h.into_iter().map(T::from_h).collect())
 }
 
+/// The tensor-product interpolant of the data `f(k, l)`, condition `k` of `along` and condition
+/// `l` of `across`: `along` applied to each column of data (fixed `l`), then `across` to each
+/// row of the control values found (fixed control index along). The net is `net[a][b]`, `a`
+/// along and `b` across. Interpolation is linear in the data, so the order of the two steps
+/// does not change the net (up to rounding).
+pub fn tensor_fit<T: Linear>(
+    along: &Interpolant,
+    across: &Interpolant,
+    mut f: impl FnMut(usize, usize) -> T,
+) -> Result<Vec<Vec<T>>> {
+    let (ns, nt) = (along.conds().len(), across.conds().len());
+    let mut cols: Vec<Vec<T>> = Vec::new();
+    for l in 0..nt {
+        let data: Vec<T> = (0..ns).map(|k| f(k, l)).collect();
+        cols.push(along.fit(&data)?);
+    }
+    let mut net = Vec::new();
+    for a in 0..along.space().count() {
+        let data = cols
+            .iter()
+            .map(|c| {
+                c.get(a)
+                    .copied()
+                    .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Index))
+            })
+            .collect::<Result<Vec<T>>>()?;
+        net.push(across.fit(&data)?);
+    }
+    Ok(net)
+}
+
+/// A tensor-product net evaluated from precomputed basis functions: `Σ N_k M_l net[i + k][j +
+/// l]` for `n = (i, N)` along and `m = (j, M)` across, as [`Space::basis`] returns them (values
+/// or derivatives). Entries outside the net count as zero.
+pub fn contract<T: Linear>(net: &[Vec<T>], n: &(usize, Vec<f64>), m: &(usize, Vec<f64>)) -> T {
+    let mut sum = T::zero();
+    for (k, nk) in n.1.iter().enumerate() {
+        let Some(col) = net.get(n.0 + k) else {
+            continue;
+        };
+        for (l, ml) in m.1.iter().enumerate() {
+            if let Some(p) = col.get(m.0 + l) {
+                sum = sum.plus(p.times(nk * ml));
+            }
+        }
+    }
+    sum
+}
+
 /// A Bézier piece's control values one degree higher, the same polynomial (NURBS Book eq. 5.36):
 /// `Qᵢ = (i/(p+1))·Pᵢ₋₁ + (1 − i/(p+1))·Pᵢ`.
 fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
@@ -589,6 +700,249 @@ fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
             prev.plus(at(i).times(1.0 - a))
         })
         .collect()
+}
+
+/// The largest factor on a [`Monotone`]'s end slope that keeps it increasing for any data: the
+/// side of Fritsch and Carlson's square, which bounds the function through two points. Through
+/// three points or more any factor below 5 would do (both derived at
+/// [`Monotone::with_end_factors`]).
+pub const MAX_END_FACTOR: f64 = 3.0;
+
+/// A monotone piecewise cubic Hermite function through `(x_k, y_k)`, both strictly increasing
+/// (Fritsch and Carlson): slopes are the weighted harmonic means of the neighbouring secants
+/// (Fritsch and Butland), the secant at the ends. Its slope is positive everywhere, and through
+/// two points it is the straight line. With end factors ([`Monotone::with_end_factors`]) an end
+/// interval through three points or more is its cubic run at another speed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monotone {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    m: Vec<f64>,
+    /// The factor on each end slope that the end interval's change of speed carries (1: none).
+    ends: [f64; 2],
+}
+
+impl Monotone {
+    /// The monotone cubic through `(x, y)`.
+    ///
+    /// # Errors
+    ///
+    /// [`NurbsFailure::Input`] for fewer than two points, counts that differ, or values that
+    /// are not finite or do not increase strictly; [`NurbsFailure::Numerical`] for points so
+    /// close together that a slope is not a finite number.
+    pub fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Monotone> {
+        let n = x.len();
+        if n < 2 || y.len() != n {
+            return refuse(NurbsFailure::Input);
+        }
+        let increasing = |v: &[f64]| {
+            v.iter().all(|t| t.is_finite()) && v.windows(2).all(|w| matches!(w, [a, b] if a < b))
+        };
+        if !increasing(&x) || !increasing(&y) {
+            return refuse(NurbsFailure::Input);
+        }
+        let h: Vec<f64> = x
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some(b - a),
+                _ => None,
+            })
+            .collect();
+        let d: Vec<f64> = y
+            .windows(2)
+            .zip(&h)
+            .filter_map(|(w, h)| match w {
+                [a, b] => Some((b - a) / h),
+                _ => None,
+            })
+            .collect();
+        let mut m = Vec::new();
+        m.push(d.first().copied().unwrap_or(0.0));
+        for ((hh, dd), _) in h.windows(2).zip(d.windows(2)).zip(1..n - 1) {
+            if let ([h0, h1], [d0, d1]) = (hh, dd) {
+                let (w1, w2) = (2.0 * h1 + h0, h1 + 2.0 * h0);
+                m.push((w1 + w2) / (w1 / d0 + w2 / d1));
+            }
+        }
+        m.push(d.last().copied().unwrap_or(0.0));
+        // Finite points can still give a secant that overflows (a rise over a width below
+        // the smallest normal number), and then no slope is a number.
+        if !h.iter().chain(&d).chain(&m).all(|c| c.is_finite()) {
+            return refuse(NurbsFailure::Numerical);
+        }
+        Ok(Monotone {
+            x,
+            y,
+            m,
+            ends: [1.0, 1.0],
+        })
+    }
+
+    /// [`Monotone::new`] with the slope at each end made `factors` times that end's secant (a
+    /// factor of exactly 1 leaves the end as it is). The values at the points are unchanged, and
+    /// so is everything but the end intervals.
+    ///
+    /// Through two points both ends are ends: the cubic's end slopes are scaled. Any factors in
+    /// `(0, MAX_END_FACTOR]` keep it increasing. Write `α` and `β` for the end slopes in secants.
+    /// Fritsch and Carlson (1980) show the cubic is monotone when `α` and `β` both lie in
+    /// `[0, 3]`. Past 3 it is monotone only for some `β` (their region reaches `α = 4` at
+    /// `β = 1`), so the largest factor would depend on the data. A factor of 0 stops the
+    /// function at that end.
+    ///
+    /// In `(0, 3]²` the slope is positive everywhere but at one corner. On an interval the slope
+    /// is `Δ q(t)` with `q(t) = α + (6 − 4α − 2β) t + 3 (α + β − 2) t²`. Where `α + β > 2` its
+    /// least value on `[0, 1]` is at `t* = (2α + β − 3) / (3 (α + β − 2))` when that lies inside,
+    /// and it is `α − (2α + β − 3)² / (3 (α + β − 2))`. Fritsch and Carlson's ellipse is where
+    /// that value is 0; it meets the square's sides `α = 3` and `β = 3` only at their ends: at
+    /// `α = 3` the value is `β (3 − β) / (3 (β + 1))`, 0 only for `β = 0` or `β = 3`. Factors are
+    /// above 0, so the one point left is `α = β = 3`, where `q(t) = 3 (1 − 2t)²` touches 0 at
+    /// the midpoint. So the function stops only where both factors are [`MAX_END_FACTOR`].
+    ///
+    /// Through three points or more an end interval keeps its strength-1 cubic `c` and runs it
+    /// at another speed (#24168 review). Scaling the cubic's end slope instead would move its
+    /// second derivative at the inner node: a cubic Hermite's there is `(2 m₀ + 4 m₁ − 6 Δ) / h`,
+    /// so `m₀ → σ m₀` adds `2 (σ − 1) m₀ / h` on one side only. The function would then be C1
+    /// there with a jump the strength-1 function does not have, and a cubic spline with a
+    /// simple knot there misses a curve placed by it by about that jump times `h² / 8`. On the
+    /// first interval, with `s = (x − x₀) / h`, the function is `c(x₀ + h τ(s))` with the
+    /// quartic `τ(s) = s + (σ − 1) s (1 − s)³`: the polynomial of least degree with `τ(0) = 0`,
+    /// `τ(1) = 1`, `τ'(0) = σ`, `τ'(1) = 1` and `τ''(1) = 0`. Its slope at `x₀` is `σ c'(x₀)`,
+    /// `σ` secants. At the inner node `τ' = 1` and `τ'' = 0`, so the value, slope and second
+    /// derivative (`c'' τ'² + c' τ'' / h`) are `c`'s: the function is as smooth there as at
+    /// strength 1. The last interval takes the mirror image, `1 − τ(1 − s)`.
+    ///
+    /// It increases for any factor in `(0, 5)`, whatever the data. Its slope is `c' τ'`, and
+    /// `c' > 0`. `τ'(s) = 1 + (σ − 1) g(s)` with `g(s) = (1 − s)² (1 − 4s)`; `g' = (1 − s)
+    /// (12 s − 6)` is 0 inside only at `s = ½`, so `g` runs from `g(½) = −¼` to `g(0) = 1`. So
+    /// `τ' ≥ σ` for `σ < 1` and `τ' ≥ (5 − σ) / 4` for `σ > 1`. `τ` maps `[0, 1]` onto itself,
+    /// so `c` is read on its own interval only.
+    ///
+    /// At factor 1 the function is C1 at its nodes as well: Fritsch and Butland's slopes do not
+    /// match second derivatives. That jump comes from the data, not from a factor. It is 0
+    /// where the points lie on a line. Through three evenly spaced points with the middle value
+    /// `e` off the line it is `64 e²` (secants `1 ± 2e`, inner slope `1 − 4e²`); with uneven
+    /// spacing it is first order in `e`. The change of speed leaves it as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Monotone::new`]; [`NurbsFailure::Input`] for a factor that is not a number in
+    /// `(0, MAX_END_FACTOR]`; [`NurbsFailure::Numerical`] for an end slope that overflows
+    /// once scaled (a finite secant near the largest number times the factor).
+    pub fn with_end_factors(x: Vec<f64>, y: Vec<f64>, factors: [f64; 2]) -> Result<Monotone> {
+        if !factors.iter().all(|f| *f > 0.0 && *f <= MAX_END_FACTOR) {
+            return refuse(NurbsFailure::Input);
+        }
+        let mut f = Monotone::new(x, y)?;
+        let last = f.m.len().saturating_sub(1);
+        let [first_factor, last_factor] = factors;
+        // The end slope is the factor times the end secant either way (scaled through two
+        // points, the change of speed's `τ'(0) = σ` through more): a finite secant can
+        // overflow there, and then the end slope is not a number.
+        for (k, factor) in [(0, first_factor), (last, last_factor)] {
+            if !f.m.get(k).is_some_and(|m| (m * factor).is_finite()) {
+                return refuse(NurbsFailure::Numerical);
+            }
+        }
+        if f.m.len() > 2 {
+            f.ends = factors;
+            return Ok(f);
+        }
+        for (k, factor) in [(0, first_factor), (last, last_factor)] {
+            if factor != 1.0 {
+                if let Some(slot) = f.m.get_mut(k) {
+                    *slot *= factor;
+                }
+            }
+        }
+        Ok(f)
+    }
+
+    /// The change of speed on interval `k` ([`Monotone::with_end_factors`]): `τ(s)`, `τ'(s)`
+    /// and `τ''(s)` at `s` in `[0, 1]`, or `None` where the interval keeps its speed.
+    fn speed(&self, k: usize, s: f64) -> Option<[f64; 3]> {
+        let n = self.x.len();
+        let [first, last] = self.ends;
+        // τ(s) = s + (σ − 1) s (1 − s)³ and its derivatives, written with σ itself:
+        // `τ' = 1 + (σ − 1) g = σ g + (1 − g)` with `g = (1 − s)² (1 − 4s)`, so at the end
+        // (`g = 1`) it is σ exactly, where `σ − 1` would round to −1 for σ below 2^-53 and
+        // give 0. `τ = σ s r³ + s (1 − r³)` the same way. `τ'' = (σ − 1) g'` keeps σ − 1:
+        // rounding it moves `τ''` by a part of `τ''` itself.
+        let quartic = |sigma: f64, s: f64| {
+            let r = 1.0 - s;
+            let (r3, g) = (r * r * r, r * r * (1.0 - 4.0 * s));
+            [
+                sigma * s * r3 + s * (1.0 - r3),
+                sigma * g + (1.0 - g),
+                (sigma - 1.0) * r * (12.0 * s - 6.0),
+            ]
+        };
+        if n < 3 {
+            None
+        } else if k == 0 && first != 1.0 {
+            Some(quartic(first, s))
+        } else if k + 2 == n && last != 1.0 {
+            // the mirror image 1 − τ(1 − s)
+            let [t, d1, d2] = quartic(last, 1.0 - s);
+            Some([1.0 - t, d1, -d2])
+        } else {
+            None
+        }
+    }
+
+    /// The value and the first two derivatives at `t` (clamped to the points' range).
+    pub fn eval(&self, t: f64) -> [f64; 3] {
+        let n = self.x.len();
+        let (Some(&lo), Some(&hi)) = (self.x.first(), self.x.last()) else {
+            return [0.0; 3];
+        };
+        // held to [lo, hi], a NaN left one (an if-chain: the panic-site check reads named
+        // bounds of `clamp` as unproven)
+        let t = if t < lo {
+            lo
+        } else if t > hi {
+            hi
+        } else {
+            t
+        };
+        let k = self
+            .x
+            .partition_point(|x| *x <= t)
+            .saturating_sub(1)
+            .min(n.saturating_sub(2));
+        let g = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+        let (x0, x1, y0, y1, m0, m1) = (
+            g(&self.x, k),
+            g(&self.x, k + 1),
+            g(&self.y, k),
+            g(&self.y, k + 1),
+            g(&self.m, k),
+            g(&self.m, k + 1),
+        );
+        let h = x1 - x0;
+        let s = (t - x0) / h;
+        let speed = self.speed(k, s);
+        let s = speed.map_or(s, |[tau, ..]| tau);
+        let (s2, s3) = (s * s, s * s * s);
+        let value = (2.0 * s3 - 3.0 * s2 + 1.0) * y0
+            + (s3 - 2.0 * s2 + s) * h * m0
+            + (-2.0 * s3 + 3.0 * s2) * y1
+            + (s3 - s2) * h * m1;
+        let d1 = ((6.0 * s2 - 6.0 * s) * y0
+            + (3.0 * s2 - 4.0 * s + 1.0) * h * m0
+            + (-6.0 * s2 + 6.0 * s) * y1
+            + (3.0 * s2 - 2.0 * s) * h * m1)
+            / h;
+        let d2 = ((12.0 * s - 6.0) * y0
+            + (6.0 * s - 4.0) * h * m0
+            + (-12.0 * s + 6.0) * y1
+            + (6.0 * s - 2.0) * h * m1)
+            / (h * h);
+        match speed {
+            // the cubic at x₀ + h τ(s): the chain rule
+            Some([_, ds, dds]) => [value, d1 * ds, d2 * ds * ds + d1 * dds / h],
+            None => [value, d1, d2],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +974,40 @@ mod tests {
             assert!((p[0] - expected).abs() < 1e-12);
             assert!((p[1] - 2. * expected).abs() < 1e-12);
             assert!((p[2] + expected).abs() < 1e-12);
+        }
+    }
+
+    /// A bicubic polynomial lies in every tensor-product cubic space, so the complete
+    /// interpolants of its values and end derivatives give it back, with its derivatives.
+    #[test]
+    fn tensor_fit_of_complete_interpolants_reproduces_a_bicubic() {
+        let f = |u: f64, v: f64| 1.0 + 2.0 * u - v * v + 3.0 * u * u * u * v + u * v * v * v;
+        let fu = |u: f64, v: f64| 2.0 + 9.0 * u * u * v + v * v * v;
+        let fv = |u: f64, v: f64| -2.0 * v + 3.0 * u * u * u + 3.0 * u * v * v;
+        let fuv = |u: f64, v: f64| 9.0 * u * u + 3.0 * v * v;
+        let (ub, vb) = ([0.0, 0.25, 0.6, 1.0], [0.0, 0.5, 1.0]);
+        let iu = Interpolant::complete(Space::with_breaks(3, &ub).unwrap(), &ub).unwrap();
+        let iv = Interpolant::complete(Space::with_breaks(3, &vb).unwrap(), &vb).unwrap();
+        let (cu, cv) = (iu.conds().to_vec(), iv.conds().to_vec());
+        let net = tensor_fit(&iu, &iv, |k, l| {
+            let (c, d) = (cu[k], cv[l]);
+            match (c.der, d.der) {
+                (0, 0) => f(c.t, d.t),
+                (1, 0) => fu(c.t, d.t),
+                (0, _) => fv(c.t, d.t),
+                _ => fuv(c.t, d.t),
+            }
+        })
+        .unwrap();
+        for (u, v) in [(0.1, 0.9), (0.5, 0.3), (0.95, 0.05)] {
+            let n0 = iu.space().basis(u, 0).unwrap();
+            let n1 = iu.space().basis(u, 1).unwrap();
+            let m0 = iv.space().basis(v, 0).unwrap();
+            let m1 = iv.space().basis(v, 1).unwrap();
+            assert!((contract(&net, &n0, &m0) - f(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n1, &m0) - fu(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n0, &m1) - fv(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n1, &m1) - fuv(u, v)).abs() < 1e-12);
         }
     }
 
@@ -832,5 +1220,166 @@ mod tests {
         band.add(0, 0, 4.);
         band.add(usize::MAX, usize::MAX, 1.);
         assert_eq!(band.solve(vec![4.]).unwrap(), vec![1.]);
+    }
+
+    fn close_to(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-10
+    }
+
+    /// End factors (#24168): each end slope is the factor times the end secant, the slope stays
+    /// positive for every factor in `(0, 3]` (through four points the end intervals' change of
+    /// speed, positive for factors below 5), factor 1 is [`Monotone::new`] itself, and a factor
+    /// out of range or not a number is refused. Through two points both ends are ends: the
+    /// slope is positive for any two factors in range but 3 and 3, where it is `3 (1 − 2t)²`
+    /// secants, 0 at the midpoint ([`Monotone::with_end_factors`]).
+    #[test]
+    fn monotone_end_factors_scale_the_end_slopes_and_keep_it_increasing() {
+        // uneven data: a steep middle makes the slope beside each end large against its secant
+        let (x, y) = (vec![0.0, 0.1, 0.5, 1.0], vec![0.0, 0.02, 0.95, 1.0]);
+        let (d0, d2) = (0.02 / 0.1, 0.05 / 0.5);
+        for a in [0.1, 0.25, 0.5, 1.0, 2.0, 3.0] {
+            for b in [0.1, 1.0, 3.0] {
+                let m = Monotone::with_end_factors(x.clone(), y.clone(), [a, b]).unwrap();
+                assert!(close_to(m.eval(0.0)[1], a * d0) && close_to(m.eval(1.0)[1], b * d2));
+                for (xk, yk) in x.iter().zip(&y) {
+                    assert!(close_to(m.eval(*xk)[0], *yk));
+                }
+                for k in 0..=2000 {
+                    let d = m.eval(f64::from(k) / 2000.0)[1];
+                    assert!(d > 0.0, "factors {a}, {b}: slope {d} at {k}");
+                }
+            }
+            // two points: both ends are ends; positive but at the corner of the square
+            let two = Monotone::with_end_factors(vec![0.0, 1.0], vec![0.0, 1.0], [a, 3.0]).unwrap();
+            for k in 0..=200 {
+                let t = f64::from(k) / 200.0;
+                let d = two.eval(t)[1];
+                if a < 3.0 || k != 100 {
+                    assert!(d > 0.0, "{a}: slope {d} at {t}");
+                } else {
+                    assert!(d.abs() < 1e-12, "3 and 3: slope {d} at the midpoint");
+                }
+                if a == 3.0 {
+                    let want = 3.0 * (1.0 - 2.0 * t) * (1.0 - 2.0 * t);
+                    assert!((d - want).abs() < 1e-12, "3 and 3: {d} vs {want} at {t}");
+                }
+            }
+        }
+        let plain = Monotone::new(x.clone(), y.clone()).unwrap();
+        assert_eq!(
+            Monotone::with_end_factors(x.clone(), y.clone(), [1.0, 1.0]).unwrap(),
+            plain
+        );
+        for bad in [0.0, -1.0, 3.0 + 1e-9, f64::NAN, f64::INFINITY] {
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [bad, 1.0]).is_err());
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [1.0, bad]).is_err());
+        }
+    }
+
+    /// End factors through four points (#24168 review): the end intervals change speed, so
+    /// beside each inner node next to an end the value, slope and second derivative are the
+    /// strength-1 function's (`τ(1) = 1`, `τ'(1) = 1`, `τ''(1) = 0`), and the interval between
+    /// the inner nodes is the strength-1 cubic itself. Read at `ε = 1e-9` inside the end
+    /// interval, where `τ − s`, `τ' − 1` and `τ''` are of order `(ε/h)³`, `(ε/h)²` and `ε/h`
+    /// (`h = 0.1` and `0.5`): the second derivatives agree within 1e-5 per unit², where scaling
+    /// the end slope alone moves the one beside `x₁` by `2 (σ − 1) m₀ / h₀`, 8 at `σ = 3`.
+    #[test]
+    fn monotone_end_factors_keep_the_inner_nodes_as_smooth_as_strength_one() {
+        let (x, y) = (vec![0.0, 0.1, 0.5, 1.0], vec![0.0, 0.02, 0.95, 1.0]);
+        let one = Monotone::new(x.clone(), y.clone()).unwrap();
+        let eps = 1e-9;
+        for a in [0.1, 0.5, 2.0, 3.0] {
+            for b in [0.1, 1.0, 3.0] {
+                let m = Monotone::with_end_factors(x.clone(), y.clone(), [a, b]).unwrap();
+                for t in [0.1 - eps, 0.5 + eps] {
+                    let (f, g) = (m.eval(t), one.eval(t));
+                    assert!(
+                        (f[0] - g[0]).abs() < 1e-12
+                            && (f[1] - g[1]).abs() < 1e-9
+                            && (f[2] - g[2]).abs() < 1e-5,
+                        "factors {a}, {b} at {t}: {f:?} vs {g:?}"
+                    );
+                }
+                for k in 0..=100 {
+                    let t = 0.1 + 0.4 * f64::from(k) / 100.0;
+                    assert_eq!(m.eval(t), one.eval(t), "factors {a}, {b} at {t}");
+                }
+            }
+        }
+    }
+
+    /// The end slopes of extreme data and factors (#24168 review). A finite secant of 2^1023
+    /// (a rise of 2^508 over 2^-515) times 3 overflows: refused as numerical, through two
+    /// points (the slope scaled) and through three (the change of speed), at either end; at
+    /// factor 1 the same data still builds. A factor of 2^-55 is in range: through three
+    /// points the end slope is that factor times the end secant, at either end, where
+    /// `1 + (σ − 1) g` would round `σ − 1` to −1 and give 0.
+    #[test]
+    fn monotone_end_factors_refuse_an_overflow_and_keep_a_tiny_slope() {
+        let numerical = |r: &Result<Monotone>| {
+            r.as_ref()
+                .is_err_and(|e| matches!(e.nurbs_failure(), Some(NurbsFailure::Numerical)))
+        };
+        let (w, rise) = (
+            crate::math::det::powi(2.0, -515),
+            crate::math::det::powi(2.0, 508),
+        );
+        // the steep secant at the first end, then at the last; through three points the other
+        // interval is a unit wide, so the inner slope stays a number
+        let cases = [
+            (vec![0.0, w], vec![0.0, rise], [[3.0, 1.0], [1.0, 3.0]]),
+            (
+                vec![0.0, w, 1.0],
+                vec![0.0, rise, 2.0 * rise],
+                [[3.0, 1.0], [3.0, 3.0]],
+            ),
+            (
+                vec![-1.0, 0.0, w],
+                vec![0.0, rise, 2.0 * rise],
+                [[1.0, 3.0], [3.0, 3.0]],
+            ),
+        ];
+        for (x, y, scaled) in cases {
+            assert!(Monotone::with_end_factors(x.clone(), y.clone(), [1.0, 1.0]).is_ok());
+            for factors in scaled {
+                let r = Monotone::with_end_factors(x.clone(), y.clone(), factors);
+                assert!(numerical(&r), "{factors:?}: {r:?}");
+            }
+        }
+        let tiny = crate::math::det::powi(2.0, -55);
+        let (x, y) = (vec![0.0, 0.5, 1.0], vec![0.0, 0.5, 1.0]);
+        let first = Monotone::with_end_factors(x.clone(), y.clone(), [tiny, 1.0]).unwrap();
+        let last = Monotone::with_end_factors(x, y, [1.0, tiny]).unwrap();
+        assert_eq!(first.eval(0.0)[1], tiny);
+        assert_eq!(last.eval(1.0)[1], tiny);
+    }
+
+    #[test]
+    fn monotone_cubic_is_monotone_and_straight_through_two_points() {
+        let m = Monotone::new(vec![0.0, 0.3, 0.5, 1.0], vec![0.0, 0.05, 0.9, 1.0]).unwrap();
+        let mut last = -1.0;
+        for k in 0..=200 {
+            let [y, d, _] = m.eval(f64::from(k) / 200.0);
+            assert!(y >= last && d >= 0.0, "{k}");
+            last = y;
+        }
+        assert!(close_to(m.eval(0.3)[0], 0.05) && close_to(m.eval(0.5)[0], 0.9));
+        let line = Monotone::new(vec![0.0, 1.0], vec![2.0, 4.0]).unwrap();
+        assert!(
+            close_to(line.eval(0.25)[0], 2.5)
+                && close_to(line.eval(0.7)[1], 2.0)
+                && close_to(line.eval(0.7)[2], 0.0)
+        );
+        assert!(Monotone::new(vec![0.0, 0.0], vec![0.0, 1.0]).is_err());
+        assert!(Monotone::new(vec![0.0, 1.0], vec![1.0, 0.0]).is_err());
+        assert!(Monotone::new(vec![0.0, f64::NAN], vec![0.0, 1.0]).is_err());
+        // A width below the smallest normal number: each point is finite and increases, but
+        // the secant 1 / 1e-310 overflows. Refused, not a cubic whose value is NaN at its ends.
+        let tiny = Monotone::new(vec![0.0, 1e-310], vec![0.0, 1.0]);
+        assert!(
+            tiny.as_ref()
+                .is_err_and(|e| matches!(e.nurbs_failure(), Some(NurbsFailure::Numerical))),
+            "{tiny:?}"
+        );
     }
 }

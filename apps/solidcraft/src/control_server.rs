@@ -63,7 +63,7 @@ impl Protocol for SolidCraft {
             effect: control_pending::effect(method, p),
             command,
             steps,
-            long: method == "engine.batch",
+            long: method == "engine.batch" || method == "assistant.wait",
         }
     }
 
@@ -84,7 +84,7 @@ impl Protocol for SolidCraft {
     }
 
     fn stop_on_disconnect(&self, method: &str) -> bool {
-        method == "control.joint_drive"
+        method == "control.joint_drive" || method == "assistant.wait"
     }
 
     /// A plugin package job holds `plugin.install` and `plugin.remove` for every connection.

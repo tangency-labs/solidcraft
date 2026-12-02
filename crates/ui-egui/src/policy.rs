@@ -28,6 +28,13 @@ pub const RECOMMENDED: &str = "Recommended";
 /// 0: no update checks. 1: checks at start and once a day. Locks `check_updates`.
 pub const CHECK_FOR_UPDATES: &str = "CheckForUpdates";
 
+/// Hours between automatic update checks, 1 to 168. The check at start stays. Unset, or a value
+/// outside the range: a check at start, then every 24 hours.
+pub const UPDATE_CHECK_INTERVAL: &str = "UpdateCheckInterval";
+/// The fewest and most hours [`UPDATE_CHECK_INTERVAL`] takes (an hour to a week).
+pub const MIN_CHECK_HOURS: u32 = 1;
+pub const MAX_CHECK_HOURS: u32 = 168;
+
 /// 0: no anonymous usage statistics, and the person cannot turn them on. 1: allowed, the person
 /// chooses. Locks `usage_statistics` when 0.
 pub const USAGE_STATISTICS: &str = "UsageStatistics";
@@ -187,6 +194,8 @@ pub struct Layer {
     pub allowed: BTreeMap<&'static str, bool>,
     /// [`USAGE_STATISTICS`]: 0 turns them off and locks the preference; 1 leaves the choice.
     pub usage_statistics: Option<bool>,
+    /// [`UPDATE_CHECK_INTERVAL`]: hours between automatic update checks, only when in range.
+    pub update_check_hours: Option<u32>,
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
@@ -239,7 +248,15 @@ impl Layer {
                 on
             }
         };
-        Layer { settings, allowed, usage_statistics, organization: text(ORGANIZATION_NAME) }
+        let update_check_hours = match get(UPDATE_CHECK_INTERVAL) {
+            None => None,
+            Some(Value::Number(hours)) if (MIN_CHECK_HOURS..=MAX_CHECK_HOURS).contains(&hours) => Some(hours),
+            Some(value) => {
+                log::warn!("policy: {UPDATE_CHECK_INTERVAL} is {value:?}, not {MIN_CHECK_HOURS} to {MAX_CHECK_HOURS}; ignored");
+                None
+            }
+        };
+        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME) }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -250,9 +267,18 @@ impl Layer {
         }
     }
 
+    /// [`UPDATE_CHECK_INTERVAL`]: the hours between automatic update checks.
+    pub fn update_check_hours(&self) -> Option<u32> {
+        self.update_check_hours
+    }
+
     /// Whether any value is set.
     fn any(&self) -> bool {
-        !self.settings.is_empty() || !self.allowed.is_empty() || self.usage_statistics.is_some() || self.organization.is_some()
+        !self.settings.is_empty()
+            || !self.allowed.is_empty()
+            || self.usage_statistics.is_some()
+            || self.update_check_hours.is_some()
+            || self.organization.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -267,6 +293,7 @@ impl Layer {
             settings: self.settings,
             allowed: self.allowed,
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
+            update_check_hours: self.update_check_hours.or(under.update_check_hours),
             organization: self.organization.or(under.organization),
         }
     }
@@ -312,6 +339,8 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
             let mm = text.trim().replace(',', ".").parse::<f64>().ok()?;
             (mm.is_finite() && (min..=max).contains(&mm)).then_some(Setting::Decimal(mm))
         }
+        // Checked before `follow_path` trims, so a newline or tab at either end is refused too.
+        (Kind::ThemeFile, Value::Text(text)) if text.chars().any(char::is_control) => None,
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
         _ => None,
     }
@@ -578,39 +607,23 @@ pub fn unchanged(app: &SolveApp, pref: &str, value: &serde_json::Value) -> bool 
 }
 
 /// `add`, disabled and followed by "Set by your organization" while a mandatory value sets the
-/// preference (`locked`).
+/// preference (`locked`): the kit's [`crate::ui_kit::settings_locked_row`], which the kit's own
+/// pages use too.
 /// The note keeps its room on the control's line: a full-width control or a fixed-height row
 /// would otherwise push it onto a second line that nobody sees.
 pub fn row<R>(ui: &mut egui::Ui, locked: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !locked {
-        return add(ui);
-    }
-    let room = note_width(ui);
-    ui.horizontal(|ui| {
-        let control = egui::vec2((ui.available_width() - room).max(0.0), ui.available_height());
-        let inner = ui.allocate_ui(control, |ui| ui.add_enabled_ui(false, add).inner).inner;
-        crate::ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
-        inner
-    })
-    .inner
+    crate::ui_kit::settings_locked_row(ui, locked, add)
 }
 
 /// [`row`] for a tool dialog's narrow panel: the note goes on its own line under the control, so
 /// the control keeps its width and the panel does not grow past the window.
 pub fn row_below<R>(ui: &mut egui::Ui, locked: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !locked {
-        return add(ui);
-    }
-    let inner = ui.add_enabled_ui(false, add).inner;
-    crate::ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
-    inner
+    crate::ui_kit::settings_locked_below(ui, locked, add)
 }
 
 /// The width "Set by your organization" takes beside a locked control, with the gap before it.
 pub fn note_width(ui: &egui::Ui) -> f32 {
-    let t = solidcraft_theme::Tokens::get();
-    let note = tr!("policy.set_by_organization").to_owned();
-    ui.painter().layout_no_wrap(note, egui::FontId::proportional(t.font_body), t.form_dim).size().x.ceil() + ui.spacing().item_spacing.x
+    crate::ui_kit::settings_locked_note_width(ui)
 }
 
 // ---- user interface ---------------------------------------------------------------------------
@@ -963,6 +976,8 @@ mod tests {
             Value::Text("  ".into()),
             Value::Text("a\nb".into()),
             Value::Text("a\u{0}b".into()),
+            Value::Text("\n/etc/solidcraft/theme.json\t".into()),
+            Value::Text("/etc/solidcraft/theme.json\r\n".into()),
             Value::Text("x".repeat(5000)),
             Value::Number(1),
         ] {
@@ -1452,10 +1467,13 @@ mod tests {
 
     #[test]
     fn the_templates_offer_every_policy_the_app_reads() {
-        let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
-        let adml = include_str!("../../../packaging/windows/policies/en-US/solidcraft.adml");
-        for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([ORGANIZATION_NAME, USAGE_STATISTICS])
-        {
+        let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
+        let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
+        for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([
+            ORGANIZATION_NAME,
+            USAGE_STATISTICS,
+            UPDATE_CHECK_INTERVAL,
+        ]) {
             assert!(admx.contains(&format!(r#"valueName="{name}""#)), "{name} is missing from solidcraft.admx");
             assert!(adml.contains(&format!(r#"<string id="{name}">"#)), "{name} is missing from solidcraft.adml");
         }
@@ -1474,6 +1492,28 @@ mod tests {
         for id in ["dark", "light"].into_iter().chain(crate::theme_files::builtin().iter().map(|t| t.id.as_str())) {
             assert!(admx.contains(&format!("<string>{id}</string>")), "Theme offers no {id}");
         }
+    }
+
+    #[test]
+    fn the_update_check_interval_is_one_to_168_hours_and_anything_else_is_not_set() {
+        let hours = |value: Value| layer(&[(UPDATE_CHECK_INTERVAL, value)]).update_check_hours();
+        for n in [1, 6, 24, 167, 168] {
+            assert_eq!(hours(Value::Number(n)), Some(n));
+        }
+        for hostile in [Value::Number(0), Value::Number(169), Value::Number(u32::MAX), Value::Text("6".into()), Value::Text(String::new())] {
+            assert_eq!(hours(hostile), None);
+        }
+        // A negative number cannot be a REG_DWORD or a plain unsigned: the file reader drops it.
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": -5}"#).mandatory.update_check_hours(), None);
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": "6"}"#).mandatory.update_check_hours(), None);
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": 1.5}"#).mandatory.update_check_hours(), None);
+        assert_eq!(Policy::from_json(r#"{"UpdateCheckInterval": 12}"#).mandatory.update_check_hours(), Some(12));
+        assert_eq!(Policy::default().mandatory.update_check_hours(), None);
+        assert!(Policy::from_json(r#"{"UpdateCheckInterval": 12}"#).managed());
+        assert!(Policy::from_json(r#"{"UpdateCheckInterval": 12}"#).locked().is_empty(), "it locks no preference");
+        let machine = layer(&[(UPDATE_CHECK_INTERVAL, Value::Number(500))]);
+        let user = layer(&[(UPDATE_CHECK_INTERVAL, Value::Number(12))]);
+        assert_eq!(machine.or(user).update_check_hours(), Some(12), "an invalid machine value leaves the user's");
     }
 
     #[test]
@@ -1514,12 +1554,12 @@ mod tests {
 
     #[test]
     fn the_shipped_templates_name_the_values_the_app_reads() {
-        let linux = Policy::from_json(include_str!("../../../packaging/linux/policies/policy.json"));
+        let linux = Policy::from_json(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/linux/policies/policy.json")));
         assert_eq!(linux.locked(), ["check_updates", "usage_statistics"]);
         assert_eq!(linux.organization(), Some("Example Corp"));
-        let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
-        let mobileconfig = include_str!("../../../packaging/macos/policies/solidcraft.mobileconfig");
-        for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, ORGANIZATION_NAME] {
+        let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
+        let mobileconfig = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/macos/policies/solidcraft.mobileconfig"));
+        for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, UPDATE_CHECK_INTERVAL, ORGANIZATION_NAME] {
             assert!(admx.contains(&format!("valueName=\"{name}\"")), "{name} in the ADMX");
             assert!(mobileconfig.contains(&format!("<key>{name}</key>")), "{name} in the profile");
         }

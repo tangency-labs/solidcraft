@@ -990,6 +990,45 @@ mod tests {
         assert!((place(&h).angle - 90.0).abs() < 2.0, "turned: {}", place(&h).angle);
     }
 
+    #[test]
+    fn camera_drags_over_a_dxf_preview_keep_its_placement() {
+        use solidcraft_engine::geom::Vec3Geom as _;
+
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        let path = h.dir.join("diagonal.dxf");
+        std::fs::write(&path, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n20\n21\n10\n0\nENDSEC\n0\nEOF\n").unwrap();
+        open(&mut h.app, "sketch.insert_dxf", path.to_string_lossy().into_owned());
+        h.frames(4);
+        let placement = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::InsertDrawing(p)) => (p.x, p.y, p.scale, p.angle),
+            other => panic!("no placement: {other:?}"),
+        };
+        let before = placement(&h);
+        for (button, modifier) in [("middle", "shift"), ("left", "ctrl"), ("left", "space")] {
+            h.step(&json!({"camera": {"yaw": 0.0, "pitch": 1.2}})).unwrap();
+            h.settle();
+            let camera = h.app.cam;
+            let at = handle_at("insert:handle:3").expect("DXF corner");
+            if modifier == "space" {
+                h.step(&json!({"key": "Space", "pressed": true})).unwrap();
+            }
+            h.step(&json!({"call": "ui.drag", "params": {
+                "x0": at.x, "y0": at.y, "x1": at.x + 60.0, "y1": at.y + 40.0,
+                "button": button, "shift": modifier == "shift", "ctrl": modifier == "ctrl", "steps": 12
+            }}))
+            .unwrap();
+            if modifier == "space" {
+                h.step(&json!({"key": "Space", "pressed": false})).unwrap();
+                assert!(h.app.cam.target.dist(camera.target) > 1.0, "Space + drag pans");
+            } else {
+                assert!(h.app.cam.back().dist(camera.back()) > 0.01, "{modifier} + {button} orbits");
+            }
+            assert_eq!(placement(&h), before, "camera drag changed the DXF placement");
+        }
+    }
+
     /// An SVG is read at 96 dpi unless the Resolution row says otherwise, and only an SVG has the
     /// row (#20240): the command carries `dpi` only when it is not the default.
     #[test]

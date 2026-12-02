@@ -326,6 +326,18 @@ fn remap_plane(
     Ok(())
 }
 
+/// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
+/// other plane.
+pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
+    let anchor = crate::face_anchor::plane_face_anchor(plane).filter(|anchor| anchor.target.body == old)?;
+    // An attachment is remapped with its producer, which a rename keeps.
+    let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+    let bodies = BTreeMap::from([(old.to_string(), new.to_string())]);
+    let mut plane = plane.clone();
+    remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace).ok()?;
+    Some(plane)
+}
+
 /// Map the selected occurrences inside the copied subtree through the destination's ancestors.
 /// A reference may keep a valid external placement in the same document.
 fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacements<'_>>, keep_external: bool) -> crate::Result<()> {
@@ -446,8 +458,12 @@ impl crate::Feature {
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
-                    if let crate::frame::TrimTarget::Plane { plane } = target {
-                        checked_plane(plane, 0)?;
+                    match target {
+                        crate::frame::TrimTarget::Plane { plane } => checked_plane(plane, 0)?,
+                        crate::frame::TrimTarget::Point { point: r }
+                        | crate::frame::TrimTarget::Line { line: r }
+                        | crate::frame::TrimTarget::Surface { surface: r } => checked_geo(&r.0, 0)?,
+                        crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
@@ -560,8 +576,12 @@ impl crate::Feature {
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
-                    if let crate::frame::TrimTarget::Plane { plane } = target {
-                        remap_plane(plane, ids, bodies, 0, placements)?;
+                    match target {
+                        crate::frame::TrimTarget::Plane { plane } => remap_plane(plane, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Point { point: r }
+                        | crate::frame::TrimTarget::Line { line: r }
+                        | crate::frame::TrimTarget::Surface { surface: r } => remap_geo(&mut r.0, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
