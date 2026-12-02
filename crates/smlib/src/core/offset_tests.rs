@@ -1020,8 +1020,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
         if crest_land(d) <= 0.0 {
             use solidcore_ops::{Error as OpsError, OffsetRefusal};
             let error = offset_faces(&thread, &[pick], TOL, d).err().expect("the crest land closes");
-            let Error::Refused(OpsError::OffsetRefused { why: OffsetRefusal::SectionOrderLost { distance, limit: [lo, hi] }, .. }) = error
-            else {
+            let Error::Refused(OpsError::OffsetRefused { why: OffsetRefusal::SectionOrderLost { distance, limit: [lo, hi] }, .. }) = error else {
                 panic!("expected a certified land closure: {error}");
             };
             assert_eq!(distance, d.abs());
