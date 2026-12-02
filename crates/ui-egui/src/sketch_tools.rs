@@ -1536,7 +1536,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.project" => "Project: click edges, faces, vertices, other sketches' curves, axes or planes",
             "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
             "sketch.intersect" => "Intersect: click faces, edges or other sketches' curves to cut with the sketch plane",
-            "sketch.include_3d" => "Include 3D Geometry: click edges or vertices",
+            "sketch.include_3d" => "Include 3D Geometry: click edges, faces, vertices, or other sketches' curves and points",
             "sketch.fit_curves_to_section" => "Fit Curves to Mesh Section: click a body",
             "sketch.isoparametric_curve" => "Isoparametric Curve: click a point on a face (Shift: along)",
             "inspect.curvature_comb" => "Curvature comb: click sketch curves or model edges",
@@ -1701,6 +1701,13 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
         Hit::Face { body, point, .. } => json!({"face": [point.x, point.y, point.z], "body": body}),
         Hit::SketchCurve { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "curve": id}),
         Hit::SketchPoint { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "point": id}),
+        Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) != active => {
+            let wire = id.strip_suffix(":0")?;
+            let st = crate::open_meshing::session_world(&app.session);
+            let ss = st.sketch(*sketch)?;
+            ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
+            json!({"sketch": sketch, "point": wire})
+        }
         Hit::Axis { name } => json!({"axis": name}),
         Hit::Plane { name, .. } => json!({"plane": name}),
         _ => return None,
