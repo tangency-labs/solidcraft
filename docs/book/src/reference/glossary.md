@@ -563,6 +563,7 @@ of the thread then advancing that many pitches.
 - **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.

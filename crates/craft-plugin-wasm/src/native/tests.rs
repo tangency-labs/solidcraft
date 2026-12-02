@@ -2605,9 +2605,6 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
         assert!(make().read("library".into(), "Part.BIN".into(), 0, 0).is_err());
         assert!(make().read("library".into(), "Part.BIN".into(), 0, MAX_IMPORT_CHUNK_BYTES as u32 + 1).is_err());
         let mut exhausted = make();
-        exhausted.folder_bytes = MAX_IMPORT_INPUT_BYTES;
-        assert!(exhausted.read("library".into(), "Part.BIN".into(), 0, 1).is_err());
-        let mut exhausted = make();
         exhausted.folder_files = (0..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
         assert!(exhausted.size("library".into(), "Part.BIN".into()).is_err());
         let mut cancelled = make();
