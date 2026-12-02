@@ -3091,21 +3091,6 @@ pub(crate) enum Fixed {
     Point(usize),
 }
 
-/// Half way along curve `c`, and the direction there.
-fn curve_mid(sk: &solidcraft_engine::sketch::Sketch, c: usize) -> Option<(Vec2, Option<Vec2>)> {
-    let poly = sk.polyline(c);
-    let total: f64 = poly.windows(2).map(|w| w[0].dist(w[1])).sum();
-    let mut acc = 0.0;
-    for w in poly.windows(2) {
-        let l = w[0].dist(w[1]);
-        if acc + l >= total * 0.5 && l > 0.0 {
-            return Some((w[0].lerp(w[1], (total * 0.5 - acc) / l), (w[1] - w[0]).normalized()));
-        }
-        acc += l;
-    }
-    poly.first().map(|p| (*p, None))
-}
-
 /// Where the Fix glyphs of geometry fixed by its own flag go: every fixed curve (a line, arc,
 /// circle, spline…) at its middle, and every fixed point (one placed by parameters, say) that no
 /// locked curve already shows as fixed. The origin and projected geometry are always fixed
@@ -3115,7 +3100,8 @@ fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, 
     for (ci, cu) in sk.curves.iter().enumerate() {
         if cu.fixed
             && cu.link.is_none()
-            && let Some((at, dir)) = curve_mid(sk, ci)
+            // At the middle of the curve, where a one-curve constraint's glyph goes.
+            && let Some(&(at, dir)) = glyph_anchors(sk, &solidcraft_engine::sketch::ConstraintKind::Horizontal { l: ci }).first()
         {
             out.push((cu.id.clone(), Fixed::Curve(ci), at, dir));
         }
@@ -3161,7 +3147,20 @@ pub fn fixed_glyph_positions() -> Vec<(String, Pos2)> {
 /// there; a point, without).
 fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::sketch::ConstraintKind) -> Vec<(Vec2, Option<Vec2>)> {
     use solidcraft_engine::sketch::ConstraintKind::*;
-    let mid = |c: usize| curve_mid(sk, c);
+    // Half way along the curve, and the direction there.
+    let mid = |c: usize| -> Option<(Vec2, Option<Vec2>)> {
+        let poly = sk.polyline(c);
+        let total: f64 = poly.windows(2).map(|w| w[0].dist(w[1])).sum();
+        let mut acc = 0.0;
+        for w in poly.windows(2) {
+            let l = w[0].dist(w[1]);
+            if acc + l >= total * 0.5 && l > 0.0 {
+                return Some((w[0].lerp(w[1], (total * 0.5 - acc) / l), (w[1] - w[0]).normalized()));
+            }
+            acc += l;
+        }
+        poly.first().map(|p| (*p, None))
+    };
     let pt = |p: usize| sk.point(p).map(|q| (q, None));
     match *k {
         Coincident { p, .. } | Fix { p } | Midpoint { p, .. } | PointOnCurve { p, .. } | PointAlong { p, .. } => pt(p).into_iter().collect(),
