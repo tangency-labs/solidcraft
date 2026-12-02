@@ -5163,6 +5163,27 @@ mod tests {
         }
     }
 
+    /// #25048: the no-sector failure is its cause, at either end; another cause at
+    /// `MakeEdgeInFace`'s operation, with the same status, edited the B-rep and is not one.
+    #[test]
+    fn no_vertex_sector_is_the_missing_sector_cause() {
+        use crate::error::replaced_upstream_samples::replaced_upstream;
+        for at_end in [false, true] {
+            let e = SolidError::topology(
+                NO_VERTEX_SECTOR_OP,
+                TopologyFailure::NoVertexSector { at_end },
+            );
+            assert!(is_no_vertex_sector(&e), "{e:?}");
+        }
+        for other in replaced_upstream(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER, None) {
+            assert!(!is_no_vertex_sector(&other), "{other:?}");
+        }
+        assert!(!is_no_vertex_sector(&SolidError::topology(
+            NO_VERTEX_SECTOR_OP,
+            TopologyFailure::NoFaceGiven
+        )));
+    }
+
     /// A wire edge whose curve is the UV line from `uv0` to `uv1` on `surface`, and the
     /// edge's interval.
     fn curve_on_surface_edge(
