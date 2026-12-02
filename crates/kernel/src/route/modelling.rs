@@ -34,7 +34,11 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        return Ok(Body::held(held));
+        let body = Body::held(held);
+        return Ok(match *p {
+            Primitive::Box { a, b } => with_box_sources(body, a, b),
+            _ => body,
+        });
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
@@ -47,6 +51,41 @@ fn primitive(p: &Primitive) -> Result<Body> {
     }
     match which(OpKind::of_primitive(p)) {
         Which::Solidcore => Solidcore.primitive(p),
+    }
+}
+
+/// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
+/// own box's faces, each found by the plane the kernel gives it (square to an axis, at one end
+/// of the box); a box whose faces are not six such planes, one at each end of each axis, keeps none.
+fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
+    use solidcraft_geom::prelude::*;
+    let (lo, hi) = (a.min(b), a.max(b));
+    // A box face lies square to the axis its plane does not run along, at the box's low or high
+    // end of it.
+    let role = |f: usize| {
+        let p = body.planar_face(f)?;
+        let along = |v: Vec3| [v.x, v.y, v.z];
+        let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
+        let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
+        let high = if at[axis] == along(hi)[axis] {
+            true
+        } else if at[axis] == along(lo)[axis] {
+            false
+        } else {
+            return None;
+        };
+        Some((u8::try_from(axis).ok()?, high))
+    };
+    let roles: Option<Vec<(u8, bool)>> = (0..body.face_count()).map(role).collect();
+    match roles {
+        Some(roles) if roles.len() == 6 && roles.iter().collect::<std::collections::HashSet<_>>().len() == 6 => {
+            let sources = roles.into_iter().map(|(axis, high)| Some(crate::build::box_face_source(axis, high, lo, hi))).collect();
+            body.with_face_sources(Some(std::sync::Arc::new(sources)))
+        }
+        _ => {
+            log::warn!("box: the registered kernel's faces are not a box's six planes; they have no construction sources");
+            body
+        }
     }
 }
 
@@ -81,7 +120,7 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
 
 fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
     if let Some(made) = held_make_each(OpKind::Extrude, |k| k.extrude(plane, regions, start, end, sides)) {
-        return made;
+        return made.map(|bodies| with_extrusion_sources(plane, regions, start, end, sides, bodies));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
@@ -105,6 +144,42 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
     match which(OpKind::Extrude) {
         Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
     }
+}
+
+/// A registered kernel's extrusion of `regions` (one body per region, in their order), each body
+/// with the construction sources solidcore gives its own extrusion's faces, read from the
+/// history the kernel gave ([`crate::smlib_sweeps::extrusion_sources`]). A body with no history,
+/// or bodies that are not one per region, keep none (logged): sources are never guessed.
+fn with_extrusion_sources(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>, bodies: Vec<Body>) -> Vec<Body> {
+    let one_curve = match sides {
+        ExtrudeSides::AsDrawn => None,
+        ExtrudeSides::Whole(f) => Some(f),
+    };
+    let plans = match crate::build::extrusion_plans(plane, regions, start, end, one_curve, Ok) {
+        Ok(plans) if plans.len() == bodies.len() => plans,
+        Ok(plans) => {
+            log::warn!("extrude: {} bodies for {} regions from the registered kernel; they have no construction sources", bodies.len(), plans.len());
+            return bodies;
+        }
+        Err(e) => {
+            log::warn!("extrude: the registered kernel's profiles do not plan ({e}); its bodies have no construction sources");
+            return bodies;
+        }
+    };
+    bodies
+        .into_iter()
+        .zip(plans)
+        .map(|(body, x)| {
+            let Some(history) = body.history() else { return body };
+            match crate::smlib_sweeps::extrusion_sources(history, plane, &x.pieces, x.region, x.from, x.distance) {
+                Ok(sources) => body.with_face_sources(Some(std::sync::Arc::new(sources))),
+                Err(e) => {
+                    log::warn!("extrude: the registered kernel's faces have no construction sources ({e})");
+                    body
+                }
+            }
+        })
+        .collect()
 }
 
 /// The material of `regions` on `plane` (overlapping ones merged) extruded from `start` to `end`
@@ -295,12 +370,73 @@ fn held_one_with<T>(
         return None;
     }
     let (made, extra) = super::held_kernel::run(op.name(), |k| ask(k, held))?;
+    Some(made_from(made, body).map(|b| (b, extra)))
+}
+
+/// A body the registered kernel made from `body`, held, with its history renumbered and
+/// checked over `[body]`.
+fn made_from(made: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, body: &Body) -> Result<Body> {
     let result = Body::held(made);
-    Some(match result.kernel_history(Some(&[body])) {
-        Some(Ok(history)) => result.with_history(history, &[body]).map(|b| (b, extra)),
+    match result.kernel_history(Some(&[body])) {
+        Some(Ok(history)) => result.with_history(history, &[body]),
         Some(Err(e)) => Err(e),
-        None => Ok((result, extra)),
+        None => Ok(result),
+    }
+}
+
+/// [`held_one`] for an operation that makes several bodies of one (a split): each held by the
+/// registered kernel, with its history renumbered and checked over `[body]`.
+fn held_parts(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &dyn solidcraft_kernel_api::HeldBody,
+    ) -> Option<std::result::Result<Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Vec<Body>>> {
+    let held = body.held_body()?;
+    if super::held_kernel::active_backend()? != held.backend() {
+        return None;
+    }
+    let made = super::held_kernel::run(op.name(), |k| ask(k, held))?;
+    Some(made.into_iter().map(|m| made_from(m, body)).collect())
+}
+
+/// `tool` as the kernel holding `held` names it ([`solidcraft_kernel_api::HeldSplitTool`]):
+/// `None` when it is a face of a body that kernel does not hold, or whose topology does not
+/// give the face's id (the kernel cannot take it then: solidcore splits, counted).
+fn held_tool<'a>(tool: &'a SplitTool, held: &dyn solidcraft_kernel_api::HeldBody) -> Option<solidcraft_kernel_api::HeldSplitTool<'a>> {
+    use solidcraft_kernel_api::HeldSplitTool;
+    Some(match tool {
+        SplitTool::Plane(p) => HeldSplitTool::Plane(*p),
+        SplitTool::Face { body, face } => {
+            let sheet = held_sheet(body, held)?;
+            HeldSplitTool::Face { body: sheet, face: body.held_face_ids(&[*face])?.first().copied()? }
+        }
+        SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
+        SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
     })
+}
+
+/// `sheet` as the kernel holding `held` holds it; `None` when another kernel (or solidcore)
+/// holds it.
+fn held_sheet<'a>(sheet: &'a Body, held: &dyn solidcraft_kernel_api::HeldBody) -> Option<&'a dyn solidcraft_kernel_api::HeldBody> {
+    sheet.held_body().filter(|s| s.backend() == held.backend())
+}
+
+/// Which face of `body` each face of `split` (a split of its faces) came from, read from the
+/// history the router renumbered: a piece of a face is Split from it, any other face Kept.
+fn split_map(split: &Body) -> Result<Vec<usize>> {
+    use crate::history::FaceOrigin;
+    let history = split.history().ok_or_else(|| crate::KernelError::Failed("a held split gives no history to map its faces by".into()))?;
+    history
+        .faces
+        .iter()
+        .map(|f| match f.origins[..] {
+            [FaceOrigin::Face { operand: 0, face }] => Ok(face),
+            _ => Err(crate::KernelError::Failed("a held split gives a face that is not one face of the body".into())),
+        })
+        .collect()
 }
 
 /// The boolean of two bodies the registered kernel holds ([`super::held_kernel`]), made by that
@@ -541,6 +677,9 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
 /// body face each face of the result came from (in face order). The solid is unchanged; the
 /// result's history is over `[body]`.
 pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
+        return made.and_then(|b| split_map(&b).map(|map| (b, map)));
+    }
     match which(OpKind::Split) {
         Which::Solidcore => Solidcore.split_faces(body, faces, tool),
     }
@@ -554,6 +693,9 @@ pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Bod
 /// Split a body into the closed parts on either side of a tool, those on its back first; a body
 /// the tool misses or only nicks comes back whole. Each part's history is over `[body]`.
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
+    if let Some(made) = held_parts(body, OpKind::Split, |k, h| k.split_body(h, &held_tool(tool, h)?)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let SplitTool::Plane(plane) = tool
         && let Some(made) = super::foreign::run_parts(
@@ -598,6 +740,12 @@ fn back_then_front(plane: &Plane, parts: Vec<Body>) -> std::result::Result<Vec<B
 /// `sheet`'s face order) and `face` are the tool, `face` gives the sides. Refused unless they cut
 /// it into closed solids.
 pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
+    if let Some(made) = held_parts(body, OpKind::Split, |k, h| {
+        let ids = sheet.held_face_ids(faces)?;
+        k.split_body_by_faces(h, held_sheet(sheet, h)?, sheet.held_face_ids(&[face])?.first().copied()?, &ids)
+    }) {
+        return made;
+    }
     match which(OpKind::Split) {
         Which::Solidcore => Solidcore.split_body_by_faces(body, sheet, face, faces),
     }
@@ -606,6 +754,14 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
 /// Split a body with every face of the surface body `sheet` as it is, where that cuts it into
 /// closed solids (`None` where it doesn't); `face` gives the sides.
 pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    if let Some(held) = body.held_body()
+        && super::held_kernel::active_backend() == Some(held.backend())
+        && let Some(made) = super::held_kernel::run(OpKind::Split.name(), |k| {
+            k.split_body_by_sheet_where_it_cuts(held, held_sheet(sheet, held)?, sheet.held_face_ids(&[face])?.first().copied()?)
+        })
+    {
+        return made.map(|parts| parts.into_iter().map(|m| made_from(m, body)).collect()).transpose();
+    }
     match which(OpKind::Split) {
         Which::Solidcore => Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face),
     }
@@ -614,6 +770,9 @@ pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize)
 /// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
 /// a piece of (its history is over `[body]`).
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.trim_keep(h, &held_tool(tool, h)?, keep)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let SplitTool::Plane(plane) = tool
         && body.is_surface()

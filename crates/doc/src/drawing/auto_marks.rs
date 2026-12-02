@@ -4,8 +4,8 @@
 use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
 use super::view::MAX_MARK_EXCLUSIONS;
