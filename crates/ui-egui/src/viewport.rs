@@ -3417,21 +3417,22 @@ fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet
             .bodies
             .iter()
             .map(|body| {
-                if body.source_transform == solidcraft_engine::doc::IDENTITY && body.placed_definition().is_none() {
+                let support_frame = body.support_frame();
+                if support_frame == solidcraft_engine::doc::IDENTITY && body.placed_definition().is_none() {
                     return (body.name.clone(), solidcraft_engine::render::view_bounds(&body.mesh_bounds()), Mat4::IDENTITY);
                 }
                 let (mesh, placement) = body.mesh_in_place();
-                let (bounds, frame) = if placement == body.source_transform {
+                let (bounds, frame) = if placement == support_frame {
                     (solidcraft_engine::render::view_bounds(&mesh.bounds()), placement)
-                } else if let Some(inverse) = solidcraft_engine::doc::mat_inverse(&body.source_transform) {
+                } else if let Some(inverse) = solidcraft_engine::doc::mat_inverse(&support_frame) {
                     // A solid Move can bake its turn into the mesh. Bound that mesh in the body's
-                    // definition frame, before a world-axis box widens a diagonal stroke.
-                    let to_source = solidcraft_engine::doc::mat_mul(&inverse, &placement);
+                    // moved support frame, before a world-axis box widens a diagonal stroke.
+                    let to_support = solidcraft_engine::doc::mat_mul(&inverse, &placement);
                     let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
                     for &point in &mesh.positions {
-                        bounds.add(solidcraft_engine::doc::apply_point(&to_source, point));
+                        bounds.add(solidcraft_engine::doc::apply_point(&to_support, point));
                     }
-                    (bounds, body.source_transform)
+                    (bounds, support_frame)
                 } else {
                     (solidcraft_engine::render::view_bounds(&mesh.bounds()), placement)
                 };
