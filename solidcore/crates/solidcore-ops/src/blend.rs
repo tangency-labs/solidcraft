@@ -4104,9 +4104,10 @@ fn carried_face_indices(
 /// cove the blend is wider than: the blend runs on through it and the face past it). The
 /// kernel plans each edge's run-out ([`solidcore::blend::run_out::plan`]: the edge straight
 /// between flat faces, no other concave edge at its ends, no two edges' blends in reach of
-/// each other) and its section is carried along the edge's line as a prism as long as the body
-/// each way. On a convex edge, of the body's material within the prism, the pieces that hold
-/// the plan's point inside the blend are cut away, any other piece the prism meets further
+/// each other, unless they lie on one line between the same two planes at one size) and its
+/// section is carried along the edge's line as a prism as long as the body each way. On a
+/// convex edge, of the body's material within the prism, the pieces that hold the plan's point
+/// inside the blend are cut away, any other piece the prism meets further
 /// along its line kept ([`cut_running_out`]); on a concave edge the like pieces of the air
 /// within it are added, as far as one of the edge's faces, moved out, stands behind them
 /// ([`fill_running_out`]). `body` takes the result, and the faces the blends made (those
