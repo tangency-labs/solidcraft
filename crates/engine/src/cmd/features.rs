@@ -1617,7 +1617,8 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
                 }
             }
         }
-    } else if let Some(hidden) = auto_hidden.filter(|_| operation == Operation::Cut) {
+    } else if let Some(hidden) = auto_hidden.filter(|_| operation == Operation::Cut && !all_touched) {
+        // All (`all_bodies_touched`) takes hidden bodies too: only the probe goes by the shown ones.
         let st = s.model.state();
         let shown = shown_targets(s, active_scope(s, &st), operation);
         if shown.is_empty() {

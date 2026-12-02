@@ -151,7 +151,9 @@ too), the way Move's points are picked. So an extrude can end where two sketch l
 
 A Join **To Object** joins the body it runs to only when that body is one of its **Target
 Bodies**. Picking the To Object puts that body in the box, so you can see it. Take it out of the
-box and it stays a separate body that only sets where the extrusion ends. A hidden body is not put
+box and it stays a separate body that only sets where the extrusion ends, as long as another body
+is still in the box: an empty box is All, which joins every body the extrusion touches, the To
+body too. A hidden body is not put
 in. With **Two Sides**, each side whose extent is To Object puts its own body in the box, and
 each can be taken out on its own. A Join To Object saved by an earlier release joins the bodies it
 runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
