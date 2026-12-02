@@ -223,8 +223,10 @@ impl ChamferDefinition {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` if a computed setback underflows to zero or either conversion overflows.
+    /// `InvalidInput` for invalid sizes or a wedge outside `(0, pi)`, a computed setback
+    /// that underflows to zero, or a conversion that overflows.
     pub fn offsets(&self) -> Result<[f64; 2]> {
+        self.validate()?;
         let [d1, d2] = self.setbacks();
         let (s, c) = det::sin_cos(self.wedge);
         let r = [(d2 - d1 * c) / s, (d1 - d2 * c) / s];
@@ -410,5 +412,9 @@ mod tests {
         ] {
             assert!(ChamferDefinition::new(size, wedge).is_err(), "{size:?}");
         }
+        let mut chamfer =
+            ChamferDefinition::new(ChamferSize::Distances([1.0, 1.0]), PI / 2.0).unwrap();
+        chamfer.wedge = -chamfer.wedge;
+        assert!(chamfer.offsets().is_err());
     }
 }

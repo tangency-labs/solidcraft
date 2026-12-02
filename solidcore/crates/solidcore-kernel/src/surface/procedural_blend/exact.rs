@@ -619,18 +619,27 @@ mod tests {
         let wedge = 0.6_f64.acos();
         let short = [1.0, 0.25];
         let long = [1.65625, 1.34375];
-        // Both sections have normal offset lengths 7/16 and 17/16. Their first
-        // centres lie on opposite sides of the plane y=0.
-        for (distances, height, forged) in [(short, -0.4375, long), (long, 0.4375, short)] {
+        // The short and long sections have the same normal offset lengths (7/16 and
+        // 17/16), but their centres lie on opposite sides of the plane y=0. At its
+        // crossing, a few ulps of rounding in the stored setback remain admissible.
+        let below = [1.0, 0.6 - 2.0 * f64::EPSILON];
+        let above = [1.0, 0.6 + 2.0 * f64::EPSILON];
+        for (distances, replacement, should_rebuild) in [
+            (short, long, false),
+            (long, short, false),
+            (below, above, true),
+        ] {
             let [d0, d1] = distances;
             let foot0 = Vec3::X * d0;
             let foot1 = ray * d1;
+            // The centre projects onto foot0 at x=d0 and onto foot1 at centre·ray=d1.
+            let centre = Point3::new(d0, (d1 - d0 * ray.x) / ray.y, 0.0);
             let mut net = plane(foot0, (foot1 - foot0).unitize().unwrap());
             let size = ChamferDefinition::new(ChamferSize::Distances(distances), wedge).unwrap();
             let inputs = ClassInputs {
                 uv: [Point2::new(d0, 0.0), Point2::new(d1, 0.0)],
-                offsets: [-height, 1.0625],
-                centre: Point3::new(d0, height, 0.0),
+                offsets: [-centre.y, (centre - foot1).dot(ray.cross(Vec3::Z))],
+                centre,
                 tol: 1e-8,
                 ball_on_collapsed: false,
                 radii_can_change: false,
@@ -640,8 +649,11 @@ mod tests {
             net.set_exact_round(Some(def));
             let mut record = exact_to_record(&k, &net).unwrap();
             exact_rebuild(&Kernel::default(), &record).unwrap();
-            record.chamfer.as_mut().unwrap().size = ChamferSizeRecord::Distances(forged);
-            assert!(exact_rebuild(&Kernel::default(), &record).is_err());
+            record.chamfer.as_mut().unwrap().size = ChamferSizeRecord::Distances(replacement);
+            assert_eq!(
+                exact_rebuild(&Kernel::default(), &record).is_ok(),
+                should_rebuild
+            );
         }
     }
 }
