@@ -1036,11 +1036,13 @@ fn computes_on_ok(d: &Dialog) -> bool {
 
 /// Desktop feature dialogs evaluate the entire command and its dependent suffix once; so does
 /// any feature edit, with a live preview or without. Results wait until a later frame before
-/// adoption, keeping the computing state visible.
+/// adoption, keeping the computing state visible. Convert Mesh and Reduce Mesh have no preview
+/// but take seconds on a large mesh: computed on the window thread, the window froze until they
+/// were done; beside it, the window goes on and Cancel stops them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. }) && d.editing.is_none() {
+    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. }) && d.editing.is_none() {
         return None;
     }
     let computation = DialogComputation::new(app, d).ok()?;

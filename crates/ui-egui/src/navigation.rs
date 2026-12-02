@@ -5762,6 +5762,86 @@ mod tests {
         assert!(app.preferences.touchscreen_navigation);
     }
 
+    /// The first pen turns touchscreen navigation on, on the web and on the desktop, until the user
+    /// sets it. Another tab's settings loaded into this one are not the user's choice.
+    #[test]
+    fn touchscreen_navigation_turns_on_with_the_first_pen_until_the_user_sets_it() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        let at = egui::pos2(300.0, 300.0);
+        let pen = |phase| {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent::new(Source::Pen, 2, phase, at, 1.0));
+            input
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], PointerFrame::default());
+        let mouse = PointerEvent::new(Source::Mouse, 1, Phase::Move, at, 1.0);
+        let mut input = PointerFrame::default();
+        input.push(mouse);
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], input);
+        h.frame_with_input(Vec::new(), pen(Phase::Leave));
+        assert!(!h.app.preferences.touchscreen_navigation, "no pen yet");
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Move));
+        assert!(h.app.preferences.touchscreen_navigation, "a pen hovering");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user);
+
+        let other_tab = crate::SolveApp::new(Default::default(), Default::default()).prefs();
+        h.app.load_prefs(&other_tab);
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Move));
+        assert!(h.app.preferences.touchscreen_navigation, "another tab's settings aren't a choice");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user);
+
+        crate::prefs::control(&mut h.app, &json!({"open":"Navigation", "touchscreen_navigation":false})).unwrap();
+        crate::prefs::control(&mut h.app, &json!({"button":"apply"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Down));
+        assert!(!h.app.preferences.touchscreen_navigation, "turned off by the user, it stays off");
+        assert!(h.app.preferences.touchscreen_navigation_set_by_user);
+        let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
+        next_launch.load_prefs(&h.app.prefs());
+        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
+
+        let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
+        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
+    }
+
+    /// The pen's check keeps its baseline across a settings load and a Preferences Cancel, so a
+    /// user's change right after a load counts as theirs, and a pen's change never does.
+    #[test]
+    fn touchscreen_navigation_baseline_survives_loads_and_cancel() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        let at = egui::pos2(300.0, 300.0);
+        let pen = || {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent::new(Source::Pen, 2, Phase::Move, at, 1.0));
+            input
+        };
+        // Loaded on, then turned off before any frame: the user's choice, which the pen keeps.
+        let mut on = crate::SolveApp::new(Default::default(), Default::default());
+        on.preferences.touchscreen_navigation = true;
+        let mut h = crate::scenario::Harness::new();
+        h.app.load_prefs(&on.prefs());
+        h.app.preferences.touchscreen_navigation = false;
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation_set_by_user, "turned off right after a load");
+        assert!(!h.app.preferences.touchscreen_navigation, "and it stays off");
+
+        // Preferences open with it off; a pen turns it on; Cancel keeps the pen's on, as no choice.
+        let mut h = crate::scenario::Harness::new();
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        crate::prefs::control(&mut h.app, &json!({"open":"Navigation"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation, "the pen with the dialog open");
+        crate::prefs::control(&mut h.app, &json!({"button":"cancel"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation, "Cancel undoes the user's edits, not the pen's");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user, "the pen's change isn't the user's choice");
+    }
+
     #[test]
     fn touchscreen_tool_cancels_an_existing_gesture() {
         use egui::TouchPhase::{Move, Start};

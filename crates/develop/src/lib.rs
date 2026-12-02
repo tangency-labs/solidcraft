@@ -19,6 +19,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod blank;
+
+pub use blank::{BlankAxes, BlankBounds, blank_bounds};
+
 pub use solidcraft_kernel::api::record::develop::Anchor;
 pub use solidcraft_kernel::api::record::develop::Bead;
 pub use solidcraft_kernel::api::record::develop::BeadFace;
