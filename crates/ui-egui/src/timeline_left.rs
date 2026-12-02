@@ -1290,6 +1290,12 @@ fn feature_row_body(
         let selection = selection_items(app, groups, true);
         menu.splice(delete_at..delete_at, selection);
         menu.extend(crate::timeline::delete_after_marker_item(app, id, index, marker, None));
+        let attr_name = app.session.doc.feature(id).map(|f| f.name.as_str()).unwrap_or("");
+        menu.push(crate::ui_kit::Item::sep());
+        menu.push(
+            crate::ui_kit::Item::action("ui.attributes", solidcraft_ui_text::tr_by_id("ui.object_metadata.attributes"), "settings")
+                .with(json!({"target_type": "feature", "target": id, "title": attr_name})),
+        );
         if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &menu) {
             if picked.id == "ui.editFeature" {
                 rows.edit = Some(id);

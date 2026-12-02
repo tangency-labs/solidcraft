@@ -2588,22 +2588,34 @@ fn attributes_item_for(app: &SolveApp, target: &Target) -> Option<Item> {
             let name = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.name.as_str()).unwrap_or("");
             json!({"target_type": "occurrence", "target": occ_id, "title": name})
         }
-        Target::Viewport => match app.session.selection.as_slice() {
-            [Sel::Occurrence { path }] => {
-                let occ_id = *path.last()?;
-                let name = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.name.as_str()).unwrap_or("");
-                json!({"target_type": "occurrence", "target": occ_id, "title": name})
-            }
-            [Sel::Body { name }] => {
-                json!({"target_type": "body", "target": name, "title": name})
-            }
-            [Sel::Feature { id }] => {
-                let name = app.session.doc.feature(*id).map(|f| f.name.as_str()).unwrap_or("");
+        Target::Viewport => {
+            let picked_datum = match app.session.selection.as_slice() {
+                [Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }] => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(id) = app.menu.plane.as_deref().or(app.menu.axis.as_deref()).or(picked_datum).and_then(|name| construction_feature(app, name))
+            {
+                let name = app.session.doc.feature(id).map(|f| f.name.as_str()).unwrap_or("");
                 json!({"target_type": "feature", "target": id, "title": name})
+            } else {
+                match app.session.selection.as_slice() {
+                    [Sel::Occurrence { path }] => {
+                        let occ_id = *path.last()?;
+                        let name = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.name.as_str()).unwrap_or("");
+                        json!({"target_type": "occurrence", "target": occ_id, "title": name})
+                    }
+                    [Sel::Body { name }] => {
+                        json!({"target_type": "body", "target": name, "title": name})
+                    }
+                    [Sel::Feature { id }] => {
+                        let name = app.session.doc.feature(*id).map(|f| f.name.as_str()).unwrap_or("");
+                        json!({"target_type": "feature", "target": id, "title": name})
+                    }
+                    [] => json!({"target_type": "design", "title": app.session.doc.name}),
+                    _ => return None,
+                }
             }
-            [] => json!({"target_type": "design", "title": app.session.doc.name}),
-            _ => return None,
-        },
+        }
         _ => return None,
     };
     Some(act("ui.attributes", &label, "settings").with(params))
