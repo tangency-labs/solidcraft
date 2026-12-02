@@ -429,6 +429,8 @@ fn cmd_layers() -> Result<(), String> {
     let adapter = std::fs::read_to_string(root().join(layers::ADAPTER_LIST)).map_err(|e| format!("{}: {e}", layers::ADAPTER_LIST))?;
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
+    let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
+    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;

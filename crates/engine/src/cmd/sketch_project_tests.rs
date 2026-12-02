@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -4997,4 +4998,109 @@ fn a_design_saved_with_the_rim_as_one_spline_keeps_its_constraints() {
     assert_eq!(linked, ["s1"]);
     assert!(top.report.failing.is_empty() && top.report.max_residual < 1e-9, "{:?}", top.report);
     assert!(st.bodies.iter().any(|b| b.name == "Boss"));
+}
+
+/// `coil-cap-rims-0.51.2.sc`, saved by 0.51.2: a 13 mm rod 90 mm long cut by two coils half a
+/// turn apart (24 mm across, 80 mm pitch, a 21 mm round section), a sketch Cap on its bottom end
+/// holding the end face (lines, arcs and two helical rims s1 and s2, each a whole edge with no
+/// edge name) and a 6.315 mm circle, and two pads picked by their curves: Extrude2 on the profile
+/// inside the circle, whose loop names each rim once a knot span, and Extrude3 on the one bounded
+/// by l1, a1, s2 and the circle. The rims are read with fewer knot copies now (#23883); the
+/// sketch keeps each as it was saved, so its curves keep their ids, both pads find their profiles
+/// and the rod is the one body 0.51.2 made.
+#[test]
+fn a_design_saved_with_two_projected_coil_rims_keeps_its_picked_profiles() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/coil-cap-rims-0.51.2.sc");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let held = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Cap").unwrap()["sketch"]["curves"].clone();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    let st = s.model.state();
+    let cap = st.sketches.iter().find(|ss| ss.name == "Cap").unwrap();
+    assert!(!cap.sketch.links[0].lost);
+    let linked: Vec<&str> = cap.sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.as_str()).collect();
+    assert_eq!(linked, ["l1", "a1", "a2", "s1", "s2", "l2"]);
+    for id in ["s1", "s2"] {
+        let c = cap.sketch.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Spline { nurbs: Some(n), .. } = &c.kind else { panic!("{:?}", c.kind) };
+        let saved_knots = held.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["nurbs"]["knots"].clone();
+        assert_eq!(json!(n.knots), saved_knots, "{id} keeps the knots it was saved with");
+    }
+    assert_eq!(st.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"]);
+}
+
+/// #25219: a hollow parametric box (fixed 2 mm wall, outer corners filleted by 2 mm so the outer
+/// arc centres sit on the inner loop's corners) has a sketch on its end face with an offset loop
+/// extruded into a second body. Jumping W and B together from 25 mm directly to 60 mm or 150 mm
+/// shifts the inner hole's relative size by more than 0.1, but the projected face link holds every
+/// edge's persistent name and must update cleanly without losing its projection.
+#[test]
+fn multi_loop_projected_face_follows_large_batch_parameter_jump() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "25 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "B", "expression": "25 mm"}));
+
+    // Sketch1 on XY: outer rectangle (W + 4) x (B + 4) and inner rectangle W x B centred at origin.
+    let sk1 = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let outer = ids(&run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [14.5, 14.5]}))["curves"]);
+    let inner = ids(&run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [12.5, 12.5]}))["curves"]);
+    run(&mut s, "sketch.dimension", json!({"entities": [outer[0]], "value": "B + 4 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [outer[1]], "value": "W + 4 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [inner[0]], "value": "B"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [inner[1]], "value": "W"}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": sk1, "profiles": [{"point": [13.5, 0]}], "distance": 30, "operation": "new", "body_name": "Body1"}),
+    );
+
+    // Sketch2 on the top face (z = 30) auto-projects both loops (outer + inner hole).
+    let sk2 = run(&mut s, "sketch.create", json!({"plane": {"face": [13.5, 0, 30]}}))["sketch"].as_u64().unwrap();
+    let link = s.doc.sketch(sk2).unwrap().links.iter().find(|l| l.auto_face).unwrap().clone();
+    assert_eq!(link.curve_edges.len(), 8, "{link:?}");
+    let outer_ids: Vec<String> = s
+        .doc
+        .sketch(sk2)
+        .unwrap()
+        .link_curves(&link.id)
+        .into_iter()
+        .filter_map(|ci| {
+            let sk = s.doc.sketch(sk2).unwrap();
+            let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[ci].kind else { return None };
+            let (pa, pb) = (sk.points[a].pos, sk.points[b].pos);
+            (pa.x.abs().max(pa.y.abs()) > 13.0 && pb.x.abs().max(pb.y.abs()) > 13.0).then(|| sk.curves[ci].id.clone())
+        })
+        .collect();
+    assert_eq!(outer_ids.len(), 4);
+    run(&mut s, "sketch.offset", json!({"curves": outer_ids, "distance": 2.0, "side": [20, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let ext2 = run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": sk2, "profiles": [{"point": [15.5, 0]}], "distance": 10, "operation": "new", "body_name": "Body2"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+
+    // Jump W and B together from 25 -> 60 -> 150 -> 25 in single batch updates.
+    for size in [60.0_f64, 150.0, 25.0] {
+        run(&mut s, "parameters.change", json!({"changes": {"W": format!("{size} mm"), "B": format!("{size} mm")}}));
+        for fid in [sk2, ext2] {
+            let res = s.model.result(fid).unwrap();
+            assert!(res.error.is_none() && res.warning.is_none(), "size={size} feature {fid}: {res:?}");
+        }
+        let st = s.model.state();
+        let ss = st.sketch(sk2).unwrap();
+        assert!(ss.sketch.links.iter().all(|l| !l.lost), "size={size}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let body2 = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Body2").unwrap();
+        let max = body2["bbox"]["max"].as_array().unwrap();
+        let (mx, my) = (max[0].as_f64().unwrap(), max[1].as_f64().unwrap());
+        let expected = size * 0.5 + 4.0;
+        assert!((mx - expected).abs() < 1e-3 && (my - expected).abs() < 1e-3, "size={size}: max={max:?}");
+    }
 }

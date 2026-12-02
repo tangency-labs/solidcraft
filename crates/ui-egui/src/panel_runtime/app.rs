@@ -949,6 +949,9 @@ impl AppPanelRuntime {
                     )?;
                 }
                 Err(reason) => {
+                    if reason.rule != Rule::NoSpace {
+                        log::warn!("saved panel layouts could not be placed ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
+                    }
                     if let Some(state) = &mut self.preferences {
                         state.failed = true;
                         state.failed_environment = environment;
@@ -1302,19 +1305,32 @@ impl crate::SolveApp {
         super::production::refresh_production(self)?;
         // Parse even without a runtime: hostile/unknown fields never become a
         // misleading capability success or reach the document command path.
-        match self.panel_runtime.as_mut() {
+        let reply = match self.panel_runtime.as_mut() {
             Some(integration) => integration.command(&self.session, id, params),
             None => {
                 commands::parse_command(id, params)?;
                 Err(error(Rule::Capability, "application panel runtime is not enabled"))
             }
+        }?;
+        if matches!(id, "layout.reset" | "layout.apply") {
+            super::production::after_layout_replace(self, id == "layout.reset")?;
         }
+        Ok(reply)
     }
     pub fn run_panel_batch(&mut self, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
-        self.panel_runtime
+        let reply = self
+            .panel_runtime
             .as_mut()
             .ok_or_else(|| error(Rule::Capability, "application panel runtime is not enabled"))?
-            .command_batch(&self.session, steps)
+            .command_batch(&self.session, steps)?;
+        let reset =
+            steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.reset"));
+        let applied = reset
+            || steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.apply"));
+        if applied {
+            super::production::after_layout_replace(self, reset)?;
+        }
+        Ok(reply)
     }
     pub fn enable_universal_panel_host(&mut self, options: HostOptions) -> PanelResult<()> {
         self.panel_runtime.as_mut().ok_or_else(|| error(Rule::Lifecycle, "enable a panel runtime before its host"))?.enable_host(options)
@@ -1917,7 +1933,7 @@ impl AppPanelRuntime {
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
                 let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
-                placed.push((crate::plugin_workspaces::zone(*dock), instance));
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible));
             }
         }
         if registered {
@@ -1941,14 +1957,15 @@ impl AppPanelRuntime {
         }
         layout.sections.retain(|section| !section.tabs.is_empty());
         layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
-        for (zone, instance) in placed {
+        for (zone, instance, shown) in placed {
             let kind = PanelKind::new(&instance.0)?;
             let spec = registry.get(&kind)?;
             let size = spec.default_size;
             let section = SectionId::new(&instance.0)?;
             let location = SectionLocation::Dock { zone };
             let dock_key = format!("{}.{zone:?}", workspace.spec.id);
-            let column = zone.side().then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
+            // A panel declared hidden is remembered at its place, closed, until the plugin shows it.
+            let column = (shown && zone.side()).then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
             if let Some(column) = &column
                 && !layout.columns.iter().any(|existing| existing.id == *column)
             {
@@ -1963,7 +1980,7 @@ impl AppPanelRuntime {
             layout.instances.push(PanelInstance {
                 id: instance.clone(),
                 kind,
-                requested_open: true,
+                requested_open: shown,
                 memory: PlacementMemory {
                     section: section.clone(),
                     location: location.clone(),
@@ -1979,6 +1996,9 @@ impl AppPanelRuntime {
                     extent_priority: 0,
                 },
             });
+            if !shown {
+                continue;
+            }
             layout.sections.push(Section {
                 id: section,
                 location,

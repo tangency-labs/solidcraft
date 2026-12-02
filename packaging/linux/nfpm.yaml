@@ -58,6 +58,13 @@ overrides:
       - mesa-vulkan-drivers
       - xdg-desktop-portal
 
+# xz instead of nfpm's default gzip: the .deb and .rpm are about 20 MB smaller, and every dpkg and
+# rpm reads it.
+deb:
+  compression: xz
+rpm:
+  compression: xz
+
 contents:
   - src: ${STAGE}/usr/bin/solidcraft
     dst: /usr/bin/solidcraft
