@@ -8,8 +8,8 @@
 
 use super::profile::{Loop2, Seg2};
 use crate::geom::certified::{next_down, next_up};
-use crate::math::Vec2;
 use crate::math::det;
+use crate::math::Vec2;
 use std::f64::consts::{PI, TAU};
 
 // Keep hypot's overflow behaviour and the operation order of the original construction.

@@ -26,7 +26,7 @@ mod support;
 
 use crate::math::Vec2;
 
-pub use generate::{Mark, clip};
+pub use generate::{clip, Mark};
 pub use support::dot_region;
 
 /// Maximum input boundary pieces admitted before converting or preparing a region.

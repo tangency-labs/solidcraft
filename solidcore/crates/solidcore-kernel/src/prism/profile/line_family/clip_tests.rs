@@ -11,9 +11,9 @@ use super::clip::{ClippedLine, Frame, PreparedRegion};
 use super::generate::clip_with_limits;
 use super::phase::{Dyadic, Param};
 use super::support::{HatchLoop, HatchVec};
-use super::{Invalid, LineFamily, Mark, clip};
+use super::{clip, Invalid, LineFamily, Mark};
 use crate::math::Vec2;
-use crate::prism::profile::{Loop2, MAX_BEZIER_CTRL, Region2, Seg2};
+use crate::prism::profile::{Loop2, Region2, Seg2, MAX_BEZIER_CTRL};
 
 const TOL: f64 = 1e-9;
 type Segment = (Vec2, Vec2);
@@ -422,17 +422,14 @@ fn a_representable_skinny_hole_is_not_joined_by_a_geometric_epsilon() {
         .collect();
     assert_eq!(spans, vec![(0.0, 4.0), (4.0 + width, 8.0)]);
     assert!(!line.contains_strict(4.0, &mut budget).unwrap());
-    assert!(
-        !line
-            .contains_strict(4.0 + width / 2.0, &mut budget)
-            .unwrap()
-    );
+    assert!(!line
+        .contains_strict(4.0 + width / 2.0, &mut budget)
+        .unwrap());
     assert!(!line.contains_strict(4.0 + width, &mut budget).unwrap());
     assert!(line.contains_strict(4.0 - width, &mut budget).unwrap());
-    assert!(
-        line.contains_strict(4.0 + 2.0 * width, &mut budget)
-            .unwrap()
-    );
+    assert!(line
+        .contains_strict(4.0 + 2.0 * width, &mut budget)
+        .unwrap());
 }
 
 #[test]
@@ -1578,13 +1575,11 @@ fn canonical_circles_reject_hostile_fields_and_enforce_the_complete_coordinate_b
         f64::MIN_POSITIVE,
         -crate::geom::certified::next_up(-1e-12_f64),
     ] {
-        assert!(
-            PreparedRegion::new(
-                &circular_region(center, radius, None),
-                &mut Budget::default()
-            )
-            .is_err()
-        );
+        assert!(PreparedRegion::new(
+            &circular_region(center, radius, None),
+            &mut Budget::default()
+        )
+        .is_err());
     }
     let limit = super::MAX_LENGTH_MM;
     let edge_center = p(limit - 5.0, -limit + 5.0);
@@ -1723,20 +1718,16 @@ fn exact_phase_open_endpoints_survive_projection_and_sign() {
                 .unwrap(),
             &[(-1.0, 1.0)],
         );
-        assert!(
-            prepared
-                .clip(&frame, lo, &mut budget)
-                .unwrap()
-                .spans()
-                .is_empty()
-        );
-        assert!(
-            prepared
-                .clip(&frame, hi, &mut budget)
-                .unwrap()
-                .spans()
-                .is_empty()
-        );
+        assert!(prepared
+            .clip(&frame, lo, &mut budget)
+            .unwrap()
+            .spans()
+            .is_empty());
+        assert!(prepared
+            .clip(&frame, hi, &mut budget)
+            .unwrap()
+            .spans()
+            .is_empty());
     }
 }
 

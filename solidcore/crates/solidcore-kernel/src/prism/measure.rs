@@ -33,8 +33,8 @@ use crate::math::det;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use super::profile::{Loop2, Region2, Seg2, axes, cross2, height, to_local, to_world};
-use super::read::{Run, edge_run, planar_pieces};
+use super::profile::{axes, cross2, height, to_local, to_world, Loop2, Region2, Seg2};
+use super::read::{edge_run, planar_pieces, Run};
 use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -43,7 +43,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::NOW;
 use crate::query::api_queries::{brep_is_manifold_solid, face_get_boundary_loops, get_faces};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::{Brep, EdgeId, FaceId, face::p2 as face_p2};
+use crate::topology::{face::p2 as face_p2, Brep, EdgeId, FaceId};
 
 /// An interval `[lo, hi]` holding a quantity.
 #[derive(Clone, Copy, Debug, PartialEq)]

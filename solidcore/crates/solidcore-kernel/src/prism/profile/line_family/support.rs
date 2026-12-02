@@ -1,7 +1,7 @@
 //! Exact scalar operations used by hatch admission. In particular, normalization
 //! uses component division, never Vec2's legacy negligible-divisor convention.
-use crate::math::Vec2;
 use crate::math::det;
+use crate::math::Vec2;
 use crate::prism::profile::{Loop2, Seg2};
 use std::f64::consts::{PI, TAU};
 

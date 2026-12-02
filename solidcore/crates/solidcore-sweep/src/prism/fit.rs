@@ -14,8 +14,8 @@
 //! node tests against n² + n and refuses past it.
 
 use crate::error::{Result, SolidError};
-use crate::math::Point2;
 use crate::math::det;
+use crate::math::Point2;
 
 const OP: &str = "prism::fit::straight_runs_joined";
 
@@ -256,10 +256,8 @@ mod tests {
         let expect = [(10., 0.), (10., 10.), (0., 10.), (0., 0.)].map(|(x, y)| Point2::new(x, y));
         assert_eq!(corners, expect);
         nodes[7].x += 1e-3;
-        assert!(
-            straight_runs_joined(&nodes, 1e-6)
-                .unwrap()
-                .contains(&nodes[7])
-        );
+        assert!(straight_runs_joined(&nodes, 1e-6)
+            .unwrap()
+            .contains(&nodes[7]));
     }
 }

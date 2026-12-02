@@ -6,9 +6,9 @@
 )]
 //! Original integer and binary64 oracles for exact hatch phase arithmetic.
 
-use super::Invalid;
 use super::budget::{Budget, Limits};
 use super::phase::Dyadic;
+use super::Invalid;
 
 fn dyadic(coefficient: i128, exponent: i32) -> Dyadic {
     Dyadic::from_parts(coefficient, exponent, &mut Budget::default()).unwrap()
@@ -215,11 +215,9 @@ fn exact_floor_is_separate_from_generator_cycle_index_admission() {
 fn floor_rejects_nonpositive_divisors_even_for_a_zero_numerator() {
     for numerator in [Dyadic::ZERO, dyadic(-1, 0), dyadic(1, 0)] {
         for divisor in [Dyadic::ZERO, dyadic(-1, 0), dyadic(-1, -1074)] {
-            assert!(
-                numerator
-                    .floor_ratio(divisor, &mut Budget::default())
-                    .is_err()
-            );
+            assert!(numerator
+                .floor_ratio(divisor, &mut Budget::default())
+                .is_err());
         }
     }
     assert_eq!(
@@ -398,47 +396,35 @@ fn fitting_shift_counts_do_not_allow_value_bits_to_be_discarded() {
     // Shifting by 126 is a legal i128 shift count, but 3*2^126 exceeds MAX.
     assert!(dyadic(3, 0).add(dyadic(1, -126), &mut budget).is_err());
     assert!(dyadic(-3, 0).sub(dyadic(1, -126), &mut budget).is_err());
-    assert!(
-        dyadic(3, 0)
-            .floor_ratio(dyadic(1, -126), &mut budget)
-            .is_err()
-    );
+    assert!(dyadic(3, 0)
+        .floor_ratio(dyadic(1, -126), &mut budget)
+        .is_err());
 }
 
 #[test]
 fn overflowing_sums_and_raw_minimum_are_not_rescued_by_normalization() {
     let mut budget = Budget::default();
-    assert!(
-        dyadic(i128::MAX, -126)
-            .add(dyadic(1, -125), &mut budget)
-            .is_err()
-    );
-    assert!(
-        dyadic(-i128::MAX, -126)
-            .sub(dyadic(1, -125), &mut budget)
-            .is_err()
-    );
-    assert!(
-        dyadic(-i128::MAX, 0)
-            .sub(dyadic(1, 0), &mut budget)
-            .is_err()
-    );
+    assert!(dyadic(i128::MAX, -126)
+        .add(dyadic(1, -125), &mut budget)
+        .is_err());
+    assert!(dyadic(-i128::MAX, -126)
+        .sub(dyadic(1, -125), &mut budget)
+        .is_err());
+    assert!(dyadic(-i128::MAX, 0)
+        .sub(dyadic(1, 0), &mut budget)
+        .is_err());
     assert!(dyadic(i128::MAX, 0).add(dyadic(1, 0), &mut budget).is_err());
 }
 
 #[test]
 fn multiplication_refuses_overflow_but_accepts_a_fitting_product() {
     let mut budget = Budget::default();
-    assert!(
-        dyadic((1_i128 << 126) + 1, -126)
-            .mul_index(3, &mut budget)
-            .is_err()
-    );
-    assert!(
-        dyadic(-((1_i128 << 126) + 1), -126)
-            .mul_index(3, &mut budget)
-            .is_err()
-    );
+    assert!(dyadic((1_i128 << 126) + 1, -126)
+        .mul_index(3, &mut budget)
+        .is_err());
+    assert!(dyadic(-((1_i128 << 126) + 1), -126)
+        .mul_index(3, &mut budget)
+        .is_err());
     let coefficient = (1_i128 << 125) - 1;
     assert_eq!(
         dyadic(coefficient, -125).mul_index(3, &mut budget).unwrap(),

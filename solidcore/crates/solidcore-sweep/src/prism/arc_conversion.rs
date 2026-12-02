@@ -11,9 +11,9 @@
 use crate::math::det;
 use std::f64::consts::{PI, TAU};
 
-use super::profile::{Loop2, MAX_BEZIER_DEGREE, Seg2};
+use super::profile::{Loop2, Seg2, MAX_BEZIER_DEGREE};
 use super::recognition::{
-    EllipseScalar, RecognitionVector, conic_ellipse, loop_circle, loop_ellipse,
+    conic_ellipse, loop_circle, loop_ellipse, EllipseScalar, RecognitionVector,
 };
 use crate::geom::certified::{gamma, next_down, next_up};
 use crate::math::Vec2;
@@ -1357,7 +1357,11 @@ fn unit(angle: f64) -> Vec2 {
 }
 fn wrap(t: f64, turn_snap_radians: f64) -> f64 {
     let r = t.rem_euclid(TAU);
-    if r > TAU - turn_snap_radians { 0.0 } else { r }
+    if r > TAU - turn_snap_radians {
+        0.0
+    } else {
+        r
+    }
 }
 fn bezier_spline(pts: &[Vec2], weights: Option<Vec<f64>>) -> Shape {
     let degree = pts.len().saturating_sub(1).max(1);

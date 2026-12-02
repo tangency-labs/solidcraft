@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
-use super::profile::{Loop2, Region2, Seg2, simple_loops_with_data, to_local};
-use super::read::{Run, planar_pieces, principal, short_line};
+use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
+use super::read::{planar_pieces, principal, short_line, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::vector3d::Vec3;
@@ -19,7 +19,7 @@ use crate::math::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
 use crate::surface::surface::SurfaceKind;
-use crate::topology::{Brep, EdgeId, FaceId, VertexId, edge};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "prism::sheet::sheet_regions";
 const OP_LOOPS: &str = "prism::sheet::region_loops";
@@ -299,7 +299,7 @@ pub fn region_loops_with_data<T: Clone>(
                     return Err(SolidError::Unsupported {
                         operation: OP_LOOPS,
                         reason: "a loop whose turning its area does not decide",
-                    });
+                    })
                 }
             }
         }

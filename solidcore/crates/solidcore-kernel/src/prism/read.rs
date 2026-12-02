@@ -32,8 +32,8 @@
 use crate::math::det;
 use std::f64::consts::{PI, TAU};
 
-use super::profile::{H2, Seg2, cross2, derivative, halves, point_of, product};
-use super::profile::{MAX_BEZIER_DEGREE, height, to_local};
+use super::profile::{cross2, derivative, halves, point_of, product, Seg2, H2};
+use super::profile::{height, to_local, MAX_BEZIER_DEGREE};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
 use crate::geom::extent1d::Extent1d;
@@ -42,7 +42,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{NOW, NOZ};
-use crate::topology::{Brep, EdgeId, edge};
+use crate::topology::{edge, Brep, EdgeId};
 
 const MAX_DEGREE: usize = 32;
 const MAX_CONTROLS: usize = 4096;
@@ -69,7 +69,11 @@ impl Run<'_> {
     /// The parameters it runs from and to.
     fn ends_along(&self) -> (f64, f64) {
         let (t0, t1) = (self.interval.min(), self.interval.max());
-        if self.forward { (t0, t1) } else { (t1, t0) }
+        if self.forward {
+            (t0, t1)
+        } else {
+            (t1, t0)
+        }
     }
 }
 
@@ -683,7 +687,11 @@ pub(super) fn principal(a: f64) -> f64 {
         return a;
     }
     let r = a.rem_euclid(TAU);
-    if r > PI { r - TAU } else { r }
+    if r > PI {
+        r - TAU
+    } else {
+        r
+    }
 }
 
 /// Several spans end to end from `a` to `b`, each the segment it is: a polynomial span along its

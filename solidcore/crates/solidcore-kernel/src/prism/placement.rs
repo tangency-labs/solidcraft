@@ -22,7 +22,7 @@
 use crate::math::det;
 use std::f64::consts::TAU;
 
-use super::profile::{Loop2, MAX_SEGMENTS, Seg2, cross2};
+use super::profile::{cross2, Loop2, Seg2, MAX_SEGMENTS};
 use crate::math::{Point2, Vec2};
 
 /// Where a loop lies against another ([`Loop2::placement`]).

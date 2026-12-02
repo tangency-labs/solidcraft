@@ -1,7 +1,7 @@
 //! Exact stored-binary64 phase arithmetic within a fixed, checked integer envelope.
 
-use super::Invalid;
 use super::budget::Budget;
+use super::Invalid;
 
 type Result<T> = std::result::Result<T, Invalid>;
 

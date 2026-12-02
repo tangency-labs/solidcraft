@@ -18,7 +18,7 @@
 use crate::math::det;
 use std::f64::consts::{PI, TAU};
 
-use super::profile::{H2, Region2, Seg2, axes, curve_on_frame, gamma, halves, point_of};
+use super::profile::{axes, curve_on_frame, gamma, halves, point_of, Region2, Seg2, H2};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};

@@ -102,10 +102,10 @@ use std::f64::consts::{PI, TAU};
 use crate::error::{Failure, Fit, FitMeasure, Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
-use crate::prism::arc_conversion::{Vertex, bulge_arc};
+use crate::prism::arc_conversion::{bulge_arc, Vertex};
 use crate::prism::profile::{
-    Loop2, MAX_ARC_RADIUS, MAX_SEGMENTS, ProfileRefusal, Region2, Seg2, check_regions, gamma,
-    loop_crosses, near_miss, on_arc, on_seg, smallest_arc_sweep,
+    check_regions, gamma, loop_crosses, near_miss, on_arc, on_seg, smallest_arc_sweep, Loop2,
+    ProfileRefusal, Region2, Seg2, MAX_ARC_RADIUS, MAX_SEGMENTS,
 };
 
 pub use crate::error::fill::{FillFailure, FillSide};
@@ -1214,7 +1214,11 @@ fn leaving(seg: &Seg2, toe: Point2, tol: f64) -> Option<Vec2> {
         } => {
             let at = if start { s } else { s + sweep };
             let travel = Vec2::new(-det::sin(at), det::cos(at)) * sweep.signum();
-            if start { travel } else { -travel }
+            if start {
+                travel
+            } else {
+                -travel
+            }
         }
         _ => return None,
     };

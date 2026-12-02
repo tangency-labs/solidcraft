@@ -3,12 +3,12 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::prism::profile::Loop2;
 use crate::prism::profile::line_family::support::HatchSeg;
+use crate::prism::profile::Loop2;
 
 use super::{
-    Bound, Budget, ClippedLine, Event, Frame, Invalid, Key, MAX_LENGTH_MM, Region2, Result, Seg2,
-    Site, UNCERTAIN, Vec2, event, product, sweep,
+    event, product, sweep, Bound, Budget, ClippedLine, Event, Frame, Invalid, Key, Region2, Result,
+    Seg2, Site, Vec2, MAX_LENGTH_MM, UNCERTAIN,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -84,14 +84,12 @@ impl Circle {
     fn new(boundary: &Loop2, budget: &mut Budget) -> Result<Self> {
         budget.work(1)?;
         let (center, radius) = match boundary.segs.as_slice() {
-            [
-                one @ Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep,
-                },
-            ] if (*start == 0.0 && *sweep == TAU) || (*start == TAU && *sweep == -TAU) => {
+            [one @ Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            }] if (*start == 0.0 && *sweep == TAU) || (*start == TAU && *sweep == -TAU) => {
                 one.check(MAX_LENGTH_MM).map_err(Invalid)?;
                 (*center, *radius)
             }
@@ -130,7 +128,7 @@ impl Circle {
             _ => {
                 return Err(Invalid(
                     "not supported yet: noncanonical circular hatch boundary",
-                ));
+                ))
             }
         };
         // Evaluated sin/cos endpoints do not certify a closed circle. Only the

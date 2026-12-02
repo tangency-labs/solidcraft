@@ -1739,7 +1739,7 @@ fn dxf_options_rows(ui: &mut egui::Ui, options: &mut DxfExportOptions, hardware:
         crate::scenario::publish_target(handle, response.rect);
     }
     options.layers = options.layers.min(DXF_LAYERS.len() - 1);
-    let layer_names = DXF_LAYERS.map(|(_, key, _)| tr(key));
+    let layer_names = DXF_LAYERS.map(|(_, key, _)| solidcraft_ui_text::tr(key));
     let response = choice_row(ui, tr!("ui.shop_check_layers"), "sheet_dxf_layers", &mut options.layers, &layer_names);
     crate::scenario::publish_target("dialog:sheet_dxf:layers", response.rect);
     // The Flat Pattern panel has its own Hardware notes option; the ribbon's dialog has it here.

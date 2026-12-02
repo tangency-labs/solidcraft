@@ -6,7 +6,7 @@ use crate::geom::certified::next_up;
 use crate::math::Vec2;
 use crate::prism::recognition::RecognitionVector;
 
-use crate::prism::arc_conversion::{MAX_PATH_ITEMS, PathRefusal, Vertex};
+use crate::prism::arc_conversion::{PathRefusal, Vertex, MAX_PATH_ITEMS};
 type Vertex2 = Vertex<Vec2>;
 use super::Bounds;
 type Result<T> = std::result::Result<T, PathRefusal>;

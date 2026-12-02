@@ -22,14 +22,14 @@ use super::measure::{equivalent, section};
 use super::placement::LoopPlacement;
 use super::profile::rational_curve;
 use super::profile::{
-    Loop2, ProfileRefusal, Region2, Seg2, check_regions, curve_on_frame, largest_arc_sweep,
-    smallest_arc_sweep,
+    check_regions, curve_on_frame, largest_arc_sweep, smallest_arc_sweep, Loop2, ProfileRefusal,
+    Region2, Seg2,
 };
 use super::read::{
-    PlanarPiece, Run, arc_before_line, circular_boundary, planar_curves, planar_pieces,
+    arc_before_line, circular_boundary, planar_curves, planar_pieces, PlanarPiece, Run,
 };
 use super::sheet::{region_loops, sheet_regions, weld_lines};
-use crate::boolean::api_brep::{Boolean2dOutcome, boolean_2d};
+use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
 use crate::geom::extent1d::Extent1d;
@@ -1739,12 +1739,10 @@ fn sheets_combined_read_back_as_their_regions() {
     assert_eq!(r.regions[0].holes.len(), 1, "{r:?}");
     let hole = r.regions[0].holes[0].signed_area().unwrap();
     assert!((hole.value + 36.0 * PI).abs() <= 1e-9, "{hole:?}");
-    assert!(
-        r.regions[0].holes[0]
-            .segs
-            .iter()
-            .all(|s| matches!(s, Seg2::Arc { .. }))
-    );
+    assert!(r.regions[0].holes[0]
+        .segs
+        .iter()
+        .all(|s| matches!(s, Seg2::Arc { .. })));
 }
 
 /// A disc's sheet read in a frame and in the same frame turned over (its y axis reversed, so
@@ -2040,7 +2038,7 @@ mod recognition {
     use super::*;
     use crate::geom::certified::{next_down, next_up};
     use crate::prism::recognition::{
-        EllipseArc, RecognitionVector, conic_ellipse, loop_circle, loop_ellipse,
+        conic_ellipse, loop_circle, loop_ellipse, EllipseArc, RecognitionVector,
     };
     trait RecognizedLoop {
         fn as_circle(&self) -> Option<(Vec2, f64)>;
@@ -2624,38 +2622,32 @@ mod recognition {
             }
         }
         for w in [0.2, 0.5, 0.8] {
-            assert!(
-                conic_ellipse(
-                    Vec2::new(1.0, 0.0),
-                    Vec2::new(1.0, 1.0),
-                    Vec2::new(0.0, 1.0),
-                    w
-                )
-                .is_some()
-            );
+            assert!(conic_ellipse(
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+                w
+            )
+            .is_some());
         }
         for w in [-1.0, 0.0, 1.0 - 1e-7, 1.0, 1.1, f64::NAN, f64::INFINITY] {
-            assert!(
-                conic_ellipse(
-                    Vec2::new(1.0, 0.0),
-                    Vec2::new(1.0, 1.0),
-                    Vec2::new(0.0, 1.0),
-                    w
-                )
-                .is_none()
-            );
+            assert!(conic_ellipse(
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+                w
+            )
+            .is_none());
         }
         assert!(conic_ellipse(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0), 0.5).is_none());
         assert!(conic_ellipse(Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0.5).is_none());
-        assert!(
-            conic_ellipse(
-                Vec2::new(f64::INFINITY, 0.0),
-                Vec2::new(1.0, 0.0),
-                Vec2::new(0.0, 1.0),
-                0.5
-            )
-            .is_none()
-        );
+        assert!(conic_ellipse(
+            Vec2::new(f64::INFINITY, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 1.0),
+            0.5
+        )
+        .is_none());
     }
 
     #[test]
@@ -2914,15 +2906,13 @@ mod recognition {
         }
         // A real but very small ellipse is also outside the inherited extraction guard;
         // this is a conservative recognition miss, not a claim of geometric degeneracy.
-        assert!(
-            conic_ellipse(
-                Vec2::new(0.0, -2e-10),
-                Vec2::new(4e-10, 0.0),
-                Vec2::new(0.0, 2e-10),
-                0.6
-            )
-            .is_none()
-        );
+        assert!(conic_ellipse(
+            Vec2::new(0.0, -2e-10),
+            Vec2::new(4e-10, 0.0),
+            Vec2::new(0.0, 2e-10),
+            0.6
+        )
+        .is_none());
     }
 
     fn ellipse_unequal_pieces(three: bool) -> Loop2 {
@@ -3293,12 +3283,10 @@ mod recognition {
             ],
         };
         assert!(antipodal.is_closed(0.0));
-        assert!(
-            antipodal
-                .segs
-                .iter()
-                .all(|seg| matches!(*seg, Seg2::Conic { a, b, .. } if a != b))
-        );
+        assert!(antipodal
+            .segs
+            .iter()
+            .all(|seg| matches!(*seg, Seg2::Conic { a, b, .. } if a != b)));
         assert_eq!(antipodal.as_ellipse(), None);
     }
 
@@ -3366,11 +3354,10 @@ mod recognition {
             .plus(number(e * e))
             .expect("(1+e)^2 exactly");
         let root = square.square_root().expect("positive exact-dyadic square");
-        assert!(
-            root.minus(number(1.0 + e))
-                .expect("compare analytic root")
-                .fits(det::powi(2.0_f64, -100))
-        );
+        assert!(root
+            .minus(number(1.0 + e))
+            .expect("compare analytic root")
+            .fits(det::powi(2.0_f64, -100)));
     }
 
     #[test]
@@ -3410,7 +3397,7 @@ mod recognition {
 
     #[test]
     fn profile_ellipse_weight_cells_are_asymmetric_and_local_extent_does_not_round_up() {
-        use crate::prism::recognition::{EllipseScalar as Number, ellipse_local_resolution};
+        use crate::prism::recognition::{ellipse_local_resolution, EllipseScalar as Number};
         let number = |x| Number::exact(x).expect("finite fixture");
         let center = number(0.5);
         let lower_midpoint = center
@@ -3460,8 +3447,8 @@ mod recognition {
 mod arc_conversion_regressions {
     use super::super::arc_conversion::*;
     use super::super::profile::Seg2;
-    use crate::math::Vec2;
     use crate::math::det;
+    use crate::math::Vec2;
 
     #[test]
     fn admitted_tiny_arc_preserves_the_source_but_refuses_collapsed_wire_angles() {
@@ -4454,12 +4441,10 @@ mod arc_conversion_regressions {
         ];
         let shapes =
             path_shapes(PlanarPath::Open(&unshifted), PathStyle::Polyline, encoding).unwrap();
-        let [
-            PathShape::BulgedPolyline {
-                vertices,
-                closed: false,
-            },
-        ] = shapes.as_slice()
+        let [PathShape::BulgedPolyline {
+            vertices,
+            closed: false,
+        }] = shapes.as_slice()
         else {
             panic!("expected single open polyline, got {shapes:?}");
         };
@@ -4481,12 +4466,10 @@ mod arc_conversion_regressions {
         let shapes =
             path_shapes(PlanarPath::Open(&shifted), PathStyle::Polyline, encoding).unwrap();
         check_no_encoded_collapse(&shapes, grid);
-        let [
-            PathShape::BulgedPolyline {
-                vertices,
-                closed: false,
-            },
-        ] = shapes.as_slice()
+        let [PathShape::BulgedPolyline {
+            vertices,
+            closed: false,
+        }] = shapes.as_slice()
         else {
             panic!("expected single open polyline, got {shapes:?}");
         };
@@ -4505,12 +4488,10 @@ mod arc_conversion_regressions {
         )
         .unwrap();
         check_no_encoded_collapse(&shapes, grid);
-        let [
-            PathShape::BulgedPolyline {
-                vertices,
-                closed: false,
-            },
-        ] = shapes.as_slice()
+        let [PathShape::BulgedPolyline {
+            vertices,
+            closed: false,
+        }] = shapes.as_slice()
         else {
             panic!("expected single open polyline, got {shapes:?}");
         };
@@ -5334,14 +5315,12 @@ fn a_plane_raised_along_the_extrusion_rises_by_the_same_level_everywhere() {
     for by in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(plane_raised(&xy(), &half_slope(), by).is_err(), "{by}");
     }
-    assert!(
-        plane_raised(
-            &raised(&xy(), f64::MAX),
-            &raised(&half_slope(), f64::MAX),
-            f64::MAX
-        )
-        .is_err()
-    );
+    assert!(plane_raised(
+        &raised(&xy(), f64::MAX),
+        &raised(&half_slope(), f64::MAX),
+        f64::MAX
+    )
+    .is_err());
     // Axes that are not finite, or a frame with no normal, are refused, not copied or ignored.
     let mut bad = half_slope();
     bad.x_axis = [f64::NAN, 0.0, 0.0];

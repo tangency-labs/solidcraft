@@ -11,7 +11,7 @@ use std::f64::consts::FRAC_PI_2;
 use super::budget::Limits;
 use super::generate::clip_with_limits;
 use super::support::{HatchLoop, HatchVec};
-use super::{LineFamily, MAX_FAMILIES, Mark, clip};
+use super::{clip, LineFamily, Mark, MAX_FAMILIES};
 use crate::math::Vec2;
 use crate::prism::profile::{Loop2, Region2, Seg2};
 
@@ -328,17 +328,15 @@ fn repeated_zero_tokens_are_distinct_even_at_neighboring_cycle_boundaries() {
         )
         .unwrap();
         assert_marks(&marks, &[], &expected, 0.0);
-        assert!(
-            clip_with_limits(
-                &p,
-                &r,
-                Limits {
-                    marks: 5,
-                    ..Limits::default()
-                }
-            )
-            .is_err()
-        );
+        assert!(clip_with_limits(
+            &p,
+            &r,
+            Limits {
+                marks: 5,
+                ..Limits::default()
+            }
+        )
+        .is_err());
     }
 }
 
@@ -405,11 +403,9 @@ fn painting_nothing_does_not_bypass_pattern_or_region_validation() {
         ..gap.clone()
     };
     assert!(clip(&[gap, invalid], &r).is_err());
-    assert!(
-        clip(&vec![p[0].clone(); MAX_FAMILIES], &r)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(clip(&vec![p[0].clone(); MAX_FAMILIES], &r)
+        .unwrap()
+        .is_empty());
     assert!(clip(&vec![p[0].clone(); MAX_FAMILIES + 1], &r).is_err());
 }
 
@@ -499,17 +495,15 @@ fn marks_are_counted_across_families_and_split_strokes_without_partial_success()
         &[],
         0.0,
     );
-    assert!(
-        clip_with_limits(
-            &p,
-            &r,
-            Limits {
-                marks: 3,
-                ..Limits::default()
-            }
-        )
-        .is_err()
-    );
+    assert!(clip_with_limits(
+        &p,
+        &r,
+        Limits {
+            marks: 3,
+            ..Limits::default()
+        }
+    )
+    .is_err());
 }
 
 #[test]
@@ -520,17 +514,15 @@ fn candidate_lines_are_counted_even_without_marks() {
     assert!(clip(&p, &r).unwrap().is_empty());
     // Each family has member k=0 in the region; a one-line budget cannot
     // serve both. Conservative exterior candidates also consume this budget.
-    assert!(
-        clip_with_limits(
-            &p,
-            &r,
-            Limits {
-                candidate_lines: 1,
-                ..Limits::default()
-            }
-        )
-        .is_err()
-    );
+    assert!(clip_with_limits(
+        &p,
+        &r,
+        Limits {
+            candidate_lines: 1,
+            ..Limits::default()
+        }
+    )
+    .is_err());
 }
 
 #[test]
@@ -538,28 +530,24 @@ fn candidate_lines_and_dash_steps_are_charged_for_a_visible_gap() {
     let p = [family([0.0, 0.0], 0.0, 10.0, &[1.0, -3.0])];
     let r = region(1.25, -0.5, 3.75, 0.5);
     assert!(clip(&p, &r).unwrap().is_empty());
-    assert!(
-        clip_with_limits(
-            &p,
-            &r,
-            Limits {
-                candidate_lines: 0,
-                ..Limits::default()
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        clip_with_limits(
-            &p,
-            &r,
-            Limits {
-                dash_steps: 0,
-                ..Limits::default()
-            }
-        )
-        .is_err()
-    );
+    assert!(clip_with_limits(
+        &p,
+        &r,
+        Limits {
+            candidate_lines: 0,
+            ..Limits::default()
+        }
+    )
+    .is_err());
+    assert!(clip_with_limits(
+        &p,
+        &r,
+        Limits {
+            dash_steps: 0,
+            ..Limits::default()
+        }
+    )
+    .is_err());
 }
 
 #[test]
@@ -1077,17 +1065,15 @@ fn near_inner_tangency_keeps_distinct_gaps_contacts_and_strict_dot_counts() {
                 .unwrap(),
                 marks
             );
-            assert!(
-                circle_output(
-                    &continuous,
-                    &r,
-                    Some(Limits {
-                        marks: intervals.len() - 1,
-                        ..Limits::default()
-                    })
-                )
-                .is_err()
-            );
+            assert!(circle_output(
+                &continuous,
+                &r,
+                Some(Limits {
+                    marks: intervals.len() - 1,
+                    ..Limits::default()
+                })
+            )
+            .is_err());
             let dotted = [family([2.0, -1.0 + q], 0.0, 32.0, &[0.0, -1.0])];
             assert_exact_circle_output(&dotted, &r, &circle_dots(q, dot_positions), 0.0);
         }
@@ -1139,17 +1125,15 @@ fn circular_generation_charges_original_pieces_candidates_roots_and_tokens() {
             assert!(circle_output(&continuous, &r, Some(limits)).is_err());
         }
         let dotted = [family([2.0, -1.0], 0.0, 3.0, &[0.0, -1.0])];
-        assert!(
-            circle_output(
-                &dotted,
-                &r,
-                Some(Limits {
-                    dash_steps: 0,
-                    ..Limits::default()
-                })
-            )
-            .is_err()
-        );
+        assert!(circle_output(
+            &dotted,
+            &r,
+            Some(Limits {
+                dash_steps: 0,
+                ..Limits::default()
+            })
+        )
+        .is_err());
     }
 }
 
@@ -1188,28 +1172,24 @@ fn empty_circular_output_still_charges_geometric_and_gap_work() {
     }
     let exterior = [family([2.0, 5.0], 0.0, 32.0, &[0.0, -1.0])];
     assert_exact_circle_output(&exterior, &r, &[], 0.0);
-    assert!(
-        circle_output(
-            &exterior,
-            &r,
-            Some(Limits {
-                candidate_lines: 0,
-                ..Limits::default()
-            })
-        )
-        .is_err()
-    );
-    assert!(
-        circle_output(
-            &exterior,
-            &r,
-            Some(Limits {
-                work: 0,
-                ..Limits::default()
-            })
-        )
-        .is_err()
-    );
+    assert!(circle_output(
+        &exterior,
+        &r,
+        Some(Limits {
+            candidate_lines: 0,
+            ..Limits::default()
+        })
+    )
+    .is_err());
+    assert!(circle_output(
+        &exterior,
+        &r,
+        Some(Limits {
+            work: 0,
+            ..Limits::default()
+        })
+    )
+    .is_err());
 }
 
 // Decimal-spacing fixtures use the exact stored 0.1 = N / 2^55. This integer
@@ -1268,17 +1248,15 @@ fn decimal_spacing_keeps_dot_phase_and_holes_without_partial_output() {
             &dots,
             0.0,
         );
-        assert!(
-            clip_with_limits(
-                &p,
-                &r,
-                Limits {
-                    marks: 15,
-                    ..Limits::default()
-                }
-            )
-            .is_err()
-        );
+        assert!(clip_with_limits(
+            &p,
+            &r,
+            Limits {
+                marks: 15,
+                ..Limits::default()
+            }
+        )
+        .is_err());
     }
 }
 
@@ -1370,17 +1348,15 @@ fn decimal_spacing_preserves_cumulative_limits_and_gap_only_semantics() {
     }
     let gap = [family([0.0, 0.0], 0.5, 0.1, &[-1.0])];
     assert!(clip(&gap, &r).unwrap().is_empty());
-    assert!(
-        clip_with_limits(
-            &gap,
-            &r,
-            Limits {
-                dash_steps: 0,
-                ..Limits::default()
-            }
-        )
-        .is_err()
-    );
+    assert!(clip_with_limits(
+        &gap,
+        &r,
+        Limits {
+            dash_steps: 0,
+            ..Limits::default()
+        }
+    )
+    .is_err());
 }
 
 #[test]

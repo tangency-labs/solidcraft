@@ -7,7 +7,7 @@ use crate::prism::profile::Region2;
 use super::budget::{Budget, Limits};
 use super::clip::{ClippedLine, Frame, PreparedRegion};
 use super::phase::{Dyadic, Param};
-use super::{Invalid, LineFamily, MAX_FAMILIES, require};
+use super::{require, Invalid, LineFamily, MAX_FAMILIES};
 
 type Result<T> = std::result::Result<T, Invalid>;
 

@@ -41,7 +41,7 @@ use crate::math::det;
 
 use crate::error::{Failure, Fit, FitMeasure, Reason, Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::{Point2, TWO_PI, Vec2};
+use crate::math::{Point2, Vec2, TWO_PI};
 use crate::prism::profile::Seg2;
 
 pub use crate::error::fill::FillFailure;
@@ -489,7 +489,11 @@ fn piece(w: &Seg2, from: Point2, to: Point2, eps: f64) -> Option<Seg2> {
             let turn = if sweep.abs() >= TWO_PI - slack {
                 // a whole circle: the shorter way round
                 let d = (tt - tf).rem_euclid(TWO_PI);
-                if d <= TWO_PI - d { d } else { d - TWO_PI }
+                if d <= TWO_PI - d {
+                    d
+                } else {
+                    d - TWO_PI
+                }
             } else {
                 (ut - uf) * sweep.signum()
             };
