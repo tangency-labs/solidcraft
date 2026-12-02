@@ -9,7 +9,7 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::{Loop2, Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 /// How much Normal to face lets a length change on a face that does not unroll (a sphere, cone,
@@ -32,17 +32,36 @@ pub fn loop_points(l: &Loop2, per_curve: usize) -> Vec<[f64; 2]> {
             Seg2::Line { .. } => vec![0.0, 1.0],
             _ => (0..=n).map(|i| i as f64 / n as f64).collect(),
         };
-        out.extend(ts.into_iter().map(|t| seg.point_at(t)).map(|p| [p.x, p.y]));
+        out.extend(ts.into_iter().map(|t| segment_point(seg, t)));
     }
     out.retain(|p| p[0].is_finite() && p[1].is_finite());
     out
 }
 
-/// The point a fraction `t` along a profile segment's parameter.
+/// The point a fraction `t` along a profile segment's parameter, as the kernel evaluates it: a
+/// line and an arc in closed form, and a cubic, conic or Bézier by de Casteljau on its
+/// homogeneous control points, in the kernel's order of operations so the point has the same
+/// bits. Not finite for a Bézier of a degree out of range.
 #[must_use]
 pub fn segment_point(seg: &Seg2, t: f64) -> [f64; 2] {
-    let p = seg.point_at(t);
-    [p.x, p.y]
+    let h = |p: Vec2, w: f64| [p.x * w, p.y * w, w];
+    let span: Vec<[f64; 3]> = match *seg {
+        Seg2::Line { .. } | Seg2::Arc { .. } => {
+            let p = seg.point_at(t);
+            return [p.x, p.y];
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => vec![h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)],
+        Seg2::Conic { a, apex, b, w } => vec![h(a, 1.0), h(apex, w), h(b, 1.0)],
+        Seg2::Bezier { n, ref p } => match p.get(..=usize::from(n)).filter(|_| (1..=MAX_BEZIER_DEGREE).contains(&usize::from(n))) {
+            Some(controls) => controls.iter().map(|q| h(*q, 1.0)).collect(),
+            None => return [f64::NAN; 2],
+        },
+    };
+    let mut q = span;
+    while q.len() > 1 {
+        q = q.iter().zip(q.iter().skip(1)).map(|(&[ax, ay, aw], &[bx, by, bw])| [ax + (bx - ax) * t, ay + (by - ay) * t, aw + (bw - aw) * t]).collect();
+    }
+    q.first().map_or([f64::NAN; 2], |p| [p[0] / p[2], p[1] / p[2]])
 }
 
 /// `count` points evenly along a profile segment's parameter, from its start, short of its end.
@@ -75,9 +94,20 @@ pub fn frame_point(origin: [f64; 3], x: [f64; 3], y: [f64; 3], [u, v_]: [f64; 2]
 /// The unit normal `x × y` of a frame; `None` where `x` and `y` are parallel or not finite.
 #[must_use]
 pub fn frame_normal(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
+    // As the kernel's `length_and_unit`: scaled by its largest coordinate first, so neither
+    // squaring overflows nor underflows, and the same bits.
     let n = v(x).cross(v(y));
-    let l = n.len();
-    (l > 0.0 && l.is_finite()).then(|| (n / l).into())
+    let finite = n.x.is_finite() && n.y.is_finite() && n.z.is_finite();
+    let mut scale = if n.x.abs() > n.y.abs() { n.x.abs() } else { n.y.abs() };
+    if n.z.abs() > scale {
+        scale = n.z.abs();
+    }
+    if !(finite && scale > 0.0) {
+        return None;
+    }
+    let scaled = n / scale;
+    let len_sq = (scaled.x * scaled.x) + (scaled.y * scaled.y) + (scaled.z * scaled.z);
+    Some(if (len_sq - 1.0).abs() > 1.0e-24 { (scaled / len_sq.sqrt()).into() } else { scaled.into() })
 }
 
 /// The point `t` along `direction` from `p`.
