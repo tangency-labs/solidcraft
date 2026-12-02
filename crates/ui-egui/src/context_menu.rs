@@ -888,6 +888,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         v.push(Item::sep());
         v.push(act("ui.groupSelected", "Group Selected", "folder").with(p));
     }
+    if !crate::render_workspace::active(app)
+        && let Some(attr_item) = attributes_item_for(app, target)
+    {
+        v.push(Item::sep());
+        v.push(attr_item);
+    }
     each_item(&mut v, &mut |item: &mut Item| {
         if item.id != "ui.appearance" {
             return;
@@ -2558,6 +2564,51 @@ fn ids_of(p: &Value, k: &str) -> Option<Vec<u64>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+/// Build an `Attributes` context menu item for any target that can hold object metadata
+/// (bodies, features, sketches, construction datums, components, occurrences, and the design
+/// itself when right-clicking the modeling void).
+fn attributes_item_for(app: &SolveApp, target: &Target) -> Option<Item> {
+    let label = tr!(app, "ui.object_metadata.attributes").to_string();
+    let params = match target {
+        Target::Body { name } => json!({"target_type": "body", "target": name, "title": name}),
+        Target::Sketch { id } | Target::Feature { id } | Target::Plane { id } | Target::Timeline { feature: id } => {
+            let name = app.session.doc.feature(*id).map(|f| f.name.as_str()).unwrap_or("");
+            json!({"target_type": "feature", "target": id, "title": name})
+        }
+        Target::Component { id } => {
+            if *id == 0 {
+                json!({"target_type": "design", "title": app.session.doc.name})
+            } else {
+                let name = app.session.doc.components.iter().find(|c| c.id == *id).map(|c| c.name.as_str()).unwrap_or("");
+                json!({"target_type": "component", "target": id, "title": name})
+            }
+        }
+        Target::Occurrence { path } => {
+            let occ_id = *path.last()?;
+            let name = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.name.as_str()).unwrap_or("");
+            json!({"target_type": "occurrence", "target": occ_id, "title": name})
+        }
+        Target::Viewport => match app.session.selection.as_slice() {
+            [Sel::Occurrence { path }] => {
+                let occ_id = *path.last()?;
+                let name = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.name.as_str()).unwrap_or("");
+                json!({"target_type": "occurrence", "target": occ_id, "title": name})
+            }
+            [Sel::Body { name }] | [Sel::Face { body: name, .. }] | [Sel::Edge { body: name, .. }] => {
+                json!({"target_type": "body", "target": name, "title": name})
+            }
+            [Sel::Feature { id }] => {
+                let name = app.session.doc.feature(*id).map(|f| f.name.as_str()).unwrap_or("");
+                json!({"target_type": "feature", "target": id, "title": name})
+            }
+            [] => json!({"target_type": "design", "title": app.session.doc.name}),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(act("ui.attributes", &label, "settings").with(params))
+}
+
 /// Run a menu item (what a click on it does). `at` places a rename box.
 pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     if !item.enabled || item.is_sep() || item.is_heading() {
@@ -2577,6 +2628,20 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         "ui.appBarEdit" => crate::app_bar_custom::run(app, &p),
+        "ui.attributes" => {
+            let title = p.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+            let target = match p.get("target_type").and_then(Value::as_str) {
+                Some("body") => p.get("target").and_then(Value::as_str).map(|n| solidcraft_engine::doc::MetadataTarget::Body(n.to_string())),
+                Some("feature") => p.get("target").and_then(Value::as_u64).map(solidcraft_engine::doc::MetadataTarget::Feature),
+                Some("component") => p.get("target").and_then(Value::as_u64).map(solidcraft_engine::doc::MetadataTarget::Component),
+                Some("occurrence") => p.get("target").and_then(Value::as_u64).map(solidcraft_engine::doc::MetadataTarget::Occurrence),
+                Some("design") => Some(solidcraft_engine::doc::MetadataTarget::Design),
+                _ => None,
+            };
+            if let Some(target) = target {
+                crate::object_metadata_ui::open_attributes(app, target, title);
+            }
+        }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
             app.repeat_last();

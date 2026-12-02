@@ -5757,6 +5757,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        object_metadata_ui::show_attributes_window(self, ui.ctx());
         object_metadata_ui::show_find_window(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());

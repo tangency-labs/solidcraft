@@ -1,12 +1,14 @@
-//! Phase 3 Object Metadata UI (#23211):
-//! - Embedded Metadata section inside Object Properties (`design_properties::show_object`) and
-//!   Design Properties (`design_properties::show`), showing own + inherited entries, expandable
-//!   JSON previews, and interactive add / edit / remove dispatched via `object.metadata.set` and
-//!   `object.metadata.remove` (one undo step per edit).
-//! - Lightweight Find by Metadata window (`object.metadata.find`) with viewport selection and
-//!   highlighting of matching bodies, occurrences, and features.
+//! Phase 3 Object Attributes UI (#23211):
+//! - Dedicated **Attributes** window opened from the right-click context menu on any supported
+//!   object (bodies, occurrences, components, features, sketches, construction datums, and the
+//!   design itself in the Browser, History/Timeline, and 3D viewport / modeling void).
+//! - Displays attributes in a category-grouped table (`<No Category>` + collapsible category
+//!   groups with Key, Value, Units, Data Type, and Flags columns), plus an editor form below
+//!   dispatching `object.metadata.set` / `object.metadata.remove` (one undo step per edit).
+//! - Lightweight **Find Objects by Attributes** window (`object.metadata.find`) with viewport
+//!   selection and highlighting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -16,13 +18,22 @@ use crate::SolveApp;
 use crate::ui_kit;
 
 const VALUE_TYPES: &[&str] = &["string", "int", "float", "bool", "timestamp", "json"];
+const VALUE_TYPE_LABELS: &[&str] = &["String", "Integer", "Float", "Boolean", "Timestamp", "JSON"];
 const FIND_KINDS: &[&str] = &["all", "body", "occurrence", "component", "feature", "design"];
-const JSON_PREVIEW_CHARS: usize = 64;
+const JSON_PREVIEW_CHARS: usize = 48;
 
-/// Persistent UI state for the Object Metadata editor and Find by Metadata window.
+/// Persistent UI state for the dedicated Attributes window and Find window.
 #[derive(Default)]
 pub struct ObjectMetadataUi {
-    /// Draft key in the Add/Edit form.
+    /// Active target of the dedicated Attributes window (None when closed).
+    pub target: Option<MetadataTarget>,
+    /// Display title of the active target (e.g. body/feature/occurrence/design name).
+    pub target_title: String,
+    /// Currently selected attribute key in the table.
+    pub selected_key: Option<String>,
+    /// Categories currently collapsed in the tree-table (`None` = `<No Category>`).
+    pub collapsed_categories: BTreeSet<Option<String>>,
+    /// Draft key in the editor form.
     pub key: String,
     /// Index into `VALUE_TYPES`.
     pub value_type_idx: usize,
@@ -40,7 +51,7 @@ pub struct ObjectMetadataUi {
     pub error: Option<String>,
     /// Keys whose JSON values are currently expanded.
     pub expanded_json: BTreeSet<String>,
-    /// Whether the Find by Metadata window is open.
+    /// Whether the Find by Attributes window is open.
     pub find_open: bool,
     /// Find window filter: exact key.
     pub find_key: String,
@@ -55,11 +66,29 @@ pub struct ObjectMetadataUi {
 }
 
 impl ObjectMetadataUi {
+    pub fn open_target(&mut self, target: MetadataTarget, title: String) {
+        if self.target.as_ref() != Some(&target) {
+            self.clear_form();
+            self.selected_key = None;
+            self.expanded_json.clear();
+            self.collapsed_categories.clear();
+        }
+        self.target = Some(target);
+        self.target_title = title;
+    }
+
+    pub fn close(&mut self) {
+        self.target = None;
+        self.selected_key = None;
+        self.error = None;
+    }
+
     pub fn open_find(&mut self) {
         self.find_open = true;
     }
 
     fn clear_form(&mut self) {
+        self.selected_key = None;
         self.key.clear();
         self.value_type_idx = 0;
         self.value_text.clear();
@@ -71,6 +100,7 @@ impl ObjectMetadataUi {
     }
 
     fn load_entry(&mut self, entry: &MetadataEntry) {
+        self.selected_key = Some(entry.key.clone());
         self.key = entry.key.clone();
         self.category = entry.category.clone().unwrap_or_default();
         self.read_only = entry.flags.read_only;
@@ -107,20 +137,45 @@ impl ObjectMetadataUi {
     }
 }
 
-fn format_value_summary(v: &MetadataValue) -> String {
+fn value_display(v: &MetadataValue) -> String {
     match v {
         MetadataValue::String { value } => value.clone(),
         MetadataValue::Int { value } => value.to_string(),
-        MetadataValue::Float { value, unit } => match unit {
-            Some(u) => format!("{value} {u}"),
-            None => value.to_string(),
-        },
+        MetadataValue::Float { value, .. } => value.to_string(),
         MetadataValue::Bool { value } => value.to_string(),
         MetadataValue::Timestamp { value } => value.clone(),
         MetadataValue::Json { value } => {
             let s = serde_json::to_string(value).unwrap_or_default();
             if s.chars().count() <= JSON_PREVIEW_CHARS { s } else { format!("{}…", s.chars().take(JSON_PREVIEW_CHARS).collect::<String>()) }
         }
+    }
+}
+
+fn value_unit(v: &MetadataValue) -> &str {
+    match v {
+        MetadataValue::Float { unit: Some(u), .. } => u.as_str(),
+        _ => "",
+    }
+}
+
+fn value_type_label(v: &MetadataValue) -> &'static str {
+    match v {
+        MetadataValue::String { .. } => "String",
+        MetadataValue::Int { .. } => "Integer",
+        MetadataValue::Float { .. } => "Float",
+        MetadataValue::Bool { .. } => "Boolean",
+        MetadataValue::Timestamp { .. } => "Timestamp",
+        MetadataValue::Json { .. } => "JSON",
+    }
+}
+
+fn target_kind_label(target: &MetadataTarget) -> &'static str {
+    match target {
+        MetadataTarget::Design => "Design",
+        MetadataTarget::Component(_) => "Component",
+        MetadataTarget::Occurrence(_) => "Occurrence",
+        MetadataTarget::Body(_) => "Body",
+        MetadataTarget::Feature(_) => "Feature",
     }
 }
 
@@ -163,161 +218,242 @@ fn parse_draft_value(vt: &str, text: &str) -> Result<Value, String> {
     }
 }
 
-/// Draw the collapsible Metadata section inside Object Properties or Design Properties.
-pub fn show_section(app: &mut SolveApp, ui: &mut egui::Ui, target: &MetadataTarget) {
+/// Open the dedicated Attributes window for a target object.
+pub fn open_attributes(app: &mut SolveApp, target: MetadataTarget, title: String) {
+    app.object_metadata.open_target(target, title);
+}
+
+/// Draw the dedicated Attributes window when open.
+pub fn show_attributes_window(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(target) = app.object_metadata.target.clone() else {
+        return;
+    };
+
     let is_occurrence = matches!(target, MetadataTarget::Occurrence(_));
-    let entries = read_target_entries(app, target, is_occurrence);
-    let heading = format!("{} ({})", tr!(app, "ui.object_metadata.section"), entries.len());
+    let entries = read_target_entries(app, &target, is_occurrence);
 
-    let mut pending_remove: Option<(String, bool)> = None;
-    let mut pending_edit: Option<MetadataEntry> = None;
-    let mut pending_save = false;
-    let mut open_find = false;
+    // Group entries by optional category (`None` sorts first as `<No Category>`).
+    let mut grouped: BTreeMap<Option<String>, Vec<(MetadataEntry, bool)>> = BTreeMap::new();
+    for (entry, inherited) in &entries {
+        grouped.entry(entry.category.clone()).or_default().push((entry.clone(), *inherited));
+    }
 
-    let inherited_tag = tr!(app, "ui.object_metadata.inherited").to_string();
-    let ro_tag = tr!(app, "ui.object_metadata.read_only").to_string();
-    let edit_label = tr!(app, "ui.object_metadata.edit").to_string();
-    let remove_label = tr!(app, "ui.object_metadata.remove").to_string();
-    let empty_text = tr!(app, "ui.object_metadata.empty").to_string();
-    let add_heading = tr!(app, "ui.object_metadata.add_or_edit").to_string();
+    let attr_word = tr!(app, "ui.object_metadata.attributes").to_string();
+    let heading = if app.object_metadata.target_title.is_empty() {
+        format!("{attr_word} — {}", target_kind_label(&target))
+    } else {
+        format!("{attr_word} — {} ({})", app.object_metadata.target_title, target_kind_label(&target))
+    };
+
+    let no_cat_label = tr!(app, "ui.object_metadata.no_category").to_string();
     let key_label = tr!(app, "ui.object_metadata.key").to_string();
     let key_hint = tr!(app, "ui.object_metadata.key_hint").to_string();
-    let type_label = tr!(app, "ui.object_metadata.type").to_string();
     let value_label = tr!(app, "ui.object_metadata.value").to_string();
     let unit_label = tr!(app, "ui.object_metadata.unit").to_string();
     let unit_hint = tr!(app, "ui.object_metadata.unit_hint").to_string();
+    let type_label = tr!(app, "ui.object_metadata.type").to_string();
+    let flags_label = tr!(app, "ui.object_metadata.flags").to_string();
     let cat_label = tr!(app, "ui.object_metadata.category").to_string();
     let cat_hint = tr!(app, "ui.object_metadata.category_hint").to_string();
-    let save_label = tr!(app, "ui.object_metadata.save").to_string();
-    let clear_label = tr!(app, "ui.object_metadata.clear").to_string();
+    let ro_label = tr!(app, "ui.object_metadata.read_only").to_string();
+    let inherited_label = tr!(app, "ui.object_metadata.inherited").to_string();
+    let empty_text = tr!(app, "ui.object_metadata.empty").to_string();
+    let new_label = tr!(app, "ui.object_metadata.clear").to_string();
+    let remove_label = tr!(app, "ui.object_metadata.remove").to_string();
     let find_label = tr!(app, "ui.object_metadata.find_button").to_string();
+    let apply_label = tr!(app, "ui.object_metadata.apply").to_string();
 
-    ui_kit::section(ui, "sc_object_metadata_section", &heading, !entries.is_empty(), |ui| {
-        if entries.is_empty() {
-            ui_kit::text(ui, &empty_text, ui_kit::Text::Note("meta_empty"));
-        } else {
-            egui::ScrollArea::vertical().id_salt("sc_object_metadata_list").max_height(ui_kit::row_height() * 6.0).show(ui, |ui| {
-                for (entry, inherited) in &entries {
-                    let mut label = entry.key.clone();
-                    if let Some(cat) = &entry.category {
-                        label.push_str(&format!(" [{cat}]"));
-                    }
-                    if *inherited {
-                        label.push_str(&format!(" ({inherited_tag})"));
-                    }
-                    if entry.flags.read_only {
-                        label.push_str(&format!(" ({ro_tag})"));
-                    }
-                    let summary = format_value_summary(&entry.value);
-                    let is_json = matches!(entry.value, MetadataValue::Json { .. });
-                    ui_kit::row(ui, &label, |ui| {
-                        ui.horizontal(|ui| {
-                            if is_json {
-                                let expanded = app.object_metadata.expanded_json.contains(&entry.key);
-                                let toggle = if expanded { "▾" } else { "▸" };
-                                if ui_kit::button(ui, toggle, ui_kit::Button::Small).clicked() {
-                                    if expanded {
-                                        app.object_metadata.expanded_json.remove(&entry.key);
-                                    } else {
-                                        app.object_metadata.expanded_json.insert(entry.key.clone());
+    let selected_removable: Option<(String, bool)> =
+        app.object_metadata.selected_key.as_ref().and_then(|sel_key| {
+            entries.iter().find(|(e, inherited)| e.key == *sel_key && !*inherited).map(|(e, _)| (e.key.clone(), e.flags.read_only))
+        });
+
+    let mut pending_select: Option<MetadataEntry> = None;
+    let mut pending_toggle_cat: Option<Option<String>> = None;
+    let mut pending_toggle_json: Option<String> = None;
+    let mut pending_new = false;
+    let mut pending_remove = false;
+    let mut pending_apply = false;
+    let mut open_find = false;
+
+    let (closed, action) =
+        ui_kit::Window::new(egui::Id::unique("sc_object_attributes"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+            ui.set_min_width(540.0);
+
+            // Category-grouped attribute table.
+            if entries.is_empty() {
+                ui_kit::text(ui, &empty_text, ui_kit::Text::Note("attr_empty"));
+            } else {
+                egui::ScrollArea::vertical().id_salt("sc_attr_table_scroll").max_height(ui_kit::row_height() * 10.0).show(ui, |ui| {
+                    egui::Grid::new("sc_attr_table_grid").num_columns(5).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                        ui.strong(&key_label);
+                        ui.strong(&value_label);
+                        ui.strong(&unit_label);
+                        ui.strong(&type_label);
+                        ui.strong(&flags_label);
+                        ui.end_row();
+
+                        for (cat_key, cat_entries) in &grouped {
+                            let collapsed = app.object_metadata.collapsed_categories.contains(cat_key);
+                            let arrow = if collapsed { "▸" } else { "▾" };
+                            let cat_name = cat_key.as_deref().unwrap_or(&no_cat_label);
+                            let header = format!("{arrow} {cat_name} ({})", cat_entries.len());
+                            if ui.selectable_label(false, egui::RichText::new(header).strong()).clicked() {
+                                pending_toggle_cat = Some(cat_key.clone());
+                            }
+                            ui.label("");
+                            ui.label("");
+                            ui.label("");
+                            ui.label("");
+                            ui.end_row();
+
+                            if collapsed {
+                                continue;
+                            }
+
+                            for (entry, inherited) in cat_entries {
+                                let is_selected = app.object_metadata.selected_key.as_deref() == Some(entry.key.as_str());
+                                let is_json = matches!(entry.value, MetadataValue::Json { .. });
+                                let key_cell = format!("    {}", entry.key);
+                                if ui.selectable_label(is_selected, key_cell).clicked() {
+                                    pending_select = Some(entry.clone());
+                                }
+
+                                ui.horizontal(|ui| {
+                                    if is_json {
+                                        let expanded = app.object_metadata.expanded_json.contains(&entry.key);
+                                        let toggle = if expanded { "▾" } else { "▸" };
+                                        if ui_kit::button(ui, toggle, ui_kit::Button::Small).clicked() {
+                                            pending_toggle_json = Some(entry.key.clone());
+                                        }
                                     }
+                                    ui_kit::text(ui, &value_display(&entry.value), ui_kit::Text::Cell);
+                                });
+
+                                ui_kit::text(ui, value_unit(&entry.value), ui_kit::Text::Cell);
+                                ui_kit::text(ui, value_type_label(&entry.value), ui_kit::Text::Cell);
+
+                                let mut flag_parts = Vec::new();
+                                if entry.flags.read_only {
+                                    flag_parts.push(ro_label.as_str());
+                                }
+                                if *inherited {
+                                    flag_parts.push(inherited_label.as_str());
+                                }
+                                ui_kit::text(ui, &flag_parts.join(", "), ui_kit::Text::Cell);
+                                ui.end_row();
+
+                                if is_json
+                                    && app.object_metadata.expanded_json.contains(&entry.key)
+                                    && let MetadataValue::Json { value } = &entry.value
+                                {
+                                    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+                                    ui.label("");
+                                    ui_kit::text(ui, &pretty, ui_kit::Text::Note(&format!("json_{}", entry.key)));
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.end_row();
                                 }
                             }
-                            ui_kit::text(ui, &summary, ui_kit::Text::Cell);
-                            if ui_kit::button(ui, &edit_label, ui_kit::Button::Small).clicked() {
-                                pending_edit = Some(entry.clone());
-                            }
-                            if !*inherited && ui_kit::button(ui, &remove_label, ui_kit::Button::Small).clicked() {
-                                pending_remove = Some((entry.key.clone(), entry.flags.read_only));
-                            }
-                        });
+                        }
                     });
-                    if is_json
-                        && app.object_metadata.expanded_json.contains(&entry.key)
-                        && let MetadataValue::Json { value } = &entry.value
-                    {
-                        let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-                        ui_kit::text(ui, &pretty, ui_kit::Text::Note(&format!("json_{}", entry.key)));
-                    }
+                });
+            }
+
+            ui.separator();
+
+            // Action bar under the table: New, Delete, Find…
+            ui.horizontal(|ui| {
+                if ui_kit::button(ui, &new_label, ui_kit::Button::Small).clicked() {
+                    pending_new = true;
+                }
+                if ui.add_enabled(selected_removable.is_some(), egui::Button::new(&remove_label)).clicked() {
+                    pending_remove = true;
+                }
+                if ui_kit::button(ui, &find_label, ui_kit::Button::Small).clicked() {
+                    open_find = true;
                 }
             });
-        }
 
-        ui_kit::section(ui, "sc_object_metadata_editor", &add_heading, false, |ui| {
+            ui.separator();
+
+            // Attribute editor form.
+            ui_kit::row(ui, &cat_label, |ui| {
+                ui_kit::scrollable_text_field(ui, &mut app.object_metadata.category, &cat_hint);
+            });
             ui_kit::row(ui, &key_label, |ui| {
                 ui_kit::scrollable_text_field(ui, &mut app.object_metadata.key, &key_hint);
             });
-            ui_kit::choice_row(ui, &type_label, "sc_meta_type", &mut app.object_metadata.value_type_idx, VALUE_TYPES);
+            ui_kit::choice_row(ui, &type_label, "sc_attr_type", &mut app.object_metadata.value_type_idx, VALUE_TYPE_LABELS);
             let vt = VALUE_TYPES.get(app.object_metadata.value_type_idx).copied().unwrap_or("string");
-            if vt == "json" {
-                ui_kit::multiline_text_field(ui, &value_label, egui::Id::unique("sc_meta_json_val"), &mut app.object_metadata.value_text);
-            } else {
-                ui_kit::row(ui, &value_label, |ui| {
-                    ui_kit::scrollable_text_field(ui, &mut app.object_metadata.value_text, "");
-                });
-            }
             if vt == "float" {
                 ui_kit::row(ui, &unit_label, |ui| {
                     ui_kit::scrollable_text_field(ui, &mut app.object_metadata.unit, &unit_hint);
                 });
             }
-            ui_kit::row(ui, &cat_label, |ui| {
-                ui_kit::scrollable_text_field(ui, &mut app.object_metadata.category, &cat_hint);
-            });
+            if vt == "json" {
+                ui_kit::multiline_text_field(ui, &value_label, egui::Id::unique("sc_attr_json_val"), &mut app.object_metadata.value_text);
+            } else {
+                ui_kit::row(ui, &value_label, |ui| {
+                    ui_kit::scrollable_text_field(ui, &mut app.object_metadata.value_text, "");
+                });
+            }
             ui_kit::row(ui, "", |ui| {
-                ui_kit::checkbox(ui, &ro_tag, &mut app.object_metadata.read_only);
+                ui_kit::checkbox(ui, &ro_label, &mut app.object_metadata.read_only);
             });
             if let Some(err) = &app.object_metadata.error {
-                ui_kit::text(ui, err, ui_kit::Text::Report("meta_error", true));
+                ui_kit::text(ui, err, ui_kit::Text::Report("attr_error", true));
             }
             ui_kit::row(ui, "", |ui| {
-                ui.horizontal(|ui| {
-                    if ui_kit::button(ui, &save_label, ui_kit::Button::Small).clicked() {
-                        pending_save = true;
-                    }
-                    if ui_kit::button(ui, &clear_label, ui_kit::Button::Small).clicked() {
-                        app.object_metadata.clear_form();
-                    }
-                });
+                if ui_kit::button(ui, &apply_label, ui_kit::Button::Small).clicked() {
+                    pending_apply = true;
+                }
             });
         });
 
-        ui_kit::row(ui, "", |ui| {
-            if ui_kit::button(ui, &find_label, ui_kit::Button::Small).clicked() {
-                open_find = true;
-            }
-        });
-    });
-
+    if let Some(cat) = pending_toggle_cat
+        && !app.object_metadata.collapsed_categories.remove(&cat)
+    {
+        app.object_metadata.collapsed_categories.insert(cat);
+    }
+    if let Some(k) = pending_toggle_json
+        && !app.object_metadata.expanded_json.remove(&k)
+    {
+        app.object_metadata.expanded_json.insert(k);
+    }
+    if let Some(entry) = pending_select {
+        app.object_metadata.load_entry(&entry);
+    }
+    if pending_new {
+        app.object_metadata.clear_form();
+    }
     if open_find {
         app.object_metadata.open_find();
     }
-    if let Some(entry) = pending_edit {
-        app.object_metadata.load_entry(&entry);
-    }
-    if let Some((key, force)) = pending_remove {
-        let (target_type, target_val) = target_params(target);
+    if pending_remove && let Some((key, force)) = selected_removable {
+        let (target_type, target_val) = target_params(&target);
         let params = json!({
             "target_type": target_type,
             "target": target_val,
             "key": key,
             "force": force,
         });
-        if let Err(err) = app.run("object.metadata.remove", params) {
-            app.object_metadata.error = Some(err);
-        } else {
-            app.object_metadata.error = None;
+        match app.run("object.metadata.remove", params) {
+            Ok(_) => app.object_metadata.clear_form(),
+            Err(err) => app.object_metadata.error = Some(err),
         }
     }
-    if pending_save {
+    if pending_apply {
         let vt = VALUE_TYPES.get(app.object_metadata.value_type_idx).copied().unwrap_or("string");
         match parse_draft_value(vt, &app.object_metadata.value_text) {
             Ok(parsed_val) => {
-                let (target_type, target_val) = target_params(target);
+                let (target_type, target_val) = target_params(&target);
+                let key_trimmed = app.object_metadata.key.trim().to_string();
                 let mut params = json!({
                     "target_type": target_type,
                     "target": target_val,
-                    "key": app.object_metadata.key.trim(),
+                    "key": key_trimmed,
                     "value_type": vt,
                     "value": parsed_val,
                     "read_only": app.object_metadata.read_only,
@@ -334,7 +470,11 @@ pub fn show_section(app: &mut SolveApp, ui: &mut egui::Ui, target: &MetadataTarg
                     }
                 }
                 match app.run("object.metadata.set", params) {
-                    Ok(_) => app.object_metadata.clear_form(),
+                    Ok(_) => {
+                        app.object_metadata.selected_key = Some(key_trimmed);
+                        app.object_metadata.force = app.object_metadata.read_only;
+                        app.object_metadata.error = None;
+                    }
                     Err(err) => app.object_metadata.error = Some(err),
                 }
             }
@@ -342,6 +482,9 @@ pub fn show_section(app: &mut SolveApp, ui: &mut egui::Ui, target: &MetadataTarg
                 app.object_metadata.error = Some(err);
             }
         }
+    }
+    if closed || action == ui_kit::Action::Cancel {
+        app.object_metadata.close();
     }
 }
 
@@ -354,7 +497,7 @@ fn sel_for_match(app: &SolveApp, target_type: &str, target: &Value) -> Option<Se
     }
 }
 
-/// Draw the Find by Metadata window when open, allowing filtering and viewport selection.
+/// Draw the Find by Attributes window when open, allowing filtering and viewport selection.
 pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.object_metadata.find_open {
         return;
@@ -369,7 +512,6 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
     let empty_text = tr!(app, "ui.object_metadata.find_empty").to_string();
     let select_all_label = tr!(app, "ui.object_metadata.select_all").to_string();
 
-    // Build query parameters from current filter inputs.
     let mut query = serde_json::Map::new();
     let k = app.object_metadata.find_key.trim();
     if !k.is_empty() {
