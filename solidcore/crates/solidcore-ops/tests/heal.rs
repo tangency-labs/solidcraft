@@ -1550,8 +1550,7 @@ fn an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_i
 #[test]
 fn a_raise_whose_end_vertex_balls_would_reach_a_face_they_do_not_bound_is_not_taken() {
     let bow = 0.0125;
-    let (body, _) =
-        Body::from_record(&slab_with_a_bowed_top_edge(bow, 0.01, TOLS), false).unwrap();
+    let (body, _) = Body::from_record(&slab_with_a_bowed_top_edge(bow, 0.01, TOLS), false).unwrap();
     assert_eq!(body.tolerance().unwrap(), 1e-5);
     assert!(failed(&body).contains(&59), "{:?}", failed(&body));
 
