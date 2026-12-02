@@ -4,8 +4,9 @@
 //!
 //! This sequences the calls. How an emboss onto a face is built is decided before anything is
 //! built ([`ops::route`], from the face's kind, the direction and the stop), every point, length
-//! and frame is solidcore's ([`solidcore_ops::emboss_direction`]), and a route that does not
-//! apply refuses with an [`EmbossRefusal`] that names the reason. Normal to face lays the
+//! and frame is computed in [`crate::emboss_direction`] and [`crate::ops::emboss_direction`],
+//! and a route that does not apply refuses with an [`EmbossRefusal`] that names the reason.
+//! Normal to face lays the
 //! sketch's frame on the face under the middle of the profiles, then builds what the face takes
 //! from that frame: the exact wrap on a cylinder, the projection on a plane (or, where the
 //! profiles run off it onto the one round tangent to it, the wrap carried on from it), the cones
@@ -25,12 +26,12 @@ use solidcraft_kernel::body::Body;
 use solidcraft_kernel::offset::{Surf, face_edges, surf_of};
 use solidcraft_kernel::{BoolOp, KernelError, Result, guard};
 use solidcore_ops::cylinder_wall::WallFrame;
-use solidcore_ops::emboss_direction::{self as ops, EmbossRefusal, FaceKind, Route, TangentWall};
+use crate::ops::emboss_direction::{self as ops, EmbossRefusal, FaceKind, Route, TangentWall};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// Which way an emboss raises its profiles: along the sketch's normal (the default) or the face's.
-pub use solidcore_ops::emboss_direction::Direction as EmbossDirection;
+pub use crate::ops::emboss_direction::Direction as EmbossDirection;
 
 /// A step of building an emboss that gave no solid where one was due.
 fn failed(what: &str) -> KernelError {
@@ -356,7 +357,7 @@ fn cell(body: &Body, rec: &Brep, face: usize, (lo, hi): (f64, f64)) -> Result<Bo
             .filter(|f| {
                 *f != face
                     && matches!(surf_of(rec, *f), Some(Surf::Cylinder { o, a, r, convex: c })
-                        if solidcore_ops::lay_frame::same_cylinder(wall, (o.into(), a.into(), r, c), tol))
+                        if crate::ops::lay_frame::same_cylinder(wall, (o.into(), a.into(), r, c), tol))
             })
             .collect();
         let mut i = 0;

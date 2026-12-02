@@ -4,22 +4,23 @@
 //! [`route`] decides how an emboss onto one face is built from the face's kind, the direction and
 //! the stop, before anything is built; each route then takes what it needs from the calls here
 //! and refuses with an [`EmbossRefusal`] that names the reason when it does not apply. Every
-//! quantity is the kernel's ([`solidcore::surface::emboss_direction`],
-//! [`solidcore::surface::lay_frame`], [`solidcore::surface::cylinder_wall`]); this picks the
-//! samples, compares the kernel's numbers with the tolerances and reports.
+//! quantity is computed in [`crate::emboss_direction`], [`crate::lay_frame`] or the kernel
+//! ([`solidcore::surface::cylinder_wall`]); this picks the samples, compares those numbers with
+//! the tolerances and reports.
 
 use solidcore::query::section_corners::square_axes;
-use solidcore::surface::emboss_direction as k;
+use crate::emboss_direction as k;
 use solidcore_convert::{loop2, record_loop2, record_vec3, vec3};
 use solidcore_record::{Plane, Region2, Vec2, Vec3};
 
-use crate::cylinder_wall::{wall_frame, WallFrame};
-use crate::lay_frame::{
+use solidcore_ops::cylinder_wall::{wall_frame, WallFrame};
+use crate::ops::lay_frame::{
     central_reach, central_shrink, crossing_side, lay_frame, lay_frame_at, line_step,
     projected_stretch, roll_frame, toward, LaySurface,
 };
 
-pub use solidcore::surface::emboss_direction::{EmbossRefusal, SIZE_TOLERANCE};
+pub use crate::emboss_direction::SIZE_TOLERANCE;
+pub use solidcraft_kernel::EmbossRefusal;
 
 /// The most target faces one emboss takes.
 pub const MAX_FACES: usize = 64;

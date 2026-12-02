@@ -91,7 +91,6 @@ pub mod joint_offset;
 pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
-pub mod lay_frame;
 pub mod line_split;
 pub mod measure;
 pub mod mesh_edit;

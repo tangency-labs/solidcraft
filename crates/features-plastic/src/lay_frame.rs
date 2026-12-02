@@ -277,7 +277,7 @@ pub fn roll_frame(
     let t = cross(axis, radial);
     let along = dot(w, t);
     let contact = sub(origin, scale(t, along));
-    let (sin, cos) = crate::math::det::sin_cos(angle);
+    let (sin, cos) = solidcore::math::det::sin_cos(angle);
     let turn = |v: [f64; 3]| {
         add(
             add(scale(v, cos), scale(cross(axis, v), sin)),

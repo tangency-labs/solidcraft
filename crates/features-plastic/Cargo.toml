@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 solidcore = { workspace = true }
+solidcore-convert = { workspace = true }
 solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-develop = { workspace = true }

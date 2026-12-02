@@ -12,6 +12,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod emboss_refusal;
+pub use emboss_refusal::EmbossRefusal;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 pub mod assemble;
@@ -599,7 +601,6 @@ pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
-pub use solidcore_ops::emboss_direction::EmbossRefusal;
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
