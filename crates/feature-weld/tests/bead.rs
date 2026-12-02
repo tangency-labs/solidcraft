@@ -6,7 +6,7 @@
 use solidcore::math::det;
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::{Body, Error, FitKind, edge_faces_along, make_box};
-use crate::ops::bead::{Joint, beads};
+use solidcraft_feature_weld::ops::bead::{Joint, beads};
 
 /// The legs of every case.
 const LEG: f64 = 6.0;

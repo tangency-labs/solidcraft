@@ -505,7 +505,7 @@ fn enclose_curved_min_area(regions: &[Region2]) -> Option<CurvedEnclosure> {
     let w0 = FRAC_PI_2 / CURVE_INITIAL_SLICES as f64;
     let mut knots: Vec<Evaluated> = Vec::new();
     for i in 0..CURVE_INITIAL_SLICES {
-        let ev = evaluate_frame(regions, Vec2::from_angle(w0 * i as f64), 0.0)?;
+        let ev = evaluate_frame(regions, from_angle(w0 * i as f64), 0.0)?;
         evals += 1;
         best_hi = best_hi.min(ev.area_hi);
         candidates.push(ev);
@@ -552,7 +552,7 @@ fn enclose_curved_min_area(regions: &[Region2]) -> Option<CurvedEnclosure> {
                 next_active.push(iv);
                 continue;
             }
-            let em = evaluate_frame(regions, Vec2::from_angle(m), 0.0)?;
+            let em = evaluate_frame(regions, from_angle(m), 0.0)?;
             evals += 1;
             best_hi = best_hi.min(em.area_hi);
             candidates.push(em);
@@ -612,7 +612,7 @@ mod tests {
     use solidcraft_kernel::api::record::Loop2;
 
     fn rect_region(length: f64, width: f64, angle_deg: f64) -> Region2 {
-        let u = Vec2::from_angle(angle_deg.to_radians());
+        let u = from_angle(angle_deg.to_radians());
         let v = perp(u);
         let p0 = Vec2::ZERO;
         let p1 = u * length;
@@ -676,7 +676,7 @@ mod tests {
     fn bends_define_blank_axes_even_on_skewed_outline() {
         // A 120 x 20 strip tilted by 30 deg, with a bend line running across its width (at 120 deg).
         let r = rect_region(120.0, 20.0, 30.0);
-        let u = Vec2::from_angle(30.0_f64.to_radians());
+        let u = from_angle(30.0_f64.to_radians());
         let v = perp(u);
         let bend = [u * 60.0, u * 60.0 + v * 20.0];
         let b = blank_bounds(&[r], &[bend]).unwrap();
@@ -698,7 +698,7 @@ mod tests {
     /// Exact rational-quadratic ellipse (`rx = length / 2`, `ry = width / 2`) tilted by
     /// `angle_deg` counter-clockwise (four quarter-conic arcs, weight `cos(π/4)`).
     fn ellipse_region(length: f64, width: f64, angle_deg: f64) -> Region2 {
-        let u = Vec2::from_angle(angle_deg.to_radians());
+        let u = from_angle(angle_deg.to_radians());
         let v = perp(u);
         let (rx, ry) = (length * 0.5, width * 0.5);
         let w = std::f64::consts::FRAC_1_SQRT_2;
@@ -755,7 +755,7 @@ mod tests {
         assert!(enc_c.enclosed_width_rad.to_degrees() < 0.005, "crossed enclosure {}°", enc_c.enclosed_width_rad.to_degrees());
         for k in 0..360 {
             let th = FRAC_PI_2 * f64::from(k) / 360.0;
-            let sample = evaluate_frame(&crossed, Vec2::from_angle(th), 0.0).unwrap();
+            let sample = evaluate_frame(&crossed, from_angle(th), 0.0).unwrap();
             assert!(
                 enc_c.global_area_lb <= sample.area_hi,
                 "global lb {} exceeded sample area_hi {} at {k}/360",

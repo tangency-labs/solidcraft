@@ -9,6 +9,7 @@
 use solidcraft_kernel_api::OpKind;
 
 pub mod affine;
+pub mod developables;
 pub mod curves;
 pub mod dxf;
 pub mod hatch;

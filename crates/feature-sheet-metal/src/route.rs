@@ -9,7 +9,6 @@ use crate::data::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::OpKind;
 
 pub use crate::api::{
     BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
@@ -17,14 +16,11 @@ pub use crate::api::{
 };
 
 use solidcraft_kernel::backend::Solidcore;
-use solidcraft_kernel::route::{Which, which};
 
 /// The kernel that runs sheet development. This build holds solidcore only; a fold, a bend and a
 /// smooth piece hold its forms.
 fn kernel() -> Solidcore {
-    match which(OpKind::Develop) {
-        Which::Solidcore => Solidcore,
-    }
+    Solidcore
 }
 
 /// The most panels one development takes.
