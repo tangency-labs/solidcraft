@@ -292,6 +292,7 @@ pub mod navigation_slots;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
+pub mod object_metadata_ui;
 pub mod op_auto;
 pub mod opacity_menu;
 pub mod open_elsewhere;
@@ -949,6 +950,8 @@ pub struct SolveApp {
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
+    /// Object Metadata editor and Find by Metadata window state (#23211).
+    pub object_metadata: object_metadata_ui::ObjectMetadataUi,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1413,6 +1416,7 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             params: None,
             design_properties: None,
+            object_metadata: Default::default(),
             sketch_report: None,
             design_report: None,
             bom: None,
@@ -3510,6 +3514,10 @@ impl SolveApp {
             } else {
                 design_properties::open(self);
             }
+            return;
+        }
+        if id == "object.metadata.find" {
+            self.object_metadata.open_find();
             return;
         }
         if id == "sketch.inspect" {
@@ -5740,6 +5748,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        object_metadata_ui::show_find_window(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());

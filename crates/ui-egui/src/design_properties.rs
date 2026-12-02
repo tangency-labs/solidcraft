@@ -136,6 +136,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(error) = &d.error {
             ui_kit::text(ui, error, ui_kit::Text::Report("error", true));
         }
+        crate::object_metadata_ui::show_section(app, ui, &solidcraft_engine::doc::MetadataTarget::Design);
     });
     if closed || action == ui_kit::Action::Cancel || (action == ui_kit::Action::Ok && apply(app, &mut d)) {
         return;
@@ -607,6 +608,19 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
     let heading = window_title(&title, &v);
+    let meta_target = if let Some(occ_id) = v.get("occurrence").and_then(Value::as_u64) {
+        solidcraft_engine::doc::MetadataTarget::Occurrence(occ_id)
+    } else if let Some(comp_id) = v.get("component").and_then(Value::as_u64) {
+        solidcraft_engine::doc::MetadataTarget::Component(comp_id)
+    } else if let [b] = bodies.as_slice()
+        && let Some(name) = b.get("name").and_then(Value::as_str)
+    {
+        solidcraft_engine::doc::MetadataTarget::Body(name.to_string())
+    } else if let [solidcraft_engine::Sel::Feature { id }] = app.session.selection.as_slice() {
+        solidcraft_engine::doc::MetadataTarget::Feature(*id)
+    } else {
+        solidcraft_engine::doc::MetadataTarget::Design
+    };
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
             // Each value copies itself as shown, unit and all, when clicked (#12218).
@@ -662,6 +676,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                 });
             }
+            crate::object_metadata_ui::show_section(app, ui, &meta_target);
         });
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
