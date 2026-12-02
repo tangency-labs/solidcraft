@@ -10,11 +10,8 @@
 crates/geom -> solidcore-tess  geom is below the kernel; its display plan and plan evaluator (solidcore_tess::eval) and its paper constructions (solidcore_tess::weld_symbol) stay on tess with the shared display crates until the adapter split (§12, step 10)
 crates/viewport -> solidcore-tess  shared display crate, kept on solidcore-tess display types (§13, question 2)
 crates/viewport-gpu -> solidcore-tess  shared display crate, kept on solidcore-tess display types (§13, question 2)
-crates/features-cam -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-cell-grid -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-cell-grid -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-drawing -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-drawing -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-fabrication -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-fabrication -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-fabrication -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api

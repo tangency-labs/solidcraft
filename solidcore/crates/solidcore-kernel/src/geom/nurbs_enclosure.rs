@@ -37,18 +37,18 @@ const OP: &str = "blend::fillet_section::certificate";
 
 /// `crPw[i]` (NaN outside).
 #[inline]
-pub(crate) fn pw_at(pw: &[f64], i: usize) -> f64 {
+pub fn pw_at(pw: &[f64], i: usize) -> f64 {
     pw.get(i).copied().unwrap_or(f64::NAN)
 }
 
 /// `v[i]` of a vector (0 outside).
 #[inline]
-pub(crate) fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
+pub fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
     v.get(i).copied().unwrap_or(zero)
 }
 
 /// The point interval 0.
-pub(crate) const IZ: Ivl = Ivl::new(0.0, 0.0);
+pub const IZ: Ivl = Ivl::new(0.0, 0.0);
 
 /// One piece's `Hm` table at a middle, as a [`MiddleMemo`] holds it.
 type MiddleTable = std::rc::Rc<Vec<[Ivl; 4]>>;
@@ -157,7 +157,7 @@ pub fn nurbs_partials_over_piece_about(
 
 /// The point the rational quotient of [`partials_over_piece`] is taken about.
 #[derive(Clone, Copy)]
-pub(crate) enum Shift {
+pub enum Shift {
     /// The origin: the partials of `S`.
     None,
     /// `about`: the partials of `S − about` ([`nurbs_partials_over_piece_about`]).
@@ -170,7 +170,7 @@ pub(crate) enum Shift {
 /// [`nurbs_partials_over_piece`], the weight's enclosure cut to `weights` where given, the
 /// quotient taken about the point `shift` names.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn partials_over_piece(
+pub fn partials_over_piece(
     cn: &Nurbs,
     ku: usize,
     kv: usize,
@@ -328,8 +328,8 @@ pub(crate) fn partials_over_piece_memo(
     };
     let positive = w00.lo > 0.0;
     if !positive {
-        // "SmGnSectionFSG: a face's weights are not positive over a box" (status SM_ERR
-        // and this operation: `is_certificate_sm_err` subdivides a wide box on it)
+        // "SmGnSectionFSG: a face's weights are not positive over a box" (the UV lift's
+        // `is_weight_not_proved` subdivides a wide box on this cause)
         return Err(SolidError::blend(
             OP,
             BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
@@ -392,7 +392,7 @@ pub(crate) fn partials_over_piece_memo(
 /// knots' range (the face or curve is not defined there). A point `lo = hi` on an inner
 /// knot lies in both spans' closed intervals: it is returned twice, once with each, so a
 /// hull over the parts holds both one-sided values there (#2570).
-pub(crate) fn knot_cuts(
+pub fn knot_cuts(
     knots: &[f64],
     p: usize,
     n: usize,
@@ -516,7 +516,7 @@ fn over_box_memo(
 }
 
 /// The hull of two enclosures of partials, `a + b <= lk`.
-pub(crate) fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) -> Partials<Ivl> {
+pub fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) -> Partials<Ivl> {
     for a in 0..=lk {
         for b in 0..=(lk - a) {
             h.set(a, b, v_hull(h.at(a, b), p.at(a, b)));
@@ -528,7 +528,7 @@ pub(crate) fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) 
 /// Whether the knot `x` of `knots` (degree `p`) is below `continuity` by count: degree minus
 /// its multiplicity. [`knot_cuts`] refuses a crossed line by it, and the cell path's
 /// trigger reads it, so the two cannot drift apart.
-pub(crate) fn below_continuity(knots: &[f64], p: usize, x: f64, continuity: usize) -> bool {
+pub fn below_continuity(knots: &[f64], p: usize, x: f64, continuity: usize) -> bool {
     let m = knots.iter().filter(|&&y| y == x).count();
     p.checked_sub(m).is_none_or(|c| c < continuity)
 }

@@ -160,11 +160,14 @@ const OP: &str = "topology::brep::p5";
 pub const NO_VERTEX_SECTOR_OP: &str = "topology::brep::p5::make_edge_in_face";
 
 /// Whether `error` is `MakeEdgeInFace`'s no-sector `NER` ([`NO_VERTEX_SECTOR_OP`]):
-/// a failure that edited nothing.
+/// a failure that edited nothing. Its cause, [`TopologyFailure::NoVertexSector`], is
+/// built only there.
 #[must_use]
 pub fn is_no_vertex_sector(error: &SolidError) -> bool {
-    // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-    error.upstream_status().is_some() && error.operation() == NO_VERTEX_SECTOR_OP
+    matches!(
+        error.topology_failure(),
+        Some(TopologyFailure::NoVertexSector { .. })
+    )
 }
 
 /// Runs `f` with the caller's notification environment, or, for a plain entry point
@@ -1229,7 +1232,7 @@ pub(crate) fn cover_joined_line_gaps(k: &Kernel, b: &mut Brep, e: EdgeId) -> Res
 /// certified bound is within `tolerance`, the joined edge's. Any other curve is `None`;
 /// upstream dereferences the null cast instead. Import seam completion also uses this
 /// extraction at tolerance zero, then maps the iso's parameter back onto its edge interval.
-pub(crate) fn exact_bspline_of_edge(
+pub fn exact_bspline_of_edge(
     k: &Kernel,
     b: &Brep,
     edge: EdgeId,
@@ -1331,7 +1334,8 @@ fn bound_within_tolerance(bound: f64, tolerance: f64) -> bool {
         .is_some_and(std::cmp::Ordering::is_le)
 }
 
-fn edge_curve(b: &Brep, edge: EdgeId) -> Result<&Curve> {
+/// The curve of `edge`.
+pub fn edge_curve(b: &Brep, edge: EdgeId) -> Result<&Curve> {
     b.edge(edge)?
         .curve
         .as_ref()
@@ -2606,7 +2610,7 @@ fn make_manifold_in(
 /// # Errors
 ///
 /// Those of the face, face use and shell queries.
-pub(crate) fn alternating_void_flags(b: &Brep) -> Result<Option<BTreeMap<RegionId, bool>>> {
+pub fn alternating_void_flags(b: &Brep) -> Result<Option<BTreeMap<RegionId, bool>>> {
     let Some(infinite) = b.infinite_region() else {
         return Ok(None);
     };
@@ -2647,7 +2651,7 @@ pub(crate) fn alternating_void_flags(b: &Brep) -> Result<Option<BTreeMap<RegionI
 /// # Errors
 ///
 /// Those of [`alternating_void_flags`].
-pub(crate) fn set_alternating_void_flags(b: &mut Brep) -> Result<bool> {
+pub fn set_alternating_void_flags(b: &mut Brep) -> Result<bool> {
     let Some(flags) = alternating_void_flags(b)? else {
         return Ok(false);
     };
@@ -2794,7 +2798,7 @@ pub fn remove_topological_with_notifications(
 
 /// Removes only the named redundant joins and their vertices. A local extension
 /// must leave the trims and isolated loop vertices of unrelated faces in place.
-pub(crate) fn remove_topological_joins(
+pub fn remove_topological_joins(
     k: &mut Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
@@ -2935,6 +2939,14 @@ fn remove_topological_in(
         for vertex in vertices {
             if b.vertex(vertex).is_err() {
                 continue;
+            }
+            // Not upstream: a named join's vertex may also carry a vertex loop on a face
+            // whose edge loops run through it (a cut protrusion's footprint, collapsed to
+            // the corner where it touched its support's edge): it marks nothing, and keeps
+            // the vertex from being joined
+            if joins.is_some() {
+                let mut d = crate::topology::brep::p4::DeleteEnv::from_notify(env);
+                crate::topology::brep::p4::delete_redundant_vertex_loops(k, b, &mut d, vertex)?;
             }
             if vertex::is_loop_vertex(b, vertex)? {
                 delete_vertex(k, b, vertex, Some(env))?;
@@ -3280,7 +3292,7 @@ fn keep_stitch_raises(
 /// # Errors
 ///
 /// Those of [`stitch_and_orient`].
-pub(crate) fn stitch_and_orient_open(
+pub fn stitch_and_orient_open(
     k: &mut Kernel,
     b: &mut Brep,
     options: &StitchAndOrientOptions,
@@ -5145,22 +5157,28 @@ mod tests {
         assert!(b.vertices().is_empty());
     }
 
-    /// #13790: a typed failure that replaced the no-sector `Upstream` is the same
-    /// unedited failure.
+    /// #25048: the no-sector failure is told by its cause, at either end; a failure of
+    /// another cause is not one, even at `MakeEdgeInFace`'s operation with the same status.
     #[test]
-    fn no_vertex_sector_reads_the_status_of_a_typed_failure() {
+    fn no_vertex_sector_is_the_missing_sector_cause() {
         use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        let upstream = SolidError::null_pointer(NO_VERTEX_SECTOR_OP);
-        assert!(is_no_vertex_sector(&upstream));
-        for typed in replaced_upstream(NO_VERTEX_SECTOR_OP, 1006, None) {
-            assert!(is_no_vertex_sector(&typed), "{typed:?}");
+        for at_end in [false, true] {
+            let e = SolidError::topology(
+                NO_VERTEX_SECTOR_OP,
+                TopologyFailure::NoVertexSector { at_end },
+            );
+            assert!(is_no_vertex_sector(&e), "{e:?}");
         }
-        for other in replaced_upstream("topology::brep::p5::other", 1006, None)
+        for other in replaced_upstream(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER, None)
             .into_iter()
-            .chain(native_failures(NO_VERTEX_SECTOR_OP, 1006))
+            .chain(native_failures(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER))
         {
             assert!(!is_no_vertex_sector(&other), "{other:?}");
         }
+        assert!(!is_no_vertex_sector(&SolidError::topology(
+            NO_VERTEX_SECTOR_OP,
+            TopologyFailure::NoFaceGiven
+        )));
     }
 
     /// A wire edge whose curve is the UV line from `uv0` to `uv1` on `surface`, and the
@@ -5355,68 +5373,5 @@ mod tests {
             1e-3,
             f64::from_bits(1e-3_f64.to_bits() - 1)
         ));
-    }
-
-    /// WR-598 on a screw sweep's wall: a B-spline net that keeps its definition beside it
-    /// but evaluates the net (`SurfaceKind::BSpline`), so the net's iso curve is the curve
-    /// on the wall exactly and is taken whatever the definition's bound: refusing it would
-    /// change nothing in space.
-    #[test]
-    fn wr598_iso_curve_on_a_sweep_wall_is_the_net_s() {
-        let mut k = Kernel::default();
-        let profile: Vec<Curve> = [(4.1, 0.0), (5.0, 0.0), (5.0, 0.9), (4.1, 0.9)]
-            .iter()
-            .zip([(5.0, 0.0), (5.0, 0.9), (4.1, 0.9), (4.1, 0.0)].iter())
-            .map(|(&(ar, az), &(br, bz))| {
-                Curve::from(crate::curve::line::Line::from_points(
-                    Point3::new(ar, 0.0, az),
-                    Point3::new(br, 0.0, bz),
-                    3,
-                ))
-            })
-            .collect();
-        let body = crate::sweep::screw::screw_sweep(
-            &mut k,
-            &profile,
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(0.0, 0.0, 1.0),
-            1.0,
-            1.0,
-            1e-4,
-        )
-        .expect("screw sweep");
-        let wall = crate::topology::brep::p1::faces(&body, None)
-            .expect("faces")
-            .into_iter()
-            .find_map(|f| {
-                let s = crate::topology::face::p2::surface(&body, f).ok()??;
-                s.procedural_sweep().is_some().then(|| s.clone())
-            })
-            .expect("a wall that keeps its definition");
-        let bound = wall.procedural_definition().expect("definition").bound();
-        assert!(bound > 0.0, "{bound}");
-        let dom = wall.natural_uv_domain_with_nurb(&k).expect("domain");
-        let u = dom.u_interval().mid();
-        let (v0, v1) = (dom.v_interval().min(), dom.v_interval().max());
-        let mut b = Brep::new_with_infinite_region().expect("brep");
-        let (e, ivl) = curve_on_surface_edge(
-            &mut k,
-            &mut b,
-            wall,
-            Point3::new(u, v0, 0.0),
-            Point3::new(u, v1, 0.0),
-        );
-        let iso = exact_bspline_of_edge(&k, &b, e, ivl, bound / 2.0)
-            .expect("answers")
-            .expect("the net's iso curve");
-        let cos = edge_curve(&b, e).expect("curve");
-        let iso_ivl = iso.natural_interval();
-        for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let p = iso
-                .evaluate_point(&k, iso_ivl.evaluate(s))
-                .expect("iso point");
-            let q = cos.evaluate_point(&k, ivl.evaluate(s)).expect("edge point");
-            assert!(p.closer_than(1e-9, q), "s {s}: {p:?} {q:?}");
-        }
     }
 }
