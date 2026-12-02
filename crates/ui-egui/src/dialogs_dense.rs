@@ -595,6 +595,9 @@ fn advance_form_focus(d: &Dialog, ui: &mut egui::Ui, allow_focus: bool) {
 
 /// The dialog's form: its hints, inputs and value rows. True when Enter was pressed in a field.
 pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+    if let Kind::Part(part) = &mut d.kind {
+        crate::dialogs_parts::prepare_preview(ui.ctx(), app, part);
+    }
     let mut body =
         DesktopToolBody { ui: &mut *ui, names: app.preferences.origin_plane_names, allow_focus: app.issue_report.draft.is_none(), enter: false };
     if super::tool_body::describe(app, d, &mut body) {
@@ -732,7 +735,6 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::Material { index, editor } => crate::material_editor::rows(app, ui, index, editor),
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, ui, k, &mut d.inputs, &mut d.mode_drafts),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, ui, k, &mut d.inputs),
-        Kind::Part(k) => enter |= crate::dialogs_parts::rows(app, ui, k, &d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, ui, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, ui, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(ui, f),
@@ -1867,7 +1869,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(ui, k),
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, ui, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, ui, k),
-        Kind::CapturePosition(k) => enter |= crate::dialogs_capture::rows(app, ui, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, ui, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
             let drawn = labels.hovered_axis;

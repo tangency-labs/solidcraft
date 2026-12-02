@@ -57,12 +57,16 @@ impl Picks<'_> {
 /// Describe one supported command body in its entirety. Picks come first because they determine
 /// the draft fields for this pass. Each tool presents its fields in a single tree.
 pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    if !matches!(d.kind, Kind::Dome { .. } | Kind::Sheet(Sm::Flange { .. })) {
+    if !matches!(
+        d.kind,
+        Kind::Dome { .. } | Kind::Pipe { .. } | Kind::Scale { .. } | Kind::CapturePosition(_) | Kind::Part(_) | Kind::Sheet(Sm::Flange { .. })
+    ) {
         return false;
     }
     host.picks(Picks { dialog: d, session: &app.session });
     match &mut d.kind {
-        Kind::Dome { height, spherical, reverse } => host.fields(tool_definitions::dome_fields(height, spherical, reverse)),
+        Kind::CapturePosition(capture) => crate::dialogs_capture::fields(capture, host),
+        Kind::Part(part) => crate::dialogs_parts::fields(app, part, &d.inputs, host),
         Kind::Sheet(Sm::Flange { .. }) => {
             dialogs_sheet::discover_flange_corners(app, d);
             if let Kind::Sheet(sheet) = &mut d.kind {
@@ -72,7 +76,10 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
                 }
             }
         }
-        _ => return false,
+        _ => {
+            let Some(fields) = tool_definitions::fields(d) else { return false };
+            host.fields(fields);
+        }
     }
     true
 }

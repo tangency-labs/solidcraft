@@ -1710,16 +1710,22 @@ fn tool_panel_definitions_only_describe_fields() {
 fn complete_tool_bodies_are_independent_of_desktop_widgets() {
     let mut guard = ToolDefinitionGuard { controller: true, ..Default::default() };
     guard.visit_file(&syn::parse_file(include_str!("dialogs/tool_body.rs")).unwrap());
-    let sheet = syn::parse_file(include_str!("dialogs_sheet.rs")).unwrap();
-    let flange = sheet
-        .items
-        .iter()
-        .find_map(|item| match item {
-            syn::Item::Fn(f) if f.sig.ident == "flange_fields" => Some(f),
-            _ => None,
-        })
-        .expect("Flange field producer");
-    guard.visit_item_fn(flange);
+    for (source, producer) in [
+        (include_str!("dialogs_capture.rs"), "fields"),
+        (include_str!("dialogs_parts.rs"), "fields"),
+        (include_str!("dialogs_sheet.rs"), "flange_fields"),
+    ] {
+        let module = syn::parse_file(source).unwrap();
+        let fields = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Fn(f) if f.sig.ident == producer => Some(f),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {producer}"));
+        guard.visit_item_fn(fields);
+    }
     assert!(guard.violations.is_empty(), "complete bodies must present their fields through ToolBody: {:?}", guard.violations);
 
     guard.visit_file(&syn::parse_quote!(

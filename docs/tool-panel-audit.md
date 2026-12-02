@@ -58,7 +58,7 @@ Use the same text field with an optional placeholder or edit notification. Use t
 
 ### Complete tool bodies
 
-Dome and Flange use `dialogs::tool_body::describe`. A host visits the command’s geometry roles, then receives the complete field tree for the resulting draft. The desktop host uses the shared picker and form renderer. A headless host reads the same roles and binds values and intents without creating widgets. The shared tool shell supplies the title, edit name, validation feedback, and completion actions.
+Dome, Pipe, Scale, Flange, Capture Position, and Insert Part use `dialogs::tool_body::describe`. A host visits the command’s geometry roles, then receives the complete field tree for the resulting draft. The desktop host uses the shared picker and form renderer. A headless host reads the same roles and binds values and intents without creating widgets. The shared tool shell supplies the title, edit name, validation feedback, and completion actions.
 
 #### Example: Dome
 
@@ -74,7 +74,7 @@ pub(super) fn dome_fields<'a>(height: &'a mut String, spherical: &'a mut bool, r
 }
 ```
 
-Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise both bodies through the production command builder, including Flange reorder, segment removal, and corner swap.
+Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise the production command builder, including Flange reorder, segment removal, corner swap, and editing a captured joint independently of an occurrence move. Insert Part declares a model preview by resource ID. The desktop host resolves that ID to the shared object view with its grid and hover motion.
 
 
 ## Renderer cost

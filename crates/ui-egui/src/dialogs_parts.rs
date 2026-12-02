@@ -30,14 +30,20 @@ pub struct Family {
 /// The Modeled thread checkbox, for a family with a metric thread: ticked, the thread is cut
 /// into the body; unticked, it is cosmetic.
 pub(crate) fn thread_row(ui: &mut egui::Ui, f: &Family, modeled: &mut bool) {
+    render(ui, thread_fields(f, modeled));
+}
+
+fn thread_fields<'a>(f: &Family, modeled: &'a mut bool) -> Vec<Field<'a>> {
     if !f.threaded {
         *modeled = false;
-        return;
+        return vec![];
     }
-    render(ui, [Field::toggle("pt_modeled", "Modeled thread", modeled)]);
-    if *modeled {
-        render(ui, [Field::hint("parts_modeled", tr!("parts.thread.modeled_hint"))]);
+    let show_hint = *modeled;
+    let mut fields = vec![Field::toggle("pt_modeled", "Modeled thread", modeled)];
+    if show_hint {
+        fields.push(Field::hint("parts_modeled", tr!("parts.thread.modeled_hint")));
     }
+    fields
 }
 
 /// The library as `parts.library` gives it.
@@ -88,8 +94,6 @@ pub struct Pt {
     /// Index into the family's lengths (none: the default length).
     pub length: Option<usize>,
     pub name: String,
-    /// The (family, size, length) the picture shows (the texture is kept in egui's memory).
-    pub picture: Option<(usize, usize, Option<usize>)>,
     /// The library, read once.
     pub lib: Option<Vec<Family>>,
     /// Turned over where it sits (the command's `flip`): for a screw that a pick seats upside
@@ -105,7 +109,7 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     // that shows it (#8735), which did nothing before.
     matches!(id, "parts.fastener" | "parts.insert" | "parts.library").then(|| {
         (
-            Kind::Part(Pt { family: 0, size: 0, length: None, name: String::new(), picture: None, lib: None, flip: false, modeled: false }),
+            Kind::Part(Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false }),
             vec![SelInput::new("parts.holes", FACES | EDGES, true)],
         )
     })
@@ -118,11 +122,7 @@ fn library(app: &mut SolveApp) -> Vec<Family> {
 /// The insert command's parameters for the hole picks: one part seated in each.
 pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, String> {
     let f = lib.get(k.family).ok_or("the parts library is empty")?;
-    let (size, _) = f.sizes.get(k.size).ok_or("pick a size")?;
-    let mut p = json!({"family": f.id, "size": size});
-    if let Some(l) = k.length.and_then(|i| f.lengths.as_ref().and_then(|ls| ls.get(i))) {
-        p["length"] = json!(l);
-    }
+    let mut p = part_recipe(f, k.size, k.length).ok_or("pick a size")?;
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
     }
@@ -177,122 +177,128 @@ fn default_size(f: &Family) -> usize {
     f.sizes.iter().position(|(_, row)| row.get("default_size") == Some(&Value::Bool(true))).unwrap_or(0)
 }
 
-/// A picture of the part alone.
-fn picture(p: &Value) -> Option<crate::ui_kit::PreviewImage> {
-    let mut s = Session::default();
-    let mut q = p.clone();
-    if let Value::Object(m) = &mut q {
-        // The picture shows the part itself, head up, and its shape: a thread cut into it takes
-        // seconds and shows little at this size.
-        m.remove("flip");
-        m.remove("thread");
-        m.remove("at");
-        m.insert("point".into(), json!([0.0, 0.0, 0.0]));
-        m.insert("direction".into(), json!([0.0, 0.0, 1.0]));
-    }
-    s.execute("parts.insert", &q).ok()?;
-    crate::home::thumbnail(&s)
+fn selected_length(f: &Family, size: usize, selected: Option<usize>) -> Option<usize> {
+    f.lengths.as_ref().map(|ls| selected.filter(|i| *i < ls.len()).unwrap_or_else(|| default_length(f, size, ls)))
 }
 
-/// The dialog's rows.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInput]) -> bool {
-    let lib = match &k.lib {
-        Some(l) => l.clone(),
-        None => {
-            let l = library(app);
-            k.lib = Some(l.clone());
-            l
-        }
+/// The catalog selection shared by the insert command and its preview.
+fn part_recipe(f: &Family, size: usize, length: Option<usize>) -> Option<Value> {
+    let (size, _) = f.sizes.get(size)?;
+    let mut params = json!({"family": f.id, "size": size});
+    if let Some(mm) = length.and_then(|i| f.lengths.as_ref()?.get(i)) {
+        params["length"] = json!(mm);
+    }
+    Some(params)
+}
+
+fn preview_resource(params: &Value) -> String {
+    format!("parts.insert:{params}")
+}
+
+/// Keep just the current catalog picture in the desktop host across changes and dialog reopenings.
+pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut Pt) {
+    let lib = k.lib.get_or_insert_with(|| library(app));
+    let Some(f) = lib.get(k.family) else { return };
+    let Some(mut recipe) = part_recipe(f, k.size, selected_length(f, k.size, k.length)) else { return };
+    let resource = preview_resource(&recipe);
+    let slot = egui::Id::unique("sc_part_picture");
+    let previous = ctx.data(|d| d.get_temp::<String>(slot));
+    if previous.as_deref() == Some(resource.as_str()) {
+        return;
+    }
+    if let Some(previous) = previous {
+        crate::tool_form::register_model_preview(ctx, &previous, None);
+    }
+    // Show the catalog shape head up with a cosmetic thread, independent of placement.
+    recipe["point"] = json!([0.0, 0.0, 0.0]);
+    recipe["direction"] = json!([0.0, 0.0, 1.0]);
+    let mut session = Session::default();
+    let image = session.execute("parts.insert", &recipe).ok().and_then(|_| crate::home::thumbnail(&session));
+    crate::tool_form::register_model_preview(ctx, &resource, image);
+    ctx.data_mut(|d| d.insert_temp(slot, resource));
+}
+
+pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: &mut impl crate::dialogs::tool_body::ToolBody) {
+    let lib = k.lib.get_or_insert_with(|| library(app));
+    let Some(f) = lib.get(k.family) else {
+        host.fields(vec![Field::hint("parts_unavailable", solidcraft_ui_text::tr_label("the parts library is not available"))]);
+        return;
     };
-    if lib.is_empty() {
-        render(ui, [Field::hint("parts_unavailable", solidcraft_ui_text::tr_label("the parts library is not available"))]);
-        return false;
+    let current_system = SYSTEMS.iter().position(|s| s.0 == f.system).unwrap_or(0);
+    let mut system = current_system;
+    let shown: Vec<_> = lib.iter().enumerate().filter(|(_, family)| family.system == f.system).collect();
+    let names: Vec<_> =
+        shown.iter().map(|(_, f)| if f.standard.is_empty() { family_name(f) } else { format!("{} ({})", family_name(f), f.standard) }).collect();
+    let refs: Vec<_> = names.iter().map(String::as_str).collect();
+    let current_family = shown.iter().position(|(i, _)| *i == k.family).unwrap_or(0);
+    let mut family = current_family;
+    let sizes: Vec<_> = f.sizes.iter().map(|(size, _)| size.as_str()).collect();
+    let mut size = k.size;
+    let lengths: Vec<_> = f.lengths.iter().flatten().map(|mm| length_label(app, &f.id, *mm)).collect();
+    let length_names: Vec<_> = lengths.iter().map(String::as_str).collect();
+    let current_length = selected_length(f, k.size, k.length);
+    let mut length = current_length.unwrap_or(0);
+    let systems = SYSTEMS.map(|s| s.1);
+    let mut fields = vec![
+        Field::choice("pt_system", "Unit system", &mut system, &systems),
+        Field::choice("pt_family", "Type", &mut family, &refs),
+        Field::choice("pt_size", "Size", &mut size, &sizes),
+    ];
+    if current_length.is_some() {
+        fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
-    // The Unit system list picks metric or inch; Type lists that system's families. The system
-    // shown is the chosen family's, so a new system moves the choice to its first family.
-    let current = lib.get(k.family).map_or("metric", |f| f.system.as_str());
-    let mut system = SYSTEMS.iter().position(|s| s.0 == current).unwrap_or(0);
-    let was_system = system;
-    render(ui, [Field::choice("pt_system", "Unit system", &mut system, &SYSTEMS.map(|s| s.1))]);
-    let system_id = SYSTEMS.get(system).map_or("metric", |s| s.0);
-    if system != was_system
-        && let Some(first) = lib.iter().position(|f| f.system == system_id)
-    {
-        k.family = first;
-        k.size = lib.get(first).map_or(0, default_size);
-        k.length = None;
-    }
-    let shown: Vec<usize> = (0..lib.len()).filter(|i| lib.get(*i).is_some_and(|f| f.system == system_id)).collect();
-    let names: Vec<String> = shown
-        .iter()
-        .filter_map(|i| lib.get(*i))
-        .map(|f| if f.standard.is_empty() { family_name(f) } else { format!("{} ({})", family_name(f), f.standard) })
-        .collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut pick = shown.iter().position(|i| *i == k.family).unwrap_or(0);
-    let before = pick;
-    render(ui, [Field::choice("pt_family", "Type", &mut pick, &refs)]);
-    if pick != before
-        && let Some(i) = shown.get(pick)
-    {
-        k.family = *i;
-        k.size = lib.get(*i).map_or(0, default_size);
-        k.length = None;
-    }
-    let Some(f) = lib.get(k.family) else { return false };
-    let sizes: Vec<&str> = f.sizes.iter().map(|s| s.0.as_str()).collect();
-    let was_size = k.size;
-    render(ui, [Field::choice("pt_size", "Size", &mut k.size, &sizes)]);
-    // Each size has a default length of its own, so a new size resolves the Length list again.
-    if k.size != was_size {
-        k.length = None;
-    }
-    if let Some(ls) = &f.lengths {
-        let labels: Vec<String> = ls.iter().map(|l| length_label(app, &f.id, *l)).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let mut i = k.length.unwrap_or_else(|| default_length(f, k.size, ls));
-        render(ui, [Field::choice("pt_len", "Length", &mut i, &refs)]);
-        k.length = Some(i);
-    }
-    thread_row(ui, f, &mut k.modeled);
-    render(ui, [Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip")]);
-    render(ui, [Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name"))]);
-    // The part, and its table values.
-    let key = (k.family, k.size, k.length);
-    if k.picture != Some(key) {
-        let image = insert_params(&lib, k, &[]).ok().and_then(|p| picture(&p));
-        crate::tool_form::register_model_preview(ui.ctx(), "sc_part_picture", image);
-        k.picture = Some(key);
-    }
-    render(
-        ui,
-        [Field::accessory(
+    fields.extend(thread_fields(f, &mut k.modeled));
+    fields.push(Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip"));
+    fields.push(Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name")));
+    let resource = part_recipe(f, k.size, current_length).as_ref().map(preview_resource).unwrap_or_default();
+    fields.push(
+        Field::accessory(
             "parts_picture",
-            crate::tool_form::Accessory::ModelPreview { resource: "sc_part_picture", fallback: solidcraft_ui_text::tr_label("no picture") },
+            crate::tool_form::Accessory::ModelPreview { resource: &resource, fallback: solidcraft_ui_text::tr_label("no picture") },
         )
-        .target("dialog:part_picture")],
+        .target("dialog:part_picture"),
     );
-    if let Some((_, row)) = f.sizes.get(k.size)
-        && let Some(o) = row.as_object()
-    {
-        // `default_length` picks the Length list's opening value; it is not a dimension.
-        // `default_size` only picks where the Size list opens; `in_standard` is said in words below
-        // the table.
-        for (key, v) in o.iter().filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard")) {
+    let row = f.sizes.get(k.size).and_then(|(_, row)| row.as_object());
+    let dimensions: Vec<_> = row
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard"))
+        .map(|(key, value)| {
             let label = dimension_label(key).map_or_else(|| key.replace('_', " "), str::to_string);
-            let value = v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_else(|| v.to_string());
-            render(ui, [Field::value(key, &label, &value)]);
-        }
-    }
-    let mut hints = Vec::new();
-    if f.sizes.get(k.size).is_some_and(|(_, row)| row.get("in_standard") == Some(&Value::Bool(false))) {
-        hints.push(Field::hint("parts_not_in_standard", tr!("parts.size_not_in_standard")));
+            let value = value.as_f64().map(|mm| crate::prefs::show_mm(app, mm, 1)).unwrap_or_else(|| value.to_string());
+            (key, label, value)
+        })
+        .collect();
+    fields.extend(dimensions.iter().map(|(key, label, value)| Field::value(key, label, value)));
+    if row.is_some_and(|row| row.get("in_standard") == Some(&Value::Bool(false))) {
+        fields.push(Field::hint("parts_not_in_standard", tr!("parts.size_not_in_standard")));
     }
     if inputs.first().is_some_and(|i| i.items.is_empty()) {
-        hints.push(Field::hint("parts_placement", tr!("parts.placement_hint")));
+        fields.push(Field::hint("parts_placement", tr!("parts.placement_hint")));
     }
-    render(ui, hints);
-    false
+    host.fields(fields);
+
+    // Every menu applies to the family visible when the host received the tree.
+    let next_family = if system != current_system {
+        SYSTEMS.get(system).and_then(|s| lib.iter().position(|f| f.system == s.0))
+    } else if family != current_family {
+        shown.get(family).map(|(i, _)| *i)
+    } else {
+        None
+    };
+    if let Some(index) = next_family
+        && let Some(next) = lib.get(index)
+    {
+        k.family = index;
+        k.size = default_size(next);
+        k.length = selected_length(next, k.size, None);
+        k.modeled &= next.threaded;
+    } else if size != k.size && size < f.sizes.len() {
+        k.size = size;
+        k.length = selected_length(f, size, None);
+    } else {
+        k.length = selected_length(f, k.size, Some(length));
+    }
 }
 
 /// The commands OK runs.
@@ -340,6 +346,66 @@ mod tests {
                        {"size": "M6", "head_diameter": 10, "default_length": 20}], "lengths": [10, 16, 20]},
             {"family": "bearing", "name": "Deep Groove Ball Bearing", "standard": "", "sizes": [{"size": "608", "bore": 8}], "lengths": null},
         ]}))
+    }
+
+    #[test]
+    fn headless_insert_part_exposes_the_selected_models_recipe() {
+        use crate::dialogs::tool_body::{Picks, ToolBody, describe};
+        use crate::tool_form::{Accessory, Element};
+
+        #[derive(Default)]
+        struct Host {
+            next_size: Option<usize>,
+            recipes: Vec<Value>,
+        }
+
+        impl ToolBody for Host {
+            fn picks(&mut self, picks: Picks<'_>) {
+                let [holes] = picks.inputs() else { panic!("expected hole locations") };
+                assert!(holes.multi);
+                assert_eq!(holes.accept, EDGES | FACES);
+            }
+
+            fn fields(&mut self, fields: Vec<Field<'_>>) {
+                for field in fields {
+                    match (field.id, field.element) {
+                        ("pt_size", Element::Choice { selected, .. }) => {
+                            if let Some(size) = self.next_size.take() {
+                                *selected = size;
+                            }
+                        }
+                        ("parts_picture", Element::Accessory(Accessory::ModelPreview { resource, .. })) => {
+                            self.recipes.push(serde_json::from_str(resource.strip_prefix("parts.insert:").unwrap()).unwrap());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.start("parts.insert");
+        let mut dialog = app.dialog.take().unwrap();
+        let Kind::Part(part) = &mut dialog.kind else { panic!("expected Insert Part") };
+        part.lib = Some(lib());
+        part.name = "Mounting screw".into();
+        part.flip = true;
+        let mut host = Host { next_size: Some(1), ..Default::default() };
+        assert!(describe(&mut app, &mut dialog, &mut host));
+        let Kind::Part(part) = &dialog.kind else { panic!("expected Insert Part") };
+        let args = &commands(&app, part, &dialog.inputs).unwrap()[0].1;
+        assert_eq!(
+            (&args["size"], &args["length"], &args["name"], &args["flip"]),
+            (&json!("M6"), &json!(20.), &json!("Mounting screw"), &json!(true))
+        );
+        assert!(describe(&mut app, &mut dialog, &mut host));
+        assert_eq!(
+            host.recipes,
+            [
+                json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16.}),
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.}),
+            ]
+        );
     }
 
     #[test]
@@ -413,6 +479,9 @@ mod tests {
                 .unwrap();
             }
         }
+        if let Some(path) = std::env::var_os("SOLIDCRAFT_REVIEW_INSERT_PART") {
+            crate::test_support::capture_tool_panel(&mut app, path);
+        }
     }
 
     #[test]
@@ -477,7 +546,7 @@ mod tests {
     #[test]
     fn insert_params_for_picks() {
         let l = lib();
-        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), picture: None, lib: None, flip: false, modeled: false };
+        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0]}));
@@ -485,7 +554,7 @@ mod tests {
         let p = insert_params(&l, &k, &[hole, rim]).unwrap();
         assert_eq!(p["at"], json!([[5.0, 0.0, 10.0], [25.0, 0.0, 10.0]]));
         assert!(p.get("point").is_none());
-        let k = Pt { family: 1, size: 0, length: None, name: "Front bearing".into(), picture: None, lib: None, flip: false, modeled: false };
+        let k = Pt { family: 1, size: 0, length: None, name: "Front bearing".into(), lib: None, flip: false, modeled: false };
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
         assert_eq!(p["name"], "Front bearing");
@@ -499,7 +568,7 @@ mod tests {
     fn flip_turns_the_part_over_where_it_sits() {
         let l = lib();
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
-        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), picture: None, lib: None, flip: true, modeled: false };
+        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
         let p = insert_params(&l, &k, &[]).unwrap();
@@ -547,7 +616,7 @@ mod tests {
         // A washer has no thread: no checkbox, and nothing sent.
         let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
         let washer = l.iter().position(|f| f.id == "washer").unwrap();
-        let k = Pt { family: washer, size: 0, length: None, name: String::new(), picture: None, lib: None, flip: false, modeled: true };
+        let k = Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }
 

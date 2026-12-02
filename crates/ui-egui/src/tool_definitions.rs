@@ -1,24 +1,22 @@
 //! Feature-specific field declarations. Draft bindings are disjoint, including across mode changes.
 use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
-
-pub(super) fn dome_fields<'a>(height: &'a mut String, spherical: &'a mut bool, reverse: &'a mut bool) -> Vec<Field<'a>> {
-    vec![
-        Field::positive("height", "Height", height, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length),
-        Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-        Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
-    ]
-}
+use solidcraft_panel_layout::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
+        Kind::Dome { height, spherical, reverse } => vec![
+            Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
+            Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
+            Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+        ],
         Kind::Pipe { diameter, wall, hollow, operation } => {
             let tube = *hollow == 1;
             vec![
-                Field::expr("diameter", "Diameter", diameter, ""),
+                Field::expr("diameter", "Diameter", diameter, "").with_quantity(Quantity::Length),
                 Field::choice("pipe_type", "Type", hollow, &super::PIPE_TYPES),
-                Field::expr("wall", "Wall", wall, "").enabled(tube),
+                Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
                 Field::choice("pp_op", "Operation", operation, &super::OP_LABELS),
             ]
         }
@@ -27,12 +25,12 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             let mut fields = vec![Field::binary("scale_type", "Type", per_axis, ["scale.uniform", "scale.per_axis"])];
             if separate {
                 fields.extend([
-                    Field::positive("x", "X", factor_x, ""),
-                    Field::positive("y", "Y", factor_y, ""),
-                    Field::positive("z", "Z", factor_z, ""),
+                    Field::positive("x", "X", factor_x, "").with_quantity(Quantity::Unitless),
+                    Field::positive("y", "Y", factor_y, "").with_quantity(Quantity::Unitless),
+                    Field::positive("z", "Z", factor_z, "").with_quantity(Quantity::Unitless),
                 ]);
             } else {
-                fields.push(Field::positive("uniform", "Scale factor", factor, ""));
+                fields.push(Field::positive("uniform", "Scale factor", factor, "").with_quantity(Quantity::Unitless));
             }
             fields
         }
@@ -168,7 +166,6 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
         | Kind::FramePlate { .. }
-        | Kind::Dome { .. }
         | Kind::CapturePosition { .. }
         | Kind::Appearance { .. }
         | Kind::Motion { .. }

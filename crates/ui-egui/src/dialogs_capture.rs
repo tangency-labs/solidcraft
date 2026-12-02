@@ -1,5 +1,6 @@
 //! Edit dialog for captured occurrence positions and joints (`FeatureKind::CapturePosition`).
-use crate::tool_form::{Field, render};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
@@ -7,6 +8,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::{CapturedJoint, CapturedOccurrenceMove, Document, Mat, MoveSpace, expr::Kind as ValueKind, joints::JointKind};
+use solidcraft_panel_layout::form::Quantity;
 use solidcraft_ui_text::tr_by_id;
 use std::collections::BTreeMap;
 
@@ -178,12 +180,15 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
     Some((Kind::CapturePosition(CapturePosition { moves: move_drafts, joints: joint_drafts }), Vec::new(), Map::new()))
 }
 
-/// Render the `CapturePosition` dialog form rows using `ui_kit`.
-pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool {
-    let mut enter = false;
+/// Submit occurrence moves and joint degrees of freedom together, including collapsed cards.
+pub(crate) fn fields(c: &mut CapturePosition, body: &mut impl ToolBody) {
+    let axes: Vec<_> = c.moves.iter().map(|m| m.rotate_axis.map(|[x, y, z]| format!("{x:.4}, {y:.4}, {z:.4}"))).collect();
+    let titles: Vec<_> = c.joints.iter().map(|j| crate::dialogs_assembly::joint_choice(&j.name, j.kind)).collect();
+    let ids: Vec<_> = (0..c.joints.iter().map(|j| j.dofs.len()).max().unwrap_or_default()).map(|i| format!("dof:{i}")).collect();
+    let mut cards = Vec::with_capacity(c.moves.len() + usize::from(!c.joints.is_empty()));
     let has_move_angle = c.moves.iter().any(|m| m.angle.is_some() && m.rotation.is_none());
-    for (index, m) in c.moves.iter_mut().enumerate() {
-        let rotate_axis;
+    let only_joints = c.moves.is_empty();
+    for (index, (m, axis)) in c.moves.iter_mut().zip(&axes).enumerate() {
         let mut fields = vec![
             Field::choice(
                 "capture_move_space",
@@ -191,15 +196,15 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool
                 &mut m.space,
                 &["ui.capture_position.local", "ui.capture_position.world"],
             ),
-            Field::expr("m_x", tr!("ui.x_distance"), &mut m.x, ""),
-            Field::expr("m_y", tr!("ui.y_distance"), &mut m.y, ""),
-            Field::expr("m_z", tr_by_id("Z Distance"), &mut m.z, ""),
+            Field::expr("m_x", tr!("ui.x_distance"), &mut m.x, "").with_quantity(Quantity::Length),
+            Field::expr("m_y", tr!("ui.y_distance"), &mut m.y, "").with_quantity(Quantity::Length),
+            Field::expr("m_z", tr_by_id("Z Distance"), &mut m.z, "").with_quantity(Quantity::Length),
         ];
         if m.rotation.is_some() {
             fields.push(Field::hint("capture_rot", tr!("ui.capture_position.rotation_preserved")));
         } else {
             if let Some(angle) = &mut m.angle {
-                fields.push(Field::expr("angle", tr!("ui.angle"), angle, ""));
+                fields.push(Field::expr("angle", tr!("ui.angle"), angle, "").with_quantity(Quantity::Angle));
             }
             if m.has_origin {
                 fields.push(Field::section(
@@ -207,22 +212,21 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool
                     tr!("ui.origin"),
                     false,
                     vec![
-                        Field::expr("m_ox", tr!("ui.capture_position.origin_x"), &mut m.ox, ""),
-                        Field::expr("m_oy", tr!("ui.capture_position.origin_y"), &mut m.oy, ""),
-                        Field::expr("m_oz", tr!("ui.capture_position.origin_z"), &mut m.oz, ""),
+                        Field::expr("m_ox", tr!("ui.capture_position.origin_x"), &mut m.ox, "").with_quantity(Quantity::Length),
+                        Field::expr("m_oy", tr!("ui.capture_position.origin_y"), &mut m.oy, "").with_quantity(Quantity::Length),
+                        Field::expr("m_oz", tr!("ui.capture_position.origin_z"), &mut m.oz, "").with_quantity(Quantity::Length),
                     ],
                 ));
             }
-            if let Some([ax, ay, az]) = m.rotate_axis {
-                rotate_axis = format!("{ax:.4}, {ay:.4}, {az:.4}");
-                fields.push(Field::value("axis", tr!("ui.axis"), &rotate_axis));
+            if let Some(axis) = axis {
+                fields.push(Field::value("axis", tr!("ui.axis"), axis));
             }
         }
-        enter |= render(ui, [Field::reference_card(&m.card, &m.label, "component", index == 0, fields)]);
+        cards.push(Field::reference_card(&m.card, &m.label, "component", index == 0, fields));
     }
-    if !c.joints.is_empty() && crate::tool_form::expanded(ui, "capture_joints", tr!("ui.joints"), c.moves.is_empty()) {
-        for (index, j) in c.joints.iter_mut().enumerate() {
-            let ids: Vec<_> = (0..j.dofs.len()).map(|i| format!("dof:{i}")).collect();
+    if !c.joints.is_empty() {
+        let mut joints = Vec::with_capacity(c.joints.len());
+        for (index, (j, title)) in c.joints.iter_mut().zip(&titles).enumerate() {
             let fields = j
                 .dofs
                 .iter_mut()
@@ -230,15 +234,16 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool
                 .enumerate()
                 .map(|(i, (value, id))| {
                     let key = j.dof_labels.get(i).copied().unwrap_or("Value");
-                    let field = Field::expr(id, tr_by_id(key), value, "");
+                    let dimension = if j.is_angle.get(i) == Some(&true) { Quantity::Angle } else { Quantity::Length };
+                    let field = Field::expr(id, tr_by_id(key), value, "").with_quantity(dimension);
                     if has_move_angle && key == "ui.angle" { field.target("dialog:joint:Angle") } else { field }
                 })
                 .collect();
-            let title = crate::dialogs_assembly::joint_choice(&j.name, j.kind);
-            enter |= render(ui, [Field::reference_card(&j.card, &title, "joint", index == 0, fields)]);
+            joints.push(Field::reference_card(&j.card, title, "joint", index == 0, fields));
         }
+        cards.push(Field::section("capture_joints", tr!("ui.joints"), only_joints, joints));
     }
-    enter
+    body.fields(cards);
 }
 
 /// Build the `component.capture_position` command parameters (wrapped in `timeline.redefine` by
@@ -634,8 +639,7 @@ mod tests {
         assert_eq!(c.moves[1].label, "Bracket:1 #2");
     }
 
-    #[test]
-    fn inline_param_definition_in_capture_move_creates_param_while_joint_dof_refuses() {
+    fn mixed_capture() -> (Harness, u64) {
         let (mut h, o1, o2) = two_part_harness();
         h.app.run("occurrence.ground", json!({"occurrence": o1, "grounded": true})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": o2, "translate": [20, 0, 0]})).unwrap();
@@ -659,6 +663,62 @@ mod tests {
         h.app.run("joint.drive", json!({"joint": "Hinge", "value": 45.0})).unwrap();
         let cp_id = h.app.run("component.capture_position", json!({})).unwrap()["feature"].as_u64().unwrap();
 
+        (h, cp_id)
+    }
+
+    #[test]
+    fn complete_body_edits_only_the_chosen_reference_in_a_mixed_capture() {
+        use crate::dialogs::tool_body::{Picks, describe};
+        use solidcraft_panel_layout::form::Element;
+
+        struct EditJoint {
+            visits: usize,
+        }
+        impl ToolBody for EditJoint {
+            fn picks(&mut self, picks: Picks<'_>) {
+                assert!(picks.inputs().is_empty());
+            }
+            fn fields(&mut self, mut fields: Vec<Field<'_>>) {
+                self.visits += 1;
+                solidcraft_panel_layout::form::validate(&fields).unwrap();
+                let [movement, joints] = fields.as_mut_slice() else { panic!("expected move and joints") };
+                assert!(movement.id.starts_with("occurrence:"));
+                let x = movement.children().iter().find(|f| f.id == "m_x").unwrap();
+                assert!(matches!(x.element, Element::Expression { quantity: Some(Quantity::Length), .. }));
+                assert_eq!(joints.id, "capture_joints");
+                let Element::Section { expanded: false, children, .. } = &mut joints.element else { panic!("expected folded joint section") };
+                let [joint] = children.as_mut_slice() else { panic!("expected one joint") };
+                assert!(joint.id.starts_with("joint:"));
+                let Element::ReferenceCard { children, .. } = &mut joint.element else { panic!("expected reference card") };
+                let [dof] = children.as_mut_slice() else { panic!("expected one DOF") };
+                assert_eq!(dof.id, "dof:0");
+                let Element::Expression { value, quantity: Some(Quantity::Angle), .. } = &mut dof.element else { panic!("expected angle") };
+                **value = "60 deg".into();
+            }
+        }
+        let (mut h, feature) = mixed_capture();
+        let mut dialog = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+        let params = |dialog: &crate::dialogs::Dialog, app: &SolveApp| {
+            let Kind::CapturePosition(c) = &dialog.kind else { panic!("expected Capture Position") };
+            commands(app, c).unwrap().remove(0).1
+        };
+        let before = params(&dialog, &h.app);
+        let mut edit = EditJoint { visits: 0 };
+        assert!(describe(&mut h.app, &mut dialog, &mut edit));
+        assert_eq!(edit.visits, 1);
+        let after = params(&dialog, &h.app);
+        assert_eq!(after["moves"], before["moves"]);
+        assert_eq!(after["joints"][0]["exprs"][0], "60 deg");
+        if let Some(path) = std::env::var_os("SOLIDCRAFT_REVIEW_CAPTURE_POSITION") {
+            h.app.home.open = false;
+            h.app.dialog = Some(dialog);
+            crate::test_support::capture_tool_panel(&mut h.app, path);
+        }
+    }
+
+    #[test]
+    fn inline_param_definition_in_capture_move_creates_param_while_joint_dof_refuses() {
+        let (mut h, cp_id) = mixed_capture();
         // 1. Move expression field supports inline definition via timeline.redefine -> Document::define_inline.
         let mut d = crate::dialogs::for_feature(&h.app, cp_id, None).unwrap();
         if let Kind::CapturePosition(c) = &mut d.kind {
