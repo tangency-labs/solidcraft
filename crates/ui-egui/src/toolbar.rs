@@ -717,8 +717,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         item.tip = tip.map(str::to_string);
         item
     };
-    // Insert, Save and Export act on the design, which Home hides.
+    // Home hides the document. Actions that need it are disabled there.
     let shown = design_shown(app);
+    let drawing = crate::drawing_workspace::active(app);
+    let open_drawing = drawing && app.session.open_drawing.is_some();
     // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
     let (new_key, open_key, save_key) =
         (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
@@ -817,7 +819,11 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     if !plugin_exports.is_empty() {
         exports.push(sub("file.menu.additional_formats", tr!(app, "file_menu.additional_formats"), "export", plugin_exports));
     }
-    rows.push(sub("file.menu.export", tr!(app, "file_menu.export"), "export", exports));
+    if drawing {
+        rows.push(row("drawing.export", tr!(app, "ui.drawing_export.export"), &key("drawing.export"), "export", shown && open_drawing));
+    } else {
+        rows.push(sub("file.menu.export", tr!(app, "file_menu.export"), "export", exports));
+    }
     rows.push(row(
         "file.send_to_slicer",
         tr!(app, "cmd.file_send_to_slicer"),
@@ -826,7 +832,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         shown && crate::dialogs_save_mesh::available(app),
     ));
     // Print stays directly accessible when a drawing is open.
-    if crate::drawing_workspace::active(app) && app.session.open_drawing.is_some() {
+    if open_drawing {
         rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "export", true));
     }
     rows.push(Item::sep());
@@ -930,7 +936,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
         "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
         "document.metadata" => FileAction::Command("document.metadata").run(app),
-        "drawing.print" => app.start(id),
+        "drawing.export" | "drawing.print" => app.start(id),
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),

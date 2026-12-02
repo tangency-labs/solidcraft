@@ -176,6 +176,48 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn file_and_start_page_export_the_open_drawing() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+
+        for (from_start, format, extension) in [(false, 0, "pdf"), (true, 1, "svg")] {
+            if from_start {
+                h.app.home.show(0);
+            } else {
+                h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+            }
+            h.frames(3);
+            let handle = if from_start { "home:export" } else { "menu:Export…" };
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            assert!(!h.app.home.open);
+            assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Export));
+            h.app.drawing_workspace.export = Some(ExportForm { format, ..Default::default() });
+            h.frames(2);
+            let path = h.dir.join(format!("sheet.{extension}"));
+            let chosen = path.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+                assert!(name.ends_with(extension), "{name}");
+                assert_eq!(extensions, &[extension]);
+                Box::pin(std::future::ready(Some(chosen.clone())))
+            }));
+            h.step(&json!({"click":{"handle":"drawing:export:go"}})).unwrap();
+            wait_for_export(&mut h);
+            let bytes = std::fs::read(path).unwrap();
+            if from_start {
+                assert!(String::from_utf8_lossy(&bytes).contains("<svg"));
+            } else {
+                assert!(bytes.starts_with(b"%PDF-"));
+            }
+        }
+    }
+
     /// Drawing Review › Output › Export opens its panel; PDF is the first format, and with All
     /// sheets the file is one PDF page per sheet. The file name offered is the drawing's.
     #[test]

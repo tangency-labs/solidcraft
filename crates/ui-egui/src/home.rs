@@ -755,6 +755,7 @@ enum FileAction {
     Save,
     SaveAs,
     Export(&'static str),
+    DrawingExport,
     Mesh,
     ViewDxf,
     Properties,
@@ -906,6 +907,11 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     } else {
         format!("{} ({})", app.tr_label("Recover"), app.recoverable.len()).into()
     };
+    let (export_section, export_enabled, export_action) = if crate::drawing_workspace::active(app) {
+        (None, app.session.open_drawing.is_some(), FileAction::DrawingExport)
+    } else {
+        (Some(Section::Export), design, FileAction::Section(Section::Export))
+    };
     let nav: [(&str, start_page::Label<'_>, String, Option<Section>, bool, FileAction); 12] = [
         ("home:start", app.tr_label("Start").into(), String::new(), Some(Section::Start), true, FileAction::Section(Section::Start)),
         ("home:new", app.tr_label("New").into(), format!("{primary}N"), None, true, FileAction::New("preferred")),
@@ -913,7 +919,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
         ("home:recover", recover, String::new(), Some(Section::Recovery), true, FileAction::Section(Section::Recovery)),
         ("home:save", tr!(app, "ui.save").into(), format!("{primary}S"), None, design, FileAction::Save),
         ("home:save_as", tr!(app, "ui.save_as").into(), format!("{primary}{shift}S"), None, design, FileAction::SaveAs),
-        ("home:export", tr!(app, "home.export").into(), String::new(), Some(Section::Export), design, FileAction::Section(Section::Export)),
+        ("home:export", tr!(app, "home.export").into(), String::new(), export_section, export_enabled, export_action),
         ("home:properties", tr!(app, "home.properties").into(), String::new(), None, design, FileAction::Properties),
         ("home:settings", tr!(app, "home.settings").into(), format!("{primary},"), None, true, FileAction::Settings),
         ("home:shortcuts", tr!(app, "home.shortcuts").into(), String::new(), None, true, FileAction::Shortcuts),
@@ -1227,6 +1233,10 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::Export(ext) => {
             app.home.open = false;
             crate::toolbar::export(app, ext);
+        }
+        FileAction::DrawingExport => {
+            app.home.open = false;
+            app.start("drawing.export");
         }
         FileAction::Mesh => {
             app.home.open = false;
