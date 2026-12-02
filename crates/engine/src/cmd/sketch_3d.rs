@@ -191,6 +191,29 @@ fn in_sketch_3d(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
+/// `sketch.break` on a drawn 3D line or arc (#23110): each place in `at`, on the sketch plane,
+/// picks the point of the curve that lies over it (the nearest, seen along the plane's normal),
+/// and [`solidcraft_sketch::Sketch::break_drawn_wire_over`] splits the curve there. The pieces are
+/// joined end to end, as curves drawn that way are. Returns the pieces' ids in order.
+pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at: &[Vec2]) -> Result<(Vec<String>, Value)> {
+    let id = sketch_store::target(s, p, cmd)?;
+    let world = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
+    let inverse = inverse_owner_frame(s, p, cmd)?;
+    let component = solidcraft_kernel::api::record::Plane {
+        origin: solidcraft_doc::apply_point(&inverse, world.origin),
+        x: solidcraft_doc::apply_vector(&inverse, world.x),
+        y: solidcraft_doc::apply_vector(&inverse, world.y),
+    };
+    edit(s, p, cmd, false, |sk, doc| {
+        off_traces(doc, id, std::iter::once(wire), cmd)?;
+        let w = sk.wire_index(wire).and_then(|i| sk.wires.get(i)).ok_or_else(|| bad(cmd, format!("unknown curve `{wire}`")))?;
+        let plane = if w.space == WireSpace::Component { component } else { world };
+        let pieces = sk.break_drawn_wire_over(wire, &plane, at).map_err(|e| bad(cmd, e.to_string()))?;
+        join_in(sk, doc, id, &pieces)?;
+        Ok(pieces)
+    })
+}
+
 /// World command inputs belong to the target sketch's owner, which may differ from the
 /// active component when a script supplies an explicit sketch.
 fn inverse_owner_frame(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Mat> {
