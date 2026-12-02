@@ -366,6 +366,7 @@ mod native {
             let (original, contents) = if let Some((bytes, doc)) = docs.get(&from) {
                 let mut doc = doc.clone();
                 located(&mut doc, Some(&whole(&from)));
+                renamed(&mut doc, &from, &to);
                 for link in doc.links.values_mut() {
                     if let Some(pairs) = digests.get(&absolute(Path::new(&link.path)))
                         && let Some((_, after)) = pairs.iter().find(|(before, _)| link.file_sha256.as_deref() == Some(before.as_str()))
@@ -377,8 +378,21 @@ mod native {
                 map_paths(&mut doc, |path| dest.get(&absolute(Path::new(path))).map(|to| whole(to)).unwrap_or_else(|| path.to_string()));
                 let at = whole(&to);
                 filed(&mut doc, Some(&at), &at);
-                let contents =
-                    if extension(&at) == "json" { solidcraft_io::write_design(&doc)? } else { solidcraft_io::write_design_container(&doc)? };
+                // The copy draws the same model: its picture and display mesh come along, keyed to
+                // the copy, so a file browser and the Home page show it before it is opened.
+                let contents = if extension(&at) == "json" {
+                    solidcraft_io::write_design(&doc)?
+                } else {
+                    let preview = solidcraft_io::read_design_preview(bytes);
+                    let thumbnail = solidcraft_io::read_design_thumbnail(bytes);
+                    solidcraft_io::write_design_container_with_thumbnail(
+                        &doc,
+                        solidcraft_io::DesignCompression::Fast,
+                        preview.as_ref(),
+                        None,
+                        thumbnail.as_deref(),
+                    )?
+                };
                 (bytes.clone(), contents)
             } else {
                 let bytes = solidcraft_io::vfs::read_design_path(&whole(&from), None, solidcraft_io::limits::max_step_bytes())
@@ -413,6 +427,26 @@ mod native {
         let copied = writes.iter().map(|w| CopyLinksCopied { from: whole(&w.from), to: whole(&w.to) }).collect();
         let reply = CopyLinksResult { design: dest.get(&top).map(|t| whole(t)).unwrap_or_default(), copied, kept, param_warnings: Vec::new() };
         serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    }
+
+    /// A copy named after its file takes the new file's name, as Save As does: a design with no
+    /// name, or the name of the file it is copied from. Its drawings named as the design was, or
+    /// never named, follow it, so a title block reading either names the copy. A name the user
+    /// chose is kept.
+    fn renamed(doc: &mut Document, from: &Path, to: &Path) {
+        let stem = |p: &Path| p.file_stem().map(|x| x.to_string_lossy().trim().to_string()).filter(|x| !x.is_empty());
+        let (Some(old), Some(new)) = (stem(from), stem(to)) else { return };
+        let was = doc.name.trim().to_string();
+        if !(was.is_empty() || was == "Untitled" || was == old) || was == new {
+            return;
+        }
+        for drawing in &mut doc.drawings {
+            let name = drawing.name.trim();
+            if name == was || name == old || name == "Untitled" {
+                std::sync::Arc::make_mut(drawing).name = new.clone();
+            }
+        }
+        doc.name = new;
     }
 
     /// `from` into `order` after every copied file its design names; a loop of designs naming each

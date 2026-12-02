@@ -1386,6 +1386,20 @@ fn views_to_remember(app: &SolveApp, i: usize) -> Option<(String, Value)> {
     Some((path.to_owned(), views.to_json()))
 }
 
+/// A copy of the design saved at `from`, saved at `to` (Copy Design with Links), opens with the
+/// views it has: those of its open tab, else those remembered for it. The copy keeps the ids its
+/// drawings and sheets had, so its Sheet tabs come back too.
+pub(crate) fn remember_views_of_copy(app: &mut SolveApp, from: &str, to: &str) {
+    if !app.preferences.design_reopen_views {
+        return;
+    }
+    let open = (0..app.docs.count()).find_map(|i| views_to_remember(app, i).filter(|(path, _)| path == from).map(|(_, views)| views));
+    let Some(views) = open.or_else(|| app.docs.view_memory.recall(from)) else { return };
+    if let Err(e) = app.docs.view_memory.remember(to, views) {
+        log::warn!("could not remember the views of {to}: {e}");
+    }
+}
+
 /// Remember the views of design tab `i` where the app keeps them ([`Documents::view_memory`]).
 pub(crate) fn remember_views(app: &mut SolveApp, i: usize) {
     let Some((path, views)) = views_to_remember(app, i) else { return };

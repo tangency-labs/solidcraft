@@ -302,3 +302,41 @@ fn a_drawing_of_a_design_another_drawing_brings_in_is_found_in_any_order() {
     assert_eq!(kind(&extra).as_deref(), Some("design"), "{listed}");
     assert_eq!(kind(&detail).as_deref(), Some("drawing"), "{listed}");
 }
+
+/// A copy named after its file takes the new file's name, and so does its drawing named as it was,
+/// so the title block names the copy; a name the user gave the design is kept.
+#[test]
+fn a_copy_named_after_its_file_takes_the_new_name_with_its_drawing() {
+    let f = Folder::new("rename");
+    let (src, out) = (f.dir("src"), f.dir("out"));
+    let named = |name: Option<&str>, file: &str| {
+        let path = src.join(file);
+        let mut s = Session::default();
+        if let Some(name) = name {
+            run(&mut s, "file.new", json!({"name": name}));
+        }
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
+        run(&mut s, "drawing.create", json!({}));
+        run(&mut s, "file.save", json!({"path": path}));
+        path
+    };
+    let copy = |from: &Path, name: &str| {
+        run(&mut Session::default(), "file.copy_with_links", json!({"path": from, "folder": out, "copy": [{"path": from, "name": name}]}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": out.join(name)}));
+        let drawings: Vec<String> = s.doc.drawings.iter().map(|d| d.name.clone()).collect();
+        (s.doc.name.clone(), drawings)
+    };
+    let borrowed = named(None, "1771-10-0001.sc");
+    // The window saves a picture with the design; the copy carries it, keyed to the copy.
+    let mut picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    picture.extend(512u32.to_be_bytes().into_iter().chain(384u32.to_be_bytes()).chain([0; 16]));
+    let doc = solidcraft_io::read_design(&std::fs::read(&borrowed).unwrap()).unwrap();
+    let pictured =
+        solidcraft_io::write_design_container_with_thumbnail(&doc, solidcraft_io::DesignCompression::Fast, None, None, Some(&picture)).unwrap();
+    std::fs::write(&borrowed, pictured).unwrap();
+    assert_eq!(copy(&borrowed, "1771-10-0002.sc"), ("1771-10-0002".to_string(), vec!["1771-10-0002".to_string()]));
+    assert_eq!(solidcraft_io::read_design_thumbnail_file(&text(&out.join("1771-10-0002.sc"))), Some(picture));
+    let own = named(Some("Stair stringer"), "stringer.sc");
+    assert_eq!(copy(&own, "stringer-2.sc"), ("Stair stringer".to_string(), vec!["Stair stringer".to_string()]));
+}

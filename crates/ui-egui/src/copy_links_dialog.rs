@@ -174,6 +174,13 @@ fn copied(app: &mut SolveApp, reply: Result<Value, String>) {
             let count = made.get("copied").and_then(Value::as_array).map_or(0, Vec::len).to_string();
             let design = made.get("design").and_then(Value::as_str).unwrap_or_default();
             let folder = if folder.is_empty() { folder_of(design) } else { folder };
+            // Each copied design opens with the views its original has, its drawing's sheets too.
+            for pair in made.get("copied").and_then(Value::as_array).into_iter().flatten() {
+                let (Some(from), Some(to)) = (pair.get("from").and_then(Value::as_str), pair.get("to").and_then(Value::as_str)) else { continue };
+                if solidcraft_engine::io::is_design_path(to) {
+                    crate::documents::remember_views_of_copy(app, from, to);
+                }
+            }
             app.set_status(solidcraft_ui_text::format("copy_links.done", &[("count", &count), ("folder", &folder)]), false);
             app.copy_links = None;
         }
@@ -420,6 +427,37 @@ mod tests {
         );
         w.find.clear();
         assert_eq!(w.replace_all(), 0, "nothing to find changes nothing");
+    }
+
+    /// A copied design opens with its original's views, so the Sheet tab of the drawing it holds
+    /// comes back with it; a copied file that isn't a design takes none.
+    #[test]
+    fn a_copied_design_keeps_the_sheet_tab_of_its_original() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.design_reopen_views = true;
+        let memory = h.dir.join("view-memory");
+        h.app.docs.view_memory = crate::view_memory::Store::Folder(memory.clone());
+        h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 5})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap();
+        let subject = crate::sheet_views::subject(drawing.id, drawing.sheets[0].id);
+        h.app.run("drawing.close", json!({})).unwrap();
+        let (from, to) = (h.dir.join("1771-10-0001.sc"), h.dir.join("1771-10-0002.sc"));
+        h.app.run("file.save", json!({"path": from})).unwrap();
+        h.app.run("tab.view.open", json!({"kind": "sheet", "subject": subject})).unwrap();
+        let (from, to) = (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
+        let step = h.dir.join("bracket.step").to_string_lossy().into_owned();
+        copied(
+            &mut h.app,
+            Ok(json!({"design": to, "copied": [{"from": from, "to": to}, {"from": step, "to": step.replace("bracket", "bracket-2")}]})),
+        );
+        crate::view_memory::wait_for_pending().unwrap();
+        let views = solidcraft_views::ViewSet::from_json(&crate::view_memory::recall(&memory, &to).unwrap()).unwrap();
+        let sheets: Vec<Option<String>> =
+            views.views().iter().filter(|v| v.kind == solidcraft_views::ViewKind::Sheet).map(|v| v.subject.clone()).collect();
+        assert_eq!(sheets, vec![Some(subject)]);
+        assert!(crate::view_memory::recall(&memory, &step.replace("bracket", "bracket-2")).is_none());
     }
 
     /// Frames until the job beside the window has answered (a few seconds at most).
