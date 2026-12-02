@@ -3991,6 +3991,84 @@ mod tests {
         }
     }
 
+    /// The bilinear net with rows `[a, p]` and `[b, q]` (u from the first row to the second,
+    /// v from `a` to `p` and from `b` to `q`): its side `v = 1` runs from `p` to `q`.
+    fn bilinear(a: [f64; 3], p: [f64; 3], b: [f64; 3], q: [f64; 3]) -> Nurb {
+        let c = |x: [f64; 3]| CPoint::new(x[0], x[1], x[2], NOW);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        Nurb::new(
+            vec![vec![c(a), c(p)], vec![c(b), c(q)]],
+            1,
+            1,
+            knots.clone(),
+            knots,
+        )
+        .unwrap()
+    }
+
+    /// A side that is short is still a side: the stored surface turns through a right angle
+    /// over it, and its offset is not the offset of the net with the side made one point.
+    ///
+    /// Two nets, each a unit-shaped triangle in the plane `z = 0` but for one corner stored
+    /// twice, `h` apart in `z`, where `z` is 0: at `x = 2^40` with `h = 2^-10` (four units in
+    /// the last place of `x`), and at the origin with a side of 100 and `h = 2^-45`. On the
+    /// stored net, at the first row's end of the side, `S_u = (0, 0, h)` and `S_v` runs along
+    /// `-y`, so the normal `S_u x S_v` is exactly `+x`, square to the plane's `z`: the offset
+    /// by `d` there is `d` along `x`, where the plane's is `d` along `z`, `sqrt(2) d` away.
+    /// So the side is no pole and the offset is not certified regular, however far inside the
+    /// rounding of the net's largest coordinate `h` is (`gamma(32)` of twice it is 7.8e-3
+    /// for the first net and 7.1e-13 for the second).
+    #[test]
+    fn a_side_inside_the_rounding_of_the_nets_size_is_still_a_side() {
+        let x = 1_099_511_627_776.0_f64; // 2^40
+        let far = (
+            bilinear(
+                [x, 1.0, 0.0],
+                [x, 0.0, 0.0],
+                [x + 1.0, 1.0, 0.0],
+                [x, 0.0, 1.0 / 1024.0],
+            ),
+            1.0 / 1024.0,
+            1.0,
+        );
+        let h = 1.0 / 35_184_372_088_832.0_f64; // 2^-45
+        let near = (
+            bilinear(
+                [0.0, 100.0, 0.0],
+                [0.0; 3],
+                [100.0, 100.0, 0.0],
+                [0.0, 0.0, h],
+            ),
+            h,
+            100.0,
+        );
+        let k = Kernel::default();
+        for (s, h, side) in [far, near] {
+            // the stored net at (u, v) = (0, 1): S_u = q - p, S_v = p - a
+            let at = |i: usize, j: usize| {
+                let c = s.cpt(i, j).unwrap();
+                Vec3::new(c.x, c.y, c.z)
+            };
+            let (su, sv) = (at(1, 1) - at(0, 1), at(0, 1) - at(0, 0));
+            assert_eq!((su.x, su.y, su.z), (0.0, 0.0, h));
+            assert_eq!((sv.x, sv.y, sv.z), (0.0, -side, 0.0));
+            let n = su.cross(sv);
+            assert_eq!((n.x, n.y, n.z), (h * side, 0.0, 0.0));
+
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                assert_eq!(detect_pole(patch), None, "h={h}");
+            }
+            for d in [-1.0, 1.0] {
+                assert_ne!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "h={h} d={d}"
+                );
+            }
+        }
+    }
+
     /// A sharp conical apex (whose leaving tangents span a 45-degree cone rather than a single
     /// tangent plane) must NOT be falsely certified regular by pole factoring: inward toward
     /// the axis it folds (unbounded curvature at the apex), and outward it stays uncertified.
