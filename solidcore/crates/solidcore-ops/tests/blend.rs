@@ -5621,6 +5621,84 @@ fn a_ledge_twin_of_four_edges_rolls_over_in_one_call() {
     );
 }
 
+/// The four-edge twin with its slab's bottom z = -10 split on its own plane along the diagonal
+/// from (10, -10, -10) to (0, 10, -10).
+fn stair_twin_of_four_edges_with_a_split_bottom() -> Body {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::Surface;
+    let b = stair_twin_of_four_edges();
+    let (record, order) = b.to_record().unwrap();
+    let level = |surface: &Surface| match *surface {
+        Surface::Plane {
+            origin,
+            u_axis: u,
+            v_axis: v,
+        } => (u[2] == 0.0 && v[2] == 0.0).then_some(origin[2]),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => (u_point[2] == origin[2] && v_point[2] == origin[2]).then_some(origin[2]),
+        _ => None,
+    };
+    let bottoms: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| level(&record.faces[i].surface) == Some(-10.0))
+        .collect();
+    assert_eq!(bottoms.len(), 1, "the slab's bottom");
+    let n = 5f64.sqrt();
+    let diagonal = Tool {
+        surface: Surface::Plane {
+            origin: [10.0, -10.0, -10.0],
+            u_axis: [-1.0 / n, 2.0 / n, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-5.0, 30.0], [-1.0, 1.0]],
+    };
+    let (split, _) = split_faces(&b, &order, &bottoms, &[diagonal])
+        .unwrap()
+        .unwrap();
+    assert_eq!(split.counts().unwrap()[0], b.counts().unwrap()[0] + 1);
+    let (record, _) = split.to_record().unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// [`a_ledge_twin_of_four_edges_rolls_over_in_one_call`] with, in the same call, the three
+/// edges at the slab's far bottom corner C = (10, -10, -10) rounded r 1/2, where only a split of
+/// the bottom on its own plane meets them. The blend takes that split out first (on a copy) and
+/// C stays, a vertex of three picks, so every pick keeps its place and V is still classified
+/// as the Roll-over's (#23831's review). Before, any split taken out kept the corners step from
+/// noting the Roll-over, and the call was refused at V. C's rounds are clear of V's: the volume
+/// is the twin's rolled closed form less C's corner, three edge strips (1 - pi/4) rho^2 over
+/// their lengths past the corner's cube of side rho (20, 10 and 10, less rho each) and that
+/// cube less the ball's eighth, rho^3 (1 - pi/6).
+#[test]
+fn a_ledge_twin_rolls_over_where_a_corner_of_three_picks_loses_its_split() {
+    rig_fixes();
+    let (r1, r2, rho) = (1.0, 0.4, 0.5);
+    let b = stair_twin_of_four_edges_with_a_split_bottom();
+    let picks = [
+        nearest_edge(&b, [0.0, -5.0, 0.0]),
+        nearest_edge(&b, [5.0, 0.0, 0.0]),
+        nearest_edge(&b, [10.0, 0.0, -10.0]),
+        nearest_edge(&b, [5.0, -10.0, -10.0]),
+        nearest_edge(&b, [10.0, -10.0, -5.0]),
+    ];
+    blend(
+        &b,
+        Blend::Round,
+        &picks,
+        &[r1, r2, rho, rho, rho],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let corner = rho.powi(3) * (1.0 - PI / 6.0) + (1.0 - PI / 4.0) * rho * rho * (40.0 - 3.0 * rho);
+    let want = rolled_volume(r1, r2) - corner;
+    let v = b.volume(1e-12).unwrap();
+    assert!(rel(v, want) < 1e-11, "{v} {want}");
+}
+
 /// The four-edge twin rounded at 1 and 1 in one call: the corner is the Roll-over's, but its
 /// two passes do not build (the rail on the riser's front leaves it across the riser's wall,
 /// above V, and the End's rib would span both cliff faces), so the call falls back to the
@@ -5638,6 +5716,49 @@ fn a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal() {
         got.err()
     );
     assert!(rel(b.volume(1e-12).unwrap(), 3000.0) < 1e-12);
+}
+
+/// The four-edge twin's seam runs from its corner V = 0 to B = (0, 10, 0), where the imprint
+/// split the wall's back edge x = 0, y = 10 in two. With E1, E2 and both halves of that back
+/// edge picked, two picks meet at each end of the seam: at B only the seam meets them (a split
+/// of the wall's plane x = 0), so B's splits come out; at V the cliff's rim, an edge of the
+/// body, meets them too, so V keeps its splits. The seam is one of V's: it stays, and V stays
+/// the corner of four edges the Roll-over reads, not one of three.
+#[test]
+fn a_seam_from_a_corner_that_keeps_its_splits_stays_where_the_other_end_s_come_out() {
+    rig_fixes();
+    let b = stair_twin_of_four_edges();
+    let (mut k, brep) = kernel_copy(&b);
+    let near = |k: &Kernel, brep: &solidcore::Brep, p: [f64; 3]| {
+        let q = Vec3::new(p[0], p[1], p[2]);
+        let d = |e: EdgeId| edge_closest_point(k, brep, e, q).unwrap().closest.distance;
+        brep.edge_list()
+            .iter()
+            .map(|&e| (e, d(e)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+    };
+    let seam = [0.0, 5.0, 0.0];
+    assert!(near(&k, &brep, seam).1 <= 1e-9, "the twin has its seam");
+    let picks: Vec<EdgeId> = [
+        [0.0, -5.0, 0.0],
+        [5.0, 0.0, 0.0],
+        [0.0, 10.0, -5.0],
+        [0.0, 10.0, 5.0],
+    ]
+    .iter()
+    .map(|&p| near(&k, &brep, p).0)
+    .collect();
+    let distinct: std::collections::HashSet<EdgeId> = picks.iter().copied().collect();
+    assert_eq!(distinct.len(), 4, "four picks: {picks:?}");
+    let got = blend::without_splits_at_picks(&mut k, &brep, &picks, &[1.0; 4]).unwrap();
+    // nothing taken out leaves the body as it is
+    let out = got.map_or(brep, |(c, _, _)| c);
+    let (_, d) = near(&k, &out, seam);
+    assert!(
+        d <= 1e-9,
+        "the seam was taken out: the nearest edge is {d} away"
+    );
 }
 
 /// #17617's plate and wall, turned so that the wall's profile lies in z = 0: the plate

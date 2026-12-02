@@ -2966,7 +2966,14 @@ fn blend_on_body(
     } else {
         None
     };
+    // the body is a clean copy, whose edges are not the asked ones (the crossings below)
     let merged = through.is_some();
+    // some picks were joined into others: their places in `picked` are no longer those asked,
+    // which the overflowing rounds going first count by. Where the splits came out and every
+    // pick stayed (a corner three or more picks share stays a vertex, #23831), the places hold.
+    let joined = through
+        .as_ref()
+        .is_some_and(|(_, left, _)| left.len() < picked.len());
     // the asked edges, at their places in `edges`, for the crossings noted below
     let asked = picked.clone();
     let (picked, sizes): (Vec<EdgeId>, Vec<f64>) = match through {
@@ -2998,7 +3005,7 @@ fn blend_on_body(
     };
     let each = sizes.as_slice();
     let may_go_first = OVERFLOW_GOES_FIRST
-        && !merged
+        && !joined
         && back.is_empty()
         && corners == Corners::Filled
         && picked.len() > 1;
@@ -3473,20 +3480,25 @@ fn splits_out_at(
             seen.entry(v).or_default().push(i);
         }
     }
-    let at: PickVertices = seen
+    let (at, held): (PickVertices, PickVertices) = seen
         .into_iter()
         .filter_map(|(v, mut at)| {
             at.sort_unstable();
             (at.len() >= 2).then_some((v, at))
         })
-        .filter(|(_, picks)| only.is_none_or(|only| only.contains(picks)))
-        .collect();
+        .partition(|(_, picks)| only.is_none_or(|only| only.contains(picks)));
+    // the edges at a shared vertex whose splits stay (one with another edge of the body
+    // there): a split that runs from it to a vertex whose splits come out stays too
+    let mut stays: HashSet<EdgeId> = HashSet::new();
+    for &v in held.keys() {
+        stays.extend(vertex::edges(&c, v, None)?);
+    }
     let mut free: HashSet<EdgeId> = HashSet::new();
     for &v in at.keys() {
         free.extend(
             vertex::edges(&c, v, None)?
                 .into_iter()
-                .filter(|e| !picks.contains(e)),
+                .filter(|e| !picks.contains(e) && !stays.contains(e)),
         );
     }
     let keep_edges: Vec<EdgeId> = c

@@ -1520,11 +1520,12 @@ pub enum ErrorKind {
     /// edge along. Not a matter of size: the way out is a side edge whose curve is not
     /// degenerate there ([`crate::error::blend::BlendFailure::SideEdgeTangentVanishes`]).
     SideEdgeDegenerate = 132,
-    /// A four-face bevel's split end lies on a support face that is not planar: the split
-    /// end is cut by the plane through the corner, its side edge and the remaining rail's
-    /// end, which stays on the support only where the support is that plane. Not a matter
-    /// of size: no radius makes a curved support planar, so the way out is a planar support
-    /// at the split end ([`crate::error::blend::BlendFailure::SplitEndSupportNotPlanar`]).
+    /// A four-face bevel's split end lies on a curved support face and an end of its side
+    /// edge lies off that face: the split end is cut by the face's own surface, which holds
+    /// the side curve only where both of the edge's ends lie on the face. Not a matter of
+    /// size: no radius moves the edge's end onto the face, so the way out is a planar
+    /// support, or a side edge that stays on the curved face
+    /// ([`crate::error::blend::BlendFailure::SplitEndSupportNotPlanar`]).
     SplitEndNotPlanar = 133,
     /// An offset face's offset folds: the wall is thicker than a radius of curvature.
     OffsetFolds = 200,
