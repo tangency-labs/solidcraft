@@ -141,7 +141,7 @@ reviews:
         (line, circle, ellipse) and are traced otherwise; tangent contacts and branch points are
         events with their own handling, not a retry with a smaller step. Every reported point is a
         root on both definitions within its stated tolerance.
-    - path: "solidcore/crates/ssi/**"
+    - path: "solidcore/crates/solidcore-ssi-core/**"
       instructions: *ssi
     - path: "solidcore/crates/solidcore-ssi/**"
       instructions: *ssi

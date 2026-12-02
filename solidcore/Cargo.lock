@@ -198,8 +198,8 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "ssi",
- "step-export",
+ "solidcore-ssi-core",
+ "solidcore-step-export",
 ]
 
 [[package]]
@@ -504,7 +504,14 @@ name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
  "solidcore",
- "ssi",
+ "solidcore-ssi-core",
+]
+
+[[package]]
+name = "solidcore-ssi-core"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
 ]
 
 [[package]]
@@ -514,6 +521,14 @@ dependencies = [
  "solidcore",
  "solidcore-convert",
  "solidcore-ops",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-step-export"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
  "solidcore-record",
 ]
 
@@ -550,21 +565,6 @@ dependencies = [
  "num-traits",
  "robust",
  "smallvec",
-]
-
-[[package]]
-name = "ssi"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
-name = "step-export"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-record",
 ]
 
 [[package]]

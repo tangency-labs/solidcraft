@@ -1264,29 +1264,29 @@ crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	i
 crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(idx + 1, new_curve)	idx is position() in self.curves, so idx + 1 <= len()
 crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(idx + 1, o)	returns Err when idx + 1 > self.orients.len()
 crates/solidcore-kernel/src/vertex_chamfer.rs	ordered	Vec::remove	1	proven	remove(best?)	best is only ever set to an index i from left.iter().enumerate() in the loop just above, so best < left.len()
-crates/step-export/src/brep_to_model.rs	brep_to_model	with_capacity	1	proven	Vec::with_capacity(65)	constant capacity
-crates/step-export/src/brep_to_model.rs	bspline_surface	chunks	1	proven	chunks(v_count)	v_count is net.v_count.max(1)
-crates/step-export/src/brep_to_model.rs	bspline_surface	chunks	2	proven	chunks(v_count)	v_count is net.v_count.max(1)
-crates/step-export/src/lib.rs	faceted_shell	int-rem	1	open	(index + 1) % len	
-crates/step-export/src/lib.rs	faceted_shell	with_capacity	1	open	Vec::with_capacity(face_indices.len())	
-crates/step-export/src/lib.rs	faceted_shell	with_capacity	2	open	Vec::with_capacity(face.loops.len())	
-crates/step-export/src/lib.rs	faceted_shell	with_capacity	3	open	Vec::with_capacity(edges.len())	
-crates/step-export/src/lib.rs	faceted_shell	with_capacity	4	open	Vec::with_capacity(welded.points.len())	
-crates/step-export/src/lib.rs	faceted_shell	with_capacity	5	open	Vec::with_capacity(faces.len())	
-crates/step-export/src/lib.rs	faceted_shell	with_capacity	6	open	Vec::with_capacity(loops.len())	
-crates/step-export/src/lib.rs	quoted	with_capacity	1	open	String::with_capacity(value.len() + 2)	
-crates/step-export/src/lib.rs	shell	with_capacity	1	open	Vec::with_capacity(body.faces.len())	
-crates/step-export/src/lib.rs	shell	with_capacity	2	open	Vec::with_capacity(step_shell.faces.len())	
-crates/step-export/src/lib.rs	shell	with_capacity	3	open	Vec::with_capacity(face.loops.len())	
-crates/step-export/src/lib.rs	shell	with_capacity	4	open	Vec::with_capacity(edges.len())	
-crates/step-export/src/lib.rs	weld_vertices	with_capacity	1	open	Vec::with_capacity(body.vertices.len())	
-crates/step-export/src/lib.rs	write_bspline_surface	with_capacity	1	open	Vec::with_capacity(surface.points.len())	
-crates/step-export/src/lib.rs	write_bspline_surface	with_capacity	2	open	Vec::with_capacity(row.len())	
-crates/step-export/src/lib.rs	write_pcurve_edge	with_capacity	1	open	Vec::with_capacity(pcurves.len())	
-crates/step-export/src/lib.rs	write_pcurve_edge	with_capacity	2	open	Vec::with_capacity(uv.len())	
-crates/step-export/src/geom.rs	bspline_point	f64::clamp	1	proven	clamp(lo, hi)	check_bspline_curve just above: n > p, knots increasing, no NaN, so lo <= hi
-crates/step-export/src/map.rs	Mapper::poly_loop	int-rem	1	proven	(k + 1) % vs.len()	vs has one entry per point, fewer than 3 refused
-crates/step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	constant non-zero size
-crates/step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
-crates/step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
+crates/solidcore-step-export/src/brep_to_model.rs	brep_to_model	with_capacity	1	proven	Vec::with_capacity(65)	constant capacity
+crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	1	proven	chunks(v_count)	v_count is net.v_count.max(1)
+crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	2	proven	chunks(v_count)	v_count is net.v_count.max(1)
+crates/solidcore-step-export/src/lib.rs	faceted_shell	int-rem	1	open	(index + 1) % len	
+crates/solidcore-step-export/src/lib.rs	faceted_shell	with_capacity	1	open	Vec::with_capacity(face_indices.len())	
+crates/solidcore-step-export/src/lib.rs	faceted_shell	with_capacity	2	open	Vec::with_capacity(face.loops.len())	
+crates/solidcore-step-export/src/lib.rs	faceted_shell	with_capacity	3	open	Vec::with_capacity(edges.len())	
+crates/solidcore-step-export/src/lib.rs	faceted_shell	with_capacity	4	open	Vec::with_capacity(welded.points.len())	
+crates/solidcore-step-export/src/lib.rs	faceted_shell	with_capacity	5	open	Vec::with_capacity(faces.len())	
+crates/solidcore-step-export/src/lib.rs	faceted_shell	with_capacity	6	open	Vec::with_capacity(loops.len())	
+crates/solidcore-step-export/src/lib.rs	quoted	with_capacity	1	open	String::with_capacity(value.len() + 2)	
+crates/solidcore-step-export/src/lib.rs	shell	with_capacity	1	open	Vec::with_capacity(body.faces.len())	
+crates/solidcore-step-export/src/lib.rs	shell	with_capacity	2	open	Vec::with_capacity(step_shell.faces.len())	
+crates/solidcore-step-export/src/lib.rs	shell	with_capacity	3	open	Vec::with_capacity(face.loops.len())	
+crates/solidcore-step-export/src/lib.rs	shell	with_capacity	4	open	Vec::with_capacity(edges.len())	
+crates/solidcore-step-export/src/lib.rs	weld_vertices	with_capacity	1	open	Vec::with_capacity(body.vertices.len())	
+crates/solidcore-step-export/src/lib.rs	write_bspline_surface	with_capacity	1	open	Vec::with_capacity(surface.points.len())	
+crates/solidcore-step-export/src/lib.rs	write_bspline_surface	with_capacity	2	open	Vec::with_capacity(row.len())	
+crates/solidcore-step-export/src/lib.rs	write_pcurve_edge	with_capacity	1	open	Vec::with_capacity(pcurves.len())	
+crates/solidcore-step-export/src/lib.rs	write_pcurve_edge	with_capacity	2	open	Vec::with_capacity(uv.len())	
+crates/solidcore-step-export/src/geom.rs	bspline_point	f64::clamp	1	proven	clamp(lo, hi)	check_bspline_curve just above: n > p, knots increasing, no NaN, so lo <= hi
+crates/solidcore-step-export/src/map.rs	Mapper::poly_loop	int-rem	1	proven	(k + 1) % vs.len()	vs has one entry per point, fewer than 3 refused
+crates/solidcore-step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
+crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1

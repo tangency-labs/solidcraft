@@ -5,7 +5,7 @@
 //! ssi_corpus_runner <case.json> <mode> <approx_tol|default> <out.json>
 //! ```
 //!
-//! Each case surface becomes one exact rational B-spline patch (`ssi::shapes`
+//! Each case surface becomes one exact rational B-spline patch (`solidcore_ssi_core::shapes`
 //! for the analytic ones; a NURBS is taken as given). The patches are
 //! intersected with `intersect_bodies`, and every curve is written with its
 //! points, both surfaces' (u, v) in the patches' own knot domains, and each
@@ -31,11 +31,11 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use json::Json;
-use ssi::piece::V3;
-use ssi::{intersect_bodies, shapes, Error, Options, Patch};
+use solidcore_ssi_core::piece::V3;
+use solidcore_ssi_core::{intersect_bodies, shapes, Error, Options, Patch};
 
 /// One output list of a curve: its key and each point's values.
-type Column<'p> = Box<dyn Fn(&ssi::CurvePoint) -> Vec<f64> + 'p>;
+type Column<'p> = Box<dyn Fn(&solidcore_ssi_core::CurvePoint) -> Vec<f64> + 'p>;
 
 const SUCCESS: i32 = 1000;
 const REFUSED: i32 = 2000;
@@ -171,7 +171,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut result = intersect_bodies(body_a, body_b, &options);
     let ms = started.elapsed().as_secs_f64() * 1e3;
     if let Ok(found) = &mut result {
-        ssi::densify(found, body_a, body_b, 0.01).map_err(|e| e.to_string())?;
+        solidcore_ssi_core::densify(found, body_a, body_b, 0.01).map_err(|e| e.to_string())?;
     }
 
     let mut out = String::new();

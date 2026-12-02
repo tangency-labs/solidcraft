@@ -1,8 +1,8 @@
 [package]
-name = "ssi"
+name = "solidcore-ssi-core"
 description = "Surface/surface intersection of rational B-spline patches, tangencies included, aimed at every case of jyviko's SSI corpus"
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 version.workspace = true
 publish = false
 

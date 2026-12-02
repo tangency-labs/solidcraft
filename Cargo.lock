@@ -6087,6 +6087,7 @@ dependencies = [
  "solidcore-blend",
  "solidcore-kernel",
  "solidcore-offset",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -6094,6 +6095,7 @@ name = "solidcore-blend"
 version = "1.0.1"
 dependencies = [
  "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -6130,6 +6132,7 @@ version = "1.0.1"
 dependencies = [
  "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -6160,6 +6163,13 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]

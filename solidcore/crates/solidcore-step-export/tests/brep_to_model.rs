@@ -30,7 +30,7 @@ use solidcore::primitive::api_primitives as api;
 use solidcore::sweep::api_brep::{create_linear_sweep, create_rotational_sweep};
 use solidcore::topology::Brep;
 use solidcore_record::step::p21::{self, Entity, Exchange, Param};
-use step_export::brep_to_model::brep_to_model;
+use solidcore_step_export::brep_to_model::brep_to_model;
 
 type P = [f64; 3];
 
@@ -846,7 +846,7 @@ fn measure(text: &str) -> Vec<FaceMeasure> {
 /// `same_sense` measure the same), and the solid's volume `expected` both ways.
 fn assert_right_side_out(name: &str, brep: &Brep, expected: f64, rel: f64) {
     let model = brep_to_model(brep).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let text = step_export::write(&model).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let text = solidcore_step_export::write(&model).unwrap_or_else(|e| panic!("{name}: {e}"));
     let faces = measure(&text);
     let kinds: BTreeMap<&str, usize> = faces.iter().fold(BTreeMap::new(), |mut m, f| {
         *m.entry(f.kind.as_str()).or_insert(0) += 1;

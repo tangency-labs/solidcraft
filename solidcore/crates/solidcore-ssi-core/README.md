@@ -36,7 +36,7 @@ claims that. Points come from Newton roots, and regions are dropped only by proo
 
 ## In Solidcore
 
-In Solidcore's workspace (`crates/ssi`) the crate sits beside the port, not in it: it is a method of its
+In Solidcore's workspace (`crates/solidcore-ssi-core`) the crate sits beside the port, not in it: it is a method of its
 own, written without reading upstream SMLib, so it is no port unit and changes no unit's parity.
 `goldens --ssi-corpus` runs it as an engine, `ssi`, graded by the same scorer as the port.
 
@@ -83,5 +83,5 @@ degree-9 form is exact to.
 
 ## License
 
-MIT OR Apache-2.0, at your option. `geom3` and `surface3` come from ImplicitCAM's `icam-core`,
-relicensed here under the same terms by its author.
+Apache-2.0, as the rest of solidcore (the repository's `LICENSE`). `geom3` and `surface3` come from
+ImplicitCAM's `icam-core`, relicensed here under the same terms by its author.
