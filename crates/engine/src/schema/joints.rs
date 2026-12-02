@@ -177,7 +177,7 @@ pub struct EditJointParams {
     /// occurrence. Refuses if combined with explicit placement overrides (`offset`, `offset_x`,
     /// `offset_y`, `angle`, `flip`, `translate_world`), expression-driven offsets/angle, or
     /// origins/constraints that cannot hold the current poses.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub keep_in_place: Option<bool>,
     /// Suppress the joint (true) or bring it back (false).
