@@ -888,10 +888,13 @@ mod tests {
     #[test]
     fn a_section_left_open_names_where_and_its_joint() {
         use solidcore::error::{Failure, Reason, Site};
-        let at = solidcore::math::Point3::new(111.0, 171.826, 137.0);
-        let e = Failure::new("plate_contact::footprint_across", Reason::Failed(pc::OPEN_SECTION))
-            .or_at(Site::point(at))
-            .into_error();
+        let at = Point3::new(111.0, 171.826, 137.0);
+        let e = Failure::new(
+            "plate_contact::footprint_across",
+            Reason::Failed(pc::OPEN_SECTION),
+        )
+        .or_at(Site::point(at))
+        .into_error();
         let got = in_joint(status(e), 1);
         assert_eq!(
             got,

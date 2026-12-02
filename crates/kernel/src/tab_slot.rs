@@ -103,7 +103,14 @@ pub fn cut(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Re
 ///
 /// # Errors
 /// Those of [`cut`].
-pub fn cut_named(tab: &Body, slot: &Body, names: Option<(&str, &str)>, p: Plane, spec: TabSlotSpec, tol: f64) -> Result<core::result::Result<TabSlotCut, PairSkip>> {
+pub fn cut_named(
+    tab: &Body,
+    slot: &Body,
+    names: Option<(&str, &str)>,
+    p: Plane,
+    spec: TabSlotSpec,
+    tol: f64,
+) -> Result<core::result::Result<TabSlotCut, PairSkip>> {
     let (t, s) = ops_pair(tab, slot)?;
     let (t, s) = (&t.0, &s.0);
     guard(WHAT, || match t.tab_slot_cut(s, p, spec, tol).map_err(|e| named_error(e, |_| names))? {

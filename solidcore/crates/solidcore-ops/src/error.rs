@@ -1509,7 +1509,9 @@ pub(crate) fn status(e: SolidError) -> Error {
 fn open_section_at(e: &SolidError) -> Option<[f64; 3]> {
     let f = e.failure()?;
     match f.reason {
-        solidcore::error::Reason::Failed(what) if what == solidcore::plate_contact::OPEN_SECTION => {
+        solidcore::error::Reason::Failed(what)
+            if what == solidcore::plate_contact::OPEN_SECTION =>
+        {
             f.site.at.map(|p| [p.x, p.y, p.z])
         }
         _ => None,
