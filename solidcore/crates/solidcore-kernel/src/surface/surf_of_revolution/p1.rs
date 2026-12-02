@@ -380,9 +380,9 @@ pub struct SurfOfRevolution {
     /// `m_bPlanarGenerator`: the generator is planar and on the X/Z plane.
     pub(crate) planar_generator: bool,
     /// `m_vPosition`: a point on the axis, the 0 degree direction and the axis (Z).
-    pub(crate) position: Axis2Placement,
+    pub position: Axis2Placement,
     /// `m_vAnalUVDomain`: angles in degrees (x) by generator parameters (y).
-    pub(crate) anal_uv_domain: Extent2d,
+    pub anal_uv_domain: Extent2d,
     /// `m_bSwapUV`: the NURB's v is the sweep direction.
     pub(crate) swap_uv: bool,
     /// `m_vPolarConverter`: the sweep direction's conversion table.

@@ -2642,7 +2642,7 @@ struct Network {
 
 /// The surface [`construct`] makes, before the fold check: its spaces and net, and the
 /// conditioned ends whose strength is above 1.
-struct Made {
+pub struct Made {
     su: Space,
     sv: Space,
     net: Vec<Vec<Vec3>>,
