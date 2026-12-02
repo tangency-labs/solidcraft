@@ -4,7 +4,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -32,10 +32,11 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     trimming::trim(doc, vals, f, st, warning)
 }
 
-/// Only rebuildable ordinary members emit the records general Trim needs. Auto and path
-/// bodies deliberately keep no nominal Trim records; their absence is valid in saved states.
+/// Members laid along lines emit the records general Trim needs, jointed or not, each piece of a
+/// line split where tubes cross too. Path bodies deliberately keep no Trim records; their
+/// absence is valid in saved states.
 pub(super) fn needs_trim_records(st: &ModelState, kind: &FeatureKind) -> Result<bool> {
-    Ok(trimming::can_rebuild(kind) && !paths::uses(st, kind)?)
+    Ok(matches!(kind, FeatureKind::FrameMember { .. }) && !paths::uses(st, kind)?)
 }
 
 /// Most profiles a profile sketch may have for its material to be worked out.
@@ -317,8 +318,16 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             None => member.clone(),
         })
     };
-    let refitted =
-        fit_to_earlier(&mut made, &segments, &unjointed, fitting, &mut Own { laid, near: &near, tool: &tool, tools }, (&middle, &extend), &crossed)?;
+    let refitted = fit_to_earlier(
+        &mut made,
+        &segments,
+        &unjointed,
+        fitting,
+        &mut Own { laid, near: &near, tool: &tool, tools },
+        (&middle, &extend),
+        &crossed,
+        gap,
+    )?;
     let finished = finished_ends(segments.len(), &ends, &coped_at, &refitted);
     let mut split = if resolving {
         // How far each member reaches from its line: its section, and its ends built past the line's.
@@ -357,11 +366,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
                 later.into_iter().map(|(by, t)| (piece_id(member, by, &lines, &earlier_ids), t, pieces.next().unwrap_or([EndCut::Square; 2])));
             for (id, t, ends) in first.into_iter().chain(later) {
                 let name = new_name(st, f, copy_offset + k);
-                if trimming::can_rebuild(&f.kind)
-                    && let Some((line, ..)) = segments.get(k)
-                {
-                    st.frame_members.push(trimming::record(f.id, line, &name, [None, None], &t.body));
-                }
+                st.frame_members.push(trimming::record(f.id, &id, &name, [None, None], &t.body));
                 k += 1;
                 let t = own_names(f, &id, t);
                 recorded.push(MemberEnds { body: name.clone(), member: id, ends });
@@ -382,11 +387,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let mut pieces = piece_ends(finished.get(m).copied().unwrap_or([EndCut::Square; 2]), later.len()).into_iter();
         let member = ids.get(m).map_or("", String::as_str);
         if let Some(t) = t {
-            if trimming::can_rebuild(&f.kind)
-                && let Some(line) = ids.get(m)
-            {
-                st.frame_members.push(trimming::record(f.id, line, name, [None, None], &t.body));
-            }
+            st.frame_members.push(trimming::record(f.id, member, name, [None, None], &t.body));
             recorded.push(MemberEnds { body: name.clone(), member: member.to_string(), ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
             st.bodies.push(ModelBody::traced_new(name.clone(), own_names(f, member, t), f.id));
         }
@@ -411,6 +412,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             let piece = (1..=MAX_MEMBERS + 1).map(|k| if k == 1 { joined.clone() } else { format!("{joined} ({k})") }).find(free);
             let body = pinned.or(piece).unwrap_or(joined);
             let t = own_names(f, &id, t);
+            st.frame_members.push(trimming::record(f.id, &id, &body, [None, None], &t.body));
             recorded.push(MemberEnds { body: body.clone(), member: id, ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
             st.bodies.push(ModelBody::traced_new(body, t, f.id));
         }
@@ -580,7 +582,7 @@ type Split = Vec<Vec<(Cutter, Traced)>>;
 /// tool itself), so only over their overlap; a tool or cut the kernel can't make leaves the piece as it was. One piece
 /// left is a notch, in `made` as before; two or more, a split: the first from its line's drawn start stays in `made`,
 /// and the others come back in order along it, each with the tube cut at its start; a piece wholly inside the tool is
-/// gone. The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
+/// gone, and so is one an earlier tube split off wholly past the member's line (it sticks out of the frame). The cut faces are named `overlap:<tube>:face:<k>`. Every override in `overrides` listed in `pending` (an
 /// overlap's, [`overlap_overrides`]) must name two members that overlap.
 fn resolve_overlaps(
     made: &mut [Option<Traced>],
@@ -668,6 +670,7 @@ fn resolve_overlaps(
                     next.push((start, piece));
                     continue;
                 }
+                let _span = solidcraft_profile::span("doc", "overlap_cut");
                 let cut = match kernel::boolean(&piece.body, &cutting.body, BoolOp::Cut) {
                     Ok(Some(cut)) => Traced::step(cut, &[&piece, cutting]),
                     // Nothing left: the piece lies wholly inside the tool.
@@ -690,6 +693,21 @@ fn resolve_overlaps(
             if members + pieces.len() > MAX_MEMBERS + 1 {
                 return Err(too_many_pieces());
             }
+        }
+        // A piece wholly past its line's start or end that an earlier tube split off is what a corner or a fit
+        // built on through that tube and out of it: it sticks out of the frame, and is gone as one wholly inside is.
+        if pieces.len() > 1 && by.iter().any(|c| matches!(c, Cutter::Earlier(_))) {
+            // Wholly before the line's start, or wholly past its end: nothing of it past the start towards the end,
+            // or past the end back towards the start.
+            let beyond = |t: &Traced| {
+                let _span = solidcraft_profile::span("doc", "piece_beyond");
+                let behind = |at: Vec3, inward: Vec3| {
+                    Plane::from_normal(at, inward).is_some_and(|pl| matches!(kernel::reaches_past_plane(&t.body, &pl, 1e-6), Ok(false)))
+                };
+                behind(*a, d) || behind(*b, -d)
+            };
+            let (gone, kept): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|(_, t)| beyond(t));
+            pieces = if kept.is_empty() { gone } else { kept };
         }
         let mut pieces = pieces.into_iter();
         *slot = pieces.next().map(|p| p.1);
@@ -1031,7 +1049,10 @@ fn cut_members(
             let Some((Some(cut), _, _, _)) = cut else { continue };
             let plane =
                 Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid(format!("line `{id}`: a corner cut has no plane")))?;
-            let (part, tool) = kernel::half_space(&t.body, &plane, true)?;
+            let (part, tool) = {
+                let _span = solidcraft_profile::span("doc", "corner_cut");
+                kernel::half_space(&t.body, &plane, true)?
+            };
             let part = part.ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` was cut away completely")))?;
             // The cut face is the cap of the half-space box in the plane: its start cap.
             let tool = crate::lineage::ProfileRoles {
@@ -1831,13 +1852,17 @@ fn fit_members(
         let against: Vec<&Traced> = named.iter().collect();
         let slot = out.get_mut(f.member).ok_or_else(|| no_member(f.member))?;
         let member = slot.take().ok_or_else(|| no_member(f.member))?;
-        if crossed.get(f.member) == Some(&true) {
-            *slot = frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, id)?;
-            if let (None, Some(d)) = (slot.as_ref(), dropped.get_mut(f.member)) {
-                *d = true;
+        let crossing = crossed.get(f.member) == Some(&true);
+        let fit = || {
+            if crossing {
+                frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
+            } else {
+                frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
             }
-        } else {
-            *slot = Some(frame_multi_trim::fit_end(&member, end, toward, middle, &against, id)?);
+        };
+        *slot = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit))?;
+        if let (true, None, Some(d)) = (crossing, slot.as_ref(), dropped.get_mut(f.member)) {
+            *d = true;
         }
     }
     Ok(())
@@ -2021,8 +2046,8 @@ fn unjointed_ends(
 /// member k's tool ([`member_tool`]), and each tool once built.
 struct Own<'a> {
     laid: Vec<usize>,
-    near: &'a dyn Fn(usize, Vec3) -> bool,
-    tool: &'a dyn Fn(usize) -> Result<Traced>,
+    near: &'a (dyn Fn(usize, Vec3) -> bool + Sync),
+    tool: &'a (dyn Fn(usize) -> Result<Traced> + Sync),
     tools: Vec<Option<kernel::Body>>,
 }
 
@@ -2038,59 +2063,104 @@ fn fit_to_earlier(
     ends: &[(usize, bool, bool)],
     earlier: &[(String, Traced)],
     own: &mut Own,
-    (middle, extend): (&dyn Fn(usize) -> Vec3, &dyn Fn(usize, bool, &Traced) -> Result<Traced>),
+    (middle, extend): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync)),
     crossed: &[bool],
+    gap: f64,
 ) -> Result<Vec<(usize, bool)>> {
-    let mut refitted = Vec::new();
     let named = |role: &str, name: &str, body: &kernel::Body| {
         let roles = (0..body.face_count()).map(|k| vec![format!("{role}:{name}:face:{k}")]).collect();
         Traced::made(body.clone(), Some(roles))
     };
-    for &(m, at_start, free) in ends {
-        if made.get(m).is_some_and(Option::is_none) {
-            continue;
+    let at = |m: usize, at_start: bool| {
+        segments.get(m).map(|(id, a, b)| if at_start { (id, *a, *a - *b, "corner_start") } else { (id, *b, *b - *a, "corner_end") })
+    };
+    let place = |k: usize| own.laid.get(k).copied().unwrap_or(usize::MAX);
+    // This frame's members a free end is fitted to: those laid before its own that reach its end.
+    let own_for = |m: usize, at_start: bool, free: bool| -> Vec<usize> {
+        let Some((_, end, _, _)) = at(m, at_start) else { return Vec::new() };
+        (0..segments.len()).filter(|&k| free && k != m && place(k) < place(m) && (own.near)(k, end)).collect()
+    };
+    let live = |m: usize| made.get(m).is_some_and(Option::is_some);
+    // Each of those tools built once, all of them at once.
+    let wanted: BTreeSet<usize> = ends.iter().filter(|e| live(e.0)).flat_map(|&(m, at_start, free)| own_for(m, at_start, free)).collect();
+    let missing: Vec<usize> = wanted.into_iter().filter(|&k| own.tools.get(k).is_some_and(Option::is_none)).collect();
+    let tool = own.tool;
+    let built = kernel::map_on_threads(&missing, FIT_THREADS, |&k| tool(k).map(|t| t.body));
+    for (&k, body) in missing.iter().zip(built) {
+        let body = body.ok_or_else(|| DocError::Invalid(format!("the tool of member {k} failed")))??;
+        if let Some(slot) = own.tools.get_mut(k) {
+            *slot = Some(body);
         }
-        let (id, a, b) = segments.get(m).ok_or_else(|| DocError::Invalid(format!("no member {m}")))?;
-        let (end, toward, role) = if at_start { (*a, *a - *b, "corner_start") } else { (*b, *b - *a, "corner_end") };
-        let mut against: Vec<Traced> = earlier.iter().map(|(body, t)| named(role, body, &t.body)).collect();
-        let place = |k: usize| own.laid.get(k).copied().unwrap_or(usize::MAX);
-        for k in (0..segments.len()).filter(|&k| free && k != m && place(k) < place(m) && (own.near)(k, end)) {
-            let (Some(slot), Some((line, _, _))) = (own.tools.get_mut(k), segments.get(k)) else { continue };
-            if slot.is_none() {
-                *slot = Some((own.tool)(k)?.body);
+    }
+    let tools = &own.tools;
+    // Each member's ends fitted in turn, the members side by side: each changes only its own body.
+    let mut members: Vec<usize> = Vec::new();
+    for &(m, _, _) in ends {
+        if live(m) && !members.contains(&m) {
+            members.push(m);
+        }
+    }
+    let fit_ends_of = |m: usize| -> Result<(Option<Traced>, Vec<bool>)> {
+        let mut body = made.get(m).cloned().flatten();
+        let mut refit = Vec::new();
+        for &(_, at_start, free) in ends.iter().filter(|e| e.0 == m) {
+            let Some(member) = body.as_ref() else { break };
+            let (id, end, toward, role) = at(m, at_start).ok_or_else(|| DocError::Invalid(format!("no member {m}")))?;
+            let mut against: Vec<Traced> = earlier.iter().map(|(body, t)| named(role, body, &t.body)).collect();
+            for k in own_for(m, at_start, free) {
+                if let (Some(Some(body)), Some((line, _, _))) = (tools.get(k), segments.get(k)) {
+                    against.push(named(role, line, body));
+                }
             }
-            if let Some(body) = slot.as_ref() {
-                against.push(named(role, line, body));
+            if against.is_empty() {
+                continue;
             }
+            let against: Vec<&Traced> = against.iter().collect();
+            // A free end fitted to an earlier member reaches its far side first (an open section at an angle).
+            let reached;
+            let unextended = member;
+            let member = if free && !earlier.is_empty() {
+                reached = extend(m, at_start, member)?;
+                &reached
+            } else {
+                member
+            };
+            let fitted = if crossed.get(m) == Some(&true) {
+                frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, gap, id)?
+            } else {
+                Some(frame_multi_trim::fit_end(member, end, toward, middle(m), &against, gap, id)?)
+            };
+            // A tube clear of every tool it is fitted to keeps its very shape: that end stays as it was.
+            if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&unextended.body)) {
+                refit.push(at_start);
+            }
+            body = fitted;
         }
-        if against.is_empty() {
-            continue;
+        Ok((body, refit))
+    };
+    // A member whose fit fails is fitted again measuring its reach exactly ([`frame_multi_trim::with_exact_reach`]).
+    let fit_member = |&m: &usize| fit_ends_of(m).or_else(|_| frame_multi_trim::with_exact_reach(|| fit_ends_of(m)));
+    let fitted = kernel::map_on_threads(&members, FIT_THREADS, fit_member);
+    let mut done: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+    for (&m, result) in members.iter().zip(fitted) {
+        let (body, refit) = result.ok_or_else(|| DocError::Invalid(format!("fitting member {m} failed")))??;
+        if let Some(slot) = made.get_mut(m) {
+            *slot = body;
         }
-        let against: Vec<&Traced> = against.iter().collect();
-        let slot = made.get_mut(m).ok_or_else(|| DocError::Invalid(format!("no member {m}")))?;
-        let Some(member) = slot.as_ref() else { continue };
-        // A free end fitted to an earlier member reaches its far side first (an open section at an angle).
-        let reached;
-        let unextended = member;
-        let member = if free && !earlier.is_empty() {
-            reached = extend(m, at_start, member)?;
-            &reached
-        } else {
-            member
-        };
-        let fitted = if crossed.get(m) == Some(&true) {
-            frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, id)?
-        } else {
-            Some(frame_multi_trim::fit_end(member, end, toward, middle(m), &against, id)?)
-        };
-        // A tube clear of every tool it is fitted to keeps its very shape: that end stays as it was.
-        if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&unextended.body)) {
+        done.insert(m, refit);
+    }
+    // In the order the ends were given, as they were fitted one by one before.
+    let mut refitted = Vec::new();
+    for &(m, at_start, _) in ends {
+        if done.get(&m).is_some_and(|r| r.contains(&at_start)) && !refitted.contains(&(m, at_start)) {
             refitted.push((m, at_start));
         }
-        *slot = fitted;
     }
     Ok(refitted)
 }
+
+/// The most threads one frame's members are fitted on at once.
+const FIT_THREADS: usize = 8;
 
 /// A member feature's lines (in its component frame), profile regions, default name, the
 /// profile point that sits on the lines, the profile's turn about them and the frame sketch's x
