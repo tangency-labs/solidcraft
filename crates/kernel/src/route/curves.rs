@@ -94,7 +94,7 @@ pub fn edge_curve_interval(edge: &solidcore_record::brep::Edge) -> Option<[f64; 
 /// intersection curve too). `None` where `t` is not finite or the curve does not evaluate there.
 pub fn curve_point(curve: &Curve, t: f64) -> Option<solidcore_record::Vec3> {
     match which(OpKind::Curves) {
-        Which::Solidcore => Solidcore.curve_point(curve, t),
+        Which::Solidcore => Solidcore.curve_points(curve, &[t])?.pop()?.map(solidcore_record::Vec3::from),
     }
 }
 
