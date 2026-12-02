@@ -90,7 +90,7 @@ impl<T: GnScalar> Mat<T> {
 /// `crU[i]` of a knot vector by a signed index (NaN outside it: never, for the fork's
 /// indices, and a NaN shows in the result if it did).
 #[inline]
-pub(crate) fn knot(u: &[f64], i: isize) -> f64 {
+pub fn knot(u: &[f64], i: isize) -> f64 {
     usize::try_from(i)
         .ok()
         .and_then(|i| u.get(i))

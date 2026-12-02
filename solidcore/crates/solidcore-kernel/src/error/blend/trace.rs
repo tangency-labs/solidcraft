@@ -372,7 +372,7 @@ impl SolidError {
     /// ([`super::BlendFailure::Trace`]), with the cause's status.
     #[must_use]
     #[track_caller]
-    pub(crate) fn blend_trace(operation: &'static str, failure: TraceFailure) -> Self {
+    pub fn blend_trace(operation: &'static str, failure: TraceFailure) -> Self {
         Self::blend(operation, BlendFailure::Trace(failure))
     }
 }
@@ -382,7 +382,7 @@ impl SolidError {
 /// replaces.
 #[must_use]
 #[track_caller]
-pub(crate) fn defect(operation: &'static str, why: &'static str) -> SolidError {
+pub fn defect(operation: &'static str, why: &'static str) -> SolidError {
     Failure::new(operation, BlendFailure::Defect { why }).into_error()
 }
 
