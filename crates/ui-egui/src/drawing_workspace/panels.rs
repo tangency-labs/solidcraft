@@ -3,9 +3,10 @@ use solidcraft_engine::doc::drawing::view::SetBy;
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
+    measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
-use solidcraft_engine::doc::drawing_view::{HiddenBodies, OccurrencePaths, Shows};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
@@ -205,6 +206,8 @@ pub(super) struct ViewEdit {
     view: u64,
     scale: String,
     style: VisualStyle,
+    /// The state of its assembly it sets itself; none: its parent's.
+    exploded: Option<Exploded>,
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -314,6 +317,23 @@ fn bodies_list(ui: &mut egui::Ui, view: u64, list: &mut Bodies, inherited: bool,
     }
 }
 
+/// The states of its assembly a view can draw, with their labels: its parent's (a view with a
+/// parent only), assembled, then the design's exploded views by name. A view's choice the design no
+/// longer has stays listed, as missing, so the panel shows what the view saves; picking another
+/// replaces it.
+fn exploded_choices(app: &SolveApp, has_parent: bool, current: Option<Exploded>) -> Vec<(Option<Exploded>, String)> {
+    let mut choices = Vec::new();
+    if has_parent {
+        choices.push((None, tr!("ui.drawing_panel.same_as_parent").to_string()));
+    }
+    choices.push((Some(Exploded::Assembled), tr!("ui.drawing_panel.assembled").to_string()));
+    choices.extend(app.session.doc.assembly.exploded.iter().map(|view| (Some(Exploded::View(view.id)), view.name.clone())));
+    if !choices.iter().any(|(choice, _)| *choice == current) {
+        choices.push((current, tr!("ui.drawing_panel.exploded_missing").to_string()));
+    }
+    choices
+}
+
 pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) -> bool {
     let sheet = active_sheet(app);
     let drawing = app.session.drawing("drawing.inspect").ok();
@@ -334,6 +354,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             Some(id) => drawing.view(id).filter(|view| Some(view.sheet) == sheet),
             None => drawing.views.iter().find(|view| Some(view.sheet) == sheet).map(|view| view.as_ref()),
         }?;
+        let has_parent = view.kind.parent().is_some();
+        // A base view that sets nothing draws the assembly: there's no parent to follow.
+        let exploded = if has_parent { view.settings.exploded } else { Some(view.settings.exploded.unwrap_or_default()) };
         drawing.resolve_view(view.id).ok().map(|settings| {
             // A list the view takes from its parent says so, but one the drawing's default gives (none) doesn't.
             let inherited = [settings.hide.set_by, settings.hide_bodies.set_by].iter().any(|by| matches!(by, SetBy::Parent(_)));
@@ -344,17 +367,18 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            (view.id, settings.scale.value, settings.visual_style.value, from, inherited, settings.flat.is_some())
+            (view.id, settings.scale.value, settings.visual_style.value, from, inherited, settings.flat.is_some(), has_parent, exploded)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, style, from, inherited, flat)) = resolved else {
+    let Some((view, scale, style, from, inherited, flat, has_parent, exploded)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
         view,
         scale: scale.to_string(),
         style,
+        exploded,
         bodies: None,
         inherited: false,
         shows: ShowsChoice::All,
@@ -366,6 +390,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         edit.shows = ShowsChoice::of(from.shows, edit.bodies.as_ref());
         edit.read_from = Some(from);
     }
+    let exploded_choices = exploded_choices(app, has_parent, edit.exploded);
+    let app_has_exploded = !app.session.doc.assembly.exploded.is_empty();
+    let mut exploded_index = exploded_choices.iter().position(|(choice, _)| *choice == edit.exploded).unwrap_or_default();
     let styles = VisualStyle::ALL;
     let labels = [
         tr!("ui.drawing_panel.visible"),
@@ -381,6 +408,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         crate::scenario::publish_handle("drawing:edit:style", row.rect.right_center() - egui::vec2(12.0, 0.0));
         if let Some(value) = styles.get(index) {
             edit.style = *value;
+        }
+        // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
+        // pattern view draws one body, not the assembly.
+        if !flat && (app_has_exploded || edit.exploded.is_some_and(|e| e != Exploded::Assembled)) {
+            let labels: Vec<_> = exploded_choices.iter().map(|(_, label)| label.as_str()).collect();
+            let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.exploded"), "drawing:edit:exploded", &mut exploded_index, &labels);
+            crate::scenario::publish_handle("drawing:edit:exploded", row.rect.right_center() - egui::vec2(12.0, 0.0));
+            if let Some((value, _)) = exploded_choices.get(exploded_index) {
+                edit.exploded = *value;
+            }
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
@@ -431,6 +468,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
     }
+    if edit.exploded != exploded {
+        let value = match edit.exploded {
+            None => Value::Null,
+            Some(Exploded::Assembled) => json!("assembled"),
+            Some(Exploded::View(id)) => json!(id),
+        };
+        settings.insert("exploded".into(), value);
+    }
     if let Some(from) = edit.read_from.as_ref().filter(|_| !flat) {
         if edit.shows.shows() != from.shows {
             settings.insert("shows".into(), json!(edit.shows.shows()));
@@ -471,7 +516,24 @@ pub(super) struct DimensionEdit {
     dimension: u64,
     offset: String,
     decimals: usize,
+    /// Which of the reading choices is picked: 0 projected, 1 the true model's.
+    reading: usize,
     text: String,
+}
+
+/// A dimension's reading choice, where it has one: its linear and length dimensions only along
+/// the segment (`aligned`, the one direction that can read the true length), and its angles.
+fn reading_choice(kind: &DimensionKind) -> Option<usize> {
+    let reading = match kind {
+        DimensionKind::Linear { direction: LinearDirection::Aligned, reading, .. }
+        | DimensionKind::Length { direction: LinearDirection::Aligned, reading, .. }
+        | DimensionKind::Angle { reading, .. } => reading,
+        _ => return None,
+    };
+    Some(match reading {
+        Reading::Projected => 0,
+        Reading::True => 1,
+    })
 }
 
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
@@ -479,8 +541,9 @@ fn offset_mm(typed: &str) -> Option<f64> {
     typed.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
-/// A placed dimension's options: how far its line sits from what it measures, how many decimals
-/// its number shows, and the text shown instead of the number (none: the number). Apply and OK
+/// A placed dimension's options: how far its line sits from what it measures, whether it reads
+/// the length or angle as the view shows it or as the model has it, how many decimals its number
+/// shows, and the text shown instead of the number (none: the number). Apply and OK
 /// change it through `drawing.dimension.edit`, in one undo step. Returns whether to close.
 pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
@@ -490,15 +553,16 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
-        Some((kind, item.offset_mm, usize::from(item.decimals), item.override_text.clone().unwrap_or_default()))
+        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default()))
     });
-    let Some((kind, offset, decimals, text)) = placed else {
+    let Some((kind, offset, decimals, reading, text)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
         dimension: selected,
         offset: format!("{offset} mm"),
         decimals,
+        reading: reading.unwrap_or(0),
         text: text.clone(),
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
@@ -512,6 +576,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         });
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
         ui_kit::text_row(ui, tr!("ui.drawing_panel.offset"), &mut edit.offset, "mm");
+        if reading.is_some() {
+            let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
+        }
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
@@ -537,6 +605,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if edit.decimals != decimals {
         set.insert("decimals".into(), json!(edit.decimals));
+    }
+    if reading.is_some_and(|now| now != edit.reading) {
+        set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));
     }
     let typed = edit.text.trim();
     if typed != text {

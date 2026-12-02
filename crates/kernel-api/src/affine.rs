@@ -4,7 +4,7 @@
 //! and the planar angle and curve helpers placement reads. Every value is plain numbers or the
 //! record's (`solidcore_record`), so the application holds no kernel type.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 
 use crate::Backend;
 
@@ -126,6 +126,19 @@ pub trait Affine: Backend {
     /// already holds it comes back unchanged. The new origin and axes; `None` for a number not
     /// finite or a line square to the plane.
     fn plane_onto_line(&self, origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])>;
+    /// The opposite corner of an axis-aligned rectangle from its anchor `a` and cursor `h`.
+    /// Width and height are full side lengths, also when `centered`. A square uses the larger
+    /// cursor extent or one supplied size; two sizes override it. `None` for invalid sizes,
+    /// non-finite or overflowing numbers, or a collapsed square. A normal rectangle may have
+    /// a collapsed extent during placement.
+    fn rectangle_corner(&self, a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]>;
+    /// A rectangle's base length and signed perpendicular cursor height. A zero height is
+    /// valid; a zero base, non-finite input or overflowing arithmetic returns `None`.
+    fn rectangle_three_point_dimensions(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)>;
+    /// The corners `[a, b, far_from_b, far_from_a]` on an edge and the cursor's side. A square
+    /// keeps the first edge's length; otherwise the cursor sets the perpendicular height.
+    /// A cursor on the edge chooses its left for a square. `None` for collapsed or bad geometry.
+    fn rectangle_three_point(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]>;
     /// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`:
     /// its width, and whether the frame stretches it. `None` for no area.
     fn fit_aspect(&self, bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)>;

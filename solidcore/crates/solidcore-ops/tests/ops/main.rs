@@ -15,8 +15,6 @@
 
 #[path = "../analytic_cv_edit.rs"]
 mod analytic_cv_edit;
-#[path = "../bead.rs"]
-mod bead;
 #[path = "../birail.rs"]
 mod birail;
 #[path = "../blend.rs"]
@@ -31,8 +29,12 @@ mod blend_hollow;
 mod blend_overflow_first;
 #[path = "../blend_room.rs"]
 mod blend_room;
+#[path = "../blend_seam_band.rs"]
+mod blend_seam_band;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
+#[path = "../centerline.rs"]
+mod centerline;
 #[path = "../check_cost.rs"]
 mod check_cost;
 #[path = "../classify_point_grazing_ray.rs"]
@@ -87,8 +89,6 @@ mod face_surface_eval;
 mod failure_code;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
-#[path = "../frame_trim.rs"]
-mod frame_trim;
 #[path = "../heal.rs"]
 mod heal;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
@@ -129,8 +129,6 @@ mod pie_slices_off_centre_arc;
 mod plane_cv_edit;
 #[path = "../plane_match.rs"]
 mod plane_match;
-#[path = "../plate_contact.rs"]
-mod plate_contact;
 #[path = "../prism.rs"]
 mod prism;
 #[path = "../profile_hook.rs"]
@@ -163,6 +161,8 @@ mod sweep_upright;
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
 mod tangent_rollover;
+#[path = "../trigger_matrix.rs"]
+mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
 #[path = "../tube_smb_round_trip.rs"]

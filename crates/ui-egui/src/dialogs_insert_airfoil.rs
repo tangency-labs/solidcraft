@@ -104,7 +104,7 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    fn points(h: &Harness) -> Vec<solidcore_record::Vec2> {
+    fn points(h: &Harness) -> Vec<solidcraft_kernel::api::record::Vec2> {
         let st = h.app.session.world_state().unwrap();
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         sk.points.iter().map(|p| p.pos).collect()
@@ -116,7 +116,7 @@ mod tests {
         st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.len()
     }
 
-    fn has(pts: &[solidcore_record::Vec2], x: f64, y: f64) -> bool {
+    fn has(pts: &[solidcraft_kernel::api::record::Vec2], x: f64, y: f64) -> bool {
         pts.iter().any(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9)
     }
 

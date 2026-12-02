@@ -414,3 +414,351 @@ fn no_faces_or_no_distance_is_invalid() {
     assert!(ex.offset_faces(&mut k, &mut b, &[f], 0.0).is_err());
     assert!(ex.offset_faces(&mut k, &mut b, &[f], f64::NAN).is_err());
 }
+
+/// A cylinder of radius `radius` and height `height` on the XY plane, its top edge rounded
+/// `round`.
+fn rim_rounded(k: &mut Kernel, radius: f64, height: f64, round: f64) -> Brep {
+    let mut b = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), radius, height).unwrap();
+    let rim = b
+        .edges()
+        .ids()
+        .find(|&e| {
+            let v = edge::start_vertex(&b, e).unwrap().unwrap();
+            edge::is_closed(&b, e).unwrap()
+                && (vertex::point(&b, v).unwrap().z - height).abs() < 1e-9
+        })
+        .unwrap();
+    fillet_edges(k, &mut b, &[rim], round, 1, 1, 1.0).unwrap();
+    b
+}
+
+/// The top of a rim-rounded cylinder at `z`: the plane face there with the most edges (a
+/// boss's foot on the round is a plane there too).
+fn top_at(b: &Brep, z: f64) -> FaceId {
+    b.face_list()
+        .iter()
+        .copied()
+        .filter(|&f| is_plane(b, f) && face_points(b, f).iter().all(|p| (p.z - z).abs() < 1e-9))
+        .max_by_key(|&f| face_points(b, f).len())
+        .unwrap()
+}
+
+/// A cylinder of radius `radius` and height `height`, its top edge rounded `round`: the
+/// round leaves out the r x r square at the rim (its centroid at R - r/2) less the quarter
+/// disc of the round's section (its centroid at R - r + 4r/(3 pi)), each turned about the
+/// axis (Pappus).
+fn rim_rounded_volume(radius: f64, height: f64, round: f64) -> f64 {
+    let (big, r) = (radius, round);
+    PI * big * big * height
+        - 2.0
+            * PI
+            * (r * r * (big - r / 2.0) - (PI * r * r / 4.0) * (big - r + 4.0 * r / (3.0 * PI)))
+}
+
+/// What a rim round of radius `round` on a cylinder of radius `radius` leaves out under its
+/// top plane, over the part of a region whose angular width at radius rho is `width(rho)`:
+/// the integral over rho in [lo, hi] (within the round, R - r <= lo < hi <= R) of
+/// (r - sqrt(r^2 - (rho - (R - r))^2)) width(rho) rho, by the midpoint rule after
+/// rho = hi - (hi - lo) u^2 (which takes the square-root end at hi out of the integrand).
+fn round_gap(radius: f64, round: f64, lo: f64, hi: f64, width: impl Fn(f64) -> f64) -> f64 {
+    let inner = radius - round;
+    let n = 200_000;
+    let mut sum = 0.0;
+    for i in 0..n {
+        let u = (f64::from(i) + 0.5) / f64::from(n);
+        let rho = hi - (hi - lo) * u * u;
+        let drho = 2.0 * (hi - lo) * u / f64::from(n);
+        let gap = round - (round * round - det::powi(rho - inner, 2)).max(0.0).sqrt();
+        sum += gap * width(rho) * rho * drho;
+    }
+    sum
+}
+
+/// A cylinder r 20, 60 high, its rim rounded r 2, with a 4 wide notch cut through the rim
+/// at +Y down to z 50 (x in [-2, 2], y from 16 out), its top moved up 2 (#22810). The cut
+/// leaves the round in two pieces split at its seam, between the notch's walls, on the top
+/// and the cylinder; they come off together, the cylinder continued on itself. The result
+/// is the part modelled 2 taller: the rounded cylinder 62 high less the notch, 12 deep
+/// inside the round's contact circle (rho 18) and down to the round outside it.
+#[test]
+fn a_rim_round_a_notch_cuts_follows_the_top() {
+    let mut k = Kernel::default();
+    let part = rim_rounded(&mut k, 20.0, 60.0, 2.0);
+    let notch = create_box(&mut k, Point3::new(-2.0, 16.0, 50.0), 4.0, 6.0, 11.0).unwrap();
+    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, notch).unwrap();
+    let top = top_at(&b, 60.0);
+    let mut ex = OffsetFacesExecutive::new();
+    let r = ex.offset_faces(&mut k, &mut b, &[top], 2.0);
+    assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
+    assert_eq!(ex.followed_blends(), 2);
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    // the notch's footprint in the disc: x in [-2, 2], 16 <= y <= sqrt(400 - x^2)
+    let footprint = 2.0 * 396f64.sqrt() + 400.0 * det::asin(0.1) - 64.0;
+    let gap = round_gap(20.0, 2.0, 18.0, 20.0, |rho| 2.0 * det::asin(2.0 / rho));
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) - (12.0 * footprint - gap);
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// The same cylinder with a hole r 2 at x 17 down to z 50, its wall cutting the round (it
+/// spans rho 15 to 19 across the contact circle at rho 18), the top moved up 2 (#22810).
+/// The round is one face whose top rail and ends the hole's wall cuts: it comes off alone,
+/// the hole's wall continued up to the sharp top. The part modelled 2 taller: the rounded
+/// cylinder 62 high less the hole, 12 deep but where the round dips under the top.
+#[test]
+fn a_rim_round_a_hole_cuts_follows_the_top() {
+    let mut k = Kernel::default();
+    let part = rim_rounded(&mut k, 20.0, 60.0, 2.0);
+    let tool = create_cylinder(&mut k, Point3::new(17.0, 0.0, 50.0), 2.0, 11.0).unwrap();
+    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+    let top = top_at(&b, 60.0);
+    let mut ex = OffsetFacesExecutive::new();
+    let r = ex.offset_faces(&mut k, &mut b, &[top], 2.0);
+    assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
+    assert_eq!(ex.followed_blends(), 1);
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    // the hole's angular width at rho: rho^2 + 17^2 - 34 rho cos(phi) <= 4
+    let gap = round_gap(20.0, 2.0, 18.0, 19.0, |rho| {
+        2.0 * det::acos(((rho * rho + 285.0) / (34.0 * rho)).clamp(-1.0, 1.0))
+    });
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) - (PI * 4.0 * 12.0 - gap);
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// #18277's script: a cylinder r 1, 3 high, its rim rounded r 0.1, a hole r 0.12 at x 0.85
+/// down to z 2 reaching into the round (rho 0.73 to 0.97, the contact circle at 0.9), the
+/// top moved up 0.8.
+#[test]
+fn a_small_hole_into_the_rim_round_follows_the_top_up() {
+    let mut k = Kernel::default();
+    let part = rim_rounded(&mut k, 1.0, 3.0, 0.1);
+    let tool = create_cylinder(&mut k, Point3::new(0.85, 0.0, 2.0), 0.12, 1.5).unwrap();
+    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+    let top = top_at(&b, 3.0);
+    let mut ex = OffsetFacesExecutive::new();
+    let r = ex.offset_faces(&mut k, &mut b, &[top], 0.8);
+    assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    let (c, h) = (0.85, 0.12);
+    let gap = round_gap(1.0, 0.1, 0.9, c + h, |rho| {
+        2.0 * det::acos(((rho * rho + c * c - h * h) / (2.0 * c * rho)).clamp(-1.0, 1.0))
+    });
+    let want = rim_rounded_volume(1.0, 3.8, 0.1) - (PI * h * h * 1.8 - gap);
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// #18277's script as SolidCraft runs it: the same part, but the hole off the cylinder's
+/// seam. SolidCraft starts a cylinder's circle 0.6131 rad round from +X and puts the hole at
+/// +X; here the seam stays at +X and the hole goes round by -0.6131 rad (and to two more
+/// places), and its tool stops at the top (z 2 to 3) as the script's does. The round's
+/// seam then stays in the face, and splits each of its rails into two edges at the seam's
+/// ends: one contact line in two pieces, which the face move took for a blend it could not
+/// put back. The part is the one above turned about the axis, so its volume is the same:
+/// the rounded cylinder 3.8 high less the hole, 1.8 deep but where the round dips under
+/// the top.
+#[test]
+fn a_small_hole_into_the_rim_round_off_its_seam_follows_the_top_up() {
+    let (c, h) = (0.85, 0.12);
+    let gap = round_gap(1.0, 0.1, 0.9, c + h, |rho| {
+        2.0 * det::acos(((rho * rho + c * c - h * h) / (2.0 * c * rho)).clamp(-1.0, 1.0))
+    });
+    let want = rim_rounded_volume(1.0, 3.8, 0.1) - (PI * h * h * 1.8 - gap);
+    for at in [-0.6131, PI / 2.0, PI] {
+        let mut k = Kernel::default();
+        let part = rim_rounded(&mut k, 1.0, 3.0, 0.1);
+        let centre = Point3::new(c * det::cos(at), c * det::sin(at), 2.0);
+        let tool = create_cylinder(&mut k, centre, h, 1.0).unwrap();
+        let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+        let top = top_at(&b, 3.0);
+        let mut ex = OffsetFacesExecutive::new();
+        let r = ex.offset_faces(&mut k, &mut b, &[top], 0.8);
+        assert!(
+            r.is_ok(),
+            "at {at}: {r:?}: {:?} {}",
+            ex.refusal(),
+            ex.reason()
+        );
+        assert_eq!(ex.followed_blends(), 1, "at {at}");
+        assert!(brep_is_manifold_solid(&b).unwrap(), "at {at}");
+        let got = volume(&k, &mut b);
+        assert!(near(got, want, 1e-9), "at {at}: volume {got}, want {want}");
+    }
+}
+
+/// The rim-rounded cylinder r 20, 60 high, rim round r 2, with `feature` joined on its top
+/// (standing across the round's contact circle at rho 18), the top moved by `distance`
+/// (#22810): the top's plane with the feature's underside on it.
+fn feature_on_the_rim_round_moved(feature: Brep, k: &mut Kernel, distance: f64) -> Brep {
+    let part = rim_rounded(k, 20.0, 60.0, 2.0);
+    let mut b = boolean_union(k, part, feature).unwrap();
+    // the top: of the plane faces at z 60, the largest (the feature's underside past the
+    // contact circle lies there too, facing down)
+    let at_top: Vec<FaceId> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            is_plane(&b, f) && face_points(&b, f).iter().all(|p| (p.z - 60.0).abs() < 1e-9)
+        })
+        .collect();
+    let mut areas: Vec<(f64, FaceId)> = at_top
+        .into_iter()
+        .map(|f| (face_area(k, &mut b, f, 1e-9).unwrap(), f))
+        .collect();
+    areas.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let top = areas[0].1;
+    let mut ex = OffsetFacesExecutive::new();
+    let r = ex.offset_faces(k, &mut b, &[top], distance);
+    assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
+    assert_eq!(ex.followed_blends(), 1);
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    b
+}
+
+/// #22810's script: a boss r 2, 5 high, at x 17 on the top of the rim-rounded cylinder (it
+/// spans rho 15 to 19 across the round's contact circle at rho 18, its underside overhanging
+/// the round past it), the top moved up 2. The result is the part modelled 2 taller with
+/// the boss's top where it was: the rounded cylinder 62 high (Pappus, `rim_rounded_volume`)
+/// and the boss standing on the plane z 62, 3 high, overhanging the round as before:
+/// pi 20^2 62 - 2 pi [r^2 (R - r/2) - (pi r^2/4)(R - r + 4r/(3 pi))] + pi 2^2 3
+/// = 77806.037 + 37.699 = 77843.736.
+#[test]
+fn a_boss_standing_on_the_rim_round_follows_the_top_up() {
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) + PI * 4.0 * 3.0;
+    assert!(near(want, 77_843.736, 1e-8), "the closed form {want}");
+    // on the round's seam (at +X), and turned off it: SolidCraft's script, whose cylinders
+    // start their circles 0.6131 rad round from +X, and a quarter turn
+    for at in [0.0, -0.6131, PI / 2.0] {
+        let mut k = Kernel::default();
+        let centre = Point3::new(17.0 * det::cos(at), 17.0 * det::sin(at), 60.0);
+        let boss = create_cylinder(&mut k, centre, 2.0, 5.0).unwrap();
+        let mut b = feature_on_the_rim_round_moved(boss, &mut k, 2.0);
+        let got = volume(&k, &mut b);
+        assert!(near(got, want, 1e-9), "at {at}: volume {got}, want {want}");
+    }
+}
+
+/// The same boss with the top moved down 1: the part modelled 1 lower, the boss 6 high
+/// standing on the plane z 59.
+#[test]
+fn a_boss_standing_on_the_rim_round_follows_the_top_down() {
+    let mut k = Kernel::default();
+    let boss = create_cylinder(&mut k, Point3::new(17.0, 0.0, 60.0), 2.0, 5.0).unwrap();
+    let mut b = feature_on_the_rim_round_moved(boss, &mut k, -1.0);
+    let want = rim_rounded_volume(20.0, 59.0, 2.0) + PI * 4.0 * 6.0;
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// A pad 4 x 4, 5 high, x 15 to 19 and y -2 to 2, on the same top (its far corners at rho
+/// sqrt(19^2 + 2^2) = 19.1, inside the rim, past the contact circle), the top moved up 2:
+/// the rounded cylinder 62 high and the pad 3 high, 16 x 3 = 48.
+#[test]
+fn a_pad_standing_on_the_rim_round_follows_the_top_up() {
+    let mut k = Kernel::default();
+    let pad = create_box(&mut k, Point3::new(15.0, -2.0, 60.0), 4.0, 4.0, 5.0).unwrap();
+    let mut b = feature_on_the_rim_round_moved(pad, &mut k, 2.0);
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) + 48.0;
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}
+
+/// Two pins of radius 0.07 and length 0.14 hanging from the bottom of a 4 x 4 x 1 block
+/// (corner at (-2, -2, 0)), their axes at x 1.5 and y -`y` and +`y`, so they overlap in a
+/// lens when `y` < 0.07.
+fn block_with_two_pins(k: &mut Kernel, y: f64) -> Brep {
+    let block = create_box(k, Point3::new(-2.0, -2.0, 0.0), 4.0, 4.0, 1.0).unwrap();
+    let pin = create_cylinder(k, Point3::new(1.5, -y, -0.14), 0.07, 0.14).unwrap();
+    let other = create_cylinder(k, Point3::new(1.5, y, -0.14), 0.07, 0.14).unwrap();
+    let b = boolean_union(k, block, pin).unwrap();
+    boolean_union(k, b, other).unwrap()
+}
+
+/// The area two circles of radius `r` with centres `2 y` apart have in common (a lens of
+/// half-width `sqrt(r^2 - y^2)`): two circular segments of half-angle `acos(y / r)`,
+/// 2 r^2 acos(y / r) - 2 y sqrt(r^2 - y^2); none for circles apart (`y` >= `r`).
+fn lens(r: f64, y: f64) -> f64 {
+    if y >= r {
+        return 0.0;
+    }
+    2.0 * r * r * det::acos(y / r) - 2.0 * y * (r * r - y * y).sqrt()
+}
+
+/// tangency-labs/solidcraft#24992: the block's bottom (z 0) moved `d` along its outward
+/// normal (down for `d` > 0), the pins staying as they are. The bottom then lies at
+/// z -`d`: the block is 4 x 4 x (1 + `d`) and the pins stand 0.14 - `d` below it, their
+/// section the two disks less the lens they share:
+/// 16 (1 + d) + (0.14 - d) (2 pi r^2 - lens).
+fn bottom_moved_past_two_pins(y: f64, d: f64) {
+    let r = 0.07;
+    let section = 2.0 * PI * r * r - lens(r, y);
+    // the kernel SolidCraft runs (every fix on)
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut b = block_with_two_pins(&mut k, y);
+    let before = volume(&k, &mut b);
+    let built = 16.0 + 0.14 * section;
+    // the body built is the closed form (the check of the check)
+    assert!(
+        near(before, built, 1e-9),
+        "y {y}: built {before}, want {built}"
+    );
+    let bottom: Vec<FaceId> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| is_plane(&b, f) && face_points(&b, f).iter().all(|p| p.z.abs() < 1e-9))
+        .collect();
+    assert_eq!(bottom.len(), 1, "y {y}: the block's bottom");
+    let mut ex = OffsetFacesExecutive::new();
+    let moved = ex.offset_faces(&mut k, &mut b, &bottom, d);
+    assert!(
+        moved.is_ok(),
+        "y {y}, d {d}: {moved:?}: {:?} {}",
+        ex.refusal(),
+        ex.reason()
+    );
+    assert!(brep_is_manifold_solid(&b).unwrap(), "y {y}, d {d}");
+    let want = 16.0 * (1.0 + d) + (0.14 - d) * section;
+    let got = volume(&k, &mut b);
+    assert!(
+        near(got, want, 1e-9),
+        "y {y}, d {d}: volume {got}, want {want}"
+    );
+}
+
+/// #24992's script: the pins overlap by 0.00001 (y 0.069995) and by 0.000002 (y 0.069999),
+/// the bottom moved out 0.07: 17.12 + 0.07 (2 pi 0.07^2 - lens) = 17.122155. The boolean
+/// takes pins this close for touching: the bottom's outline round them passes one vertex
+/// twice, between the pins, within its tolerance of both. The move split that vertex in two,
+/// one per pin, as if the pins' sides moved apart, and the two outlines on the moved bottom
+/// then ran along each other: refused as walls that would meet along a line. The sides stay
+/// where they are and still touch at the moved bottom, so the vertex stays one.
+#[test]
+fn a_bottom_moves_out_past_two_pins_overlapping_by_a_hair() {
+    let want = 17.12 + 0.07 * (2.0 * PI * 0.0049 - lens(0.07, 0.069995));
+    assert!((want - 17.122155).abs() < 1e-6, "the closed form {want}");
+    for y in [0.069995, 0.069999] {
+        bottom_moved_past_two_pins(y, 0.07);
+    }
+}
+
+/// The same pins overlapping by 0.00001, the bottom moved in 0.05: the block 4 x 4 x 0.95
+/// and the pins 0.19 long.
+#[test]
+fn a_bottom_moves_in_past_two_pins_overlapping_by_a_hair() {
+    bottom_moved_past_two_pins(0.069995, -0.05);
+}
+
+/// Beside them, the overlaps and the gap the move already built (0.00002 and 0.0002
+/// overlap, 0.00002 apart), which must keep building.
+#[test]
+fn a_bottom_moves_out_past_two_pins_overlapping_or_apart() {
+    for y in [0.06999, 0.0699, 0.07001] {
+        bottom_moved_past_two_pins(y, 0.07);
+    }
+}

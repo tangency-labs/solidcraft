@@ -23,3 +23,12 @@ SolidCraft or CAD dependency: callers hand it their limits, maths and functions 
 No file, network, process, environment, clock, randomness, `eval`, `import` or `this`; `sleep`
 throws. Limits, Stop and refusals can't be caught by a script's `try` / `catch`. Each run sits under
 `catch_unwind`, so an escaped panic becomes `ScriptError::Internal`.
+
+## Number parsing
+
+Every profile provides `parse_int(text)` (decimal), `parse_int(text, radix)` (base 2–36),
+and `parse_float(text)`, including method calls such as `"ff".parse_int(16)`.
+Both trim surrounding whitespace. Invalid text, integer overflow and invalid radices
+raise catchable script errors. Float parsing uses Rust's correctly rounded `f64` parser,
+without libm. As with other float helpers, NaN and infinity can be inspected inside a
+script, but cannot be returned across the JSON boundary.
