@@ -343,9 +343,8 @@ fn without_hairline_spans(ss: &SolvedSketch, curves: &[String]) -> Option<(usize
     let sketch = &ss.sketch;
     let hairline = |id: &str, profile: &solidcraft_sketch::Profile| {
         let Some(curve) = sketch.curves.iter().find(|curve| curve.id == id && !curve.construction && !curve.centerline) else { return false };
-        let on_loop = |p: solidcore_record::Vec2| {
-            profile.region.outer.segs.iter().any(|seg| seg.point_at(seg.closest_param(p)).dist(p) <= solidcraft_sketch::ENDPOINT_JOIN_TOL)
-        };
+        let on_loop =
+            |p| profile.region.outer.segs.iter().any(|seg| seg.point_at(seg.closest_param(p)).dist(p) <= solidcraft_sketch::ENDPOINT_JOIN_TOL);
         saved.get(id) == Some(&1)
             && !is_analytic(sketch, id)
             && !is_offset_output(sketch, id)
