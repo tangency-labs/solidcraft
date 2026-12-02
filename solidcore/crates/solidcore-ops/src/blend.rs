@@ -381,7 +381,9 @@ struct Stopped {
     roll_overs: Vec<RollOver>,
     /// The edges of each two blends whose bands cross only past free ends of their edges, two
     /// by two, where that was the band check's only refusal (the kernel's
-    /// `FilletSession::bands_crossing_past_ends`, #22798).
+    /// `FilletSession::bands_crossing_past_ends`, #22798); and of each two whose rails lie on
+    /// each other's run-ons past free ends, where the session then failed
+    /// (`FilletSession::run_ons_along_rails`, #24996). Built in turns either way.
     crossing: Vec<EdgeId>,
 }
 
@@ -1260,6 +1262,17 @@ fn pass_on(
                         stopped.mitred = s.mitred_edges();
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
+                    // (#24996) rounds on one surface whose run-ons the merge could not take
+                    // together, built in turns as crossing bands are
+                    for pair in s.run_ons_along_rails().chunks(2) {
+                        let noted = stopped
+                            .crossing
+                            .chunks(2)
+                            .any(|c| c == pair || c.iter().rev().eq(pair.iter()));
+                        if !noted {
+                            stopped.crossing.extend_from_slice(pair);
+                        }
+                    }
                     let names = names.unwrap_or_else(|| Names::of(s.target()));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
@@ -1970,7 +1983,9 @@ const NO_COMMENT: &str = "<no comment>";
 /// mitred ([`blend_ordered`] takes the [`Turn`]). Rounds whose bands cross only past free ends
 /// of their edges (neighbouring edges that share no vertex and end on a face beyond, such as a
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
-/// cross.
+/// cross; so are rounds whose rails lie on each other's run-ons past free ends of their edges
+/// (rounds of one radius either side of a notch in one edge, on one surface), where built
+/// together they fail.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor

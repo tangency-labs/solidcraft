@@ -213,22 +213,35 @@ pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Re
     patch_edges_with(first, at, spec)
 }
 
+/// How far from an edge of `body` a pick may lie and still be that edge's: the features before
+/// the patch may build the edge a little away from where it was when the design was saved.
+fn pick_reach(body: &Body) -> f64 {
+    body.size() * 0.05 + 1e-6
+}
+
 /// The bodies (indices into `bodies`, the first among them) holding the edges picked at `at`,
 /// when some pick is on another body than the first; `None` when every pick is on the first, or
 /// one is on none (the fill then reports it).
+///
+/// A pick on an edge of the first body is the first body's. Any other pick is the body's whose
+/// edge comes nearest it, within the reach the fill itself finds a pick's edge in on that body
+/// ([`pick_reach`]), the first body among them: a loop across several surfaces follows its edges
+/// as far as a loop on one surface does when an earlier feature builds them a little elsewhere.
 fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
-    // A pick within ten times the drawing tolerance of an edge's polyline lies on that edge.
-    let on = |b: &Body, p: Vec3| -> Option<f64> {
-        let tol = (b.size() * 1e-4).max(1e-6);
-        b.nearest_edge(p, tol).ok().flatten().map(|(_, d)| d).filter(|d| *d <= tol * 10.0)
-    };
+    // The distance from `p` to the nearest edge's polyline, drawn within `tol`.
+    let nearest = |b: &Body, p: Vec3, tol: f64| b.nearest_edge(p, tol).ok().flatten().map(|(_, d)| d);
+    let drawn = |b: &Body| (b.size() * 1e-4).max(1e-6);
     let first = bodies.first()?;
     let mut owners = vec![0];
     for p in at {
-        if on(first, *p).is_some() {
+        // A pick within ten times the drawing tolerance of an edge's polyline lies on that edge.
+        let tol = drawn(first);
+        if nearest(first, *p, tol).is_some_and(|d| d <= tol * 10.0) {
             continue;
         }
-        let (k, _) = bodies.iter().enumerate().skip(1).filter_map(|(k, b)| on(b, *p).map(|d| (k, d))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        // The first of the nearest wins a tie, so the first body before any other.
+        let within = |(k, b): (usize, &&Body)| nearest(b, *p, drawn(b)).filter(|d| *d <= pick_reach(b)).map(|d| (k, d));
+        let (k, _) = bodies.iter().enumerate().filter_map(within).min_by(|a, b| a.1.total_cmp(&b.1))?;
         if !owners.contains(&k) {
             owners.push(k);
         }
@@ -256,10 +269,10 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     }
     body.require_brep("patch")?;
     let record = crate::native::brep_record(body)?;
-    let chain = picked_loop(&record, at, body.size() * 0.05 + 1e-6)?;
+    let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let e = nearest_edge(&record, *p, body.size() * 0.05 + 1e-6).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -645,8 +658,7 @@ pub fn patch_edges_crowned(body: &Body, at: &[Vec3], crown: f64) -> Result<Body>
 /// What `crate::patch_edges` makes with `crown` 0.
 pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
     let record = crate::native::brep_record(body)?;
-    let reach = body.size() * 0.05 + 1e-6;
-    let chain = picked_loop(&record, at, reach)?;
+    let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut sides = Vec::with_capacity(chain.len());
     for &(e, forward) in &chain {
         sides.push(Side::new(&record, e, forward)?);
@@ -1802,6 +1814,44 @@ mod tests {
             let e = patch_edges_crowned(&open, &rim, crown).unwrap_err();
             assert!(e.to_string().contains("crown must be between -0.9 and 3"), "crown {crown}: {e}");
         }
+    }
+
+    /// A loop across two surfaces follows its edges as far as a loop on one surface does. Two
+    /// L-shaped walls 5 high whose top edges close the square 0..10 × 0..10 at z = 5; each wall's
+    /// corners span 10 × 10 × 5, so its size is 15 and a pick finds an edge within 0.05 × 15 =
+    /// 0.75 of it. The picks are the middles of the top edges moved 0.3 into the square, as they
+    /// would be had a feature before the patch built the walls 0.3 further out since the design
+    /// was saved: the walls are sewn for the fill and the patch is the square's plane, of area
+    /// 10 × 10 = 100, on the four top edges. A pick 1 from the nearest edge is past the reach of
+    /// every wall and is refused by name, as on one surface.
+    #[test]
+    fn a_loop_across_two_surfaces_follows_edges_that_moved_within_the_picks_reach() {
+        let line = |a: [f64; 2], b: [f64; 2]| solidcore_record::Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let wall = |corners: [[f64; 2]; 3]| {
+            let chain = vec![line(corners[0], corners[1]), line(corners[1], corners[2])];
+            crate::extrude_sheet(&Plane::XY, &[chain], 0.0, 5.0).unwrap()
+        };
+        let (first, second) = (wall([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]), wall([[10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]));
+        assert!((first.size() - 15.0).abs() < 1e-12 && (second.size() - 15.0).abs() < 1e-12, "{} {}", first.size(), second.size());
+        let spec = super::PatchSpec::default();
+        let square = |lid: &Body| {
+            assert!(lid.is_surface());
+            assert_eq!(lid.face_count(), 1, "one face");
+            assert!(matches!(first_surface(lid), b::Surface::Plane { .. }), "the square's plane");
+            assert_eq!(record(lid).edges.len(), 4, "the four top edges");
+            let area = measure(lid).unwrap().area;
+            assert!((area - 100.0).abs() < 1e-9, "the square's area: {area}");
+        };
+        let moved = [Vec3::new(5.0, 0.3, 5.0), Vec3::new(9.7, 5.0, 5.0), Vec3::new(5.0, 9.7, 5.0), Vec3::new(0.3, 5.0, 5.0)];
+        square(&super::patch_edges_across(&[&first, &second], &moved, &spec).unwrap());
+        // The same loop asked of the other wall first, and picked on the edges themselves.
+        square(&super::patch_edges_across(&[&second, &first], &moved, &spec).unwrap());
+        let on = [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)];
+        square(&super::patch_edges_across(&[&first, &second], &on, &spec).unwrap());
+        // Past the reach of both walls: no edge there.
+        let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
+        let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();
+        assert!(e.to_string().contains("no edge at [5, 1, 5]"), "{e}");
     }
 }
 
