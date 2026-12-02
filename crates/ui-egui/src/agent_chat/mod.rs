@@ -584,7 +584,7 @@ pub struct AgentChat {
     auth_status: Option<String>,
     /// A message typed before the agent was ready: its text, whether the view goes with it, its
     /// place in the conversation, and its files.
-    pub(crate) queued: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    queued: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
     /// Messages typed while the agent works, in order. They go as one prompt when the turn ends
     /// (or at once with Send now); after Stop they wait for Send.
     pub pending: Vec<Pending>,
@@ -691,7 +691,7 @@ pub struct AgentChat {
     turn_warning: Option<String>,
     /// Latest token / context-window usage reported by the backend (`None` until reported).
     pub usage: Option<backend::Usage>,
-    pub(crate) held: Vec<Held>,
+    held: Vec<Held>,
     next_approval: u64,
     /// The chat's control endpoint: the port, and its requests.
     pub tools_port: Option<u16>,
@@ -784,6 +784,14 @@ impl AgentChat {
 
     pub(crate) fn has_active_turn(&self) -> bool {
         self.turn.is_some()
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
     }
 
     pub(crate) fn target_tab(&self) -> Option<u64> {

@@ -2244,15 +2244,15 @@ fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
         let on_active = crate::agent_chat::is_turn_on_active_tab(app);
         let active_turn_here = chat.has_active_turn() && on_active;
         let busy_here = chat.state() == crate::agent_chat::State::Busy && on_active;
-        let held_here = !chat.held.is_empty() && on_active;
-        return !active_turn_here && !busy_here && !busy_starting && chat.queued.is_none() && !held_here && !app.chat_jobs.is_busy();
+        let held_here = chat.has_held() && on_active;
+        return !active_turn_here && !busy_here && !busy_starting && !chat.has_queued() && !held_here && !app.chat_jobs.is_busy();
     }
     !chat.has_active_turn()
         && chat.state() != crate::agent_chat::State::Busy
         && !busy_starting
-        && chat.queued.is_none()
+        && !chat.has_queued()
         && chat.pending.is_empty()
-        && chat.held.is_empty()
+        && !chat.has_held()
         && !app.chat_jobs.is_busy()
 }
 
@@ -2745,9 +2745,9 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     if app.preferences.agent_shared_session {
         let keep_turn = app.agent_chat.has_active_turn()
             || app.agent_chat.state() == crate::agent_chat::State::Busy
-            || app.agent_chat.queued.is_some()
+            || app.agent_chat.has_queued()
             || !app.agent_chat.pending.is_empty()
-            || !app.agent_chat.held.is_empty()
+            || app.agent_chat.has_held()
             || crate::agent_chat::is_busy_in_background(app);
         app.docs.parked_agent_chat = None;
         if keep_turn {
