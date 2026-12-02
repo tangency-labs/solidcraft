@@ -1559,21 +1559,24 @@ enum Place {
 /// the lone vertices of each loop land on the other at the same share of the length between the
 /// pairs; with no pair at all, each lands on the nearest point of the segment its walk puts it
 /// on. Vertices pinned to one connector on both loops pair: `a` is paired from its first pinned
-/// vertex, and the cuts and the start are given back in `a`'s own numbering.
+/// vertex, and the cuts and the start are given back in `a`'s own numbering. With
+/// `pair_starts` (`b` a smooth section started beside `a`'s vertex 0), the two vertices 0 pair.
 fn correspond(
     a: &Traced,
     fa: Frame,
     b: &Traced,
     fb: Frame,
     section: usize,
+    pair_starts: bool,
 ) -> Result<Correspondence> {
     let m = a.segs.len();
-    let Some(k) = (0..m).find(|&i| a.mark(i).pin.is_some()).filter(|&k| k > 0) else {
-        return pair_loops(a, fa, b, fb, section);
+    let first_pin = (0..m).find(|&i| a.mark(i).pin.is_some());
+    let Some(k) = first_pin.filter(|&k| k > 0 && !pair_starts) else {
+        return pair_loops(a, fa, b, fb, section, pair_starts);
     };
     let mut turned = a.clone();
     turned.rotate_left(k);
-    let c = pair_loops(&turned, fa, b, fb, section)?;
+    let c = pair_loops(&turned, fa, b, fb, section, false)?;
     // Segment i of the turned loop is segment i + k of `a`, and `a`'s vertex 0 is the turned
     // loop's vertex m - k: once cut, after every cut before it.
     let v = wrap(m - k, m);
@@ -1589,17 +1592,29 @@ fn correspond(
 }
 
 /// The columns of `b` the pinned vertices of `a` pair with, in order round `a` from its vertex
-/// 0 (which is pinned): `(row, column)`, each column counted on round `b` from the first's so
-/// they increase within one turn.
-fn pinned_pairs(a: &Traced, b: &Traced, section: usize) -> Result<Vec<(usize, usize)>> {
+/// 0 (which is pinned, or with `pair_starts` paired with `b`'s vertex 0): `(row, column)`, each
+/// column counted on round `b` from the first's so they increase within one turn.
+fn pinned_pairs(
+    a: &Traced,
+    b: &Traced,
+    section: usize,
+    pair_starts: bool,
+) -> Result<Vec<(usize, usize)>> {
     let n = b.segs.len();
     let mut out: Vec<(usize, usize)> = Vec::new();
+    // A smooth section's start pairs with the vertex 0 it was started beside.
+    if pair_starts {
+        out.push((0, 0));
+    }
     let mut last_pin: Option<usize> = None;
     for i in 0..a.segs.len() {
         let Some(c) = a.mark(i).pin else {
             continue;
         };
-        let j = b.pinned(c).ok_or_else(unpaired)?;
+        let Some(j) = b.pinned(c) else {
+            // (every connector is pinned on every section)
+            return Err(unpaired());
+        };
         let mut col = j;
         if let Some(&(_, prev)) = out.last() {
             // At most one turn on: the pins are within one turn of the first.
@@ -1626,32 +1641,35 @@ fn pinned_pairs(a: &Traced, b: &Traced, section: usize) -> Result<Vec<(usize, us
 }
 
 /// The column bounds of every row (0 to m) that force a walk from (0, `pins[0].1`) through each
-/// pinned pair: row `i_p` only at its column `c_p`, and the rows after it from `c_p + 1` up to
-/// the next pin's column (the last ones up to one turn on from the start).
+/// pinned pair `(i_p, c_p)` (rows and columns increasing, the first at row 0): a row reaches no
+/// further than the column of the first pin at or after it (one turn on from the start past the
+/// last), and starts no earlier than one past the column of the last pin before it. So row
+/// `i_p` ends at `c_p` and row `i_p + 1` starts at `c_p + 1`, and only the pair step from
+/// `(i_p, c_p)` joins them; `b`'s vertices between two pins land alone on `a`'s segments
+/// between them, along any row of the strip, the pin's own row included.
 fn pinned_bounds(m: usize, n: usize, pins: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
     let s = pins.first().map_or(0, |p| p.1);
     let (mut lo, mut hi) = (vec![s; m + 1], vec![s + n; m + 1]);
-    for (q, &(i, c)) in pins.iter().enumerate() {
-        let (next_row, next_col) = pins.get(q + 1).copied().unwrap_or((m + 1, s + n));
-        if let (Some(l), Some(h)) = (lo.get_mut(i), hi.get_mut(i)) {
-            (*l, *h) = (c, c);
+    for (r, (l, h)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+        if let Some(&(_, c)) = pins.iter().rev().find(|p| p.0 < r) {
+            *l = c + 1;
         }
-        for r in i + 1..next_row.min(m + 1) {
-            if let (Some(l), Some(h)) = (lo.get_mut(r), hi.get_mut(r)) {
-                (*l, *h) = (c + 1, next_col);
-            }
+        if let Some(&(_, c)) = pins.iter().find(|p| p.0 >= r) {
+            *h = c;
         }
     }
     (lo, hi)
 }
 
-/// [`correspond`] for `a` started at its first pinned vertex, if it has any.
+/// [`correspond`] for `a` started at its first pinned vertex, if it has any (or at the vertex 0
+/// paired with `b`'s by `pair_starts`).
 fn pair_loops(
     a: &Traced,
     fa: Frame,
     b: &Traced,
     fb: Frame,
     section: usize,
+    pair_starts: bool,
 ) -> Result<Correspondence> {
     let (ha, hb): (Vec<bool>, Vec<bool>) = (
         (0..a.segs.len()).map(|i| a.is_hard(i)).collect(),
@@ -1662,9 +1680,17 @@ fn pair_loops(
         b: Side::new(&b.segs, &hb, fb)?,
     };
     let (m, n) = (g.a.count(), g.b.count());
-    let pins = pinned_pairs(a, b, section)?;
+    let pins = pinned_pairs(a, b, section, pair_starts)?;
     let cells = (m + 1).saturating_mul(n + 1);
-    let w = if let Some(&(_, s)) = pins.first() {
+    // Only connectors pin the walk of a grid past the whole-grid bound: a smooth section's start
+    // pair alone is left to the band, which pairs such sections as before.
+    let connected = pins.len() > usize::from(pair_starts);
+    let pinned = if cells > MAX_CELLS && !connected {
+        None
+    } else {
+        pins.first()
+    };
+    let w = if let Some(&(_, s)) = pinned {
         // Pinned pairs are a walk's fixed nodes: the whole grid is searched between them, from
         // the first, with no search over the starts.
         if cells > MAX_CELLS {
@@ -2791,16 +2817,19 @@ fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Opti
 /// no feature at all: the first such section keeps its own start, and each later one starts at
 /// its point nearest the start of the section before it, both seen from their centroids in the
 /// frame the pairing compares sections in (the first of equal nearest points along it from its
-/// own start); that start is a feature. The sections come back started at a feature, and the
-/// matched `joins` say which segments go on the run of the one before: where no section has a
-/// feature. With no `joins`, the sections match exactly as [`match_loft_sections`] matches them.
+/// own start); that start is a feature, and it pairs with the start it was found beside (one
+/// vertex pair, no lone vertex beside a corner). The sections come back started at a feature,
+/// and the matched `joins` say which segments go on the run of the one before: where no
+/// section has a feature. With no `joins`, the sections match exactly as [`match_loft_sections`] matches them.
 ///
 /// `connectors` are points the walls must join: each one point on every section, in loft
 /// order. Each point is a hard vertex of its section (a vertex within 1e-5 along the loop of
-/// it, the zone tolerance, otherwise a cut of its piece), and the points of one connector pair: between two
-/// connectors the vertices pair as without them, within that strip; a full circle's breaks keep
+/// it, the zone tolerance, otherwise a cut of its piece), and the points of one connector
+/// pair: between two connectors the vertices pair as without them, within that strip; a full circle's breaks keep
 /// the connector's point and spread between the points at the shares of today's angles.
-/// Connectors meeting on every section are one.
+/// Connectors meeting on every section are one. Connectors that each run through a vertex of
+/// the match without them (within 1e-5 on every section) leave it as it is: the match is that
+/// one, with them named.
 ///
 /// `guides` are a loft's rails, each one point on every section where it meets it, in loft
 /// order. A rail cuts nothing and pairs no vertex: it turns the pairing of smooth sections. A
@@ -2824,6 +2853,82 @@ fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Opti
 /// round the first, and [`SweepFailure::LoftConnectorsTooLarge`] for connectors on sections
 /// whose pairing grid is past [`MAX_CELLS`].
 pub fn match_loft_section_runs(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SectionPoint>],
+    guides: &[Vec<SectionPoint>],
+    max_segments: usize,
+) -> Result<LoftMatch> {
+    let plain = match_runs(sections, joins, &[], guides, max_segments);
+    if connectors.is_empty() {
+        return plain;
+    }
+    // Connectors through vertices the match without them already joins ask nothing of it:
+    // the match is that one, with the connectors named.
+    if let Ok(m) = &plain {
+        if let Some(columns) = matched_columns(sections, m, connectors) {
+            return Ok(named(m.clone(), connectors, &columns));
+        }
+    }
+    match_runs(sections, joins, connectors, guides, max_segments)
+}
+
+/// For each connector, the vertex of the matched sections `m` it runs through (its point on
+/// every section within [`MIN_EDGE`] of that section's vertex there); `None` when one runs
+/// through none, or is not a point of its sections.
+fn matched_columns(
+    sections: &[LoftSection],
+    m: &LoftMatch,
+    connectors: &[Vec<SectionPoint>],
+) -> Option<Vec<usize>> {
+    let count = m.sections.first().map_or(0, |s| s.segs.len());
+    let mut out = Vec::new();
+    for points in connectors {
+        if points.len() != sections.len() {
+            return None;
+        }
+        let mut at = Vec::new();
+        for (s, p) in sections.iter().zip(points) {
+            if !(0.0..=1.0).contains(&p.fraction) {
+                return None;
+            }
+            at.push(s.segs.get(p.piece)?.point_at(p.fraction));
+        }
+        let column = (0..count).find(|&k| {
+            m.sections.iter().zip(&at).all(|(ms, q)| {
+                ms.segs
+                    .get(k)
+                    .is_some_and(|seg| dist(seg.start(), *q) < MIN_EDGE)
+            })
+        })?;
+        out.push(column);
+    }
+    Some(out)
+}
+
+/// The match `m` with each connector named at its vertex `columns[c]` among the connectors it
+/// shows (the first of two through one vertex), in the order of their vertices.
+fn named(mut m: LoftMatch, connectors: &[Vec<SectionPoint>], columns: &[usize]) -> LoftMatch {
+    for (c, (&k, points)) in columns.iter().zip(connectors).enumerate() {
+        match m.shown.iter_mut().find(|s| s.vertex == k) {
+            Some(s) => {
+                if s.connector.is_none() {
+                    s.connector = Some(c);
+                }
+            }
+            None => m.shown.push(ShownConnector {
+                connector: Some(c),
+                vertex: k,
+                points: points.clone(),
+            }),
+        }
+    }
+    m.shown.sort_by_key(|s| s.vertex);
+    m
+}
+
+/// [`match_loft_section_runs`] matched with the connectors pinned.
+fn match_runs(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<SectionPoint>],
@@ -3006,6 +3111,9 @@ pub fn match_loft_section_runs(
             operation: OP,
             reason: "a loft section has no length or a point that is not finite",
         })?;
+        // Whether this is a smooth section started beside its neighbour's start: the two starts
+        // are then one pair.
+        let mut pair_starts = false;
         if joined {
             // Started at a feature: its first, or for one smooth run the start rule's point
             // (with a rail, where the rail's point pairs by share of length).
@@ -3022,8 +3130,10 @@ pub fn match_loft_section_runs(
                 });
                 if let Some(r) = by_rail {
                     l = r;
+                    pair_starts = true;
                 } else if let Some(at) = before {
                     l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                    pair_starts = true;
                 }
                 if let Some(h) = l.hard.first_mut() {
                     *h = true;
@@ -3042,7 +3152,7 @@ pub fn match_loft_section_runs(
         else {
             return Err(unpaired());
         };
-        let c = correspond(prev, fa, &l, w.frame, k)?;
+        let c = correspond(prev, fa, &l, w.frame, k, pair_starts)?;
         let prev_segs = prev.segs.clone();
         for &q in &paired {
             if let Some(r) = done.get_mut(q).and_then(Option::as_mut) {
@@ -4913,6 +5023,79 @@ mod tests {
         let turn = 20f64.to_radians();
         for (was, now) in starts(&plain[1]).iter().zip(starts(&m.sections[1])) {
             assert!(apart(angle(now), angle(*was) + turn) < 1e-9, "{was:?} turned to {now:?}");
+        }
+    }
+
+    /// A 60 x 30 rectangle on z = 0 and a closed spline of five smooth cubic spans (one drawn
+    /// curve, wound the other way) on z = 40. The spline's start pairs with the rectangle's
+    /// start corner: the match shows one connector at each corner and nothing else, and every
+    /// section has four runs. Every pair and the whole set of the connectors it shows, given
+    /// back, match exactly as without them; two of them moved along the spline still pair (the
+    /// walk between pins next to each other takes the spline's vertices between them alone).
+    #[test]
+    fn connectors_the_match_shows_reproduce_it() {
+        let rect = poly(&[(-30.0, -15.0), (30.0, -15.0), (30.0, 15.0), (-30.0, 15.0)]);
+        let fit = [
+            p(-3.5, 31.5),
+            p(41.5, 16.5),
+            p(-13.9, -26.5),
+            p(-10.7, 0.0),
+            p(-30.0, 20.0),
+        ];
+        // A closed Catmull-Rom spline through the points: tangent joins, cubic spans.
+        let at_fit = |i: usize| fit[i % 5];
+        let slope = |i: usize| (at_fit(i + 1) - at_fit(i + 4)) * 0.5;
+        let spline: Vec<Seg2> = (0..5)
+            .map(|i| Seg2::Cubic {
+                p0: at_fit(i),
+                p1: at_fit(i) + slope(i) * (1.0 / 3.0),
+                p2: at_fit(i + 1) - slope(i + 1) * (1.0 / 3.0),
+                p3: at_fit(i + 1),
+            })
+            .collect();
+        let given = [at(0.0, rect.clone()), at(40.0, spline)];
+        let joins = vec![vec![false; 4], vec![true; 5]];
+        let plain = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&plain.sections);
+        for m in &plain.sections {
+            assert_eq!(m.joins.iter().filter(|j| !**j).count(), 4, "{:?}", m.joins);
+        }
+        assert_eq!(plain.shown.len(), 4, "{:?}", plain.shown);
+        let corners: Vec<Vec2> = rect.iter().map(Seg2::start).collect();
+        for (i, c) in plain.shown.iter().enumerate() {
+            let q = c.points[0];
+            let at_rect = rect[q.piece].point_at(q.fraction);
+            assert!(corners.iter().any(|k| dist(*k, at_rect) < 1e-9), "{i}: {at_rect:?}");
+        }
+        let all: Vec<Vec<SectionPoint>> = plain.shown.iter().map(|c| c.points.clone()).collect();
+        let mut sets: Vec<Vec<Vec<SectionPoint>>> = Vec::new();
+        for (i, a) in all.iter().enumerate() {
+            for b in all.iter().skip(i + 1) {
+                sets.push(vec![a.clone(), b.clone()]);
+            }
+        }
+        sets.push(all.clone());
+        for set in &sets {
+            let m = match_loft_section_runs(&given, &joins, set, &[], 1000).unwrap();
+            assert_eq!(m.sections, plain.sections);
+            let named = m.shown.iter().filter(|c| c.connector.is_some()).count();
+            assert_eq!(named, set.len());
+            assert_eq!(m.shown.len(), 4);
+        }
+        // The second and third moved along the spline's spans: pinned pairs next to each other.
+        let moved: Vec<Vec<SectionPoint>> = all[1..3]
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                let f = c[1].fraction;
+                c[1].fraction = if f < 0.5 { f + 0.05 } else { f - 0.05 };
+                c
+            })
+            .collect();
+        let m = match_loft_section_runs(&given, &joins, &moved, &[], 1000).unwrap();
+        sound(&m.sections);
+        for c in 0..2 {
+            assert!(m.shown.iter().any(|s| s.connector == Some(c)), "{:?}", m.shown);
         }
     }
 }
