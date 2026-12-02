@@ -235,11 +235,9 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
             return Err(invalid(format!("Hole {} crosses the plate's edge", i + 1)));
         }
     }
-    let to3 = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
     for (i, (a, b)) in ends.iter().enumerate() {
         for (j, (c, d)) in ends.iter().enumerate().skip(i + 1) {
-            let (m, n) = solidcraft_geom::mesh_distance::closest_on_segments(to3(*a), to3(*b), to3(*c), to3(*d));
-            if m.dist(n) <= 2.0 * r + TOL {
+            if seg_dist(*a, *b, *c, *d) <= 2.0 * r + TOL {
                 return Err(invalid(format!("Holes {} and {} overlap", i + 1, j + 1)));
             }
         }
@@ -664,6 +662,128 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     Ok(())
 }
 
+/// How much a [`Check`] matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckLevel {
+    Ok,
+    Info,
+    Warn,
+    Err,
+}
+
+/// One line of a plate type's checks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub level: CheckLevel,
+    pub text: String,
+}
+
+/// A plate type's placeholder checks, with `bolt` as d: edge distances under 1.5d, spacing under
+/// 2.5d, holes that cut into the steel of `section` (the end plate's projected section, as
+/// [`EndFrame::section`]), chamfers that don't fit and a plate that doesn't cover the section.
+/// The face plate's lines follow, prefixed "Face plate: " and without its Info lines; Info comes
+/// last.
+pub fn checks(end: &PlateNums, face: Option<&PlateNums>, holes: &[HoleAt], bolt: f64, section: &[Vec<[f64; 2]>]) -> Vec<Check> {
+    let holes = holes.get(..MAX_HOLES).unwrap_or(holes);
+    let mut out = plate_checks(end, holes, bolt, Some(section));
+    if let Some(face) = face {
+        let face = plate_checks(face, holes, bolt, None).into_iter().filter(|c| c.level != CheckLevel::Info);
+        out.extend(face.map(|c| Check { text: format!("Face plate: {}", c.text), ..c }));
+    }
+    out.sort_by_key(|c| c.level == CheckLevel::Info);
+    out.push(Check { level: CheckLevel::Info, text: "These checks are placeholders; the standards rules come later".into() });
+    out
+}
+
+/// One plate's checks; the steel and cover checks only with a `section`.
+fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[f64; 2]>]>) -> Vec<Check> {
+    use CheckLevel::*;
+    let line = |level, text: &str| Check { level, text: text.into() };
+    let f = |v: f64| frame::short((v * 10.0).round() / 10.0);
+    let mut out = Vec::new();
+    let (w, h, [cc, top, bottom, hole_top, hole_bottom]) = (p.x1 - p.x0, p.y1 - p.y0, p.ch);
+    if !(w > 0.0 && h > 0.0 && p.t > 0.0) {
+        out.push(line(Err, "Plate width, height and thickness must be more than 0"));
+    }
+    if p.ch.iter().any(|v| !(*v >= 0.0)) {
+        out.push(line(Err, "Chamfers can't be negative"));
+    }
+    if !(p.slot >= 0.0) {
+        out.push(line(Err, "The slot length can't be negative"));
+    }
+    let cc = cc.max(0.0);
+    if cc > w.min(h) / 2.0 {
+        out.push(line(Err, "The corner chamfer is more than half the plate's width or height"));
+    }
+    if top + bottom > p.t {
+        out.push(line(Err, "The top and bottom edge chamfers add up to more than the plate thickness"));
+    }
+    if hole_top + hole_bottom > p.t {
+        out.push(line(Err, "The top and bottom hole chamfers add up to more than the plate thickness"));
+    }
+    let r = p.hole / 2.0;
+    let ends: Vec<(Vec2, Vec2)> = holes.iter().map(|h| slot_ends(h, p.slot.max(0.0))).collect();
+    // Each chamfered corner and the way out of it along its diagonal.
+    let corners = [(p.x0, p.y0, -1.0, -1.0), (p.x1, p.y0, 1.0, -1.0), (p.x1, p.y1, 1.0, 1.0), (p.x0, p.y1, -1.0, 1.0)];
+    for (i, (a, b)) in ends.iter().enumerate() {
+        // The edge distance from the centre of the slot's nearer end, as for a round hole.
+        let e = [a, b]
+            .into_iter()
+            .flat_map(|q| {
+                let diag = corners
+                    .map(|(x, y, sx, sy)| if cc > 0.0 { ((x - q.x) * sx + (y - q.y) * sy - cc) / std::f64::consts::SQRT_2 } else { f64::INFINITY });
+                [q.x - p.x0, p.x1 - q.x, q.y - p.y0, p.y1 - q.y].into_iter().chain(diag)
+            })
+            .fold(f64::INFINITY, f64::min);
+        if e < r {
+            out.push(line(Err, &format!("Hole {} is off the plate", i + 1)));
+        } else if e < 1.5 * d {
+            out.push(line(Warn, &format!("Hole {}: edge distance {} (from the slot end's centre) is under 1.5d = {}", i + 1, f(e), f(1.5 * d))));
+        }
+        if section.is_some_and(|s| cuts_steel(s, *a, *b, r)) {
+            out.push(line(Warn, &format!("Hole {} cuts into the profile's steel", i + 1)));
+        }
+    }
+    for (i, (a, b)) in ends.iter().enumerate() {
+        for (j, (c, e)) in ends.iter().enumerate().skip(i + 1) {
+            let s = seg_dist(*a, *b, *c, *e);
+            if s < 2.5 * d {
+                out.push(line(Warn, &format!("Holes {} and {} are {} apart at their nearest, under 2.5d = {}", i + 1, j + 1, f(s), f(2.5 * d))));
+            }
+        }
+    }
+    if holes.is_empty() {
+        out.push(line(Info, "No holes yet: choose Hole and click in the sketch"));
+    } else if out.is_empty() {
+        let n = holes.len();
+        out.push(line(Ok, &format!("{n} hole{}: edge distances and spacing look fine", if n == 1 { "" } else { "s" })));
+    }
+    let bb: solidcraft_geom::Aabb2 = section.and_then(|s| s.first()).into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect();
+    if !bb.is_empty() && !(p.x0 <= bb.min.x + 0.01 && p.x1 >= bb.max.x - 0.01 && p.y0 <= bb.min.y + 0.01 && p.y1 >= bb.max.y - 0.01) {
+        out.push(line(Info, "The plate doesn't cover the whole section"));
+    }
+    out
+}
+
+/// The distance between segments `a`–`b` and `c`–`d`.
+fn seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    let to3 = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
+    let (m, n) = solidcraft_geom::mesh_distance::closest_on_segments(to3(a), to3(b), to3(c), to3(d));
+    m.dist(n)
+}
+
+/// Whether the hole of radius `r` round `a`–`b` overlaps the section's steel: inside its outer
+/// loop and outside every inner one.
+fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
+    let v = |q: &[f64; 2]| Vec2::new(q[0], q[1]);
+    let edges = || section.iter().flat_map(|lp| lp.iter().zip(lp.iter().cycle().skip(1)).map(move |(p, q)| (v(p), v(q))));
+    // Even-odd over every loop: `a` lies in the steel. Otherwise the hole reaches the steel only
+    // across one of its edges.
+    let crossings = edges().filter(|(p, q)| (p.y > a.y) != (q.y > a.y) && a.x < p.x + (a.y - p.y) / (q.y - p.y) * (q.x - p.x)).count();
+    crossings % 2 == 1 || edges().any(|(p, q)| seg_dist(a, b, p, q) < r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +812,72 @@ mod tests {
 
     fn at(x: f64, y: f64, vertical: bool) -> HoleAt {
         HoleAt { x, y, vertical }
+    }
+
+    /// An I-beam 100 deep and 50 wide (web 4.5, flanges 7), polylined as `end_frame` does.
+    fn ibeam_section() -> Vec<Vec<[f64; 2]>> {
+        let r = frame::Profile::IBeam { height: 100.0, width: 50.0, web: 4.5, flange: 7.0, root_radius: Some(0.0) }.region().unwrap();
+        std::iter::once(&r.outer).chain(&r.holes).map(|lp| lp.polyline(0.05).iter().map(|q| [q.x, q.y]).collect()).collect()
+    }
+
+    fn levels_and_texts(c: &[Check]) -> Vec<(CheckLevel, &str)> {
+        c.iter().map(|c| (c.level, c.text.as_str())).collect()
+    }
+
+    #[test]
+    fn edge_distance_under_one_and_a_half_d_warns() {
+        let c = checks(&nums(0.0), None, &[at(40.0, 0.0, false)], 16.0, &[]);
+        let warn = c.iter().find(|c| c.level == CheckLevel::Warn).unwrap();
+        assert!(warn.text.contains("edge distance 20") && warn.text.contains("1.5d = 24"), "{c:?}");
+        // A slot's edge distance is from its nearer end's centre: 30 long along x puts it 15 nearer.
+        let c = checks(&nums(30.0), None, &[at(25.0, 0.0, false)], 16.0, &[]);
+        assert!(c.iter().any(|c| c.text == "Hole 1: edge distance 20 (from the slot end's centre) is under 1.5d = 24"), "{c:?}");
+        let c = checks(&nums(30.0), None, &[at(25.0, 0.0, true)], 16.0, &[]);
+        assert_eq!(levels_and_texts(&c)[0], (CheckLevel::Ok, "1 hole: edge distances and spacing look fine"));
+    }
+
+    #[test]
+    fn holes_on_the_web_cut_steel() {
+        let sec = ibeam_section();
+        let c = checks(&nums(0.0), None, &[at(0.0, 0.0, false)], 16.0, &sec);
+        assert!(c.iter().any(|c| c.level == CheckLevel::Warn && c.text == "Hole 1 cuts into the profile's steel"), "{c:?}");
+        // Clear of the web and the flanges (inside the inner loops), and outside the section: no cut.
+        let c = checks(&nums(0.0), None, &[at(15.0, 0.0, false), at(-15.0, 0.0, false), at(0.0, -75.0, false)], 16.0, &sec);
+        assert!(!c.iter().any(|c| c.text.contains("cuts into")), "{c:?}");
+        // A slot along y from (15, 0) reaches the flange at y = 43 with its end only when long enough.
+        let c = checks(&nums(80.0), None, &[at(15.0, 0.0, true)], 16.0, &sec);
+        assert!(c.iter().any(|c| c.text == "Hole 1 cuts into the profile's steel"), "{c:?}");
+    }
+
+    #[test]
+    fn face_plate_checks_are_prefixed_and_info_comes_last() {
+        let sec = ibeam_section();
+        // The end plate is 80 deep, so it doesn't cover the 100-deep section; the face plate is 60 wide.
+        let end = PlateNums { y0: -40.0, y1: 40.0, ..nums(0.0) };
+        let face = PlateNums { x0: -30.0, x1: 30.0, ch: [0.0; 5], ..end };
+        let c = checks(&end, Some(&face), &[at(15.0, 0.0, false)], 16.0, &sec);
+        assert_eq!(
+            levels_and_texts(&c),
+            [
+                (CheckLevel::Ok, "1 hole: edge distances and spacing look fine"),
+                (CheckLevel::Warn, "Face plate: Hole 1: edge distance 15 (from the slot end's centre) is under 1.5d = 24"),
+                (CheckLevel::Info, "The plate doesn't cover the whole section"),
+                (CheckLevel::Info, "These checks are placeholders; the standards rules come later"),
+            ]
+        );
+        // The face plate's own Info lines are dropped; errors and spacing carry the prefix.
+        let bad = PlateNums { ch: [0.0, 7.0, 6.0, 0.0, 0.0], ..face };
+        let c = checks(&nums(0.0), Some(&bad), &[], 16.0, &sec);
+        assert_eq!(
+            levels_and_texts(&c),
+            [
+                (CheckLevel::Err, "Face plate: The top and bottom edge chamfers add up to more than the plate thickness"),
+                (CheckLevel::Info, "No holes yet: choose Hole and click in the sketch"),
+                (CheckLevel::Info, "These checks are placeholders; the standards rules come later"),
+            ]
+        );
+        let c = checks(&nums(0.0), Some(&face), &[at(0.0, 30.0, false), at(0.0, -5.0, false)], 16.0, &[]);
+        assert!(c.iter().any(|c| c.text == "Face plate: Holes 1 and 2 are 35 apart at their nearest, under 2.5d = 40"), "{c:?}");
     }
 
     #[test]
