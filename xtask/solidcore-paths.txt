@@ -8,14 +8,4 @@
 # lists the paths counted.
 # The feature crates (stage A of the feature-maths move) start at the count they moved with: each
 # holds maths that left solidcore and still calls it directly, until stage B ports it onto kernel-api.
-crates/smlib 300
-crates/feature-sheet-metal 142
-crates/feature-cell-grid 44
-crates/feature-drawing 9
-crates/feature-fabrication 283
-crates/feature-frames 71
-crates/feature-holes 65
-crates/feature-plastic 44
-crates/feature-shaft-spline 346
-crates/feature-weld 313
-crates/feature-mesh-fit 155
+crates/feature-fabrication 5
