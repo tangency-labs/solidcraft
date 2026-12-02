@@ -435,7 +435,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
                     "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
                     "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
-                    "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics, an STL per link, instead of one link (default false; static then defaults to false)"},
+                    "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics instead of one link, as File > Export SDF Model does: a link per placement, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links (default false; static then defaults to false)"},
                 }),
                 &["path"],
             ),
