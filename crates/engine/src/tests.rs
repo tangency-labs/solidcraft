@@ -2111,16 +2111,21 @@ fn step_open_then_model_on_it() {
     run(&mut s, "solid.hole", json!({"position": at(28.0, 15.0, 20.0), "diameter": 6}));
     want -= PI * 9.0 * 20.0;
     assert!(rel(volume(&mut s), want) < 5e-4, "{} vs {want}", volume(&mut s));
-    // Modified imported faces no longer have an immutable construction certificate; the top
-    // attaches by its exact history name instead.
+    // The top face is modified by the fillet and hole but keeps its imported identity
+    // (FaceSource::Imported carried through booleans, #25067), so the sketch attaches by its
+    // imported certificate.
     let top = run(&mut s, "sketch.create", json!({"plane": {"face": at(10.0, 15.0, 20.0)}}))["sketch"].as_u64().unwrap();
-    assert!(matches!(
-        s.placed_document().sketch_face_attachment(top, &s.model),
-        doc::FaceAttachmentStatus::Healthy {
-            target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Lineage), .. },
-            ..
-        }
-    ));
+    let attachment = s.placed_document().sketch_face_attachment(top, &s.model);
+    assert!(
+        matches!(
+            attachment,
+            doc::FaceAttachmentStatus::Healthy {
+                target: doc::config::ConfigFaceTarget { certificate: Some(doc::config::FaceCertificate::Imported { .. }), .. },
+                ..
+            }
+        ),
+        "expected Imported certificate on modified imported top face, got {attachment:?}"
+    );
     let c = [x0 + 10.0, y0 + 15.0];
     // Sketch coordinates on the face are relative to the model origin projected onto it.
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [c[0] - 4.0, c[1] - 4.0], "p1": [c[0] + 4.0, c[1] + 4.0]}));
