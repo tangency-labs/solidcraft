@@ -3051,6 +3051,14 @@ impl Body {
         }
     }
 
+    /// Per edge of `mesh` (this body's, as [`Body::flag_mesh_edges`] takes it): whether its faces
+    /// meet with one tangent plane all along it and it is not an authored split: a drawing view's
+    /// tangent edge, a fillet's boundary included, wider than the smooth joins the shaded view
+    /// leaves out. Empty for a mesh body or where the geometry can't be measured.
+    pub fn tangent_joins(&self, mesh: &Mesh) -> Vec<bool> {
+        if self.is_mesh() { Vec::new() } else { crate::smooth_edges::tangent_joins(self, mesh) }
+    }
+
     /// Edges with polylines (index = the record's edge index).
     pub fn edges(&self, tol: f64) -> Result<Vec<EdgeInfo>> {
         if let Some(mb) = &self.mesh {
