@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
@@ -59,6 +59,7 @@ fn front_view(s: &mut Session) -> u64 {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

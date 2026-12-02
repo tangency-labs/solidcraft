@@ -13,7 +13,6 @@
 
 use std::collections::VecDeque;
 
-use solidcore_record::{Loop2, Vec2};
 use solidcraft_doc::drawing::balloon::Balloon;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::is_paper_coordinate;
@@ -21,6 +20,7 @@ use solidcraft_geom::fill::segments_meet;
 use solidcraft_geom::paper::annotate::Leader;
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Loop2, Vec2};
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
 use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, OnPaper, TEXT_MM, Text, placed};

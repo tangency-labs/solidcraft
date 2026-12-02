@@ -908,6 +908,11 @@ pub struct Manifest {
     /// Colour themes for the theme picker (`themes@0.1`); a plugin may ship themes and no runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub themes: Vec<theme::ThemeDecl>,
+    /// A live screen drawn by one of the plugin's shaders alone, no runtime (`screen@0.1` and
+    /// `shaders@0.2`): `shader` names a `"kind": "screen"` shader, which draws its picture at
+    /// `rate_hz`. A screen with frames is `runtime.screen` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<screen::ScreenSpec>,
     /// Where newer versions are published. SolidCraft before 0.49 refuses the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
@@ -1604,11 +1609,7 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
     }
     check_storage(&manifest)?;
-    if manifest.capabilities.iter().any(|capability| capability.starts_with("screen@"))
-        && manifest.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref()).is_none()
-    {
-        return Err(invalid("runtime.screen", "screen@0.1 needs a runtime.screen declaration"));
-    }
+    check_screens(&manifest)?;
     let has_ui = manifest.capabilities.iter().any(|cap| cap.starts_with("ui@"));
     if has_ui && manifest.runtime.as_ref().is_none_or(RuntimeManifest::is_importer) {
         return Err(invalid("capabilities", "ui requires a command plugin runtime"));
@@ -1648,6 +1649,38 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("themes", "the themes capability needs at least one theme"));
     }
     Ok(manifest)
+}
+
+/// A manifest's screens (`screen@0.1`): one, with frames (`runtime.screen`) or drawn by a shader
+/// alone (`screen`), and the shader each names is one of its own screen shaders.
+fn check_screens(manifest: &Manifest) -> Result<()> {
+    let with_frames = manifest.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref());
+    let asks = manifest.capabilities.iter().any(|capability| capability.starts_with("screen@"));
+    if asks && with_frames.is_none() && manifest.screen.is_none() {
+        return Err(invalid("runtime.screen", "screen@0.1 needs a runtime.screen declaration, or a screen drawn by a shader"));
+    }
+    if let Some(alone) = &manifest.screen {
+        if !asks {
+            return Err(invalid("capabilities", "a screen needs the screen capability: \"capabilities\": [\"screen@0.1\", \"shaders@0.2\"]"));
+        }
+        if with_frames.is_some() {
+            return Err(invalid("screen", "a plugin has one screen: runtime.screen draws frames, screen a shader alone"));
+        }
+        if alone.shader.is_none() {
+            return Err(invalid("screen.shader", "a screen without a runtime is drawn by one of the plugin's screen shaders: name it"));
+        }
+        if alone.file.is_some() {
+            return Err(invalid("screen.file", "only a screen with a runtime reads a file"));
+        }
+        alone.validate_at("screen")?;
+    }
+    for (field, spec) in [("runtime.screen.shader", with_frames), ("screen.shader", manifest.screen.as_ref())] {
+        let Some(id) = spec.and_then(|spec| spec.shader.as_ref()) else { continue };
+        if !manifest.shaders.iter().any(|s| s.id == *id && s.kind == shader::ShaderKind::Screen) {
+            return Err(invalid(field, format!("names `{id}`, which is not one of the plugin's shaders with \"kind\": \"screen\"")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

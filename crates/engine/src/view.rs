@@ -764,7 +764,7 @@ fn sketch_lines_in(
         } else if c.centerline {
             p.sketch_centerline
         } else if c.construction {
-            p.sketch_construction
+            if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
             p.sketch_done
         } else if determined.get(i).copied().unwrap_or(false) {

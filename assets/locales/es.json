@@ -6962,7 +6962,6 @@
   "thread.fits_the_face": "encaja en la cara, ej. {example}",
   "thread.form_bspp": "Tubería G (ISO 228-1)",
   "thread.form_bspt": "Tubería cónica R, Rc (ISO 7-1)",
-  "thread.form_custom": "Personalizado (diámetro x paso x ángulo)",
   "thread.form_npt": "Tubería cónica NPT (ASME B1.20.1)",
   "thread.form_rp": "Tubería Rp (ISO 7-1)",
   "thread.form_unified": "Unificado (ASME B1.1)",

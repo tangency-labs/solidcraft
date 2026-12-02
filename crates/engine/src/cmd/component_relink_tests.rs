@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -2250,11 +2251,13 @@ fn reordered_assembly(v1: &Path) -> (Session, u64) {
     (s, component)
 }
 
-/// Each body keeps the assembly's name for it, wherever the design now lists it, and the new
-/// box takes the name of the one it replaced, with the material the design gives it.
+/// Surviving bodies keep the assembly's names for them, wherever the design now lists them,
+/// and the new box takes its own new source name with the material the design gives it (never
+/// inheriting the deleted body's name).
 fn assert_reordered(s: &Session, component: u64, what: &str) {
-    let after = [("PartA", (1000, "Steel")), ("Bracket", (8000, "Steel")), ("PartC", (27000, "Brass"))];
+    let after = [("PartA_New", (1000, "Steel")), ("Bracket", (8000, "Steel")), ("PartC", (27000, "Brass"))];
     assert_eq!(linked_bodies(s, component), std::collections::BTreeMap::from(after.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{what}");
+    assert!(!s.doc.materials.contains_key("PartA"), "{what}: deleted body material must be pruned");
 }
 
 #[test]
