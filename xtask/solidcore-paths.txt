@@ -10,7 +10,6 @@
 # holds maths that left solidcore and still calls it directly, until stage B ports it onto kernel-api.
 crates/smlib 300
 crates/develop 142
-crates/features-cam 1
 crates/features-cell-grid 44
 crates/features-drawing 9
 crates/features-fabrication 283

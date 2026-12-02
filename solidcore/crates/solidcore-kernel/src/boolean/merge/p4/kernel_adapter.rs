@@ -69,7 +69,9 @@ fn cache_kernels(k: &Kernel, other: Option<&Kernel>, context: &Context) -> [Kern
 }
 
 // Every topology class has its own slot in the caller-reserved namespace.
-pub(crate) fn notification_key(namespace: u32, other: bool, entity: EntityRef) -> ObjectRef {
+/// The notification key of `entity` in the caller-reserved `namespace`: one slot per topology class,
+/// `other` choosing the second body's.
+pub fn notification_key(namespace: u32, other: bool, entity: EntityRef) -> ObjectRef {
     let (kind, type_code, index) = match entity {
         EntityRef::Region(v) => (1, 16012, v.index()),
         EntityRef::Face(v) => (2, 16002, v.index()),
@@ -91,10 +93,7 @@ pub(crate) fn notification_key(namespace: u32, other: bool, entity: EntityRef) -
 
 /// The operand slot (`true` for the other B-rep) and entity that [`notification_key`]
 /// names `key` in `namespace`, if any (its inverse on keys).
-pub(crate) fn entity_of_notification_key(
-    namespace: u32,
-    key: ObjectKey,
-) -> Option<(bool, EntityRef)> {
+pub fn entity_of_notification_key(namespace: u32, key: ObjectKey) -> Option<(bool, EntityRef)> {
     if key.0 >> 37 != u64::from(namespace) {
         return None;
     }
@@ -132,7 +131,7 @@ pub(crate) fn entity_of_notification_key(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling record (none in practice).
-pub(crate) fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
+pub fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
     use crate::topology::NamingScheme;
     let name = |e: EntityRef| -> Option<ObjectRef> {
         match b.naming() {

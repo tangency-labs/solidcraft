@@ -136,7 +136,7 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
         if fa != fz {
             continue;
         }
-        let (g1, _) = crate::blend::fillet_corner::p1::test_g1_continuity(
+        let (g1, _) = crate::blend::fillet_corner::g1::test_g1_continuity(
             k,
             b,
             Some(v),
