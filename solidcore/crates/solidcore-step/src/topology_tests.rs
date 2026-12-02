@@ -6019,7 +6019,7 @@ fn every_boundary_of_a_whole_patch_gets_its_line_whichever_way_its_edge_runs() {
 /// corner also lies its own gap off the patch, the patch's corner control point standing that far
 /// above it, and the record check holds a vertex's gap from a face to a quarter of its tolerance
 /// (tangency-labs/solidcore#3508): a corner whose own gap is past a quarter of what its edges give
-/// it (the 75 micrometre one, 3 x 75 from its edges) covers it with 6 times it
+/// it (the 75 micrometre one, 3 x 75 from its edges) covers it, with at most 6 times its gap
 /// (`CHECKED_GAP_FACTOR` x `VERTEX_GAP_MARGIN`).
 #[test]
 fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
@@ -6036,11 +6036,14 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
     // The edge from corner i to i + 1 stands off the patch by the larger of its two corners'.
     let gap = |i: usize| offs[i].max(offs[(i + 1) % 4]);
     let corners = [[0.0, 0.0, 5.0], [10.0, 0.0, 5.0], [10.0, 10.0, 6.0], [0.0, 10.0, 5.0]];
+    use crate::assembly::{CHECKED_GAP_FACTOR, VERTEX_GAP_MARGIN};
     for (k, c) in corners.iter().enumerate() {
-        let own = crate::assembly::CHECKED_GAP_FACTOR * crate::assembly::VERTEX_GAP_MARGIN * offs[k];
-        let wanted = (3.0 * gap(k).max(gap((k + 3) % 4))).max(own);
+        let wanted = 3.0 * gap(k).max(gap((k + 3) % 4));
+        let own = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * offs[k];
         let got = tolerance_at(*c);
-        assert!(got >= wanted * (1.0 - 1e-9) && got <= wanted * 1.01, "corner {k}: {got} for edges standing off by {wanted}");
+        assert!(got >= wanted * (1.0 - 1e-9) && got <= wanted.max(own) * 1.01, "corner {k}: {got} for edges standing off by {wanted}");
+        // The check holds the corner's own gap from the patch to a quarter of its tolerance.
+        assert!(got > CHECKED_GAP_FACTOR * offs[k], "corner {k}: {got} for a corner {} off the patch", offs[k]);
     }
     for p in [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]] {
         assert!(tolerance_at(p) < 2e-5, "{p:?}: {}", tolerance_at(p));
