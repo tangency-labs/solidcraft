@@ -41,34 +41,6 @@ fn tabs_import_is_strict_and_roundtrips_authored_surfaces() {
     }
 }
 
-/// A tab's own panel keeps the sketch panel's loose end counts readable, as it keeps the other
-/// text: on the tab panels of the built-in themes and the tab fixtures, wherever the text reads
-/// (over black and over white, as a translucent panel is drawn), `warning_note` reads too.
-#[test]
-fn tab_panels_keep_the_loose_end_counts_readable() {
-    crate::test_support::host_data();
-    let reads = |ink: Color32, panel: Color32| {
-        [Color32::BLACK, Color32::WHITE].iter().all(|bg| {
-            let ground = solidcraft_theme::composite(panel, *bg);
-            solidcraft_theme::contrast_ratio(solidcraft_theme::composite(ink, ground), ground) >= 4.5
-        })
-    };
-    let files: Vec<ThemeFile> = builtin().iter().cloned().chain(["dark", "light"].map(tab_fixture)).collect();
-    let mut checked = 0;
-    for file in &files {
-        for tab in file.tabs.iter().filter(|(_, s)| s.contains_key("panel")).map(|(tab, _)| tab) {
-            // Tab colours on: built-in themes leave them off by default, which would test the base panel.
-            let saved = BTreeMap::from([("tab_colours".into(), OptionValue::Bool(true))]);
-            let t = resolve_for_tab(file, &saved, Some(tab.as_str()));
-            if [t.text, t.text_dim, t.form_ink, t.dialog_label].iter().all(|ink| reads(*ink, t.panel)) {
-                assert!(reads(t.warning_note, t.panel), "{} {tab}: {:?} on {:?}", file.id, t.warning_note, t.panel);
-                checked += 1;
-            }
-        }
-    }
-    assert!(checked > 0, "some tab panel was checked");
-}
-
 #[test]
 fn tabs_resolve_only_surfaces_and_off_is_exactly_base() {
     crate::test_support::host_data();

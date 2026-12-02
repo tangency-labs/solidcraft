@@ -169,7 +169,6 @@ impl Tokens {
             agent_busy: Color32::from_rgb(108, 180, 240),
             error: Color32::from_rgb(214, 54, 54),
             warning: Color32::from_rgb(222, 150, 30),
-            warning_note: Color32::from_rgb(139, 109, 60),
             icon: Color32::from_rgb(70, 78, 92),
             timeline: Color32::from_rgb(232, 235, 240),
             hover: Color32::from_rgb(226, 234, 246),
@@ -459,7 +458,6 @@ impl Tokens {
         t.error = Color32::from_rgb(240, 100, 96);
         t.sketch_conflict = t.error;
         t.warning = Color32::from_rgb(236, 170, 70);
-        t.warning_note = Color32::from_rgb(205, 165, 104);
         t.icon = Color32::from_rgb(208, 214, 226);
         t.timeline = Color32::from_rgb(33, 37, 45);
         t.hover = Color32::from_rgb(54, 61, 74);

@@ -216,8 +216,7 @@
     "toolbar": "#000000",
     "viewport_bottom": "#000000",
     "viewport_top": "#000000",
-    "warning": "#ffffff",
-    "warning_note": "#ffffff"
+    "warning": "#ffffff"
   },
   "format": "solidcraft-theme/1",
   "name": "1-bit Dark",

@@ -735,31 +735,6 @@ pub fn panel_surface_readable(fill: Color32, tokens: &Tokens) -> bool {
     })
 }
 
-/// Whether `ink` reads at 4.5:1 throughout on `panel` as drawn: a translucent panel over the
-/// darkest and the lightest view behind it, a translucent ink over that, by either of the
-/// renderer's blends ([`panel_composite_bounds`]), as [`panel_surface_readable`] reads the panel's
-/// text. An opaque ink on an opaque panel is read exactly.
-pub fn ink_reads_on(ink: Color32, panel: Color32) -> bool {
-    ink_worst_contrast(ink, panel) >= 4.5
-}
-
-/// The lowest contrast `ink` can have on `panel` as drawn ([`ink_reads_on`]): 1 where the ink's
-/// and the panel's possible luminances overlap.
-pub fn ink_worst_contrast(ink: Color32, panel: Color32) -> f64 {
-    let (low, _) = panel_composite_bounds(panel, Color32::BLACK);
-    let (_, high) = panel_composite_bounds(panel, Color32::WHITE);
-    let (background_low, background_high) = (panel_luminance(low), panel_luminance(high));
-    let ink_low = panel_luminance(panel_composite_bounds(ink, low).0);
-    let ink_high = panel_luminance(panel_composite_bounds(ink, high).1);
-    if ink_low <= background_high && ink_high >= background_low {
-        1.0
-    } else if ink_low > background_high {
-        (ink_low + 0.05) / (background_high + 0.05)
-    } else {
-        (background_low + 0.05) / (ink_high + 0.05)
-    }
-}
-
 /// Enclose the actual stored-premultiplied source-over, without unpremultiplying
 /// and rounding the source again. egui-wgpu's renderer uses One/OneMinusSrcAlpha;
 /// its two WGSL entry points blend gamma codes or decoded premultiplied codes.
@@ -1245,9 +1220,6 @@ pub struct Tokens {
     pub agent_busy: Color32,
     pub error: Color32,
     pub warning: Color32,
-    /// Warning ink for a quiet count beside other text (the sketch panel's open and untied ends):
-    /// [`Tokens::derived_warning_note`] of the palette's own colours.
-    pub warning_note: Color32,
     pub icon: Color32,
     pub timeline: Color32,
     pub hover: Color32,
@@ -1494,53 +1466,6 @@ impl Tokens {
         self.dialog_body.lerp_to_gamma(self.form_ink, lift).gamma_multiply(0.6)
     }
 
-    /// `warning` softened toward `text_dim` (0.65 of the way to `warning`), so a count reads as a
-    /// note beside the panel's other text rather than an alert, then taken toward `text` until it
-    /// stands off `panel` at least as far as `text_dim` does, and at 4.5:1 at least. Wherever dim
-    /// text reads, then, so does the count: on a tab's own panel too, since a tab changes surfaces
-    /// only. The built-in palettes hold this value; a theme file that omits `warning_note` gets it
-    /// from its own colours.
-    pub fn derived_warning_note(&self) -> Color32 {
-        let panel = self.panel.to_opaque();
-        let floor = contrast_ratio(self.text_dim.to_opaque(), panel).max(4.5);
-        let soft = self.text_dim.to_opaque().lerp_to_gamma(self.warning.to_opaque(), 0.65);
-        let mut note = soft;
-        for step in 1..=10u8 {
-            if contrast_ratio(note, panel) >= floor {
-                break;
-            }
-            note = soft.lerp_to_gamma(self.text.to_opaque(), f32::from(step) / 10.0);
-        }
-        note
-    }
-
-    /// The sketch panel's loose end counts' ink: `warning_note` where it reads on `panel` at 4.5:1
-    /// as drawn ([`ink_reads_on`]: a translucent panel over any view, a translucent ink over that,
-    /// by either of the renderer's blends). A theme's own ink on a tab's opaque panel can fall
-    /// short, and neither may change there (a tab changes surfaces only, an authored colour stays),
-    /// so the count then takes [`Tokens::derived_warning_note`] on that panel, still a warning
-    /// colour, and failing that the dim text, the text, then black or white, as
-    /// [`panel_readable_inks`] lifts the panel's own inks. One of black and white reads on any
-    /// opaque panel (at 4.58:1 at worst), so the count always reads there. Only on a translucent
-    /// panel where nothing reads over both a black and a white view does it take the ink that reads
-    /// best ([`ink_worst_contrast`]).
-    pub fn loose_end_count_ink(&self) -> Color32 {
-        self.loose_end_count_ink_on(&[self.panel])
-    }
-
-    /// [`Tokens::loose_end_count_ink`] read on each of `grounds` (the fills a count can be drawn
-    /// on: the panel host paints its own, from `toolbar`): the first ink that reads on all of them,
-    /// and where none does, the one whose lowest contrast on them is highest. A host that raises a
-    /// fill's alpha only narrows what lies behind the count, so an ink that reads on the raw fill
-    /// reads on the raised one too.
-    pub fn loose_end_count_ink_on(&self, grounds: &[Color32]) -> Color32 {
-        let worst = |ink: Color32| grounds.iter().map(|g| ink_worst_contrast(ink, *g)).fold(f64::INFINITY, f64::min);
-        let inks = [self.warning_note, self.derived_warning_note(), self.text_dim, self.text, Color32::BLACK, Color32::WHITE];
-        inks.into_iter()
-            .find(|ink| grounds.iter().all(|g| ink_reads_on(*ink, *g)))
-            .unwrap_or_else(|| inks.into_iter().max_by(|a, b| worst(*a).total_cmp(&worst(*b))).unwrap_or(self.text))
-    }
-
     /// An expanded outline follows its fill, including a theme's deliberately square corners.
     pub fn outset_radius(radius: f32, outset: f32) -> f32 {
         if radius > 0.0 { radius + outset } else { 0.0 }
@@ -1601,9 +1526,7 @@ impl Tokens {
     }
 
     pub fn protect_tab_panel(&mut self) {
-        // The loose end counts' ink sits on the panel as the other text does, so a tab's panel
-        // keeps it readable too.
-        self.panel = readable_fill(self.panel, &[self.text, self.text_dim, self.form_ink, self.dialog_label, self.warning_note], 1.0);
+        self.panel = readable_fill(self.panel, &[self.text, self.text_dim, self.form_ink, self.dialog_label], 1.0);
     }
 
     /// Scale only floating surface fill alpha, preserving full-opacity tokens exactly.
@@ -1614,8 +1537,7 @@ impl Tokens {
         }
         let scale = percent.clamp(40.0, 100.0) / 100.0;
         let body_inks = [self.text, self.form_ink, self.dialog_label];
-        let dim_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim];
-        let all_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim, self.warning_note];
+        let all_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim];
         for fill in [
             &mut self.panel,
             &mut self.panel_header,
@@ -1626,15 +1548,10 @@ impl Tokens {
             &mut self.dialog_footer,
             &mut self.overlay,
         ] {
-            // The loose end counts' ink with the dim text first. A theme's own count ink that
-            // cannot read without an opaque fill drops out (the count falls back where it is
-            // drawn), and the dim text keeps its protection; only authored dim inks that cannot
-            // read either leave the primary-text floor, so opacity still works.
-            *fill = [&all_inks[..], &dim_inks[..], &body_inks[..]]
-                .into_iter()
-                .map(|inks| readable_fill(*fill, inks, scale))
-                .find(|protected| protected.a() < 255)
-                .unwrap_or_else(|| readable_fill(*fill, &body_inks, scale));
+            let protected = readable_fill(*fill, &all_inks, scale);
+            // Some authored dim inks cannot meet the target without an opaque fill.
+            // Keep the existing primary-text floor in that case so opacity still works.
+            *fill = if protected.a() < 255 { protected } else { readable_fill(*fill, &body_inks, scale) };
         }
         self.nav_tip = readable_fill(self.nav_tip, &[self.nav_tip_ink], scale);
     }
@@ -2021,119 +1938,6 @@ pub fn panel_motion_ease(progress: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The built-in palettes hold `warning_note` as their own colours derive it: it reads on the
-    /// panel at 4.5:1, stands off it at least as far as `text_dim` does, and stays a warning
-    /// colour, apart from plain text, on both bases.
-    #[test]
-    fn warning_note_is_derived_and_reads_on_the_panel() {
-        for (name, t) in [("light", Tokens::light()), ("dark", Tokens::dark())] {
-            let derived = t.derived_warning_note();
-            eprintln!("{name}: warning_note {:?}", derived.to_array());
-            assert_eq!(t.warning_note, derived, "{name}");
-            assert!(contrast_ratio(t.warning_note, t.panel) >= 4.5, "{name}: {}", contrast_ratio(t.warning_note, t.panel));
-            assert!(contrast_ratio(t.warning_note, t.panel) >= contrast_ratio(t.text_dim, t.panel), "{name}: as far as dim text");
-            assert_ne!(t.warning_note, t.text, "{name}");
-            assert_ne!(t.warning_note, t.warning, "{name}");
-        }
-    }
-
-    /// An ink reads on a panel only where it does by both of the renderer's blends and, on a
-    /// translucent panel, over the darkest and the lightest view behind it: opaque inks on opaque
-    /// panels exactly, `#0000008c` on white not (about 4.7:1 by gamma codes, 2.1:1 by decoded
-    /// ones), and the dark palette's count not on its panel at 40% over a white view.
-    #[test]
-    fn an_ink_reads_on_a_panel_by_both_blends_and_over_any_view() {
-        assert!(ink_reads_on(Color32::BLACK, Color32::WHITE));
-        assert!(!ink_reads_on(Color32::from_rgb(160, 160, 160), Color32::WHITE));
-        let half_black = Color32::from_rgba_unmultiplied(0, 0, 0, 0x8c);
-        assert!(contrast_ratio(composite(half_black, Color32::WHITE), Color32::WHITE) >= 4.5, "gamma codes alone read");
-        assert!(!ink_reads_on(half_black, Color32::WHITE));
-        let t = Tokens::dark();
-        assert!(ink_reads_on(t.warning_note, t.panel));
-        let [r, g, b, _] = t.panel.to_srgba_unmultiplied();
-        assert!(!ink_reads_on(t.warning_note, Color32::from_rgba_unmultiplied(r, g, b, 102)));
-    }
-
-    /// The panel opacity option keeps the loose end counts readable on every panel it makes
-    /// translucent, as it keeps the dim text, by its own measure (the panel over a black and a
-    /// white view, the ink over that): at each allowed opacity, on both bases, wherever `text_dim`
-    /// reads `warning_note` reads too, and a theme's own count ink a little darker than `text_dim`
-    /// (it reads on the opaque panel) reads at every opacity. The count is drawn checked by both of
-    /// the renderer's blends on top of this (`count_ink`).
-    #[test]
-    fn panel_opacity_keeps_the_loose_end_counts_readable() {
-        let reads = |ink: Color32, panel: Color32| {
-            [Color32::BLACK, Color32::WHITE].iter().all(|bg| {
-                let ground = composite(panel, *bg);
-                contrast_ratio(composite(ink, ground), ground) >= 4.5
-            })
-        };
-        let percents = [40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 99.0];
-        for base in [Tokens::light(), Tokens::dark()] {
-            for percent in percents {
-                let mut t = base;
-                t.apply_panel_opacity(percent);
-                if reads(t.text_dim, t.panel) {
-                    assert!(reads(t.warning_note, t.panel), "{percent}%: {:?} on {:?}", t.warning_note, t.panel);
-                }
-            }
-        }
-        let mut own = Tokens::dark();
-        own.warning_note = Color32::from_rgb(146, 150, 160);
-        assert!(reads(own.warning_note, own.panel));
-        for percent in percents {
-            let mut t = own;
-            t.apply_panel_opacity(percent);
-            assert!(reads(t.warning_note, t.panel), "{percent}%: {:?} on {:?}", t.warning_note, t.panel);
-        }
-    }
-
-    /// A theme's own count ink that cannot read on the panel at any opacity does not cost the dim
-    /// text its protection: with a black panel, white body text, grey-160 dim text and a black
-    /// count at 40%, the panel keeps the alpha the dim text needs, as it did without the count.
-    #[test]
-    fn an_unreadable_count_ink_keeps_the_dim_text_protected() {
-        let mut t = Tokens::dark();
-        t.panel = Color32::BLACK;
-        (t.text, t.form_ink, t.dialog_label) = (Color32::WHITE, Color32::WHITE, Color32::WHITE);
-        (t.text_dim, t.form_dim) = (Color32::from_rgb(160, 160, 160), Color32::from_rgb(160, 160, 160));
-        let mut without = t;
-        without.warning_note = t.text_dim;
-        without.apply_panel_opacity(40.0);
-        t.warning_note = Color32::BLACK;
-        t.apply_panel_opacity(40.0);
-        assert!(t.panel.a() < 255, "opacity still works");
-        assert_eq!(t.panel, without.panel, "the dim text keeps the alpha it needs");
-    }
-
-    /// A tab's own translucent panel keeps the loose end counts' ink readable, as it keeps the
-    /// other text: with a theme's own `warning_note` a little darker than `text_dim` on the dark
-    /// base (it reads on the opaque panel), a panel alpha at which
-    /// the other text reads but the count doesn't is raised until the count reads too.
-    #[test]
-    fn a_tab_panel_keeps_the_loose_end_counts_readable() {
-        let reads = |ink: Color32, panel: Color32| {
-            [Color32::BLACK, Color32::WHITE].iter().all(|bg| {
-                let ground = composite(panel, *bg);
-                contrast_ratio(composite(ink, ground), ground) >= 4.5
-            })
-        };
-        let mut t = Tokens::dark();
-        t.warning_note = Color32::from_rgb(146, 150, 160);
-        let others = [t.text, t.text_dim, t.form_ink, t.dialog_label];
-        let [r, g, b, _] = t.panel.to_srgba_unmultiplied();
-        let panel = (0..=255u8)
-            .rev()
-            .map(|a| Color32::from_rgba_unmultiplied(r, g, b, a))
-            .find(|p| others.iter().all(|ink| reads(*ink, *p)) && !reads(t.warning_note, *p))
-            .expect("a panel alpha where only the count fails to read");
-        t.panel = panel;
-        t.protect_tab_panel();
-        assert!(reads(t.warning_note, t.panel), "{:?} on {:?}", t.warning_note, t.panel);
-        assert!(t.panel.a() > panel.a(), "the panel, not the ink, changes");
-        assert_eq!(t.warning_note, Color32::from_rgb(146, 150, 160));
-    }
 
     /// A surface's isoparms show on its faces less than its edges do, and stay visible against the
     /// view's background (seen at the sheet's silhouette), on both bases.

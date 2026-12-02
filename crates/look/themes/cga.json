@@ -216,8 +216,7 @@
     "toolbar": "#000000",
     "viewport_bottom": "#000000",
     "viewport_top": "#000000",
-    "warning": "#ffff55",
-    "warning_note": "#ffff55"
+    "warning": "#ffff55"
   },
   "format": "solidcraft-theme/1",
   "name": "CGA",

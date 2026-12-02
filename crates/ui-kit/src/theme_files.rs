@@ -512,7 +512,7 @@ theme_keys! {
         nav_hover, nav_press, nav_dim, nav_viewport, nav_tip, nav_tip_ink, nav_tip_key_border, nav_field,
         file_dim, file_recovery_well, file_background, file_surface, file_border, file_image_tint, file_rail, file_rail_ink, file_rail_hover,
         file_primary, file_primary_ink, file_primary_border, file_recovery, file_recovery_ink, file_recovery_border,
-        app_bar, toolbar, panel, panel_header, border, text, text_dim, accent, accent_soft, sketch_accent, error, warning, warning_note,
+        app_bar, toolbar, panel, panel_header, border, text, text_dim, accent, accent_soft, sketch_accent, error, warning,
         icon, timeline, hover, sel_face, sel_edge, sel_edge_rim, hover_edge, hover_edge_halo, hover_edge_lit, sel_profile,
         sel_profile_edge, hover_profile, hover_profile_edge, sel_vertex, origin_plane, origin_plane_edge, origin_plane_hover,
         origin_point, axis_x, axis_y, axis_z, construction_plane, construction_geom, body, body_edge, isoparm, manipulator, joint_manipulator,
@@ -1387,10 +1387,6 @@ pub fn resolve_base(theme: &ThemeFile) -> Tokens {
     if !theme.colors.is_empty() {
         if !theme.colors.contains_key("card_fill") {
             t.card_fill = t.derived_card_fill();
-        }
-        // A quiet warning count follows the file's own warning, dim text and panel.
-        if !theme.colors.contains_key("warning_note") {
-            t.warning_note = t.derived_warning_note();
         }
         solidcraft_theme::file_view_from_theme(&mut t, theme.base.is_dark(), |k| theme.colors.contains_key(k));
     }

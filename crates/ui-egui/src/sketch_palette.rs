@@ -431,32 +431,6 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 }
 
 /// The active sketch supplies presentation while the host retains placement.
-/// A count of loose ends, quiet next to the constraint status: small, in the theme's quiet
-/// warning ink (`warning_note`), so it reads as a note on the marks in the view rather than an
-/// alert.
-fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
-    let t = Tokens::get();
-    ui.label(egui::RichText::new(text).size(t.font_small).color(t.loose_end_count_ink_on(&count_grounds(ui.ctx(), &t))))
-}
-
-/// What the loose end counts are drawn on: `panel`, and the fill the panel host paints, docked and
-/// floating. The host's fill comes from `toolbar`, raised to the alpha that keeps the panel's text
-/// readable, as the host raises it (`panel_surface_fill`); a fill that cannot be made readable is
-/// taken opaque, as the host's fallback is.
-fn count_grounds(ctx: &egui::Context, t: &Tokens) -> [egui::Color32; 3] {
-    let painted = |floating: bool| {
-        let raw = crate::ui_kit::panel_host_frame(ctx, floating).fill;
-        solidcraft_theme::panel_surface_fill(raw, t, f32::from(raw.a()) / 255.0).unwrap_or_else(|| raw.to_opaque())
-    };
-    [t.panel, painted(false), painted(true)]
-}
-
-/// The loose end counts' ink on the panel ([`Tokens::loose_end_count_ink`]).
-#[cfg(test)]
-fn count_ink(t: &Tokens) -> egui::Color32 {
-    t.loose_end_count_ink()
-}
-
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
@@ -609,31 +583,20 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
-        // The loose end counts get room of their own under the meter, apart from the rows below.
-        let loose = open_ends > 0 || untied_ends > 0;
-        if loose {
-            ui.add_space(t.space_4);
-        }
         if open_ends > 0 {
             let text = tr!("sketch.open_ends", count = &open_ends.to_string());
-            let label = end_count(ui, text).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
-            crate::scenario::publish_rect("sketch_palette:open_ends", label.rect);
+            ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
         }
         if untied_ends > 0 {
             ui.horizontal(|ui| {
                 let text = tr!("sketch.untied_ends", count = &untied_ends.to_string());
-                let label = end_count(ui, text).backing_on_hover_text(tr!(app, "ui.untied_ends_tip"));
-                crate::scenario::publish_rect("sketch_palette:untied_ends", label.rect);
+                ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.untied_ends_tip"));
                 let button = crate::ui_kit::button(ui, tr!(app, "ui.tie_ends"), crate::ui_kit::Button::Normal)
                     .backing_on_hover_text(tr!(app, "ui.tie_ends_tip"));
-                crate::scenario::publish_rect("sketch_palette:tie_ends", button.rect);
                 crate::panel_runtime::register_content_focus(ui.ctx(), &button);
                 crate::scenario::publish_handle("sketch_palette:tie_ends", button.rect.center());
                 tie = button.clicked();
             });
-        }
-        if loose {
-            ui.add_space(t.space_8);
         }
 
         if let Some((family, current)) = feature {
@@ -1308,10 +1271,6 @@ mod tests {
         assert!(yaw.abs() < 0.01, "must align with the sketch's own x axis: yaw={yaw}");
     }
 
-    /// T-2362 (#25259): a line's end held on an arc and the arc's end held on the line, each just
-    /// past the other curve's end, leave a 0.004 mm gap and no profile. The status counts both
-    /// ends as open, and the view marks the gap with the usual small open-end ring (radius 7,
-    /// 1.8 wide, the warning colour), painted after every shape that overlaps it.
     #[test]
     fn a_gap_between_ends_held_past_each_other_is_marked_open() {
         use egui::epaint::Shape;
@@ -1374,175 +1333,6 @@ mod tests {
         assert!(h.widget("Open 2").is_some(), "open ends have nothing to tie to");
         let r = h.app.run("sketch.loose_ends", json!({})).unwrap();
         assert!(r["untied"].as_array().is_some_and(Vec::is_empty), "{r}");
-    }
-
-    /// A theme's own `warning_note` that does not read on a tab's opaque panel (white text, a grey
-    /// count, the panel lightened from #202020 to #444444), or a translucent one that does not read
-    /// as drawn over it, leaves the count readable: it takes the ink derived on that panel. Where
-    /// the theme's ink reads, the count keeps it.
-    #[test]
-    fn the_count_reads_on_a_tab_panel_a_themes_own_ink_does_not() {
-        use egui::Color32;
-        use solidcraft_theme::contrast_ratio;
-        let mut t = Tokens::dark();
-        t.text = Color32::WHITE;
-        t.warning_note = Color32::from_rgb(0x92, 0x96, 0xA0);
-        t.panel = Color32::from_rgb(0x20, 0x20, 0x20);
-        assert_eq!(count_ink(&t), t.warning_note, "it reads on the base panel");
-        t.panel = Color32::from_rgb(0x44, 0x44, 0x44);
-        assert!(contrast_ratio(t.warning_note, t.panel) < 4.5);
-        let ink = count_ink(&t);
-        assert!(contrast_ratio(ink, t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(ink, t.panel));
-        assert_ne!(ink, t.text, "still a warning colour, not plain text");
-        // A translucent theme ink is read as drawn over the panel: white at half alpha on #444444
-        // is about 3.8:1, though opaque white would be 9.7:1.
-        t.warning_note = Color32::from_rgba_unmultiplied(255, 255, 255, 0x80);
-        let drawn = |ink: Color32, panel: Color32| solidcraft_theme::composite(ink, panel);
-        assert!(contrast_ratio(drawn(t.warning_note, t.panel), t.panel) < 4.5);
-        let ink = count_ink(&t);
-        assert!(contrast_ratio(drawn(ink, t.panel), t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(drawn(ink, t.panel), t.panel));
-        // And by both of the renderer's blends, on a light theme with a white tab panel: #0000008c
-        // reads by gamma codes (about 4.7:1) but not by decoded ones (about 2.1:1).
-        let mut light = Tokens::light();
-        light.panel = Color32::WHITE;
-        light.warning_note = Color32::from_rgba_unmultiplied(0, 0, 0, 0x8c);
-        assert!(contrast_ratio(drawn(light.warning_note, light.panel), light.panel) >= 4.5);
-        let ink = count_ink(&light);
-        assert_ne!(ink, light.warning_note);
-        assert!(solidcraft_theme::ink_reads_on(ink, light.panel), "{ink:?}");
-        assert_eq!(count_ink(&Tokens::dark()), Tokens::dark().warning_note);
-        assert_eq!(count_ink(&Tokens::light()), Tokens::light().warning_note);
-    }
-
-    /// On an ordinary panel made translucent by the panel opacity option, at every whole percent
-    /// it allows (40% to 100%), on both bases, with a theme's own count ink that cannot read there
-    /// (forcing the fallback), the count's final ink reads at 4.5:1 or more under both of the
-    /// renderer's blends, over a black and a white view.
-    #[test]
-    fn the_counts_final_ink_reads_on_a_translucent_panel_under_both_blends() {
-        use egui::Color32;
-        use solidcraft_theme::ink_reads_on;
-        let mut forced = 0;
-        for base in [Tokens::light(), Tokens::dark()] {
-            for percent in 40..=100 {
-                let mut t = base;
-                // Mid grey: unreadable on either base's panel, so the count must fall back.
-                t.warning_note = Color32::from_rgb(128, 128, 128);
-                t.apply_panel_opacity(percent as f32);
-                assert!(!ink_reads_on(t.warning_note, t.panel), "{percent}%");
-                let ink = count_ink(&t);
-                assert_ne!(ink, t.warning_note, "{percent}%: falls back");
-                assert!(ink_reads_on(ink, t.panel), "{percent}%: {ink:?} on {:?}", t.panel);
-                forced += 1;
-            }
-        }
-        assert_eq!(forced, 122);
-    }
-
-    /// Where none of the theme's inks reads on an opaque panel (its text and dim text at the panel's
-    /// own lightness, a count ink like them), the count falls back to black or white, one of which
-    /// reads on any opaque panel: on every grey panel from black to white the count reads at 4.5:1.
-    #[test]
-    fn where_no_theme_ink_reads_the_count_takes_black_or_white() {
-        use egui::Color32;
-        use solidcraft_theme::ink_reads_on;
-        let mut t = Tokens::dark();
-        t.panel = Color32::from_rgb(120, 120, 120);
-        t.text = Color32::from_rgb(170, 170, 170);
-        t.text_dim = Color32::from_rgb(140, 140, 140);
-        t.warning_note = Color32::from_rgb(125, 120, 110);
-        t.warning = Color32::from_rgb(130, 125, 115);
-        assert!([t.warning_note, t.derived_warning_note(), t.text_dim, t.text].iter().all(|ink| !ink_reads_on(*ink, t.panel)));
-        assert_eq!(count_ink(&t), Color32::BLACK, "black reads on this grey (about 4.8:1)");
-        for grey in 0..=255u8 {
-            let mut u = t;
-            u.panel = Color32::from_rgb(grey, grey, grey);
-            (u.text, u.text_dim, u.warning_note, u.warning) = (u.panel, u.panel, u.panel, u.panel);
-            let ink = count_ink(&u);
-            assert!(ink_reads_on(ink, u.panel), "grey {grey}: {ink:?}");
-        }
-    }
-
-    /// On a translucent panel over which nothing reads both over a black and over a white view
-    /// (black and white included), the count takes the ink with the best worst-case contrast.
-    #[test]
-    fn where_nothing_reads_the_count_takes_the_ink_that_reads_best() {
-        use egui::Color32;
-        use solidcraft_theme::{ink_reads_on, ink_worst_contrast};
-        let mut t = Tokens::dark();
-        t.panel = Color32::from_rgba_unmultiplied(128, 128, 128, 128);
-        let candidates = [t.warning_note, t.derived_warning_note(), t.text_dim, t.text, Color32::BLACK, Color32::WHITE];
-        assert!(candidates.iter().all(|ink| !ink_reads_on(*ink, t.panel)), "nothing reads here");
-        let ink = count_ink(&t);
-        let best = candidates.iter().map(|i| ink_worst_contrast(*i, t.panel)).fold(0.0, f64::max);
-        assert_eq!(ink_worst_contrast(ink, t.panel), best, "{ink:?}");
-    }
-
-    /// The panel host paints the sketch panel with its own fill, from `toolbar`, docked and
-    /// floating. With a toolbar distinct from the panel and a count ink that cannot read (the
-    /// fallback forced), on both bases and at every whole panel opacity from 40% to 100%, the
-    /// count's ink reads at 4.5:1 under both blends on the panel and on the fills the host paints
-    /// (`HostSurfaceStyle::capture`, docked and floating).
-    #[test]
-    fn the_count_reads_on_the_fill_the_panel_host_paints() {
-        use crate::ui_kit::panel_runtime::HostSurfaceStyle;
-        use egui::Color32;
-        use solidcraft_engine::panels::PanelSurface;
-        use solidcraft_theme::ink_reads_on;
-        let ctx = egui::Context::default();
-        let mut distinct = 0;
-        for base in [Tokens::light(), Tokens::dark()] {
-            for percent in 40..=100 {
-                let mut t = base;
-                t.toolbar = t.toolbar.lerp_to_gamma(t.accent, 0.3);
-                t.warning_note = Color32::from_rgb(128, 128, 128);
-                t.apply_panel_opacity(percent as f32);
-                let _scope = solidcraft_theme::scoped_panel_tokens(t);
-                let ink = t.loose_end_count_ink_on(&count_grounds(&ctx, &t));
-                assert!(ink_reads_on(ink, t.panel), "{percent}%: {ink:?} on the panel {:?}", t.panel);
-                let style = HostSurfaceStyle::capture(&ctx, false, Some(percent as f32 / 100.0), None);
-                for floating in [false, true] {
-                    let fill = style.appearance(PanelSurface::Translucent, floating).fill;
-                    if fill.to_opaque() != t.panel.to_opaque() {
-                        distinct += 1;
-                    }
-                    assert!(ink_reads_on(ink, fill), "{percent}% floating {floating}: {ink:?} on the host's {fill:?}");
-                }
-            }
-        }
-        assert_eq!(distinct, 244, "the host paints the toolbar's fill, not the panel's");
-    }
-
-    /// The loose end counts and the Tie button fit the panel in every language: each ends within
-    /// the meter's width, and each count stays one line, its own room under the meter.
-    #[test]
-    fn loose_end_counts_fit_the_panel_in_every_language() {
-        let t = solidcraft_theme::Tokens::get();
-        let mut h = crate::scenario::Harness::new();
-        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        // A square of separate lines (four untied ends) and one lone line (two open ends).
-        let c = [[0, 0], [10, 0], [10, 10], [0, 10]];
-        for i in 0..4 {
-            h.app.run("sketch.line", json!({"points": [c[i], c[(i + 1) % 4]], "infer": false, "connect": false})).unwrap();
-        }
-        h.app.run("sketch.line", json!({"points": [[20, 0], [30, 5]], "infer": false, "connect": false})).unwrap();
-        h.settle();
-        for catalog in crate::i18n::LOCALES {
-            h.app.preferences.language = catalog.id.to_string();
-            h.frames(2);
-            let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{}: no {name}", catalog.id));
-            let meter = rect("sketch_palette:meter");
-            let open = rect("sketch_palette:open_ends");
-            let untied = rect("sketch_palette:untied_ends");
-            for (name, r) in [("open_ends", open), ("untied_ends", untied), ("tie_ends", rect("sketch_palette:tie_ends"))] {
-                assert!(r.max.x <= meter.max.x + 0.5, "{}: {name} ends at {} past the panel's {}", catalog.id, r.max.x, meter.max.x);
-                assert!(r.min.x >= meter.min.x - 0.5, "{}: {name} starts at {} before the panel's {}", catalog.id, r.min.x, meter.min.x);
-            }
-            for (name, r) in [("open_ends", open), ("untied_ends", untied)] {
-                assert!(r.height() < t.font_small * 2.0, "{}: {name} wraps: {r:?}", catalog.id);
-            }
-            assert!(open.min.y >= meter.max.y + t.space_4, "{}: the counts have room under the meter", catalog.id);
-        }
     }
 
     #[test]
