@@ -327,12 +327,6 @@ pub(super) fn plain_text(blocks: &[Block]) -> String {
     out.join("\n\n")
 }
 
-/// Draw `src` as Markdown. `slot`: the conversation item it belongs to; `selected`: the whole
-/// transcript is selected.
-pub fn show(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool) {
-    show_with_entities(ui, slot, src, selected, None);
-}
-
 /// Draw `src` as Markdown, optionally making recognized part/entity names interactive links.
 pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool, entities: Option<&EntityIndex>) -> LinkInteraction {
     let t = Tokens::get();

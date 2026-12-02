@@ -24,7 +24,7 @@ const MAX_ENTITIES: usize = 4096;
 
 /// Kind of model entity or open document tab matched in an assistant reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum EntityKind {
+pub enum EntityKind {
     Occurrence,
     Body,
     Joint,
@@ -49,7 +49,7 @@ impl EntityKind {
 
 /// Target resolved when hovering or clicking an entity link.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum EntityTarget {
+pub enum EntityTarget {
     Occurrence { path: Vec<u64>, component: u64 },
     Body { name: String },
     Joint { id: u64 },
@@ -60,7 +60,7 @@ pub(crate) enum EntityTarget {
 
 /// A named entity link entry in the index.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EntityRef {
+pub struct EntityRef {
     pub name: String,
     pub kind: EntityKind,
     pub target: EntityTarget,
