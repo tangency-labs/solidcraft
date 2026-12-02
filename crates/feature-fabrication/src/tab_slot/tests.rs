@@ -429,7 +429,7 @@ fn shape_and_area(region: &Region2) -> f64 {
         }
     }
     assert!(region.holes.is_empty());
-    region.signed_area().unwrap().value
+    region.area()
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn a_t_bone_relieved_slot_bites_the_chosen_walls() {
         assert!((center.x - centre.0).abs() < 1e-12 && (center.y - centre.1).abs() < 1e-12, "{style:?}: {center:?}");
         // The touched wall keeps its whole length: the arc starts or ends at the corner.
         let (s, e) = (region.outer.segs[0].start(), region.outer.segs[0].end());
-        let corner = |p: Point2| (p.x + 0.1).abs() < 1e-12 && (p.y + 0.1).abs() < 1e-12;
+        let corner = |p: Vec2| (p.x + 0.1).abs() < 1e-12 && (p.y + 0.1).abs() < 1e-12;
         assert!(corner(if style == TBONE_LONGER { s } else { e }), "{s:?} {e:?}");
     }
 }
@@ -527,9 +527,9 @@ fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
     for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (0.6, 0.8), (-0.8, -0.6)] {
         let d = Vec2::new(dx, dy);
         let turned = relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, d).unwrap().unwrap();
-        let turn = |p: Point2| Point2::new(p.x * dx - p.y * dy, p.x * dy + p.y * dx);
-        let near = |p: Point2, q: Point2| (p.x - q.x).abs() < 1e-12 && (p.y - q.y).abs() < 1e-12;
-        let gain = det::atan2(dy, dx);
+        let turn = |p: Vec2| Vec2::new(p.x * dx - p.y * dy, p.x * dy + p.y * dx);
+        let near = |p: Vec2, q: Vec2| (p.x - q.x).abs() < 1e-12 && (p.y - q.y).abs() < 1e-12;
+        let gain = dy.atan2(dx);
         assert_eq!(turned.outer.segs.len(), 8);
         for (s, t) in flat.outer.segs.iter().zip(&turned.outer.segs) {
             assert!(near(turn(s.start()), t.start()), "{d:?}: {s:?} -> {t:?}");
@@ -544,7 +544,7 @@ fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
                 _ => panic!("{d:?}: {s:?} -> {t:?}"),
             }
         }
-        let area = turned.signed_area().unwrap().value;
+        let area = turned.area();
         assert!((area - shape_and_area(&flat)).abs() < 1e-9, "{d:?}: {area}");
     }
     // A skip comes through unturned, a direction that is not unit is refused.
@@ -661,9 +661,9 @@ fn a_relief_crossing_into_a_hole_is_over_hole() {
     // more than MIN_LAND), so the slot is cut; T-bone longer reaches nothing along u.
     let dogbone = slot(dogbone::Style::Normal);
     let h = 1.5 * std::f64::consts::FRAC_1_SQRT_2;
-    let want = det::hypot(11.0 + h, 3.1 - h) - 11.5;
+    let want = (11.0 + h).hypot(3.1 - h) - 11.5;
     assert!((want - 0.73186).abs() < 5e-6, "{want}");
-    let web = dogbone.outer.nearest(&face.holes[0], TOL).unwrap();
+    let web = loop_nearest(&dogbone.outer, &face.holes[0], TOL).unwrap();
     assert!((web - want).abs() < 1e-9, "{web} vs {want}");
     assert_eq!(check_slot(&dogbone, &face, MIN_LAND, TOL).unwrap(), None);
     assert_eq!(check_slot(&slot(TBONE_LONGER), &face, MIN_LAND, TOL).unwrap(), None);
@@ -677,7 +677,7 @@ fn roots(style: dogbone::Style, lands: (f64, f64)) -> Vec<Region2> {
 }
 
 /// The circle's centre and radius: two half arcs about one centre, counter-clockwise.
-fn centre_and_radius(region: &Region2) -> (Point2, f64) {
+fn centre_and_radius(region: &Region2) -> (Vec2, f64) {
     let segs = &region.outer.segs;
     assert_eq!(segs.len(), 2, "{segs:?}");
     let Seg2::Arc { center, radius, .. } = segs[0] else {
@@ -692,7 +692,7 @@ fn centre_and_radius(region: &Region2) -> (Point2, f64) {
         let gap = s.end() - next.start();
         assert!(gap.x.abs() < 1e-12 && gap.y.abs() < 1e-12, "{segs:?}");
     }
-    let area = region.signed_area().unwrap().value;
+    let area = region.area();
     assert!((area - std::f64::consts::PI * radius * radius).abs() < 1e-9, "{area}");
     (center, radius)
 }

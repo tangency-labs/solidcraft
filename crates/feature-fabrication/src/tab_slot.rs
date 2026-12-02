@@ -23,11 +23,10 @@
 //! | [`vary`], [`stretch_seed`]    | none     |
 
 use crate::dogbone;
-use solidcore::error::{Result, SolidError};
-use solidcore::math::det;
-use solidcore::math::{Point2, Vec2, Vec3};
-use solidcore::prism::placement::LoopPlacement;
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use crate::{Refused, Result};
+use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement};
+use solidcraft_math::prelude::*;
+use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 /// The relative slack with which a spacing fits a whole number of times (design 5.1, 6.2): `n`
 /// spacings fit in `U − W` when `n q ≤ U − W + LENGTH_SLACK · max(U − W, n q)`. Picked well over
@@ -109,7 +108,7 @@ pub fn laser_g_min(clearance: f64, min_land: f64) -> Result<f64> {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a clearance, land or reach that is not finite and
+/// Invalid input for a clearance, land or reach that is not finite and
 /// non-negative, or a spacing that overflows to infinity.
 pub fn router_g_min(clearance: f64, min_land: f64, reach: f64) -> Result<f64> {
     if !(non_negative(clearance) && non_negative(min_land) && non_negative(reach)) {
@@ -452,7 +451,7 @@ pub fn slot_outline_along(start: f64, width: f64, faces: (f64, f64), clearance: 
 ///
 /// # Errors
 ///
-/// Those of [`relieved_slot_outline`], and [`SolidError::InvalidInput`] for a `d` that is not a
+/// Those of [`relieved_slot_outline`], and invalid input for a `d` that is not a
 /// finite unit vector.
 pub fn relieved_slot_outline_along(
     start: f64,
@@ -472,7 +471,7 @@ pub fn relieved_slot_outline_along(
 
 /// Refuses a strip direction that is not a finite unit vector.
 fn check_unit(d: Vec2) -> Result<()> {
-    if d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9 {
+    if d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9 {
         Ok(())
     } else {
         Err(invalid("the strip's direction is not unit"))
@@ -484,10 +483,10 @@ fn check_unit(d: Vec2) -> Result<()> {
 /// normalised once, so a `d` within [`check_unit`]'s tolerance turns every point by the same
 /// rotation the arcs' angles take and the arcs still meet their lines.
 fn turn_along(region: &Region2, d: Vec2) -> Result<Region2> {
-    let len = det::hypot(d.x, d.y);
+    let len = d.x.hypot(d.y);
     let (ux, uy) = (d.x / len, d.y / len);
-    let turn = |p: Point2| Point2::new(p.x * ux - p.y * uy, p.x * uy + p.y * ux);
-    let angle = det::atan2(uy, ux);
+    let turn = |p: Vec2| Vec2::new(p.x * ux - p.y * uy, p.x * uy + p.y * ux);
+    let angle = uy.atan2(ux);
     let segs = region
         .outer
         .segs
@@ -527,7 +526,7 @@ pub struct SlotRelief {
 /// # Errors
 ///
 /// Those of [`slot_outline_split`] and [`dogbone::Options::checked`];
-/// [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`] relief (its circle does not
+/// Invalid input for a [`dogbone::Style::Minimal`] relief (its circle does not
 /// pass through the corner) or a corner the options do not relieve.
 pub fn relieved_slot_outline(
     start: f64,
@@ -542,7 +541,7 @@ pub fn relieved_slot_outline(
         return Err(invalid("a slot relief is a dogbone or a T-bone"));
     }
     let rect = slot_outline_split(start, width, faces, clearance, thickness_clearance)?;
-    let corners: Vec<Point2> = rect.outer.segs.iter().map(Seg2::start).collect();
+    let corners: Vec<Vec2> = rect.outer.segs.iter().map(Seg2::start).collect();
     let n = corners.len();
     let r = options.radius;
     let shortest = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&p, &q)| wall(p, q).1).fold(f64::INFINITY, f64::min);
@@ -566,9 +565,9 @@ pub fn relieved_slot_outline(
         if far_a + far_b <= 0.0 {
             return Err(miss());
         }
-        let c = Point2::new(p.x + centre.x, p.y + centre.y);
-        let from = det::atan2(b.y * far_b - centre.y, b.x * far_b - centre.x);
-        let to = det::atan2(a.y * far_a - centre.y, a.x * far_a - centre.x);
+        let c = Vec2::new(p.x + centre.x, p.y + centre.y);
+        let from = (b.y * far_b - centre.y).atan2(b.x * far_b - centre.x);
+        let to = (a.y * far_a - centre.y).atan2(a.x * far_a - centre.x);
         // Counter-clockwise from the incoming wall round the outside to the outgoing wall.
         let sweep = (to - from).rem_euclid(std::f64::consts::TAU);
         if sweep <= 0.0 {
@@ -597,7 +596,7 @@ pub fn relieved_slot_outline(
 /// # Errors
 ///
 /// Those of [`slot_outline_split`] and [`dogbone::Options::checked`];
-/// [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`] relief or a corner the options
+/// Invalid input for a [`dogbone::Style::Minimal`] relief or a corner the options
 /// do not relieve.
 pub fn relief_reach(width: f64, faces: (f64, f64), clearance: f64, thickness_clearance: f64, relief: &SlotRelief) -> Result<f64> {
     let options = relief.options.checked()?;
@@ -605,7 +604,7 @@ pub fn relief_reach(width: f64, faces: (f64, f64), clearance: f64, thickness_cle
         return Err(invalid("a slot relief is a dogbone or a T-bone"));
     }
     let rect = slot_outline_split(0.0, width, faces, clearance, thickness_clearance)?;
-    let corners: Vec<Point2> = rect.outer.segs.iter().map(Seg2::start).collect();
+    let corners: Vec<Vec2> = rect.outer.segs.iter().map(Seg2::start).collect();
     let n = corners.len();
     let axis = Vec3::new(0.0, 0.0, 1.0);
     let nexts = corners.iter().cycle().skip(1);
@@ -635,7 +634,7 @@ pub fn relief_reach(width: f64, faces: (f64, f64), clearance: f64, thickness_cle
 ///
 /// # Errors
 ///
-/// Those of [`relief_reach`] at the nominal width; [`SolidError::InvalidInput`] for a `jitter`
+/// Those of [`relief_reach`] at the nominal width; invalid input for a `jitter`
 /// that is not finite and non-negative.
 pub fn varied_relief_reach(width: f64, jitter: f64, faces: (f64, f64), clearance: f64, thickness_clearance: f64, relief: &SlotRelief) -> Result<f64> {
     if !non_negative(jitter) {
@@ -666,7 +665,7 @@ pub fn varied_relief_reach(width: f64, jitter: f64, faces: (f64, f64), clearance
 ///
 /// # Errors
 ///
-/// [`dogbone::Options::checked`]'s; [`SolidError::InvalidInput`] for a [`dogbone::Style::Minimal`]
+/// [`dogbone::Options::checked`]'s; invalid input for a [`dogbone::Style::Minimal`]
 /// relief, a start or level that is not finite, a width that is not finite and positive, lands
 /// that are not finite and non-negative, a tab whose side `h + δ` is not finite and positive, or
 /// a root the options do not relieve.
@@ -700,7 +699,7 @@ pub fn root_reliefs(start: f64, width: f64, level: f64, lands: (f64, f64), h: f6
             let Ok(centre) = dogbone::corner_centre(along, down, axis, land, side, &options)? else {
                 return Err(invalid("a tab root the relief options do not relieve"));
             };
-            let center = Point2::new(u + centre.x, level + centre.y);
+            let center = Vec2::new(u + centre.x, level + centre.y);
             Ok(Region2 {
                 outer: Loop2 {
                     segs: vec![
@@ -719,7 +718,7 @@ pub fn root_reliefs(start: f64, width: f64, level: f64, lands: (f64, f64), h: f6
 ///
 /// # Errors
 ///
-/// Those of [`root_reliefs`], and [`SolidError::InvalidInput`] for a protrusion that is not
+/// Those of [`root_reliefs`], and invalid input for a protrusion that is not
 /// finite.
 pub fn root_reliefs_for(
     start: f64,
@@ -747,11 +746,11 @@ pub fn roots_skip(start: f64, width: f64, roots: &[Region2]) -> Option<TabSkip> 
         Some(&Seg2::Arc { center, radius, .. }) => Some((center, radius)),
         _ => None,
     };
-    let circles: Vec<(Point2, f64)> = roots.iter().filter_map(circle).collect();
+    let circles: Vec<(Vec2, f64)> = roots.iter().filter_map(circle).collect();
     let end = start + width;
     let spans = circles.iter().any(|&(c, r)| c.x - r <= start && c.x + r >= end);
     let meet = match circles.as_slice() {
-        [(a, ra), (b, rb)] => det::hypot(b.x - a.x, b.y - a.y) <= ra + rb,
+        [(a, ra), (b, rb)] => (b.x - a.x).hypot(b.y - a.y) <= ra + rb,
         _ => false,
     };
     (spans || meet).then_some(TabSkip::RootsMeet)
@@ -781,7 +780,7 @@ pub fn roots_skip_for(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a stretch or a tab that is not finite.
+/// Invalid input for a stretch or a tab that is not finite.
 pub fn tab_lands(stretch: (f64, f64), tabs: &[(f64, f64)]) -> Result<Vec<(f64, f64)>> {
     let finite = |(x, y): (f64, f64)| x.is_finite() && y.is_finite();
     if !(finite(stretch) && tabs.iter().all(|&t| finite(t))) {
@@ -793,9 +792,9 @@ pub fn tab_lands(stretch: (f64, f64), tabs: &[(f64, f64)]) -> Result<Vec<(f64, f
 }
 
 /// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.
-fn wall(p: Point2, q: Point2) -> (Vec3, f64) {
+fn wall(p: Vec2, q: Vec2) -> (Vec3, f64) {
     let (dx, dy) = (q.x - p.x, q.y - p.y);
-    let len = det::hypot(dx, dy);
+    let len = dx.hypot(dy);
     (Vec3::new(dx / len, dy / len, 0.0), len)
 }
 
