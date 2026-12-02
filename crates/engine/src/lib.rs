@@ -52,6 +52,7 @@ pub mod recovery;
 pub mod render_jobs;
 pub mod render_lights;
 pub mod render_preparation;
+pub mod render_screens;
 pub mod report_issue;
 pub mod sample;
 pub mod schema;
@@ -137,6 +138,14 @@ pub enum EngineError {
     Disabled(String, String),
     #[error("invalid parameters for `{cmd}`: {msg}")]
     BadParams { cmd: String, msg: String },
+    /// Saving this design would overwrite another program's changes.
+    #[error(
+        "{0}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it"
+    )]
+    FileChangedOnDisk(String),
+    /// A component link would depend on itself, directly or through other files.
+    #[error("component link cycle (a design can't be linked into itself): {}", .paths.join(" → "))]
+    LinkCycle { paths: Vec<String> },
     #[error("{0}")]
     Other(String),
     /// A feature that failed with a kernel call's error: its error, as [`EngineError::Other`]
@@ -922,6 +931,16 @@ pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), 
 /// See [`Session::made_bodies`].
 type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>)>;
 
+/// Pre-key document and model snapshot retained across consecutive `motion.play` steps on a
+/// model-keyed study so stepping backward restores parameters and configurations cleanly.
+#[derive(Clone)]
+pub(crate) struct StudyModelBaseline {
+    pub(crate) study_id: u64,
+    pub(crate) base_doc: Arc<Document>,
+    pub(crate) base_model: solidcraft_doc::Model,
+    pub(crate) after_doc: Arc<Document>,
+}
+
 pub struct Session {
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
@@ -980,8 +999,7 @@ pub struct Session {
     /// `Session::new` (so for each New, Open and Recover), the same for the life of the document.
     /// Not saved.
     pub uid: u64,
-    /// `path`'s size and modification time when it was opened or last saved: a Save to it
-    /// finding them changed would replace another program's or computer's work (#5467).
+    /// The file as it was opened or last saved, for detecting another writer's changes.
     pub disk: Option<solidcraft_io::design_lock::FileStamp>,
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
     /// file is refused; Save As to another file is how its changes are kept.
@@ -994,6 +1012,9 @@ pub struct Session {
     /// agent or control-channel caller cannot make the engine sign with a keyring key on its own.
     /// Not saved and not copied by [`Session::scratch`].
     pub signing_allowed: bool,
+    /// The pictures the app's live plugin screens show now, for ray-traced renders
+    /// ([`render_screens`]). Set by the app as it draws them; never saved. A scratch copy keeps them.
+    pub screen_pictures: Arc<Vec<render_screens::ScreenPicture>>,
     /// Whether the design's name is one its user chose for it (`file.new {name}`) rather than
     /// one it borrowed — from a file's name, a sample's name, or a file that stored another
     /// design's name. A borrowed name follows Save As to the new file's name (#4907); a name
@@ -1108,6 +1129,8 @@ pub struct Session {
     /// `config.update_from_design` compares the design with to name the changes the table has no
     /// column for. The session's only, never saved.
     pub(crate) config_baseline: Option<(String, Arc<Document>)>,
+    /// Pre-key baseline snapshot when `motion.play` steps across model-keyed studies, runtime only.
+    pub(crate) study_model_baseline: Option<StudyModelBaseline>,
     /// The model each of the last two configuration rows left built, by row id
     /// (`config.activate`): going back to one offers its results to the evaluation
     /// ([`solidcraft_doc::Model::prime`]), which takes each whose feature has the same inputs,
@@ -1118,7 +1141,7 @@ pub struct Session {
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
-    is_copy: bool,
+    pub(crate) is_copy: bool,
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
@@ -1679,6 +1702,7 @@ impl Session {
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
+            screen_pictures: Arc::default(),
             user_named: false,
             open_preview: None,
             open_stale: None,
@@ -1712,6 +1736,7 @@ impl Session {
             exploded: Default::default(),
             pending_poses: None,
             config_baseline: None,
+            study_model_baseline: None,
             row_models: Vec::new(),
             drag_preview: None,
             world_cache: Default::default(),
@@ -2820,8 +2845,7 @@ impl Session {
         // after the model rebuild so a parameter change updates the placements (#12116).
         // Only a design with such a Pattern is touched, and only when the placements change: the
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
-        let patterns_components =
-            self.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Pattern { components, .. } if !components.is_empty()));
+        let patterns_components = self.doc.features.iter().any(|f| self.doc.is_component_pattern(f.id));
         if patterns_components {
             let state = self.model.state();
             let mut doc = (*self.doc).clone();
@@ -3435,7 +3459,7 @@ impl Session {
             .iter()
             .filter_map(|feature| match &feature.kind {
                 solidcraft_doc::FeatureKind::Sketch { sketch, .. }
-                    if sketch.patterns.iter().any(|p| p.count_expression.is_some() || !p.expressions.is_empty()) =>
+                    if sketch.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) =>
                 {
                     Some((feature.id, sketch.clone()))
                 }
@@ -4217,6 +4241,7 @@ impl Session {
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
         self.config_baseline = None;
+        self.study_model_baseline = None;
         self.row_models.clear();
         self.sketching_view = self.historical_sketch_owner(c.active_sketch, c.sketching_view);
         self.active_sketch = c.active_sketch.filter(|_| self.sketching_view.is_some());
@@ -4314,6 +4339,7 @@ impl Session {
             provenance_chain: self.provenance_chain.clone(),
             provenance: self.provenance.clone(),
             signing_allowed: false,
+            screen_pictures: self.screen_pictures.clone(),
             user_named: self.user_named,
             open_preview: None,
             open_stale: None,
@@ -4354,6 +4380,7 @@ impl Session {
             // A copy solves and shows its own design, not the poses this one only shows.
             pending_poses: None,
             config_baseline: self.config_baseline.clone(),
+            study_model_baseline: None,
             row_models: self.row_models.clone(),
             drag_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
@@ -5055,6 +5082,7 @@ impl Session {
         self.last_capture_state = computed.last_capture_state;
         self.exploded = computed.exploded;
         self.config_baseline = computed.config_baseline;
+        self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
         // Joints the computation hid (an import's rigid group) stay hidden.
         for j in computed.visibility.hidden_joints {
@@ -5325,6 +5353,8 @@ mod extent_tests;
 #[cfg(test)]
 mod face_name_tests;
 #[cfg(test)]
+mod format_test_util;
+#[cfg(test)]
 mod hole_face_tests;
 #[cfg(test)]
 mod hole_matrix_tests;
@@ -5439,10 +5469,19 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
     }
     for p in &sk.patterns {
         use solidcraft_sketch::SketchPatternKind;
-        let inputs = match p.kind {
-            SketchPatternKind::Circular { count, angle, .. } => vec![("count", count as f64), ("angle", angle)],
-            SketchPatternKind::Rectangular { count, spacing, count2, spacing2, .. } => {
-                vec![("count", count as f64), ("spacing", spacing), ("count2", count2 as f64), ("spacing2", spacing2)]
+        let inputs = match &p.kind {
+            SketchPatternKind::Circular { count, angle, .. } => vec![("count", *count as f64), ("angle", *angle)],
+            SketchPatternKind::Rectangular { count, spacing, count2, spacing2, row, row2, .. } => {
+                // A direction set by an extent or a spacing list (#23878) has no count or spacing
+                // expression of its own: what its row came to is what a parameter changes in it.
+                for (k, row, count, spacing) in [("row", row, count, spacing), ("row2", row2, count2, spacing2)] {
+                    if !row.distance.is_default() {
+                        values.insert(format!("{}.{k}.count", p.id), *count as f64);
+                        values.insert(format!("{}.{k}.spacing", p.id), *spacing);
+                        values.extend(row.offsets.iter().enumerate().map(|(i, offset)| (format!("{}.{k}.offset{i}", p.id), *offset)));
+                    }
+                }
+                vec![("count", *count as f64), ("spacing", *spacing), ("count2", *count2 as f64), ("spacing2", *spacing2)]
             }
         };
         for (key, value) in inputs {
@@ -5538,6 +5577,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         text_params,
@@ -5559,6 +5599,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         param_comments,
         materials,
         print_faces,
+        plugin_screens,
         collision_shapes,
         edgeless_bodies,
         user_materials,
@@ -5580,14 +5621,17 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         view_frame,
         plugin_data,
         linked_bodies_left_out,
+        container_generator,
     } = a;
     *plugin_data == b.plugin_data
         && *linked_bodies_left_out == b.linked_bodies_left_out
+        && *container_generator == b.container_generator
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
+        && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params
@@ -5608,6 +5652,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *param_comments == b.param_comments
         && *materials == b.materials
         && *print_faces == b.print_faces
+        && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
         && *edgeless_bodies == b.edgeless_bodies
         && *user_materials == b.user_materials

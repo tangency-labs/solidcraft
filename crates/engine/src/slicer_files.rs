@@ -53,7 +53,15 @@ pub fn stem(design: &str, path: Option<&str>, uid: u64, bodies: &[String]) -> St
             h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
         }
     }
-    format!("{}-{:016x}", clean_name(design), h)
+    format!("{}-{:016x}", clean_name(shown_name(design, bodies)), h)
+}
+
+/// The name a sent file goes by: the body's when one body is sent (#24790), else the design's.
+fn shown_name<'a>(design: &'a str, bodies: &'a [String]) -> &'a str {
+    match bodies {
+        [one] => one,
+        _ => design,
+    }
 }
 
 /// The design's name as a file name: letters, digits, `-`, `_` and spaces, at most 60 characters,
@@ -64,10 +72,11 @@ fn clean_name(design: &str) -> String {
     if name.is_empty() { "design" } else { name }.to_string()
 }
 
-/// The name (no extension) of a copy saved in a folder the user chose (#18311): the design's name
-/// alone, with no hash, so the copies sit with the user's other files under a name they know.
-pub fn copy_stem(design: &str) -> String {
-    clean_name(design)
+/// The name (no extension) of a copy saved in a folder the user chose (#18311): the design's name,
+/// or the body's when one body is sent, with no hash, so the copies sit with the user's other files
+/// under a name they know.
+pub fn copy_stem(design: &str, bodies: &[String]) -> String {
+    clean_name(shown_name(design, bodies))
 }
 
 /// The number of the next `<stem>-v<N>.<ext>` in `dir`: one more than the highest there, 1 when
@@ -251,9 +260,21 @@ mod tests {
         assert_eq!(a(&["Arm", "Base"]), a(&["Base", "Arm"]));
         assert_ne!(a(&["Arm", "Base"]), a(&["Arm"]));
         assert_ne!(a(&["Arm"]), stem("Bracket", Some("/other/bracket.solidcraft"), 1, &["Arm".to_string()]));
-        assert!(a(&["Arm"]).starts_with("Bracket-"));
+        assert!(a(&["Arm", "Base"]).starts_with("Bracket-"));
         assert_eq!(stem("a/b:c", None, 1, &[]).split('-').next(), Some("a_b_c"));
         assert!(stem("", None, 1, &[]).starts_with("design-"));
+    }
+
+    #[test]
+    fn one_body_sent_is_named_after_the_body() {
+        // #24790: "Base test 2" of "Card clip" goes to the slicer as "Base test 2", made safe.
+        let one = ["Base test 2".to_string()];
+        assert!(stem("Card clip", Some("/d/clip.solidcraft"), 1, &one).starts_with("Base test 2-"));
+        assert_eq!(copy_stem("Card clip", &one), "Base test 2");
+        assert_eq!(copy_stem("Card clip", &["Arm/1:a".to_string()]), "Arm_1_a");
+        assert_eq!(copy_stem("Card clip", &[" ".to_string()]), "design");
+        // Two designs with a body of the same name still get different files in the slicer folder.
+        assert_ne!(stem("Card clip", Some("/d/a.solidcraft"), 1, &one), stem("Card clip", Some("/d/b.solidcraft"), 1, &one));
     }
 
     #[test]
@@ -262,7 +283,7 @@ mod tests {
         let (a, b) = (stem("Untitled", None, 1, &bodies), stem("Untitled", None, 2, &bodies));
         assert_ne!(a, b);
         assert_eq!(a, stem("Untitled", None, 1, &bodies), "one document keeps one file");
-        assert_eq!(a.len(), "Untitled-".len() + 16);
+        assert_eq!(a.len(), "Arm-".len() + 16);
     }
 
     #[test]
@@ -332,9 +353,10 @@ mod tests {
 
     #[test]
     fn a_copy_is_named_after_the_design_and_numbered_past_the_highest_version() {
-        assert_eq!(copy_stem("Mount plate"), "Mount plate");
-        assert_eq!(copy_stem("a/b:c"), "a_b_c");
-        assert_eq!(copy_stem(""), "design");
+        let two = ["Arm".to_string(), "Base".to_string()];
+        assert_eq!(copy_stem("Mount plate", &two), "Mount plate");
+        assert_eq!(copy_stem("a/b:c", &[]), "a_b_c");
+        assert_eq!(copy_stem("", &two), "design");
         let dir = scratch("versions");
         assert_eq!(next_version(&dir, "plate", "3mf"), 1, "no folder yet");
         std::fs::create_dir_all(&dir).unwrap();

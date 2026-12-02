@@ -149,6 +149,8 @@ mod tests {
         // A loop of offset curves, or one whose sides can't be told, is read by its curves alone
         // (#23291).
         assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[]]))).is_ok());
+        // A line that cuts a ring open has the ring on both of its sides.
+        assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[{"curve":"l1","side":"both"},{"curve":"l2","side":"right"}]]))).is_ok());
         for bad in [
             json!([[{"curve":"c1","side":"inside"}]]),
             json!([[{"curve":"c1","side":"up"}],[]]),
@@ -338,12 +340,14 @@ mod tests {
                             to2: None,
                             to_offset2: None,
                             from_level: false,
+                            pick_clamped: false,
                             from_curved_level: false,
                             picked_placements: Vec::new(),
                             one_sided_direction: None,
                             to_ref: None,
                             from_ref: None,
                             extend_to_face: false,
+                            to_snapped_face: false,
                         },
                         operation: crate::Operation::NewBody,
                         targets: vec![],

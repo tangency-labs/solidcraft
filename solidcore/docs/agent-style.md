@@ -42,7 +42,7 @@ certified rounding bounds) and says so in its doc comment. Everything else is Ru
 - **Names.** Drop `NL_`/`Sm`/`SM_`/`smgu_`/Hungarian prefixes; snake_case fns,
   CamelCase types (`SmBSplineCurve` -> `BSplineCurve`, `NL_KnotInsert` -> `knot_insert`).
 - **Organisation.** A unit's `rust_module` (`nurbs::knots`) lives at
-  `crates/solidcore/src/nurbs/knots.rs`, declared with `pub mod knots;` in `nurbs.rs`
+  `crates/solidcore-kernel/src/nurbs/knots.rs`, declared with `pub mod knots;` in `nurbs.rs`
   (no `mod.rs`). Keep `mod` lines sorted, one per line, so parallel merges conflict
   cleanly. Unit tests go in the same file (`#[cfg(test)] mod tests`).
 - **Docs.** Every public item has a doc comment (`missing_docs` warns; CI uses

@@ -18,14 +18,19 @@ use crate::SurfaceSheet;
 /// What the builder of a folded sheet made from surfaces sews a face for (see
 /// `sheet_surface_fold::solid`): one of a piece's two caps, on the sheet's surface or the other
 /// face, `at` the middle of the piece, a wall along the run of its outline from `a` through
-/// `mid` to `b` (flat coordinates), or a face of the sheet's `bead`th bead (see
-/// [`crate::sheet_surface_bead::Form`]).
+/// `mid` to `b` (flat coordinates), a face of the sheet's `bead`th bead (see
+/// [`crate::sheet_surface_bead::Form`]), or the `wall`th wall of the `hole`th hole of the
+/// perforation `feature` cut into the solid (#732).
 #[derive(Clone, Debug)]
 pub(crate) enum FaceRole {
     Cap { surface: bool, at: Vec2 },
     Wall { a: Vec2, b: Vec2, mid: Vec2, source: Option<Vec<crate::sheet_surface::ConvertedEdge>> },
     Bead { bead: usize, face: solidcraft_develop::BeadFace },
+    Perforation { feature: u64, hole: usize, wall: usize },
 }
+
+/// More walls than a perforation's hole has (a round hole's two), so each hole's walls rank apart.
+const PERFORATION_WALLS: f64 = 8.0;
 
 /// What each face of a folded sheet made from surfaces (#6748) was made for, as its builder makes
 /// it, read from the sheet itself (see [`SheetPart`]): never a name, which the model gives from it
@@ -128,6 +133,10 @@ impl<'a> FaceNamer<'a> {
             Some((part, Some(along)))
         };
         match (piece, role) {
+            // Ranked by its hole's place in the field's grid, then by the wall's round the hole.
+            (_, FaceRole::Perforation { feature, hole, wall }) => {
+                Some((SheetPart::Perforation { feature }, Some(hole as f64 * PERFORATION_WALLS + wall as f64)))
+            }
             (_, FaceRole::Bead { bead, face }) => {
                 let b = self.beads.get(bead)?;
                 Some((SheetPart::Bead { feature: b.feature, curve: b.curve.clone(), face: crate::sheet_surface_bead::face_role(face) }, None))
@@ -172,7 +181,7 @@ impl<'a> FaceNamer<'a> {
                             None => cut([a, mid, b]),
                         }
                     }
-                    FaceRole::Bead { .. } => None,
+                    FaceRole::Bead { .. } | FaceRole::Perforation { .. } => None,
                 }
             }
             (Piece::Tab(z, _), FaceRole::Cap { surface, at }) => {
@@ -273,12 +282,15 @@ fn meets(g: &Seg2, p: Vec2, q: Vec2) -> Vec<f64> {
 
 /// Each face's part (see [`FaceNamer::part`]) with its place among the faces made for the same
 /// part: its rank, from 1, by where each starts along the part's definition, where it says. Never
-/// the measure itself, which moves when sizes change: only the order is kept.
+/// the measure itself, which moves when sizes change: only the order is kept. A perforation's wall
+/// keeps its own number, from 1 (its hole's place in the field's grid, then the wall's, see
+/// [`FaceNamer::part`]): a hole that leaves the solid (a bend made through the field) never passes
+/// its walls' names to another hole's.
 pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<SheetFace>> {
     let mut starts: std::collections::HashMap<SheetPart, Vec<f64>> = std::collections::HashMap::new();
     for (part, start) in made.iter().flatten() {
-        if let Some(start) = start {
-            starts.entry(part.clone()).or_default().push(*start);
+        if let Some(start) = start.filter(|_| !matches!(part, SheetPart::Perforation { .. })) {
+            starts.entry(part.clone()).or_default().push(start);
         }
     }
     for v in starts.values_mut() {
@@ -288,7 +300,10 @@ pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<
     made.into_iter()
         .map(|m| {
             m.map(|(part, start)| {
-                let place = start.and_then(|s| starts.get(&part)?.iter().position(|x| *x == s)).map(|k| k + 1);
+                let place = match part {
+                    SheetPart::Perforation { .. } => start.map(|s| s as usize + 1),
+                    _ => start.and_then(|s| starts.get(&part)?.iter().position(|x| *x == s)).map(|k| k + 1),
+                };
                 SheetFace { part, place }
             })
         })
@@ -673,5 +688,23 @@ impl SurfaceSheet {
             })
             .collect();
         self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #732: a perforation's wall is numbered by its hole's place in the field's grid, never by its
+    /// rank among the walls in the solid: when a bend made through the field takes a hole out of the
+    /// solid, the holes after it keep their walls' numbers, so no name passes to another hole.
+    #[test]
+    fn a_perforation_wall_keeps_its_holes_number_when_another_hole_leaves_the_solid() {
+        let wall = |hole: usize, wall: usize| Some((SheetPart::Perforation { feature: 7 }, Some(hole as f64 * PERFORATION_WALLS + wall as f64)));
+        let places = |made: Vec<Option<(SheetPart, Option<f64>)>>| ranked(made).into_iter().map(|f| f.and_then(|f| f.place)).collect::<Vec<_>>();
+        let all = places(vec![wall(0, 0), wall(0, 1), wall(1, 0), wall(1, 1), wall(2, 0), wall(2, 1)]);
+        assert_eq!(all, [Some(1), Some(2), Some(9), Some(10), Some(17), Some(18)]);
+        let without_the_second = places(vec![wall(0, 0), wall(0, 1), wall(2, 0), wall(2, 1)]);
+        assert_eq!(without_the_second, [all[0], all[1], all[4], all[5]]);
     }
 }

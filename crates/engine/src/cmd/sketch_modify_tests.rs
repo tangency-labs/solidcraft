@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource};
 
@@ -3883,6 +3884,27 @@ fn offset_instances_into_a_circle_run_out_at_the_centre() {
     assert!(got.iter().zip([13.0, 16.0, 19.0]).all(|(a, b)| close(*a, b)), "{got:?}");
 }
 
+/// #10093: a Ø4 mm circle offset 4 mm inward made nothing visible and said nothing. Inward by d
+/// the copy's radius is 2 - d, so at d = 4 (and already at d = 2, the radius itself) there is
+/// no circle to draw: the offset is refused with a message that says so, and the sketch keeps
+/// only the source. Just under the radius still makes a copy, of radius 2 - 1.9 = 0.1.
+#[test]
+fn offset_of_a_circle_inward_by_its_radius_or_more_is_refused_not_silent() {
+    let mut s = new_sketch();
+    let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 4}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    for distance in [4.0, 2.0] {
+        let error = s.execute("sketch.offset", &json!({"curves": [c.clone()], "distance": distance, "side": [0, 0]})).unwrap_err().to_string();
+        assert!(error.contains("the offset circle would have no size"), "{distance}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{distance}: a refused offset adds nothing");
+    }
+    assert_eq!(sketch(&s).curves.len(), 1);
+    let o = run(&mut s, "sketch.offset", json!({"curves": [c], "distance": 1.9, "side": [0, 0]}));
+    let sk = sketch(&s);
+    let copy = sk.curve_index(&ids(&o["curves"])[0]).unwrap();
+    assert!(matches!(sk.curves[copy].kind, CurveKind::Circle { r, .. } if close(r, 0.1)), "{o}");
+}
+
 #[test]
 fn offset_instances_follow_each_side_of_a_symmetric_offset() {
     let mut s = new_sketch();
@@ -6362,7 +6384,9 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
 /// case: Offset takes the connected outline. The trim now releases the whole copy first, as a
 /// fillet at its corner does: each piece keeps following its source at the offset's distance,
 /// still driven by the offset's parameter, and one undo puts the association back. Trim Along
-/// Path does the same. A copy mixing lines with an arc is released too.
+/// Path does the same. A copy mixing lines with an arc is released too. #8921 asked for exactly
+/// this (Trim on a line of an offset outline breaks the association instead of refusing); the
+/// rounded rectangle at the end is that case.
 #[test]
 fn trim_cuts_a_piece_of_an_offset_copy_made_from_several_curves() {
     let line = |s: &Session, id: &str| {
@@ -6946,6 +6970,38 @@ fn the_move_of_a_projected_or_fixed_point_says_which_one_it_is() {
     assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
 }
 
+/// #24823: a turn or scale about the origin leaves the origin where it is, so a line that ends on
+/// it turns with the rest and stays on it; a move that would take the origin away is still refused.
+#[test]
+fn a_turn_about_the_origin_keeps_a_line_that_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": ["origin", [0, -50]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}));
+    for center in [json!("origin"), json!([0, 0])] {
+        run(&mut s, "sketch.transform", json!({"angle": -90, "center": center, "entities": ["l1", "l2"]}));
+    }
+    let sk = sketch(&s);
+    let at = |id: &str| sk.points.iter().find(|p| p.id == id).map(|p| p.pos).unwrap();
+    let ends = |id: &str| {
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let ids = c.kind.point_ids();
+        (sk.points[ids[0]].pos, sk.points[ids[1]].pos, sk.points[ids[0]].id.clone())
+    };
+    assert!(at("origin").len() < 1e-12);
+    // Two quarter turns clockwise: (0, -50) goes to (0, 50), (10, 0)..(20, 0) to (-10, 0)..(-20, 0).
+    let (a, b, first) = ends("l1");
+    assert_eq!(first, "origin");
+    assert!(a.len() < 1e-9 && (b - Vec2::new(0.0, 50.0)).len() < 1e-9, "{a:?} {b:?}");
+    let (a, b, _) = ends("l2");
+    assert!((a - Vec2::new(-10.0, 0.0)).len() < 1e-9 && (b - Vec2::new(-20.0, 0.0)).len() < 1e-9, "{a:?} {b:?}");
+    run(&mut s, "sketch.transform", json!({"factor": 2, "center": "origin", "entities": ["l1"]}));
+    assert!(at("origin").len() < 1e-12);
+    // About another centre the origin would move: refused, naming it.
+    let e = s.execute("sketch.transform", &json!({"angle": 90, "center": [5, 5], "entities": ["l1"]})).unwrap_err().to_string();
+    assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
+}
+
 /// Area of the closed cubic B-spline over `cv`, from the textbook closed form with indices wrapped
 /// (Piegl & Tiller, the uniform basis), sampled on every span.
 fn closed_cubic_area(cv: &[[f64; 2]]) -> f64 {
@@ -7293,4 +7349,15 @@ fn break_refuses_drawn_3d_curves_with_a_specific_message() {
     let planar = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [200, 20]], "infer": false}))["curves"])[0].clone();
     let result = run(&mut s, "sketch.break", json!({"curve": planar, "points": [[150, 20]]}));
     assert_eq!(ids(&result["curves"]).len(), 2);
+}
+
+/// `translate` is how far to move, not a place, so a bad one is called a move (#23215).
+#[test]
+fn a_bad_translate_is_named_as_a_move_not_a_point() {
+    for cmd in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "connect": false}))["curves"])[0].clone();
+        let e = s.execute(cmd, &json!({"entities": [line], "translate": "far"})).expect_err("a bad translate is refused").to_string();
+        assert!(e.contains("`translate` must be a move [x, y]"), "{cmd}: {e}");
+    }
 }

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportSdfParams, ExportStepParams, ExportStlParams, ExportUrdfParams,
@@ -14,16 +15,19 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "path"]);
+    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path"]);
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
     assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
     assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
-        &["chord", "effort", "images", "mesh_prefix", "mimic", "path", "place_meshes", "quality", "velocity"],
+        &["chord", "effort", "expand_linked", "images", "mesh_prefix", "mimic", "path", "place_meshes", "pose", "quality", "velocity"],
     );
-    assert_keys(input_schema_for::<ExportSdfParams>(), &["bodies", "chord", "model_uris", "name", "path", "quality", "static"]);
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["path"]);
+    assert_keys(
+        input_schema_for::<ExportSdfParams>(),
+        &["bodies", "chord", "expand_linked", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
+    );
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
@@ -31,9 +35,11 @@ fn schemas_and_the_key_check_agree() {
             "chord",
             "effort",
             "exact_brep",
+            "expand_linked",
             "format",
             "hierarchy",
             "images",
+            "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
             "mimic",
@@ -45,6 +51,7 @@ fn schemas_and_the_key_check_agree() {
             "path",
             "physics",
             "place_meshes",
+            "pose",
             "purpose",
             "quality",
             "render_setup",
@@ -57,6 +64,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OpenParams>(),
         &[
+            "body_index",
             "color",
             "components",
             "copper",
@@ -214,6 +222,7 @@ fn replies_match_the_output_schema() {
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
+        link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
     };
@@ -234,6 +243,7 @@ fn replies_match_the_output_schema() {
             notice: "Saved by a newer SolidCraft".into(),
         }),
         warnings: Some(vec!["Saved by a newer SolidCraft".into(), "Not read: feature 3. Saving keeps it.".into()]),
+        link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
     };

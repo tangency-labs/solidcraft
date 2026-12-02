@@ -1,0 +1,391 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b8": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 21.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        20.0,
+        -20.0,
+        0.0
+       ],
+       "start": [
+        -20.0,
+        -20.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        20.0,
+        20.0,
+        0.0
+       ],
+       "start": [
+        20.0,
+        -20.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        20.0,
+        0.0
+       ],
+       "start": [
+        20.0,
+        20.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        -20.0,
+        0.0
+       ],
+       "start": [
+        -20.0,
+        20.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        8.0,
+        -6.0,
+        -10.0
+       ],
+       "start": [
+        -8.0,
+        -6.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        8.0,
+        6.0,
+        -10.0
+       ],
+       "start": [
+        8.0,
+        -6.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -8.0,
+        6.0,
+        -10.0
+       ],
+       "start": [
+        8.0,
+        6.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -8.0,
+        -6.0,
+        -10.0
+       ],
+       "start": [
+        -8.0,
+        6.0,
+        -10.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b10"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b11"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b12"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         -8.0,
+         -6.0,
+         10.0
+        ],
+        [
+         -8.0,
+         -6.0,
+         20.0
+        ]
+       ],
+       "index": 13
+      },
+      {
+       "at": [
+        [
+         8.0,
+         -6.0,
+         10.0
+        ],
+        [
+         8.0,
+         -6.0,
+         20.0
+        ]
+       ],
+       "index": 23
+      },
+      {
+       "at": [
+        [
+         8.0,
+         6.0,
+         10.0
+        ],
+        [
+         8.0,
+         6.0,
+         20.0
+        ]
+       ],
+       "index": 20
+      },
+      {
+       "at": [
+        [
+         -8.0,
+         6.0,
+         10.0
+        ],
+        [
+         -8.0,
+         6.0,
+         20.0
+        ]
+       ],
+       "index": 15
+      }
+     ],
+     "points": [
+      [
+       -8.0,
+       -6.0,
+       15.0
+      ],
+      [
+       8.0,
+       -6.0,
+       15.0
+      ],
+      [
+       8.0,
+       6.0,
+       15.0
+      ],
+      [
+       -8.0,
+       6.0,
+       15.0
+      ]
+     ],
+     "tolerance": 3.018034968309118
+    },
+    "kind": "round",
+    "sizes": [
+     2.0,
+     2.0,
+     2.0,
+     2.0
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "24294-round-corners-of-closed-over-pocket",
+ "expected": {
+  "bbox": {
+   "max": [
+    20,
+    20,
+    21
+   ],
+   "min": [
+    -20,
+    -20,
+    0
+   ]
+  },
+  "body_count": 1,
+  "continuity": {
+   "order": "g1"
+  },
+  "edges": 36,
+  "faces": 16,
+  "method": "Block 40 x 40 x 21 = 33600; cavity 16 x 12 x 10 (|x| <= 8, |y| <= 6, 10 <= z <= 20) = 1920, V0 = 31680. Each R2 round of an inside corner between two perpendicular planes fills the corner's square less its quarter disc, (1 - pi/4) 2^2, along the edge's 10 mm, so the four add 4 (1 - pi/4) 4 10 = 160 (1 - pi/4) = 34.3363 and V = 31714.3363 mm3. The cavity's shell becomes 10 faces (floor, ceiling, four walls, four quarter cylinders), 24 edges and 16 vertices beside the block's 6, 12 and 8, in a shell of its own: two shells.",
+  "outcome": "solid",
+  "shells": 2,
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24294"
+  ],
+  "vertices": 24,
+  "volume_mm3": 31714.3363,
+  "what": "an R2 round on the four upright edges of a 16 x 12 x 10 pocket in a 40 x 40 x 21 block, cut down from a plane at z = 20, so 1 mm of material covers it and the pocket is an enclosed cavity (the round sits on the body's inner shell)"
+ },
+ "expressible": false,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 36,
+   "faces": 16,
+   "vertices": 24
+  }
+ },
+ "records": "24294-round-corners-of-closed-over-pocket.bodies.json.gz",
+ "result": [
+  {
+   "body": "Block",
+   "made": "b12"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 7462.796447372308,
+   "body_count": 1,
+   "edges": 36,
+   "faces": 16,
+   "vertices": 24,
+   "volume_mm3": 31714.33629385641
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#24294"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "copy",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [
+  "continuity: SolidCraft computes it"
+ ],
+ "what": "an R2 round on the four upright edges of a 16 x 12 x 10 pocket in a 40 x 40 x 21 block, cut down from a plane at z = 20, so 1 mm of material covers it and the pocket is an enclosed cavity (the round sits on the body's inner shell)",
+ "why_not": []
+}
