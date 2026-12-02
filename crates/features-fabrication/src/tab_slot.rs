@@ -25,7 +25,7 @@
 use crate::dogbone;
 use solidcore::error::{Result, SolidError};
 use solidcore::math::det;
-use solidcore::math::{Point2, Vec3};
+use solidcore::math::{Point2, Vec2, Vec3};
 use solidcore::prism::placement::LoopPlacement;
 use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
@@ -440,14 +440,7 @@ pub fn slot_outline_split(start: f64, width: f64, faces: (f64, f64), clearance: 
 ///
 /// Those of [`slot_outline_split`], and [`SolidError::InvalidInput`] for a `d` that is not a finite
 /// unit vector.
-pub fn slot_outline_along(
-    start: f64,
-    width: f64,
-    faces: (f64, f64),
-    clearance: f64,
-    thickness_clearance: f64,
-    d: solidcore::math::Vec2,
-) -> Result<Region2> {
+pub fn slot_outline_along(start: f64, width: f64, faces: (f64, f64), clearance: f64, thickness_clearance: f64, d: Vec2) -> Result<Region2> {
     check_unit(d)?;
     turn_along(&slot_outline_split(start, width, faces, clearance, thickness_clearance)?, d)
 }
@@ -468,7 +461,7 @@ pub fn relieved_slot_outline_along(
     clearance: f64,
     thickness_clearance: f64,
     relief: &SlotRelief,
-    d: solidcore::math::Vec2,
+    d: Vec2,
 ) -> Result<std::result::Result<Region2, SlotSkip>> {
     check_unit(d)?;
     match relieved_slot_outline(start, width, faces, clearance, thickness_clearance, relief)? {
@@ -478,7 +471,7 @@ pub fn relieved_slot_outline_along(
 }
 
 /// Refuses a strip direction that is not a finite unit vector.
-fn check_unit(d: solidcore::math::Vec2) -> Result<()> {
+fn check_unit(d: Vec2) -> Result<()> {
     if d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9 {
         Ok(())
     } else {
@@ -490,7 +483,7 @@ fn check_unit(d: solidcore::math::Vec2) -> Result<()> {
 /// `d`): lines turn their ends, arcs their centre and their start angle (by `atan2(d)`). `d` is
 /// normalised once, so a `d` within [`check_unit`]'s tolerance turns every point by the same
 /// rotation the arcs' angles take and the arcs still meet their lines.
-fn turn_along(region: &Region2, d: solidcore::math::Vec2) -> Result<Region2> {
+fn turn_along(region: &Region2, d: Vec2) -> Result<Region2> {
     let len = det::hypot(d.x, d.y);
     let (ux, uy) = (d.x / len, d.y / len);
     let turn = |p: Point2| Point2::new(p.x * ux - p.y * uy, p.x * uy + p.y * ux);

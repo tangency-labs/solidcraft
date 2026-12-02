@@ -378,7 +378,7 @@ fn a_thickness_clearance_sizes_the_slot_across_and_the_clearance_along() {
     // The same both ways is the plain outline.
     assert_eq!(slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, 0.1).unwrap(), slot_outline(30.0, 20.0, (30.0, 36.0), 0.1).unwrap());
     // Along a strip turned a quarter: the sizes swap axes.
-    let d = solidcore::math::Vec2::new(0.0, 1.0);
+    let d = Vec2::new(0.0, 1.0);
     let turned = slot_outline_along(30.0, 20.0, (30.0, 36.0), 0.1, 0.3, d).unwrap();
     let (lo, hi) = turned.extent_along(Point2::new(0.0, 1.0), 1e-9).unwrap();
     assert!((hi - lo - 20.2).abs() < 1e-9, "{lo} {hi}");
@@ -510,9 +510,7 @@ fn a_12_mm_tab_slot_along_y_takes_a_t_bone_but_not_a_6_mm_dogbone() {
     // The ui refill fixture's slot: a 12 mm tab of a 6 mm Wall, clearance 0.1, so 12.2 × 6.2,
     // along a turned strip. T-bone shorter bites the 6.2 walls 2r per corner (d 2: 4, d 3: 6,
     // both < 6.2); a 6 mm dogbone's chords are 3 √2 = 4.24 per corner, 8.49 > 6.2.
-    let slot = |style, radius| {
-        relieved_slot_outline_along(0.0, 12.0, (0.0, 6.0), 0.1, 0.1, &relief(style, radius), solidcore::math::Vec2::new(0.0, 1.0)).unwrap()
-    };
+    let slot = |style, radius| relieved_slot_outline_along(0.0, 12.0, (0.0, 6.0), 0.1, 0.1, &relief(style, radius), Vec2::new(0.0, 1.0)).unwrap();
     assert!(slot(TBONE_SHORTER, 1.0).is_ok());
     assert!(slot(TBONE_SHORTER, 1.5).is_ok());
     assert!(slot(dogbone::Style::Normal, 1.5).is_ok());
@@ -526,7 +524,7 @@ fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
     let r = relief(dogbone::Style::Normal, 1.5);
     let flat = relieved_slot_outline(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r).unwrap().unwrap();
     for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (0.6, 0.8), (-0.8, -0.6)] {
-        let d = solidcore::math::Vec2::new(dx, dy);
+        let d = Vec2::new(dx, dy);
         let turned = relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, d).unwrap().unwrap();
         let turn = |p: Point2| Point2::new(p.x * dx - p.y * dy, p.x * dy + p.y * dx);
         let near = |p: Point2, q: Point2| (p.x - q.x).abs() < 1e-12 && (p.y - q.y).abs() < 1e-12;
@@ -549,12 +547,12 @@ fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
         assert!((area - shape_and_area(&flat)).abs() < 1e-9, "{d:?}: {area}");
     }
     // A skip comes through unturned, a direction that is not unit is refused.
-    let d = solidcore::math::Vec2::new(0.0, 1.0);
+    let d = Vec2::new(0.0, 1.0);
     assert_eq!(
         relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &relief(dogbone::Style::Normal, 3.15), d).unwrap(),
         Err(SlotSkip::BitTooWide)
     );
-    let skew = solidcore::math::Vec2::new(1.0, 1.0);
+    let skew = Vec2::new(1.0, 1.0);
     assert!(relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, skew).is_err());
 }
 
@@ -781,7 +779,7 @@ fn a_nearly_unit_direction_keeps_the_arcs_on_their_lines() {
     let r = relief(dogbone::Style::Normal, 1.5);
     let e = 1.0 + 5e-10;
     for (dx, dy) in [(e, 0.0), (0.6 * e, 0.8 * e), (0.0, -e)] {
-        let d = solidcore::math::Vec2::new(dx, dy);
+        let d = Vec2::new(dx, dy);
         let turned = relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, d).unwrap().unwrap();
         let segs = &turned.outer.segs;
         assert_eq!(segs.len(), 8);
@@ -790,7 +788,7 @@ fn a_nearly_unit_direction_keeps_the_arcs_on_their_lines() {
             assert!(gap.x.abs() < 1e-12 && gap.y.abs() < 1e-12, "{d:?}: {s:?} -> {next:?}");
         }
         let plain = slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, d).unwrap();
-        let unit = solidcore::math::Vec2::new(dx / e, dy / e);
+        let unit = Vec2::new(dx / e, dy / e);
         let exact = slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, unit).unwrap();
         for (s, t) in plain.outer.segs.iter().zip(&exact.outer.segs) {
             let gap = s.start() - t.start();

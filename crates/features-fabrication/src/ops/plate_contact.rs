@@ -1147,10 +1147,19 @@ mod tests {
     #[test]
     fn a_relieved_plan_has_eight_segment_slots() {
         use crate::dogbone::{Side, Style};
-        use solidcore::prism::profile::Seg2;
         let (s, p) = bottom();
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
-        let arcs = |r: &Region2| r.outer.segs.iter().filter(|g| matches!(g, Seg2::Arc { .. })).count();
+        // An arc's midpoint lies off its chord; a line's on it.
+        let arcs = |r: &Region2| {
+            r.outer
+                .segs
+                .iter()
+                .filter(|g| {
+                    let (a, b, m) = (g.start(), g.end(), g.point_at(0.5));
+                    ((b.x - a.x) * (m.y - a.y) - (b.y - a.y) * (m.x - a.x)).abs() > 1e-6
+                })
+                .count()
+        };
         let plain = planned_slots(&wall, &s, p, spec2());
         assert_eq!(plain.len(), 2);
         assert!(plain.iter().all(|(r, k)| r.outer.segs.len() == 4 && k.is_none()));
