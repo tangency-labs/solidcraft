@@ -527,6 +527,34 @@ fn point_at_edge_and_plane() {
     assert!(near(point(&s, "P"), Vec3::new(12.0, 0.0, 0.0)), "{:?}", point(&s, "P"));
 }
 
+/// #25365: a sketch curve that crosses the plane once gives the point where it does.
+#[test]
+fn point_where_a_sketch_curve_crosses_a_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 8], [20, -3], [30, 5]]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let x = |at: f64| json!({"plane": {"origin": [at, 0, 0], "normal": [1, 0, 0]}});
+    let sketch = s.doc.features.first().unwrap().id;
+    let curve = |id: &str| json!({"sketch": sketch, "curve": id});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("s1"), "plane": x(15.0), "name": "P"}));
+    let p = point(&s, "P");
+    // The spline is the cubic Bézier of its four poles; x runs evenly along it, so x = 15 is
+    // half way, where y is (0 + 3·8 + 3·(-3) + 5) / 8.
+    assert!(near(p, Vec3::new(15.0, 2.5, 0.0)), "{p:?}");
+    let refused = |s: &mut Session, edge: Value, plane: Value| {
+        s.execute("construct.point.edge_plane", &json!({"edge": edge, "plane": plane})).map_or_else(|e| e.to_string(), |v| v.to_string())
+    };
+    let twice = refused(&mut s, curve("c1"), x(50.0));
+    assert!(twice.contains("more than once"), "{twice}");
+    let none = refused(&mut s, curve("s1"), x(100.0));
+    assert!(none.contains("does not cross"), "{none}");
+    // A circle touching the plane meets it at one point.
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(55.0), "name": "T"}));
+    assert!(near(point(&s, "T"), Vec3::new(55.0, 0.0, 0.0)), "{:?}", point(&s, "T"));
+}
+
 #[test]
 fn point_along_a_path() {
     let mut s = part();

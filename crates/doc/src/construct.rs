@@ -1426,10 +1426,15 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             let (o, dir) = plane_plane(&pa, &pb).ok_or_else(|| bad("two of the planes are parallel"))?;
             line_plane(o, dir, &pc).ok_or_else(|| bad("the planes don't meet in a point"))
         }
-        PointDef::EdgeAndPlane { edge, plane: p } => {
-            let (o, dir) = line(ctx, edge)?;
-            line_plane(o, dir, &plane(ctx, p)?).ok_or_else(|| bad("the edge is parallel to the plane"))
-        }
+        PointDef::EdgeAndPlane { edge, plane: p } => match line(ctx, edge) {
+            Ok((o, dir)) => line_plane(o, dir, &plane(ctx, p)?).ok_or_else(|| bad("the edge is parallel to the plane")),
+            // A sketch curve or model edge that is no line and has no axis meets the plane itself.
+            Err(e) if matches!(edge, GeoRef::SketchCurve { .. } | GeoRef::Edge { .. }) => match path_segs(ctx, edge) {
+                Ok(segs) => curve_plane(&segs, &plane(ctx, p)?),
+                Err(_) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
         PointDef::AlongPath { path, t } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             along(ctx, path, t).map(|(p, _)| p)
@@ -1444,6 +1449,58 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             }
             Ok(sum * (1.0 / points.len() as f64))
         }
+    }
+}
+
+/// Where a curve crosses or touches a plane, when it does so at one point only. Crossings
+/// closer together than a sampling step (a 64th of one of the curve's pieces) are not seen.
+fn curve_plane(segs: &[kernel::PathSeg], p: &Plane) -> Result<Vec3> {
+    const STEPS: u32 = 64;
+    const ON: f64 = 1e-7;
+    let n = p.normal();
+    let height = |q: Vec3| (q - p.origin).dot(n);
+    let mut found: Vec<Vec3> = Vec::new();
+    let mut off_plane = false;
+    let mut add = |q: Vec3| {
+        // One point, though two pieces end there or neighbouring samples both lie on the plane.
+        if found.len() < 2 && found.iter().all(|f| f.dist(q) > 100.0 * ON) {
+            found.push(q);
+        }
+    };
+    for seg in segs {
+        let at = |f: f64| seg.along(f).map(|(q, _)| q).ok_or_else(|| bad("the curve does not evaluate"));
+        let mut before: Option<(f64, f64)> = None;
+        for step in 0..=STEPS {
+            let f = f64::from(step) / f64::from(STEPS);
+            let q = at(f)?;
+            let h = height(q);
+            if h.abs() <= ON {
+                add(q);
+            } else {
+                off_plane = true;
+                if let Some((mut low, h_low)) = before.filter(|(_, was)| was.abs() > ON && was.signum() != h.signum()) {
+                    let mut high = f;
+                    for _ in 0..60 {
+                        let mid = low.midpoint(high);
+                        if height(at(mid)?).signum() == h_low.signum() {
+                            low = mid;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                    add(at(low.midpoint(high))?);
+                }
+            }
+            before = Some((f, h));
+        }
+    }
+    if !off_plane {
+        return Err(bad("the curve lies in the plane"));
+    }
+    match found.as_slice() {
+        [q] => Ok(*q),
+        [] => Err(bad("the curve does not cross the plane")),
+        _ => Err(bad("the curve crosses the plane more than once")),
     }
 }
 
