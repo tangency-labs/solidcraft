@@ -355,7 +355,7 @@ fn folder_visibility_shortcut_targets_only_the_clicked_placement() {
     h.settle();
     let first_body = h.app.session.occurrence_bodies(&[first], false).unwrap()[0].clone();
     let second_body = h.app.session.occurrence_bodies(&[second], false).unwrap()[0].clone();
-    for (label, key) in [("Bodies", format!("o:{second}/bodies")), ("Group (1)", format!("o:{second}/g{group}"))] {
+    for (label, key) in [("Bodies", format!("o:{second}/bodies")), ("Group", format!("o:{second}/g{group}"))] {
         h.step(&json!({"click":{"handle":format!("row:{label}")}})).unwrap();
         h.step(&json!({"key":"V"})).unwrap();
         assert_eq!(h.app.session.visibility.hidden_folders, vec![key]);

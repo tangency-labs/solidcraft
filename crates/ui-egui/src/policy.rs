@@ -160,6 +160,13 @@ pub enum Setting {
 /// The organization's name, shown as "Managed by {name}". Mandatory only; it locks nothing.
 pub const ORGANIZATION_NAME: &str = "OrganizationName";
 
+/// The update feed: an https URL that answers like GitHub's `releases/latest` (#25187). Mandatory
+/// only; it locks no preference.
+pub const UPDATE_FEED_URL: &str = "UpdateFeedUrl";
+
+/// The longest update feed URL, in characters.
+pub const MAX_FEED_URL: usize = 2048;
+
 /// The longest organization name shown, in characters; a longer one is cut.
 pub const MAX_NAME: usize = 64;
 
@@ -209,6 +216,8 @@ pub struct Layer {
     /// line, no control characters, at most [`crate::theme_files::MAX_FOLLOW_PATH`] characters,
     /// absolute, never empty.
     pub settings_profiles: Vec<String>,
+    /// [`UPDATE_FEED_URL`], when it is a valid https URL (see [`clean_feed_url`]).
+    pub update_feed_url: Option<String>,
 }
 
 impl Layer {
@@ -275,7 +284,23 @@ impl Layer {
             }
         };
         let settings_profiles = settings_profile.into_iter().collect();
-        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME), settings_profiles }
+        let update_feed_url = match get(UPDATE_FEED_URL) {
+            Some(Value::Text(text)) => {
+                let url = clean_feed_url(&text);
+                if url.is_none() {
+                    log::warn!(
+                        "policy: {UPDATE_FEED_URL} is not an https URL without credentials, up to {MAX_FEED_URL} characters on one line; ignored"
+                    );
+                }
+                url
+            }
+            Some(other) => {
+                log::warn!("policy: {UPDATE_FEED_URL} is {other:?}, expected text; ignored");
+                None
+            }
+            None => None,
+        };
+        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME), update_feed_url, settings_profiles }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -299,6 +324,7 @@ impl Layer {
             || self.update_check_hours.is_some()
             || self.organization.is_some()
             || !self.settings_profiles.is_empty()
+            || self.update_feed_url.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -322,6 +348,7 @@ impl Layer {
             update_check_hours: self.update_check_hours.or(under.update_check_hours),
             organization: self.organization.or(under.organization),
             settings_profiles,
+            update_feed_url: self.update_feed_url.or(under.update_feed_url),
         }
     }
 }
@@ -508,6 +535,11 @@ impl Policy {
         self.mandatory.organization.as_deref()
     }
 
+    /// The administrator's update feed ([`UPDATE_FEED_URL`]); None: update checks ask GitHub.
+    pub fn update_feed_url(&self) -> Option<&str> {
+        self.mandatory.update_feed_url.as_deref()
+    }
+
     /// "Managed by {name}", or "Managed by your organization" without a name; None when unmanaged.
     pub fn managed_by(&self) -> Option<String> {
         self.managed().then(|| match self.organization() {
@@ -552,6 +584,54 @@ fn clean_name(text: &str) -> Option<String> {
     let name: String = spaced.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NAME).collect();
     let name = name.trim_end().to_string();
     (!name.is_empty()).then_some(name)
+}
+
+/// `text` as an update feed URL: `https://`, a host, no user name or password, no spaces or
+/// control characters, at most [`MAX_FEED_URL`] characters. Anything else is None (not set).
+pub fn clean_feed_url(text: &str) -> Option<String> {
+    let url = text.trim();
+    if url.is_empty() || url.chars().count() > MAX_FEED_URL || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let scheme = url.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &url[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A user name or password in the URL would be kept in the policy and sent with each check.
+    if authority.is_empty() || authority.contains('@') || !valid_host_port(authority) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`: a host of letters, digits, `.`, `-`, `_` (or an IPv6
+/// address in brackets) and, when there is a port, up to 5 digits that fit 0..=65535 (an empty
+/// port is allowed, as in RFC 3986).
+fn valid_host_port(authority: &str) -> bool {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else { return false };
+        if v6.is_empty() || !v6.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') || !v6.contains(':') {
+            return false;
+        }
+        match after {
+            "" => ("x", None),
+            _ => match after.strip_prefix(':') {
+                Some(port) => ("x", Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let port_ok =
+        port.is_none_or(|p| p.is_empty() || (p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok_and(|n| n <= 65535)));
+    host_ok && port_ok
 }
 
 /// Update checks run at start and once a day: the administrator's answer, else the person's.
@@ -1033,6 +1113,66 @@ mod tests {
         for nothing in [Value::Text(String::new()), Value::Text(" \n\u{200B} ".into()), Value::Number(1)] {
             assert_eq!(name(nothing), None);
         }
+    }
+
+    #[test]
+    fn the_update_feed_is_one_https_url_without_credentials_and_anything_else_is_not_set() {
+        let url = |v: Value| layer(&[(UPDATE_FEED_URL, v)]).update_feed_url;
+        let good = "https://updates.example.org/solidcraft/latest.json";
+        assert_eq!(url(Value::Text(good.into())).as_deref(), Some(good));
+        assert_eq!(url(Value::Text(format!("  {good}\n"))).as_deref(), Some(good), "spaces around it do not matter");
+        assert_eq!(url(Value::Text("HTTPS://updates.example.org:8443/a?b=c".into())).as_deref(), Some("HTTPS://updates.example.org:8443/a?b=c"));
+        for valid in ["https://updates.example.org:65535/a", "https://[::1]:8443/a", "https://10.0.0.1/a", "https://updates.example.org:/a"] {
+            assert_eq!(url(Value::Text(valid.into())).as_deref(), Some(valid), "{valid}");
+        }
+        assert_eq!(layer(&[]).update_feed_url, None, "unset stays unset");
+        let long = format!("https://example.org/{}", "a".repeat(MAX_FEED_URL));
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("http://updates.example.org/latest.json".into()),
+            Value::Text("ftp://updates.example.org/latest.json".into()),
+            Value::Text("file:///etc/solidcraft/latest.json".into()),
+            Value::Text("/updates/latest.json".into()),
+            Value::Text("updates.example.org/latest.json".into()),
+            Value::Text("//updates.example.org/latest.json".into()),
+            Value::Text("https://".into()),
+            Value::Text("https:///latest.json".into()),
+            Value::Text("https://user:secret@updates.example.org/latest.json".into()),
+            Value::Text("https://user@updates.example.org/latest.json".into()),
+            Value::Text("https://updates.example.org/a b".into()),
+            Value::Text("https://updates.example.org/a\nb".into()),
+            Value::Text("https://updates.example.org\\a".into()),
+            Value::Text("https://updates.example.org:abc/latest.json".into()),
+            Value::Text("https://updates.example.org:99999/latest.json".into()),
+            Value::Text("https://updates.example.org:80:90/latest.json".into()),
+            Value::Text("https://[::1/latest.json".into()),
+            Value::Text("https://[updates]/latest.json".into()),
+            Value::Text("https://é".repeat(3000)),
+            Value::Text(long),
+            Value::Number(1),
+        ] {
+            assert_eq!(url(hostile.clone()), None, "{hostile:?}");
+        }
+        let exact = format!("https://example.org/{}", "a".repeat(MAX_FEED_URL - "https://example.org/".len()));
+        assert_eq!(url(Value::Text(exact.clone())).as_deref(), Some(exact.as_str()), "2048 characters are allowed");
+    }
+
+    #[test]
+    fn the_update_feed_is_read_from_the_policy_file_mandatory_only_and_marks_the_computer_managed() {
+        let policy = Policy::from_json(r#"{"UpdateFeedUrl": "https://updates.example.org/latest.json"}"#);
+        assert_eq!(policy.update_feed_url(), Some("https://updates.example.org/latest.json"));
+        assert!(policy.managed());
+        assert_eq!(policy.locked(), Vec::<&str>::new(), "it locks no preference");
+        let recommended = Policy::from_json(r#"{"Recommended": {"UpdateFeedUrl": "https://updates.example.org/latest.json"}}"#);
+        assert_eq!(recommended.update_feed_url(), None);
+        for text in [r#"{"UpdateFeedUrl": "http://x.example/a"}"#, r#"{"UpdateFeedUrl": 1}"#, r#"{"UpdateFeedUrl": null}"#, "{}"] {
+            assert_eq!(Policy::from_json(text).update_feed_url(), None, "{text}");
+        }
+        let machine = layer(&[(UPDATE_FEED_URL, Value::Text("https://machine.example.org/f".into()))]);
+        let user = layer(&[(UPDATE_FEED_URL, Value::Text("https://user.example.org/f".into()))]);
+        assert_eq!(machine.clone().or(user.clone()).update_feed_url.as_deref(), Some("https://machine.example.org/f"));
+        let bad_machine = layer(&[(UPDATE_FEED_URL, Value::Text("http://machine.example.org/f".into()))]);
+        assert_eq!(bad_machine.or(user).update_feed_url.as_deref(), Some("https://user.example.org/f"), "an invalid computer value is not set");
     }
 
     #[test]
@@ -1682,6 +1822,7 @@ mod tests {
             ORGANIZATION_NAME,
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,
+            UPDATE_FEED_URL,
         ]) {
             assert!(admx.contains(&format!(r#"valueName="{name}""#)), "{name} is missing from solidcraft.admx");
             assert!(adml.contains(&format!(r#"<string id="{name}">"#)), "{name} is missing from solidcraft.adml");
@@ -1766,9 +1907,10 @@ mod tests {
         let linux = Policy::from_json(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/linux/policies/policy.json")));
         assert_eq!(linux.locked(), ["check_updates", "usage_statistics"]);
         assert_eq!(linux.organization(), Some("Example Corp"));
+        assert_eq!(linux.update_feed_url(), Some("https://updates.example.org/solidcraft/latest.json"));
         let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
         let mobileconfig = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/macos/policies/solidcraft.mobileconfig"));
-        for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, UPDATE_CHECK_INTERVAL, ORGANIZATION_NAME] {
+        for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, UPDATE_CHECK_INTERVAL, ORGANIZATION_NAME, UPDATE_FEED_URL] {
             assert!(admx.contains(&format!("valueName=\"{name}\"")), "{name} in the ADMX");
             assert!(mobileconfig.contains(&format!("<key>{name}</key>")), "{name} in the profile");
         }

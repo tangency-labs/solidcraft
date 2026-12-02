@@ -44,6 +44,8 @@
       <string>Example Corp</string>
       <key>SettingsProfile</key>
       <string>/Library/Application Support/Example Corp/solidcraft-profile.json</string>
+      <key>UpdateFeedUrl</key>
+      <string>https://updates.example.org/solidcraft/latest.json</string>
     </dict>
   </array>
 </dict>

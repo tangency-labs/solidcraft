@@ -3,5 +3,6 @@
   "UsageStatistics": 0,
   "UpdateCheckInterval": 24,
   "OrganizationName": "Example Corp",
+  "UpdateFeedUrl": "https://updates.example.org/solidcraft/latest.json",
   "SettingsProfile": "/etc/solidcraft/profile.json"
 }

@@ -1,10 +1,10 @@
 //! Exact points on the fitted CAD representation, with source chart provenance.
 use super::*;
-use solidcore_record::Vec3;
 use solidcraft_geom::{
     bspline::NurbsSurface,
     subdivision::fitting::{EdgeChart, PatchChart},
 };
+use solidcraft_kernel::api::record::Vec3;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
