@@ -1208,6 +1208,69 @@ fn a_cylinder_face_that_winds_150_turns_is_read() {
     assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
 }
 
+/// #17080: a cylinder strip that winds two and a half turns between two helices is read onto the
+/// form that runs on a quarter a span and laps over itself. Written as that spline, it did not
+/// read back: on a surface that passes through each point two or three times, the reader put
+/// both ends of a helix within one turn ("an edge lies 5.999999572564785 mm off the face's
+/// surface", the diameter of SolidCraft's thread_crest_band fixture). The writer now proves the
+/// form its cylinder a turn at a time and writes CYLINDRICAL_SURFACE, the surface the strip was
+/// read from, with no pcurves, from whichever quarter the strip starts in. The strip's own
+/// radius comes back to a rounding: read off control points that hold it to an ulp or two (the
+/// bound here is 16 ulps of it).
+#[test]
+fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
+    for from in [0.0, std::f64::consts::FRAC_PI_2, PI, 3.0 * std::f64::consts::FRAC_PI_2] {
+        let mut w = W::default();
+        let (radius, rise, pieces) = (3.0, 0.25, 10);
+        let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, from, 0.0, rise, pieces);
+        let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, from, 0.5, rise, pieces);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], cylinder, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+        let s = one_solid(&w.file(&[model]));
+        // The record holds the face on the form that winds: a rational spline, ten quarters long.
+        let [face] = s.brep.faces.as_slice() else { panic!("{} faces", s.brep.faces.len()) };
+        assert!(matches!(face.surface, BSurface::RationalSpline { .. }) && face.nurbs.is_none(), "from {from}");
+        assert_eq!(face.domain[0][1] - face.domain[0][0], 10.0, "from {from}");
+
+        let mut out = Writer::new();
+        crate::write::topology::brep(&mut GeomWriter::new(&mut out), &s.brep, "wound strip").unwrap();
+        let data = out.data();
+        assert!(!data.contains("B_SPLINE_SURFACE"), "from {from}: the face is still written as a spline surface");
+        assert!(!data.contains("PCURVE("), "from {from}");
+        let written: Vec<&str> = data.lines().filter(|l| l.contains("CYLINDRICAL_SURFACE(")).collect();
+        let [line] = written.as_slice() else { panic!("from {from}: {} cylinders", written.len()) };
+        let r: f64 = line.rsplit(',').next().unwrap().trim_end_matches([')', ';']).parse().unwrap();
+        assert!((r - radius).abs() <= 16.0 * f64::EPSILON * radius, "from {from}: radius {r}");
+
+        // The whole file reads back as the strip: one face on the form that winds as far, with as
+        // many edges and vertices (`one_solid` checks the record, each edge on its face too).
+        let body =
+            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+        let again = one_solid(&p21::parse(&text).unwrap());
+        assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");
+        let [back] = again.brep.faces.as_slice() else { panic!("from {from}: {} faces read back", again.brep.faces.len()) };
+        assert!(matches!(back.surface, BSurface::RationalSpline { .. }), "from {from}");
+        assert_eq!(back.domain[0][1] - back.domain[0][0], 10.0, "from {from}");
+        // Its area is the strip's: 0.5 high all along 2.5 turns of the cylinder, so
+        // 0.5 * radius * 5 pi (the helices' pieces are symmetric, see `rising_quarters`).
+        let area = 0.5 * radius * 5.0 * PI;
+        let (body, _) = solidcore_ops::body::Body::from_record(&again.brep, false).unwrap();
+        let mass = body.mass_properties(1e-6).unwrap();
+        assert!((mass.area - area).abs() < 1e-3 * area, "from {from}: area {} for {area}", mass.area);
+    }
+}
+
 /// A thread's crest in a bore: one cylinder face (radius 5) from a circle at z = 0 up to a rim at
 /// z = 8, less the thread's groove, 1 high, which starts at a wall along the axis from z = 2 to 3
 /// and winds a turn and a half up (4 a turn) to run out through the rim. The face's second loop

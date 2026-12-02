@@ -444,7 +444,7 @@ pub enum TrimTarget {
     /// A face of a body, flat or curved: the end is run on past it and cut by the face's
     /// surface, extended; the piece holding the member's middle is kept.
     Surface { surface: crate::ObjectRef },
-    /// A body that is not a member: the end is run on past it and coped to it (a solid cut out
+    /// A body, a member's too: the end is run on past it and coped to it (a solid cut out
     /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
     Body { body: crate::BodyName },
 }

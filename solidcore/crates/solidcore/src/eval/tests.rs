@@ -1402,6 +1402,106 @@ fn a_hole_beside_the_seam_lies_in_its_face_turn() {
     assert!(v[0].abs() < 1e-9 && (v[1] - h).abs() < 1e-9, "{v:?}");
 }
 
+/// A band once round a cylinder of radius 2 whose seam is the ruling at angle 0, one of its rims
+/// starting a hair round from the seam (a rim's vertex a file writes 2e-9 mm from the other
+/// rim's, with a tolerance of 1e-5 mm): the face's box is the turn from its seam, whichever side
+/// of the seam the rim starts on, so the form over it (four quarters from where the box starts)
+/// has its seam on the seam edge. A rim that starts 1e-9 rad before the seam put the box's start
+/// on its own start: the face's frame was turned there, the seam edge lay 2e-9 mm beside the
+/// form's seam, and the body's check failed the face on a near miss of its seam. A rim that
+/// starts as far past the seam had that end cut off the box, which stayed on the seam.
+///
+/// The same for a strip one turn long between two rulings at one angle (a thread's flank as
+/// some writers cut it, turn by turn) whose other edges end a hair off the rulings: its box is
+/// the turn between the two.
+#[test]
+fn a_whole_turns_box_is_the_turn_from_its_seam_whichever_side_its_edges_end() {
+    let (r, tol) = (2.0f64, 1e-5);
+    let cylinder = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    let ring = |z: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0., 0., z],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    // A ruling at angle 0, where every seam here is.
+    let ruling = |z0: f64, z1: f64| Curve::Line {
+        start: [r, 0., z0],
+        end: [r, 0., z1],
+    };
+    // The box is one turn from angle 0, a whole number of turns round: the seam's own angle,
+    // to the rounding of a sum of turns and far inside the 1e-9 rad an edge's end is off it.
+    let on_the_seam = |[u, v]: [[f64; 2]; 2], what: &str| {
+        let turns = u[0] / TAU;
+        assert!(
+            (turns - turns.round()).abs() * TAU < 1e-13,
+            "{what}: from the seam, {u:?}"
+        );
+        assert!((u[1] - u[0] - TAU).abs() < 1e-13, "{what}: one turn, {u:?}");
+        assert_eq!(
+            form::turn_quarters(&cylinder, [u, v], tol),
+            Some(4),
+            "{what}: {u:?}"
+        );
+    };
+    let (h, seam) = (1.5, ruling(0., 1.5));
+    let (bottom, top) = (ring(0.), ring(h));
+    for off in [1e-9, -1e-9, 6e-7, -6e-7, 4e-6, -4e-6] {
+        for (lower, upper) in [(off, 0.0), (0.0, off)] {
+            let band = vec![
+                (&bottom, [lower, lower + TAU], true),
+                (&seam, [0., 1.], true),
+                (&top, [upper, upper + TAU], false),
+                (&seam, [0., 1.], false),
+            ];
+            let [u, v] = form::extent(&cylinder, &[band], tol)
+                .unwrap()
+                .expect("an extent");
+            on_the_seam([u, v], &format!("rims from {lower} and {upper}"));
+            assert!(v[0].abs() < 1e-12 && (v[1] - h).abs() < 1e-12, "{v:?}");
+        }
+    }
+    // A strip that rises 1.2 a turn, 0.2 high, from the ruling over z in [0, 0.2] round to the
+    // ruling over [1.2, 1.4]: its two helices (polylines through five points a quarter turn
+    // apart) end `off` rad round from the rulings.
+    let helix = |z0: f64, off: f64| Curve::Spline {
+        knots: vec![0., 0., 1., 2., 3., 4., 4.],
+        points: (0..5)
+            .map(|k| {
+                let a = f64::from(k) * FRAC_PI_2 + if k == 0 || k == 4 { off } else { 0.0 };
+                [r * det::cos(a), r * det::sin(a), z0 + 0.3 * f64::from(k)]
+            })
+            .collect(),
+    };
+    let (first, last) = (ruling(0.2, 0.), ruling(1.2, 1.4));
+    for off in [1e-9, -1e-9, 4e-6, -4e-6] {
+        let (lower, upper) = (helix(0., off), helix(0.2, off));
+        let strip = vec![
+            (&lower, [0., 4.], true),
+            (&last, [0., 1.], true),
+            (&upper, [0., 4.], false),
+            (&first, [0., 1.], true),
+        ];
+        let [u, v] = form::extent(&cylinder, &[strip], tol)
+            .unwrap()
+            .expect("an extent");
+        on_the_seam(
+            [u, v],
+            &format!("a strip whose helices end {off} off its rulings"),
+        );
+        assert!(v[0].abs() < 1e-12 && (v[1] - 1.4).abs() < 1e-12, "{v:?}");
+    }
+}
+
 /// A hemisphere bounded by its rim and its seam: through the pole the loop goes on a turn away.
 #[test]
 fn a_loop_through_a_pole_closes_its_turn_from_the_seam() {

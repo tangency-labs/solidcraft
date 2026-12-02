@@ -6289,7 +6289,9 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         }
         // Copies meet the bodies they change where those are placed relative to their source's
         // tools' frame, whatever the pattern's own placement (#14271).
-        FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
+        FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. }
+            if bodies.is_empty() && !doc.is_component_pattern(f.id) =>
+        {
             for src in replayed_sources(doc, features) {
                 if let Some(targets) = eligible_mirror_hole_targets(f, src)
                     && let Some((start, end)) = doc.feature_index(src.id).zip(doc.feature_index(f.id))
@@ -6304,6 +6306,22 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                             }
                         }
                     }
+                }
+                if let FeatureKind::Pattern { bodies: inner_bodies, .. } = &src.kind
+                    && !inner_bodies.is_empty()
+                {
+                    for b in inner_bodies {
+                        reads.placed_body(st, &b.0);
+                    }
+                    match st {
+                        Some(inner_st) => {
+                            for b in inner_st.bodies.iter().filter(|b| b.feature == src.id) {
+                                reads.placed_body(Some(inner_st), &b.name);
+                            }
+                        }
+                        None => reads.all = true,
+                    }
+                    continue;
                 }
                 if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &src.kind {
                     match axis {
@@ -8189,7 +8207,9 @@ impl Model {
                         // Copies made through a pattern or mirror among the sources come after (#395).
                         // A Pattern of components places occurrences in reconcile, not here (#12116).
                         let mats = match &f.kind {
-                            FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+                            FeatureKind::Pattern { features, bodies, components, .. }
+                                if bodies.is_empty() && components.is_empty() && !eval_doc.is_component_pattern(f.id) =>
+                            {
                                 copy_instances(eval_doc, vals, &state, f, features, &mats).unwrap_or(mats)
                             }
                             FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
@@ -9545,13 +9565,55 @@ fn pattern_copy_name(names: &mut BodyNames, f: &Feature, slot: Option<usize>, so
     }
 }
 
+/// Collect seed body names referenced by any body pattern in `features` (recursively across
+/// chained patterns, bounded by `MAX_NESTING`).
+fn collect_pattern_seed_bodies<'a>(doc: &'a Document, features: &[FeatureId]) -> std::collections::BTreeSet<&'a str> {
+    let mut seeds = std::collections::BTreeSet::new();
+    let mut stack: Vec<(FeatureId, usize)> = features.iter().map(|&id| (id, 0)).collect();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some((id, depth)) = stack.pop() {
+        if depth >= MAX_NESTING || !visited.insert(id.0) {
+            continue;
+        }
+        let Some(src) = doc.feature(id.0) else { continue };
+        match &src.kind {
+            FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() => {
+                for b in bodies {
+                    seeds.insert(b.0.as_str());
+                }
+            }
+            FeatureKind::Pattern { features: inner, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+                for &child in inner {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    seeds
+}
+
 /// A pattern's Join (#21625): the bodies it copies from and the copies it made (`st.bodies` from
 /// `before` on, made by `f`) are joined into one where they touch or overlap. The bodies copied
 /// from are the bodies picked, or, for a pattern of features, the bodies those features made.
 /// The first keeps its name and place; each piece that touches nothing of the rest stays a body
 /// of its own, named as a copy. A join the kernel refuses fails the feature, saying so.
-fn join_pattern_copies(st: &mut ModelState, f: &Feature, features: &[FeatureId], bodies: &[crate::BodyName], before: usize) -> Result<()> {
-    let source = |b: &ModelBody| if bodies.is_empty() { features.iter().any(|g| g.0 == b.feature) } else { bodies.iter().any(|n| *n == b.name) };
+fn join_pattern_copies(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    features: &[FeatureId],
+    bodies: &[crate::BodyName],
+    before: usize,
+) -> Result<()> {
+    let body_pattern_seeds = if bodies.is_empty() { collect_pattern_seed_bodies(doc, features) } else { std::collections::BTreeSet::new() };
+    let source = |b: &ModelBody| {
+        if bodies.is_empty() {
+            features.iter().any(|g| g.0 == b.feature) || body_pattern_seeds.contains(b.name.as_str())
+        } else {
+            bodies.iter().any(|n| *n == b.name)
+        }
+    };
     let mut group: Vec<usize> = st.bodies.iter().take(before).enumerate().filter(|(_, b)| source(b)).map(|(i, _)| i).collect();
     group.extend(st.bodies.iter().enumerate().skip(before).filter(|(_, b)| b.feature == f.id).map(|(i, _)| i));
     let [first, rest @ ..] = group.as_slice() else { return Ok(()) };
@@ -18136,75 +18198,181 @@ pub fn resolve_sketch_pattern_rows(
     Ok(())
 }
 
+/// Convert pattern matrices authored in `feature_component` into `src_parent`'s frame.
+/// Equal parents use `mats` directly without matrix inversion.
+fn pattern_mats_in_parent<'a>(doc: &Document, feature_component: u64, src_parent: u64, mats: &'a [Mat]) -> Result<std::borrow::Cow<'a, [Mat]>> {
+    if src_parent == feature_component {
+        return Ok(std::borrow::Cow::Borrowed(mats));
+    }
+    if let Some(at) = component_in(doc, feature_component, src_parent) {
+        return Ok(std::borrow::Cow::Owned(mats.iter().map(|m| moved_in(m, &at)).collect::<Result<Vec<_>>>()?));
+    }
+    if crate::mat_inverse(&doc.component_transform(feature_component)).is_none() || crate::mat_inverse(&doc.component_transform(src_parent)).is_none()
+    {
+        return Err(DocError::Invalid("a placement the copies are made through is singular".into()));
+    }
+    Ok(std::borrow::Cow::Borrowed(mats))
+}
+
 /// Keep each Pattern of components' occurrences in step with its count and spacing (#12116):
 /// add or remove copies when the count changes, update transforms when the source or spacing
 /// moves, and retain copies of a suppressed or rolled-back Pattern for later reactivation.
-/// Surviving copies keep their occurrence ids.
+/// Surviving copies keep their occurrence ids. Chained component patterns (`features: [...]`)
+/// place copies of all active occurrences belonging to their referenced pattern features.
 pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Result<()> {
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The values the features are built with, as `pattern_matrices` reads them when the copies
     // are first placed: a bare number is in the design's unit (#8523).
     let vals = doc.evaluation_values();
-    // Snapshot each Pattern of components before mutating the document. The placement tree
-    // excludes the stored copies of suppressed and rolled-back patterns.
-    let plans: Vec<(u64, bool, Vec<u64>, crate::PatternKind, u64)> = doc
-        .features
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| match &f.kind {
-            FeatureKind::Pattern { pattern, components, .. } if !components.is_empty() => {
-                Some((f.id, f.suppressed || i >= marker, components.clone(), pattern.clone(), f.component))
-            }
-            _ => None,
-        })
-        .collect();
-    for (feature_id, inactive, components, pattern, feature_component) in plans {
+    enum ComponentPatternPlan {
+        Direct { components: Vec<u64> },
+        Chained { features: Vec<FeatureId> },
+    }
+    struct PlanEntry {
+        feature_id: u64,
+        inactive: bool,
+        kind: ComponentPatternPlan,
+        pattern: crate::PatternKind,
+        feature_component: u64,
+    }
+    // Snapshot each component Pattern (direct and chained) in timeline order before mutating
+    // the document. The placement tree excludes the stored copies of suppressed and rolled-back
+    // patterns.
+    let mut plans = Vec::new();
+    for (i, f) in doc.features.iter().enumerate() {
+        let FeatureKind::Pattern { features, pattern, components, .. } = &f.kind else {
+            continue;
+        };
+        if !doc.validate_component_pattern(f.id)? {
+            continue;
+        }
+        let kind = if !components.is_empty() {
+            ComponentPatternPlan::Direct { components: components.clone() }
+        } else {
+            ComponentPatternPlan::Chained { features: features.clone() }
+        };
+        plans.push(PlanEntry {
+            feature_id: f.id,
+            inactive: f.suppressed || i >= marker,
+            kind,
+            pattern: pattern.clone(),
+            feature_component: f.component,
+        });
+    }
+    // Active occurrences (seeds + generated) belonging to each reconciled pattern feature.
+    let mut pattern_all_occurrences: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+    for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
         if inactive {
             continue;
         }
-        let seed = components.first().and_then(|id| occurrence_origin(doc, *id));
+        let seed = match &kind {
+            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, *id)),
+            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, features),
+        };
         let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
-        let mut made = Vec::with_capacity(components.len().saturating_mul(mats.len()));
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
         };
-        // Occurrences are stored per component, then per matrix. Shrink/grow each component's
-        // block on its own so survivors keep their ids when the count changes.
-        let old_per = match components.len() {
-            0 => 0,
-            n => previous.len() / n,
-        };
+        let mut made = Vec::new();
         let mut leftover = std::collections::BTreeSet::new();
-        for (ci, component) in components.into_iter().enumerate() {
-            let src = doc.occurrence_of(component).cloned().ok_or_else(|| DocError::Unknown(format!("component {component}")))?;
-            // The first placement is the pattern's seed; keep it by id so later adds of this
-            // reconcile do not change which occurrence we read as the source.
-            let seed = src.id;
-            let src = doc.occurrences.iter().find(|o| o.id == seed).cloned().unwrap_or(src);
-            let start = ci.saturating_mul(old_per);
-            let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
-            let mut old = block.iter().copied();
-            for m in &mats {
-                let transform = crate::mat_mul(m, &src.transform);
-                match old.next() {
-                    Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
-                        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
-                            o.parent = src.parent;
-                            o.transform = transform;
-                        }
+        let mut full = Vec::new();
+        let mut seen_full = std::collections::HashSet::new();
+        match kind {
+            ComponentPatternPlan::Direct { components } => {
+                made.reserve(components.len().saturating_mul(mats.len()));
+                // Occurrences are stored per component, then per matrix. Shrink/grow each
+                // component's block on its own so survivors keep their ids when the count changes.
+                let old_per = match components.len() {
+                    0 => 0,
+                    n => previous.len() / n,
+                };
+                for (ci, component) in components.into_iter().enumerate() {
+                    let src = doc.occurrence_of(component).cloned().ok_or_else(|| DocError::Unknown(format!("component {component}")))?;
+                    // The first placement is the pattern's seed; keep it by id so later adds of
+                    // this reconcile do not change which occurrence we read as the source.
+                    let seed = src.id;
+                    let src = doc.occurrences.iter().find(|o| o.id == seed).cloned().unwrap_or(src);
+                    if seen_full.insert(seed) {
+                        full.push(seed);
+                    }
+                    let start = ci.saturating_mul(old_per);
+                    let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
+                    let mut old = block.iter().copied();
+                    for m in &mats {
+                        let transform = crate::mat_mul(m, &src.transform);
+                        let id = match old.next() {
+                            Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
+                                if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                                    o.parent = src.parent;
+                                    o.transform = transform;
+                                }
+                                id
+                            }
+                            Some(id) => {
+                                leftover.insert(id);
+                                doc.add_occurrence(component, src.parent, transform)?
+                            }
+                            None => doc.add_occurrence(component, src.parent, transform)?,
+                        };
                         made.push(id);
+                        if seen_full.insert(id) {
+                            full.push(id);
+                        }
                     }
-                    Some(id) => {
-                        leftover.insert(id);
-                        made.push(doc.add_occurrence(component, src.parent, transform)?);
-                    }
-                    None => {
-                        made.push(doc.add_occurrence(component, src.parent, transform)?);
-                    }
+                    leftover.extend(old);
                 }
             }
-            leftover.extend(old);
+            ComponentPatternPlan::Chained { features } => {
+                let mut source_occs = Vec::new();
+                let mut seen_sources = std::collections::HashSet::new();
+                for src_id in features {
+                    if let Some(occs) = pattern_all_occurrences.get(&src_id.0) {
+                        for &occ_id in occs {
+                            if seen_sources.insert(occ_id) && doc.occurrences.iter().any(|o| o.id == occ_id) {
+                                source_occs.push(occ_id);
+                            }
+                        }
+                    }
+                }
+                if source_occs.len().saturating_mul(mats.len()) > MAX_INSTANCES {
+                    return Err(DocError::Invalid("too many pattern instances".into()));
+                }
+                made.reserve(source_occs.len().saturating_mul(mats.len()));
+                let src_snapshots: Vec<crate::Occurrence> =
+                    source_occs.iter().filter_map(|&id| doc.occurrences.iter().find(|o| o.id == id).cloned()).collect();
+                let mut per_comp_old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
+                for id in previous {
+                    if let Some(o) = doc.occurrences.iter().find(|o| o.id == id) {
+                        per_comp_old.entry(o.component).or_default().push_back(id);
+                    } else {
+                        leftover.insert(id);
+                    }
+                }
+                for src in &src_snapshots {
+                    if seen_full.insert(src.id) {
+                        full.push(src.id);
+                    }
+                    let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
+                    for m in mats_in_parent.iter() {
+                        let transform = crate::mat_mul(m, &src.transform);
+                        let id = if let Some(id) = per_comp_old.get_mut(&src.component).and_then(|q| q.pop_front()) {
+                            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                                o.parent = src.parent;
+                                o.transform = transform;
+                            }
+                            id
+                        } else {
+                            doc.add_occurrence(src.component, src.parent, transform)?
+                        };
+                        made.push(id);
+                        if seen_full.insert(id) {
+                            full.push(id);
+                        }
+                    }
+                }
+                leftover.extend(per_comp_old.into_values().flatten());
+            }
         }
         if !leftover.is_empty() {
             doc.remove_occurrences(&leftover);
@@ -18212,6 +18380,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if let Some(FeatureKind::Pattern { occurrences, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
             *occurrences = made;
         }
+        pattern_all_occurrences.insert(feature_id, full);
     }
     Ok(())
 }
@@ -18219,7 +18388,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
 /// Where the patterned bodies sit, the point a Pattern on Path measures from when it has no
 /// start point (`from_seed`). The centre of those bodies, or the first component's origin.
 fn path_pattern_seed(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec3> {
-    let FeatureKind::Pattern { bodies, placements, components, .. } = &f.kind else { return None };
+    let FeatureKind::Pattern { features, bodies, placements, components, .. } = &f.kind else { return None };
     if !bodies.is_empty() {
         let mut sum = Vec3::ZERO;
         let mut n = 0.0;
@@ -18236,7 +18405,40 @@ fn path_pattern_seed(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec
         }
         return (n > 0.0).then_some(sum * (1.0 / n));
     }
-    components.first().and_then(|id| occurrence_origin(doc, *id))
+    if !components.is_empty() {
+        return components.first().and_then(|id| occurrence_origin(doc, *id));
+    }
+    if doc.is_component_pattern(f.id) {
+        return chained_pattern_seed_origin(doc, features);
+    }
+    None
+}
+
+/// The origin of the first seed component referenced (directly or transitively) by a chained
+/// component pattern's `features`.
+fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option<Vec3> {
+    let mut stack: Vec<(FeatureId, usize)> = features.iter().rev().map(|&id| (id, 0)).collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some((id, depth)) = stack.pop() {
+        if depth >= MAX_NESTING || !visited.insert(id.0) {
+            continue;
+        }
+        let Some(f) = doc.feature(id.0) else { continue };
+        match &f.kind {
+            FeatureKind::Pattern { components, .. } if !components.is_empty() => {
+                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, *cid)) {
+                    return Some(origin);
+                }
+            }
+            FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                for &child in inner.iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The origin of a component's first occurrence.
@@ -19219,7 +19421,9 @@ fn source_label(doc: &Document, id: FeatureId) -> String {
 /// or mirror of bodies (its copies are bodies, which a pattern or mirror of features can't take).
 fn copied_features(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Option<(Vec<FeatureId>, Vec<Mat>)>> {
     match &src.kind {
-        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+        FeatureKind::Pattern { features, bodies, components, .. }
+            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(src.id) =>
+        {
             Ok(Some((features.clone(), own_copies(doc, vals, st, src)?)))
         }
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => Ok(Some((features.clone(), own_copies(doc, vals, st, src)?))),
@@ -19604,6 +19808,51 @@ fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
     copies.sort_unstable();
     copies.dedup();
     copies
+}
+
+/// Each copy's own targets, for a copied join, cut or intersect that names bodies: a target that
+/// a feature this pattern or mirror also copies made is, for each instance, that body's copy of
+/// the same instance. So the copy of a boss joined onto a new plate joins the copied plate, not
+/// the original plate where the copy does not touch it. `None` when no target was copied by
+/// `pattern`, and the copies change `targets` as the source does.
+fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], first: usize, count: usize) -> Option<Vec<Vec<String>>> {
+    let copied: Vec<(&String, Vec<(usize, usize)>)> = targets
+        .iter()
+        .map(|t| (t, st.bodies.iter().find(|b| &b.name == t).map(|b| replayed_face_owners(st, pattern, b)).unwrap_or_default()))
+        .collect();
+    if copied.iter().all(|(_, owners)| owners.is_empty()) {
+        return None;
+    }
+    let per_instance = (0..count)
+        .map(|k| {
+            let instance = first + k + 1;
+            let mut names: Vec<String> = Vec::with_capacity(targets.len());
+            for (t, owners) in &copied {
+                let mine: Vec<String> =
+                    owners.iter().filter(|(n, _)| *n == instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect();
+                // A target whose maker made no copy for this instance stays the source's target.
+                let chosen = if mine.is_empty() { vec![(*t).clone()] } else { mine };
+                for name in chosen {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            names
+        })
+        .collect();
+    Some(per_instance)
+}
+
+/// `targets` and every instance's own targets, each name once, in that order.
+fn union_targets(targets: &[String], per_instance: &[Vec<String>]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::with_capacity(targets.len() * 2);
+    for name in targets.iter().chain(per_instance.iter().flatten()) {
+        if !all.contains(name) {
+            all.push(name.clone());
+        }
+    }
+    all
 }
 
 /// The native edit checks the face on a single output. For a multi-body constructor, check
@@ -20179,18 +20428,38 @@ fn replay_planned(
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
         let ReplayBuilt { copies, instances, axes, reaches, .. } = built;
+        // A target copied by this pattern too is, for each copy, its copy of the same instance.
+        let per_instance = if op == Operation::NewBody { None } else { instance_targets(st, f.id, &targets, first, instances.len()) };
+        let scope_targets = match &per_instance {
+            Some(per) => union_targets(&targets, per),
+            None => targets.clone(),
+        };
         // Checked against the bodies the copies cut, in the frames they cut them in, as they were
         // before the cut.
         let miss_check = match op {
             Operation::Cut => {
-                let into: Vec<String> = miss_scope(st, f, &targets).map(|b| b.name.clone()).collect();
+                let into: Vec<String> = miss_scope(st, f, &scope_targets).map(|b| b.name.clone()).collect();
                 let before: Vec<ModelBody> = st.bodies.iter().filter(|b| into.contains(&b.name)).cloned().collect();
                 Some((targets_as_shown(st, f, &into)?.into_owned(), before, st.bodies.len(), copies.clone()))
             }
             _ => None,
         };
         // New bodies from a pattern join their source when they touch it (as one feature would).
-        if f.body_names.is_empty() {
+        if let Some(per) = &per_instance {
+            // Each copy changes its own instance's targets, in instance order.
+            let mut tools: Vec<Option<Traced>> = copies.iter().cloned().map(Some).collect();
+            for (range, own_targets) in instances.iter().zip(per) {
+                let mine: Vec<Traced> = tools.get_mut(range.clone()).into_iter().flatten().filter_map(Option::take).collect();
+                if !mine.is_empty() {
+                    apply_traced(doc, st, f, mine, op, own_targets)?;
+                }
+            }
+            // Any copy no instance claims changes every target, as before.
+            let rest: Vec<Traced> = tools.into_iter().flatten().collect();
+            if !rest.is_empty() {
+                apply_traced(doc, st, f, rest, op, &scope_targets)?;
+            }
+        } else if f.body_names.is_empty() {
             apply_traced(doc, st, f, copies, op, &targets)?;
         } else {
             let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
@@ -20207,7 +20476,7 @@ fn replay_planned(
             let some_instances: Vec<std::ops::Range<usize>> = unsure.iter().filter_map(|k| instances.get(*k).cloned()).collect();
             let some_axes: Vec<Vec<(Vec3, Vec3)>> =
                 if axes.is_empty() { Vec::new() } else { unsure.iter().map(|k| axes.get(*k).cloned().unwrap_or_default()).collect() };
-            let (m, t) = count_copy_misses(&shown, f, &targets, &copies, &some_instances, &some_axes);
+            let (m, t) = count_copy_misses(&shown, f, &scope_targets, &copies, &some_instances, &some_axes);
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
@@ -20566,23 +20835,65 @@ fn replay_planned(
             }
             continue;
         }
-        // A moved copy is copied again as a body: each instance is the copy the Move made,
-        // placed by the pattern (#5931). Frame members are too: each instance is every member
-        // the feature made, as it is here, placed by the pattern.
-        if matches!(src.kind, FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. }) {
+        // A component pattern places assembly occurrences rather than solid geometry.
+        if doc.validate_component_pattern(src.id)? {
+            return Err(DocError::Invalid(format!(
+                "{} places component occurrences and cannot be patterned or mirrored as solid geometry",
+                src.name
+            )));
+        }
+        // A body pattern copies its seed bodies plus the bodies it created; a moved copy or frame
+        // member copies the bodies it created (#5931).
+        let copy_bodies: Option<Vec<(ModelBody, Option<Mat>)>> = match &src.kind {
+            FeatureKind::Pattern { bodies: src_bodies, placements: src_placements, .. } if !src_bodies.is_empty() => {
+                let mut seen = std::collections::HashSet::new();
+                let mut copied = Vec::new();
+                for (s, name) in src_bodies.iter().enumerate() {
+                    if let Some(mb) = st.body(&name.0)
+                        && seen.insert(mb.name.clone())
+                    {
+                        let at = match mirrored_placement(doc, own, mb, src_placements.get(s).map(Vec::as_slice))? {
+                            Some((_, _, source)) => Some(source),
+                            None => body_in(doc, own, mb),
+                        };
+                        copied.push((mb.clone(), at));
+                    }
+                }
+                for mb in &st.bodies {
+                    if mb.feature == src.id && seen.insert(mb.name.clone()) {
+                        let at = body_in(doc, own, mb);
+                        copied.push((mb.clone(), at));
+                    }
+                }
+                if copied.is_empty() {
+                    return Err(DocError::Invalid(format!("{} made no body to copy", src.name)));
+                }
+                Some(copied)
+            }
+            FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
+                let made: Vec<ModelBody> = st.bodies.iter().filter(|b| b.feature == src.id).cloned().collect();
+                if made.is_empty() {
+                    let what = if matches!(src.kind, FeatureKind::FrameMember { .. }) { "member" } else { "copy" };
+                    return Err(DocError::Invalid(format!("{} made no {what} to repeat", src.name)));
+                }
+                Some(
+                    made.into_iter()
+                        .map(|mb| {
+                            let at = body_in(doc, own, &mb);
+                            (mb, at)
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        if let Some(copy_list) = copy_bodies {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            let made: Vec<ModelBody> = st.bodies.iter().filter(|b| b.feature == src.id).cloned().collect();
-            if made.is_empty() {
-                let what = if matches!(src.kind, FeatureKind::FrameMember { .. }) { "member" } else { "copy" };
-                return Err(DocError::Invalid(format!("{} made no {what} to repeat", src.name)));
-            }
-            // Each copy is a body of the pattern's, in its frame: the source taken there first.
-            let made_in: Vec<Option<Mat>> = made.iter().map(|b| body_in(doc, own, b)).collect();
             let mut output = 0;
             for (k, m) in mats.iter().enumerate() {
-                for (mb, at) in made.iter().zip(&made_in) {
+                for (mb, at) in &copy_list {
                     let m = at.map_or(*m, |at| crate::mat_mul(m, &at));
                     let moved = moved_copy(mb, transform_pattern_copy(&f.kind, &mb.body, m)?, first + k + 1);
                     let name = copy_body_name(st, f, output, &mb.name);
@@ -20635,7 +20946,16 @@ fn replay_planned(
         }
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
-        let mut can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+        // Copies that change copies of their targets (see `instance_targets`) are applied one
+        // instance at a time, never batched, and built against the copies too.
+        let retarget = |st: &ModelState, op: Operation, targets: &[String]| {
+            (op != Operation::NewBody)
+                .then(|| instance_targets(st, f.id, targets, *first, mats.len()))
+                .flatten()
+                .map(|per| union_targets(targets, &per))
+        };
+        let mut retargeted = retarget(st, op, &targets);
+        let mut can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         let matches_pending = pending.as_ref().is_some_and(|b| {
             can_batch && b.copies.len() < batch_limit && b.tools_comp == tools_comp && b.scoped.component == scoped.component && b.targets == targets
         });
@@ -20644,7 +20964,8 @@ fn replay_planned(
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
-            can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+            retargeted = retarget(st, op, &targets);
+            can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
             2.0 * miss_scope(st, scoped, targets).map(|b| b.body.tolerance()).fold(0.0, f64::max)
@@ -20660,7 +20981,7 @@ fn replay_planned(
             src,
             mats,
             *first,
-            &targets,
+            retargeted.as_deref().unwrap_or(&targets),
             extra_tol,
             can_batch && pending.is_some(),
             sources,
@@ -20812,6 +21133,9 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
         (_, Some(c)) => component_in(doc, own, c),
         (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. }, None) if bodies.is_empty() => {
             component_in(doc, own, src.component)
+        }
+        (FeatureKind::Pattern { bodies, .. }, None) if !bodies.is_empty() => {
+            st.bodies.iter().filter(|b| b.feature == src.id || bodies.iter().any(|n| *n == b.name)).find_map(|b| body_in(doc, own, b))
         }
         (FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. }, None) => {
             st.bodies.iter().filter(|b| b.feature == src.id).find_map(|b| body_in(doc, own, b))
@@ -23569,14 +23893,17 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, body_name_start, .. } => {
-            if body_name_template.is_some() && (!components.is_empty() || *join) {
+        FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, .. } => {
+            let is_comp_pattern = doc.validate_component_pattern(f.id)?;
+            if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
             }
             // Component placements are reconciled on the document after evaluation (#12116).
-            if !components.is_empty() {
-                let seed = components.first().and_then(|id| occurrence_origin(doc, *id));
-                let _ = pattern_transforms(doc, vals, st, f.component, pattern, seed)?;
+            if is_comp_pattern {
+                if *join {
+                    return Err(DocError::Invalid("`join` joins bodies: a pattern of components places occurrences, which are not joined".into()));
+                }
+                let _ = pattern_transforms(doc, vals, st, f.component, pattern, path_pattern_seed(doc, st, f))?;
                 return Ok(());
             }
             let mats = own_copies(doc, vals, st, f)?;
@@ -23630,14 +23957,14 @@ fn eval_feature_kind(
                 } else {
                     replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
                 }
-                return if *join { join_pattern_copies(st, f, features, bodies, before) } else { Ok(()) };
+                return if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
             // (other than bodies of suppressed features) and placements that no longer show their
             // body fail the pattern; suppressed bodies, deleted placements and per-body transform
             // failures are left out with a warning while other bodies still copy.
             pattern_bodies(doc, f, st, &mats, bodies, placements, warning)?;
-            if *join { join_pattern_copies(st, f, features, bodies, before) } else { Ok(()) }
+            if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) }
         }
         FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
