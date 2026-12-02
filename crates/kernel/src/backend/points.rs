@@ -19,6 +19,10 @@ impl Points for Solidcore {
         measure::point_distance(a, b).map(|d| Distance { value: d.value, bound: d.bound }).map_err(refused)
     }
 
+    fn best_fit_plane(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
+        measure::best_fit_plane(points, tolerance).map_err(refused)
+    }
+
     fn point_bounds_center(&self, points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
         measure::point_bounds_center(points)
     }

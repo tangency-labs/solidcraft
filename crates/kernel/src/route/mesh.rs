@@ -1,14 +1,17 @@
 //! Mesh rebuilding as the application calls it: a source triangle mesh converted to a solid.
 
-use cad_values::Vec3;
+use solidcore_record::Vec3;
+use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::mesh::Meshes;
 
-use crate::ops::mesh;
+pub use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, ReconstructionKind};
 
-pub use crate::api::{MeshRebuilt, MeshRefused, ReconstructionKind};
+use super::{Which, which};
+use crate::backend::Solidcore;
 
 /// The version of the face order a rebuilt mesh comes back in: a rebuild cached under another
 /// version is stale.
-pub const FACE_ORDER_VERSION: u32 = mesh::FACE_ORDER_VERSION;
+pub const FACE_ORDER_VERSION: u32 = <Solidcore as Meshes>::FACE_ORDER_VERSION;
 
 /// `triangles` over `positions` rebuilt as a solid within `tolerance` (mm), keeping its facets
 /// where no analytic form is certified.
@@ -17,17 +20,15 @@ pub const FACE_ORDER_VERSION: u32 = mesh::FACE_ORDER_VERSION;
 /// The kernel's refusal, in its words: a malformed or too large mesh, a tolerance it refuses, or a
 /// failure while building.
 pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshRebuilt, MeshRefused> {
-    let made = mesh::reconstruct_mesh(positions, triangles, tolerance).map_err(|e| MeshRefused(e.to_string()))?;
-    let kind = match made.kind {
-        mesh::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
-        mesh::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
-    };
-    Ok(MeshRebuilt { body: made.body, kind })
+    match which(OpKind::Mesh) {
+        Which::Solidcore => Solidcore.reconstruct_mesh(positions, triangles, tolerance),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore_ops::mesh;
 
     #[test]
     fn routed_mesh_rebuilding_is_solidcores() {

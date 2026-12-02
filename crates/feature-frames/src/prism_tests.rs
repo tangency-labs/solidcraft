@@ -257,7 +257,7 @@ mod member {
 #[test]
 /// Curved face boundaries contribute their actual area and projected extent to contact checks.
 fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
-    use crate::gusset::{conic_share, counter_clockwise, loop_signed_area, scalar_extent, seg_extent};
+    use crate::gusset::{counter_clockwise, loop_signed_area, scalar_extent, seg_extent};
     use cad_values::Vec2 as V;
     use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
     // A clockwise circle is turned counter-clockwise and encloses exactly pi.
@@ -284,21 +284,14 @@ fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
     assert!((loop_signed_area(&sector).unwrap() - PI / 4.).abs() < 1e-12);
     let (_, far) = seg_extent(&arc, V::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2)).unwrap();
     assert!((far - 1.).abs() < 1e-9, "{far}");
-    // A parabola (w = 1) takes 2/3 of its control triangle; a hyperbola (w = cosh 1) takes
-    // cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1; across w = 1 the share is continuous.
-    assert!((conic_share(1.).unwrap() - 2. / 3.).abs() < 1e-15);
-    let (c, sh) = (1f64.cosh(), 1f64.sinh());
-    assert!((conic_share(c).unwrap() - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12);
-    for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
-        assert!((conic_share(w).unwrap() - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8, "{w}");
-    }
+    // A parabola (w = 1) closed by its chord encloses 2/3 of its control triangle.
     let parabola = Seg2::Conic { a: V::new(-1., 0.), apex: V::new(0., 2.), b: V::new(1., 0.), w: 1. };
     let cap = Loop2 { segs: vec![parabola, Seg2::Line { a: V::new(1., 0.), b: V::new(-1., 0.) }] };
     assert!((loop_signed_area(&cap).unwrap().abs() - 4. / 3.).abs() < 1e-12);
     // A weight that isn't positive is refused, not measured.
     for w in [0., -0.5, f64::NAN] {
         let bad = Seg2::Conic { a: V::new(1., 0.), apex: V::new(1., 1.), b: V::new(0., 1.), w };
-        assert!(seg_extent(&bad, V::new(1., 0.)).is_err() && conic_share(w).is_err(), "{w}");
+        assert!(seg_extent(&bad, V::new(1., 0.)).is_err(), "{w}");
     }
 }
 

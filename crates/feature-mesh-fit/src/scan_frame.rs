@@ -120,24 +120,12 @@ fn invalid(op: &'static str, msg: &'static str) -> Error {
     Error::Refused { operation: op, reason: msg }
 }
 
-/// `v` at unit length; `None` below 1e-12 long, the length every step here refuses a direction at.
-fn unitize(v: Vec3) -> Option<Vec3> {
-    let len_sq = v.len2();
-    if len_sq < 1.0e-24 {
-        return None;
-    }
-    Some(if (len_sq - 1.0).abs() > 1.0e-24 { v / len_sq.sqrt() } else { v })
-}
-
 /// The kernel's least-squares plane through `points`: a point on it and its normal, `None` for
 /// coincident or collinear points.
 fn best_fit_plane(points: &[Vec3], tol: f64) -> Result<Option<(Vec3, Vec3)>> {
-    use solidcore::geom::geom_utility::p1::PointSetType;
-    let kernel: Vec<_> = points.iter().map(|p| solidcore::Point3::new(p.x, p.y, p.z)).collect();
-    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol)
-        .map_err(|e| Error::Kernel(solidcore_ops::error::status(e).to_string()))?;
-    let plain = |v: solidcore::Vec3| Vec3::new(v.x, v.y, v.z);
-    Ok(matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered).then(|| (plain(raw.point), plain(raw.normal))))
+    let raw: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let fit = solidcraft_kernel::points::best_fit_plane(&raw, tol).map_err(|e| Error::Kernel(e.0))?;
+    Ok(fit.map(|(point, normal)| (Vec3::new(point[0], point[1], point[2]), Vec3::new(normal[0], normal[1], normal[2]))))
 }
 
 /// Fits a least-squares primary plane to `>= 3` noncollinear points and computes unsigned
@@ -160,7 +148,7 @@ pub fn fit_plane(points: &[Point3], tol: f64) -> Result<PlaneFit> {
         return Err(invalid(OP_FIT_PLANE, "plane fit points are coincident or collinear"));
     };
 
-    let normal = unitize(raw_normal).ok_or_else(|| invalid(OP_FIT_PLANE, "plane normal is degenerate"))?;
+    let normal = raw_normal.unitized().ok_or_else(|| invalid(OP_FIT_PLANE, "plane normal is degenerate"))?;
     if !is_finite_vec(normal) || !is_finite_vec(point) {
         return Err(invalid(OP_FIT_PLANE, "fitted plane is not finite"));
     }
@@ -185,7 +173,7 @@ pub fn plane_from_origin_normal(origin: Point3, normal: Vec3) -> Result<PlaneFit
     if !is_finite_vec(origin) || !is_finite_vec(normal) {
         return Err(invalid(OP_EXPLICIT_PLANE, "plane origin and normal must be finite"));
     }
-    let n = unitize(normal).ok_or_else(|| invalid(OP_EXPLICIT_PLANE, "plane normal must be non-zero"))?;
+    let n = normal.unitized().ok_or_else(|| invalid(OP_EXPLICIT_PLANE, "plane normal must be non-zero"))?;
     Ok(PlaneFit { origin, normal: n, sample_count: 0, rms_residual: 0.0, max_abs_residual: 0.0, is_planar: true })
 }
 
@@ -201,7 +189,7 @@ pub fn project_direction_onto_plane(direction: Vec3, plane_normal: Vec3, tol: f6
     if !is_finite_vec(direction) || !is_finite_vec(plane_normal) {
         return Err(invalid(OP_PROJECT_DIR, "direction and plane normal must be finite"));
     }
-    let n = unitize(plane_normal).ok_or_else(|| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
+    let n = plane_normal.unitized().ok_or_else(|| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
     let raw_len = direction.len();
     if !(raw_len.is_finite() && raw_len > MIN_DIR_LEN) {
         return Err(invalid(OP_PROJECT_DIR, "direction vector must be non-zero"));
@@ -229,7 +217,7 @@ pub fn project_points_direction_onto_plane(from: Point3, to: Point3, plane_norma
     if !(raw_len.is_finite() && raw_len > tol) {
         return Err(invalid(OP_PROJECT_DIR, "direction points are coincident or closer than tolerance"));
     }
-    let n = unitize(plane_normal).ok_or_else(|| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
+    let n = plane_normal.unitized().ok_or_else(|| invalid(OP_PROJECT_DIR, "plane normal must be non-zero"))?;
     let proj = delta - n * delta.dot(n);
     let proj_len = proj.len();
     if !(proj_len.is_finite() && proj_len > tol && proj_len / raw_len > MIN_IN_PLANE_SIN) {
@@ -244,7 +232,7 @@ pub fn project_origin_onto_plane(raw_origin: Point3, plane: &PlaneFit) -> Result
     if !is_finite_vec(raw_origin) || !is_finite_vec(plane.origin) || !is_finite_vec(plane.normal) {
         return Err(invalid(OP_PROJECT_ORIGIN, "origin and plane must be finite"));
     }
-    let n = unitize(plane.normal).ok_or_else(|| invalid(OP_PROJECT_ORIGIN, "plane normal must be non-zero"))?;
+    let n = plane.normal.unitized().ok_or_else(|| invalid(OP_PROJECT_ORIGIN, "plane normal must be non-zero"))?;
     let signed = (raw_origin - plane.origin).dot(n);
     let projected = raw_origin - n * signed;
     Ok(ProjectedOrigin { raw_origin, projected_origin: projected, off_plane_distance: signed.abs() })
@@ -274,14 +262,14 @@ impl Frame3D {
         tol: f64,
     ) -> Result<(Self, ProjectedOrigin)> {
         let proj_origin = project_origin_onto_plane(raw_origin, plane)?;
-        let z_base = unitize(plane.normal).ok_or_else(|| invalid(OP_BUILD_FRAME, "plane normal must be non-zero"))?;
+        let z_base = plane.normal.unitized().ok_or_else(|| invalid(OP_BUILD_FRAME, "plane normal must be non-zero"))?;
         let x_base = project_direction_onto_plane(direction, z_base, tol)?;
 
         let z_axis = if flip_normal { -z_base } else { z_base };
         let x_raw = if flip_direction { -x_base } else { x_base };
         // Re-orthogonalize X against Z for numerical tightness.
-        let x_axis = unitize(x_raw - z_axis * x_raw.dot(z_axis)).ok_or_else(|| invalid(OP_BUILD_FRAME, "frame axes are degenerate"))?;
-        let y_axis = unitize(z_axis.cross(x_axis)).ok_or_else(|| invalid(OP_BUILD_FRAME, "frame cross product is degenerate"))?;
+        let x_axis = (x_raw - z_axis * x_raw.dot(z_axis)).unitized().ok_or_else(|| invalid(OP_BUILD_FRAME, "frame axes are degenerate"))?;
+        let y_axis = (z_axis.cross(x_axis)).unitized().ok_or_else(|| invalid(OP_BUILD_FRAME, "frame cross product is degenerate"))?;
 
         Ok((Self { origin: proj_origin.projected_origin, x_axis, y_axis, z_axis }, proj_origin))
     }
@@ -400,9 +388,9 @@ mod tests {
     #[test]
     fn synthetic_rotated_translated_scan_aligns_to_world_and_target_frames() {
         // Construct a synthetic rotated + translated scan frame in world coordinates.
-        let z = unitize(Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let z = (Vec3::new(1.0, 2.0, 3.0)).unitized().unwrap();
         let x = project_direction_onto_plane(Vec3::new(0.0, 1.0, -0.5), z, 1e-6).unwrap();
-        let y = unitize(z.cross(x)).unwrap();
+        let y = (z.cross(x)).unitized().unwrap();
         let o = pt(125.5, -42.25, 88.0);
         let true_frame = Frame3D { origin: o, x_axis: x, y_axis: y, z_axis: z };
 

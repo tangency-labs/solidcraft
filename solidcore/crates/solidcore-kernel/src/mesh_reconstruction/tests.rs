@@ -1,9 +1,11 @@
 //! Closed mesh fixtures use explicit input triangles, independent of a display tessellator.
+
+use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore::surface::face_surface::{face_surface, record_face};
-use solidcore::surface::surface::{Surface, SurfaceKind};
-use solidcore::topology::face;
+use crate::surface::face_surface::{face_surface, record_face};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::face;
 
 use super::*;
 
@@ -58,7 +60,7 @@ fn circular_points(center: Vec2, radius: f64, count: usize, phase: f64) -> Vec<V
     (0..count)
         .map(|i| {
             let angle = (i as f64 + phase) * TAU / count as f64;
-            center + Vec2::new(angle.cos(), angle.sin()) * radius
+            center + Vec2::new(det::cos(angle), det::sin(angle)) * radius
         })
         .collect()
 }
@@ -66,7 +68,7 @@ fn circular_points(center: Vec2, radius: f64, count: usize, phase: f64) -> Vec<V
 fn move_mesh(mesh: &mut TriMesh, angle: f64, offset: Vec3, f32_input: bool) {
     let normal = normalize(Vec3::new(1., 2., 3.)).unwrap();
     for p in &mut mesh.positions {
-        let q = *p * angle.cos() + normal.cross(*p) * angle.sin() + normal * (normal.dot(*p) * (1. - angle.cos())) + offset;
+        let q = *p * det::cos(angle) + normal.cross(*p) * det::sin(angle) + normal * (normal.dot(*p) * (1. - det::cos(angle))) + offset;
         *p = if f32_input { Vec3::new(f64::from(q.x as f32), f64::from(q.y as f32), f64::from(q.z as f32)) } else { q };
     }
 }
@@ -274,7 +276,7 @@ fn notch() -> Vec<Vec2> {
     let mut points = vec![Vec2::ZERO, Vec2::new(20., 0.), Vec2::new(20., 12.)];
     points.extend((0..=48).map(|i| {
         let angle = -f64::from(i) * PI / 48.;
-        Vec2::new(10. + 4. * angle.cos(), 12. + 4. * angle.sin())
+        Vec2::new(10. + 4. * det::cos(angle), 12. + 4. * det::sin(angle))
     }));
     points.push(Vec2::new(0., 12.));
     points
@@ -297,7 +299,7 @@ fn restores_a_partial_circular_notch_without_faceting_its_wall() {
         }
         let domain = face::uv_domain(&body, id).unwrap();
         let record = record_face(&k, surface, &domain).unwrap();
-        assert!(matches!(&record.surface, solidcore::eval::Surface::Cylinder { .. }), "{record:?}");
+        assert!(matches!(&record.surface, crate::eval::Surface::Cylinder { .. }), "{record:?}");
         assert!(record.nurbs.is_some());
         let rebuilt = face_surface(&k, &record.surface, record.nurbs.as_ref(), record.domain, &[]).unwrap();
         assert_eq!(record_face(&k, &rebuilt.surface, &rebuilt.uv_domain).unwrap(), record);
@@ -345,7 +347,7 @@ fn phase_shifted_stepped_cylinder() -> TriMesh {
     for (radius, z, phase) in [(12., 0., 0.), (12., 4., 0.3), (8., 4., 0.7), (8., 9., 0.1)] {
         for i in 0..n {
             let angle = (i as f64 + phase) * TAU / n as f64;
-            positions.push(Vec3::new(f64::from((radius * angle.cos()) as f32), f64::from((radius * angle.sin()) as f32), z));
+            positions.push(Vec3::new(f64::from((radius * det::cos(angle)) as f32), f64::from((radius * det::sin(angle)) as f32), z));
         }
     }
     for layer in 0..3 {
@@ -464,8 +466,8 @@ fn octahedron(radius: f64) -> TriMesh {
             let b = f64::from(i + 1) * PI / 2.;
             faces.push(vec![
                 Vec3::new(0., 0., z),
-                Vec3::new(radius * a.cos(), radius * a.sin(), 0.),
-                Vec3::new(radius * b.cos(), radius * b.sin(), 0.),
+                Vec3::new(radius * det::cos(a), radius * det::sin(a), 0.),
+                Vec3::new(radius * det::cos(b), radius * det::sin(b), 0.),
             ]);
         }
     }
@@ -623,7 +625,7 @@ fn a_fitted_hole_that_crosses_a_near_wall_keeps_its_source_facets() {
     let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
     assert_eq!(result.kind, ReconstructionKind::Faceted);
     assert_eq!(result.body.face_list().len(), 18);
-    let expected = (4. - 6. * (1.02f64).powi(2) * (PI / 6.).sin()) * 3.;
+    let expected = (4. - 6. * det::powi(1.02f64, 2) * det::sin(PI / 6.)) * 3.;
     assert_volume(&mut k, &mut { result.body }, expected, 1e-7);
 }
 
@@ -660,21 +662,21 @@ fn uncertain_analytic_volume_keeps_cancellation_and_internal_errors_distinct() {
     let mesh = prism(&[&rectangle(0., 0., 10., 10.)], 10.);
     let mut k = Kernel::default();
     let mut body = convert(&mut k, &mesh, 0.05).unwrap();
-    let region = solidcore::topology::brep::regions(&body, None).unwrap().into_iter().find(|&r| Some(r) != body.infinite_region()).unwrap();
-    body.region_mut(region).unwrap().is_void = solidcore::error::SM_UNSURE;
+    let region = crate::topology::brep::regions(&body, None).unwrap().into_iter().find(|&r| Some(r) != body.infinite_region()).unwrap();
+    body.region_mut(region).unwrap().is_void = crate::error::SM_UNSURE;
     assert!(native::volume(&mut k, &mut body).unwrap().is_none());
     assert!(!native::is_valid(&mut k, &mut body).unwrap());
-    let token = solidcore::kernel::CancelToken::new();
+    let token = crate::kernel::CancelToken::new();
     token.cancel();
     k.set_cancel_token(token);
     assert!(native::volume(&mut k, &mut body).unwrap_err().is_cancelled());
     assert!(native::is_valid(&mut k, &mut body).unwrap_err().is_cancelled());
     k.clear_cancel_token();
-    let unexpected = SolidError::boolean("boolean::merge::p2::make_faceuse", solidcore::error::boolean::BooleanFailure::NoRadialEdgeUse);
+    let unexpected = SolidError::boolean("boolean::merge::p2::make_faceuse", crate::error::boolean::BooleanFailure::NoRadialEdgeUse);
     let error = native::certificate::<()>(Err(unexpected)).unwrap_err();
     assert!(matches!(
         error.failure().map(|failure| &failure.reason),
-        Some(solidcore::error::Reason::Boolean(solidcore::error::boolean::BooleanFailure::NoRadialEdgeUse))
+        Some(crate::error::Reason::Boolean(crate::error::boolean::BooleanFailure::NoRadialEdgeUse))
     ));
 }
 
@@ -722,7 +724,7 @@ fn rotated_f32_parallel_shoulders_keep_their_analytic_contacts() {
     for (radius, z, phase) in [(12., 0., 0.), (12., 4., 0.3), (10., 4., 0.7), (10., 7., 0.1), (8., 7., 0.8), (8., 10., 0.2)] {
         for i in 0..n {
             let angle = (i as f64 + phase) * TAU / n as f64;
-            mesh.positions.push(Vec3::new(f64::from((radius * angle.cos()) as f32), f64::from((radius * angle.sin()) as f32), z));
+            mesh.positions.push(Vec3::new(f64::from((radius * det::cos(angle)) as f32), f64::from((radius * det::sin(angle)) as f32), z));
         }
     }
     for layer in 0..5 {
@@ -772,19 +774,19 @@ fn bored_block(crossing: bool, depth: f64, height: f64) -> TriMesh {
     // A point of the X bore's wall from its length round the bore and its x.
     let on_x_bore = |p: Vec2| {
         let angle = p.x / big;
-        Vec3::new(p.y, depth / 2. + big * angle.cos(), x_axis_z + big * angle.sin())
+        Vec3::new(p.y, depth / 2. + big * det::cos(angle), x_axis_z + big * det::sin(angle))
     };
     // Each angle round the X bore, with the half length along X of the opening there, if any.
     let mut angles: Vec<(f64, Option<f64>)> = (0..=192)
         .map(|i| {
             let angle = f64::from(i) * TAU / 192.;
-            let across = big * angle.sin();
-            let opening = (crossing && across.abs() < small).then(|| (small.powi(2) - across.powi(2)).sqrt());
+            let across = big * det::sin(angle);
+            let opening = (crossing && across.abs() < small).then(|| (det::powi(small, 2) - det::powi(across, 2)).sqrt());
             (angle, opening)
         })
         .collect();
     if crossing {
-        let tip = (small / big).asin();
+        let tip = det::asin(small / big);
         angles.extend([tip, PI - tip, PI + tip, TAU - tip].map(|angle| (angle, Some(0.))));
         angles.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
@@ -894,7 +896,7 @@ fn assert_bores(k: &Kernel, body: &Brep, bores: &[(Vec3, Vec3, f64)], bound: f64
         }
         let domain = face::uv_domain(body, id).unwrap();
         let record = record_face(k, surface, &domain).unwrap();
-        let solidcore::eval::Surface::Cylinder { frame, radius } = &record.surface else {
+        let crate::eval::Surface::Cylinder { frame, radius } = &record.surface else {
             panic!("{what}: {record:?}");
         };
         let [o, x, y] = [frame.origin, frame.x_axis, frame.y_axis].map(|v| Vec3::new(v[0], v[1], v[2]));
@@ -913,8 +915,8 @@ fn assert_bores(k: &Kernel, body: &Brep, bores: &[(Vec3, Vec3, f64)], bound: f64
 /// The regions and shells of a body: a solid with one connected boundary and no cavity has two
 /// regions (the solid and the space round it) and a shell on each side of its boundary.
 fn regions_and_shells(k: &mut Kernel, body: &Brep) -> (usize, usize) {
-    let regions = solidcore::topology::brep::regions(body, None).unwrap().len();
-    let shells = solidcore::topology::brep::p1::shells(k, body, None).unwrap().len();
+    let regions = crate::topology::brep::regions(body, None).unwrap().len();
+    let shells = crate::topology::brep::p1::shells(k, body, None).unwrap().len();
     (regions, shells)
 }
 
@@ -924,7 +926,7 @@ fn regions_and_shells(k: &mut Kernel, body: &Brep) -> (usize, usize) {
 fn crossing_cylinders_volume(big: f64, small: f64) -> f64 {
     let steps = 2000;
     let h = FRAC_PI_2 / f64::from(steps);
-    let f = |u: f64| small.powi(2) * u.cos().powi(2) * (big.powi(2) - (small * u.sin()).powi(2)).sqrt();
+    let f = |u: f64| det::powi(small, 2) * det::powi(det::cos(u), 2) * (det::powi(big, 2) - det::powi(small * det::sin(u), 2)).sqrt();
     let sum: f64 = (0..=steps)
         .map(|i| {
             let weight = if i == 0 || i == steps {
@@ -1037,13 +1039,13 @@ fn a_block_bored_along_x_and_z_gets_exact_cylinders_and_planes() {
 /// a stop the caller asked for stays an error.
 #[test]
 fn a_kernel_failure_building_a_crossed_solid_keeps_the_facets_and_cancellation_stops() {
-    let failure = SolidError::boolean("boolean::merge::p2::make_faceuse", solidcore::error::boolean::BooleanFailure::NoRadialEdgeUse);
+    let failure = SolidError::boolean("boolean::merge::p2::make_faceuse", crate::error::boolean::BooleanFailure::NoRadialEdgeUse);
     assert!(matches!(
         crossed::refusal(Err(failure)),
         Ok(Err(crossed::Refused::Failed(error))) if matches!(
             error.failure().map(|failure| &failure.reason),
-            Some(solidcore::error::Reason::Boolean(
-                solidcore::error::boolean::BooleanFailure::NoRadialEdgeUse
+            Some(crate::error::Reason::Boolean(
+                crate::error::boolean::BooleanFailure::NoRadialEdgeUse
             ))
         )
     ));
@@ -1054,7 +1056,7 @@ fn a_kernel_failure_building_a_crossed_solid_keeps_the_facets_and_cancellation_s
     let block = bored_block(true, 40., 30.);
     let mesh = weld(&block.positions, &block.triangles, 0.05).unwrap();
     let mut k = Kernel::default();
-    let token = solidcore::kernel::CancelToken::new();
+    let token = crate::kernel::CancelToken::new();
     token.cancel();
     k.set_cancel_token(token);
     assert!(crossed::reconstruct(&mut k, &mesh, 0.05).unwrap_err().is_cancelled());
@@ -1075,7 +1077,7 @@ fn a_groove_across_a_bored_block_keeps_its_facets() {
     let bottom: Vec<Vec2> = (0..=32)
         .map(|i| {
             let angle = -PI * f64::from(i) / 32.;
-            Vec2::new(20. + angle.cos(), 29. + angle.sin())
+            Vec2::new(20. + det::cos(angle), 29. + det::sin(angle))
         })
         .collect();
     let groove: Vec<Vec2> = std::iter::once(Vec2::new(21., 30.)).chain(bottom).chain(std::iter::once(Vec2::new(19., 30.))).collect();
@@ -1149,7 +1151,7 @@ fn a_crossed_solid_takes_convex_outlines_and_round_holes_only() {
     let star: Vec<_> = (0..5)
         .map(|i| {
             let angle = f64::from(i) * 2. * TAU / 5.;
-            (angle.cos(), angle.sin())
+            (det::cos(angle), det::sin(angle))
         })
         .collect();
     assert!(!crossed::convex(&loop_of(&star), straight));
@@ -1185,19 +1187,19 @@ fn webbed_block() -> TriMesh {
     for (centre, near, end) in [(13., PI, 0.), (27., 0., 40.)] {
         let on_bore = |p: Vec2| {
             let angle = p.x / big;
-            Vec3::new(p.y, centre + big * angle.cos(), axis_z + big * angle.sin())
+            Vec3::new(p.y, centre + big * det::cos(angle), axis_z + big * det::sin(angle))
         };
         // The turn from the side the opening faces, within half a turn either way.
         let turn = |angle: f64| (angle - near + PI).rem_euclid(TAU) - PI;
         let mut angles: Vec<(f64, Option<f64>)> = (0..=192)
             .map(|i| {
                 let angle = f64::from(i) * TAU / 192.;
-                let across = big * angle.sin();
-                let opening = (turn(angle).abs() < FRAC_PI_2 && across.abs() < small).then(|| (small.powi(2) - across.powi(2)).sqrt());
+                let across = big * det::sin(angle);
+                let opening = (turn(angle).abs() < FRAC_PI_2 && across.abs() < small).then(|| (det::powi(small, 2) - det::powi(across, 2)).sqrt());
                 (angle, opening)
             })
             .collect();
-        let tip = (small / big).asin();
+        let tip = det::asin(small / big);
         angles.extend([near - tip, near + tip].map(|angle| (angle.rem_euclid(TAU), Some(0.))));
         angles.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (&(a, at_a), &(b, at_b)) in angles.iter().zip(angles.iter().skip(1)) {
@@ -1233,7 +1235,7 @@ fn webbed_block() -> TriMesh {
                 ring.iter()
                     .map(|&s| {
                         let angle = s / big;
-                        Vec2::new(centre + big * angle.cos(), axis_z + big * angle.sin())
+                        Vec2::new(centre + big * det::cos(angle), axis_z + big * det::sin(angle))
                     })
                     .collect(),
             );

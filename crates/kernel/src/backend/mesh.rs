@@ -1,11 +1,11 @@
 //! solidcore's mesh rebuilding ([`Meshes`]): the solidcore-ops call this crate's callers made
 //! before the interface existed, its refusal's words kept whole.
 
-use cad_values::Vec3;
-use crate::api::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
-use crate::ops::mesh;
+use solidcore_ops::mesh;
+use solidcore_record::Vec3;
+use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 
-use solidcraft_kernel::backend::Solidcore;
+use super::Solidcore;
 
 impl Meshes for Solidcore {
     const FACE_ORDER_VERSION: u32 = mesh::FACE_ORDER_VERSION;

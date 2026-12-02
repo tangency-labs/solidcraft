@@ -38,6 +38,7 @@
 
 pub mod affine;
 pub mod axial_section;
+pub mod bead;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -102,6 +103,7 @@ pub mod label;
 pub mod line_split;
 pub mod lines;
 pub mod measure;
+pub mod mesh;
 pub mod mesh_edit;
 pub mod mid_joint;
 pub mod mid_sheet;

@@ -15,11 +15,11 @@
 //! the arc between them ([`BeadArc`], the exact circle the blend builds the bead face from).
 //! Its faces are the bead face, the strips of the two planes between the edge and the feet,
 //! and the two section ends. On any joint the bead is built on the foot blend
-//! ([`bead_body`], [`solidcore::blend::foot_blend`]); a span ([`BeadSpan`]) builds its share of
+//! ([`bead_body`], [`crate::blend::foot_blend`]); a span ([`BeadSpan`]) builds its share of
 //! the edge only, so an intermittent weld is one body per span.
 //!
 //! A span ends square to the edge, or tapers, or is rounded ([`BeadEnd`]), on any joint: a
-//! leg law over the end's zone inside the span ([`solidcore::blend::foot_blend::FootRamp`]).
+//! leg law over the end's zone inside the span ([`crate::blend::foot_blend::FootRamp`]).
 //!
 //! A straight edge is a line, or a B-spline whose control points all lie within the edge's
 //! tolerance, at least the body's, of the line through its ends (some exporters write every
@@ -46,46 +46,46 @@
 //!
 //! The bead face keeps the generic blend's definition, as the blend's own bead face does: the
 //! chord (order 0) of the bead's sizes on the edge's two planes, with its sagitta
-//! ([`solidcore::surface::procedural_blend::exact::ExactRound::with_sagitta`]), re-certified on
+//! ([`crate::surface::procedural_blend::exact::ExactRound::with_sagitta`]), re-certified on
 //! the cylinder through the feet's lines. So a bead apart is exact and saved as one.
 //!
 //! The bead never trims or changes the body (#15132).
 //!
 //! Not upstream (solidcore's). No recursion.
 
-use solidcore::blend::blend_refusal::setback_below_resolution;
-use solidcore::blend::fillet_exact::ClassInputs;
-use solidcore::blend::fillet_executive::NoRoomReason;
-use solidcore::blend::fillet_executive::p1::is_radius_supported;
-pub use solidcore::blend::foot_blend::bead_end::BeadEnd;
-use solidcore::blend::foot_blend::bead_end::{OP, bead_pair, dropped, face_holds};
-use solidcore::boolean::api_brep::boolean_difference;
-use solidcore::curve::curve::Curve;
-use solidcore::curve::curve::p2::CurveKind;
-use solidcore::error::blend::{BlendFailure, WeldGap};
-use solidcore::error::{Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex};
-use solidcore::geom::axis2_placement::Axis2Placement;
-use solidcore::geom::extent1d::Extent1d;
-use solidcore::geom::extent2d::Extent2d;
-use solidcore::geom::vector2d::Point2;
-use solidcore::geom::vector3d::{Point3, Vec3};
-use solidcore::kernel::Kernel;
-use solidcore::math::EFF_ZERO_RAD;
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
-use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
-use solidcore::nurbs::knots::Side;
-use solidcore::primitive::api_curves::create_line_segment;
-use solidcore::surface::plane::Plane;
-use solidcore::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan};
-use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
-use solidcore::surface::procedural_blend::exact::ExactRound;
-use solidcore::surface::surface::Surface;
-use solidcore::surface::surface::p2::SurfaceKind;
-use solidcore::sweep::api_brep::create_linear_sweep;
-use solidcore::topology::edge;
-use solidcore::topology::{Brep, EdgeId, FaceId, VertexId};
+use crate::blend::blend_refusal::setback_below_resolution;
+use crate::blend::fillet_exact::ClassInputs;
+use crate::blend::fillet_executive::NoRoomReason;
+use crate::blend::fillet_executive::p1::is_radius_supported;
+pub use crate::blend::foot_blend::bead_end::BeadEnd;
+use crate::blend::foot_blend::bead_end::{OP, bead_pair, dropped, face_holds};
+use crate::boolean::api_brep::boolean_difference;
+use crate::curve::curve::Curve;
+use crate::curve::curve::p2::CurveKind;
+use crate::error::blend::{BlendFailure, WeldGap};
+use crate::error::{Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex};
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::Point2;
+use crate::geom::vector3d::{Point3, Vec3};
+use crate::kernel::Kernel;
+use crate::math::EFF_ZERO_RAD;
+use crate::math::Vec2;
+use crate::math::det;
+use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::nurbs::knots::Side;
+use crate::primitive::api_curves::create_line_segment;
+use crate::surface::plane::Plane;
+use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan};
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+use crate::surface::procedural_blend::exact::ExactRound;
+use crate::surface::surface::Surface;
+use crate::surface::surface::p2::SurfaceKind;
+use crate::sweep::api_brep::create_linear_sweep;
+use crate::topology::edge;
+use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 
 /// The refusal of a bead the kernel does not build yet, for `gap`, at `site`.
 #[track_caller]
@@ -361,8 +361,8 @@ fn frame(
 /// The refusal of a bead whose sagitta is past `bound` along `edge`: the bound is open, so the
 /// fit is the float below it, and a retry at the fit builds.
 fn sagitta_refusal(edge: EdgeId, bound: f64) -> SolidError {
-    use solidcore::blend::fillet_executive::NoRoomReason;
-    use solidcore::error::{Fit, FitMeasure};
+    use crate::blend::fillet_executive::NoRoomReason;
+    use crate::error::{Fit, FitMeasure};
     let edge = TargetEdge::of_target(edge);
     // bits, not next_down, for the 1.85 MSRV
     let fit = if bound > 0.0 { f64::from_bits(bound.to_bits() - 1) } else { 0.0 };
@@ -618,13 +618,13 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 }
 
 /// The weld bead along `edges` of `target` as one body of its own, built on the foot blend
-/// (#15129, [`solidcore::blend::foot_blend`]): along each edge, at every station, each toe lies on
+/// (#15129, [`crate::blend::foot_blend`]): along each edge, at every station, each toe lies on
 /// its face at its leg's distance from the root, measured straight in the plane square to the
 /// edge (what a leg gauge measures), on flat and curved faces alike, with the bead's section
 /// (the chord, or the arc at the sagitta) between the toes. Edges picked together make one
 /// body (a lump per bead or span where they do not touch). The one entry point of the welds:
 /// each section face the foot blend builds keeps its definition with the weld's spans and end
-/// shapes ([`solidcore::blend::foot_blend::FootBlendDefinition`]). Which build a bead takes is
+/// shapes ([`crate::blend::foot_blend::FootBlendDefinition`]). Which build a bead takes is
 /// decided here from the geometry, never by the caller: beads that meet no other, square at
 /// both ends along their whole edges (no span named), each straight between two planes, are
 /// the planar bead's ([`beads_apart`]: exact, no net, so nothing to certify); every other bead,
@@ -634,7 +634,7 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// support 2's), `sagitta` is the arc's height over the chord (`> 0` convex, `< 0` concave,
 /// `0` flat), and edge i's bead lies between the faces `pairs[i]` (two faces of that edge,
 /// support 1 first; `pairs` is one per edge, or empty), else between the edge's two faces
-/// ([`FootBlend::of_edge`](solidcore::blend::foot_blend::FootBlend::of_edge)). A convex bead overhanging its toe
+/// ([`FootBlend::of_edge`](crate::blend::foot_blend::FootBlend::of_edge)). A convex bead overhanging its toe
 /// is built straight between two planes, as the planar bead is (nothing is trimmed, and
 /// nothing beyond the toe is looked at); on any other joint a convex sagitta stays below the
 /// overhang bound, so the arc does not lean back over a face past its toe, and no other face
@@ -644,7 +644,7 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// one that starts at 0 meet at the seam and are one piece, with no ends there), and `ends`
 /// the shape at each span's start and end, on any joint: square (a planar cap), or tapered or
 /// rounded, a leg law over the end's zone inside the span (the section scaled down to the
-/// root at the tip: [`solidcore::blend::foot_blend::FootRamp`]; a taper's zone as long as the
+/// root at the tip: [`crate::blend::foot_blend::FootRamp`]; a taper's zone as long as the
 /// bead is high, a rounded end's one bead reach). Nothing is cut.
 ///
 /// Beads whose edges meet at a vertex are joined there (#17916): at an inside corner as they
@@ -662,10 +662,10 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// Native invalid input for no edge, sizes not one per edge, `pairs` neither empty nor one per
 /// edge, an edge listed twice, a size that is not two legs, spans out of order, overlapping
 /// or too short for their ends, and those of the pair
-/// ([`FootBlend::of_edge`](solidcore::blend::foot_blend::FootBlend::of_edge));
+/// ([`FootBlend::of_edge`](crate::blend::foot_blend::FootBlend::of_edge));
 /// [`BlendFailure::SizeBelowResolution`] naming the edge for a leg below the smallest size a
 /// fillet builds on `target`, with square ends as with shaped ones;
-/// [`solidcore::error::blend::BlendFailure::WeldNotBuilt`]
+/// [`crate::error::blend::BlendFailure::WeldNotBuilt`]
 /// naming the vertex where `edges` meet in a corner not built yet: spans or a shaped end
 /// there, an edge with both ends there, a third bead or different legs round an outside
 /// corner, an outside corner whose floor (the face both beads lie on) is not a plane or whose
@@ -777,7 +777,7 @@ pub enum BeadJoint {
     },
     /// Face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` along
     /// `joint`, a piece of the line where the two faces meet
-    /// ([`solidcore::blend::foot_blend::FootBlend::of_faces`]): a bead between two parts.
+    /// ([`crate::blend::foot_blend::FootBlend::of_faces`]): a bead between two parts.
     Faces {
         /// The parts the two faces are of, in order.
         bodies: [usize; 2],
@@ -801,14 +801,14 @@ impl BeadJoint {
     ///
     /// # Errors
     ///
-    /// Those of [`solidcore::blend::foot_blend::FootBlend::of_edge`] and
-    /// [`solidcore::blend::foot_blend::FootBlend::of_faces`]; native invalid input for a part not
+    /// Those of [`crate::blend::foot_blend::FootBlend::of_edge`] and
+    /// [`crate::blend::foot_blend::FootBlend::of_faces`]; native invalid input for a part not
     /// given.
-    fn blend(&self, k: &Kernel, parts: &[&mut Brep]) -> Result<solidcore::blend::foot_blend::FootBlend> {
+    fn blend(&self, k: &Kernel, parts: &[&mut Brep]) -> Result<crate::blend::foot_blend::FootBlend> {
         match self {
-            Self::Edge { body, edge, pair } => solidcore::blend::foot_blend::FootBlend::of_edge(k, part(parts, *body)?, *edge, *pair),
+            Self::Edge { body, edge, pair } => crate::blend::foot_blend::FootBlend::of_edge(k, part(parts, *body)?, *edge, *pair),
             Self::Faces { bodies: [a, b], faces: [fa, fb], joint } => {
-                solidcore::blend::foot_blend::FootBlend::of_faces(k, part(parts, *a)?, *fa, part(parts, *b)?, *fb, joint)
+                crate::blend::foot_blend::FootBlend::of_faces(k, part(parts, *a)?, *fa, part(parts, *b)?, *fb, joint)
             }
         }
     }
@@ -880,7 +880,7 @@ fn not_built_at(site: Site) -> SolidError {
 /// legs; `sagitta`, `spans` and `ends` as [`bead_body`]'s.
 ///
 /// Beads meet at a corner where their joints' ends lie within the weld's fit tolerance
-/// ([`solidcore::blend::foot_blend::WELD_FIT_TOLERANCE`]) of each other, not only at a vertex
+/// ([`crate::blend::foot_blend::WELD_FIT_TOLERANCE`]) of each other, not only at a vertex
 /// two edges share: a face is named by its part and its id, so two beads on different
 /// parts' faces share a floor where they lie on the same face of the same part. The corners
 /// are built and refused as [`bead_body`]'s (`generic-blend.md` §2.5, Corners). Every part is
@@ -890,7 +890,7 @@ fn not_built_at(site: Site) -> SolidError {
 /// # Errors
 ///
 /// Native invalid input for no joint, sizes not one per joint, a joint naming a part not
-/// given and an edge listed twice; [`solidcore::error::blend::BlendFailure::WeldNotBuilt`]
+/// given and an edge listed twice; [`crate::error::blend::BlendFailure::WeldNotBuilt`]
 /// ([`WeldGap::BeadsMeetAtVertex`]) at the corner's point for a corner not built yet, as
 /// [`bead_body`]'s, for a joint whose two ends both meet others there, and for ends linked
 /// through others within the tolerance that are not all within it of each other; a leg below the
@@ -905,7 +905,7 @@ pub fn beads_among(
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
 ) -> Result<Brep> {
-    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     if joints.is_empty() || sizes.len() != joints.len() {
         return Err(SolidError::invalid_input(OP, "beads take joints and one size per joint"));
     }
@@ -1011,7 +1011,7 @@ fn below_resolution(legs: [f64; 2], resolution: f64) -> Result<()> {
 /// The beads along `edges` (none meeting another, square at both ends along their whole
 /// edges) in one body, each built as its own joint requires ([`bead_body`]'s choice, made per
 /// bead): the planar bead's ([`beads_apart`]) for an edge straight between two planes
-/// ([`solidcore::blend::foot_blend::FootBlend::is_planar`]) sized by two legs, the foot blend's
+/// ([`crate::blend::foot_blend::FootBlend::is_planar`]) sized by two legs, the foot blend's
 /// for every other; the two groups joined by a union, a lump each. Where the planar bead
 /// refuses legs with an obtuse toe ([`WeldGap::ObtuseToe`]), which the foot blend builds, its
 /// whole group is the foot blend's. A sagitta the planar group refuses names the smallest fit
@@ -1020,7 +1020,7 @@ fn below_resolution(legs: [f64; 2], resolution: f64) -> Result<()> {
 /// # Errors
 ///
 /// Those of [`beads_apart`] but the obtuse toe, of the foot blend's beads, of the edges'
-/// readings ([`solidcore::blend::foot_blend::FootBlend::of_edge`]) and of the union.
+/// readings ([`crate::blend::foot_blend::FootBlend::of_edge`]) and of the union.
 fn planar_and_foot(
     k: &mut Kernel,
     target: &mut Brep,
@@ -1029,8 +1029,8 @@ fn planar_and_foot(
     sagitta: f64,
     pairs: &[Option<[FaceId; 2]>],
 ) -> Result<Brep> {
-    use solidcore::blend::foot_blend::FootBlend;
-    use solidcore::error::Reason;
+    use crate::blend::foot_blend::FootBlend;
+    use crate::error::Reason;
     let pair_of = |i: usize| pairs.get(i).copied().flatten();
     let (mut planar, mut foot) = (Vec::new(), Vec::new());
     for (i, (&e, size)) in edges.iter().zip(sizes).enumerate() {
@@ -1083,7 +1083,7 @@ fn planar_and_foot(
     for bead in bodies {
         body = Some(match body {
             None => bead,
-            Some(joined) => solidcore::boolean::api_brep::boolean_union(k, joined, bead)?,
+            Some(joined) => crate::boolean::api_brep::boolean_union(k, joined, bead)?,
         });
     }
     body.ok_or_else(|| SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge"))
@@ -1108,7 +1108,7 @@ fn beads_together(
     ends: [BeadEnd; 2],
     behind: &[Vec<WallCut>],
 ) -> Result<Brep> {
-    use solidcore::blend::foot_blend::{BeadWeld, WELD_FIT_TOLERANCE, close_bead_body};
+    use crate::blend::foot_blend::{BeadWeld, WELD_FIT_TOLERANCE, close_bead_body};
     let spans =
         if spans.is_empty() { vec![BeadSpan::new(0.0, 1.0)?] } else { BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())? };
     let tol = WELD_FIT_TOLERANCE;
@@ -1196,7 +1196,7 @@ fn beads_together(
 
 /// A joint as [`beads_together`] builds it: its legs, its foot blend and its spans as leader
 /// parameters.
-type JointBlend = ([f64; 2], solidcore::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
+type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
 
 /// `refused` as it is, unless it names a sagitta that fits and, at that sagitta, a span of
 /// one of `joints` (each its legs, foot blend and spans as leader parameters) is too short
@@ -1245,7 +1245,7 @@ fn no_leg_below_resolution(tolerance: f64, refused: SolidError) -> SolidError {
 /// then that edge alone: a joint not yet built has no station that failed). Those before `at`
 /// were built at the sagitta asked, and every joint's legs and toes were checked before. Each
 /// of those joints' fits is its foot blend's over its spans
-/// ([`solidcore::blend::foot_blend::FootBlend::sagitta_that_fits`]): the least of its spans' own
+/// ([`crate::blend::foot_blend::FootBlend::sagitta_that_fits`]): the least of its spans' own
 /// sizes, each the one the build reads for that span, so a retry at the fit is not refused
 /// for its sagitta. A joint refused for another reason is left to its own refusal at the
 /// retry; one that fails otherwise (a defect) is returned in place of `refused`, whose fit
@@ -1301,7 +1301,7 @@ fn smallest_sagitta_fit(
 /// # Errors
 ///
 /// A failure where a parameter at a length is not found; those of the lengths.
-fn span_parameters(k: &Kernel, blend: &solidcore::blend::foot_blend::FootBlend, spans: &[BeadSpan]) -> Result<Vec<[f64; 2]>> {
+fn span_parameters(k: &Kernel, blend: &crate::blend::foot_blend::FootBlend, spans: &[BeadSpan]) -> Result<Vec<[f64; 2]>> {
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let curve = Curve::from(blend.leader().clone());
     let length = curve.length(k, blend.interval(), LENGTH_ACCURACY)?;
@@ -1347,7 +1347,7 @@ fn bead_faces(target: &Brep, edge_id: EdgeId, pair: Option<[FaceId; 2]>) -> Resu
 fn edge_faces(target: &Brep, edge_id: EdgeId) -> Result<Vec<FaceId>> {
     let mut faces = Vec::new();
     for eu in edge::edgeuses(target, edge_id, None, None)? {
-        if let Some(f) = solidcore::topology::edgeuse::p1::face(target, eu)?
+        if let Some(f) = crate::topology::edgeuse::p1::face(target, eu)?
             && !faces.contains(&f)
         {
             faces.push(f);
@@ -1372,7 +1372,7 @@ fn square_to(dir: Vec3) -> Result<[Vec3; 2]> {
 
 /// The length of the bead along `edge_id` of `target` in each of `spans`, in their order:
 /// the edge's arc length times the span's share (spans are fractions of that length). For a
-/// weld table; a bead's volume is its body's ([`solidcore::mass::integrator::properties::brep_volume`] of a body from
+/// weld table; a bead's volume is its body's ([`crate::mass::integrator::properties::brep_volume`] of a body from
 /// [`beads_apart`] or [`bead_body`]).
 ///
 /// # Errors
@@ -1393,10 +1393,10 @@ const LENGTH_ACCURACY: f64 = 1e-12;
 /// A bead's end at a corner: its foot blend, the leader's parameter there, the station there,
 /// and the leader's unit direction away from the vertex.
 struct CornerEnd {
-    blend: solidcore::blend::foot_blend::FootBlend,
+    blend: crate::blend::foot_blend::FootBlend,
     bodies: [usize; 2],
     t: f64,
-    station: solidcore::blend::foot_blend::FootStation,
+    station: crate::blend::foot_blend::FootStation,
     away: Vec3,
 }
 
@@ -1557,7 +1557,7 @@ fn corner_beads(
     ends: [BeadEnd; 2],
     corners: &[Corner],
 ) -> Result<Brep> {
-    use solidcore::blend::foot_blend::{WELD_FIT_TOLERANCE, normal_at};
+    use crate::blend::foot_blend::{WELD_FIT_TOLERANCE, normal_at};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
     let mut pieces: Vec<Brep> = Vec::new();
     for c in corners {
@@ -1748,7 +1748,7 @@ fn corner_beads(
             let r0 = Curve::from(create_line_segment(s.root, f0)?);
             let r1 = Curve::from(create_line_segment(f1, s.root)?);
             let arc = Curve::from(section);
-            pieces.push(solidcore::sweep::api_brep::create_rotational_sweep(
+            pieces.push(crate::sweep::api_brep::create_rotational_sweep(
                 k,
                 &[Some(&r0), Some(&arc), Some(&r1)],
                 s.root,
@@ -1783,12 +1783,12 @@ fn corner_beads(
         }
         joined = Some(match joined {
             None => bead,
-            Some(body) => solidcore::boolean::api_brep::boolean_union(k, body, bead)?,
+            Some(body) => crate::boolean::api_brep::boolean_union(k, body, bead)?,
         });
     }
     let mut body = joined.ok_or_else(|| defect("a corner joined no bead, though it is built only for two or more ends"))?;
     for piece in pieces {
-        body = solidcore::boolean::api_brep::boolean_union(k, body, piece)?;
+        body = crate::boolean::api_brep::boolean_union(k, body, piece)?;
     }
     Ok(body)
 }
@@ -1814,8 +1814,8 @@ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::{Profile, turned_gap};
-    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
-    use solidcore::geom::vector3d::{Point3, Vec3};
+    use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use crate::geom::vector3d::{Point3, Vec3};
 
     fn profile(points: &[Point3], weights: &[f64]) -> Profile {
         Profile { root: Point3::new(0.0, 0.0, 0.0), points: points.to_vec(), weights: weights.to_vec() }

@@ -46,6 +46,22 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// One edge of a body for a blend set by its legs: the blend lies between the edge's two faces,
+/// its toes `legs` from the edge along them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootBlendEdge {
+    /// The body's index in the call's bodies.
+    pub body: usize,
+    /// The edge's index in the body's record.
+    pub edge: usize,
+    /// The legs, each finite, positive and at most the kernel's largest size: the first along
+    /// the first face.
+    pub legs: [f64; 2],
+    /// The two faces the blend lies between (indices in the body's record, the first leg's
+    /// first); `None` takes the edge's two faces, needed for an edge of more than two.
+    pub faces: Option<[usize; 2]>,
+}
+
 /// A primitive solid, in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Primitive {
@@ -340,6 +356,14 @@ pub trait Modelling: Backend {
     /// Constant-radius rounds set back from the corners at the vertices nearest each point by
     /// its distance, with a patch between the rounds there.
     fn fillet_setback(&self, body: &Self::Form, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Self::Form, Self::Error>;
+    /// The blends along `edges` built as bodies of their own, one per body that has edges, in
+    /// the order of `bodies`, every one with section arc height `sagitta` over the chord between
+    /// the toes (above 0 convex, below 0 concave, 0 flat). Blends that meet at a vertex are
+    /// joined there. `bodies` are left as they were.
+    fn foot_blend_bodies(&self, bodies: &[&Self::Form], edges: &[FootBlendEdge], sagitta: f64) -> Result<Vec<Self::Form>, Self::Error>;
+    /// The arc length of the blend along edge `edge` of `body` in each of `spans` (`(from, to)`,
+    /// fractions of the edge's length from its start, in order and not overlapping).
+    fn foot_blend_span_lengths(&self, body: &Self::Form, edge: usize, spans: &[(f64, f64)]) -> Result<Vec<f64>, Self::Error>;
     /// An equal chamfer of the edges nearest `edges`.
     fn chamfer(&self, body: &Self::Form, edges: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer`], and where a single concave chamfer runs off the flat face it

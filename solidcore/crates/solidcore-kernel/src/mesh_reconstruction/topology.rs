@@ -5,19 +5,19 @@
 
 use std::collections::BTreeMap;
 
-use solidcore::curve::curve::{Curve, CurveKind};
-use solidcore::geom::attribute::{AttributeStore, ObjectKey};
-use solidcore::geom::extent2d::Extent2d;
-use solidcore::kernel::Kernel;
-use solidcore::math::Vec3;
-use solidcore::surface::surface::Surface;
-use solidcore::topology::brep::{HEALER_VERSION, MakeTopologyOptions, TopologyEnv, make_topology_from_data};
-use solidcore::topology::brep_data::{
+use crate::curve::curve::{Curve, CurveKind};
+use crate::geom::attribute::{AttributeStore, ObjectKey};
+use crate::geom::extent2d::Extent2d;
+use crate::kernel::Kernel;
+use crate::math::Vec3;
+use crate::surface::surface::Surface;
+use crate::topology::brep::{HEALER_VERSION, MakeTopologyOptions, TopologyEnv, make_topology_from_data};
+use crate::topology::brep_data::{
     BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, NO_OBJECT, RegionData, ShellData, VertexData,
 };
-use solidcore::topology::loopuse::notify_ref;
-use solidcore::topology::topology::NotifyRecords;
-use solidcore::{Brep, Result};
+use crate::topology::loopuse::notify_ref;
+use crate::topology::topology::NotifyRecords;
+use crate::{Brep, Result};
 
 use super::invalid;
 
@@ -228,6 +228,6 @@ pub(super) fn build(k: &mut Kernel, faces: Vec<Face>, shells: &[Vec<usize>], reg
         MakeTopologyOptions { force_same_tol: true, healer_enabled: false, add_analytics: false, ..MakeTopologyOptions::default() },
     )?;
     body.refresh_cached_topology();
-    solidcore::topology::brep::create_missing_uv_trim_curves(k, &mut body)?;
+    crate::topology::brep::create_missing_uv_trim_curves(k, &mut body)?;
     Ok(body)
 }
