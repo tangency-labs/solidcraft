@@ -198,9 +198,10 @@ pub struct ExtrudeParams {
     /// How far past `to` to go.
     #[serde(default)]
     pub to_offset: Option<LengthExpr>,
-    /// On a Join To Object, leave the body the `to` pick is on as its own body, so the join
-    /// changes only the bodies in `targets`. Needs a Join with `to`. Default: a call that names
-    /// its targets leaves that body apart; a call that names none takes it too.
+    /// On a Join To Object, leave the bodies the `to` and `to2` picks are on as their own
+    /// bodies, so the join changes only the bodies in `targets`. Needs a Join with `to` or `to2`.
+    /// Default: a call that names its targets leaves those bodies apart; a call that names none
+    /// takes them too.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -386,7 +387,9 @@ pub struct CylinderParams {
     pub axis: Option<AxisDirExpr>,
     /// Up to two straight edges of the face it stands on, each `{edge: [x, y, z], distance: expr}`
     /// (as `solid.hole`'s): the base centre goes that far from each edge's line, in the face's
-    /// plane, and follows the edges. With a numeric `base` only.
+    /// plane, and follows the edges. Or one circle or arc edge square to the axis,
+    /// `{circle: [x, y, z], offset?: [x, y]}`: the base centre goes on its centre, moved by the
+    /// offset. With a numeric `base` only.
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub references: Option<serde_json::Value>,
@@ -970,9 +973,9 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
-    /// The plane to mirror across. The mirror follows a construction plane, and an explicit
-    /// plane's origin given as length expressions.
-    pub plane: PlaneParam,
+    /// The plane to mirror across. A picked planar face, construction plane or an explicit
+    /// plane's origin given as length expressions is followed on rebuild.
+    pub plane: PlaneOrFace,
     /// Join each copy to its original. Default: false.
     #[serde(default)]
     pub combine: Option<bool>,
@@ -1203,9 +1206,13 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1246,7 +1253,14 @@ pub struct PatternCircularParams {
 #[serde(untagged)]
 pub enum PatternResult {
     /// With `features` or `bodies`.
-    Feature(Box<FeatureResult>),
+    Feature {
+        #[serde(flatten)]
+        result: Box<FeatureResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_start: Option<u64>,
+    },
     /// With `components`.
     Components {
         /// The new occurrences' ids.
@@ -1395,9 +1409,13 @@ fn rectangular_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1621,9 +1639,13 @@ fn path_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1915,7 +1937,7 @@ fn thread_steep_flank<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>,
 
 fn thread_steep_flank_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "For the buttress forms only (refused with any other form): which end of the thread the steep flank of the screw's teeth faces, start or end. Default: end, the way the thread's axis points.",
+        "description": "For buttress threads only, the series buttress_metric and buttress_inch and a custom thread of the S or Butt profile (refused with any other thread): which end of the thread the steep flank of the screw's teeth faces, start or end. Default: end, the way the thread's axis points.",
         "type": ["string", "null"],
         "enum": ["start", "end", null]
     })
@@ -1930,7 +1952,7 @@ fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Modelled external threads: a chamfered end as in ISO 4753, the last teeth tapering into the cone. none; start (the end the thread starts from, which must be free); or both (each free end the thread reaches). Default: none. A cosmetic thread refuses start and both.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
         "type": ["string", "null"],
         "enum": ["none", "start", "both", null]
     })
@@ -1948,24 +1970,23 @@ fn thread_extent_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// Thread's `form`, as `ThreadForm::from_name` reads it (trimmed, any case), with the handler's
-/// message for a name it doesn't know. A value that isn't text, which the handler reads as left
-/// out, is refused.
-fn thread_form<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    use solidcraft_doc::thread_forms::ThreadForm;
+/// Thread's `series`, as the handler reads it (`cmd::threads::series_named`: a series key or the
+/// catalogue's name for one; trimmed, any case), with the handler's message for a name it doesn't
+/// know. Blank text is left out, as the handler leaves it out; a value that isn't text, which the
+/// handler reads as left out, is refused.
+fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        Value::String(s) if ThreadForm::from_name(&s).is_some() => Ok(Some(s)),
-        Value::String(s) => Err(D::Error::custom(whole(format!(
-            "unknown thread form `{s}` (metric, unified, trapezoidal, acme, buttress, buttress_asme, bspp, rp, bspt, npt, custom or square)"
-        )))),
-        _ => Err(D::Error::custom("must be a thread form's name")),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::String(s) if crate::cmd::threads::series_named(&s).is_some() => Ok(Some(s)),
+        Value::String(s) => Err(D::Error::custom(whole(crate::cmd::threads::unknown_series(&s)))),
+        _ => Err(D::Error::custom("must be a thread series' id or name")),
     }
 }
 
-fn thread_form_schema(_: &mut SchemaGenerator) -> Schema {
+fn thread_series_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The thread's form: metric (ISO 68-1), unified (ASME B1.1), trapezoidal (ISO 2904), acme (ASME B1.5), buttress (DIN 513, 3°/30°), buttress_asme (ASME B1.9, 7°/45°), bspp (ISO 228-1, 55° parallel), rp (ISO 7-1's parallel internal thread), bspt (ISO 7-1, 55° taper), npt (ASME B1.20.1, 60° taper) or custom (not a standard: the ISO 68-1 basic profile at the included angle its designation gives, 20° to 90°). Matching ignores case and surrounding spaces. square is refused: no current standard defines it. Default: the form `designation` names, else metric.",
+        "description": "The thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (`UNC`, `Whitworth BSW`, `ISO metric coarse (M)`, `Custom`); matching ignores case and surrounding spaces. Without a designation the face is sized from the series' catalogue sizes; with one, the designation must name a thread of the series. custom is a thread off the standards' lists, made from its designation alone (`Custom 10x1.5x60`, `Custom Tr20x2.5`): it lists no sizes, so it needs one. Blank text is the same as left out. Default: the series `designation` names, else iso_metric_coarse.",
         "type": ["string", "null"]
     })
 }
@@ -2060,13 +2081,14 @@ impl JsonSchema for ThreadUpTo {
 
 /// Put a cosmetic or modelled thread on cylindrical faces: a shaft's (external) or a hole's
 /// (internal). Cosmetic: the model is unchanged and `model.threads` lists the thread. Modelled
-/// (`modeled: true`): the thread's profile is cut into the body. Past a free end the groove runs
-/// out a pitch into the air (or through a chamfer). At a shoulder, a head or a blind hole's bottom
-/// it stops with its section clear of it. A hole as wide as the thread or wider is narrowed to the
-/// thread's minor diameter first, and the reply's `warning` says so, unless its wall is open along
-/// the thread (a cross hole, a cut through the side, a slanted end), which is refused with the
-/// drill to use. A shaft thicker than the thread is refused with the size to make it. One undo
-/// step.
+/// (`modeled: true`): the face is set to the thread's own size first (a shaft's to its major
+/// diameter, a hole's to its minor: the middle of the class's limits with a class, else the basic
+/// size; a taper thread's shaft thinner than its pipe is set to the pipe and its hole wider than
+/// its tap drill to the drill, so its crests follow its taper), so a 6.2 mm shaft threaded M6 is
+/// an M6 shaft, and the thread's profile is cut into the body there. A face that can't be set to
+/// the size is refused, saying why. Past a free end the groove runs out a pitch into the air (or through a
+/// chamfer). At a shoulder, a head or a blind hole's bottom it stops with its section clear of it.
+/// One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ThreadParams {
@@ -2080,21 +2102,40 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "single_face_selection", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub single_face_selection: Option<bool>,
-    #[serde(default, deserialize_with = "thread_form")]
-    #[schemars(schema_with = "thread_form_schema")]
-    pub form: Option<String>,
-    /// The size, as its standard writes it: metric "M8", "M8x1", "M16xPh3P1.5", with an optional
-    /// ISO 965-1 tolerance class kept in the callout ("M8-6g" on a shaft, "M8-6H" in a hole); unified
-    /// "1/4-20 UNC-2A", "#10-32 UNF"; trapezoidal "Tr20x4", "Tr40x14(P7)"; buttress "S20x4"; acme
-    /// "1/2-10 ACME"; buttress_asme "2.5-8 BUTT"; bspp "G 1/2"; rp "Rp 1/2"; bspt "R 1/2"
-    /// (external) or "Rc 1/2" (internal); npt "1/2-14 NPT". Blank text is the same as left out.
+    #[serde(default, deserialize_with = "thread_series")]
+    #[schemars(schema_with = "thread_series_schema")]
+    pub series: Option<String>,
+    /// Gone: always refused, with a note. Give `series` instead: a series key such as
+    /// `iso_metric_coarse` or `unc`, or the catalogue's name for one.
+    #[serde(default)]
+    pub form: Option<Value>,
+    /// The thread's tolerance class: one the thread service gives the thread on the face's side (a
+    /// shaft's `6g` or `2A`, a hole's `6H` or `2B`). A modelled thread is made at the middle of its
+    /// tolerances; a cosmetic one carries it for drawings.
+    /// A class the designation writes after the size (`1/4-20 UNC-2A`) is its class too; given
+    /// both, they must agree. Blank text is the same as left out. Needs `designation`.
+    #[serde(default)]
+    pub class: Option<String>,
+    /// The size, as the thread service reads it, of any series, kept as given: metric "M8", "M8x1",
+    /// a custom "M7x0.9", "M16xPh3P1.5" (lead 3, pitch 1.5), "M8x1-LH" (left-handed); Unified
+    /// "1/4-20 UNC", "1/4-20 UNC-2A" (with its class), "#10-32 UNF"; Whitworth
+    /// "1/4 BSW" (or "1/4-20 BSW"), "7/32 BSF", "2BA"; pipe "G 1/2", "R 1/2" (external taper),
+    /// "Rc 1/2" (internal taper), "Rp 1/2" (internal parallel), "1/2-14 NPT", "Pg 9"; power
+    /// "Tr20x4", "Tr40x14(P7)", "1/2-10 ACME", "1/2-10 Stub ACME", "S20x4", "2.5-8 BUTT"; the
+    /// knuckle thread "Rd 40 x 1/6", cosmetic only (its round form is no polygon to cut); a custom
+    /// thread off the standards' lists (series `custom`): `Custom <d>x<P>x<angle>` in mm and
+    /// degrees for a V (ISO 68-1's V at 20 to 90°), or `Custom <symbol><d>x<P>` in mm for `Tr`
+    /// (30°), `Acme` (29°), `S` (3°/30° buttress), `Butt` (7°/45° buttress) or `Square`, in any
+    /// case: "Custom 10x1.5x60", "Custom Tr20x2.5". Blank text is the same as left out.
     /// Also accepts a text parameter name or a text expression, as in sketch.text
-    /// (`size_name` or `'M' + number(size, 0)`). Literal designations take precedence.
-    /// The expression is saved and evaluated on every rebuild, including configuration changes.
-    /// An unknown evaluated designation is refused with its evaluated text.
-    /// pitch x included angle, mm and degrees, 20° to 90°). Blank text is the same as left out.
-    /// Default: the standard size that fits the face: a shaft by its major diameter, a hole by its
-    /// nominal diameter (a 12 mm hole is M12), else the size whose tap drill it is.
+    /// (`size_name` or `'M' + number(size, 0)`). A designation the thread service reads takes
+    /// precedence. The expression is saved and evaluated on every rebuild, including configuration
+    /// changes; an unknown evaluated designation is refused with its evaluated text. Default: the size of the series
+    /// that fits the face, from its catalogue sizes: a shaft the size whose major diameter is
+    /// nearest, a hole the size whose major diameter it is (a 12 mm hole is M12), else the size
+    /// whose drill is nearest; past the series' largest size, the sizes its family lists beyond it
+    /// at their coarsest pitch, ISO 261's for ISO metric (a 100 mm shaft is M100x6); a face past
+    /// every size is refused (a custom thread has none: it needs its designation).
     #[serde(default)]
     pub designation: Option<String>,
     /// How many grooves, each a turn's starts-th further round: the lead is starts times the
@@ -2112,12 +2153,14 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "thread_tip")]
     #[schemars(schema_with = "thread_tip_schema")]
     pub tip: Option<String>,
-    /// A chamfered tip's angle to the axis. Default: 45 deg. Only with `tip: start` or `both`.
+    /// A chamfered end's angle to the axis, on any thread, cosmetic or modelled: a shaft's tip, a
+    /// hole's countersunk entry. Default: 45 deg. Only with `tip: start` or `both`.
     #[serde(default)]
     pub chamfer_angle: Option<AngleExpr>,
-    /// A chamfered tip's depth, radial from the major diameter. Default for a metric thread: down to
-    /// the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows; other
-    /// forms give their own. Only with `tip: start` or `both`.
+    /// A chamfered end's depth, radial: on a shaft from the major diameter, in a hole from the
+    /// minor. Default for a metric shaft: down to the external minor diameter d3 = d - 1.226869 P
+    /// (ISO 724), the largest ISO 4753 allows; for every other thread as far past its root in
+    /// proportion to its depth (1.226869 / 1.082532 of it). Only with `tip: start` or `both`.
     #[serde(default)]
     pub chamfer_depth: Option<LengthExpr>,
     /// Gone: always refused, with a note. A thread's start runs off its free end, plain or
@@ -2145,8 +2188,10 @@ pub struct ThreadParams {
     /// the face of. A pick in the middle of a face whose ends are alike is refused.
     #[serde(default)]
     pub from: Option<ThreadFromPoint>,
-    /// True: cut the thread into the body. False: a cosmetic thread, which leaves the model as it
-    /// is. Default: false.
+    /// True: set the face to the thread's own size and cut the thread into the body there, the
+    /// thread service's groove of its series, at the middle of the class with one (a knuckle thread
+    /// is refused: its round form is no polygon). False: a cosmetic thread, which leaves the model
+    /// as it is. Default: false.
     #[serde(default)]
     pub modeled: Option<bool>,
     /// False keeps the older construction: half-turn faces, and the groove cut before the chamfer.
@@ -2184,7 +2229,7 @@ pub struct ThreadFeatureResult {
     /// Left out with `face`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<super::inspect::ModelThread>>,
-    /// A warning from the evaluation, such as a hole narrowed to the thread's minor diameter.
+    /// A warning from the evaluation, such as a groove that could not be run down to a shoulder.
     /// Left out when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,

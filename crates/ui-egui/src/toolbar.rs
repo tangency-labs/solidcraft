@@ -663,7 +663,6 @@ impl FileAction {
             Self::Settings => crate::prefs::open_at(app, 0),
             Self::Shortcuts => {
                 app.keymap.open = true;
-                app.keymap.read_only = false;
             }
             Self::AgentChat => crate::agent_chat::toggle(app),
             Self::Quit => crate::documents::request_quit(app),
@@ -749,6 +748,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
+    // Package writes a new file on disk; the browser build has no folder to write it in.
+    if !cfg!(target_arch = "wasm32") {
+        rows.push(row("package", &format!("{}…", tr!(app, "cmd.file.package")), "", "save", shown));
+    }
     if app.services.download_design.is_some() {
         rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
     }
@@ -879,6 +882,7 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
         "file.export_obj" => "file.export_obj",
         "file.export_urdf" => "file.export_urdf",
         "file.save_as" => "save_as",
+        "file.package" => "package",
         "doc.open" => "open",
         _ => return None,
     })
@@ -930,6 +934,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
+        "package" => crate::dialogs_package::open(app),
         "revert" => FileAction::Revert.run(app),
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
@@ -999,13 +1004,16 @@ pub fn save(app: &mut SolveApp) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
-    if app.session.path.is_some() {
-        // Read-only, or changed on disk since it was opened: Save As, or a question, instead.
-        if crate::open_elsewhere::check_save(app) {
-            crate::save_job::start(app, "file.save", provenance_params(app));
-        }
-    } else {
+    if app.disk_prompt {
+        return;
+    }
+    if app.session.path.is_none() {
         save_as(app);
+    } else if app.session.read_only {
+        app.set_status(tr!("document.read_only_save"), false);
+        save_copy(app);
+    } else {
+        crate::save_job::start(app, "file.save", provenance_params(app));
     }
 }
 
@@ -1080,7 +1088,7 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         .map_err(|e| e.to_string())
         .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
     match result {
-        Ok(()) => app.set_status(format!("Downloaded {name}"), false),
+        Ok(()) => app.set_localized_status(format!("Downloaded {name}"), false),
         Err(e) => app.set_status(format!("Download design: {e}"), true),
     }
 }
@@ -1174,13 +1182,13 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     let shown = crate::display_user_path(path);
     let mut line = format!("Exported {shown}");
     if let Some(first) = warnings.first() {
-        line.push_str(&format!(" with {} warning(s): {first}", warnings.len()));
+        line.push_str(&format!(" with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)));
     }
     let skipped = listed("skipped");
     if !skipped.is_empty() {
         line.push_str(&format!(" (skipped {})", skipped.join(", ")));
     }
-    app.set_status(line, false);
+    app.set_localized_status(line, false);
 }
 
 /// Commands opt into persistent presentation; the engine status list remains the only truth.
@@ -1662,6 +1670,7 @@ struct PluginGroup {
     label: String,
     tip: String,
     buttons: Vec<crate::plugin_menu::RibbonButton>,
+    all: Vec<crate::plugin_menu::RibbonButton>,
     sizes: Vec<ButtonSize>,
 }
 
@@ -1788,10 +1797,14 @@ impl RibbonPanels {
         // An exit group shown last is pinned at the right; the caller leaves out the ones with
         // nothing to leave (`panel_shown`).
         let exit = panels.last().is_some_and(|p| exit_panel(tab, p.panel));
-        let buttons = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
-        let plugins = (!buttons.is_empty()).then(|| PluginGroup {
+        let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
+        // Declared plugin group buttons remain as upstream; only individual commands
+        // use the personal unpinned list.
+        let buttons: Vec<_> =
+            all.iter().filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id)).cloned().collect();
+        let plugins = (!all.is_empty()).then(|| PluginGroup {
             label: tr!(app, "ui.plugins").to_string(),
-            tip: format!("{} ({})", tr!(app, "ui.plugins"), buttons.len()),
+            tip: format!("{} ({})", tr!(app, "ui.plugins"), all.len()),
             sizes: buttons
                 .iter()
                 .map(|b| {
@@ -1803,6 +1816,7 @@ impl RibbonPanels {
                 })
                 .collect(),
             buttons,
+            all,
         });
         RibbonPanels { panels, plugins, exit, running: if app.preferences.ribbon_reveal { running } else { None } }
     }
@@ -1859,7 +1873,7 @@ impl RibbonPanels {
                         tip: &g.tip,
                         buttons: g.buttons.iter().zip(&g.sizes).map(button).collect(),
                         cells: Vec::new(),
-                        commands: g.buttons.iter().map(|b| b.id.as_str()).collect(),
+                        commands: g.all.iter().map(|b| b.id.as_str()).collect(),
                         icon: Some("prefs_plugins"),
                         // Its label (and its collapsed button) opens the Plugins menu below it,
                         // which lists every command, the ones a narrow ribbon leaves out too.
@@ -1867,7 +1881,7 @@ impl RibbonPanels {
                         open: false,
                         running: None,
                         more: g
-                            .buttons
+                            .all
                             .iter()
                             .map(|b| {
                                 let mut item = ui_kit::Item::action(&b.id, &b.label, &b.icon);
@@ -2010,7 +2024,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 "ws_design"
             },
             tip: tr!(app, "ui.change_workspace"),
-            open: app.viewport.context_menu.is_some() && app.menu.target == crate::context_menu::Target::Workspace,
+            open: app.viewport.context_menu.is_some()
+                && matches!(app.menu.target, crate::context_menu::Target::Workspace | crate::context_menu::Target::WorkspaceOptions),
             floating,
             labels,
             folded,
@@ -2019,8 +2034,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             handle_rect: "workspace_switcher",
             handle_target: "ribbon:workspace",
         };
-        if app_bar::switcher(ui, &switcher, ws) {
+        let click = app_bar::switcher(ui, &switcher, ws);
+        if click.picked {
             crate::context_menu::toggle_for(app, ws, ws.left_bottom(), crate::context_menu::Target::Workspace);
+        }
+        if let Some(at) = click.options {
+            crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
         }
         crate::scenario::publish_rect("toolbar", r);
         if crate::plugin_workspaces::active_id(app).is_some() {
@@ -2120,6 +2139,19 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let mut out = {
             let mut more_items = |group: usize| {
                 let original = crate::plugin_slots::original_group_index(group, builtin_groups, plugin_groups.len(), panels.exit);
+                if Some(original) == panels.plugin_group() {
+                    let mut items = crate::plugin_menu::ribbon_pin_rows(app);
+                    fn namespace(items: &mut [ui_kit::Item]) {
+                        for item in items {
+                            if item.children.is_empty() && !item.is_sep() && !item.is_heading() {
+                                item.id = format!("plugin_ribbon_menu:{}", item.id);
+                            }
+                            namespace(&mut item.children);
+                        }
+                    }
+                    namespace(&mut items);
+                    return Some(items);
+                }
                 let (panel, cmds, shown) = panels.panel_index(original).and_then(|index| lists.get(index))?;
                 Some(command_menu_items(app, &tab, panel, &menu_commands(cmds, shown)))
             };
@@ -2642,6 +2674,13 @@ fn record_command_menu_rows(app: &SolveApp, ui: &egui::Ui, rows: &[(ui_kit::Item
 
 fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<Rect>) {
     if !item.enabled {
+        return;
+    }
+    if crate::plugin_menu::choose_pin(app, &item.id) {
+        return;
+    }
+    if let Some(id) = item.id.strip_prefix("plugin_ribbon_menu:") {
+        crate::plugin_menu::choose(app, id);
         return;
     }
     if let Some(mode) = item.id.strip_prefix("selection_mode:") {
@@ -3221,6 +3260,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // removed key never falls into the other one.
                 Key::Z | Key::Y => {
                     let key = crate::keymap::key_name(k, mods);
+                    // As below: a bound chord doesn't type, so AltGr+Z's character goes nowhere.
+                    if !crate::keymap::commands_for(app, &key).is_empty() {
+                        ran.push(index);
+                    }
                     if crate::keymap::commands_for(app, &key).contains(&"edit.undo") && crate::tools::undo_spline_point(app) {
                         continue;
                     }
@@ -3303,6 +3346,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         app.session.undo.truncate(depth + 1);
                     }
+                    continue;
+                }
+                // A dialog that has accumulated places (Move/Copy's point to point "To"): the
+                // first Esc empties those lists and keeps the dialog open (#24375), so the
+                // places are cancellable instead of the press cancelling something older.
+                // While an apply computes, Escape still cancels that operation (#14205).
+                if app.applying.is_none() && app.dialog.as_mut().is_some_and(|d| d.cancel_pending_places()) {
                     continue;
                 }
                 if cancel_unfinished(app) {
@@ -3685,6 +3735,28 @@ mod header_report_tests {
 
         exported(&mut h.app, "part.step", &json!({"path": "part.step"}));
         assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Exported part.step"));
+    }
+
+    /// The export status names the file. A file named like an English engine sentence keeps its
+    /// name in German, with warnings and left-out bodies after it, and the first warning is still
+    /// translated.
+    #[cfg(unix)]
+    #[test]
+    fn german_export_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let path = format!("/work/{sentence}step");
+        exported(&mut h.app, &path, &json!({"path": path}));
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path}"));
+        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
@@ -4239,6 +4311,7 @@ mod header_report_tests {
             notes: String::new(),
             page: "https://example.invalid/release".to_string(),
             assets: Vec::new(),
+            from_feed: false,
         });
         h.call("ui.resize", json!({"width":320,"height":720}));
         h.frames(3);
@@ -5712,6 +5785,71 @@ mod dropdown_toggle_tests {
 mod app_bar_tests {
     use super::*;
 
+    /// Plugin entries still appear in the menu after their individual buttons are removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plugin_ribbon_pins_hide_only_buttons_and_keep_new_commands_pinned() {
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("plugin-ribbon-pins");
+        let package = root.join("toolbox");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id":"toolbox", "name":"Toolbox", "version":"1.0", "capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":[
+                    {"name":"one","effect":"read"},
+                    {"name":"two","effect":"read"}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        let first = "plugin_entry:toolbox:one";
+        let second = "plugin_entry:toolbox:two";
+
+        let examine = |h: &crate::scenario::Harness| {
+            let mut result = None;
+            crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
+                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let plugin = data.plugins.as_ref().expect("plugins stay accessible on the Model tab");
+                result = Some((
+                    plugin.buttons.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
+                    plugin.all.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
+                ));
+            });
+            result.unwrap()
+        };
+        let (buttons, menu) = examine(&h);
+        assert_eq!(buttons, vec![first.to_string(), second.to_string()]);
+        assert_eq!(menu, vec![first.to_string(), second.to_string()]);
+
+        let pins = crate::plugin_menu::ribbon_pin_rows(&h.app);
+        let root = pins.iter().find(|item| item.id == "plugin:0").unwrap();
+        let pin = root.children[0].secondary.as_ref().unwrap();
+        assert_eq!(pin.checked, Some(true));
+        assert!(pin.keep_open);
+        assert_eq!(pin.id, format!("plugin_pin:{first}"));
+        dispatch_command_menu(&mut h.app, pin, None);
+        let (buttons, menu) = examine(&h);
+        assert_eq!(buttons, vec![second.to_string()], "only the removed command leaves the ribbon");
+        assert_eq!(menu, vec![first.to_string(), second.to_string()], "it remains runnable from the group menu");
+
+        h.app.toolbar_custom.toggle_plugin_pin(second);
+        let (buttons, menu) = examine(&h);
+        assert!(buttons.is_empty(), "a group with zero pinned commands has a collapsed menu");
+        assert_eq!(menu, vec![first.to_string(), second.to_string()], "all entries are still available");
+
+        let saved = h.app.toolbar_custom.prefs();
+        let mut restored = crate::toolbar_custom::ToolbarCustom::default();
+        restored.load(&saved);
+        assert!(!restored.plugin_pinned(first) && !restored.plugin_pinned(second));
+        assert!(restored.plugin_pinned("plugin_entry:toolbox:three"), "a newly installed command starts pinned");
+    }
+
     #[test]
     fn update_chip_uses_on_accent_for_text_and_icon_in_every_state() {
         use crate::ui_kit::app_bar_layout::application::{CONTENT_PADDING, GAP};
@@ -6826,6 +6964,24 @@ mod app_bar_tests {
         let saved = solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved, *h.app.session.doc);
     }
+
+    /// Download design says which file it handed over. The name is the English stitch
+    /// diagnostic plus `.sc`, and German must not rewrite that name.
+    #[cfg(unix)]
+    #[test]
+    fn german_download_status_keeps_a_stitch_diagnostic_file_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        // `{doc.name}.{DESIGN_EXT}` is the stitch file name. The sentence's period is the dot before `sc`.
+        h.app.session.doc_mut().name = "Stitch result `A` remains open (boundary edges: 2)".into();
+        h.app.services.download_design = Some(Box::new(|_, _| Ok(())));
+        let name = format!("{}.{}", h.app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
+        download_design(&mut h.app);
+        let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        assert_eq!(status, format!("Downloaded {name}"));
+    }
 }
 
 #[cfg(test)]
@@ -7644,6 +7800,30 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line says which link was broken");
         assert_eq!(status, tr!("ui.break_link_done", name = "part"));
         assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The broken link's component name comes from its design file: shown as it is in German, a
+    /// name that reads like an engine sentence is not translated.
+    #[test]
+    fn german_break_link_status_keeps_a_stitch_diagnostic_component_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let (mut h, component, occurrence, folder) = with_a_linked_component("german");
+        h.app.preferences.language = "de".into();
+        for c in std::sync::Arc::make_mut(&mut h.app.session.doc).components.iter_mut().filter(|c| c.id == component) {
+            c.name = sentence.to_string();
+        }
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let status = h.app.status.clone().map(|s| s.0).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "ui.break_link_done", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
         let _ = std::fs::remove_dir_all(folder);
     }
 

@@ -10,14 +10,11 @@
 # a snapshot of main that is not kept current: `--kernel-coupling-shrink` lowers its lines and
 # `--kernel-coupling-print` prints today's.
 dep apps/solidcraft-cli solidcore-record
-dep crates/develop solidcore-record
 dep crates/doc solidcore-record
-dep crates/dynamics solidcore-record
 dep crates/engine solidcore-record
 dep crates/exchange solidcore-record
 dep crates/geom solidcore-record
 dep crates/geom solidcore-tess
-dep crates/gpu solidcore-record
 dep crates/io solidcore-record
 dep crates/render solidcore-record
 dep crates/sketch solidcore-record
@@ -27,13 +24,10 @@ dep crates/viewport solidcore-tess
 dep crates/viewport-gpu solidcore-record
 dep crates/viewport-gpu solidcore-tess
 refs apps/solidcraft-cli 20
-refs crates/develop 35
 refs crates/doc 837
-refs crates/dynamics 5
 refs crates/engine 1366
 refs crates/exchange 15
 refs crates/geom 223
-refs crates/gpu 21
 refs crates/io 194
 refs crates/render 89
 refs crates/sketch 153

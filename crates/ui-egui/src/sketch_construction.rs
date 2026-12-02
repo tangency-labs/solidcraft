@@ -2,9 +2,9 @@
 
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::cmd::{construction_line_choice, construction_line_mode, construction_line_solutions, construction_segment};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -444,6 +444,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
 /// `point`'s sketch coordinates in grey below and right of the pointer at `at`, where the Line
 /// tool shows them.
 fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2, point: Vec2) {
+    if !app.preferences.sketch_cursor_coordinates {
+        return;
+    }
     let shown = painter.text(
         crate::tool_cursor::readout_at(painter, proj.rect, at),
         egui::Align2::LEFT_TOP,
