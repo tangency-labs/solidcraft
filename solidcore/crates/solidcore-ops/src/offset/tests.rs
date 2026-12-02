@@ -7731,6 +7731,7 @@ fn a_round_ended_plate_shells_past_its_opening_mitre() {
 /// A radius-5 cylinder cut on y=-4 has a six-wide opening: its generators
 /// start at x=-3 and x=3. Their edge tubes leave width 6-2t, strictly positive
 /// only for t<3, even though the cylinder itself permits an inset up to 5.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn opposing_opening_tubes_refuse_when_their_original_rails_meet() {
     use crate::error::OffsetRefusal;
