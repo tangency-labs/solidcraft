@@ -10,19 +10,42 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod aabb2;
+mod chain;
+mod plane;
 pub mod planar;
+mod profile;
 pub mod rigid;
-pub mod seg;
 mod unit_vec3;
 mod vec;
 
-pub use cad_values::{Vec2, Vec3};
+pub use aabb2::Aabb2;
+pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
+pub use chain::*;
+pub use planar::Box2;
+pub use plane::PlaneGeom;
+pub use profile::ArcMap;
+pub use profile::Loop2Geom;
+pub use profile::MAX_DERIVATIVE_ORDER;
+pub use profile::Region2Geom;
+pub use profile::Seg2Geom;
+pub use profile::Similarity2;
+pub use profile::bezier;
+pub use profile::regions_apart;
+pub use rigid::{Rigid2, Rigid3};
 pub use unit_vec3::UnitVec3;
 pub use vec::Vec2Geom;
 pub use vec::Vec3Geom;
 
+/// What two lengths or coordinates may differ by and still be taken as equal.
+pub const EPS: f64 = 1e-9;
+
 /// The maths traits, for a glob import.
 pub mod prelude {
+    pub use crate::Loop2Geom as _;
+    pub use crate::PlaneGeom as _;
+    pub use crate::Region2Geom as _;
+    pub use crate::Seg2Geom as _;
     pub use crate::Vec2Geom as _;
     pub use crate::Vec3Geom as _;
 }
