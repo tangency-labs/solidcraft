@@ -11799,35 +11799,48 @@ fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
 /// walls', and the boss's (one edge, or two where the seam crosses the floor inside the
 /// pocket).
 fn pocket_with_boss(wall: f64, seam: f64) -> (Body, Vec<usize>) {
+    pocket_with_bosses(&[(wall, seam, 8.0)])
+}
+
+/// [`pocket_with_boss`]'s plate with a boss `(wall, seam, top)` on each of `bosses`' end walls,
+/// from z = 2 to `top` (above the plate's top at 8, its side face runs round the whole boss).
+/// Returns the plate and the edges of the pocket's floor loop at z = 3: the far end wall's
+/// where there is one boss, the two side walls', and each boss's.
+fn pocket_with_bosses(bosses: &[(f64, f64, f64)]) -> (Body, Vec<usize>) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
     let plate = make_box([-40.0, -25.0, 0.0], [80.0, 50.0, 8.0]).unwrap();
     let pocket = make_box([-15.0, -4.0, 3.0], [30.0, 8.0, 8.0]).unwrap();
-    let plate = boolean(plate, pocket, BooleanOp::Subtract)
+    let mut b = boolean(plate, pocket, BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let boss = make_cylinder([0.0, 0.0, 2.0], 6.0, 6.0).unwrap();
-    let mut turn = turn_about(2, seam);
-    turn[3][0] = wall;
-    boss.transform(&turn).unwrap();
-    let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
-    // the boss's floor edge runs between the pocket's corners on it, at asin(4 / 6) = 41.81
+    for &(wall, seam, top) in bosses {
+        let boss = make_cylinder([0.0, 0.0, 2.0], 6.0, top - 2.0).unwrap();
+        let mut turn = turn_about(2, seam);
+        turn[3][0] = wall;
+        boss.transform(&turn).unwrap();
+        b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+    }
+    let mut picks = Vec::new();
+    if let [(wall, _, _)] = bosses {
+        picks.push(nearest_edge(&b, [-wall, 0.0, 3.0]));
+    }
+    picks.push(nearest_edge(&b, [0.0, 4.0, 3.0]));
+    picks.push(nearest_edge(&b, [0.0, -4.0, 3.0]));
+    // each boss's floor edge runs between the pocket's corners on it, at asin(4 / 6) = 41.81
     // degrees either side of the pocket's axis; a point on it at each degree from there
-    let toward = -wall.signum();
     let corner = det::asin(4.0 / 6.0).to_degrees();
-    let mut picks = vec![
-        nearest_edge(&b, [-wall, 0.0, 3.0]),
-        nearest_edge(&b, [0.0, 4.0, 3.0]),
-        nearest_edge(&b, [0.0, -4.0, 3.0]),
-    ];
-    let mut a = -corner + 0.5;
-    while a < corner {
-        let (s, c) = det::sin_cos(a.to_radians());
-        let e = nearest_edge(&b, [wall + toward * 6.0 * c, 6.0 * s, 3.0]);
-        if !picks.contains(&e) {
-            picks.push(e);
+    for &(wall, _, _) in bosses {
+        let toward = -wall.signum();
+        let mut a = -corner + 0.5;
+        while a < corner {
+            let (s, c) = det::sin_cos(a.to_radians());
+            let e = nearest_edge(&b, [wall + toward * 6.0 * c, 6.0 * s, 3.0]);
+            if !picks.contains(&e) {
+                picks.push(e);
+            }
+            a += 1.0;
         }
-        a += 1.0;
     }
     (b, picks)
 }
@@ -11971,4 +11984,87 @@ fn a_pocket_floor_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() 
         seen[0].1,
         seen[1].1
     );
+}
+
+/// #23833's plate chamfered as in the test above, 1 along the walls and 0.5 along the floor,
+/// but with one of the boss's two pieces chamfered the other way round, 1 along the floor: the
+/// two pieces of the one floor edge ask for different setbacks on each face. Joined, they would
+/// be one edge, which takes one face; so they stay apart, as pieces asked at different sizes
+/// do, and the 0.70 mm piece, shorter than the chamfer reaches, is refused as the round of
+/// 1.5 was before the seam was moved: the body is left as it was.
+#[test]
+fn a_pocket_floor_chamfer_with_the_seam_s_pieces_turned_apart_keeps_them_apart() {
+    all_fixes();
+    let (b, picks) = pocket_with_boss(-15.0, 35.13);
+    let mut along: Vec<usize> = picks
+        .iter()
+        .map(|&e| {
+            let faces = edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+            if faces[0].1 < faces[1].1 {
+                faces[0].0
+            } else {
+                faces[1].0
+            }
+        })
+        .collect();
+    // picks 3 and 4 are the boss's two pieces: the first along the floor instead
+    assert_eq!(picks.len(), 5, "the floor loop's edges");
+    let faces = edge_faces_along(&b, picks[3], [0.0, 0.0, 1.0]).unwrap();
+    along[3] = if faces[0].0 == along[3] {
+        faces[1].0
+    } else {
+        faces[0].0
+    };
+    let before = (b.counts().unwrap(), b.volume(1e-10).unwrap());
+    let made = chamfer_sides(&b, &picks, &along, 1.0, ChamferSecond::Distance(0.5));
+    assert!(made.is_err(), "the pieces were joined: {made:?}");
+    assert_eq!(
+        (b.counts().unwrap(), b.volume(1e-10).unwrap()),
+        before,
+        "the body"
+    );
+}
+
+/// A bound on the area of [`pocket_with_bosses`]' plate with a boss of top 8 on one end wall
+/// and one of top 10 on the other, rounded along its floor: the plate, its pocket and the first
+/// boss, 10686.2 as in [`POCKET_WITH_BOSS_AREA`]; the second boss's side, at most 2 pi 6 8 =
+/// 301.6, and its top above the plate, pi 6 6 = 113.1; 11100.9 in all.
+const POCKET_WITH_BOSSES_AREA: f64 = 11101.0;
+
+/// #23833's plate with a boss on each end wall of the pocket, one to the plate's top (8) whose
+/// seam inside the pocket at 35.13 degrees splits its side face in two, one standing 2 above the
+/// plate (to 10) whose side face runs round it, so that its seam at 144.87 degrees (the mirror
+/// image of 35.13 about the pocket's middle) is an edge with the face on both sides. Each seam
+/// leaves a 0.70 mm piece of the floor edge along its boss, shorter than the round of 1.5.
+/// Rounded in one go, the split's two faces are joined and the other face's seam turned off
+/// the chain, and the round builds as with both seams in the walls (180 and 0): the same counts,
+/// and the same volume added within four times the body's tolerance (1e-5) times its area
+/// ([`POCKET_WITH_BOSSES_AREA`]), as in the test with one boss. The second boss alone (the first
+/// one's seam in its wall) builds so too.
+#[test]
+fn a_pocket_floor_round_past_two_bosses_seams_builds_like_the_seams_in_the_walls() {
+    all_fixes();
+    let r = 1.5;
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSSES_AREA;
+    let mut seen = Vec::new();
+    for (first, second) in [(180.0, 0.0), (35.13, 144.87), (180.0, 144.87)] {
+        let case = format!("the seams at {first} and {second} degrees");
+        let (b, picks) = pocket_with_bosses(&[(-15.0, first, 8.0), (15.0, second, 10.0)]);
+        let before = b.volume(1e-10).unwrap();
+        let sizes = vec![r; picks.len()];
+        blend(&b, Blend::Round, &picks, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: the floor does not round: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        seen.push((case, b.counts().unwrap(), b.volume(1e-10).unwrap() - before));
+    }
+    let (_, counts, added) = &seen[0];
+    for (case, c, a) in &seen[1..] {
+        assert_eq!(c, counts, "{case}: the counts");
+        assert!(
+            (a - added).abs() <= bound,
+            "{case}: added {a}, with the seams in the walls {added}"
+        );
+    }
 }
