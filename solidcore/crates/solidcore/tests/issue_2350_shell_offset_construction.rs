@@ -591,6 +591,60 @@ fn a_block_rounded_by_a_ball_shells_to_its_inset() {
     }
 }
 
+/// #25010: a stepped boss, two 2 x 2 bosses side by side on a 20 x 20 x 10 block, one `high`
+/// tall at y in [-2, 0] and one `low` tall at y in [0, 2], shelled closed. The boss is not
+/// convex (its lower top meets the step at a concave edge), but every face of it, and the
+/// block's top, faces along x or runs along it. From a wall of half the boss's width (1) on,
+/// every point of it lies within the wall of its x = -1 or x = 1 side, so it holds no cavity
+/// and the cavity is the block's alone: (20 - 2t)^2 (10 - 2t). Below half, at 0.9, the boss
+/// keeps its mitred cavity, 0.2 wide in x, from the block's (z = 9.1) to 0.9 under each top,
+/// y in [-1.1, 1.1] up to `low - 0.9` and the strip y in [-1.1, -0.9] (0.9 clear of the step)
+/// on up to `high - 0.9`.
+#[test]
+fn stepped_boss_inset_by_half_its_width_stays_solid() {
+    use offset_fixture::shell;
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let part = |k: &mut Kernel, high: f64, low: f64| {
+        let block = create_box(k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let a = create_box(k, Point3::new(-1.0, -2.0, 10.0), 2.0, 2.0, high).unwrap();
+        let b = create_box(k, Point3::new(-1.0, 0.0, 10.0), 2.0, 2.0, low).unwrap();
+        let block = boolean_union(k, block, a).unwrap();
+        boolean_union(k, block, b).unwrap()
+    };
+    // the corpus's pads differ by 1e-5 in height, the issue's by a fifth of their width
+    for (high, low) in [(2.0, 1.6), (2.000_01, 2.0)] {
+        let solid = 4000.0 + 4.0 * (high + low);
+        for t in [1.0, 1.2, 1.5] {
+            let mut k = Kernel::default();
+            let body = part(&mut k, high, low);
+            let mut b = shell(&mut k, body, -t, &[])
+                .unwrap_or_else(|e| panic!("pads {high}/{low}, wall {t}: {e}"));
+            assert!(brep_is_manifold_solid(&b).unwrap());
+            let want = solid - (20.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - 2.0 * t);
+            let got = volume(&k, &mut b).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-8 * want,
+                "pads {high}/{low}, wall {t}: {got} vs {want}"
+            );
+        }
+        let t = 0.9;
+        let mut k = Kernel::default();
+        let body = part(&mut k, high, low);
+        let mut b = shell(&mut k, body, -t, &[]).unwrap();
+        assert!(brep_is_manifold_solid(&b).unwrap());
+        // from z = 10 - t to 10 + low - t, and the strip on to 10 + high - t
+        let boss = 0.2 * (2.2 * low + 0.2 * (high - low));
+        let want = solid - (18.2 * 18.2 * 8.2 + boss);
+        let got = volume(&k, &mut b).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "pads {high}/{low}, wall {t}: {got} vs {want}"
+        );
+    }
+}
+
 /// A 200 x 200 x 40 block (z -40..0) with a blind hole of radius 25 about (50, 25) from its
 /// top down to z = -29, so an 11 thick floor lies under the hole (tangency-labs/solidcraft#21674,
 /// rebuilt from upstream's `Fillet/box_diff_cyl_big_rad.smb`).

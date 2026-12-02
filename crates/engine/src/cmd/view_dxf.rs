@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_io::{DxfFile, DxfLayerId, DxfLinetype, DxfShape};
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_viewport::Camera;
 
 use super::CommandSpec;
