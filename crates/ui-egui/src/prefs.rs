@@ -7980,6 +7980,42 @@ mod tests {
 
     /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
     /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
+    /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
+    /// fingers down; until a pen touches with an eraser, the card says how the eraser button
+    /// shows up.
+    #[test]
+    fn pen_readout_shows_what_the_pen_reports() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        h.call("ui.resize", json!({"width": 1600, "height": 2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        let mut frame = PointerFrame::default();
+        let mut barrel =
+            PointerEvent { buttons: 1 | 4, on_canvas: true, ..PointerEvent::new(Source::Pen, 2, Phase::Move, egui::pos2(9.0, 9.0), 0.0) };
+        barrel.sample.pressure = Some(0.5);
+        frame.push(barrel);
+        frame.push(PointerEvent::new(Source::Touch, 8, Phase::Down, egui::pos2(20.0, 20.0), 0.0));
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("5 = 1 + 4").is_some(), "the raw bits");
+        assert!(h.widget("0.50, exactly 0.5: maybe a stand-in, not a reading").is_some());
+        assert!(h.widget("Touching").is_some());
+        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_some());
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent {
+            buttons: 32,
+            button: Some(5),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Eraser, 3, Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser shows once it touches");
+        assert!(h.widget("A button that turns the tip into an eraser shows up once you touch the screen with it held.").is_none());
+    }
+
     #[test]
     fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
         let mut h = crate::scenario::Harness::new();

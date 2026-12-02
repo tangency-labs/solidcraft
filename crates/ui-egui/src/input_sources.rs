@@ -267,6 +267,19 @@ pub struct Pointers {
     frame: PointerFrame,
     /// What the pens used since the app started have shown they can do.
     pen_caps: PenCaps,
+    /// The latest pen or eraser event, as the platform reported it, for Preferences' readout.
+    pen_reading: Option<PenReading>,
+}
+
+/// One pen event as the platform reported it: its source, its raw button bits and its sample.
+/// Preferences shows it as it is, so a tester can see what the hardware sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PenReading {
+    pub source: Source,
+    pub phase: Phase,
+    /// The platform's button bits (1 tip, 2 barrel, 4 middle, 32 eraser, as the web numbers them).
+    pub buttons: u16,
+    pub sample: Sample,
 }
 
 /// What a pen has shown it can do, by name of the feature, never the device: each is set the
@@ -349,6 +362,16 @@ impl Pointers {
         self.pen_caps
     }
 
+    /// The latest pen or eraser event, as the platform reported it.
+    pub fn pen_reading(&self) -> Option<PenReading> {
+        self.pen_reading
+    }
+
+    /// How many fingers are on the screen now.
+    pub fn fingers_down(&self) -> usize {
+        self.contacts.iter().filter(|c| c.source == Source::Touch).count()
+    }
+
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
@@ -361,6 +384,9 @@ impl Pointers {
         let mut pen_seen = false;
         for e in &frame.events {
             self.pen_caps.note(e);
+            if e.is_pen() {
+                self.pen_reading = Some(PenReading { source: e.source, phase: e.phase, buttons: e.buttons, sample: e.sample });
+            }
             let pos = e.sample.pos;
             if e.phase != Phase::Leave {
                 self.latest = Some((e.source, pos));
@@ -961,5 +987,23 @@ mod tests {
         eraser.source = Source::Eraser;
         p.begin_frame(frame(vec![eraser, pen(3, Phase::Move, P, 4, true)]), &[]);
         assert_eq!(p.pen_caps(), PenCaps { pen: true, eraser: true, barrel: true, side: true, hover: true });
+    }
+
+    /// The readout keeps the latest pen event as reported, and counts the fingers down.
+    #[test]
+    fn pen_reading_keeps_the_latest_pen_event_and_fingers_are_counted() {
+        let mut p = Pointers::default();
+        assert_eq!(p.pen_reading(), None);
+        let mut barrel = pen(3, Phase::Move, P, 4, true);
+        barrel.sample.pressure = Some(0.5);
+        let finger = PointerEvent::new(Source::Touch, 9, Phase::Down, P, 0.0);
+        p.begin_frame(frame(vec![barrel, finger]), &[]);
+        let r = p.pen_reading().unwrap();
+        assert_eq!((r.source, r.phase, r.buttons, r.sample.pressure), (Source::Pen, Phase::Move, 4, Some(0.5)));
+        assert_eq!(p.fingers_down(), 1);
+        let mouse = PointerEvent { buttons: 1, button: Some(0), ..PointerEvent::new(Source::Mouse, 1, Phase::Down, P, 0.0) };
+        p.begin_frame(frame(vec![mouse, PointerEvent::new(Source::Touch, 9, Phase::Up, P, 0.0)]), &[]);
+        assert_eq!(p.pen_reading().unwrap().buttons, 4, "a mouse is not the pen");
+        assert_eq!(p.fingers_down(), 0);
     }
 }
