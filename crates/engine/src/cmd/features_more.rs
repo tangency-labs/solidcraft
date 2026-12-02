@@ -531,13 +531,13 @@ fn check_emboss_positions(s: &Session, sketch: u64, body: &solidcraft_doc::Model
 /// is often one ring of faces tangent to each other (flats joined by rounds), and a pick anywhere
 /// on it stands for the ring. The face the text lies on is the one an Emboss with no face finds: a
 /// flat face holding every profile ([`flat_face_holding_profiles`]), else the cylinder wall the
-/// sketch is tangent to ([`solidcraft_features_plastic::emboss::infer_cylinder_emboss`]); the ring is the kernel's
-/// ([`solidcraft_kernel::tangent_face_chain_of_faces`]), across edges smooth within
-/// [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
+/// sketch is tangent to ([`solidcraft_features_plastic::emboss::infer_cylinder_emboss`]); the
+/// ring is the kernel's ([`solidcraft_kernel::tangent_face_chain_of_faces`]), across edges smooth
+/// within [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
 ///
-/// Returns that face and the point. `None` keeps the pick as it is: the text lies on the picked face, or on a face off its ring, or
-/// on none; the picked face is flat and square to the sketch's normal (the text is projected onto
-/// it, as before); the body is a mesh. A search the kernel refuses keeps the pick too, so the
+/// Returns that face and the point. `None` keeps the pick as it is: the text lies on the picked
+/// face, or on a face off its ring, or on none; the picked face is flat and square to the
+/// sketch's normal (the text is projected onto it, as before); the body is a mesh. A search the kernel refuses keeps the pick too, so the
 /// Emboss is built, or refused, as it was before.
 #[allow(clippy::too_many_arguments)]
 fn ring_face_under_text(
