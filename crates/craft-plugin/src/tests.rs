@@ -657,6 +657,23 @@ fn field_order_annotation_only_accepts_declared() {
 }
 
 #[test]
+fn preview_annotation_only_accepts_false() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
+    assert!(parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "a dialog previews by default");
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = json!(false);
+    assert!(!parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "false leaves the Preview box out");
+    for preview in [json!(true), json!("false"), json!(0), Value::Null, json!([false]), json!({})] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = preview.clone();
+        assert!(
+            matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+                if field == "runtime.entries.make.input_schema.x-solidcraft-preview" && reason.contains("false")),
+            "invalid preview annotation: {preview}"
+        );
+    }
+}
+
+#[test]
 fn network_permission_is_a_typed_refusal() {
     let mut value = manifest();
     value["runtime"]["permissions"] = json!({"net":true});
