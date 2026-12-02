@@ -172,11 +172,12 @@ impl Libraries {
         // The place as it is now decides, not the session's scan: another app may have made a library
         // there since.
         let now = super::scan(&row.place);
-        // A missing place is made; any other reason it can't be read stops the write.
-        if let Status::Unavailable(why) = &now.status
-            && *why != Reason::Missing
-        {
-            return Err(format!("{place} {why}"));
+        // A missing place is made; any other reason it can't be read stops the write. A folder
+        // check's refusal names the place already, so it is said as it is (as `at` does).
+        match &now.status {
+            Status::Unavailable(Reason::Unreadable(e)) if e.contains(place) => return Err(e.clone()),
+            Status::Unavailable(why) if *why != Reason::Missing => return Err(format!("{place} {why}")),
+            _ => {}
         }
         let folder = match &row.place {
             Place::Folder(dir) => {
