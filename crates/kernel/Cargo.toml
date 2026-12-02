@@ -10,6 +10,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-mesh-fit = { workspace = true }
+solidcraft-features-shaft-spline = { workspace = true }
+solidcraft-features-holes = { workspace = true }
+solidcraft-features-frames = { workspace = true }
+solidcraft-features-fabrication = { workspace = true }
+solidcraft-features-drawing = { workspace = true }
+solidcraft-features-cell-grid = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }
@@ -40,6 +47,9 @@ rayon = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
+# A kernel of its own built against the kernel interface alone: tests hold its bodies to prove
+# the router reads them without their records.
+solidcraft-kernel-probe = { workspace = true }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 

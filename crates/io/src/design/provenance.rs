@@ -1352,12 +1352,13 @@ mod tests {
         let mut doc = Document::new("Plate");
         doc.add_feature(
             solidcraft_doc::FeatureKind::Box {
-                corner: solidcraft_doc::point_expr(solidcore_record::Vec3::ZERO),
+                corner: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::ZERO),
                 length: "10".into(),
                 width: "20".into(),
                 height: "5".into(),
                 operation: solidcraft_doc::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )

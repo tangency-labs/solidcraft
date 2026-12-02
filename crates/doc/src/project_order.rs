@@ -4,8 +4,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_kernel::api::{Plane, Vec3};
 
 use crate::{DocError, Result};
 
@@ -55,7 +55,7 @@ pub(super) fn family_edges(mesh: &Mesh, selected: &std::collections::BTreeSet<us
 }
 
 /// `faces`: the faces the edges bound. Where boundaries touch at a vertex (a pinch: an even number of
-/// boundary edges meet there), the walk stays on the face it came along, or else takes the first
+/// boundary edge ends meet there), the walk stays on the face it came along, or else takes the first
 /// edge in geometric order; either way every loop closes. An odd number is a real branch.
 fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, plane: &Plane) -> Result<Vec<usize>> {
     let bounds = mesh.bounds();
@@ -145,7 +145,17 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
             incident.dedup();
             let mut candidates: Vec<usize> = incident.iter().copied().filter(|e| !used.get(*e).copied().unwrap_or(true)).collect();
             if candidates.len() > 1 {
-                if incident.len() % 2 != 0 {
+                // A closed edge contributes two ends at this vertex, even though it is
+                // only one candidate. Count incidences before deciding this is a branch.
+                let degree = incident
+                    .iter()
+                    .filter_map(|e| mesh.edges.get(*e))
+                    .map(|p| {
+                        usize::from(p.first().is_some_and(|a| a.dist(current) <= join))
+                            + usize::from(p.last().is_some_and(|b| b.dist(current) <= join))
+                    })
+                    .sum::<usize>();
+                if degree % 2 != 0 {
                     return Err(DocError::Invalid("face projection has a branched boundary".into()));
                 }
                 let face_of = |e: usize| -> Vec<u32> {
@@ -230,7 +240,7 @@ mod tests {
 
     #[test]
     fn coarsely_tessellated_round_silhouette_fits_an_arc() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let on = |deg: f64| Vec2::new(5. + 5. * deg.to_radians().cos(), 5. + 5. * deg.to_radians().sin());
         let mut chain = vec![Vec2::new(0., -20.)];
@@ -243,7 +253,7 @@ mod tests {
 
     #[test]
     fn tangent_snapping_leaves_unrelated_collinear_lines_alone() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         // A rounded corner of radius 2 meeting the top edge, and an unrelated collinear edge.
@@ -260,7 +270,7 @@ mod tests {
 
     #[test]
     fn tangent_snapping_leaves_a_line_further_along_alone() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         let y = |x: f64| 2.0 - (4.0 - x * x).sqrt();
@@ -281,7 +291,7 @@ mod tests {
 
     #[test]
     fn tangent_snapping_gives_one_line_to_one_end_of_an_arc() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         let y = |x: f64| 2.0 - (4.0 - x * x).sqrt();
@@ -295,7 +305,7 @@ mod tests {
 
     #[test]
     fn tangent_snapping_moves_the_other_end_of_an_arc_to_its_next_line() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         let y = |x: f64| 2.0 - (4.0 - x * x).sqrt();
@@ -314,7 +324,7 @@ mod tests {
 
     #[test]
     fn tangent_snapping_closes_a_conic_corner_in_any_order() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         // A square of side 150 with a conic round of 10 mm legs at each corner, fitted with lines
         // and arcs the way a silhouette is, then snapped with the pieces in each order.
@@ -370,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_round_refitted_to_the_exact_section_still_meets_its_neighbours() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         // A 10 x 10 square with an R2 round at its top right corner, fitted from mesh crossings:
@@ -419,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_round_beside_another_arc_is_refitted_when_their_joint_stays_put() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         // The R2 round of a 10 x 10 square misses its circle (centre (8, 8)) by `s`, and an arc of
@@ -450,7 +460,7 @@ mod tests {
 
     #[test]
     fn two_arcs_refitted_the_same_way_keep_their_joint() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let v = Vec2::new;
         // The R2 round of a 10 x 10 square and the arc of radius 10 running on from it both miss
@@ -491,6 +501,39 @@ mod tests {
                         out.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, h)| ends(h)).map(|x| x.dist(e)).fold(f64::INFINITY, f64::min);
                     assert!(gap < 1e-9, "shift {s}: gap {gap} at {e:?}: {out:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn closed_edges_touching_a_boundary_count_both_ends() {
+        // A square touches one or two closed triangular edges at (1, 1).
+        // Their shared vertex has degree 4 or 6, despite only 3 or 4 distinct edges.
+        for loops in 1..=2 {
+            for reverse in [false, true] {
+                let v = |x, y| Vec3::new(x, y, 0.);
+                let mut edges = vec![
+                    vec![v(0., 0.), v(1., 0.)],
+                    vec![v(1., 0.), v(1., 1.)],
+                    vec![v(1., 1.), v(0., 1.)],
+                    vec![v(0., 1.), v(0., 0.)],
+                    vec![v(1., 1.), v(2., 1.), v(2., 2.), v(1., 1.)],
+                ];
+                if loops == 2 {
+                    edges.push(vec![v(1., 1.), v(1., 2.), v(0.5, 2.), v(1., 1.)]);
+                }
+                if reverse {
+                    for edge in &mut edges {
+                        edge.reverse();
+                    }
+                    edges.reverse();
+                }
+                let mesh =
+                    Mesh { positions: edges.iter().flatten().copied().collect(), edge_faces: vec![vec![0]; edges.len()], edges, ..Mesh::default() };
+                let ordered = face_edges(&mesh, 0, &Plane::XY).unwrap();
+                let expected: BTreeSet<_> = (0..mesh.edges.len()).collect();
+                assert_eq!(ordered.len(), expected.len());
+                assert_eq!(ordered.into_iter().collect::<BTreeSet<_>>(), expected);
             }
         }
     }
@@ -539,7 +582,7 @@ mod tests {
 
     #[test]
     fn family_line_normalization_preserves_corners_arcs_branches_and_retracing() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let line = |a, b| LinkGeom::Line(Vec2::new(a, 0.), Vec2::new(b, 0.));
         assert_eq!(super::super::merge_family_lines(vec![line(0., 1.), line(2., 1.)]).unwrap(), vec![line(0., 2.)]);
@@ -627,7 +670,7 @@ mod tests {
 
     #[test]
     fn rounded_boundary_arc_sweeps_survive_individual_edge_reversal() {
-        use solidcore_record::{Seg2, Vec2};
+        use solidcraft_kernel::api::{Seg2, Vec2};
         use solidcraft_sketch::LinkGeom;
         let mut mesh = Mesh::default();
         for (extent, radius) in [(10.0, 3.0), (8.0, 1.0)] {
@@ -722,7 +765,7 @@ mod tests {
 
     #[test]
     fn curve_ends_a_hair_apart_become_one_point_and_distant_ones_stay() {
-        use solidcore_record::Vec2;
+        use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
         let mut geom = vec![
             LinkGeom::Line(Vec2::new(0., 0.), Vec2::new(10., 0.)),

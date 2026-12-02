@@ -1992,16 +1992,36 @@ fn analysis_status_ignores_invalid_layout_bounds_without_ending_the_effect() {
 }
 
 #[test]
+fn section_details_show_the_planes_name_and_its_angles_and_an_angle_turns_it() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"hatch":false})).unwrap();
+    let id = h.app.session.section[0].id;
+    h.app.run("inspect.section.save", json!({"name": "Mid cut", "plane": id})).unwrap();
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.caption.as_deref(), Some("Mid cut"));
+    let ids: Vec<_> = details.settings.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["plane", "offset", "angle_x", "angle_y", "flip", "hatch"]);
+    assert!(details.actions.iter().any(|(id, _)| id == "section_edit"));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "angle_y", &V::Angle(30.0)).unwrap();
+    h.app.run("inspect.section", params).unwrap();
+    assert_eq!(h.app.session.section.len(), 1, "the plane shown turns, no new one");
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    assert_eq!(crate::viewport_status::presentation(&h.app, &effect).unwrap().setting, "Y · 10.00 mm · 0° / 30°");
+}
+
+#[test]
 fn section_status_formats_actual_geometry_in_design_units_without_flip_sign_changes() {
     let mut h = Harness::new();
     h.app.preferences.viewport_status_details = false;
     for (params, metric, imperial) in [
-        (json!({"plane":"XY","at":25.4,"hatch":false}), "Z 25.40 mm", "Z 1.000 in"),
-        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y -25.40 mm · hatch", "Y -1.000 in · hatch"),
-        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X -25.40 mm", "X -1.000 in"),
-        (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z 25.40 mm", "Z 1.000 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "tilted · -14.40 mm", "tilted · -0.5669 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "tilted · -14.40 mm · hatch", "tilted · -0.5669 in · hatch"),
+        (json!({"plane":"XY","at":25.4,"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
+        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y · -25.40 mm", "Y · -1.000 in"),
+        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X · -25.40 mm", "X · -1.000 in"),
+        (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
     ] {
         h.app.session.doc_mut().units = "mm".into();
         h.app.run("inspect.section", params).unwrap();
@@ -2091,7 +2111,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
-        h.step(&json!({"widget":"OK"})).unwrap();
+        h.step(&json!({"widget":"Save"})).unwrap();
         h.frames(3);
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
         let cut = h.app.session.section.clone();
@@ -3055,9 +3075,10 @@ fn summary_preferences_cancel_restores_layout_independently_of_all_effect_polici
 #[test]
 fn a_section_card_shows_every_row_and_reads_like_its_pill() {
     // #10708: the card was cut off below Hatch (and Flip for a tilted plane), and showed
-    // "15.000000 mm" and a normal with 16 digits.
+    // "15.000000 mm" and a normal with 16 digits. A tilted plane now reads as its origin plane
+    // turned by its angles: (1, 1, 0) is XZ (Y) turned 45° about its y.
     use crate::ui_kit::DetailValue as V;
-    for (plane, rows, normal) in [(json!("XZ"), 3, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 3, Some("(0.707, 0.707, 0)"))] {
+    for (plane, rows, turned) in [(json!("XZ"), 5, None), (json!({"origin":[20,15,10],"normal":[1,1,0]}), 5, Some(("Y", 45.0)))] {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         h.app.run("inspect.section", json!({"plane":plane,"offset":15})).unwrap();
@@ -3067,13 +3088,17 @@ fn a_section_card_shows_every_row_and_reads_like_its_pill() {
         h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
         h.frames(4);
         let card = crate::scenario::rect_of("viewport_status:card").expect("the card");
-        let fields: Vec<_> = ["offset", "flip", "hatch"].iter().filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}"))).collect();
+        let fields: Vec<_> = ["offset", "angle_x", "angle_y", "flip", "hatch"]
+            .iter()
+            .filter_map(|f| crate::scenario::rect_of(&format!("details:field:{f}")))
+            .collect();
         assert_eq!(fields.len(), rows);
         assert!(fields.iter().all(|f| card.contains_rect(*f)), "{plane}: card {card:?}, rows {fields:?}");
         let description = crate::viewport_details::description(&h.app, &effect);
         assert!(description.settings.iter().any(|s| matches!(&s.value, V::Length { decimals: 2, .. })));
-        if let Some(normal) = normal {
-            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == normal)), "{plane}");
+        if let Some((axis, angle)) = turned {
+            assert!(description.settings.iter().any(|s| matches!(&s.value, V::Axis { current, .. } if current == axis)), "{plane}");
+            assert!(description.settings.iter().any(|s| s.id == "angle_y" && matches!(s.value, V::Angle(a) if (a - angle).abs() < 1e-9)), "{plane}");
         }
     }
 }

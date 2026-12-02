@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 
-use super::{opened_design, read_design};
+use super::{OpenChecks, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
 
@@ -30,11 +30,8 @@ pub struct OpenSteps {
     stop: usize,
     /// The model came from the file and needs no evaluation.
     adopted: bool,
-    /// The signature check's result when one was asked for, made on the worker so landing the
-    /// design does not hash its payloads on the window thread.
-    checked: Option<Option<solidcraft_io::ProvenanceReport>>,
-    /// The file's provenance records, read with the design.
-    chain: Option<solidcraft_io::ProvenanceChain>,
+    /// Signature and link checks run on the open worker.
+    checked: OpenChecks,
     /// What reading the bodies of linked designs said, of a design saved without them.
     linked: Vec<String>,
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
@@ -60,16 +57,19 @@ impl OpenSteps {
         }
         let read_only = bool_(p, "read_only").unwrap_or(false);
         let verify = bool_(p, "verify").unwrap_or(false);
-        // Stamped before it is read, as `doc.open` does.
-        let disk = solidcraft_io::design_lock::stamp(path);
         // One reading of the file gives the document, the model, whether it is signed, its
         // provenance records and the signature check, so all describe the same bytes.
         let file = read_design(&mut Session::default(), path, verify)?;
+        let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
-        let checked = verify.then_some(file.report);
+        let checked = OpenChecks {
+            report: if verify { file.report } else { None },
+            chain: chain.clone(),
+            link_warning: super::super::design_link::component_link_open_warning(&doc, path),
+        };
         super::super::component_link::resolve_design_links(&mut doc, Some(path));
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
         let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
@@ -103,7 +103,6 @@ impl OpenSteps {
             adopted: adopted.is_some(),
             model: adopted.unwrap_or_else(|| under(validation)),
             checked,
-            chain,
             linked,
             linked_bodies,
             provisional,
@@ -176,8 +175,8 @@ impl OpenSteps {
             self.model.evaluate_shared(&self.doc);
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
-            .located_with(Some(&self.path), self.chain.clone());
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.chain, self.linked)
+            .located_with(Some(&self.path), self.checked.chain.clone());
+        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked)
     }
 }
 

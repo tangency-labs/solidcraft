@@ -7,9 +7,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
 
-use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
-use solidcore::primitive::api_primitives as primitives;
 
 use crate::{Error, Result};
 
@@ -247,6 +245,8 @@ fn call_on<T: dump::Answer>(
     };
     start_clean(&mut k);
     k.cancel = stop.clone();
+    // "Certify geometry" as this thread's work names it (`crate::certifying`)
+    k.certify_geometry = solidcore_ops::session::certifies();
     // A profiler span per call: where the kernel's time goes.
     let _span = solidcraft_profile::span("solidcore", call);
     let in_flight = dump::in_flight(call);
@@ -356,60 +356,32 @@ pub(crate) fn with_own_body<T: dump::Answer>(
     call_on(call, &[("brep", body)], stop, |k| f(k, &mut body.kernel()))
 }
 
-/// An axis-aligned box from its lower corner (`SmApiCreateBox`, as `smlib_make_box` checks it:
-/// every edge length positive).
+/// An axis-aligned box from its lower corner, every edge length positive
+/// ([`solidcore_ops::make_box`]).
 pub(crate) fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
-    if !origin.iter().chain(&size).all(|x| x.is_finite()) || !size.iter().all(|&s| s > 0.0) {
-        return Err(Error::Argument);
-    }
-    let [x, y, z] = size;
-    run("create_box", |k| primitives::create_box(k, Vec3::new(origin[0], origin[1], origin[2]), x, y, z)).map(Body::from_kernel)
+    call::ops("create_box", || solidcore_ops::make_box(origin, size))
 }
 
-fn point(p: [f64; 3]) -> Result<Vec3> {
-    if !p.iter().all(|x| x.is_finite()) {
-        return Err(Error::Argument);
-    }
-    Ok(Vec3::new(p[0], p[1], p[2]))
-}
-
-/// A cylinder about +Z from its base centre (`SmApiCreateCylinder`, as `smlib_make_cylinder`
-/// checks it: radius and height positive).
+/// A cylinder about +Z from its base centre, radius and height positive
+/// ([`solidcore_ops::make_cylinder`]).
 pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Body> {
-    let o = point(origin)?;
-    if !(radius > 0.0 && height > 0.0 && radius.is_finite() && height.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_cylinder", |k| primitives::create_cylinder(k, o, radius, height)).map(Body::from_kernel)
+    call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
 }
 
-/// A sphere (`SmApiCreateSphere`; radius positive).
+/// A sphere, radius positive ([`solidcore_ops::make_sphere`]).
 pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
-    let o = point(center)?;
-    if !(radius > 0.0 && radius.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_sphere", |k| primitives::create_sphere(k, o, radius)).map(Body::from_kernel)
+    call::ops("create_sphere", || solidcore_ops::make_sphere(center, radius))
 }
 
-/// A cone or frustum about +Z (`SmApiCreateCone`; `smlib_make_cone`'s checks: base radius and
-/// height positive, top radius at least 0 and not the base radius).
+/// A cone or frustum about +Z: base radius and height positive, top radius at least 0 and not
+/// the base radius ([`solidcore_ops::make_cone`]).
 pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Body> {
-    let o = point(origin)?;
-    let ok = base_radius > 0.0 && top_radius >= 0.0 && height > 0.0 && top_radius != base_radius;
-    if !(ok && base_radius.is_finite() && top_radius.is_finite() && height.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_cone", |k| primitives::create_cone(k, o, base_radius, top_radius, height)).map(Body::from_kernel)
+    call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z (`SmApiCreateTorus`; major radius > minor radius > 0).
+/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
-    let o = point(center)?;
-    if !(minor_radius > 0.0 && minor_radius < major_radius && major_radius.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_torus", |k| primitives::create_torus(k, o, major_radius, minor_radius)).map(Body::from_kernel)
+    call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
 }
 
 /// The enclosed volume (`SmApiBrepComputeVolume`, [`Body::volume`]), its accuracy clamped as

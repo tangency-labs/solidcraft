@@ -62,6 +62,9 @@ pub struct ParamsDialog {
     /// Expressions applied and still computing off the window thread, by parameter name: their
     /// rows show them until the change is in.
     pub(crate) applying: std::collections::BTreeMap<String, String>,
+    /// OK was pressed while a deferred `parameters.change` is still computing: keep the dialog
+    /// open until it finishes so any refusal stays visible here, and close once it succeeds.
+    pub(crate) close_after_apply: bool,
     /// Comments being edited, by parameter name.
     pub comments: std::collections::BTreeMap<String, String>,
     /// A parameter being renamed: (old name, new name).
@@ -522,13 +525,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
-    // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
-    // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
-    // as closing the window the usual way never loses an edit.
+    // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
+    // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
+    // put back what was applied live (#15377); the close button keeps it, as closing the window
+    // the usual way never loses an edit.
     let (closed, action) = outcome;
-    let applied = live || !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) || apply_held(app, &mut d, &all);
+    let deferred_settled = d.close_after_apply && d.applying.is_empty() && app.computing_since().is_none() && app.deferred_queue.is_empty();
+    if deferred_settled {
+        d.close_after_apply = false;
+    }
+    let commit_action = if action == ui_kit::Action::None && deferred_settled && d.error.is_none() { ui_kit::Action::Ok } else { action };
+    let applied = commit_pending(app, &mut d, &all, live_choice, commit_action);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
-    let close = closed || cancelled || (action == ui_kit::Action::Ok && applied);
+    let close = closed || cancelled || (commit_action == ui_kit::Action::Ok && applied);
     // Each cell owns fresh Enter from raw events. The panel itself must not submit on
     // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
     // the filter, rename and comment fields still see Enter first to give up focus.
@@ -1220,18 +1229,36 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
 }
 
-/// Run a `parameters.change` as the timeline's commands run (#6777): a rebuild that takes a while
-/// computes off the window thread, which goes on drawing meanwhile, and its rows show the
-/// expressions being applied until the change is in.
-fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(), String> {
-    let applying: Vec<(String, String)> = match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
+fn change_entries(params: &Value) -> Vec<(String, String)> {
+    match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
         (Some(name), Some(expression)) => vec![(name.to_owned(), expression.to_owned())],
         _ => params
             .get("changes")
             .and_then(Value::as_object)
             .map(|changes| changes.iter().filter_map(|(name, e)| Some((name.clone(), e.as_str()?.to_owned()))).collect())
             .unwrap_or_default(),
-    };
+    }
+}
+
+/// Record the outcome of an off-thread `parameters.change` in the open dialog so a refusal keeps
+/// the dialog open with its error and restores the rejected drafts instead of closing silently.
+pub(crate) fn deferred_change_finished(app: &mut SolveApp, params: &Value, error: Option<&str>) {
+    let Some(d) = app.params.as_mut() else { return };
+    if let Some(error) = error {
+        d.error = Some(error.to_owned());
+        d.close_after_apply = false;
+        for (name, expr) in change_entries(params) {
+            d.editing.entry(name.clone()).or_insert(expr);
+            d.applying.remove(&name);
+        }
+    }
+}
+
+/// Run a `parameters.change` as the timeline's commands run (#6777): a rebuild that takes a while
+/// computes off the window thread, which goes on drawing meanwhile, and its rows show the
+/// expressions being applied until the change is in.
+fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(), String> {
+    let applying = change_entries(&params);
     app.run_heavy("parameters.change", params)?;
     if app.computing_since().is_some() || !app.deferred_queue.is_empty() {
         d.applying.extend(applying);
@@ -1311,6 +1338,12 @@ fn held_status(count: usize) -> Option<String> {
 /// and one undo takes them all back. A single edit goes as `name, expression`, which can also
 /// rename (`new = …`). False, with the error shown and the edits kept, when it is refused.
 fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
+    apply_pending_expressions(app, d, rows, false)
+}
+
+/// Apply pending expression edits from `d.editing`, optionally recording them in `d.applied` when
+/// committed in live mode so a subsequent Cancel still puts them back.
+fn apply_pending_expressions(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], record_live: bool) -> bool {
     let changes = held(d, rows);
     let params = match changes.iter().next() {
         None => return true,
@@ -1321,8 +1354,93 @@ fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
     if d.error.is_some() {
         return false;
     }
+    let listed = if record_live { self::rows(app) } else { Vec::new() };
     for name in changes.keys() {
         d.editing.remove(name);
+        if record_live
+            && let Some(r) = rows.iter().find(|r| r.name == *name)
+            && let Some(now) = listed.iter().find(|l| l.name == *name)
+        {
+            d.applied.entry(name.clone()).or_insert_with(|| (r.expression.clone(), String::new())).1 = now.expression.clone();
+        }
+    }
+    true
+}
+
+/// Commit any uncommitted edits when OK or Apply is pressed (#25551).
+///
+/// Pressing OK while an Expression, Comment, Name, or Add-row editor still has focus (for example
+/// via accessibility invoke, a single-frame click, or after a live refusal on the same frame) must
+/// apply the active edit before closing, or keep the dialog open with its error when refused.
+fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: bool, action: ui_kit::Action) -> bool {
+    if !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) {
+        return true;
+    }
+    if !apply_pending_expressions(app, d, rows, live) {
+        return false;
+    }
+    if action != ui_kit::Action::Ok {
+        return true;
+    }
+    if !d.applying.is_empty() {
+        d.close_after_apply = true;
+        return false;
+    }
+    let comments: Vec<(String, String)> =
+        rows.iter().filter_map(|r| d.comments.get(&r.name).filter(|c| **c != r.comment).map(|c| (r.name.clone(), c.clone()))).collect();
+    for (name, comment) in comments {
+        if let Err(error) = app.run("parameters.comment", json!({"name": name, "comment": comment})) {
+            d.error = Some(error);
+            return false;
+        }
+        d.comments.remove(&name);
+    }
+    if let Some((old, new)) = d.renaming.clone() {
+        let trimmed = new.trim();
+        let promoting = d.redesign.naming.as_ref().is_some_and(|(name, _, _)| name == &old);
+        if trimmed != old || promoting {
+            if let Err(error) = redesign::validate_name(app, &old, trimmed, promoting) {
+                d.error = Some(error);
+                return false;
+            }
+            if trimmed != old {
+                let mut steps = vec![("parameters.rename", json!({"name": old, "new_name": trimmed}))];
+                if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
+                    steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
+                }
+                if let Err(error) = run_as_one(app, &steps) {
+                    d.error = Some(error);
+                    return false;
+                }
+                redesign::renamed(app, d, &old, trimmed);
+            }
+        }
+        d.renaming = None;
+    }
+    if d.adding && (!d.new_name.trim().is_empty() || !d.new_expr.trim().is_empty() || !d.new_comment.trim().is_empty()) {
+        if d.new_name.trim().is_empty() || d.new_expr.trim().is_empty() {
+            refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
+            return false;
+        }
+        let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
+        if let Err(error) = new_check(app, d, unit) {
+            refuse_add(app, d, error);
+            return false;
+        }
+        let params = json!({"name": d.new_name.trim(), "expression": d.new_expr, "unit": unit, "comment": d.new_comment});
+        match app.run("parameters.add", params) {
+            Ok(_) => {
+                d.new_name.clear();
+                d.new_comment.clear();
+                d.new_expr.clear();
+                d.error = None;
+                d.new_refused = None;
+            }
+            Err(error) => {
+                refuse_add(app, d, error);
+                return false;
+            }
+        }
     }
     true
 }
@@ -1429,6 +1547,11 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     let mut left = false;
     let mut discard = false;
     let mut comment_rect = egui::Rect::NOTHING;
+    let mut unit_picker = None;
+    let pick_unit = |ui: &mut egui::Ui, selected: &mut usize| {
+        let units: Vec<_> = UNITS.iter().map(|u| unit_label(u)).collect();
+        ui_kit::dropdown(ui, "pnew_unit", selected, &units)
+    };
     let reveal = d.focus_new;
     let order = redesign::column_order(d);
     let response = table.row(ui, "new", false, |row| {
@@ -1444,11 +1567,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                     left |= response.lost_focus();
                 }
                 UNIT => {
-                    let units: Vec<_> = UNITS.iter().map(|u| unit_label(u)).collect();
-                    let response = ui_kit::dropdown(ui, "pnew_unit", &mut d.new_unit, &units);
-                    row_ids.push(response.id);
-                    left |= response.lost_focus();
-                    crate::scenario::publish_handle("param:new:unit", response.rect.center());
+                    unit_picker = Some(pick_unit(ui, &mut d.new_unit));
                 }
                 EXPRESSION | VALUE => {
                     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
@@ -1485,14 +1604,20 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
             });
         }
     });
-    crate::scenario::publish_rect("dialog:table:user:new", response.rect);
+    // The narrow table has no Unit column. Keep the same picker just below the draft.
+    let unit_picker = unit_picker.unwrap_or_else(|| ui_kit::row(ui, "Unit", |ui| pick_unit(ui, &mut d.new_unit)));
+    row_ids.push(unit_picker.id);
+    left |= unit_picker.lost_focus();
+    crate::scenario::publish_handle("param:new:unit", unit_picker.rect.center());
+    let draft_rect = response.rect.union(unit_picker.rect);
+    crate::scenario::publish_rect("dialog:table:user:new", draft_rect);
     for label in ["", "Name", "Unit", "Expression", "Value", "Comment", "Actions"] {
         if let Some(rect) = crate::scenario::rect_of(&format!("dialog:table:parameters:new:cell:{label}")) {
             crate::scenario::publish_rect(&format!("dialog:table:user:new:cell:{label}"), rect);
         }
     }
     if reveal {
-        table.reveal_row(response.rect);
+        table.reveal_row(draft_rect);
     }
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     let blank = d.new_expr.trim().is_empty();
@@ -1500,7 +1625,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     let valid = !d.new_name.trim().is_empty() && live.is_ok();
     crate::scenario::publish_count("param:new:valid", f64::from(valid));
     let clicked = ui.input(|i| i.pointer.any_click().then(|| i.pointer.interact_pos()).flatten());
-    let inside_row = |p| response.rect.contains(p) || comment_rect.contains(p);
+    let inside_row = |p| draft_rect.contains(p) || comment_rect.contains(p);
     let clicked_outside = !menu_was_open && clicked.is_some_and(|p| !inside_row(p));
     // Losing a cell's focus is not leaving the draft: a click or Tab into another cell
     // must keep its values and geometry (#4461). The unit menu and comment overlay belong to the draft too.
@@ -2611,6 +2736,144 @@ mod tests {
         assert!(d.error.is_some());
         assert_eq!(d.editing.len(), 2, "the held edits are kept to correct");
         assert_eq!(expression(&h, "w"), "10 mm", "all or nothing");
+    }
+
+    /// Invoke the dialog's OK button through AccessKit while keeping keyboard focus inside the
+    /// active cell editor (matching #25551).
+    fn invoke_ok_a11y(h: &mut crate::scenario::Harness) {
+        let tree = h.output.accesskit_update.as_ref().expect("accessibility tree");
+        let ok_id = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("OK"))
+            .map(|(id, _)| *id)
+            .expect("OK button in accessibility tree");
+        h.app.synthetic.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: ok_id,
+            data: None,
+        }));
+        h.frame();
+    }
+
+    /// #25551: pressing OK in live mode while an Expression, Comment, or Name editor still has
+    /// focus commits the typed value before closing, or keeps the dialog open with its error when
+    /// the typed value is invalid.
+    #[test]
+    fn ok_commits_uncommitted_focused_edits_or_stays_open_with_error() {
+        // 1. Valid uncommitted Expression edit committed when OK is invoked without blurring.
+        let mut h = live_dialog();
+        escape_type(&mut h, "param:w", "30 mm");
+        assert_eq!(expression(&h, "w"), "10 mm", "still uncommitted while focused");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "valid uncommitted edit commits and closes");
+        assert_eq!(expression(&h, "w"), "30 mm", "typed value was applied, not discarded");
+
+        // 2. Invalid uncommitted Expression edit keeps the dialog open with its error (both a11y
+        // invoke and mouse click), and correcting it then pressing OK commits and closes.
+        reopen(&mut h);
+        escape_type(&mut h, "param:w", "nonexistent * 2");
+        invoke_ok_a11y(&mut h);
+        let d = h.app.params.as_ref().expect("invalid focused edit must keep dialog open");
+        assert!(d.error.is_some(), "error banner shown for invalid focused edit");
+        assert_eq!(expression(&h, "w"), "30 mm", "document unchanged on refusal");
+
+        // Mouse click on OK while the invalid edit is active also keeps the dialog open.
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        let d = h.app.params.as_ref().expect("mouse OK on invalid edit must keep dialog open");
+        assert!(d.error.is_some());
+        assert_eq!(expression(&h, "w"), "30 mm");
+
+        // Correcting the Expression and invoking OK commits it and closes.
+        escape_type(&mut h, "param:w", "35 mm");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "corrected edit commits and closes");
+        assert_eq!(expression(&h, "w"), "35 mm");
+
+        // 3. Uncommitted Comment edit committed when OK is invoked without blurring.
+        reopen(&mut h);
+        h.run(&json!([
+            {"click":{"handle":"param:comment:w"}}, {"key":"A","cmd":true}, {"text":"main width"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none());
+        assert_eq!(h.app.session.doc.param("w").unwrap().comment, "main width");
+
+        // 4. Uncommitted Name edit committed on OK, or refused on empty / duplicate name.
+        reopen(&mut h);
+        h.frames(30);
+        h.run(&json!([
+            {"click":{"handle":"param:name:w"},"double":true}, {"key":"A","cmd":true}, {"key":"Backspace"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.error.is_some()), "empty rename keeps dialog open with error");
+        assert!(h.app.session.doc.param("w").is_some(), "original parameter kept when rename is empty");
+        h.run(&json!([
+            {"key":"A","cmd":true}, {"text":"h"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.error.is_some()), "duplicate rename keeps dialog open with error");
+        h.run(&json!([
+            {"key":"A","cmd":true}, {"text":"width_ok"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "valid rename commits and closes");
+        assert!(h.app.session.doc.param("width_ok").is_some() && h.app.session.doc.param("w").is_none());
+
+        // Nonempty unchanged Name edit is a valid no-op on OK.
+        reopen(&mut h);
+        h.frames(30);
+        h.run(&json!([{"click":{"handle":"param:name:width_ok"},"double":true}])).unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "unchanged rename closes cleanly");
+        assert!(h.app.session.doc.param("width_ok").is_some());
+
+        // 5. Deferred off-thread expression edits on OK wait until settled: a refusal keeps the
+        // dialog open with its error and restores the draft, while a valid edit closes on finish.
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        reopen(&mut h);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        escape_type(&mut h, "param:width_ok", "missing_var * 2");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_some(), "dialog stays open while deferred change is computing");
+        assert!(h.app.computing_since().is_some(), "deferred change is in flight");
+        drop(release);
+        for _ in 0..80 {
+            h.frame();
+            if h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame();
+        let d = h.app.params.as_ref().expect("deferred refusal must keep dialog open");
+        assert!(d.error.is_some(), "deferred refusal surfaces in dialog banner");
+        assert_eq!(d.editing.get("width_ok").map(String::as_str), Some("missing_var * 2"), "refused draft kept for editing");
+        assert_eq!(expression(&h, "width_ok"), "35 mm", "document unchanged on deferred refusal");
+
+        // Correcting to a valid deferred edit closes once the off-thread rebuild completes.
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        escape_type(&mut h, "param:width_ok", "42 mm");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_some(), "dialog waits for valid deferred change to finish");
+        drop(release);
+        for _ in 0..80 {
+            h.frame();
+            if h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame();
+        assert!(h.app.params.is_none(), "dialog closes once valid deferred change completes");
+        assert_eq!(expression(&h, "width_ok"), "42 mm");
     }
 
     #[test]
