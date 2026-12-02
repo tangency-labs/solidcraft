@@ -220,8 +220,8 @@ fn a_scale_reads_and_writes_as_paper_to_model() {
 fn the_presets_are_iso_5455s_with_steps_between_2_1_and_1_10() {
     let texts: Vec<String> = PRESETS.iter().map(ToString::to_string).collect();
     let expected = [
-        "50:1", "20:1", "10:1", "5:1", "2:1", "1.5:1", "1:1", "1:2", "1:3", "1:4", "1:5", "1:6", "1:8", "1:10", "1:20", "1:50", "1:100", "1:200", "1:500",
-        "1:1000", "1:2000", "1:5000", "1:10000",
+        "50:1", "20:1", "10:1", "5:1", "2:1", "1.5:1", "1:1", "1:2", "1:3", "1:4", "1:5", "1:6", "1:8", "1:10", "1:20", "1:50", "1:100", "1:200",
+        "1:500", "1:1000", "1:2000", "1:5000", "1:10000",
     ];
     assert_eq!(texts, expected);
     // A view that fits at 1.5:1 but not 2:1 takes 1.5:1, no longer 1:1; one that just misses 1:5 takes 1:6.

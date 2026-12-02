@@ -62,7 +62,6 @@ use solidcraft_doc::drawing_view::{
     Exploded, JointPose, Looking, MAX_POSE_JOINTS, OccurrencePaths, Pose, StudyStep, TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides,
 };
 use solidcraft_doc::ids;
-use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Sheet};
@@ -71,6 +70,7 @@ use solidcraft_geom::hlr::Visibility;
 use solidcraft_geom::paper::{MAX_COORDINATE_MM, MAX_SIDE_MM, Picture};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
+use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_io::paper::MAX_PICTURE_DPI;
 use solidcraft_render::VisualStyle;
 
@@ -130,6 +130,12 @@ const MAX_STANDARD_GAP_MM: f64 = 1000.0;
 /// How much wider the gaps between the standard views are than their gaps to the border and the title
 /// block: two views' dimensions meet between them, one view's beside an edge.
 const BETWEEN_PER_EDGE: f64 = 2.0;
+/// The most of the sheet's width the main view takes when the standard views pick their own scale; chosen by eye
+/// from pictures of every sheet size.
+const MAX_VIEW_SHARE: f64 = 1.0 / 3.0;
+/// How far the standard views shrink, at most, for a row of room to dimension them: down to this share of the scale
+/// at which they fit packed together, never below. Chosen by eye from pictures of every sheet size.
+const ALLOWED_SHRINK: f64 = 2.0 / 3.0;
 
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
 /// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
@@ -329,7 +335,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
             "scale?: \"paper:model\" for all of them (default: the largest preset scale at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
-            "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room two rows of dimensions take, else one row's, else 20 mm between the views and none to the border, as before views kept that room); views keep twice it between them, and spare room is shared out evenly; ",
+            "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room one row of dimensions takes, at the largest preset at which the main view is at most a third of the sheet's width, down to two thirds of the scale at which they fit 20 mm apart; else 20 mm apart, centred, with no room round them); views keep twice it between them, and spare room is shared out evenly; ",
             "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
             "no model is evaluated.",
         )),
@@ -1589,7 +1595,7 @@ pub(super) fn first_standard_views(s: &mut Session, drawing: &Drawing) -> Result
 }
 
 fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> Result<(Drawing, StandardResult)> {
-    let floor = request.gap_mm.unwrap_or(BAND_MM);
+    let floor = request.gap_mm.unwrap_or(ROW_MM);
     if !(floor.is_finite() && (0.0..=MAX_STANDARD_GAP_MM).contains(&floor)) {
         return Err(bad(STANDARD, format!("gap_mm is 0 to {MAX_STANDARD_GAP_MM} mm")));
     }
@@ -1664,7 +1670,9 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         size[i] = boundary.size();
         off[i] = boundary.center() - centre;
     }
-    let room = Room::on(crate::drawing_view::sheet(&staged, sheet, STANDARD)?, STANDARD)?;
+    let paper = crate::drawing_view::sheet(&staged, sheet, STANDARD)?;
+    let room = Room::on(paper, STANDARD)?;
+    let width = paper.sheet.size_mm().map_err(|e| bad(STANDARD, e.to_string()))?.x;
     let (side_left, side_below) = (matches!(right_side, ProjectedSide::Left), matches!(top_side, ProjectedSide::Below));
     let grid = |factor: f64| Grid { size: size.map(|s| s * factor), side_left, side_below };
     // Each view's centre for its boundary's middle: the boundary's middle is `off` from the centre.
@@ -1685,33 +1693,34 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             (scale.0, stage(views(scale.0, centres(factor, middles)))?, false)
         }
         None => {
-            // Room for two rows of dimensions where a preset keeps it. A sheet with none (A5 under the default title
-            // block) still gets its views: with room for one row, else where they went before they kept any,
-            // DEFAULT_GAP_MM apart and up to the border. That last is spread in a room grown by half the gap,
-            // kept half the gap from its edges. A caller's own gap_mm is kept or refused.
-            let before = DEFAULT_GAP_MM / BETWEEN_PER_EDGE;
-            let ladder = [(room, floor), (room, ROW_MM), (room.inset(-before), before)];
-            let mut found = None;
-            'floors: for &(on, edge) in &ladder[..if request.gap_mm.is_some() { 1 } else { ladder.len() }] {
-                for scale in PRESETS.iter().copied() {
-                    let factor = scale.factor();
-                    let Some((middles, _)) = spread(&grid(factor), on, edge) else { continue };
-                    // A place past the record's limits at a large scale isn't one that fits.
-                    let Ok(staged) = stage(views(scale, centres(factor, middles))) else { continue };
-                    if holds(&staged)? {
-                        found = Some((scale, staged));
-                        break 'floors;
+            // The views at `scale` with their boundaries' middles at `middles`, staged, when they stay in the room. A
+            // place past the record's limits at a large scale isn't one that fits.
+            let place = |scale: Scale, middles: [Vec2; 4]| -> Result<Option<Drawing>> {
+                let Ok(staged) = stage(views(scale, centres(scale.factor(), middles))) else { return Ok(None) };
+                Ok(holds(&staged)?.then_some(staged))
+            };
+            let found = match request.gap_mm {
+                // A caller's own gap_mm is kept or refused, with no cap.
+                Some(_) => {
+                    let mut found = None;
+                    for scale in PRESETS.iter().copied() {
+                        let Some((middles, _)) = spread(&grid(scale.factor()), room, floor) else { continue };
+                        if let Some(staged) = place(scale, middles)? {
+                            found = Some((scale, staged));
+                            break;
+                        }
                     }
+                    found
                 }
-            }
+                None => self_scaled(grid, room, width, place)?,
+            };
             let (scale, staged) = found.ok_or_else(|| {
                 let presets = format!("from {} to {}", PRESETS.first().map(Scale::to_string).unwrap_or_default(), PRESETS.last().map(Scale::to_string).unwrap_or_default());
-                bad(
-                    STANDARD,
-                    format!(
-                        "the views fit the sheet's drawing area, {floor} mm from its border and title block and twice that apart, at no preset scale {presets}: give a scale, a smaller gap_mm or a larger sheet"
-                    ),
-                )
+                let kept = match request.gap_mm {
+                    Some(gap) => format!("{gap} mm from its border and title block and twice that apart"),
+                    None => format!("even {DEFAULT_GAP_MM} mm apart with no room round them"),
+                };
+                bad(STANDARD, format!("the views fit the sheet's drawing area, {kept}, at no preset scale {presets}: give a scale, a smaller gap_mm or a larger sheet"))
             })?;
             (scale, staged, true)
         }
@@ -1854,6 +1863,63 @@ fn spread(grid: &Grid, room: Room, floor: f64) -> Option<([Vec2; 4], f64)> {
     }
     let (gx, gy) = gaps_for(grid, room, fits)?;
     Some((grid.middles(room.space.min, gx, gy), fits))
+}
+
+/// The scale the standard views pick for themselves, and what `place` makes of the views at it (it stages them:
+/// `None` when they leave the room or the record's limits). Only the presets at which the main view takes at most
+/// [`MAX_VIEW_SHARE`] of the sheet's `width` are tried. The largest of them at which the views fit packed
+/// [`DEFAULT_GAP_MM`] apart ([`packed`], where they went before they kept any room) sets how small they may go: a
+/// row of dimensions' room ([`ROW_MM`]) round them is kept at the largest preset that holds it, down to
+/// [`ALLOWED_SHRINK`] of that scale; below it they go packed. `None` when they fit nowhere. `grid` gives the views
+/// at a scale factor.
+fn self_scaled<T>(
+    grid: impl Fn(f64) -> Grid,
+    room: Room,
+    width: f64,
+    mut place: impl FnMut(Scale, [Vec2; 4]) -> Result<Option<T>>,
+) -> Result<Option<(Scale, T)>> {
+    let capped = || PRESETS.iter().copied().filter(|scale| grid(scale.factor()).size[0].x <= MAX_VIEW_SHARE * width);
+    let mut tight = None;
+    for scale in capped() {
+        let Some(middles) = packed(&grid(scale.factor()), room, DEFAULT_GAP_MM) else { continue };
+        if let Some(placed) = place(scale, middles)? {
+            tight = Some((scale, placed));
+            break;
+        }
+    }
+    let least = tight.as_ref().map_or(0.0, |(scale, _)| ALLOWED_SHRINK * scale.factor());
+    for scale in capped().take_while(|scale| scale.factor() + EPS >= least) {
+        let Some((middles, _)) = spread(&grid(scale.factor()), room, ROW_MM) else { continue };
+        if let Some(placed) = place(scale, middles)? {
+            return Ok(Some((scale, placed)));
+        }
+    }
+    Ok(tight)
+}
+
+/// The views `between` apart and centred, with no room round them: in the room above or below the title block,
+/// else beside it, or in the whole room with no block; `None` when no such room holds them.
+fn packed(grid: &Grid, room: Room, between: f64) -> Option<[Vec2; 4]> {
+    let group = Vec2::new(grid.cols().iter().sum::<f64>() + between, grid.rows().iter().sum::<f64>() + between);
+    let space = room.space;
+    let rooms = match room.block {
+        None => [Some(space), None],
+        Some(block) => {
+            let (low, left) = (block.center().y < space.center().y, block.center().x < space.center().x);
+            let off_y = if low {
+                Aabb2 { min: Vec2::new(space.min.x, block.max.y), max: space.max }
+            } else {
+                Aabb2 { min: space.min, max: Vec2::new(space.max.x, block.min.y) }
+            };
+            let off_x = if left {
+                Aabb2 { min: Vec2::new(block.max.x, space.min.y), max: space.max }
+            } else {
+                Aabb2 { min: space.min, max: Vec2::new(block.min.x, space.max.y) }
+            };
+            [Some(off_y), Some(off_x)]
+        }
+    };
+    rooms.into_iter().flatten().find(|r| r.size().x >= group.x && r.size().y >= group.y).map(|r| grid.centred(r, between))
 }
 
 fn flat(s: &mut Session, p: &Value) -> Result<Value> {
