@@ -56,8 +56,10 @@ thread_local! {
 const LINE3D: &str = "sketch.line3d";
 
 /// The least cosine between a sketch plane's normal and an axis for the plane to count as
-/// square to that axis: within a millionth of a radian.
-const ALONG: f64 = 1.0 - 1e-12;
+/// square to that axis: a millionth of a radian, since cos t is about 1 - t*t/2. A plane that
+/// near to XY is drawn on as XY, which leaves the sketch plane by up to a micrometre per metre from
+/// the last point.
+const ALONG: f64 = 1.0 - 0.5e-12;
 
 /// A plane the 3D Line tool draws in: parallel to two of the X, Y and Z axes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
