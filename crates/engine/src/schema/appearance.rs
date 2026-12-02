@@ -37,8 +37,10 @@ pub struct AppearanceAssignParams {
     #[serde(default)]
     pub components: Option<StringList>,
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
-    /// `appearance.library`). With `color` too, that colour under this name. A recipe that
-    /// needs refraction (the glass ones) is refused.
+    /// `appearance.library`). In the app, also a look's name or entry ID in the local library
+    /// the Appearance panel keeps; a name several of its looks share is refused. With `color`
+    /// too, that colour under this name. A recipe that needs refraction (the glass ones) is
+    /// refused.
     #[serde(default)]
     pub appearance: Option<String>,
     /// The colour, `"#rrggbb"` or `[r, g, b]` (0–255); with `appearance`, it replaces the

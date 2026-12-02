@@ -14,11 +14,22 @@ use solidcraft_engine::panels::commands::LayoutCatalogue;
 use solidcraft_engine::schema::ParamCheck;
 use solidcraft_mcp_server::ProgressReporter;
 
-use super::{Backend, Headless, step_command};
+use super::{Backend, DesignState, Headless, step_command};
 
 /// How long the app may take to answer `mcp.options`: the window answers it within a frame, so a
 /// longer wait means the app is busy and the server asks again on a later call.
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the app may take to answer `document.revision` when observing design changes.
+const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default `assistant.wait` duration when `timeout_ms` is omitted.
+const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
+/// Maximum `assistant.wait` duration accepted by the app.
+const MAX_ASSISTANT_WAIT_MS: u64 = 120_000;
+/// Extra socket read margin above `assistant.wait`'s `timeout_ms` so the app's timeout reply
+/// arrives before the TCP client gives up.
+const ASSISTANT_WAIT_MARGIN_MS: u64 = 5_000;
 
 /// How long to wait for a request still running (tests shorten them).
 #[cfg(test)]
@@ -63,6 +74,11 @@ impl Remote {
         let mut r = Self::new(addr, token);
         r.conn.connect()?;
         Ok(r)
+    }
+
+    /// The port this bridge calls.
+    pub(crate) fn port(&self) -> u16 {
+        self.conn.port()
     }
 
     /// A bridge to the app at `addr` that connects when a call needs it: an MCP server started
@@ -129,17 +145,27 @@ impl Remote {
     /// reply at kept.
     fn call_once(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, String> {
         self.echoed = None;
+        let read_timeout = (method == "assistant.wait").then(|| {
+            let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
+            Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
+        });
         let request = Request {
             method: method.to_string(),
             what: control_pending::describe(method, &params),
             effect: control_pending::effect(method, &params),
-            // A lost close/new reply must not close another tab or open a second one.
+            // A lost close/new reply must not close another tab or open a second one; a lost
+            // `assistant.send` reply must not send the same prompt to the Assistant twice, a lost
+            // `assistant.stop` reply must not cancel a later turn, and a lost `assistant.reset`
+            // reply must not wipe a later conversation.
             once: method == "engine.batch"
                 || method == "app.quit"
+                || method == "assistant.send"
+                || method == "assistant.stop"
+                || method == "assistant.reset"
                 || (method == "ui.documents" && params.get("action").and_then(Value::as_str).is_some()),
             params: Self::scoped(params),
         };
-        let reply = self.conn.exchange(request, retry_busy)?;
+        let reply = self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?;
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
@@ -331,6 +357,10 @@ impl Backend for Remote {
     fn set_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
         self.conn.set_cancel_flag(cancel);
     }
+    fn design_state(&mut self) -> Option<DesignState> {
+        let reply = self.conn.quick("document.revision", Self::scoped(json!({})), REVISION_TIMEOUT).ok()?;
+        DesignState::from_revision_reply(&reply)
+    }
     fn app_options(&mut self) -> Result<Option<Value>, String> {
         // This runs on the serve loop before a tool call, so it never waits: not behind a request
         // still running (ask again on a later call), and one try with no retry, because a retry
@@ -420,12 +450,31 @@ impl Auto {
             if self.render_gpu {
                 solidcraft_engine::note!("solidcraft mcp: --render-gpu is ignored while bridged to the running app");
             }
-            let level = self.param_check();
-            let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
-            remote.set_progress(self.progress.clone());
-            remote.set_cancel_flag(self.cancel_flag.clone());
-            self.remote = Some(remote);
+            self.bridge(port);
             self.headless = None;
+        }
+    }
+
+    /// Bridge to the app at `port`, with this server's token, progress and cancel flag.
+    fn bridge(&mut self, port: u16) {
+        let level = self.param_check();
+        let mut remote = Remote::new(&format!("127.0.0.1:{port}"), self.token.as_deref()).with_param_check(level);
+        remote.set_progress(self.progress.clone());
+        remote.set_cancel_flag(self.cancel_flag.clone());
+        self.remote = Some(remote);
+    }
+
+    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
+    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    fn follow_app(&mut self) -> bool {
+        let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
+        match (self.discover)() {
+            Some(port) if port != old => {
+                solidcraft_engine::note!("solidcraft mcp: the SolidCraft app moved from port {old} to {port}; bridged there");
+                self.bridge(port);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -456,7 +505,17 @@ impl Backend for Auto {
             self.look_for_app();
         }
         match (&mut self.remote, &mut self.headless) {
-            (Some(r), _) => r.call(method, params),
+            (Some(r), _) => {
+                // A refused connection sent nothing, so the call can go to the app's new port.
+                let out = r.call(method, params.clone());
+                match out {
+                    Err(e) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => match &mut self.remote {
+                        Some(r) => r.call(method, params),
+                        None => Err(e),
+                    },
+                    out => out,
+                }
+            }
             (None, Some(h)) => {
                 let before_token = h.session.design_token();
                 let out = h.call(method, params);
@@ -519,6 +578,13 @@ impl Backend for Auto {
         self.cancel_flag = cancel.clone();
         if let Some(r) = &mut self.remote {
             r.set_cancel_flag(cancel);
+        }
+    }
+    fn design_state(&mut self) -> Option<DesignState> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.design_state(),
+            (None, Some(h)) => h.design_state(),
+            (None, None) => None,
         }
     }
     fn notice(&self) -> Option<String> {

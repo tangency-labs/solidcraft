@@ -1,6 +1,7 @@
-//! `cargo xtask app-geometry [--print] [--base REF]`: apps compute no geometry (`solidcore/docs/layers.md` §4,
-//! RFC 0003 row 0.1). Vector maths on coordinates, solves and mesh queries belong in the kernel
-//! (solidcore); the crates here hold state and call it. The check keeps a ledger of the functions
+//! `cargo xtask app-geometry [--print] [--base REF]`: apps compute nothing on a body's curves or
+//! surfaces (`solidcore/docs/layers.md` §4, RFC 0003 row 0.1). Vector maths on a body's
+//! coordinates, solves and mesh queries belong in the kernel (solidcore); the crates here hold
+//! state and call it. A feature's maths on plain values is its feature crate's, outside [`CRATES`]. The check keeps a ledger of the functions
 //! that still compute geometry, [`LIST`], and the ledger only shrinks: a refactor PR deletes its
 //! lines and no PR adds one.
 //!

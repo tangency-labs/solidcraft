@@ -4,8 +4,10 @@
 //! And rounds on the top edges of a block whose corners a sphere trims, whose rails cross past
 //! the edges' ends (SolidCraft #18563), mitred where they cross (SolidCraft #22798). And rounds
 //! along a tab's two top edges, the outer one's tangent chain running on round a ring's top edge
-//! to meet the inner one at a corner (SolidCraft #21749).
+//! to meet the inner one at a corner (SolidCraft #21749). And rounds of one radius either side of
+//! a notch in a chamfered edge, on one cylinder, built in turns (SolidCraft #24996).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+use solidcore::math::det;
 
 mod common;
 /// #16735's leak checks on a result body read into the kernel: test code measuring geometry,
@@ -17,6 +19,7 @@ mod volume_leak;
 use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::query::api_queries::face_bounding_box;
 use solidcore::topology::proto_topology::p1::api_transform::{
     api_rotate, api_translate, TransformObject,
 };
@@ -176,7 +179,7 @@ fn chamfers_crossing_at_a_ring_corner_are_refused_and_apart_build() {
 /// tan 4 degrees: the slope of the creased wall's turned piece.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn crease_t() -> f64 {
-    4.0_f64.to_radians().tan()
+    det::tan(4.0_f64.to_radians())
 }
 
 /// The creased wall and arm of SolidCraft #16729: a block x -10..12, y 0..12, z 0..16 cut back
@@ -414,7 +417,7 @@ fn mitred_sphere_block_volume(r: f64, rounded: [bool; 4]) -> f64 {
     // the area under the circle y = sqrt(rho^2 - x^2) from 0 to x
     let f = |x: f64, rho: f64| {
         let x = x.clamp(-rho, rho);
-        0.5 * (x * (rho * rho - x * x).max(0.0).sqrt() + rho * rho * (x / rho).asin())
+        0.5 * (x * (rho * rho - x * x).max(0.0).sqrt() + rho * rho * det::asin(x / rho))
     };
     // the area of [xl, xh] x [yl, yh] inside the disc of radius rho
     let area = |rho: f64, [xl, xh, yl, yh]: [f64; 4]| {
@@ -453,7 +456,9 @@ fn mitred_sphere_block_volume(r: f64, rounded: [bool; 4]) -> f64 {
         sum
     };
     let section = |z: f64, g: f64| {
-        let rho = (35.75_f64.powi(2) - (z - 12.5).powi(2)).max(0.0).sqrt();
+        let rho = (det::powi(35.75_f64, 2) - det::powi(z - 12.5, 2))
+            .max(0.0)
+            .sqrt();
         let [px, mx, py, my] = rounded.map(|on| if on { g } else { 0.0 });
         area(rho, [-30.0 + mx, 30.0 - px, -20.0 + my, 20.0 - py])
     };
@@ -468,7 +473,7 @@ fn mitred_sphere_block_volume(r: f64, rounded: [bool; 4]) -> f64 {
     };
     let below = simpson(&|z| section(z, 0.0), 0.0, 25.0 - r);
     let across = simpson(
-        &|t: f64| section(25.0 - r + r * t.sin(), r - r * t.cos()) * r * t.cos(),
+        &|t: f64| section(25.0 - r + r * det::sin(t), r - r * det::cos(t)) * r * det::cos(t),
         0.0,
         core::f64::consts::FRAC_PI_2,
     );
@@ -496,7 +501,7 @@ fn mitred_sphere_block_volume(r: f64, rounded: [bool; 4]) -> f64 {
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn rounds_whose_rails_cross_past_their_edges_ends_on_a_sphere_are_mitred() {
-    let rho2 = 35.75_f64.powi(2) - 12.5_f64.powi(2);
+    let rho2 = det::powi(35.75_f64, 2) - det::powi(12.5_f64, 2);
     let fit = 25.0 - (625.0 - (1300.0 - rho2) / 2.0).sqrt();
     assert!((fit - 1.850).abs() < 1e-3, "{fit}");
     let all = [true; 4];
@@ -506,7 +511,7 @@ fn rounds_whose_rails_cross_past_their_edges_ends_on_a_sphere_are_mitred() {
     for s in [1.0, 40.0] {
         let (part, top) = sphere_trimmed_block(s);
         assert_eq!(part.counts().unwrap(), [10, 26, 18], "part at scale {s}");
-        let s3 = s.powi(3);
+        let s3 = det::powi(s, 3);
         // top: +x, -x, -y, +y
         let neighbours = [top[0], top[3]];
         let cases: [(&[usize], [bool; 4], [usize; 3]); 4] = [
@@ -548,13 +553,14 @@ fn rounds_whose_rails_cross_past_their_edges_ends_on_a_sphere_are_mitred() {
                 if r > fit && s == 1.0 && rounded[0] && rounded[2] {
                     let m = |t: f64| {
                         [
-                            30.0 - r + r * t.sin(),
-                            20.0 - r + r * t.sin(),
-                            25.0 - r + r * t.cos(),
+                            30.0 - r + r * det::sin(t),
+                            20.0 - r + r * det::sin(t),
+                            25.0 - r + r * det::cos(t),
                         ]
                     };
                     let outside = |p: [f64; 3]| {
-                        p[0] * p[0] + p[1] * p[1] + (p[2] - 12.5).powi(2) > 35.75_f64.powi(2)
+                        p[0] * p[0] + p[1] * p[1] + det::powi(p[2] - 12.5, 2)
+                            > det::powi(35.75_f64, 2)
                     };
                     let (mut lo, mut hi) = (0.0, core::f64::consts::FRAC_PI_2);
                     assert!(!outside(m(lo)) && outside(m(hi)), "round {r}");
@@ -821,7 +827,7 @@ fn rounds_meeting_a_tangent_chain_at_a_tab_corner_build() {
     assert_eq!(part.counts().unwrap(), [8, 18, 12]);
     // 0.45.0's body before the round
     assert!((volume(&part) - 2897.31).abs() < 1e-4, "{}", volume(&part));
-    let y0 = (13.0_f64.powi(2) - 10.0_f64.powi(2)).sqrt();
+    let y0 = (det::powi(13.0_f64, 2) - det::powi(10.0_f64, 2)).sqrt();
     let a = 1.0 - std::f64::consts::FRAC_PI_4;
     for (r, want) in [(1.4, 2844.9272), (1.45, 2841.1111)] {
         let c = part.copy().unwrap();
@@ -854,7 +860,7 @@ fn rounds_meeting_a_tangent_chain_at_a_tab_corner_build() {
         let v = volume(&c);
         assert!((v - want).abs() < 1e-4, "round {r}: {v}, 0.45.0 {want}");
         let section = a * r * r;
-        let kept_turn = 2.0 * std::f64::consts::PI - (10.0_f64 / 13.0).acos();
+        let kept_turn = 2.0 * std::f64::consts::PI - det::acos(10.0_f64 / 13.0);
         let swept = section * (30.0 + 30.0 - y0) + section * kept_turn * (13.0 - r + r / (6.0 * a));
         assert!(v < volume(&part) - swept, "round {r}: {v}");
     }
@@ -910,5 +916,145 @@ fn rounds_overlapping_past_a_tab_corner_are_refused() {
         blend(&c, Blend::Round, &picked[4..], &[rim], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("rim alone at {centre:?}: {e:?}"));
         assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{centre:?}");
+    }
+}
+
+/// SolidCraft #24996: a 60 x 40 x 25 block, a notch `gap` wide, 2.4 deep and 12.5 tall in the
+/// middle of its top +Y edge, and the top loop chamfered 4 across the top and 2 down the sides.
+/// The chamfer's lower edges at y = 20, z = 23 run from the block's corners to the notch.
+fn chamfered_notch(gap: f64) -> Body {
+    let b = built(|k| {
+        let stock = create_box(k, Vec3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 25.0)?;
+        let notch = create_box(k, Vec3::new(-gap / 2.0, 17.6, 12.5), gap, 2.4, 12.5)?;
+        boolean_difference(k, stock, notch)
+    });
+    let mid = (30.0 + gap / 2.0) / 2.0;
+    let top: Vec<usize> = [
+        [0.0, -20.0, 25.0],
+        [30.0, 0.0, 25.0],
+        [-30.0, 0.0, 25.0],
+        [-mid, 20.0, 25.0],
+        [mid, 20.0, 25.0],
+        [0.0, 17.6, 25.0],
+        [-gap / 2.0, 18.8, 25.0],
+        [gap / 2.0, 18.8, 25.0],
+    ]
+    .iter()
+    .map(|&p| edge_at(&b, p))
+    .collect();
+    chamfer_sides_facing(&b, &top, 4.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    b
+}
+
+/// What an R`r` round takes off the lower edge of the chamfer of [`chamfered_notch`], `length`
+/// long, between the side y = 20 and the chamfer `(y - 20) + 2 (z - 23) = 0` (normals 63.43°
+/// apart, cos = 1/sqrt 5), where each end of the edge is cut by a face of the same 2 : 1 slope
+/// running square across it (the side chamfer at the notch, the end chamfer at the block's
+/// corner: `x` within `2 (z - 23)` of the end goes for `z > 23`).
+///
+/// Along the edge the round takes the section `r^2 (tan(phi / 2) - phi / 2)`, `phi = atan 2`,
+/// `tan(phi / 2) = (sqrt 5 - 1) / 2`. In the section (`u = y - 20`, `w = z - 23`) the ball's
+/// centre is at `(-r, -c)`, `c = r (sqrt 5 - 1) / 2`, and above `w = 0` the section lies between
+/// the circle and the chamfer, `-r + sqrt(r^2 - (w + c)^2) <= u <= -2 w`, up to the chamfer's
+/// contact at `w_2 = 2 r / sqrt 5 - c`. Each end face has already taken `2 w` of the edge's
+/// length at height `w`, so each end gives back `W = 2 int_0^w2 w (r - 2 w - sqrt(r^2 - (w +
+/// c)^2)) dw`, whose antiderivative is closed: `int (s - c) sqrt(r^2 - s^2) ds = -(r^2 -
+/// s^2)^(3/2) / 3 - c (s sqrt(r^2 - s^2) / 2 + r^2 asin(s / r) / 2)`, `s = w + c`. At R2:
+/// 0.257838519 mm² a millimetre, W = 0.0270733215 mm³.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn round_off_chamfer_lower_edge(r: f64, length: f64) -> f64 {
+    let s5 = 5.0_f64.sqrt();
+    let section = r * r * ((s5 - 1.0) / 2.0 - det::atan(2.0) / 2.0);
+    let c = r * (s5 - 1.0) / 2.0;
+    let w2 = 2.0 * r / s5 - c;
+    let f = |s: f64| {
+        let root = (r * r - s * s).sqrt();
+        -det::powi(root, 3) / 3.0 - c * (s * root / 2.0 + r * r * det::asin(s / r) / 2.0)
+    };
+    let ends = 2.0 * ((r * w2 * w2 / 2.0 - 2.0 * det::powi(w2, 3) / 3.0) - (f(c + w2) - f(c)));
+    section * length - 2.0 * ends
+}
+
+/// SolidCraft #24996: rounds of one radius on the chamfer's lower edge either side of a notch
+/// narrower than the run-on its blends' surfaces trace past their ends (half each edge's length)
+/// lie on one cylinder: each round's run-on overlaps the other round, and in one merge both cut
+/// the side chamfer at the notch along the same curve (a bare status 1001 before). Neither round
+/// reaches the other, so they are built in turns: each takes off its closed form, and both what
+/// the two take off apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
+    all_fixes();
+    // at R2 the section and each end's give-back, against the quadrature above
+    let one = round_off_chamfer_lower_edge(2.0, 1.0);
+    let section = round_off_chamfer_lower_edge(2.0, 2.0) - one;
+    assert!(
+        (section - 0.257_838_519_411_398_8).abs() < 1e-12,
+        "{section}"
+    );
+    assert!(
+        ((section - one) / 2.0 - 0.027_073_321_465_7).abs() < 1e-10,
+        "{one}"
+    );
+    for gap in [4.8, 8.0] {
+        let length = 30.0 - gap / 2.0;
+        let mid = (30.0 + gap / 2.0) / 2.0;
+        let part = chamfered_notch(gap);
+        let before = volume(&part);
+        let edges = [
+            edge_at(&part, [-mid, 20.0, 23.0]),
+            edge_at(&part, [mid, 20.0, 23.0]),
+        ];
+        for picked in [&edges[..1], &edges[..]] {
+            let c = part.copy().unwrap();
+            let made = blend(&c, Blend::Round, picked, &[2.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("gap {gap}, {} rounds: {e:?}", picked.len()));
+            // The rounds' faces: each within its band (between the side, 2 below the edge, and
+            // the chamfer's contact, 1.236 in and 0.553 up), together spanning each edge. A
+            // round made after the other may be split where the later one's run-on ends on it
+            // (one surface), as two separate fillets on main are; no face is made elsewhere.
+            let (kk, read) = kernel_copy(&c);
+            // the ball's centre (18, 23 - c), c = sqrt 5 - 1; the chamfer's normal (0, 1, 2) / sqrt 5
+            let s5 = 5.0_f64.sqrt();
+            let (low_z, eps) = (23.0 - (s5 - 1.0), 1e-6);
+            let (contact_y, contact_z) = (18.0 + 2.0 / s5, low_z + 4.0 / s5);
+            let mut spans: Vec<[f64; 2]> = Vec::new();
+            for &f in &made.made {
+                let face = read.face_list()[f];
+                let bb = face_bounding_box(&kk, &read, face, true).unwrap();
+                let (lo, hi) = (bb.min(), bb.max());
+                assert!(
+                    lo.y > contact_y - eps
+                        && hi.y < 20.0 + eps
+                        && lo.z > low_z - eps
+                        && hi.z < contact_z + eps,
+                    "gap {gap}: a made face off the rounds' bands: {lo:?} .. {hi:?}"
+                );
+                spans.push([lo.x, hi.x]);
+            }
+            let covered = |from: f64, to: f64| {
+                let mut x = from;
+                let mut sorted = spans.clone();
+                sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                for [a, b] in sorted {
+                    if a <= x + eps && b > x {
+                        x = b;
+                    }
+                }
+                x >= to - eps
+            };
+            assert!(covered(-30.0, -gap / 2.0), "gap {gap}: {spans:?}");
+            if picked.len() == 2 {
+                assert!(covered(gap / 2.0, 30.0), "gap {gap}: {spans:?}");
+            }
+            assert!(c.check(CheckLevel::All).unwrap().is_valid(), "gap {gap}");
+            let want = picked.len() as f64 * round_off_chamfer_lower_edge(2.0, length);
+            let took = before - volume(&c);
+            assert!(
+                (took - want).abs() < 1e-6,
+                "gap {gap}, {} rounds: took {took}, want {want}",
+                picked.len()
+            );
+        }
     }
 }
