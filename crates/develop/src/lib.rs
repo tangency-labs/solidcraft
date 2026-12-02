@@ -19,6 +19,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod blank;
+
+pub use blank::{BlankAxes, BlankBounds, blank_bounds};
+
 pub use solidcraft_kernel::api::record::develop::Anchor;
 pub use solidcraft_kernel::api::record::develop::Bead;
 pub use solidcraft_kernel::api::record::develop::BeadFace;
@@ -57,8 +61,6 @@ pub use solidcraft_kernel::api::record::develop::ZoneEnds;
 pub use solidcraft_kernel::develop::BeadAgainst;
 pub use solidcraft_kernel::develop::BeadRefusal;
 pub use solidcraft_kernel::develop::Bent;
-pub use solidcraft_kernel::develop::BlankAxes;
-pub use solidcraft_kernel::develop::BlankBounds;
 pub use solidcraft_kernel::develop::ContourRefusal;
 pub use solidcraft_kernel::develop::CornerTailParent;
 pub use solidcraft_kernel::develop::CornerTailRefusal;
@@ -70,7 +72,6 @@ pub use solidcraft_kernel::develop::MIN_BEAD_RADIUS;
 pub use solidcraft_kernel::develop::bead_against;
 pub use solidcraft_kernel::develop::bead_flank_angle;
 pub use solidcraft_kernel::develop::bead_footprint;
-pub use solidcraft_kernel::develop::blank_bounds;
 pub use solidcraft_kernel::develop::crossings;
 pub use solidcraft_kernel::develop::curve_through;
 pub use solidcraft_kernel::develop::cut_holes;

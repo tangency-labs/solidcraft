@@ -11,8 +11,8 @@ use solidcore_record::develop::{
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::develop::{
-    BeadAgainst, BeadRefusal, BlankAxes, BlankBounds, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded,
-    HoleBend, HoleRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal,
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded, HoleBend, HoleRefusal,
+    JointRefusal, PanelRefusal, Refusal, RuleRefusal,
 };
 
 use super::Solidcore;
@@ -267,16 +267,8 @@ impl Develop for Solidcore {
         ops::zone_middle(zone)
     }
 
-    fn blank_bounds(&self, regions: &[Region2], bends: &[[Vec2; 2]]) -> Option<BlankBounds> {
-        ops::blank_bounds(regions, bends).map(|b| BlankBounds {
-            length: b.length,
-            width: b.width,
-            angle_deg: b.angle_deg,
-            axes: match b.axes {
-                ops::BlankAxes::Bends => BlankAxes::Bends,
-                ops::BlankAxes::MinArea => BlankAxes::MinArea,
-            },
-        })
+    fn region_extent_along(&self, region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
+        ops::region_extent_along(region, direction, eps)
     }
 
     fn zones_cross(&self, a: &Zone, b: &Zone) -> bool {

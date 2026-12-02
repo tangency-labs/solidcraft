@@ -32,9 +32,6 @@ pub use solidcore::develop::{
     PanelRefusal, Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
 };
 
-/// How the flat blank's own axes were chosen, and its length, width and horizontal-alignment angle.
-pub use solidcore::develop::{BlankAxes, BlankBounds};
-
 /// Original contour construction indices returned by the kernel.
 pub use solidcore::develop::CornerTailParent;
 
@@ -377,14 +374,11 @@ pub fn zone_middle(zone: &Zone) -> Vec2 {
     record_vec2(k::zone_middle(&cv::zone(zone)))
 }
 
-/// The blank's own length, width and horizontal-alignment angle in the flat frame
-/// ([`solidcore::develop::blank_bounds`]).
+/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`
+/// ([`solidcore::prism::profile::Region2::extent_along`]).
 #[must_use]
-pub fn blank_bounds(regions: &[Region2], bends: &[[Vec2; 2]]) -> Option<BlankBounds> {
-    let regions: Vec<_> = regions.iter().map(region2).collect();
-    let bends: Vec<[solidcore::math::Vec2; 2]> =
-        bends.iter().map(|[a, b]| [vec2(*a), vec2(*b)]).collect();
-    k::blank_bounds(&regions, &bends)
+pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
+    region2(region).extent_along(vec2(direction), eps)
 }
 
 /// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
