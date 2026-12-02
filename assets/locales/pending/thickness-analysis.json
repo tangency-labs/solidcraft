@@ -3,6 +3,7 @@
     "cmd.inspect.thickness": "Thickness Analysis",
     "help.inspect.thickness": "Colors each solid body by how thick its material is behind each point, red where it is thinner than the minimum. Use it to find walls that a fillet, hole or pocket has made too thin to print, mold or machine.",
     "ui.details_thickest": "Thickest",
+    "ui.details_thickest_limit": "Limit thickest",
     "ui.details_thickness_caption": "Faces are colored by the thickness of material behind them.",
     "ui.details_thinnest": "Thinnest"
   },
@@ -14,6 +15,7 @@
     "cmd.inspect.thickness": "تحليل السماكة",
     "help.inspect.thickness": "يلوّن كل جسم صلب بحسب سماكة مادته خلف كل نقطة، بالأحمر حيث تكون أرق من الحد الأدنى. استخدمه للعثور على الجدران التي جعلها تدوير حافة أو ثقب أو تجويف أرق من أن تُطبع أو تُقولب أو تُشغَّل آليًا.",
     "ui.details_thickest": "الأسمك",
+    "ui.details_thickest_limit": "تحديد الأسمك",
     "ui.details_thickness_caption": "تُلوَّن الأوجه وفقًا لسماكة المادة خلفها.",
     "ui.details_thinnest": "الأرق"
   },
@@ -21,6 +23,7 @@
     "cmd.inspect.thickness": "Wandstärkenanalyse",
     "help.inspect.thickness": "Färbt jeden Volumenkörper danach, wie dick sein Material hinter jedem Punkt ist, rot, wo es dünner als das Minimum ist. Damit finden Sie Wände, die eine Verrundung, eine Bohrung oder eine Tasche zu dünn zum Drucken, Gießen oder Fräsen gemacht hat.",
     "ui.details_thickest": "Dickste",
+    "ui.details_thickest_limit": "Dickste begrenzen",
     "ui.details_thickness_caption": "Flächen werden nach der Dicke des Materials hinter ihnen eingefärbt.",
     "ui.details_thinnest": "Dünnste"
   },
@@ -28,6 +31,7 @@
     "cmd.inspect.thickness": "ניתוח עובי",
     "help.inspect.thickness": "צובע כל גוף מוצק לפי עובי החומר שמאחורי כל נקודה, באדום היכן שהוא דק מהמינימום. השתמשו בו כדי למצוא דפנות שעיגול, חור או כיס הפכו לדקות מכדי להדפיס, לצקת או לעבד בשבבים.",
     "ui.details_thickest": "העבה ביותר",
+    "ui.details_thickest_limit": "הגבלת העבה ביותר",
     "ui.details_thickness_caption": "הפאות נצבעות לפי עובי החומר שמאחוריהן.",
     "ui.details_thinnest": "הדק ביותר"
   },
@@ -35,6 +39,7 @@
     "cmd.inspect.thickness": "肉厚解析",
     "help.inspect.thickness": "各ソリッドボディを、各点の裏にある材料の厚さで色分けします。最小値より薄い所は赤です。フィレット、穴、ポケットのせいで、印刷・成形・切削には薄すぎる壁になった所を探すのに使います。",
     "ui.details_thickest": "最大肉厚",
+    "ui.details_thickest_limit": "最大肉厚を指定",
     "ui.details_thickness_caption": "面は、その裏にある材料の厚さに応じて色分けされます。",
     "ui.details_thinnest": "最小肉厚"
   },
@@ -42,6 +47,7 @@
     "cmd.inspect.thickness": "두께 분석",
     "help.inspect.thickness": "각 솔리드 바디를 각 점 뒤에 있는 재료의 두께에 따라 색칠하며, 최솟값보다 얇은 곳은 빨간색입니다. 필렛, 구멍 또는 포켓 때문에 출력, 성형 또는 가공하기에 너무 얇아진 벽을 찾을 때 사용하세요.",
     "ui.details_thickest": "최대 두께",
+    "ui.details_thickest_limit": "최대 두께 지정",
     "ui.details_thickness_caption": "각 면 뒤에 있는 재료의 두께에 따라 색상이 표시됩니다.",
     "ui.details_thinnest": "최소 두께"
   },
@@ -49,6 +55,7 @@
     "cmd.inspect.thickness": "Phân tích độ dày",
     "help.inspect.thickness": "Tô màu mỗi khối đặc theo độ dày của vật liệu phía sau mỗi điểm, màu đỏ ở nơi mỏng hơn mức tối thiểu. Dùng để tìm những thành mà một góc bo, lỗ hoặc hốc đã làm quá mỏng để in, đúc hoặc gia công.",
     "ui.details_thickest": "Dày nhất",
+    "ui.details_thickest_limit": "Giới hạn dày nhất",
     "ui.details_thickness_caption": "Các bề mặt được tô màu theo độ dày của vật liệu phía sau chúng.",
     "ui.details_thinnest": "Mỏng nhất"
   },
@@ -56,6 +63,7 @@
     "cmd.inspect.thickness": "壁厚分析",
     "help.inspect.thickness": "按每个点背后材料的厚度为每个实体着色，比最小值薄的地方显示为红色。用它查找因圆角、孔或凹槽而变得太薄、无法打印、模塑或加工的壁。",
     "ui.details_thickest": "最厚",
+    "ui.details_thickest_limit": "限制最厚",
     "ui.details_thickness_caption": "面按其背后材料的厚度着色。",
     "ui.details_thinnest": "最薄"
   }

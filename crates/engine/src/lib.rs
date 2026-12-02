@@ -1226,6 +1226,10 @@ pub struct Session {
     /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
     pub(crate) thickness: std::sync::Mutex<Vec<Arc<ThicknessMap>>>,
+    /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
+    /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
+    /// number or no limit.
+    pub(crate) thickness_limits: [Option<String>; 2],
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -1812,6 +1816,7 @@ impl Session {
             isocurves: Vec::new(),
             comb: None,
             thickness: std::sync::Mutex::new(Vec::new()),
+            thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -2897,6 +2902,8 @@ impl Session {
         }
         self.revision += 1;
         self.prune_occurrence_state();
+        // A Thickness analysis's limits given as expressions follow the parameters they name.
+        self.follow_thickness_limits();
         // Looked at only when what the groups can name has changed, not on every refresh.
         let stamp = self.doc.browser_stamp();
         if stamp != self.browser_stamp {
@@ -4459,6 +4466,7 @@ impl Session {
             isocurves: Vec::new(),
             comb: None,
             thickness: std::sync::Mutex::new(Vec::new()),
+            thickness_limits: [None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,

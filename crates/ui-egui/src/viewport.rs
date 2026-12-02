@@ -1774,6 +1774,11 @@ fn shown_mesh(
     b: &solidcraft_engine::doc::ModelBody,
     active_bodies: &Option<ActiveBodyNames>,
 ) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
+    // A body a Thickness analysis colours is drawn from the mesh it measured ([`thickness_of`]):
+    // its face fills and outlines follow the same triangles.
+    if let Some(map) = thickness_of(app, b) {
+        return map.mesh.clone();
+    }
     if let Some((_, mesh)) = refined(app, b) {
         // Refined: faces drawn from the refined plan on the GPU or built from its mesh here.
         return mesh;
@@ -1795,6 +1800,10 @@ fn shown_mesh(
 fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
     if crate::render_workspace::active(app) {
         return b.mesh();
+    }
+    // A body a Thickness analysis colours: the mesh it measured, which the model draws.
+    if let Some(map) = thickness_of(app, b) {
+        return map.mesh.clone();
     }
     if let Some((_, mesh)) = refined(app, b) {
         return mesh;
@@ -3711,7 +3720,7 @@ fn body_scene(
             None => BodyDraw {
                 name,
                 id,
-                mesh: thickness.as_ref().map_or_else(|| drawn_mesh(app, b), |m| m.mesh.clone()),
+                mesh: drawn_mesh(app, b),
                 place: None,
                 face_colors,
                 body_color: slots.body,

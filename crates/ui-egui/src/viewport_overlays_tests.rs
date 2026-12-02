@@ -54,10 +54,13 @@ fn thickness_details_edit_each_limit_in_mm() {
     h.app.run("inspect.thickness", json!({"min":2})).unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
-    assert_eq!(details.settings.len(), 2);
+    assert_eq!(details.settings.len(), 3);
     assert_eq!(details.key.len(), 3);
     // Without a thickest wall the card shows where the colours end: twice the thinnest.
-    assert!(matches!(details.settings[1].value, V::Length { value, .. } if value == 4.0));
+    assert!(matches!(details.settings[1].value, V::Check(false)));
+    assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
+    // Checking the limit makes that end the thickest wall.
+    assert_eq!(crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(true)).unwrap(), json!({"min": "2 mm", "max": "4 mm"}));
     let inch = V::Length { value: 25.4, units: "in".into(), decimals: 2 };
     let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
     assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
@@ -66,6 +69,12 @@ fn thickness_details_edit_each_limit_in_mm() {
     let effect = h.app.session.status_items().remove(0);
     let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
     assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
+    // Unchecking the limit takes the thickest wall away and keeps the thinnest.
+    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
+    assert_eq!(params, json!({"min": "2 mm"}));
+    h.app.run(&effect.command, params).unwrap();
+    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
 }
 
 #[test]

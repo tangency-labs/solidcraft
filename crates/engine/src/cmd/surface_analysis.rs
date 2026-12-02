@@ -67,12 +67,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .params(
             "min?: the thinnest wall wanted, a length (default 1 mm), shown red and thinner red too; max?: the thickest wall \
-             wanted, a length (default none), shown blue and thicker blue too (without it, blue starts at twice `min`); \
-             clear?: true turns the analysis off. Each shown solid body is shaded by the thickness of material behind its \
+             wanted, a length (default none), shown blue and thicker blue too (without it, blue starts at twice `min`); a \
+             limit given as an expression follows the parameters it names; clear?: true turns the analysis off. Each shown solid body is shaded by the thickness of material behind its \
              faces: from each point of its display mesh into the body along the face's inward normal to the face across, \
              measured on the exact faces. → for each body, how many points were measured, the thinnest and thickest of \
-             them ({thickness, point, face}) and how many are thinner than `min` (and thicker than `max`); and the \
-             thinnest place of all, with its body",
+             them ({thickness, point, face}) and how many are thinner than `min` (and thicker than `max`); the \
+             thinnest place of all, with its body; and, past 64 shown bodies, the ones left out",
         ),
     CommandSpec::new("inspect.analysis", "View Analysis", crate::checked!("inspect.analysis", analysis))
         .icon("zebra")
@@ -259,9 +259,10 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
 fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.thickness";
     if bool_(p, "clear").unwrap_or(false) {
+        s.thickness_limits = [None, None];
         let analysis = turn_on(s, p, SurfaceAnalysis::Thickness { min: DEFAULT_THICKNESS, max: None });
-        return serde_json::to_value(contract::ThicknessResult { analysis, bodies: Vec::new(), thinnest: None, param_warnings: Vec::new() })
-            .map_err(|e| bad(cmd, e.to_string()));
+        let result = contract::ThicknessResult { analysis, bodies: Vec::new(), left_out: Vec::new(), thinnest: None, param_warnings: Vec::new() };
+        return serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()));
     }
     let min = match p.get("min") {
         None | Some(Value::Null) => DEFAULT_THICKNESS,
@@ -279,17 +280,21 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, format!("`max` must be more than `min` and less than {MAX_THICKNESS} mm")));
     }
+    // The bodies as the view shows them: a moved occurrence's where it stands.
+    let st = s.world_state()?;
+    // An expression is kept, so the limit follows the parameters it names ([`Session::follow_thickness_limits`]).
+    let text = |key: &str| p.get(key).and_then(Value::as_str).map(str::to_string);
+    s.thickness_limits = [text("min"), text("max")];
     let analysis = turn_on(s, p, SurfaceAnalysis::Thickness { min, max });
-    let st = s.model.state();
-    let shown: Vec<&solidcraft_doc::ModelBody> =
-        st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).take(MAX_BODIES).collect();
-    let bodies: Vec<contract::BodyThickness> = shown.iter().map(|b| body_thickness(&s.thickness_map(b), min, max)).collect();
+    let shown: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let left_out: Vec<String> = shown.iter().skip(MAX_BODIES).map(|b| b.name.clone()).collect();
+    let bodies: Vec<contract::BodyThickness> = shown.iter().take(MAX_BODIES).map(|b| body_thickness(&s.thickness_map(b), min, max)).collect();
     let thinnest = bodies
         .iter()
         .filter_map(|b| b.thinnest.as_ref().map(|t| (b, t)))
         .min_by(|(_, a), (_, b)| a.thickness.total_cmp(&b.thickness))
         .map(|(b, t)| contract::BodyPlace { body: b.body.clone(), thickness: t.thickness, point: t.point, face: t.face });
-    serde_json::to_value(contract::ThicknessResult { analysis, bodies, thinnest, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(contract::ThicknessResult { analysis, bodies, left_out, thinnest, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The thinnest wall a Thickness analysis looks for when none is given (mm).
@@ -299,8 +304,6 @@ const MAX_THICKNESS: f64 = 1.0e6;
 /// Most display mesh points a Thickness analysis measures on one body: a body with more is left
 /// unmeasured, saying so.
 const MAX_THICKNESS_POINTS: usize = 400_000;
-/// Most bodies' measurements a session keeps ([`Session::thickness_map`]): the oldest go first.
-const MAX_THICKNESS_MAPS: usize = 64;
 /// Most points of one body a Thickness analysis measures with the kernel's general ray fire
 /// (a few milliseconds each): those whose ray may meet a face the closed-form ray cannot answer
 /// for. The rest are left unmeasured.
@@ -312,9 +315,14 @@ const MAX_SLOW_RAYS: usize = 40;
 /// Length parameter `key` in mm: a number in the design's length unit or an expression.
 fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
     let e = crate::params::req_expr(cmd, p, key)?;
-    let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length).into();
-    let v = s.doc.eval(&typed, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
-    if v.is_finite() { Ok(v) } else { Err(bad(cmd, format!("`{key}` must be a finite length"))) }
+    expr_mm(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))
+}
+
+/// Expression `e` as a length in mm, a bare number in the design's length unit.
+fn expr_mm(s: &Session, e: &str) -> std::result::Result<f64, String> {
+    let typed: solidcraft_doc::Expr = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length).into();
+    let v = s.doc.eval(&typed, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string())?;
+    if v.is_finite() { Ok(v) } else { Err("not a finite length".to_string()) }
 }
 
 /// What one body's [`crate::ThicknessMap`] says: how many points were measured, the thinnest and
@@ -354,14 +362,38 @@ impl Session {
             return m.clone();
         }
         let made = std::sync::Arc::new(measure_thickness(b, mesh.clone()));
+        // A cancelled measurement can leave points unmeasured: it is not kept, so the next asks again.
+        if solidcraft_doc::progress::cancelled() {
+            return made;
+        }
         let mut maps = self.thickness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A map whose mesh only this list still holds is of a body no longer shown as it was; an
-        // undo step keeps older meshes, so the oldest maps go past a few.
+        // A map is kept while something else holds its mesh: the model, or an undo step (whose
+        // mesh is much larger than the map), so every body shown keeps its own however many.
         maps.retain(|m| std::sync::Arc::strong_count(&m.mesh) > 1);
-        let over = (maps.len() + 1).saturating_sub(MAX_THICKNESS_MAPS).min(maps.len());
-        maps.drain(..over);
         maps.push(made.clone());
         made
+    }
+
+    /// A Thickness analysis's limits given as expressions follow the parameters they name: after a
+    /// refresh each is worked out again from the design as it is now. One that no longer gives a
+    /// usable limit (its parameter deleted, a maximum no longer past the minimum) keeps the limit
+    /// it had.
+    pub(crate) fn follow_thickness_limits(&mut self) {
+        let Some(SurfaceAnalysis::Thickness { min, max }) = self.analysis else { return };
+        if self.thickness_limits.iter().all(Option::is_none) {
+            return;
+        }
+        let now = |text: &Option<String>, was: f64| text.as_deref().map_or(Some(was), |e| expr_mm(self, e).ok());
+        let new_min = now(&self.thickness_limits[0], min).filter(|v| *v > 0.0 && *v < MAX_THICKNESS).unwrap_or(min);
+        let new_max = match max {
+            Some(was) => Some(now(&self.thickness_limits[1], was).filter(|v| *v > new_min && *v < MAX_THICKNESS).unwrap_or(was)),
+            None => None,
+        };
+        // Both together, or the pair as it was: a maximum the new minimum passes is not usable.
+        let (new_min, new_max) = if new_max.is_some_and(|m| m <= new_min) { (min, max) } else { (new_min, new_max) };
+        if (new_min, new_max) != (min, max) {
+            self.analysis = Some(SurfaceAnalysis::Thickness { min: new_min, max: new_max });
+        }
     }
 }
 
@@ -1680,6 +1712,45 @@ mod tests {
         assert!((all.iter().copied().fold(f64::INFINITY, f64::min) - 6.0).abs() < 1e-9, "{all:?}");
         // A measurement is kept only while something else (the model, an undo step) keeps its mesh.
         assert!(s.thickness.lock().unwrap().iter().all(|m| std::sync::Arc::strong_count(&m.mesh) > 1));
+    }
+
+    /// A limit given as an expression follows the parameter it names; one that stops evaluating
+    /// (its parameter deleted) keeps the limit it had, and a number stays as given.
+    #[test]
+    fn thickness_limits_follow_their_parameters() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("parameters.add", &json!({"name": "wall", "expression": "3 mm"})).unwrap();
+        s.execute("inspect.thickness", &json!({"min": "wall / 2", "max": 8})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 1.5, max: Some(8.0) }));
+        s.execute("parameters.change", &json!({"name": "wall", "expression": "6 mm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 3.0, max: Some(8.0) }));
+        // Past the maximum: the pair is not usable, so it stays as it was.
+        s.execute("parameters.change", &json!({"name": "wall", "expression": "20 mm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 3.0, max: Some(8.0) }));
+        s.execute("parameters.change", &json!({"delete": "wall"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 3.0, max: Some(8.0) }));
+        // Numbers are kept as given.
+        s.execute("parameters.add", &json!({"name": "wall", "expression": "1 mm"})).unwrap();
+        s.execute("inspect.thickness", &json!({"min": 2})).unwrap();
+        s.execute("parameters.change", &json!({"name": "wall", "expression": "4 mm"})).unwrap();
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    }
+
+    /// The command measures the bodies where the view shows them: a plate made a component and
+    /// moved 100 mm along X reads its thinnest place where it now stands, not where its part is.
+    #[test]
+    fn a_moved_occurrence_is_measured_where_it_stands() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 2, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        s.execute("component.from_bodies", &json!({"bodies": ["Plate"]})).unwrap();
+        let plate = s.doc.occurrences.iter().find(|o| o.name.starts_with("Plate")).unwrap().name.clone();
+        s.execute("occurrence.move", &json!({"occurrence": plate, "translate": [100, 0, 0], "capture": false})).unwrap();
+        let out = s.execute("inspect.thickness", &json!({"min": 1})).unwrap();
+        let thinnest = &out["thinnest"];
+        assert!((thinnest["thickness"].as_f64().unwrap() - 2.0).abs() < 1e-9, "{out}");
+        let x = thinnest["point"][0].as_f64().unwrap();
+        assert!((100.0 - 1e-9..=120.0 + 1e-9).contains(&x), "where the plate stands now: {out}");
     }
 
     /// A surface body has no material behind its faces: it is shown but not measured, and says so.

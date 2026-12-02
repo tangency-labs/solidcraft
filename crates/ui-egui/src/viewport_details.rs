@@ -82,8 +82,11 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
         }
         StatusSetting::Thickness { min_mm, max_mm } => {
             details.caption = Some(tr(msg!("ui.details_thickness_caption")));
+            // Without a thickest wall, the field shows where the colours end (twice the thinnest);
+            // typing one sets it, and the check takes it away again.
             details.settings = vec![
                 field("min", "ui.details_thinnest", length(app, min_mm)),
+                field("limit", "ui.details_thickest_limit", DetailValue::Check(max_mm.is_some())),
                 field("max", "ui.details_thickest", length(app, solidcraft_engine::thickness_far(min_mm, max_mm))),
             ];
         }
@@ -203,7 +206,12 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         // Lengths in mm, said so: a bare number would be read in the design's unit.
         StatusSetting::Thickness { min_mm, max_mm } => {
             let min = if id == "min" { scalar(value)? } else { min_mm };
-            let max = if id == "max" { Some(scalar(value)?) } else { max_mm };
+            let max = match id {
+                "max" => Some(scalar(value)?),
+                // On: the end the colours have now becomes the thickest wall; off: none.
+                "limit" => check(value)?.then(|| solidcraft_engine::thickness_far(min_mm, max_mm)),
+                _ => max_mm,
+            };
             let mut params = json!({ "min": format!("{min} mm") });
             if let Some(max) = max {
                 params["max"] = json!(format!("{max} mm"));

@@ -208,6 +208,10 @@ pub struct ThicknessResult {
     /// Each shown body, as measured.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bodies: Vec<BodyThickness>,
+    /// The shown bodies past the 64 one call measures, by name: not in `bodies` or `thinnest`
+    /// (the viewport still shades them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
     /// The thinnest place of all the bodies measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinnest: Option<BodyPlace>,
