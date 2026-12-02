@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "5052-H32",
     "family": "metal",
-    "description": "Aluminium-magnesium alloy 5052 in temper H32 (strain hardened and stabilised, quarter hard).\nAll values are the typical values of a 1966 US military handbook; its 5052 composition limits match today's alloy. The handbook prints US units: each value is converted exactly and its state quotes the printed number. Thermal conductivity is left off because the handbook's calorie unit is not defined on the page.",
+    "description": "Aluminium-magnesium alloy 5052 in temper H32 (strain hardened and stabilised, quarter hard).\nAll values are the typical values of a 1966 US military handbook; its 5052 composition limits match today's alloy. The handbook prints US units: each value is converted exactly and its state quotes the printed number. Thermal conductivity is left off because the handbook's calorie unit is not defined on the page. The elongation is the 1/16-in. sheet specimen's; the 1/2-in. round specimen's 18 % is left off, as the card holds one typical elongation.",
     "designations": [
       "AA 5052",
       "A95052"
@@ -106,20 +106,6 @@
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
           "state": "Table XIII, row 5052-H32; 1/16-in. thick specimen; printed 12 %"
-        },
-        "basis": "typical"
-      },
-      {
-        "data": {
-          "kind": "elongation_break",
-          "ratio": 0.18
-        },
-        "source_id": "MIL-694A",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "Table XIII, row 5052-H32; 1/2-in. diameter specimen; printed 18 %"
         },
         "basis": "typical"
       },

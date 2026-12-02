@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "EN AC-43000 (AlSi10Mg)",
     "family": "metal",
-    "description": "Cast aluminium alloy EN AC-43000 (AlSi10Mg), as cast in a mould. Values for 3D-printed AlSi10Mg are a different material and are not on this card.\nStrengths, elongations and hardnesses are Rauleder's minimums for separately cast test bars, for sand and permanent mould casting, as cast (F) and heat treated (T6). The density is Rauleder's, marked approximate. Modulus, specific heat and expansion are Raffmetal's, whose sheet calls its physical values approximate. Thermal conductivity is printed only as a range and is left off.",
+    "description": "Cast aluminium alloy EN AC-43000 (AlSi10Mg), as cast in a mould. Values for 3D-printed AlSi10Mg are a different material and are not on this card.\nStrength, elongation and hardness are Rauleder's minimums for separately cast test bars, permanent mould cast, as cast (F). Its sand cast and T6 minimums are left off, as the card holds one minimum of each kind. The density is Rauleder's, marked approximate. Modulus, specific heat and expansion are Raffmetal's, whose sheet calls its physical values approximate. Thermal conductivity is printed only as a range and is left off.",
     "designations": [
       "EN AC-43000",
       "EN AC-AlSi10Mg"
@@ -87,120 +87,6 @@
       {
         "data": {
           "kind": "tensile_strength",
-          "pa": 150000000.0
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Zugfestigkeit Rm N / mm2 min.\"; sand cast, F; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "proof_stress",
-          "pa": 80000000.0
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"0,2%-Dehngrenze Rp0,2 N / mm2 min.\"; sand cast, F; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "elongation_break",
-          "ratio": 0.02
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Bruchdehnung A % min.\"; sand cast, F; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "hardness",
-          "scale": "brinell",
-          "value": 50
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Brinellhärte HB min.\"; sand cast, F; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "tensile_strength",
-          "pa": 220000000.0
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Zugfestigkeit Rm N / mm2 min.\"; sand cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "proof_stress",
-          "pa": 180000000.0
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"0,2%-Dehngrenze Rp0,2 N / mm2 min.\"; sand cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "elongation_break",
-          "ratio": 0.01
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Bruchdehnung A % min.\"; sand cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "hardness",
-          "scale": "brinell",
-          "value": 75
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Brinellhärte HB min.\"; sand cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "tensile_strength",
           "pa": 180000000.0
         },
         "source_id": "RAUL-AL",
@@ -252,63 +138,6 @@
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
           "state": "\"Brinellhärte HB min.\"; permanent mould cast, F; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "tensile_strength",
-          "pa": 260000000.0
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Zugfestigkeit Rm N / mm2 min.\"; permanent mould cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "proof_stress",
-          "pa": 220000000.0
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"0,2%-Dehngrenze Rp0,2 N / mm2 min.\"; permanent mould cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "elongation_break",
-          "ratio": 0.01
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Bruchdehnung A % min.\"; permanent mould cast, T6; separately cast test bars"
-        },
-        "basis": "minimum"
-      },
-      {
-        "data": {
-          "kind": "hardness",
-          "scale": "brinell",
-          "value": 90
-        },
-        "source_id": "RAUL-AL",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"Brinellhärte HB min.\"; permanent mould cast, T6; separately cast test bars"
         },
         "basis": "minimum"
       }

@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "Birch plywood",
     "family": "wood",
-    "description": "Sanded all-birch structural plywood with a phenolic bond: Metsä Wood's declared performance to EN 13986. Strengths and moduli are for the 18 mm panel, along and across the grain of the face veneer; other thicknesses differ.\nStrengths are characteristic values (a low fractile, for design); moduli and the first density are mean values, kept as typical. The second density is the characteristic one.",
+    "description": "Sanded all-birch structural plywood with a phenolic bond: Metsä Wood's declared performance to EN 13986. Strengths and moduli are for the 18 mm panel, along the grain of the face veneer (material axis 1) and across it in the panel's plane (axis 2); other thicknesses differ.\nStrengths are characteristic values (a low fractile, for design); moduli and the density are mean values, kept as typical. The characteristic density (630 kg/m3) is left off, as the card holds one density.",
     "sources": [
       {
         "id": "MW-PF",
@@ -32,20 +32,6 @@
       },
       {
         "data": {
-          "kind": "density",
-          "kg_m3": 630
-        },
-        "source_id": "MW-PF",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "printed \"characteristic density (ρk) 630 kg/m3\", panels 4-50 mm"
-        },
-        "basis": "characteristic"
-      },
-      {
-        "data": {
           "kind": "shear_strength",
           "pa": 9500000.0
         },
@@ -68,7 +54,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Characteristic bending strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+          "state": "\"Characteristic bending strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain",
+          "direction": "axis1"
         },
         "basis": "characteristic"
       },
@@ -82,7 +69,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Characteristic bending strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+          "state": "\"Characteristic bending strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain",
+          "direction": "axis2"
         },
         "basis": "characteristic"
       },
@@ -96,7 +84,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Mean modulus of elasticity in bending (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+          "state": "\"Mean modulus of elasticity in bending (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain",
+          "direction": "axis1"
         },
         "basis": "typical"
       },
@@ -110,7 +99,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Mean modulus of elasticity in bending (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+          "state": "\"Mean modulus of elasticity in bending (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain",
+          "direction": "axis2"
         },
         "basis": "typical"
       },
@@ -124,7 +114,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Characteristic compression strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+          "state": "\"Characteristic compression strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain",
+          "direction": "axis1"
         },
         "basis": "characteristic"
       },
@@ -138,7 +129,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Characteristic compression strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+          "state": "\"Characteristic compression strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain",
+          "direction": "axis2"
         },
         "basis": "characteristic"
       },
@@ -152,7 +144,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Characteristic tension strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+          "state": "\"Characteristic tension strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain",
+          "direction": "axis1"
         },
         "basis": "characteristic"
       },
@@ -166,7 +159,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Characteristic tension strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+          "state": "\"Characteristic tension strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain",
+          "direction": "axis2"
         },
         "basis": "characteristic"
       },
@@ -180,7 +174,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Mean modulus of elasticity in comp./tension (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+          "state": "\"Mean modulus of elasticity in comp./tension (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain",
+          "direction": "axis1"
         },
         "basis": "typical"
       },
@@ -194,7 +189,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"Mean modulus of elasticity in comp./tension (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+          "state": "\"Mean modulus of elasticity in comp./tension (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain",
+          "direction": "axis2"
         },
         "basis": "typical"
       }

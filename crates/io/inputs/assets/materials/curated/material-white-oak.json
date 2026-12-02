@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "White oak",
     "family": "wood",
-    "description": "White oak (Quercus alba), clear straight-grained wood.\nStrengths and the bending modulus are the Wood Handbook's average values for clear specimens at 12 % moisture content; the table prints no basis word. The bending modulus is along the grain and includes shear deflection. The handbook prints a specific gravity, not a density, so the density is Technical Note 218's weight per cubic foot at 15 % moisture content (and at 8 %), converted exactly; the note calls its weights approximate.\nValues across the grain, the Poisson's ratios and the side hardness are not on the card: the card cannot hold their directions or the Janka scale yet.",
+    "description": "White oak (Quercus alba), clear straight-grained wood.\nStrengths and the bending modulus are the Wood Handbook's average values for clear specimens at 12 % moisture content; the table prints no basis word. The bending modulus is along the grain and includes shear deflection. The handbook prints a specific gravity, not a density, so the density is Technical Note 218's weight per cubic foot at 15 % moisture content, converted exactly; the note calls its weights approximate.\nValues across the grain, the Poisson's ratios and the side hardness are not on the card: the card cannot hold their directions or the Janka scale yet.",
     "similar_to": [
       "Oak"
     ],
@@ -37,19 +37,6 @@
           "moisture_dry_basis_kg_kg": 0.15,
           "strain_rate_per_s": null,
           "state": "basis not stated on the page; Table 1, weight and volume at 15 percent moisture content; printed 46.8 lb per cubic foot, converted exactly"
-        }
-      },
-      {
-        "data": {
-          "kind": "density",
-          "kg_m3": 730.4419298525823
-        },
-        "source_id": "TN218",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": 0.08,
-          "strain_rate_per_s": null,
-          "state": "basis not stated on the page; Table 1, weight and volume at 8 percent moisture content; printed 45.6 lb per cubic foot, converted exactly"
         }
       },
       {

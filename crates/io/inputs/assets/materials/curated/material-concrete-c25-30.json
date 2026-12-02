@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "Concrete C25/30",
     "family": "other",
-    "description": "Unreinforced structural concrete of strength class C25/30. The values are from the German cement and concrete industry's environmental declaration for the class, which describes an average C25/30 made in Germany, not one producer's mix.\nThe density is the declaration's rounded mean; its C30/37 declaration prints the same number, so it doesn't tell neighbouring classes apart. The modulus Ecm is left off because the card stores a modulus only with a Poisson's ratio or as a tensile modulus, and the page gives neither. The density and thermal conductivity ranges in the same table are left off.",
+    "description": "Unreinforced structural concrete of strength class C25/30. The values are from the German cement and concrete industry's environmental declaration for the class, which describes an average C25/30 made in Germany, not one producer's mix.\nThe density is the declaration's rounded mean; its C30/37 declaration prints the same number, so it doesn't tell neighbouring classes apart. The modulus Ecm is left off because the card stores a modulus only with a Poisson's ratio or as a tensile modulus, and the page gives neither. The density and thermal conductivity ranges in the same table are left off. The compressive strength is the characteristic cylinder strength; the cube strength (30 N/mm2) is left off, as the card holds one characteristic compressive strength.",
     "sources": [
       {
         "id": "IZB-C2530",
@@ -41,21 +41,6 @@
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
           "state": "table \"Bautechnische Daten\", characteristic cylinder strength after 28 days; printed \"25/30\" N/mm2 (cylinder/cube)",
-          "method": "EN 12390"
-        },
-        "basis": "characteristic"
-      },
-      {
-        "data": {
-          "kind": "compressive_strength",
-          "pa": 30000000.0
-        },
-        "source_id": "IZB-C2530",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "table \"Bautechnische Daten\", characteristic cube strength after 28 days; printed \"25/30\" N/mm2 (cylinder/cube)",
           "method": "EN 12390"
         },
         "basis": "characteristic"
