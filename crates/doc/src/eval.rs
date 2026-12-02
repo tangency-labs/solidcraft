@@ -23482,8 +23482,21 @@ fn eval_feature_kind(
             {
                 return Err(DocError::Invalid(format!("the shell made walls that can't be used afterwards ({e})")));
             }
+            // As with a cut, only separate bodies when the shell creates more material
+            // regions. A join's deliberately disconnected pieces otherwise stay together.
+            let had = mb.body.material_region_count().max(1);
+            let remade = mb.remade(nb);
+            if !remade.body.is_mesh() && remade.body.material_region_count() > had {
+                let pieces = remade.body.lumps()?;
+                if pieces.len() > had {
+                    let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
+                    let bodies = named_pieces_of(&remade, pieces, &mut taken, f.id, &f.body_names, &mut 0);
+                    st.bodies.splice(i..i + 1, bodies);
+                    return Ok(());
+                }
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = mb.remade(nb);
+                *slot = remade;
             }
             Ok(())
         }
