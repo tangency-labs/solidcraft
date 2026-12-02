@@ -6424,6 +6424,73 @@ fn a_vertex_gap_the_stated_tolerance_covers_stays_covered_when_read_finer() {
     }
 }
 
+/// A 10 mm cube as a file stating `uncertainty`, its top face's PLANE written `lift` above the
+/// four LINEs and vertices that bound it: those edges lie `lift` off the top face's surface along
+/// their whole length, ends included, and the four top corners `lift` off it too.
+fn cube_with_its_top_plane_lifted(lift: f64, uncertainty: f64) -> p21::Exchange {
+    let corners: [V; 8] = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    // Each face's corners counter-clockwise seen from outside; the top one is the second.
+    let cycles: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+    let mut w = W::default();
+    let vertices: Vec<u64> = corners.iter().map(|&p| w.vertex(p)).collect();
+    let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
+    let mut faces = Vec::new();
+    for (f, cycle) in cycles.iter().enumerate() {
+        let mut oes = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let e = *edges.entry((lo, hi)).or_insert_with(|| w.line_edge((vertices[lo], corners[lo]), (vertices[hi], corners[hi]), true, 1.0));
+            oes.push(w.oe(e, a == lo));
+        }
+        let [p, q, r] = [corners[cycle[0]], corners[cycle[1]], corners[cycle[2]]];
+        let x = sub3(q, p);
+        let normal = crate::geom::cross(x, sub3(r, q));
+        let bound = w.bound(&oes, true, true);
+        let origin = if f == 1 { [p[0], p[1], p[2] + lift] } else { p };
+        let plane = w.plane(origin, normal, x);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('lifted top',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// tangency-labs/solidcore#3508: a vertex at the end of an edge whose curve lies off a face's
+/// surface lies off that surface too. The edge's tolerance covers its gap (three times it,
+/// `SURFACE_GAP_MARGIN`: the record check holds an edge's gap to its zone, half the record's
+/// tolerance), and the edge's vertices took that tolerance; but the check holds a vertex's gap
+/// from each face it bounds to half the vertex's zone, a quarter of its record tolerance
+/// ([`crate::assembly::CHECKED_GAP_FACTOR`]), so each such vertex failed SMLib's Vertex/Face
+/// tests (#1 and #3), as on the NIST CTC files (offset 1.3 times the tolerance printed). Here
+/// the cube's top PLANE lies `lift` above its top edges, a hundred times what the file states,
+/// so only the edges' own gap can cover the corners: each of the four top corners lies `lift`
+/// off the top face and needs a record tolerance past four times that.
+#[test]
+fn a_vertex_on_an_edge_off_its_face_covers_its_gap_from_the_face() {
+    for (lift, uncertainty) in [(1e-3, 1e-5), (1e-2, 1e-4)] {
+        let s = one_solid(&cube_with_its_top_plane_lifted(lift, uncertainty));
+        let top: Vec<&solidcore_record::brep::Vertex> = s.brep.vertices.iter().filter(|v| v.point[2] > 5.0).collect();
+        assert_eq!(top.len(), 4);
+        for v in top {
+            assert!(v.tolerance > crate::assembly::CHECKED_GAP_FACTOR * lift, "{lift}: {:?}", v);
+        }
+        // Trusted, so the kernel's healer leaves the tolerances as the reader made them.
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{lift}: {report}");
+    }
+}
+
 /// #21738: a closed shell written consistently but facing inward (the outer shell of a solid
 /// given through an ORIENTED_CLOSED_SHELL with orientation `.F.`) is an inside-out solid. It was
 /// read as it came; now its side is certified and it is turned outward.
