@@ -1,5 +1,6 @@
 use super::*;
 use crate::faceted_exchange::mend::shown_closed;
+use crate::math::det;
 
 const NEVER: &dyn Fn() -> bool = &|| false;
 
@@ -40,8 +41,8 @@ fn cylinder(sides: u32, radius: f64, height: f64) -> (Vec<V3>, Vec<Tri>) {
     let mut points = vec![[0.0, 0.0, 0.0], [0.0, 0.0, height]];
     for i in 0..sides {
         let a = std::f64::consts::TAU * f64::from(i) / f64::from(sides);
-        points.push([radius * a.cos(), radius * a.sin(), 0.0]);
-        points.push([radius * a.cos(), radius * a.sin(), height]);
+        points.push([radius * det::cos(a), radius * det::sin(a), 0.0]);
+        points.push([radius * det::cos(a), radius * det::sin(a), height]);
     }
     let low = |i: u32| 2 + 2 * (i % sides);
     let high = |i: u32| 3 + 2 * (i % sides);
@@ -66,9 +67,9 @@ fn sphere(rings: u32, segments: u32, radius: f64) -> (Vec<V3>, Vec<Tri>) {
         for s in 0..segments {
             let a = std::f64::consts::TAU * f64::from(s) / f64::from(segments);
             points.push([
-                radius * polar.sin() * a.cos(),
-                radius * polar.sin() * a.sin(),
-                -radius * polar.cos(),
+                radius * det::sin(polar) * det::cos(a),
+                radius * det::sin(polar) * det::sin(a),
+                -radius * det::cos(polar),
             ]);
         }
     }
@@ -189,7 +190,7 @@ fn a_hole_in_a_curved_surface_is_filled_close_to_it() {
     let open = triangles[32 + 64..].to_vec();
     let r = repaired(&points, &open);
     // The fill spans the hole: it leaves out at most the spherical cap it stands for.
-    let h = 10.0 * (1.0 - (std::f64::consts::TAU / 24.0).cos());
+    let h = 10.0 * (1.0 - det::cos(std::f64::consts::TAU / 24.0));
     let cap = std::f64::consts::PI * h * h * (30.0 - h) / 3.0;
     assert_solid(&r, whole, cap);
     assert_eq!(r.report.holes_filled, 1);
@@ -371,16 +372,15 @@ fn loops_part_where_a_corner_has_two_ways_on() {
     assert_eq!(found, vec![vec![0, 1, 2], vec![0, 3, 4]]);
 }
 
-/// Local check on real files (not committed): REPAIR_STL=path cargo test --release ... -- --ignored
+/// A check on a real file named by `REPAIR_STL`: `cargo test --release ... -- --ignored`.
 #[test]
-#[ignore]
+#[ignore = "reads a local STL named by REPAIR_STL"]
 fn zz_real_file() {
     let path = std::env::var("REPAIR_STL").unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let mut soup: Vec<V3> = Vec::new();
     let ascii = bytes.starts_with(b"solid")
-        && std::str::from_utf8(&bytes[..bytes.len().min(2000)])
-            .map_or(false, |t| t.contains("facet"));
+        && std::str::from_utf8(&bytes[..bytes.len().min(2000)]).is_ok_and(|t| t.contains("facet"));
     if ascii {
         let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {

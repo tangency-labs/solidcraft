@@ -23049,6 +23049,19 @@ fn eval_finger_joint(
 
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
+/// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
+/// repair cannot close it.
+fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<kernel::mesh::MeshRepaired> {
+    let repaired = kernel::mesh::repair_mesh(positions, triangles).map_err(|error| DocError::Invalid(error.to_string()))?;
+    if !repaired.closed() {
+        return Err(DocError::Invalid(format!(
+            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left",
+            repaired.open_edges, repaired.crowded_edges
+        )));
+    }
+    Ok(repaired)
+}
+
 fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<(Body, kernel::mesh::ReconstructionKind)> {
     use solidcore_record::brep::envelope;
     use solidcore_record::native::{self, Runtime, Saved};
@@ -25087,7 +25100,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance } => {
+        FeatureKind::MeshConvert { body, tolerance, repair } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -25095,6 +25108,11 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let repaired = if *repair { Some(repair_mesh(positions, triangles)?) } else { None };
+            let (positions, triangles) = match &repaired {
+                Some(kernel::mesh::MeshRepaired { positions, triangles, .. }) => (positions.as_slice(), triangles.as_slice()),
+                None => (positions, triangles),
+            };
             let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
             let converted = converted.with_color(source.body.color());
             let converted = crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind);

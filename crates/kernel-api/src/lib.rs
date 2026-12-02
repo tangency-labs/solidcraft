@@ -75,7 +75,7 @@ pub use held::{
 };
 pub use hole_stacks::{HoleStacks, HoleStacksRefused};
 pub use lines::Lines;
-pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
+pub use mesh::{MeshRebuilt, MeshRefused, MeshRepaired, Meshes, ReconstructionKind};
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,

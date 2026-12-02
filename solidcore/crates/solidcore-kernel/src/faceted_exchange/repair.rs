@@ -19,10 +19,7 @@
 //!    two that best continue each other: one each way along it, held to the rest by the most
 //!    ordinary edges, bending least. The others go, and the holes they leave are filled next
 //!    (cutting and stitching, A. Guéziec, G. Taubin, F. Lazarus, B. Horn, "Cutting and
-//!    Stitching: Converting Sets of Polygons to Manifold Surfaces", IEEE TVCG 2001). A sheet
-//!    that meets the others only at corners round a hole, and looks the other way, is turned,
-//!    so that every rim runs one way round; where a rim still runs no way round (a sheet folded
-//!    over at its edge), the facets along it go, a ring at a time, up to [`MOST_RINGS`].
+//!    Stitching: Converting Sets of Polygons to Manifold Surfaces", IEEE TVCG 2001).
 //! 4. Each hole, a loop of edges that only one facet has, is filled with new facets over the
 //!    rim's own corners. A loop of up to [`MOST_OPTIMAL`] edges gets the triangulation of least
 //!    bending: the one whose largest angle against its neighbours (the facets round the hole,
@@ -43,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::difference;
 use super::mend::outward;
 use super::mesh::{weld, Mesh};
+use crate::math::det;
 
 type V3 = [f64; 3];
 type Tri = [u32; 3];
@@ -93,10 +91,6 @@ pub struct RepairReport {
     pub edges_split: usize,
     /// Facets taken off edges of more than two facets in step 3.
     pub facets_unhooked: usize,
-    /// Sheets turned in step 3 so that the rims of the holes they share run one way.
-    pub sheets_turned: usize,
-    /// Facets taken off rims that run no way round in step 3.
-    pub facets_eroded: usize,
     /// Holes filled in step 4 (holes of one facet that step 1 closes are not counted).
     pub holes_filled: usize,
     /// Triangles those fills added.
@@ -192,14 +186,6 @@ pub fn repair(
     if report.facets_unhooked > 0 {
         difference::orient(&points, &mut tris).map_err(|_| RepairError::Invalid)?;
     }
-    // Sheets that meet only at corners round a hole can still look opposite ways; then the
-    // hole's rim does not run one way round. Such a sheet is turned.
-    stop()?;
-    report.sheets_turned = balance_rims(&mut tris);
-    // What still does not run one way round a hole (a sheet folded over at its rim) loses the
-    // facets along that stretch of rim, a ring at a time, so the hole's rim runs one way.
-    stop()?;
-    report.facets_eroded = erode_tangled_rims(&mut tris);
 
     // 4. The holes.
     stop()?;
@@ -310,7 +296,7 @@ fn unit(n: V3) -> Option<V3> {
 /// back onto the other. A facet of no area bends against nothing.
 fn bend(a: Option<V3>, b: Option<V3>) -> f64 {
     match (a, b) {
-        (Some(a), Some(b)) => dot(a, b).clamp(-1.0, 1.0).acos(),
+        (Some(a), Some(b)) => det::acos(dot(a, b).clamp(-1.0, 1.0)),
         _ => 0.0,
     }
 }
@@ -363,17 +349,16 @@ fn untangle(points: &[V3], tris: &mut Vec<Tri>) -> usize {
                 }
             }
         }
-        let keep: [usize; 2] = match best {
-            Some((_, _, f, g)) => [f, g],
+        let keep: [usize; 2] = if let Some((_, _, f, g)) = best {
+            [f, g]
+        } else {
             // All run one way: none of them pair; the best held stays.
-            None => {
-                let one = live
-                    .iter()
-                    .copied()
-                    .max_by_key(|f| tris.get(*f).map_or(0, |t| ordinary(*t)))
-                    .unwrap_or(0);
-                [one, one]
-            }
+            let one = live
+                .iter()
+                .copied()
+                .max_by_key(|f| tris.get(*f).map_or(0, |t| ordinary(*t)))
+                .unwrap_or(0);
+            [one, one]
         };
         gone.extend(live.into_iter().filter(|f| !keep.contains(f)));
     }
@@ -578,130 +563,6 @@ fn drop_doubles(tris: &mut Vec<Tri>) -> usize {
     before - tris.len()
 }
 
-/// Most sheets [`balance_rims`] turns.
-const MOST_TURNS: usize = 64;
-
-/// The sheets of the mesh (triangles joined over edges of exactly two) turned, one at a time,
-/// while turning one makes the open edges' ends meet better: at every corner as many open edges
-/// should arrive as leave, as round a hole whose rim runs one way. Each time the sheet that does
-/// most for that is turned, the one of fewest facets among equals. Returns how many were.
-fn balance_rims(tris: &mut [Tri]) -> usize {
-    let mut turned = 0;
-    for _ in 0..MOST_TURNS {
-        let uses = edge_uses(tris);
-        // The sheets.
-        let mut group: Vec<usize> = (0..tris.len()).collect();
-        let mut first: HashMap<(u32, u32), usize> = HashMap::new();
-        for (index, t) in tris.iter().enumerate() {
-            for (a, b) in sides(*t) {
-                if uses.get(&key(a, b)) != Some(&2) {
-                    continue;
-                }
-                if let Some(&other) = first.get(&key(a, b)) {
-                    let (x, y) = (root(&mut group, index), root(&mut group, other));
-                    if let Some(slot) = group.get_mut(x) {
-                        *slot = y;
-                    }
-                } else {
-                    first.insert(key(a, b), index);
-                }
-            }
-        }
-        // Open edges leaving less those arriving, at each corner; and each sheet's open edges.
-        let mut net: BTreeMap<u32, i64> = BTreeMap::new();
-        let mut rims: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
-        for (index, t) in tris.iter().enumerate() {
-            for (a, b) in sides(*t) {
-                if uses.get(&key(a, b)) == Some(&1) {
-                    *net.entry(a).or_insert(0) += 1;
-                    *net.entry(b).or_insert(0) -= 1;
-                    rims.entry(root(&mut group, index))
-                        .or_default()
-                        .push((a, b));
-                }
-            }
-        }
-        if net.values().all(|n| *n == 0) {
-            break;
-        }
-        let size = |sheet: usize, group: &mut [usize]| {
-            (0..tris.len()).filter(|i| root(group, *i) == sheet).count()
-        };
-        // How much turning a sheet lowers the sum of the corners' imbalances.
-        let mut best: Option<(i64, usize, usize)> = None;
-        for (&sheet, rim) in &rims {
-            if !rim
-                .iter()
-                .any(|(a, b)| net.get(a) != Some(&0) || net.get(b) != Some(&0))
-            {
-                continue;
-            }
-            let mut change: BTreeMap<u32, i64> = BTreeMap::new();
-            for &(a, b) in rim {
-                *change.entry(a).or_insert(0) -= 2;
-                *change.entry(b).or_insert(0) += 2;
-            }
-            let gain: i64 = change
-                .iter()
-                .map(|(c, d)| {
-                    let n = net.get(c).copied().unwrap_or(0);
-                    n.abs() - (n + d).abs()
-                })
-                .sum();
-            if gain <= 0 {
-                continue;
-            }
-            let facets = size(sheet, &mut group);
-            if best.is_none_or(|(g, f, _)| gain > g || (gain == g && facets < f)) {
-                best = Some((gain, facets, sheet));
-            }
-        }
-        let Some((_, _, sheet)) = best else { break };
-        for index in 0..tris.len() {
-            if root(&mut group, index) == sheet {
-                if let Some(t) = tris.get_mut(index) {
-                    t.swap(1, 2);
-                }
-            }
-        }
-        turned += 1;
-    }
-    turned
-}
-
-/// Most rings of facets [`erode_tangled_rims`] takes off.
-pub const MOST_RINGS: usize = 4;
-
-/// The facets on open edges that close no loop taken out, ring by ring, until every open edge
-/// is on a loop or [`MOST_RINGS`] rings have gone. Returns how many facets went.
-fn erode_tangled_rims(tris: &mut Vec<Tri>) -> usize {
-    let mut eroded = 0;
-    for _ in 0..MOST_RINGS {
-        let uses = edge_uses(tris);
-        let mut onward: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for t in tris.iter() {
-            for (a, b) in sides(*t) {
-                if uses.get(&key(a, b)) == Some(&1) {
-                    onward.entry(b).or_default().push(a);
-                }
-            }
-        }
-        let (_, dead) = loops(onward);
-        if dead.is_empty() {
-            break;
-        }
-        // A dead edge runs from b to a against the facet's a to b.
-        let along: BTreeSet<(u32, u32)> = dead.iter().map(|(b, a)| (*a, *b)).collect();
-        let before = tris.len();
-        tris.retain(|t| !sides(*t).iter().any(|side| along.contains(side)));
-        if tris.len() == before {
-            break;
-        }
-        eroded += before - tris.len();
-    }
-    eroded
-}
-
 /// The holes of a mesh whose sheets run one way, each filled. One list of new triangles per hole.
 fn fill_holes(
     points: &[V3],
@@ -733,7 +594,11 @@ fn fill_holes(
         stop()?;
         let fill = match hole.len() {
             0..=2 => continue,
-            3 => vec![[hole[0], hole[1], hole[2]]],
+            3 => hole
+                .get(..3)
+                .and_then(|h| <[u32; 3]>::try_from(h).ok())
+                .into_iter()
+                .collect(),
             n if n <= MOST_OPTIMAL => least_bending(points, &hole, &rim, &uses, work)?,
             _ => by_ears(points, &hole, &uses),
         };
@@ -929,7 +794,7 @@ fn by_ears(points: &[V3], hole: &[u32], edges: &HashMap<(u32, u32), u32>) -> Vec
         if lengths <= 0.0 {
             std::f64::consts::PI
         } else {
-            (dot(u, v) / lengths).clamp(-1.0, 1.0).acos()
+            det::acos((dot(u, v) / lengths).clamp(-1.0, 1.0))
         }
     };
     // The ring as it shrinks: each corner's neighbours still on it.

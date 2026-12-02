@@ -1503,8 +1503,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::PathPlane { t, .. } => {
             enter |= expr_row(ui, "Position (0 to 1)", t);
         }
-        Kind::MeshConvert { tolerance } => {
+        Kind::MeshConvert { tolerance, repair } => {
             form_row(ui, "Tolerance", |ui| enter |= field(ui, tolerance));
+            ui_kit::options(ui, "mesh_convert_options", &mut [("Repair mesh first", repair)]);
         }
         Kind::MeshReduce { mode, count, percentage } => {
             form_row(ui, "Target", |ui| {

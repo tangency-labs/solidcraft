@@ -5,7 +5,7 @@ use solidcore_record::Vec3;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::mesh::Meshes;
 
-pub use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, ReconstructionKind};
+pub use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, MeshRepaired, ReconstructionKind};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -23,6 +23,17 @@ pub const FACE_ORDER_VERSION: u32 = <Solidcore as Meshes>::FACE_ORDER_VERSION;
 pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshRebuilt, MeshRefused> {
     match which(OpKind::Mesh) {
         Which::Solidcore => Solidcore.reconstruct_mesh(positions, triangles, tolerance),
+    }
+}
+
+/// `triangles` over `positions` repaired without moving them, toward a closed mesh that
+/// [`reconstruct_mesh`] takes: see [`Meshes::repair_mesh`].
+///
+/// # Errors
+/// The kernel's refusal, in its words: a malformed or too large mesh, or cancellation.
+pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepaired, MeshRefused> {
+    match which(OpKind::Mesh) {
+        Which::Solidcore => Solidcore.repair_mesh(positions, triangles),
     }
 }
 

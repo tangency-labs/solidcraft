@@ -31,6 +31,33 @@ pub struct MeshRebuilt {
 #[error("{0}")]
 pub struct MeshRefused(pub String);
 
+/// A source mesh repaired toward the closed boundary of a solid ([`Meshes::repair_mesh`]): its
+/// corners and triangles, and what the repair did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshRepaired {
+    /// The repaired mesh's corners (mm).
+    pub positions: Vec<Vec3>,
+    /// Its triangles over them.
+    pub triangles: Vec<[u32; 3]>,
+    /// Holes filled.
+    pub holes_filled: usize,
+    /// Triangles the fills added.
+    pub triangles_added: usize,
+    /// Triangles taken out: given twice, fins, flaps off edges of more than two, loose debris.
+    pub triangles_removed: usize,
+    /// Edges still of one triangle: none when the mesh is closed.
+    pub open_edges: usize,
+    /// Edges still of more than two triangles.
+    pub crowded_edges: usize,
+}
+
+impl MeshRepaired {
+    /// Whether the repaired mesh is closed: every edge has two triangles.
+    pub fn closed(&self) -> bool {
+        self.open_edges == 0 && self.crowded_edges == 0
+    }
+}
+
 /// The mesh rebuilding of one kernel ([`crate::OpKind::Mesh`]).
 pub trait Meshes: Backend {
     /// The version of the face order a rebuilt mesh comes back in: a rebuild cached under another
@@ -39,4 +66,10 @@ pub trait Meshes: Backend {
     /// `triangles` over `positions` rebuilt as a solid within `tolerance` (mm), keeping its facets
     /// where no analytic form is certified. Source normals and display settings are not used.
     fn reconstruct_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshRebuilt, MeshRefused>;
+    /// `triangles` over `positions` repaired without moving them: corners a hair apart made one,
+    /// doubled facets and fins taken out, faces that meet part way along an edge split there,
+    /// edges of more than two facets left with two, every sheet turned one way and outward,
+    /// holes filled over their own corners, loose debris taken out. A mesh that cannot be closed
+    /// comes back as far as it got, its open and crowded edges counted.
+    fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepaired, MeshRefused>;
 }
