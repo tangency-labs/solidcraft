@@ -94,7 +94,7 @@ reviews:
         through a kernel call: per solidcore/docs/layers.md it becomes a kernel primitive with its
         own tests, and ops calls it.
 
-    - path: "solidcore/crates/solidcore-kernel/src/blend/**"
+    - path: "solidcore/crates/solidcore-blend/src/**"
       instructions: |
         Fillets, chamfers, corners and setbacks: docs/generic-blend.md. They are one rolling-ball
         construction (spine, rails, section, ends, corners, fold check, overflow); a failing case
@@ -129,7 +129,7 @@ reviews:
         reach, arrangement, winding-number cavity rule, extraction) is the design; flag work that
         extends the old executive instead of it.
 
-    - path: "solidcore/crates/solidcore-kernel/src/sweep/**"
+    - path: "solidcore/crates/solidcore-sweep/src/sweep/**"
       instructions: |
         Swept surfaces and threads: docs/procedural-sweep.md. A sweep is its definition (profile,
         path, frame); its net is exact where the doc says so and certified otherwise. Check a
@@ -141,7 +141,7 @@ reviews:
         (line, circle, ellipse) and are traced otherwise; tangent contacts and branch points are
         events with their own handling, not a retry with a smaller step. Every reported point is a
         root on both definitions within its stated tolerance.
-    - path: "solidcore/crates/ssi/**"
+    - path: "solidcore/crates/solidcore-ssi-core/**"
       instructions: *ssi
     - path: "solidcore/crates/solidcore-ssi/**"
       instructions: *ssi

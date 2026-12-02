@@ -860,7 +860,7 @@ impl Line {
     /// is known exactly and every coordinate is representable. A bounded line's
     /// natural endpoints map directly to the analytic endpoints, avoiding a
     /// rounded interpolation.
-    pub(crate) fn exact_point_at_parameter(&self, t: f64) -> Option<Point3> {
+    pub fn exact_point_at_parameter(&self, t: f64) -> Option<Point3> {
         let [x, y, z] = self.point_expansions_at_parameter(t)?.map(|terms| {
             let coordinate = expansion::to_f64(&terms);
             (coordinate.is_finite() && expansion::is_zero(&expansion::sub(&terms, &[coordinate])))
@@ -870,7 +870,7 @@ impl Line {
     }
 
     /// Exact coordinates of a line point when the parameter conversion is exact.
-    pub(crate) fn point_expansions_at_parameter(&self, t: f64) -> Option<[Vec<f64>; 3]> {
+    pub fn point_expansions_at_parameter(&self, t: f64) -> Option<[Vec<f64>; 3]> {
         let step = self.exact_step_parameter_at(t)?;
         let parameter = expansion::product(step, self.scale)?;
         let [x, y, z] = [
@@ -888,7 +888,7 @@ impl Line {
     }
 
     /// The STEP parameter when conversion from the line's NURB domain is exact.
-    pub(crate) fn exact_step_parameter_at(&self, t: f64) -> Option<f64> {
+    pub fn exact_step_parameter_at(&self, t: f64) -> Option<f64> {
         if !t.is_finite() {
             return None;
         }
@@ -942,7 +942,7 @@ impl Line {
     /// `η = 2^-1075` (sums and differences are exact there). The quotient's `η` is then
     /// multiplied by `A`, the product's is not, so `(1 + |A|) · 2^-1074` covers both with
     /// room for the bound's own rounding. The other branches copy or negate `t`, exactly.
-    pub(crate) fn step_param_enclosure(&self, t: f64) -> Option<(f64, f64)> {
+    pub fn step_param_enclosure(&self, t: f64) -> Option<(f64, f64)> {
         let s = self.convert_t_from_nurbs_to_step(t);
         let err = if self.is_bounded() && !is_zero(self.natural_interval().length()) {
             let subnormal = (1.0 + self.anal_domain.length().abs()) * f64::from_bits(1);
@@ -974,7 +974,7 @@ impl Line {
     /// NURB parameter `t`, as derived for [`Self::segment_over`]. `None` for numbers not
     /// finite.
     #[must_use]
-    pub(crate) fn point_error(&self, t: f64) -> Option<f64> {
+    pub fn point_error(&self, t: f64) -> Option<f64> {
         let size = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
         let (s, ds) = self.step_param_enclosure(t)?;
         let error = self.point_evaluation_error(s, ds, size(self.point), size(self.vector));
@@ -982,7 +982,7 @@ impl Line {
     }
 
     /// The separate Cartesian rounding bounds of the line evaluation at this endpoint.
-    pub(crate) fn point_coordinate_errors(&self, t: f64) -> Option<[f64; 3]> {
+    pub fn point_coordinate_errors(&self, t: f64) -> Option<[f64; 3]> {
         let (s, ds) = self.step_param_enclosure(t)?;
         let errors = [
             (self.point.x, self.vector.x),

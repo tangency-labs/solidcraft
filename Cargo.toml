@@ -295,6 +295,10 @@ debug = false
 opt-level = 3
 [profile.web-release.package.solidcore-kernel]
 opt-level = 3
+[profile.web-release.package.solidcore-sweep]
+opt-level = 3
+[profile.web-release.package.solidcore-blend]
+opt-level = 3
 [profile.web-release.package.solidcore-offset]
 opt-level = 3
 [profile.web-release.package.solidcore-cadir]

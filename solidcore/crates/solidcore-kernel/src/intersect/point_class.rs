@@ -2315,7 +2315,7 @@ fn surface_global_point_solve(
 /// # Errors
 ///
 /// Those of the cache lookup and the classification's [`SolidError::Unported`].
-pub(crate) fn live_face_fast_drop_test(
+pub fn live_face_fast_drop_test(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,

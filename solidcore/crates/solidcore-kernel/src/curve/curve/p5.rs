@@ -1775,7 +1775,7 @@ impl Curve {
     /// Arc length with the owning edge's resolved zone tolerance, independent of
     /// the desired integration accuracy. Retains the virtual line override and the
     /// circle's closed form ([`Curve::length`]).
-    pub(crate) fn length_with_zone_tol(
+    pub fn length_with_zone_tol(
         &self,
         k: &Kernel,
         interval: &Extent1d,

@@ -1970,19 +1970,19 @@ pub struct FaceIntersection {
 
 /// The classification objects of [`face_intersect`] (also used by
 /// `topology::brep::p7`'s `MergeSelfIntersectionCurves`).
-pub(crate) struct IntersectObjects<'a> {
+pub struct IntersectObjects<'a> {
     /// The B-rep of this face (objects of side `false`).
-    pub(crate) b: &'a Brep,
+    pub b: &'a Brep,
     /// The B-rep of the other face (objects of side `true`; `b` for one B-rep).
-    pub(crate) other: &'a Brep,
+    pub other: &'a Brep,
     /// The side of the objects the classification callbacks name.
-    pub(crate) side: bool,
+    pub side: bool,
     /// The curves behind [`IntersectObject::Curve`].
-    pub(crate) curves_3d: &'a [Curve],
+    pub curves_3d: &'a [Curve],
     /// The curves behind [`IntersectObject::UvCurve`] `(i, false)`.
-    pub(crate) uv1: &'a [Option<Curve>],
+    pub uv1: &'a [Option<Curve>],
     /// The curves behind [`IntersectObject::UvCurve`] `(i, true)`.
-    pub(crate) uv2: &'a [Option<Curve>],
+    pub uv2: &'a [Option<Curve>],
 }
 
 impl qf2::CurveOnClassifyObjects<IntersectObject> for IntersectObjects<'_> {

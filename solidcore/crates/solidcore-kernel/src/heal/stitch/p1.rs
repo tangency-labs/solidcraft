@@ -944,9 +944,10 @@ impl StitchEditContext for BorrowedStitchEdits<'_, '_> {
 pub struct Stitch<'c> {
     /// Picks the kept and the deleted object of a glued pair (`m_rStitchCallback`).
     callback: &'c mut dyn StitchCallback,
-    pub(crate) edits: Option<&'c mut dyn StitchEditContext>,
+    /// The caller's notification services ([`StitchEditContext`]), where it follows the edits.
+    pub edits: Option<&'c mut dyn StitchEditContext>,
     /// Geometry-owner identities for the final region-nesting query.
-    pub(crate) query_identity: Option<crate::query::brep::BrepIdentity<'c>>,
+    pub query_identity: Option<crate::query::brep::BrepIdentity<'c>>,
     /// Max 3d distance between coincident edges and vertices (`m_dStitchTol3d`).
     tol_3d: f64,
     /// Find and set the infinite region after gluing (`m_bDoRegionNesting`).

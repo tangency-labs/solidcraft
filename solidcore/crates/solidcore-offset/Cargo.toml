@@ -8,10 +8,12 @@ version = "1.0.1"
 rust-version.workspace = true
 
 [features]
-profile = ["solidcore-kernel/profile"]
+profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-blend/profile"]
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+solidcore-sweep = { version = "1.0.1", path = "../solidcore-sweep" }
+solidcore-blend = { version = "1.0.1", path = "../solidcore-blend" }
 
 [dev-dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel", features = ["test-support"] }

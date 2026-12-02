@@ -887,7 +887,7 @@ pub fn seed_records(
 /// of many small edits of a large B-rep walks each object once, not once per edit. The
 /// store ends exactly as [`seed_records`] leaves it. The progress is shared with the
 /// edits [`with_caller_identities`] runs on `b` under the same keys.
-pub(crate) fn seed_records_since(
+pub fn seed_records_since(
     records: &mut crate::topology::topology::NotifyRecords,
     b: &mut Brep,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
@@ -1477,7 +1477,7 @@ fn seed_records_once(
 ///
 /// `InvalidInput`, before anything changes, when they are already lent: a lent edit
 /// nested in another would notify nobody, in another domain.
-pub(crate) fn with_lent_context<R>(
+pub fn with_lent_context<R>(
     k: &mut Kernel,
     run: impl FnOnce(&mut Kernel, &mut Context) -> R,
 ) -> Result<R> {

@@ -150,7 +150,7 @@ pub struct Caches {
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
-    pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    pub fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
     /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
     /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
@@ -882,7 +882,7 @@ impl WorkCounters {
     }
 
     /// Counts one ball section solved square to a blended edge.
-    pub(crate) fn add_ball_section(&self) {
+    pub fn add_ball_section(&self) {
         self.ball_sections
             .set(self.ball_sections.get().saturating_add(1));
     }
@@ -894,19 +894,19 @@ impl WorkCounters {
     }
 
     /// Counts one intersection of a blend's section with a face.
-    pub(crate) fn add_band_face_solve(&self) {
+    pub fn add_band_face_solve(&self) {
         self.band_face_solves
             .set(self.band_face_solves.get().saturating_add(1));
     }
 
     /// Counts one intersection of an edge with a station's plane.
-    pub(crate) fn add_band_edge_solve(&self) {
+    pub fn add_band_edge_solve(&self) {
         self.band_edge_solves
             .set(self.band_edge_solves.get().saturating_add(1));
     }
 
     /// Counts one pair of rails the band check samples.
-    pub(crate) fn add_band_pair_sampled(&self) {
+    pub fn add_band_pair_sampled(&self) {
         self.band_pairs_sampled
             .set(self.band_pairs_sampled.get().saturating_add(1));
     }
@@ -998,13 +998,13 @@ impl WorkCounters {
     }
 
     /// Counts one copy of a body keep features reads feature walls from.
-    pub(crate) fn add_wall_body_copy(&self) {
+    pub fn add_wall_body_copy(&self) {
         self.wall_body_copies
             .set(self.wall_body_copies.get().saturating_add(1));
     }
 
     /// Counts one crease keep features computes between a sheet face and a wall.
-    pub(crate) fn add_keep_feature_crease(&self) {
+    pub fn add_keep_feature_crease(&self) {
         self.keep_feature_creases
             .set(self.keep_feature_creases.get().saturating_add(1));
     }
@@ -1081,7 +1081,7 @@ impl WorkCounters {
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.
-    pub(crate) fn add_target_record_seeding(&self) {
+    pub fn add_target_record_seeding(&self) {
         self.target_record_seedings
             .set(self.target_record_seedings.get().saturating_add(1));
     }
@@ -1099,7 +1099,7 @@ impl WorkCounters {
     }
 
     /// Counts one ball corner's certified root.
-    pub(crate) fn add_ball_certified_root(&self) {
+    pub fn add_ball_certified_root(&self) {
         self.ball_certified_roots
             .set(self.ball_certified_roots.get().saturating_add(1));
     }

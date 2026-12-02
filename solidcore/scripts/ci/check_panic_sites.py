@@ -44,9 +44,8 @@ from pathlib import Path
 
 LIST = Path("scripts/ci/panic-sites.tsv")
 # solidcore and the STEP crates SolidCraft links (solidcore-step: SolidCraft's STEP reader,
-# moved in by tangency-labs/solidcraft#13979). nurbs-grid-mesh is not here: nothing depends on
-# it, and docs/layers.md has it merged into solidcore-tess and then deleted.
-CRATES = ["solidcore", "solidcore-kernel", "solidcore-offset", "step-export", "solidcore-step", "solidcore-cadir"]
+# moved in by tangency-labs/solidcraft#13979).
+CRATES = ["solidcore", "solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-step-export", "solidcore-step", "solidcore-cadir"]
 COLUMNS = ["file", "fn", "pattern", "n", "status", "code", "reason"]
 
 # clippy `disallowed-methods` path -> pattern name. Only calls that can panic on their
@@ -104,7 +103,16 @@ LINTS = [
 # a non-zero literal divisor; the only other type with DivAssign/RemAssign is Vec3, allowed.
 DIVISION = {"/": "int-div", "%": "int-rem"}
 COMPOUND = re.compile(r"^[^=]*?([/%])=")
-SIDE_EFFECTS_ALLOWED = ["Vec3", "geom::vector3d::Vec3", "solidcore::geom::vector3d::Vec3"]
+SIDE_EFFECTS_ALLOWED = [
+    "Vec3",
+    "geom::vector3d::Vec3",
+    "solidcore::geom::vector3d::Vec3",
+    # as the layer crates above the kernel name it
+    "solidcore_kernel::geom::vector3d::Vec3",
+    "solidcore_kernel::Vec3",
+    "solidcore_kernel::math::Vec3",
+    "solidcore_kernel::geom::Vec3",
+]
 
 INT = r"(?:_?(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize))?"
 LIT = r"[1-9][0-9_]*" + INT

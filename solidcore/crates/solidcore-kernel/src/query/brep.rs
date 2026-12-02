@@ -96,7 +96,7 @@
 
 mod ray;
 
-pub(crate) use ray::solve_mutable_brep_point;
+pub use ray::solve_mutable_brep_point;
 pub use ray::PreparationRequest;
 pub use ray::RayPreparation;
 pub(crate) use ray::RaySurfaceContext;
@@ -1040,7 +1040,7 @@ impl<'a> BrepQuery<'a> {
 
     /// The kept face caches of this query.
     #[must_use]
-    pub(crate) const fn face_caches(&self) -> &ray::KeptFaceCaches {
+    pub const fn face_caches(&self) -> &ray::KeptFaceCaches {
         &self.face_caches
     }
 

@@ -374,10 +374,10 @@ pub enum SolidError {
         /// Entity involved, when known (the [`SolidError::Upstream`]'s).
         entity: Option<EntityRef>,
         /// Why there is no room, when the refusal names it.
-        reason: Option<crate::blend::fillet_executive::NoRoomReason>,
+        reason: Option<blend::NoRoomReason>,
         /// The largest size that builds: a radius, a factor on two offsets, or a chord
-        /// width ([`crate::blend::fillet_executive::FitKind`]), for the blend of `fit.edge`.
-        fit: crate::blend::fillet_executive::FitSize<EdgeId>,
+        /// width ([`crate::error::blend::FitKind`]), for the blend of `fit.edge`.
+        fit: blend::FitSize<EdgeId>,
     },
 
     /// A failure in solidcore's own terms: the stage, what failed, the entity and the
@@ -387,7 +387,7 @@ pub enum SolidError {
     Failed(Box<Failure>),
 
     /// A blend refused on one of its edges or corners, with what an application words it
-    /// with ([`crate::blend::blend_refusal::BlendRefusal`]): an edge with no blend, a round
+    /// with ([`crate::error::blend::BlendRefusal`]): an edge with no blend, a round
     /// too small to change the part, a blend that cannot end where its edge runs on
     /// tangentially, a setback too short or too long, a chamfer's angle past the other
     /// face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
@@ -399,7 +399,7 @@ pub enum SolidError {
         /// Upstream `SmStatus` value.
         code: i32,
         /// What was refused, and why.
-        refusal: crate::blend::blend_refusal::BlendRefusal,
+        refusal: blend::BlendRefusal,
     },
 
     /// A round refused for the room it leaves or takes, with what the refusal found
@@ -572,7 +572,7 @@ fn fmt_entity(entity: Option<EntityRef>) -> String {
 
 /// An edge of the caller's body (the target an operation edits), as a failure's [`Site`]
 /// names it. Built only by the mapping from an operation's own objects to the caller's
-/// body (for the blend, [`TargetEdge::of_fillet_object`], the mapping the fillet session's
+/// body (for the blend, `OfFilletObject::of_fillet_object`, the mapping the fillet session's
 /// `fit_size` uses; for offsets, the executive's provenance, `OffsetExecutive::original_edge`), so an id of an intermediate body cannot be named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetEdge(EdgeId);
@@ -585,32 +585,7 @@ pub struct TargetFace(FaceId);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetVertex(VertexId);
 
-/// The topology of the caller's body a blend object is, when it is that: an object of the
-/// fillet session's target body ([`crate::blend::fillet_classification::FilletBody::Target`]).
-fn target_entity(
-    object: &crate::blend::fillet_executive::session::FilletObject,
-) -> Option<EntityRef> {
-    use crate::blend::fillet_classification::FilletBody;
-    use crate::blend::fillet_executive::session::FilletObject;
-    match *object {
-        FilletObject::Topology(FilletBody::Target, entity) => Some(entity),
-        _ => None,
-    }
-}
-
 impl TargetEdge {
-    /// The edge of the caller's body a blend object is: `Some` only for an edge of the fillet
-    /// session's target body.
-    #[must_use]
-    pub(crate) fn of_fillet_object(
-        object: &crate::blend::fillet_executive::session::FilletObject,
-    ) -> Option<Self> {
-        match target_entity(object)? {
-            EntityRef::Edge(e) => Some(Self(e)),
-            _ => None,
-        }
-    }
-
     /// The edge `edge` of the caller's body, named by an operation that works on that body
     /// itself (a weld bead's refusal, #15129).
     #[must_use]
@@ -626,18 +601,6 @@ impl TargetEdge {
 }
 
 impl TargetFace {
-    /// The face of the caller's body a blend object is: `Some` only for a face of the fillet
-    /// session's target body.
-    #[must_use]
-    pub(crate) fn of_fillet_object(
-        object: &crate::blend::fillet_executive::session::FilletObject,
-    ) -> Option<Self> {
-        match target_entity(object)? {
-            EntityRef::Face(f) => Some(Self(f)),
-            _ => None,
-        }
-    }
-
     /// The face's id in the caller's body.
     #[must_use]
     pub const fn id(self) -> FaceId {
@@ -653,18 +616,6 @@ impl TargetFace {
 }
 
 impl TargetVertex {
-    /// The vertex of the caller's body a blend object is: `Some` only for a vertex of the
-    /// fillet session's target body.
-    #[must_use]
-    pub(crate) fn of_fillet_object(
-        object: &crate::blend::fillet_executive::session::FilletObject,
-    ) -> Option<Self> {
-        match target_entity(object)? {
-            EntityRef::Vertex(v) => Some(Self(v)),
-            _ => None,
-        }
-    }
-
     /// The vertex `vertex` of the caller's body, named by an operation that works on that
     /// body itself (a weld bead's refusal, #15129).
     #[must_use]
@@ -814,9 +765,9 @@ impl FitMeasure {
     }
 }
 
-impl From<crate::blend::fillet_executive::FitKind> for FitMeasure {
-    fn from(kind: crate::blend::fillet_executive::FitKind) -> Self {
-        use crate::blend::fillet_executive::FitKind;
+impl From<blend::FitKind> for FitMeasure {
+    fn from(kind: blend::FitKind) -> Self {
+        use crate::error::blend::FitKind;
         match kind {
             FitKind::Radius => Self::Radius,
             FitKind::Scale => Self::Scale,
@@ -1493,7 +1444,7 @@ pub enum ErrorKind {
     /// A round that ends where its edge runs on tangentially into an edge that is not
     /// blended, in a shape the kernel does not build. Not a matter of size: the way out is to
     /// blend the edge it runs on into with it
-    /// ([`crate::blend::blend_refusal::BlendRefusal::ContinuesInto`]).
+    /// ([`crate::error::blend::BlendRefusal::ContinuesInto`]).
     TangentContinuationEnd = 128,
     /// A blend past its faces keeps no length of its edge, no corner taking any of it: the
     /// trim takes the whole of it.
@@ -1700,7 +1651,7 @@ impl ErrorKind {
     /// The kind of an error that carries only a C++ status ([`SolidError::Upstream`],
     /// until it is retired): the status's kind where solidcore has one for it,
     /// [`ErrorKind::Failed`] otherwise.
-    pub(crate) const fn of_status(status: i32) -> Self {
+    pub const fn of_status(status: i32) -> Self {
         match status {
             SM_ERR_INVALID_INPUT => Self::InvalidInput,
             SM_ERR_NULL_POINTER => Self::Missing,
@@ -2616,9 +2567,7 @@ mod tests {
     fn an_errors_class_is_the_one_its_cause_chain_gives() {
         let refusal = SolidError::blend(
             "blend::op",
-            blend::BlendFailure::NoRoom(
-                crate::blend::fillet_executive::NoRoomReason::BallDoesNotFit,
-            ),
+            blend::BlendFailure::NoRoom(blend::NoRoomReason::BallDoesNotFit),
         );
         let defect = SolidError::blend("blend::op", blend::BlendFailure::StageFailed);
         let unported = SolidError::unported("topology::callee", "u");
@@ -2635,9 +2584,7 @@ mod tests {
             .into_error();
         let refusal_over_defect = Failure::new(
             "blend::op",
-            blend::BlendFailure::NoRoom(
-                crate::blend::fillet_executive::NoRoomReason::BallDoesNotFit,
-            ),
+            blend::BlendFailure::NoRoom(blend::NoRoomReason::BallDoesNotFit),
         )
         .caused_by(defect.clone())
         .into_error();
@@ -3005,9 +2952,7 @@ mod tests {
         assert!(tangent.is_refusal() && !tangent.sized());
         let refused = SolidError::blend(
             "blend::op",
-            blend::BlendFailure::NoRoom(
-                crate::blend::fillet_executive::NoRoomReason::TangentContinuationEndUnsupported,
-            ),
+            blend::BlendFailure::NoRoom(blend::NoRoomReason::TangentContinuationEndUnsupported),
         );
         assert_eq!(refused.kind(), tangent);
         assert!(refused.is_refusal() && !refused.sized());
@@ -3739,14 +3684,15 @@ mod tests {
 /// Samples for the tests of the decisions that read [`SolidError::upstream_status`] (#13790):
 /// typed failures that replaced an [`SolidError::Upstream`], and typed failures that never
 /// stood for an upstream status.
-#[cfg(test)]
-pub(crate) mod replaced_upstream_samples {
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::missing_panics_doc, reason = "samples for tests")]
+pub mod replaced_upstream_samples {
     use super::SolidError;
 
     /// The typed failures of five areas that replaced an `Upstream` with `code` (#13790):
     /// an intersection's, a geometry utility's, a topology routine's, an offset routine's and
     /// a blend routine's, at `entity` when one is given.
-    pub(crate) fn replaced_upstream(
+    pub fn replaced_upstream(
         operation: &'static str,
         code: i32,
         entity: Option<crate::error::EntityRef>,
@@ -3784,7 +3730,7 @@ pub(crate) mod replaced_upstream_samples {
 
     /// Typed failures with `code` that never stood for an upstream status (#13790): a sweep's
     /// station cap and a curve length's floor.
-    pub(crate) fn native_failures(operation: &'static str, code: i32) -> [SolidError; 2] {
+    pub fn native_failures(operation: &'static str, code: i32) -> [SolidError; 2] {
         use crate::error::{curve::CurveFailure, sweep::SweepFailure, Failure, Reason};
         let typed = |reason: Reason| {
             Failure::new(operation, reason)

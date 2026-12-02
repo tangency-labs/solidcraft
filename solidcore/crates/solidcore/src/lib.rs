@@ -5,5 +5,7 @@
 //! wherever the module lives. The kernel's documentation is [`solidcore_kernel`]'s.
 #![forbid(unsafe_code)]
 
+pub use solidcore_blend::blend;
 pub use solidcore_kernel::*;
 pub use solidcore_offset::{offset, topology};
+pub use solidcore_sweep::{prism, sweep};

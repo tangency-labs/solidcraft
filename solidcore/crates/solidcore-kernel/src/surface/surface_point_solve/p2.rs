@@ -1377,7 +1377,7 @@ pub(crate) fn with_out_of_bounds_enabled(surface: &Surface) -> Result<Option<Sur
 /// # Errors
 ///
 /// Those of [`Surface::check_evaluation_copy_depth`] and of `f`.
-pub(crate) fn with_out_of_bounds_enabled_in_place<R>(
+pub fn with_out_of_bounds_enabled_in_place<R>(
     surface: &Surface,
     f: impl FnOnce() -> Result<R>,
 ) -> Result<R> {

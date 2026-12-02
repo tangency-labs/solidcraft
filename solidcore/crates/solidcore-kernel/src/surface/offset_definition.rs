@@ -474,7 +474,7 @@ impl OffsetDefinition {
     /// The exact offset of the extrusion translates its section by the same sweep vector.
     /// Interpolate that section with its own one-sided derivatives at every knot and use
     /// the replacement only if the original offset certificate also covers it.
-    pub(crate) fn closed_chamfer_support(
+    pub fn closed_chamfer_support(
         &self,
         k: &Kernel,
         surface: &Surface,
