@@ -14,11 +14,11 @@
 //! overflow).
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::validate_plane;
 use solidcraft_kernel::affine;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::{DocError, Result};
 

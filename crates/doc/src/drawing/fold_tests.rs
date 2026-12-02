@@ -1,6 +1,6 @@
 use super::*;
-use solidcore_record::Vec2;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, ViewFrame, basis_looking, projected_basis};
+use solidcraft_kernel::api::record::Vec2;
 
 const EPS: f64 = 1e-12;
 
