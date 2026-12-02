@@ -12,6 +12,7 @@
 //! them, and they have the same view as any other thread (no classes, one tap drill: [`Standing::UserDefined`]).
 //!
 //! ```
+//! # use solidcore_kernel as solidcore; // the crate these paths are read through
 //! use solidcore::threads::catalogue::{self, Item, Unit};
 //! use solidcore::threads::ThreadFailure;
 //! use solidcore::SolidError;

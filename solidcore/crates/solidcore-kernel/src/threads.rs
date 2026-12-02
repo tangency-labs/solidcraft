@@ -23,6 +23,7 @@
 //! (`Custom 10x1.5x60`, `Custom Tr20x2.5`; [`custom`]), read and built as any other thread.
 //!
 //! ```
+//! # use solidcore_kernel as solidcore; // the crate these paths are read through
 //! use solidcore::threads::catalogue::{self, Item, Pitch, Unit};
 //! use solidcore::threads::ThreadFailure;
 //! use solidcore::SolidError;
@@ -102,6 +103,7 @@
 //! # A family's own API
 //!
 //! ```
+//! # use solidcore_kernel as solidcore; // the crate these paths are read through
 //! use solidcore::threads::unified::{self, Class, Options, Series};
 //!
 //! let t = unified::find(0.25, 20.0)?; // a thread of a series, by diameter (inches) and threads per inch
