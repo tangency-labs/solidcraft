@@ -74,6 +74,12 @@ pub struct Inverse {
     pub height_rate: Ivl,
 }
 
+impl Inverse {
+    pub(super) const fn parameter(&self) -> Ivl {
+        self.source
+    }
+}
+
 struct GraphDerivative {
     radius: Ivl,
     height_by_radius: Ivl,

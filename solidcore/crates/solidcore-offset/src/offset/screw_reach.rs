@@ -87,18 +87,27 @@ pub(crate) fn prepare_offset(
     body: &Brep,
     selected: &[FaceId],
     distance: f64,
+    ordinary_offset: impl Fn(FaceId) -> Result<Surface>,
 ) -> Result<Option<Vec<(FaceId, Surface)>>> {
     if selected.is_empty() {
         return Ok(None);
     }
     let all = crate::topology::brep::p1::faces(body, None)?;
     let mut sources = Vec::new();
+    let mut lands = Vec::new();
     for &id in &all {
         let Some(surface) = body.face(id)?.surface.as_ref() else {
             return Ok(None);
         };
         let moves = selected.contains(&id);
-        if !moves && surface.kept_sweep().is_none() {
+        if surface.kept_sweep().is_none() {
+            if moves {
+                if !matches!(surface.kind_with_nurb(k)?, SurfaceKind::Cone(c) if c.canonical().semi_angle_deg == 0.0)
+                {
+                    return Ok(None);
+                }
+                lands.push(id);
+            }
             continue;
         }
         let Some(definition) = crate::sweep::screw::verified_screw_definition(k, surface)? else {
@@ -126,11 +135,11 @@ pub(crate) fn prepare_offset(
     if sources.len() < 2
         || sources
             .iter()
-            .any(|(_, definition, _)| definition.screw() != common.screw())
+            .any(|(_, definition, _)| !family::same_motion(definition.screw(), common.screw()))
     {
         return Ok(None);
     }
-    let replacements = sources
+    let mut replacements = sources
         .into_iter()
         .map(|(id, definition, signed)| {
             let fitted = crate::sweep::screw::offset_screw_support(
@@ -142,6 +151,9 @@ pub(crate) fn prepare_offset(
             Ok((id, fitted))
         })
         .collect::<Result<Vec<_>>>()?;
+    for id in lands {
+        replacements.push((id, ordinary_offset(id)?));
+    }
     let all_surfaces = all
         .iter()
         .map(|&id| {
@@ -248,8 +260,9 @@ pub fn thread_extension_reach(
                 if a.origin != b.origin || a.semi_angle_deg != 0.0 || b.semi_angle_deg != 0.0 {
                     return Ok(None);
                 }
-                // This stage only treats lands that stay on their original chart.
-                if a != b
+                // Radius can change while the axis and both parameter charts stay fixed.
+                if a.swap_uv != b.swap_uv
+                    || a.inside_out != b.inside_out
                     || old.rev().step_uv_domain() != new.rev().step_uv_domain()
                     || old.rev().base().natural_uv_domain() != new.rev().base().natural_uv_domain()
                 {
@@ -474,11 +487,26 @@ pub fn thread_extension_reach(
             cap_needs.push((id, need));
         }
     }
-    if band.first_event(1.0)?.is_some() {
-        return Err(SolidError::invalid_input(
+    if let Some(event) = band.first_event(1.0)? {
+        let mut magnitude = Ivl::from(0.0);
+        for rate in band
+            .flanks
+            .iter()
+            .map(|flank| flank.distance.rate)
+            .chain(radii.into_iter().map(|radius| radius.rate))
+        {
+            magnitude = Ivl::new(magnitude.lo.max(rate.mig()), magnitude.hi.max(rate.mag()));
+        }
+        let limit = event * magnitude;
+        return Err(crate::error::Failure::new(
             ORDER_LOST,
-            "the screw offset would lose the ordering of its neighboring flanks",
-        ));
+            crate::error::offset::OffsetFailure::SectionOrderLost {
+                faces: [first.0, second.0],
+                distance: magnitude.mid(),
+                limit: [limit.lo, limit.hi],
+            },
+        )
+        .into_error());
     }
     let roots = band.certify()?;
     for (((wall, family), flank), root) in [first, second]

@@ -632,7 +632,8 @@ pub fn offset_screw_support(
     }
     let motion = definition
         .screw()
-        .ok_or_else(|| bad("a general path is not a screw motion"))?;
+        .and_then(ScrewMotion::invariant_motion)
+        .ok_or_else(|| bad("expected an invariant screw motion"))?;
     let mut source = definition
         .affine_screw_source()?
         .ok_or_else(|| bad("a normal screw offset requires an affine polynomial source"))?;
@@ -642,14 +643,14 @@ pub fn offset_screw_support(
     }
     source.distance += distance * b.signum() * d.signum() * if swapped { -1.0 } else { 1.0 };
     let domain = definition.profile().natural_interval();
-    let (profile, _) = source.section(motion)?.approximate_profile(
+    let (profile, _) = source.section(&motion)?.approximate_profile(
         source.parameters,
         [domain.min(), domain.max()],
         tolerance * 0.25,
     )?;
     let mut offset = ProceduralSweep::create_normal_offset(
         &profile,
-        motion.clone(),
+        motion,
         definition.stations(),
         definition.half_angles(),
         source,
@@ -685,10 +686,10 @@ pub fn verified_screw_definition<'a>(
     k: &Kernel,
     surface: &'a Surface,
 ) -> Result<Option<&'a ProceduralSweep>> {
-    let Some(definition) = surface
-        .kept_sweep()
-        .filter(|d| d.screw().is_some_and(|m| m.law().is_none()))
-    else {
+    let Some(definition) = surface.kept_sweep().filter(|d| {
+        d.screw()
+            .is_some_and(ScrewMotion::has_zero_radial_displacement)
+    }) else {
         return Ok(None);
     };
     if definition.is_label() {
@@ -722,15 +723,7 @@ pub fn verified_screw_definition<'a>(
         else {
             return Ok(None);
         };
-        let (Some(a), Some(b)) = (a.gw_nurb(), b.gw_nurb()) else {
-            return Ok(None);
-        };
-        if a.p() != b.p()
-            || a.q() != b.q()
-            || a.u_knots() != b.u_knots()
-            || a.v_knots() != b.v_knots()
-            || !a.rows().eq(b.rows())
-        {
+        if !definition.matches_rebuilt_net(a, b)? {
             return Ok(None);
         }
     }
@@ -860,7 +853,7 @@ fn screw_wall_on_chart(
     let motion = definition
         .screw()
         .ok_or_else(|| bad("a general path is not a screw motion"))?;
-    if motion.law().is_some() {
+    if !motion.has_zero_radial_displacement() {
         return Err(bad("a normal screw wall needs an invariant motion"));
     }
     let profile = definition.profile();

@@ -946,11 +946,9 @@ fn a_wall_thicker_than_its_face_curves_is_refused_naming_the_largest() {
 /// A thread's flank moved along its normal (#15661, #15715, #16866): an M12 x 1.75 groove, its
 /// walls joined across the turns as a modelled thread's are, cut one pitch deep into a 6 rod; the
 /// lower flank, one B-spline face between the root and crest cylinders and the caps, moves out
-/// and in. Its new surface is the offset of the flank's net, and how far the root and crest must
-/// reach to meet it is proved: the move is no longer refused for want of that bound. The body
-/// builds once the offset's loops close across the moved flank's ends (still refused there: "a
-/// gap in its offset's loops cannot be bridged"); then it must pass the check and gain the
-/// volume of the closed form below.
+/// and in. A regular moved body must pass the check and gain the volume of the closed form
+/// below. A move that crosses the neighboring turn's crest must report the certified interval
+/// of the first land closure.
 ///
 /// The flank is the screw surface `z = f(r) + c ψ` (`c = P / 2π`, `ψ` the turn from the
 /// profile's plane), `f(r) = low − t (r − root)` with `t = tan 30°`. Its unit normal out of the
@@ -999,26 +997,41 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
         (g(a) + g(b) + inner) * h / 3.0
     };
     let area = height / c * simpson(&|r| normal_length(r) * r, root, crest);
+    // The moved point's radius, height above `c ψ` and `r′²/2`'s rate along `s`.
+    let moved = |s: f64, d: f64| {
+        let l = normal_length(s);
+        let l_s = -c * c / (s * s * s) / l;
+        let (a, b) = (s + d * t / l, d * c / (s * l));
+        let a_s = 1.0 - d * t * l_s / (l * l);
+        let b_s = -d * c * (l + s * l_s) / (s * l * s * l);
+        ((a * a + b * b).sqrt(), f(s) + d / l + c * b.atan2(a), a * a_s + b * b_s)
+    };
+    // The radius whose point moves to `r`, by bisection (`r′` rises with `s`).
+    let from = |r: f64, d: f64| {
+        let (mut lo, mut hi) = (r - 2.0 * d.abs(), r + 2.0 * d.abs());
+        for _ in 0..200 {
+            let m = 0.5 * (lo + hi);
+            if moved(m, d).0 < r { lo = m } else { hi = m }
+        }
+        0.5 * (lo + hi)
+    };
+    let crest_land = |d: f64| pitch - (high + t * (crest - root) - moved(from(crest, d), d).1);
     for d in [0.3, -0.2] {
-        // the moved point's radius, height above `c ψ` and `r′²/2`'s rate along `s`
-        let moved = |s: f64| {
-            let l = normal_length(s);
-            let l_s = -c * c / (s * s * s) / l;
-            let (a, b) = (s + d * t / l, d * c / (s * l));
-            let a_s = 1.0 - d * t * l_s / (l * l);
-            let b_s = -d * c * (l + s * l_s) / (s * l * s * l);
-            ((a * a + b * b).sqrt(), f(s) + d / l + c * b.atan2(a), a * a_s + b * b_s)
-        };
-        // the radius whose point moves to `r`, by bisection (`r′` rises with `s`)
-        let from = |r: f64| {
-            let (mut lo, mut hi) = (r - 2.0 * d.abs(), r + 2.0 * d.abs());
-            for _ in 0..200 {
-                let m = 0.5 * (lo + hi);
-                if moved(m).0 < r { lo = m } else { hi = m }
-            }
-            0.5 * (lo + hi)
-        };
-        let gained = simpson(&|s| moved(s).1 * moved(s).2, from(root), from(crest));
+        if crest_land(d) <= 0.0 {
+            let why = match offset_faces(&thread, &[pick], TOL, d) {
+                Ok(_) => panic!("the crest land closes by d {d}"),
+                Err(e) => e.to_string(),
+            };
+            let (_, interval) = why.split_once("bounded by [").unwrap_or_else(|| panic!("expected a certified land closure: {why}"));
+            let (bounds, _) = interval.split_once(']').unwrap();
+            let (lo, hi) = bounds.split_once(", ").unwrap();
+            let lo = lo.parse::<f64>().unwrap();
+            let hi = hi.parse::<f64>().unwrap();
+            assert!(0.0 < lo && lo <= hi && hi < d.abs(), "{why}");
+            assert!(crest_land(-lo) >= -1e-10 && crest_land(-hi) <= 1e-10, "{why}");
+            continue;
+        }
+        let gained = simpson(&|s| moved(s, d).1 * moved(s, d).2, from(root, d), from(crest, d));
         let lost = (low + t * root) * (crest * crest - root * root) / 2.0 - t * (crest.powi(3) - root.powi(3)) / 3.0;
         let want = height / c * (gained - lost);
         let body = match offset_faces(&thread, &[pick], TOL, d) {

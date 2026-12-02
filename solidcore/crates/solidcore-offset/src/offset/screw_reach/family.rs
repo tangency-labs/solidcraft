@@ -64,7 +64,8 @@ impl<'a> Family<'a> {
 }
 
 pub(super) fn same_motion(a: Option<&ScrewMotion>, b: Option<&ScrewMotion>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if a == b)
+    matches!((a, b), (Some(a), Some(b))
+        if a.invariant_motion().is_some_and(|a| Some(a) == b.invariant_motion()))
 }
 
 pub(super) fn collect<'a>(

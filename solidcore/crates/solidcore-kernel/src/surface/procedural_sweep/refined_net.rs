@@ -163,6 +163,36 @@ impl CoefficientError {
     }
 }
 
+/// Pointwise distance of two positive-weight nets in the same parameter chart.
+pub(super) fn chart_distance(actual: &Nurbs, rebuilt: &Nurbs) -> Result<Option<Ivl>> {
+    if actual.array_sizes() != rebuilt.array_sizes()
+        || actual.degrees() != rebuilt.degrees()
+        || actual.u_knots() != rebuilt.u_knots()
+        || actual.v_knots() != rebuilt.v_knots()
+    {
+        return Ok(None);
+    }
+    let mut error = CoefficientError::default();
+    for (stored, expected) in actual.rows().flatten().zip(rebuilt.rows().flatten()) {
+        if [stored.w, expected.w]
+            .into_iter()
+            .any(|w| !(w.is_finite() && w > 0.0))
+        {
+            return Ok(None);
+        }
+        error.include(
+            [
+                Ivl::from(expected.x),
+                Ivl::from(expected.y),
+                Ivl::from(expected.z),
+            ],
+            Ivl::from(expected.w),
+            *stored,
+        )?;
+    }
+    Ok(Some(error.bound()))
+}
+
 /// Build a refined net in definition coordinates and return its complete bound.
 /// The exact evaluator uses the stored axis, while the ideal net uses its exact
 /// normalization. Enclose that difference separately before accepting the net.

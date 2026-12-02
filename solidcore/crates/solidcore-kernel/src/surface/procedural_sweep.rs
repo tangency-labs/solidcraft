@@ -283,6 +283,25 @@ impl ScrewMotion {
         self.law.as_ref()
     }
 
+    /// Whether this motion has no radial displacement. A zero law still
+    /// records where the original builder partitioned the faces.
+    #[must_use]
+    pub fn has_zero_radial_displacement(&self) -> bool {
+        self.law()
+            .is_none_or(|law| law.offsets().iter().all(|value| *value == 0.0))
+    }
+
+    /// Preserve the rigid screw motion while removing a zero radial law.
+    #[must_use]
+    pub fn invariant_motion(&self) -> Option<Self> {
+        self.has_zero_radial_displacement().then_some(Self {
+            origin: self.origin,
+            axis: self.axis,
+            pitch: self.pitch,
+            law: None,
+        })
+    }
+
     /// Rodrigues: `v` turned right-handed about the axis by `a`.
     fn turn(&self, v: Vec3, a: f64) -> Vec3 {
         let k = self.axis;
@@ -751,6 +770,26 @@ impl ProceduralSweep {
         Ok(net)
     }
 
+    /// Verify every saved control coefficient against the rebuilt screw net.
+    /// Correspondence requires the same knot vectors and positive weights.
+    /// Accept at most the ordinary construction's numerical error floor.
+    ///
+    /// # Errors
+    /// Invalid net coefficients or the unchecked reference's numerical floor.
+    pub fn matches_rebuilt_net(
+        &self,
+        saved: &BSplineSurface,
+        rebuilt: &BSplineSurface,
+    ) -> Result<bool> {
+        let (Some(a), Some(b)) = (saved.gw_nurb(), rebuilt.gw_nurb()) else {
+            return Ok(false);
+        };
+        let Some(gap) = refined_net::chart_distance(a, b)? else {
+            return Ok(false);
+        };
+        Ok(gap.hi <= self.floor()?)
+    }
+
     /// The original source for a normal-offset wall.
     #[must_use]
     pub fn normal_offset_source(&self) -> Option<NormalOffsetSource> {
@@ -763,7 +802,10 @@ impl ProceduralSweep {
     /// # Errors
     /// Those of reading the profile's canonical curve.
     pub fn affine_screw_source(&self) -> Result<Option<NormalOffsetSource>> {
-        if self.screw().is_none_or(|motion| motion.law().is_some()) {
+        if self
+            .screw()
+            .is_none_or(|motion| !motion.has_zero_radial_displacement())
+        {
             return Ok(None);
         }
         if let Some(source) = self.normal_offset_source() {

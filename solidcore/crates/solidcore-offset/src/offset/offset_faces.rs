@@ -1096,6 +1096,44 @@ fn retained_offset_target_patch(
     Ok(true)
 }
 
+/// Offset one ordinary face with the existing geometry-creation executive.
+fn ordinary_face_offset(
+    k: &Kernel,
+    b: &Brep,
+    make: &OffsetGeometryCreation,
+    f: FaceId,
+    distance: f64,
+) -> Result<Surface> {
+    let mut fu = crate::topology::face::p2::outer_faceuse(b, f)?;
+    if let (Some(x), true) = (fu, distance < 0.0) {
+        fu = b.faceuse(x)?.mate;
+    }
+    let Some(fu) = fu else {
+        return Err(
+            Failure::new(OP, OffsetFailure::FaceHasNoOuterFaceuse { face: f })
+                .with_status(SM_ERR_INVALID_INPUT)
+                .into_error(),
+        );
+    };
+    let mut adapter = MoveBrep {
+        b,
+        surfaces: Vec::new(),
+        curves: Vec::new(),
+    };
+    let (surface, _) =
+        make.faceuse_offset_with_backend(k, &mut adapter, MoveHandle::Faceuse(fu), true)?;
+    // A face whose offset collapses onto its spine has no surface to move to (and
+    // since 758829c no other face's offset is missing without failing).
+    let Some(MoveHandle::NewSurface(i)) = surface else {
+        return Err(failed(OffsetFailure::MoveCollapses { face: f, distance }));
+    };
+    adapter
+        .surfaces
+        .into_iter()
+        .nth(i)
+        .ok_or_else(|| defect(MOVED_SURFACE_NOT_STORED, SM_ERR))
+}
+
 /// Whether face `f` lies on one of `targets` (the fork marks the target surfaces and
 /// asks whether a face's surface carries the mark; see the module deviations): nine
 /// points of the face's surface over its UV domain within `tol` of a target.
@@ -1540,7 +1578,10 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
-        let exact = super::screw_reach::prepare_offset(k, b, &moved, distance);
+        let make = OffsetGeometryCreation::new(distance.abs(), tol);
+        let exact = super::screw_reach::prepare_offset(k, b, &moved, distance, |id| {
+            ordinary_face_offset(k, b, &make, id, distance)
+        });
         match exact {
             Ok(Some(replacements)) => {
                 let targets = replacements
@@ -1570,38 +1611,10 @@ impl OffsetFacesExecutive {
             Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
             Ok(None) | Err(_) => {}
         }
-        let make = OffsetGeometryCreation::new(distance.abs(), tol);
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
         for f in moved {
-            let mut fu = crate::topology::face::p2::outer_faceuse(b, f)?;
-            if let (Some(x), true) = (fu, distance < 0.0) {
-                fu = b.faceuse(x)?.mate;
-            }
-            let Some(fu) = fu else {
-                return Err(
-                    Failure::new(OP, OffsetFailure::FaceHasNoOuterFaceuse { face: f })
-                        .with_status(SM_ERR_INVALID_INPUT)
-                        .into_error(),
-                );
-            };
-            let mut adapter = MoveBrep {
-                b,
-                surfaces: Vec::new(),
-                curves: Vec::new(),
-            };
-            let (surface, _) =
-                make.faceuse_offset_with_backend(k, &mut adapter, MoveHandle::Faceuse(fu), true)?;
-            // A face whose offset collapses onto its spine has no surface to move to (and
-            // since 758829c no other face's offset is missing without failing).
-            let Some(MoveHandle::NewSurface(i)) = surface else {
-                return Err(failed(OffsetFailure::MoveCollapses { face: f, distance }));
-            };
-            let surface = adapter
-                .surfaces
-                .into_iter()
-                .nth(i)
-                .ok_or_else(|| defect(MOVED_SURFACE_NOT_STORED, SM_ERR))?;
+            let surface = ordinary_face_offset(k, b, &make, f, distance)?;
             faces.push(f);
             surfaces.push(surface);
         }

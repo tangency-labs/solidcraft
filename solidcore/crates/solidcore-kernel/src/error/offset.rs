@@ -545,6 +545,20 @@ pub enum OffsetFailure {
         /// The face, of the operation's input.
         face: FaceId,
     },
+    /// Periodic thread sections first cease to bound two ordered lands. The
+    /// offset refuses this topology change; it does not assert that the entire
+    /// threaded void has disappeared. All requested displacements are scaled
+    /// together from the input body when locating this event.
+    SectionOrderLost {
+        /// The two retained screw faces whose neighboring sections meet.
+        faces: [FaceId; 2],
+        /// Magnitude of the largest requested face displacement.
+        distance: f64,
+        /// Certified magnitude enclosure of the first boundary-extinction event.
+        /// Its lower endpoint is a lower bound on the supremum of the regular
+        /// ordered thread-band offsets; the limiting zero-width land is refused.
+        limit: [f64; 2],
+    },
     /// A curve where the offset surface meets itself came without its UV curve on one side
     /// (the intersection leaves the entry null), which the merge of the self-intersections
     /// cuts the offset face along. `face` is the input's face whose offset surface it is.
@@ -878,6 +892,9 @@ impl OffsetFailure {
             | Self::Collapses { face, .. }
             | Self::WallsMeetAcross { face, .. }
             | Self::SeamOpened { face }
+            | Self::SectionOrderLost {
+                faces: [face, _], ..
+            }
             | Self::FacesApart { face }
             | Self::PastSide { face, .. }
             | Self::SideMissesFace { face, .. }
@@ -1116,6 +1133,7 @@ impl OffsetFailure {
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
+            | Self::SectionOrderLost { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
@@ -1216,6 +1234,7 @@ impl OffsetFailure {
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
+            | Self::SectionOrderLost { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
@@ -1339,7 +1358,7 @@ impl OffsetFailure {
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
             Self::LoopsCross { .. } => SM_ERR_BAD_INTERSECTIONS,
-            Self::WallsTouch { .. } => SM_ERR_OFFSET_WALLS_TOUCH,
+            Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => SM_ERR_OFFSET_WALLS_TOUCH,
         }
     }
 
@@ -1435,7 +1454,7 @@ impl OffsetFailure {
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
+            Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
         }
     }
 
@@ -1669,6 +1688,18 @@ impl core::fmt::Display for OffsetFailure {
                  curve on the surface it is given (not closed that way, or the lines not on \
                  its seam one period apart): the seam would have no edge",
                 face.index()
+            ),
+            Self::SectionOrderLost {
+                faces: [a, b],
+                distance,
+                limit: [lo, hi],
+            } => write!(
+                f,
+                "thread faces {} and {} lose their section ordering at offset magnitude {distance}: \
+                 the largest offset preserving their ordered lands is bounded by [{lo}, {hi}] \
+                 (the limiting zero-width land is refused)",
+                a.index(),
+                b.index()
             ),
             Self::FacesApart { face } => write!(
                 f,
@@ -3026,6 +3057,7 @@ mod tests {
                 O::RailIntervalsDiffer { .. } => "RailIntervalsDiffer",
                 O::ReachUncertified { .. } => "ReachUncertified",
                 O::SeamOpened { .. } => "SeamOpened",
+                O::SectionOrderLost { .. } => "SectionOrderLost",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
