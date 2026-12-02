@@ -61,6 +61,19 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sketch", Class::Layer(1)),
     // sheet development: solidcore's (solidcore-ops' develop and query) with SolidCraft's wording of its refusals
     ("develop", Class::Layer(1)),
+    // feature maths that left solidcore, one crate a feature area: below the kernel adapter, whose interface families call them
+    ("features-cam", Class::Layer(1)),
+    ("features-cell-grid", Class::Layer(1)),
+    ("features-drawing", Class::Layer(1)),
+    ("features-fabrication", Class::Layer(1)),
+    ("features-frames", Class::Layer(1)),
+    ("features-holes", Class::Layer(1)),
+    ("features-shaft-spline", Class::Layer(1)),
+    ("mesh-fit", Class::Layer(1)),
+    // emboss, lip and dome: built through the kernel adapter, so above it in the same layer
+    ("features-plastic", Class::Layer(1)),
+    // weld beads and weld symbol marks: geom draws the mark, so the crate sits with it
+    ("features-weld", Class::Layer(0)),
     // the B-rep kernel, solidcore (the Rust port of NVIDIA's SMLib, ADR 0002); only the kernel uses it
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
