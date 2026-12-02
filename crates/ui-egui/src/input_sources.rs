@@ -286,7 +286,7 @@ impl Pointers {
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
     pub fn begin_frame(&mut self, frame: PointerFrame, events: &[Event]) -> PlatformTaps {
-        let mut taps = PlatformTaps::default();
+        let mut taps = PlatformTaps { stylus: stylus_touches(&self.contacts, self.pen_contact.is_some(), &frame, events), ..Default::default() };
         let mut pen_lift = None;
         let mut pen_seen = false;
         for e in &frame.events {
@@ -351,10 +351,46 @@ impl Pointers {
         }
         taps.pen_release = pen_lift.and_then(|at| matched_release(at, events));
         taps.pen_down = self.pen_contact.is_some() || pen_seen;
-        taps.stylus = frame.touch_sources.iter().filter(|(_, s)| matches!(s, Source::Pen | Source::Eraser)).map(|(id, _)| *id).collect();
         self.frame = frame;
         taps
     }
+}
+
+/// Keep a pen's mirrored touches with their contact even when the platform leaves the
+/// touch source unnamed. A touch starts at the contact's position; an explicitly named
+/// finger stays a finger. Include this frame's contact samples before its lift is applied,
+/// since a quick contact's touchstart and pen lift can arrive in one frame.
+fn stylus_touches(contacts: &[Contact], tip_down: bool, frame: &PointerFrame, events: &[Event]) -> Vec<egui::TouchId> {
+    let mut stylus: Vec<_> =
+        frame.touch_sources.iter().filter(|(_, s)| matches!(s, Source::Pen | Source::Eraser)).take(MAX_TOUCH_SOURCES).map(|(id, _)| *id).collect();
+    if frame.lost {
+        return stylus;
+    }
+    for (id, pos) in events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Touch { id, phase: egui::TouchPhase::Start, pos, .. } => Some((*id, *pos)),
+            _ => None,
+        })
+        .take(MAX_TOUCH_SOURCES)
+    {
+        if stylus.len() >= MAX_TOUCH_SOURCES {
+            break;
+        }
+        if stylus.contains(&id) || frame.touch_sources.iter().any(|(t, source)| *t == id && *source != Source::Unknown) {
+            continue;
+        }
+        let at = |pen| crate::pencil::is_pen_release(Some(pen), pos);
+        let held = contacts.iter().any(|c| (c.source == Source::Eraser || (c.source == Source::Pen && tip_down)) && c.on_canvas && at(c.last.pos));
+        let pressed = frame
+            .events
+            .iter()
+            .any(|e| e.is_pen() && e.on_canvas && matches!(e.phase, Phase::Down | Phase::Move) && e.buttons & (1 | 32) != 0 && at(e.sample.pos));
+        if held || pressed {
+            stylus.push(id);
+        }
+    }
+    stylus
 }
 
 /// Whether a contact and an event are the same pointer: the same id from the same kind of device

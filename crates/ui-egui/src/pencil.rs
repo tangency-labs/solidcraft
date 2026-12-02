@@ -63,8 +63,9 @@ pub struct PlatformTaps {
     pub finger_down: Option<Pos2>,
     /// A pen tip is on the screen now.
     pub pen_down: bool,
-    /// Touches the platform names a stylus's since the last frame. Safari sends touch events for
-    /// an Apple Pencil as well as pen pointer events, and eframe hands them on as egui touches.
+    /// Touches belonging to a pen: named by the platform or matched to a pen contact.
+    /// Some platforms send touch events as well as pen pointer events, and eframe hands them
+    /// on as egui touches.
     pub stylus: Vec<egui::TouchId>,
     /// Every contact was lost (the window lost the focus): none of them will be heard lifted.
     pub lost: bool,
@@ -126,22 +127,25 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 /// presses and releases the browser makes for it out of the frame, and note finger double-taps.
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
-/// Does nothing with Pencil mode off.
+/// Pen touches leave the frame with Pencil mode off too; fingers keep their usual behavior.
 pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, taps: &PlatformTaps) {
     let finger_down = taps.finger_down;
-    if !app.preferences.pencil_mode {
-        app.viewport.fingers = Fingers::default();
-        return;
+    let pencil = app.preferences.pencil_mode;
+    if !pencil {
+        let pens = std::mem::take(&mut app.viewport.fingers.pens);
+        app.viewport.fingers = Fingers { pens, ..Default::default() };
     }
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
     app.viewport.fingers.ignore_now.clear();
     app.viewport.fingers.promote_now.clear();
     if taps.lost {
-        // Their lifts won't come: no palm may stay to be joined by a later touch.
+        // Their lifts won't come: no old pen touch or palm may keep its id.
+        app.viewport.fingers.pens.clear();
         app.viewport.fingers.palms.clear();
         app.viewport.fingers.promoted.clear();
     }
-    if let Some(p) = finger_down
+    if pencil
+        && let Some(p) = finger_down
         && in_view(app, ctx, p)
     {
         let fingers = &mut app.viewport.fingers;
@@ -161,14 +165,23 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     let mut pen_touches = Vec::new();
     for (device, id, phase, pos) in touches {
         let fingers = &mut app.viewport.fingers;
-        let pen = if phase == TouchPhase::Start { taps.stylus.contains(&id) } else { fingers.pens.contains(&id) };
+        let pen = taps.stylus.contains(&id) || (phase != TouchPhase::Start && fingers.pens.contains(&id));
+        if phase == TouchPhase::Start {
+            // A start is a new contact, even when the platform reuses an old pen touch id.
+            fingers.pens.retain(|p| *p != id);
+        }
         if pen {
             match phase {
-                TouchPhase::Start if fingers.pens.len() < MAX_PENS && !fingers.pens.contains(&id) => fingers.pens.push(id),
+                TouchPhase::Start | TouchPhase::Move if !taps.lost && fingers.pens.len() < MAX_PENS && !fingers.pens.contains(&id) => {
+                    fingers.pens.push(id)
+                }
                 TouchPhase::End | TouchPhase::Cancel => fingers.pens.retain(|p| *p != id),
                 _ => {}
             }
             pen_touches.push(id);
+            continue;
+        }
+        if !pencil {
             continue;
         }
         let starts_in_view = phase == TouchPhase::Start && in_view(app, ctx, pos);
@@ -232,7 +245,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         drop_pen_touches(raw, &pen_touches);
     }
     let fingers = &mut app.viewport.fingers;
-    if !fingers.holding {
+    if !pencil || !fingers.holding {
         return;
     }
     // A touch's press is also where egui learns the finger is (eframe sends no move before it):
