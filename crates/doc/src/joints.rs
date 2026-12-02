@@ -4546,7 +4546,7 @@ pub fn keep_in_place_params(
         let r = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
         if r.abs() < 1e-12 { 0.0 } else { r }
     };
-    let parallel_err = bz.x.hypot(bz.y).atan2(bz.z.abs());
+    let parallel_err = f64::atan2(f64::hypot(bz.x, bz.y), bz.z.abs());
     let require_parallel = |what: &str| -> std::result::Result<(), String> {
         if parallel_err > ANG_TOL {
             return Err(format!(
@@ -4563,31 +4563,31 @@ pub fn keep_in_place_params(
     let zyz_from_rot = |r: &Mat| -> [f64; 3] {
         let pitch = r[2][2].clamp(-1.0, 1.0).acos();
         if pitch.sin().abs() > 1e-9 {
-            let yaw = r[2][1].atan2(r[2][0]);
-            let roll = r[1][2].atan2(-r[0][2]);
+            let yaw = f64::atan2(r[2][1], r[2][0]);
+            let roll = f64::atan2(r[1][2], -r[0][2]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
         } else if r[2][2] >= 0.0 {
-            let yaw = r[0][1].atan2(r[0][0]);
+            let yaw = f64::atan2(r[0][1], r[0][0]);
             [snap_zero(wrap_pi(yaw)), 0.0, 0.0]
         } else {
-            let yaw = (-r[0][1]).atan2(-r[0][0]);
+            let yaw = f64::atan2(-r[0][1], -r[0][0]);
             [snap_zero(wrap_pi(yaw)), std::f64::consts::PI, 0.0]
         }
     };
     let zyx_from_rot = |r: &Mat| -> [f64; 3] {
         let pitch = (-r[0][2]).clamp(-1.0, 1.0).asin();
         if pitch.cos().abs() > 1e-9 {
-            let yaw = r[0][1].atan2(r[0][0]);
-            let roll = r[1][2].atan2(r[2][2]);
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            let roll = f64::atan2(r[1][2], r[2][2]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
         } else {
-            let yaw = (-r[1][0]).atan2(r[1][1]);
+            let yaw = f64::atan2(-r[1][0], r[1][1]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), 0.0]
         }
     };
 
     let aligned_flip = if bz.z >= 0.0 { !datums } else { datums };
-    let theta = bx.y.atan2(bx.x);
+    let theta = f64::atan2(bx.y, bx.x);
     let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
 
     let (flip, offset_xy, offset, angle, values) = match j.kind {
@@ -4660,7 +4660,7 @@ pub fn keep_in_place_params(
             (aligned_flip, [0.0, 0.0], 0.0, angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), q3])
         }
         JointKind::Perpendicular => {
-            let perp_err = bz.z.abs().atan2(bz.x.hypot(bz.y));
+            let perp_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
             if perp_err > ANG_TOL {
                 return Err(format!(
                     "{}: the new origins' axes are not perpendicular (off by {:.3}°), so keep_in_place cannot hold the parts in place",
@@ -4671,10 +4671,10 @@ pub fn keep_in_place_params(
             let flip = j.flip;
             let f_flip = flip_mat(flip);
             let s_z = if datums == flip { -1.0 } else { 1.0 };
-            let turn = (s_z * bz.x).atan2(-s_z * bz.y);
+            let turn = f64::atan2(s_z * bz.x, -s_z * bz.y);
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(std::f64::consts::FRAC_PI_2));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = r_rem[0][1].atan2(r_rem[0][0]);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], 0.0, j.angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::Angle => {
@@ -4682,10 +4682,10 @@ pub fn keep_in_place_params(
             let f_flip = flip_mat(flip);
             let s_z = if datums == flip { -1.0 } else { 1.0 };
             let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).acos());
-            let turn = if tilt.sin().abs() > 1e-9 { (s_z * bz.x).atan2(-s_z * bz.y) } else { 0.0 };
+            let turn = if tilt.sin().abs() > 1e-9 { f64::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(tilt));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = r_rem[0][1].atan2(r_rem[0][0]);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], 0.0, tilt, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::PointOnPlane => {
@@ -4700,8 +4700,9 @@ pub fn keep_in_place_params(
             let flip = j.flip;
             let angle = j.angle;
             let offset_xy = if forbids_lateral {
-                if p.x.hypot(p.y) > POS_TOL {
-                    return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, p.x.hypot(p.y)));
+                let lat_err = f64::hypot(p.x, p.y);
+                if lat_err > POS_TOL {
+                    return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, lat_err));
                 }
                 [0.0, 0.0]
             } else {
@@ -4720,7 +4721,7 @@ pub fn keep_in_place_params(
             (flip, offset_xy, offset, angle, vec![slide, yaw, pitch, roll])
         }
         JointKind::LineOnPlane => {
-            let plane_err = bz.z.abs().atan2(bz.x.hypot(bz.y));
+            let plane_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
             if plane_err > ANG_TOL {
                 return Err(format!(
                     "{}: the new axis is not parallel to the plane (off by {:.3}°), so keep_in_place cannot hold the parts in place",
@@ -4730,10 +4731,10 @@ pub fn keep_in_place_params(
             }
             let flip = j.flip;
             let f_flip = flip_mat(flip);
-            let turn = bz.y.atan2(bz.x);
+            let turn = f64::atan2(bz.y, bz.x);
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_y(std::f64::consts::FRAC_PI_2));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = r_rem[0][1].atan2(r_rem[0][0]);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
     };
