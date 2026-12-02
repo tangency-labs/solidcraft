@@ -6,7 +6,7 @@
 
 use super::lattice::{FrameBox, Lattice};
 use super::*;
-use solidcore::math::det;
+use crate::det;
 
 const TOL: f64 = 1e-9;
 
@@ -409,8 +409,8 @@ fn a_slot_over_a_strip_runs_out_at_the_end_nearer_its_centre() {
 
 #[test]
 fn a_loop_becomes_lines_arcs_and_chords() {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Seg2};
+    use crate::Vec2;
+    use crate::{Loop2, Seg2};
     // A straight cubic from (0, 0) to (3, 0), a half circle about (1.5, 0) back to (0, 0).
     let lp = Loop2 {
         segs: vec![
@@ -486,8 +486,8 @@ fn a_chord_reaches_further_by_its_tolerance() {
 
 #[test]
 fn line_ends_are_snapped_onto_an_arcs_ends() {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Seg2};
+    use crate::Vec2;
+    use crate::{Loop2, Seg2};
     // A half disc of radius 2 whose closing line misses the arc's ends by a rounding.
     let e = 1e-8;
     let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start: 0.0, sweep: std::f64::consts::PI };
@@ -547,9 +547,9 @@ fn an_area_meets_a_plate_only_by_overlapping_it() {
 }
 
 /// A sketch rectangle as a loop of four lines, counter-clockwise.
-fn sketch_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> solidcore::prism::profile::Loop2 {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Seg2};
+fn sketch_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> crate::Loop2 {
+    use crate::Vec2;
+    use crate::{Loop2, Seg2};
     let p = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
     Loop2 { segs: p.iter().zip(p.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }).collect() }
 }
@@ -598,9 +598,9 @@ fn case_a_at_ninety_degrees_has_case_i_spans_row_by_row() {
 }
 
 /// The sketch rectangle `(x0, y0)-(x1, y1)` turned by `angle` about the origin.
-fn turned_rect(x0: f64, y0: f64, x1: f64, y1: f64, angle: f64) -> solidcore::prism::profile::Loop2 {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::Seg2;
+fn turned_rect(x0: f64, y0: f64, x1: f64, y1: f64, angle: f64) -> crate::Loop2 {
+    use crate::Seg2;
+    use crate::Vec2;
     let mut lp = sketch_rect(x0, y0, x1, y1);
     let turn = |p: Vec2| {
         let (x, y) = frame_point((p.x, p.y), -angle);

@@ -1,7 +1,7 @@
 //! The few plane-vector helpers the cell grid planner needs beyond [`Vec2`]'s own methods, and
 //! the ring indices of a closed polygon. (The cross product is [`solidcore::prism::profile::cross2`].)
 
-use solidcore::math::Vec2;
+use crate::Vec2;
 
 /// Plane-vector operations the planner uses that [`Vec2`] lacks.
 pub(crate) trait Vec2Ext: Sized {

@@ -38,10 +38,10 @@ pub(crate) mod spans;
 #[cfg(test)]
 mod tests;
 
+pub use crate::{MAX_CELLS as MAX_SLOTS, MAX_COORD, MIN_SIZE};
 pub use near::{NearEdge, clean_crossing, component, near_set, near_union, outside};
 pub use plan::{closed_edges, frame_box, frame_loop, frame_point, meets, near_loop, plan, slot_region};
 pub use rows::{RowSpan, plan_rows, plan_rows_zoned};
-pub use solidcraft_features_cell_grid::{MAX_CELLS as MAX_SLOTS, MAX_COORD, MIN_SIZE};
 pub use spans::{chain_ids, clean_ends, row_crossings, row_spans, row_zone};
 
 /// A field edge this near the plate's edge lies on it (mm): the gap a loop may have and still

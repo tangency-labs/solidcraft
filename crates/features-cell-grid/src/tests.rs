@@ -3,18 +3,18 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore::math::det;
+use crate::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use crate::Vec2;
+use crate::{Loop2, Seg2};
 
+use crate::cross2;
 use crate::lattice::{CIRCLE_SIDES, Lattice};
 use crate::region::{Bounds, Convex, EPS, Loop, Prim, Region, clip_halfplane, poly_area};
 use crate::snap::{piece_hits, simple, snap_loop as snap_loop_by};
 use crate::vec::{Vec2Ext, ring_next, ring_prev};
 use crate::*;
-use solidcore::prism::profile::cross2;
 
 /// A vector turned a quarter turn counter-clockwise (tests only).
 trait Perp {

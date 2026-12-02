@@ -11,8 +11,7 @@ use super::near::{NearEdge, sweeps};
 use super::rows::plan_rows_zoned;
 use super::spans::{clean_ends, row_spans, row_zone};
 use super::{CHORD, GRAZE, HingeSlot, LivingHingeError, LivingHingePlan, LivingHingeSpec, ON_EDGE};
-use solidcore::math::{Vec2, det};
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use crate::{Loop2, Region2, Seg2, Vec2, det};
 
 /// The box of `loops` in the frame; an arc counts its ends and the points where it is furthest
 /// along `u` or `v`. Empty loops give an inverted box, which the lattice refuses.
@@ -76,7 +75,7 @@ pub fn frame_loop(lp: &Loop2, angle: f64) -> Option<Vec<NearEdge>> {
             Seg2::Line { a, b } => out.push(NearEdge::Line(at(a), at(b))),
             Seg2::Arc { center, radius, start, sweep } => out.push(NearEdge::Arc { center: at(center), radius, start: start - angle, sweep }),
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
-                let points = solidcraft_features_cell_grid::flatten(seg, CHORD)?;
+                let points = crate::flatten(seg, CHORD)?;
                 out.extend(points.iter().zip(points.iter().skip(1)).map(|(&p, &q)| NearEdge::Chord(at(p), at(q))));
             }
         }

@@ -73,7 +73,7 @@ mod tests;
 
 use solidcore::math::Vec2;
 use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, cross2};
 
 use free::Cell as FreeCell;
 use lattice::Lattice;
@@ -784,4 +784,5 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     Some(out)
 }
 pub mod convert;
+pub mod living_hinge;
 pub mod ops;
