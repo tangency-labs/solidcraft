@@ -311,7 +311,7 @@ macro_rules! point_with_message {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct $name(pub solidcore_record::Vec3);
+        pub struct $name(pub solidcraft_kernel::api::record::Vec3);
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

@@ -69,6 +69,7 @@ fn boxed() -> Fixture {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         }),
         Arc::new(View {
             id: right,
@@ -79,6 +80,7 @@ fn boxed() -> Fixture {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         }),
     ]);
     d.validate().unwrap();
@@ -703,7 +705,17 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
     let kind = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
     let place = ViewPlace::At([300.0, 230.0]);
     let settings = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
-    f.d.add_views([Arc::new(View { id: top, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+    f.d.add_views([Arc::new(View {
+        id: top,
+        sheet,
+        kind,
+        place,
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
     let from_above = f.add(top, sphere(&cap), None);
     let r = f.resolve(from_above);
     assert!(matches!(&r.status, Status::Unmeasurable(why) if why.contains("contour in this view isn't on it")), "{r:?}");
@@ -891,6 +903,7 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     id
 }
