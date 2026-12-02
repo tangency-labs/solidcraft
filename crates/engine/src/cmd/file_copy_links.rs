@@ -51,6 +51,7 @@ mod native {
     use serde_json::Value;
     use solidcraft_doc::{DesignLink, Document};
 
+    use super::super::component_link::content_fingerprint;
     use super::super::design_link::{absolute, filed, located, map_paths, resolve};
     use crate::params::bad;
     use crate::schema::file_copy_links::{
@@ -356,8 +357,9 @@ mod native {
             visit(from, &dest, &docs, &mut done, &mut Vec::new(), &mut order)?;
         }
 
-        // Each copy's bytes, and each copied file's digest before and after.
-        let mut digests: HashMap<PathBuf, (String, String)> = HashMap::new();
+        // Each copy's bytes, and each copied file's digests before and after: the whole file's and,
+        // for a design, its content fingerprint, since a link keeps whichever it was saved with.
+        let mut digests: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
         let mut writes = Vec::new();
         for from in order {
             let to = dest.get(&from).cloned().unwrap_or_default();
@@ -365,8 +367,8 @@ mod native {
                 let mut doc = doc.clone();
                 located(&mut doc, Some(&whole(&from)));
                 for link in doc.links.values_mut() {
-                    if let Some((before, after)) = digests.get(&absolute(Path::new(&link.path)))
-                        && link.file_sha256.as_deref() == Some(before.as_str())
+                    if let Some(pairs) = digests.get(&absolute(Path::new(&link.path)))
+                        && let Some((_, after)) = pairs.iter().find(|(before, _)| link.file_sha256.as_deref() == Some(before.as_str()))
                     {
                         link.file_sha256 = Some(after.clone());
                     }
@@ -383,7 +385,11 @@ mod native {
                     .map_err(|e| bad(COPY, format!("{}: {e}", whole(&from))))?;
                 (bytes.clone(), bytes)
             };
-            digests.insert(from.clone(), (DesignLink::file_digest(&original), DesignLink::file_digest(&contents)));
+            let mut pairs = vec![(DesignLink::file_digest(&original), DesignLink::file_digest(&contents))];
+            if let (Some(before), Some(after)) = (content_fingerprint(&original), content_fingerprint(&contents)) {
+                pairs.push((before, after));
+            }
+            digests.insert(from.clone(), pairs);
             writes.push(Write { from, to, original, contents });
         }
 
