@@ -6,9 +6,8 @@
 //! is sharp when the cosine of its angle is below the caller's bound; where two points coincide
 //! the turn has no angle and counts as sharp.
 
-use solidcraft_kernel_api::Vec2;
-
-use crate::vec::PaperVec;
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
 /// One run of a polyline: the points from one sharp turn or line end to the next, or a whole
 /// loop that has no sharp turn.
@@ -25,14 +24,14 @@ pub struct Run {
 /// angle whose cosine is `smooth_turn_cos`.
 fn sharp(prev: Vec2, here: Vec2, next: Vec2, smooth_turn_cos: f64) -> bool {
     let (into, out) = (here - prev, next - here);
-    let scale = into.length() * out.length();
+    let scale = into.len() * out.len();
     !(scale > 0.0 && into.dot(out) >= smooth_turn_cos * scale)
 }
 
 /// Whether the last of `points` is closer than `min_step` to the first.
 fn repeats_start(points: &[Vec2], min_step: f64) -> bool {
     match (points.first(), points.last()) {
-        (Some(first), Some(last)) => last.distance(*first) < min_step,
+        (Some(first), Some(last)) => last.dist(*first) < min_step,
         _ => false,
     }
 }
@@ -46,8 +45,8 @@ fn repeats_start(points: &[Vec2], min_step: f64) -> bool {
 /// point, and no points are no runs.
 pub fn runs(points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f64) -> Vec<Run> {
     let mut distinct: Vec<Vec2> = Vec::new();
-    for point in points.iter().copied().map(Vec2::from_array) {
-        let repeated = distinct.last().is_some_and(|last| last.distance(point) < min_step);
+    for point in points.iter().copied().map(Vec2::from) {
+        let repeated = distinct.last().is_some_and(|last| last.dist(point) < min_step);
         if !repeated {
             distinct.push(point);
         }
@@ -63,7 +62,7 @@ pub fn runs(points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f
         let after = distinct.iter().cycle().skip(1);
         let start = distinct.iter().zip(before).zip(after).position(|((here, prev), next)| sharp(*prev, *here, *next, smooth_turn_cos));
         let Some(start) = start else {
-            let points = distinct.into_iter().map(Vec2::to_array).collect();
+            let points = distinct.into_iter().map(<[f64; 2]>::from).collect();
             return vec![Run { points, closed: true }];
         };
         // An open line from its first sharp turn round to that turn again.
@@ -73,17 +72,17 @@ pub fn runs(points: &[[f64; 2]], closed: bool, min_step: f64, smooth_turn_cos: f
         return Vec::new();
     };
     let mut runs = Vec::new();
-    let mut run = vec![first.to_array()];
+    let mut run = vec![<[f64; 2]>::from(*first)];
     let turns = distinct.iter().zip(distinct.iter().skip(1)).zip(distinct.iter().skip(2));
     for ((prev, here), next) in turns {
-        run.push(here.to_array());
+        run.push(<[f64; 2]>::from(*here));
         if sharp(*prev, *here, *next, smooth_turn_cos) {
-            let points = std::mem::replace(&mut run, vec![here.to_array()]);
+            let points = std::mem::replace(&mut run, vec![<[f64; 2]>::from(*here)]);
             runs.push(Run { points, closed: false });
         }
     }
     if let Some(last) = distinct.last().filter(|_| distinct.len() > 1) {
-        run.push(last.to_array());
+        run.push(<[f64; 2]>::from(*last));
     }
     runs.push(Run { points: run, closed: false });
     runs
@@ -100,7 +99,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / n as f64;
-                [50.0 + 5.0 * f64::cos(a), 50.0 + 5.0 * f64::sin(a)]
+                [50.0 + 5.0 * a.cos(), 50.0 + 5.0 * a.sin()]
             })
             .collect()
     }
@@ -108,7 +107,7 @@ mod tests {
     #[test]
     fn an_open_line_is_cut_at_its_sharp_turns_only() {
         // A right angle at (10, 0), then a 10 degree bend at (10, 10).
-        let bend = [10.0 + 10.0 * f64::sin(10f64.to_radians()), 10.0 + 10.0 * f64::cos(10f64.to_radians())];
+        let bend = [10.0 + 10.0 * (10f64.to_radians()).sin(), 10.0 + 10.0 * (10f64.to_radians()).cos()];
         let line = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], bend];
         assert_eq!(
             runs(&line, false, 1e-3, COS_30),
@@ -148,10 +147,10 @@ mod tests {
         let mut drop_: Vec<[f64; 2]> = (0..=40)
             .map(|i| {
                 let a = (30.0 + 7.5 * f64::from(i)).to_radians();
-                [5.0 * f64::cos(a), 5.0 * f64::sin(a)]
+                [5.0 * a.cos(), 5.0 * a.sin()]
             })
             .collect();
-        let tip = [5.0 / f64::cos(30f64.to_radians()), 0.0];
+        let tip = [5.0 / (30f64.to_radians()).cos(), 0.0];
         drop_.push(tip);
         let round = runs(&drop_, true, 1e-3, COS_30);
         assert_eq!(round.len(), 1);

@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-solidcraft-kernel-api = { workspace = true }
+cad-values = { workspace = true }
+solidcraft-math = { workspace = true }
+solidcore-record = { workspace = true }
 solidcraft-geom = { workspace = true }
 thiserror = { workspace = true }
