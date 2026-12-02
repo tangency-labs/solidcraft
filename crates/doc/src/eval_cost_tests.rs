@@ -60,6 +60,8 @@ pub(crate) struct Counts {
     pub grouped_thread_fallbacks: usize,
     pub hole_tools: usize,
     pub run_on_probes: usize,
+    /// Bodies a hole moved into its own frame to measure their box there ([`super::hole_run_on`]).
+    pub run_on_frames: usize,
     pub tight_boxes: usize,
     pub blends: usize,
     pub fit_searches: usize,
@@ -104,6 +106,7 @@ thread_local! {
             grouped_thread_fallbacks: 0,
             hole_tools: 0,
             run_on_probes: 0,
+            run_on_frames: 0,
             tight_boxes: 0,
             blends: 0,
             fit_searches: 0,
@@ -208,6 +211,7 @@ pub(crate) fn add(delta: Counts) {
         grouped_thread_fallbacks,
         hole_tools,
         run_on_probes,
+        run_on_frames,
         tight_boxes,
         blends,
         fit_searches,
@@ -245,6 +249,7 @@ pub(crate) fn add(delta: Counts) {
         c.grouped_thread_fallbacks += grouped_thread_fallbacks;
         c.hole_tools += hole_tools;
         c.run_on_probes += run_on_probes;
+        c.run_on_frames += run_on_frames;
         c.tight_boxes += tight_boxes;
         c.blends += blends;
         c.fit_searches += fit_searches;
@@ -981,7 +986,8 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
         axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),
         start: 0.0,
         end: 10.0,
-        form: crate::thread_forms::ThreadForm::default(),
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: crate::thread_forms::ThreadHand::default(),
         starts: 1,
     }]];
@@ -2442,7 +2448,8 @@ fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copie
                 axis: solidcraft_geom::UnitVec3::Z,
                 start: 0.0,
                 end: 4.0,
-                form: Default::default(),
+                series: crate::thread_forms::default_series(),
+                class: None,
                 hand: Default::default(),
                 starts: 1,
             });
@@ -2654,7 +2661,8 @@ fn marking(p: Vec3) -> FeatureKind {
         modeled: false,
         from: None,
         up_to: None,
-        form: Default::default(),
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: crate::thread_forms::ThreadHand::Right,
         starts: 1,
         ease_out: None,
@@ -2665,6 +2673,8 @@ fn marking(p: Vec3) -> FeatureKind {
         steep_flank: Default::default(),
         continuous_flanks: false,
         old_auto_size: false,
+        face_as_drawn: false,
+        series_from_designation: false,
         additional_faces: Vec::new(),
         target_bodies: Vec::new(),
         single_face_selection: false,
@@ -2844,10 +2854,11 @@ fn tapped_spots() -> [Vec3; 4] {
     [10.0, 30.0, 50.0, 70.0].map(|x| Vec3::new(x, 10.0, 10.0))
 }
 
-/// An M8 hole at `at`, drilled 8 mm deep with the metric tap drill. `modelled` cuts the groove
-/// (thread depth 6 mm); otherwise the hole is the same drill with no thread.
+/// An M8 hole at `at`, drilled 8 mm deep at d - P = 6.75 mm, the metric tap drill this test was
+/// written with (within M8's drills, 6.647 to 6.8 mm). `modelled` cuts the groove (thread depth
+/// 6 mm); otherwise the hole is the same drill with no thread.
 fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
-    let diameter = crate::metric_tap_drill(8.0, 1.25).to_string();
+    let diameter = "6.75".to_string();
     FeatureKind::Hole {
         position: FacePick(at),
         at: None,
@@ -2857,15 +2868,19 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         hole: HoleKind::default(),
         points: None,
         auto_thread_diameter: false,
+        saved_drill_for: None,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
         thread_class: None,
         modeled: modelled,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
+        measure_from: Default::default(),
         hardware: None,
         far: None,
     }
@@ -3414,10 +3429,14 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         thread_class: None,
         modeled: false,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
+        measure_from: Default::default(),
         auto_thread_diameter: false,
+        saved_drill_for: None,
         hardware: None,
         far: None,
     };
@@ -3561,10 +3580,14 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         thread_class: None,
         modeled: false,
         ease_out: None,
+        face_as_drawn: false,
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
+        measure_from: Default::default(),
         auto_thread_diameter: false,
+        saved_drill_for: None,
         hardware: None,
         far: None,
     };
@@ -7477,7 +7500,7 @@ fn fast_path_model_renames_clear_last_recomputed() {
 /// unrelated sibling components and unrelated body threads out of the `relative` key.
 #[test]
 fn eval_key_distinguishes_threads_components_and_body_names() {
-    use crate::thread_forms::{ThreadForm, ThreadHand};
+    use crate::thread_forms::ThreadHand;
 
     let mut doc = Document::new("eval key hashing");
     let grand = doc.add_component(Some("Grand"), 0).unwrap();
@@ -7565,7 +7588,8 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
         axis: solidcraft_geom::UnitVec3::Z,
         start: 0.0,
         end: 10.0,
-        form: ThreadForm::Metric,
+        series: crate::thread_forms::default_series(),
+        class: None,
         hand: ThreadHand::Right,
         starts: 1,
     };
@@ -9392,6 +9416,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 points: None,
                 thread: None,
                 auto_thread_diameter: false,
+                saved_drill_for: None,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
@@ -9400,7 +9425,10 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 to: None,
                 references: Vec::new(),
                 old_surface_start: false,
+                mirror_outward: false,
+                measure_from: Default::default(),
                 hardware: None,
+                face_as_drawn: false,
                 far: None,
             },
             Some("ArmHole"),
@@ -9833,6 +9861,137 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
         assert!(model.evaluate_shared(&doc), "pattern replaying a foreign component's feature must fall back");
         assert_world_bit_exact(&doc, &model, "cross-component feature pattern");
     }
+
+    // 9. Thread whose target body belongs to another component.
+    {
+        let mut doc = Document::new("cross-component thread target");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        let mut kind = marking(Vec3::new(3.0, 0.0, 3.0));
+        if let FeatureKind::Thread { target_bodies, .. } = &mut kind {
+            *target_bodies = vec!["ShaftA".into()];
+        }
+        let thread = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert_eq!(model.state().threads.len(), 1, "the thread marks the shaft");
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "thread on a foreign target body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component thread target");
+    }
+
+    // 10. Thread without target bodies (an older design's) that finds its face only on another
+    // component's body.
+    {
+        let mut doc = Document::new("cross-component legacy thread");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        let thread = doc.add_feature(marking(Vec3::new(3.0, 0.0, 3.0)), None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert_eq!(model.state().threads.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["ShaftA"]);
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "thread found on a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component legacy thread");
+    }
+
+    // 11. Pattern of an own thread without target bodies whose copy finds its face only on another
+    // component's body: the own shaft is 20 mm away from where the copy lands, the foreign one is there.
+    {
+        let mut doc = Document::new("cross-component thread pattern");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        shaft(&mut doc, "ShaftB", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_b;
+        let thread = doc.add_feature(marking(Vec3::new(3.0, 0.0, 3.0)), None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+        let pattern = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(thread)],
+                    pattern: serde_json::from_value(serde_json::json!({
+                        "type": "rectangular",
+                        "dir1": [1.0, 0.0, 0.0],
+                        "count1": "2",
+                        "spacing1": "20"
+                    }))
+                    .unwrap(),
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(pattern).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        let state = model.state();
+        let copies: Vec<_> = state.threads.iter().filter(|t| t.feature == pattern).map(|t| t.body.as_str()).collect();
+        assert_eq!(copies, ["ShaftA"], "the copy marks the other component's shaft");
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "a thread copy found on a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component thread pattern");
+    }
+}
+
+/// A cosmetic thread on a shaft of its own component keeps the placement-only reuse when only an
+/// occurrence moves (#25323): one picked on its target body, as a new thread is, running up to a
+/// fixed plane, and one picked by position alone, as an older design's is. The other component
+/// has a shaft at the same point of its own coordinates, which the older thread does not read.
+#[test]
+fn shared_evaluation_reuses_component_local_threads() {
+    let mut doc = Document::new("component-local threads");
+    let screw = doc.add_component(Some("Screw"), 0).unwrap();
+    let pin = doc.add_component(Some("Pin"), 0).unwrap();
+    shaft(&mut doc, "Shank", Vec3::ZERO, 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = screw;
+    shaft(&mut doc, "Stud", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = screw;
+    shaft(&mut doc, "PinBody", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = pin;
+
+    let mut picked = marking(Vec3::new(3.0, 0.0, 3.0));
+    if let FeatureKind::Thread { target_bodies, up_to, .. } = &mut picked {
+        *target_bodies = vec!["Shank".into()];
+        *up_to = Some(ThreadLimit::Plane(PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "12".into() }));
+    }
+    let picked = doc.add_feature(picked, None).unwrap();
+    doc.feature_mut(picked).unwrap().component = screw;
+    let older = doc.add_feature(marking(Vec3::new(23.0, 0.0, 3.0)), None).unwrap();
+    doc.feature_mut(older).unwrap().component = screw;
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().threads.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["Shank", "Stud"]);
+    let proven = model.state();
+
+    for (comp, at) in [(screw, Vec3::new(10.0, -4.0, 2.0)), (pin, Vec3::new(-6.0, 8.0, 0.0))] {
+        place(Arc::make_mut(&mut doc), comp, rigid(at, Vec3::ZERO, Vec3::Z, 0.3));
+        assert!(!model.evaluate_shared(&doc), "moving an occurrence must reuse the model with its threads");
+        assert!(Arc::ptr_eq(&proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, "thread after occurrence move");
+    }
 }
 
 /// Timing benchmark comparing cold/full re-evaluation and warm ordinary `Model::evaluate`
@@ -10167,6 +10326,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 targets: Vec::new(),
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
+                centerline: None,
             },
             None,
         )
@@ -10742,6 +10902,29 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     assert_eq!(state.threads.len(), 8);
 }
 
+/// A hole along a world axis beside a wall of the part it drills reads how high the part rises
+/// from the part's exact box, without moving the part into the hole's frame: the moved copy was
+/// a new record, which the kernel read in again with every blend face proved again, so on a
+/// filleted part that was most of every hole drilled into it. A slanted hole still measures the
+/// part in its own frame, where the box is tight about its axis.
+#[test]
+fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
+    let plate = kernel::box_solid(Vec3::new(-50.0, -50.0, -5.0), Vec3::new(50.0, 50.0, 0.0)).unwrap();
+    let wall = kernel::box_solid(Vec3::new(10.0, -50.0, 0.0), Vec3::new(20.0, 50.0, 10.0)).unwrap();
+    let part = kernel::boolean(&plate, &wall, kernel::BoolOp::Union).unwrap().unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Part".into(), part, 0));
+    // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
+    let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
+    assert_eq!(work.run_on_frames, 0, "{work:?}");
+    // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
+    let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
+    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    assert_eq!(work.run_on_frames, 1, "{work:?}");
+}
+
 /// A hole's direction never skips a body silently. A body whose exact box the kernel can't
 /// measure is still asked for its faces at the hole's point, and a body that can't name its
 /// faces there, or the normal of one of them, fails the hole instead of being left out (a body
@@ -10804,10 +10987,10 @@ fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_no
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Cone".into(), cone, 0));
     let dir = Vec3::Z;
-    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
     assert!((got - dir).len2() < 1e-18, "a cone apex alone keeps the direction: {got:?}");
     let block = kernel::box_solid(Vec3::new(-1.0, 9.0, -10.0), Vec3::new(1.0, 11.0, 0.0)).unwrap();
     state.bodies.push(ModelBody::new("Under".into(), block, 1));
-    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
     assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
 }

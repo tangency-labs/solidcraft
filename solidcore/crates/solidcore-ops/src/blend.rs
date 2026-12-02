@@ -50,8 +50,10 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
-use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
-use solidcore::blend::chamfer_side::{faces_along, wedge_at_middle};
+use solidcore::blend::chain_seams::{
+    seam_turns_for_open_round, seam_turns_off_chain, seams_back, turn_seams, TurnedSeam,
+};
+use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
@@ -381,7 +383,9 @@ struct Stopped {
     roll_overs: Vec<RollOver>,
     /// The edges of each two blends whose bands cross only past free ends of their edges, two
     /// by two, where that was the band check's only refusal (the kernel's
-    /// `FilletSession::bands_crossing_past_ends`, #22798).
+    /// `FilletSession::bands_crossing_past_ends`, #22798); and of each two whose rails lie on
+    /// each other's run-ons past free ends, where the session then failed
+    /// (`FilletSession::run_ons_along_rails`, #24996). Built in turns either way.
     crossing: Vec<EdgeId>,
 }
 
@@ -913,12 +917,7 @@ fn chamfer_sized(
 
 /// `e` ([`Error::TooLarge`]) with the point at the middle of `edge`, the edge its size was
 /// found for. An edge or point that cannot be read leaves the size without a point.
-pub(crate) fn sized_on(
-    k: &Kernel,
-    b: &Brep,
-    edge: Option<EdgeId>,
-    e: Error,
-) -> solidcore::Result<Error> {
+pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidcore::Result<Error> {
     let Error::TooLarge {
         size,
         kind,
@@ -1110,7 +1109,10 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// A pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
+/// A single open round first places any cylinder seam whose boundary meets the selection at
+/// an end ([`seam_turns_for_open_round`], #24782). The round is built in that chart once.
+///
+/// Otherwise, a pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
 /// runs first on `b` as it is, exactly as one with no such cylinder. Only when that pass fails
 /// as a rail across the seam fails ([`seam_crossing`]: status 1006, or the closed round's
 /// "Corner Edge Computation Failure") are the seams of the cylinders beside the chain none of
@@ -1132,6 +1134,19 @@ fn pass(
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    if let [selected] = p.edges {
+        if matches!(p.section, Section::Round(_))
+            && p.overflow.is_none()
+            && p.roll_over == RollOverStep::No
+            && p.setbacks.is_empty()
+            && !edge::is_closed(b, *selected)?
+        {
+            let turns = seam_turns_for_open_round(k, b, p.edges)?;
+            if !turns.is_empty() {
+                return pass_turning_seams(k, b, p, stopped, turns);
+            }
+        }
+    }
     let turns = seam_turns_off_chain(k, b, p.edges)?;
     if turns.is_empty() {
         return pass_on(k, b, p, stopped, &[], None);
@@ -1146,6 +1161,16 @@ fn pass(
     }
     *stopped = given;
     crate::session::note_back(note);
+    pass_turning_seams(k, b, p, stopped, turns)
+}
+
+fn pass_turning_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turns: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
     // a refusal names its entities by their places in the body as it was given, the one the
     // caller has back, not in the turned one
     let edges = b.edge_list().to_vec();
@@ -1260,6 +1285,17 @@ fn pass_on(
                         stopped.mitred = s.mitred_edges();
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
+                    // (#24996) rounds on one surface whose run-ons the merge could not take
+                    // together, built in turns as crossing bands are
+                    for pair in s.run_ons_along_rails().chunks(2) {
+                        let noted = stopped
+                            .crossing
+                            .chunks(2)
+                            .any(|c| c == pair || c.iter().rev().eq(pair.iter()));
+                        if !noted {
+                            stopped.crossing.extend_from_slice(pair);
+                        }
+                    }
                     let names = names.unwrap_or_else(|| Names::of(s.target()));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
@@ -1970,7 +2006,9 @@ const NO_COMMENT: &str = "<no comment>";
 /// mitred ([`blend_ordered`] takes the [`Turn`]). Rounds whose bands cross only past free ends
 /// of their edges (neighbouring edges that share no vertex and end on a face beyond, such as a
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
-/// cross.
+/// cross; so are rounds whose rails lie on each other's run-ons past free ends of their edges
+/// (rounds of one radius either side of a notch in one edge, on one surface), where built
+/// together they fail.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
@@ -3890,6 +3928,89 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// Whether `body` holds a planar face on the plane through `origin` with outward unit normal
+/// along `along` × `across` (the kernel's
+/// [`solidcore::blend::carried_face::plane_face_survives`]).
+///
+/// # Errors
+/// [`Error::Argument`] for non-finite frame vectors or collinear `along` and `across`; the
+/// kernel's refusals.
+pub fn plane_face_survives(
+    body: &Body,
+    origin: [f64; 3],
+    along: [f64; 3],
+    across: [f64; 3],
+) -> Result<bool> {
+    let finite = origin
+        .iter()
+        .chain(&along)
+        .chain(&across)
+        .all(|x| x.is_finite());
+    if !finite {
+        return Err(Error::Argument);
+    }
+    let pt = |a: [f64; 3]| solidcore::Point3::new(a[0], a[1], a[2]);
+    let vec = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    read_body("plane_face_survives", body, |k, b| {
+        solidcore::blend::carried_face::plane_face_survives(
+            k,
+            b,
+            pt(origin),
+            vec(along),
+            vec(across),
+        )
+    })
+}
+
+/// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
+/// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
+/// `body_order`) at an angle past `0.25°` (the kernel's
+/// [`solidcore::blend::carried_face::rolled_edge_samples`] and
+/// [`solidcore::blend::carried_face::any_sample_tilted_from_face`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an out-of-range face or edge index or a non-finite `along`; the
+/// kernel's refusals.
+pub fn rolled_off_other_face(
+    body: &Body,
+    body_order: &crate::Order,
+    other_face: usize,
+    rounded: &Body,
+    rounded_order: &crate::Order,
+    candidates: &[(usize, usize)],
+    along: [f64; 3],
+) -> Result<bool> {
+    if !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let other = crate::order::face(body_order, other_face)?;
+    let mut mapped = Vec::with_capacity(candidates.len());
+    for &(f, e) in candidates {
+        mapped.push((
+            crate::order::face(rounded_order, f)?,
+            crate::order::edge(rounded_order, e)?,
+        ));
+    }
+    if mapped.is_empty() {
+        return Ok(false);
+    }
+    let samples = read_body("rolled_edge_samples", rounded, |k, rb| {
+        Ok(Some(solidcore::blend::carried_face::rolled_edge_samples(
+            k,
+            rb,
+            &mapped,
+            Vec3::new(along[0], along[1], along[2]),
+        )?))
+    })?
+    .unwrap_or_default();
+    if samples.is_empty() {
+        return Ok(false);
+    }
+    read_body("any_sample_tilted_from_face", body, |k, bb| {
+        solidcore::blend::carried_face::any_sample_tilted_from_face(k, bb, other, &samples)
+    })
+}
+
 /// Not upstream: the equal chamfer or the constant round (`kind`) of `body`'s edges `edges`
 /// (through `order`, or the body's own edge order), `each` its distance back along both faces
 /// or its radius, built by carrying the blend on past the edges' ends until it leaves the part,
@@ -4414,6 +4535,9 @@ pub fn chamfer_sides_ordered_with(
 /// outward normal at the middle of the edge faces `facing` most (the kernel's
 /// [`solidcore::blend::chamfer_side::faces_along`]; where both face it alike, the face of the
 /// edge's blend edge use): a chamfer whose first distance is along the face facing up, say.
+/// Along a tangent chain among the edges the side is set once and carried on, so it never
+/// changes at a vertex where one edge runs on into the next
+/// ([`solidcore::blend::chamfer_side::sides_kept_along_chains`]).
 /// `edges` index the body's native edge list.
 ///
 /// # Errors
@@ -4459,8 +4583,9 @@ pub fn chamfer_sides_facing_with(
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index
 /// through `order`'s faces (or `b`'s own face order), or the one of the edge's faces that faces
-/// the direction most (the first where both face it alike). `None` where an index is past its
-/// list or names a face `b` does not have.
+/// the direction most (the first where both face it alike), kept on one side along each
+/// tangent chain the edges make (the kernel's [`sides_kept_along_chains`]). `None` where an
+/// index is past its list or names a face `b` does not have.
 ///
 /// # Errors
 /// The kernel's, from measuring an edge's faces ([`faces_along`]).
@@ -4483,10 +4608,12 @@ fn first_faces(
             }
         }
         Along::Facing([x, y, z]) => {
+            let mut leans = Vec::new();
             for &e in picked {
-                let [(f0, l0), (f1, l1)] = faces_along(k, b, e, Vec3::new(x, y, z))?;
-                faces.push(if l1 > l0 { f1 } else { f0 });
+                leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
             }
+            // one side along each tangent chain (#24995)
+            faces = sides_kept_along_chains(k, b, picked, &leans)?;
         }
     }
     Ok(Some(faces))

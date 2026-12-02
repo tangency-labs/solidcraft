@@ -1,5 +1,5 @@
 //! A cell grid as data: the parameters of a grid of cells over a sketch area, and the plan the
-//! kernel returns (`solidcore::cell_grid`): the cells with their closed loops, the counts and the
+//! kernel returns (`solidcraft_features_cell_grid`): the cells with their closed loops, the counts and the
 //! open area. The field it is planned over is a list of [`Loop2`] (an outer loop is a field, a
 //! loop inside it a keep-out, a loop inside that a field again). Plain data: the meaning of each
 //! field, the lattice and the clipping are the kernel's.

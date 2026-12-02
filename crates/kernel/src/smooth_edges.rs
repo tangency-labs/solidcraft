@@ -242,7 +242,8 @@ fn same_faces(record: &Brep, mesh: &Mesh, e: usize) -> bool {
 }
 
 fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>) {
-    let Ok(rec) = crate::native::brep_record(body) else { return (Vec::new(), Vec::new()) };
+    // Measured on solidcore's own form of the body: its faces' parameters and its edges' pcurves.
+    let Ok(rec) = crate::native::shared_brep_record(body) else { return (Vec::new(), Vec::new()) };
     if rec.faces.len() > MAX_FACES || mesh.edges.len() > MAX_EDGES {
         return (Vec::new(), Vec::new());
     }

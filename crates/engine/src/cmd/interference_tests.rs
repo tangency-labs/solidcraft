@@ -330,8 +330,8 @@ fn a_sliver_shared_by_two_large_envelopes_is_listed_not_cleared() {
 /// in it, whose intersection came back as the whole plate. A real overlap inside the pin passes.
 #[test]
 fn a_shared_part_bigger_than_the_smaller_body_is_not_an_overlap() {
-    use solidcore_record::Vec3;
     use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::api::record::Vec3;
     let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
     let plate_box = bounds([0.0, 0.0, 0.0], [200.0, 100.0, 30.0]);
     let pin_box = bounds([96.0, 46.0, 10.0], [104.0, 54.0, 30.0]);
@@ -352,9 +352,9 @@ fn a_shared_part_bigger_than_the_smaller_body_is_not_an_overlap() {
 fn cached_impossible_overlap_matches_uncached_and_reuses_body_mass() {
     use std::sync::OnceLock;
 
-    use solidcore_record::Vec3;
     use solidcraft_geom::Aabb3;
     use solidcraft_kernel::MassMeasure;
+    use solidcraft_kernel::api::record::Vec3;
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
@@ -396,9 +396,9 @@ fn cached_impossible_overlap_matches_uncached_and_reuses_body_mass() {
 /// bounding box, and centroid inside their own bounding box).
 #[test]
 fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_results() {
-    use solidcore_record::Vec3;
     use solidcraft_geom::Aabb3;
     use solidcraft_kernel::MassMeasure;
+    use solidcraft_kernel::api::record::Vec3;
 
     let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
     let meas = |volume: f64, area: f64, centroid: [f64; 3], bbox: Aabb3| MassMeasure {
@@ -471,8 +471,8 @@ fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_result
 fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise() {
     use std::cell::Cell;
 
-    use solidcore_record::Vec3;
     use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::api::record::Vec3;
     use solidcraft_kernel::{KernelError, MassMeasure};
 
     let result_only_err = || KernelError::Failed("SMLib boolean: SMLib's check refuses the result: 9 failed tests:\nSmFace::Test #33".into());
@@ -670,7 +670,7 @@ fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise(
 fn measure_overlap_stops_when_deadline_expires() {
     use std::cell::Cell;
 
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
 
     let a = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let b = solidcraft_kernel::box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(15.0, 10.0, 10.0)).unwrap();
@@ -921,4 +921,29 @@ fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body(
     let mut partial_mass = screw_mass.clone();
     partial_mass.volume = screw_mass.volume * 0.15;
     assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
+}
+
+/// A surface body cutting through a solid is never passed as clear: its pair is listed under
+/// `unchecked` as an open body. A closed pair beside it is still intersected.
+#[test]
+fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    // A closed pair: a second box sharing 5 x 10 x 5 mm with the block, away from the strip.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [18, -5, 5], "operation": "new", "body_name": "Cube"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && u["b"].is_string()),
+        "the strip through the block must be reported, not cleared: {i}"
+    );
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i["pairs_intersected"].as_u64().unwrap_or(0) >= 1, "{i}");
+    let got = f(&i["interferences"][0]["volume_mm3"]);
+    assert!((got - 250.0).abs() < 1e-3 * 250.0, "{got}: {i}");
 }

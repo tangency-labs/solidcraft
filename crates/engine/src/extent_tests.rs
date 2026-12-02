@@ -1289,6 +1289,31 @@ fn extrude_from_a_split_face_whose_new_letter_covers_its_point_starts_at_the_sam
     assert!((top - 13.0).abs() < 1e-6, "the post ends at {top}");
 }
 
+/// An extrude up to a piece of a face that only its number told from another piece (two cuts
+/// across a disc's top leave two quarters that the same faces bound, `top#2#1` and `top#2#2`)
+/// still ends at that face's level once an edit leaves the face whole again: the face of that
+/// stem its saved point lies on.
+#[test]
+fn extrude_to_a_numbered_piece_of_a_face_made_whole_again_ends_at_its_level() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, 0], "body_name": "Disc"}));
+    let cut = |axis: [f64; 3], base: [Value; 3], radius: f64, height: f64| json!({"radius": radius, "height": height, "base": base, "axis": axis, "operation": "cut", "targets": ["Disc"]});
+    run(&mut s, "solid.cylinder", cut([1., 0., 0.], [json!(-12), json!(0), json!("h")], 2., 24.));
+    run(&mut s, "solid.cylinder", cut([0., 1., 0.], [json!(0), json!(0), json!("h")], 1.5, 12.));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"to": [5, 5, 10], "body_name": "Post", "name": "Post"}));
+    let to = s.doc.find_feature("Post").and_then(|f| f.face_names.first().cloned()).unwrap_or_default();
+    assert!(to.ends_with("#2"), "the To face is a numbered piece: {to}");
+    let post = (4. * PI * 10., 0., 10.);
+    assert_block(&mut s, "Post", post);
+    // The cuts sink below the top, which is whole again.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "5 mm"}));
+    assert_block(&mut s, "Post", post);
+}
+
 /// A 20 × 10 mm rectangle on XY, from the origin, in a sketch named `Base`, and the parameter
 /// `H` = 25 mm.
 fn base_rectangle() -> Session {
@@ -2059,9 +2084,7 @@ fn a_plain_to_on_an_edge_whose_face_the_profile_never_reaches_is_refused() {
 fn a_design_saved_before_exact_picks_marks_its_to2_extrude_too() {
     let s = posts_on_a_block();
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).expect("json");
-    if let Some(pending) = saved["format_pending"].as_array_mut() {
-        pending.retain(|step| step != "extrude-exact-object-pick");
-    }
+    crate::format_test_util::saved_without(&mut saved, "extrude-exact-object-pick");
     for f in saved["features"].as_array_mut().into_iter().flatten() {
         if let Some(extent) = f["extent"].as_object_mut() {
             extent.remove("pick_clamped");
@@ -2119,9 +2142,7 @@ fn extend_to_face_on_an_edge_keeps_the_snapped_face_in_an_old_design() {
     run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": to, "body_name": "Tool", "extend_to_face": true}));
     let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     // The file as a build before this change saved it: without the change, and without face names.
-    if let Some(pending) = json["format_pending"].as_array_mut() {
-        pending.retain(|change| change != "extend-to-face-edge-picks");
-    }
+    crate::format_test_util::saved_without(&mut json, "extend-to-face-edge-picks");
     for f in json["features"].as_array_mut().unwrap() {
         if f["type"] == "extrude" {
             f["face_names"] = json!([]);
@@ -2130,4 +2151,262 @@ fn extend_to_face_on_an_edge_keeps_the_snapped_face_in_an_old_design() {
     let doc = solidcraft_doc::Document::from_json(&json.to_string()).unwrap();
     let mut old = Session::new(doc);
     near(volume(&mut old, "Tool"), 2.0 * 1.0 * (10.0 - to[2]), "old design");
+}
+
+/// Test shape: a revolved wall. Sketch on the plane through the origin with x along −Z and y along +Y,
+/// so sketch (x, y) = (−z, r). The closed polyline (r, z) is
+/// (15, −10), (17, −10), (17, 7), (13, 7), (13, 5), (6, 12), (6, 14), (3, 14), (3, 10), (5, 10),
+/// (15, 0), back to (15, −10). That is a tube of r 15..17, short cylinders r 13 (z 5..7) and
+/// r 6 (z 12..14), and two parallel 45° cones: the lower cone z = 15 − r and the exit cone
+/// z = 18 − r for r 6..13. They are 3 mm apart in z, and for every r in (6, 13) that is the
+/// whole solid. A cut from the plane z = −10, direction +z, To the exit cone with
+/// `extend_to_face`, therefore removes 3 × the profile area when the profile stays in r ∈ [6, 13].
+///
+/// Sector ri..ro, 260°..280°, centre at the origin:
+/// area = (ro² − ri²) / 2 × radians(20).
+/// Wedge with vertex (0, −ri) and an arc of radius ro, half-angle s = radians(11.4) about 270°:
+/// area = ro²/2 × (2s − sin(2s)) + ½ × (2 × ro × sin s) × (ro × cos s − ri)
+/// (the segment beyond the chord, plus the triangle from the vertex to that chord).
+/// One cut removes 3 × area. A circular pattern of count 4 over 360° places copies 90° apart;
+/// these profiles are at most 22.8° wide, so the copies do not overlap and remove 12 × area.
+///
+/// The constants are those volumes, one cut and four. Compared with an absolute tolerance of
+/// 1e-4 mm³ (not a relative one). A profile that reaches both rims of the exit cone (r 6 and
+/// r 13) splits that face when the To pick lies in the seed footprint; the pattern must still
+/// build, each copy ending on that same cone turned with the copy.
+const SECTOR_6_13_ONE: f64 = 69.638637155;
+const SECTOR_6_13_FOUR: f64 = 278.554548618;
+const SECTOR_7_12_ONE: f64 = 49.741883682;
+const SECTOR_7_12_FOUR: f64 = 198.967534727;
+const WEDGE_6_13_ONE: f64 = 54.624722458;
+const WEDGE_6_13_FOUR: f64 = 218.498889832;
+const WEDGE_7_13_ONE: f64 = 46.916086183;
+const WEDGE_7_13_FOUR: f64 = 187.664344733;
+const WEDGE_6_12_ONE: f64 = 43.25998948;
+const WEDGE_6_12_FOUR: f64 = 173.039957921;
+const REMOVED_TOL_MM3: f64 = 1e-4;
+
+fn revolved_wall() -> (Session, f64) {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [0.0, 0.0, -1.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "Section"}),
+    );
+    // Sketch (x, y) = (−z, r), in the (r, z) order above. `closed` draws the last edge.
+    run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [[10.0, 15.0], [10.0, 17.0], [-7.0, 17.0], [-7.0, 13.0], [-5.0, 13.0], [-12.0, 6.0], [-14.0, 6.0], [-14.0, 3.0], [-10.0, 3.0], [-10.0, 5.0], [0.0, 15.0]],
+            "closed": true,
+            "infer": false
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Section", "axis": "Z", "angle": "360 deg", "operation": "new", "name": "b", "body_name": "b"}));
+    let before = volume_of(&mut s, "b");
+    assert!(before.is_finite() && before > 0.0, "revolved wall volume {before}");
+    (s, before)
+}
+
+fn polar(r: f64, deg: f64) -> Value {
+    let t = deg.to_radians();
+    json!([r * t.cos(), r * t.sin()])
+}
+
+fn open_window(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, -10.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}, "name": "Window"}));
+}
+
+/// Annular sector ri..ro from 260° to 280°.
+fn sector_window(s: &mut Session, ri: f64, ro: f64) {
+    open_window(s);
+    let outer_lo = polar(ro, 260.0);
+    let outer_hi = polar(ro, 280.0);
+    let inner_hi = polar(ri, 280.0);
+    let inner_lo = polar(ri, 260.0);
+    run(s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": outer_lo, "end": outer_hi}));
+    run(s, "sketch.line", json!({"points": [outer_hi, inner_hi], "infer": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": inner_hi, "end": inner_lo, "clockwise": true}));
+    run(s, "sketch.line", json!({"points": [inner_lo, outer_lo], "infer": false}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Wedge: vertex (0, −ri), then the arc of radius ro spanning ±11.4° about 270°.
+fn wedge_window(s: &mut Session, ri: f64, ro: f64) {
+    open_window(s);
+    let vertex = json!([0.0, -ri]);
+    let start = polar(ro, 270.0 - 11.4);
+    let end = polar(ro, 270.0 + 11.4);
+    run(s, "sketch.line", json!({"points": [vertex, start], "infer": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": start, "end": end}));
+    run(s, "sketch.line", json!({"points": [end, vertex], "infer": false}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn cut_to_exit(s: &mut Session, to: [f64; 3]) {
+    run(
+        s,
+        "solid.extrude",
+        json!({
+            "sketch": "Window",
+            "operation": "cut",
+            "direction": "positive",
+            "to": to,
+            "extend_to_face": true,
+            "targets": ["b"],
+            "name": "Cut"
+        }),
+    );
+}
+
+fn assert_removed(before: f64, left: f64, want: f64) {
+    let removed = before - left;
+    assert!(
+        (removed - want).abs() < REMOVED_TOL_MM3,
+        "removed {removed} mm³ from {before} (left {left}), want {want}; absolute tolerance {REMOVED_TOL_MM3} mm³"
+    );
+}
+
+/// r = 10, z = 8 lies on the exit cone z = 18 − r. 270° is inside the sector; 300°, 315° and 0° are not.
+fn exit_pick(deg: u16) -> [f64; 3] {
+    match deg {
+        0 => [10.0, 0.0, 8.0],
+        270 => [0.0, -10.0, 8.0],
+        300 => [5.0, -5.0 * 3f64.sqrt(), 8.0],
+        315 => [5.0 * 2f64.sqrt(), -5.0 * 2f64.sqrt(), 8.0],
+        _ => panic!("no exit pick at {deg}°"),
+    }
+}
+
+fn removed_by_window(draw: impl FnOnce(&mut Session), to: [f64; 3], pattern: bool, want: f64) {
+    let (mut s, before) = revolved_wall();
+    draw(&mut s);
+    cut_to_exit(&mut s, to);
+    if pattern {
+        s.execute("solid.pattern.circular", &json!({"features": ["Cut"], "axis": "Z", "count": 4, "angle": "360 deg", "name": "Pat"}))
+            .unwrap_or_else(|e| panic!("the pattern must build: {e}"));
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_removed(before, volume_of(&mut s, "b"), want);
+}
+
+/// One full-width sector (r 6..13, 260°..280°) To the exit cone, picked inside the footprint.
+#[test]
+fn a_full_width_sector_cut_to_the_exit_cone_removes_the_wall() {
+    removed_by_window(|s| sector_window(s, 6.0, 13.0), exit_pick(270), false, SECTOR_6_13_ONE);
+}
+
+/// Patterning that cut must build. The seed covers the exit cone's whole width and the To
+/// pick is inside the footprint, which splits the face; each copy still ends on that cone.
+#[test]
+fn a_full_width_sector_cut_patterned_from_a_pick_inside_it_removes_four_walls() {
+    removed_by_window(|s| sector_window(s, 6.0, 13.0), exit_pick(270), true, SECTOR_6_13_FOUR);
+}
+
+/// The same sector kept inside the exit cone (r 7..12) does not split it.
+#[test]
+fn an_inset_sector_cut_to_the_exit_cone_removes_the_wall() {
+    removed_by_window(|s| sector_window(s, 7.0, 12.0), exit_pick(270), false, SECTOR_7_12_ONE);
+}
+
+/// A circular pattern of the inset sector removes four times the one cut.
+#[test]
+fn an_inset_sector_cut_patterned_removes_four_walls() {
+    removed_by_window(|s| sector_window(s, 7.0, 12.0), exit_pick(270), true, SECTOR_7_12_FOUR);
+}
+
+/// One full-width wedge (vertex r 6, arc r 13) To the exit cone.
+#[test]
+fn a_full_width_wedge_cut_to_the_exit_cone_removes_the_wall() {
+    removed_by_window(|s| wedge_window(s, 6.0, 13.0), exit_pick(270), false, WEDGE_6_13_ONE);
+}
+
+/// Patterning the full-width wedge must build, removing four times the one cut.
+#[test]
+fn a_full_width_wedge_cut_patterned_removes_four_walls() {
+    removed_by_window(|s| wedge_window(s, 6.0, 13.0), exit_pick(270), true, WEDGE_6_13_FOUR);
+}
+
+/// A wedge that stops short of the inner rim (vertex r 7, arc r 13).
+#[test]
+fn a_wedge_short_of_the_inner_rim_cut_removes_the_wall() {
+    removed_by_window(|s| wedge_window(s, 7.0, 13.0), exit_pick(270), false, WEDGE_7_13_ONE);
+}
+
+/// A circular pattern of the wedge that misses the inner rim.
+#[test]
+fn a_wedge_short_of_the_inner_rim_cut_patterned_removes_four_walls() {
+    removed_by_window(|s| wedge_window(s, 7.0, 13.0), exit_pick(270), true, WEDGE_7_13_FOUR);
+}
+
+/// A wedge that stops short of the outer rim (vertex r 6, arc r 12).
+#[test]
+fn a_wedge_short_of_the_outer_rim_cut_removes_the_wall() {
+    removed_by_window(|s| wedge_window(s, 6.0, 12.0), exit_pick(270), false, WEDGE_6_12_ONE);
+}
+
+/// A circular pattern of the wedge that misses the outer rim.
+#[test]
+fn a_wedge_short_of_the_outer_rim_cut_patterned_removes_four_walls() {
+    removed_by_window(|s| wedge_window(s, 6.0, 12.0), exit_pick(270), true, WEDGE_6_12_FOUR);
+}
+
+/// The full-width sector, To pick at 300° (r 10, z 8), outside the seed. The pattern already builds.
+#[test]
+fn a_full_width_sector_cut_patterned_from_a_pick_at_300_degrees_removes_four_walls() {
+    removed_by_window(|s| sector_window(s, 6.0, 13.0), exit_pick(300), true, SECTOR_6_13_FOUR);
+}
+
+/// The same sector with the To pick at 315°.
+#[test]
+fn a_full_width_sector_cut_patterned_from_a_pick_at_315_degrees_removes_four_walls() {
+    removed_by_window(|s| sector_window(s, 6.0, 13.0), exit_pick(315), true, SECTOR_6_13_FOUR);
+}
+
+/// The same sector with the To pick at 0°.
+#[test]
+fn a_full_width_sector_cut_patterned_from_a_pick_at_0_degrees_removes_four_walls() {
+    removed_by_window(|s| sector_window(s, 6.0, 13.0), exit_pick(0), true, SECTOR_6_13_FOUR);
+}
+
+/// A To pick on the exit cone z = 18 − r at radius `r`, 270°, inside the seed footprint.
+fn cone_pick(r: f64) -> [f64; 3] {
+    [0.0, -r, 18.0 - r]
+}
+
+/// The pattern builds for a pick anywhere on the split cone face, near either rim too.
+/// Every pick names the same face, so the removed volume is the closed form for the revolved wall above: four
+/// non-overlapping copies of 3 × area, 278.554548618 mm³.
+#[test]
+fn a_pattern_builds_for_a_to_pick_anywhere_on_the_split_face() {
+    let mut failed = Vec::new();
+    for r in [6.0, 6.0001, 6.5, 7.0, 8.0, 10.0, 12.0, 12.5, 12.99, 12.999] {
+        let built = std::panic::catch_unwind(|| removed_by_window(|s| sector_window(s, 6.0, 13.0), cone_pick(r), true, SECTOR_6_13_FOUR));
+        if built.is_err() {
+            failed.push(r);
+        }
+    }
+    assert!(failed.is_empty(), "the pattern must build, with the closed-form removal, for a pick at r = {failed:?}");
+}
+
+/// Save, open through the file path, then edit the pattern count. Three copies remove
+/// 3 × 69.638637155 = 208.915911465 mm³.
+#[test]
+fn a_pattern_count_can_be_edited_after_the_design_is_reopened() {
+    let (mut s, before) = revolved_wall();
+    sector_window(&mut s, 6.0, 13.0);
+    cut_to_exit(&mut s, exit_pick(270));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Cut"], "axis": "Z", "count": 4, "angle": "360 deg", "name": "Pat"}));
+    let path = std::env::temp_dir().join(format!("sc_pattern_reopen_{}.scd", std::process::id()));
+    run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut o = Session::default();
+    run(&mut o, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_removed(before, volume_of(&mut o, "b"), SECTOR_6_13_FOUR);
+    run(&mut o, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": "3"}}));
+    assert_removed(before, volume_of(&mut o, "b"), 3.0 * SECTOR_6_13_ONE);
+    run(&mut o, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": "4"}}));
+    assert_removed(before, volume_of(&mut o, "b"), SECTOR_6_13_FOUR);
+    let _ = std::fs::remove_file(&path);
 }

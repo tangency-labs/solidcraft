@@ -2,7 +2,7 @@
 //! built-in font, and the sketch says which font stood in.
 
 use crate::{Document, ModelState};
-use solidcore_record::Plane;
+use solidcraft_kernel::api::record::Plane;
 use solidcraft_sketch::{LinkSource, Sketch, find_profiles};
 use std::collections::BTreeMap;
 

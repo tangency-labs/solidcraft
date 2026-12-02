@@ -4,15 +4,15 @@
 //! with a coaxial shaft bore.
 //!
 //! All cam kinematics, offset curve geometry, curvature, and undercutting checks live in the
-//! kernel (`solidcraft_kernel::cam`). This command validates parameters, runs the kernel planner,
+//! cam feature crate (`solidcraft_features_cam`). This command validates parameters, runs its planner,
 //! builds the exact closed spline sketch atomically, optionally extrudes and bores the solid, and
 //! returns the kinematic and B-rep measurement report.
 
 use serde_json::{Value, json};
-use solidcraft_kernel::api::Vec2;
-use solidcraft_kernel::cam::{
-    CamSpec, CamStage, DEFAULT_SAMPLES_PER_STAGE, LiftLaw, MAX_RADIUS, MAX_SAMPLES_PER_STAGE, MAX_STAGES, MIN_SAMPLES_PER_STAGE,
+use solidcraft_features_cam::{
+    CamPlan, CamRefusal, CamSpec, CamStage, DEFAULT_SAMPLES_PER_STAGE, LiftLaw, MAX_RADIUS, MAX_SAMPLES_PER_STAGE, MAX_STAGES, MIN_SAMPLES_PER_STAGE,
 };
+use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::CurveKind;
 
 use super::CommandSpec;
@@ -217,7 +217,7 @@ fn fix_all(s: &mut Session) -> Result<()> {
 /// spline per segment with shared exact corners for C0 cams). Returns `(sketch_id, curves, deviation)`.
 fn sketch_cam_profile(
     s: &mut Session,
-    plan: &solidcraft_kernel::cam::CamPlan,
+    plan: &CamPlan,
     plane: CamPlane,
     offset: f64,
     fit_tolerance: f64,
@@ -307,9 +307,14 @@ fn build_atomic(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// The message a refused cam specification gives the user.
+fn refusal_message(refusal: &CamRefusal) -> String {
+    format!("invalid input: cam: {refusal}")
+}
+
 fn build_cam(s: &mut Session, p: &Value) -> Result<Value> {
     let parsed = parse_params(p)?;
-    let plan = solidcraft_kernel::cam::plan(&parsed.spec).map_err(|e| bad(CMD, e.to_string()))?;
+    let plan = solidcraft_features_cam::plan(&parsed.spec).map_err(|e| bad(CMD, refusal_message(&e)))?;
 
     if let Some(d) = parsed.bore_diameter {
         let min_cam_r = plan.base_radius + plan.min_lift;
