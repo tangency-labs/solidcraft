@@ -756,3 +756,48 @@ fn a_wound_form_with_a_control_point_moved_is_not_labelled() {
     assert!(wound_label(&k, &turn, d).unwrap().is_none());
     assert!(analytic_label(&k, &turn, d).unwrap().is_some());
 }
+
+/// The pieces the proof is run on are the form itself: cut after every four spans (2.75 turns:
+/// pieces of 4, 4 and 3 quarters that meet at whole quarters), each piece's points are the
+/// form's at the same parameters, bit for bit, at its ends and inside each of its spans. A form
+/// of one turn, and one that is not rational, has no pieces.
+#[test]
+fn a_wound_forms_pieces_are_the_form_over_their_spans() {
+    let k = k();
+    let label = Record::Cylinder {
+        frame: far_frame(),
+        radius: 3.0,
+    };
+    let (net, d) = wound(&label, -2.0 * PI, 2.75);
+    let (whole, _) = spline(&k, &net, d).unwrap();
+    let pieces = turn_pieces(&net, d[1]).unwrap();
+    let boxes: Vec<[f64; 2]> = pieces.iter().map(|(_, b)| b[0]).collect();
+    assert_eq!(boxes, [[-4.0, 0.0], [0.0, 4.0], [4.0, 7.0]]);
+    for (piece, b) in &pieces {
+        assert_eq!(b[1], d[1]);
+        let (part, _) = spline(&k, piece, *b).unwrap();
+        let [u0, u1] = b[0];
+        let steps = 8 * (u1 - u0) as usize;
+        for i in 0..=steps {
+            let u = u0 + (u1 - u0) * i as f64 / steps as f64;
+            for v in [0.0, 1.25, 3.0] {
+                let uv = Point2::new(u, v);
+                let (a, b) = (
+                    part.evaluate_point(uv).unwrap(),
+                    whole.evaluate_point(uv).unwrap(),
+                );
+                assert_eq!([a.x, a.y, a.z], [b.x, b.y, b.z], "u {u} v {v}");
+            }
+        }
+    }
+    let (turn, d) = form::surface(&label, [[0.0, 2.0 * PI], [0.0, 3.0]]).unwrap();
+    assert!(turn_pieces(&turn, d[1]).is_none());
+    let flat = Record::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: (0..6)
+            .map(|i| vec![[f64::from(i), 0.0, 0.0], [f64::from(i), 1.0, 0.0]])
+            .collect(),
+    };
+    assert!(turn_pieces(&flat, [0.0, 1.0]).is_none());
+}
