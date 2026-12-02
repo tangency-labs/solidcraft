@@ -4,25 +4,9 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::history::BodyHistory as _;
-use solidcraft_kernel::history::{Change, FaceOrigin, History};
+use solidcraft_kernel::history::{Change, FaceOrigin};
 
 const END: FaceOrigin = FaceOrigin::Cap { end: true };
-
-/// The body's history, checked against it; a body made from a sketch has generated faces only
-/// and its edges, all new, separate the faces the body's edge order says.
-fn sketch_made(b: &Body) -> &History {
-    let h = b.history().expect("the builder reports its history");
-    h.check(b, &[]).unwrap();
-    assert!(h.faces.iter().all(|f| f.change == Change::Generated && !f.origins.is_empty()));
-    assert!(h.edges.iter().all(|e| e.origins.is_empty()));
-    assert_eq!(h.edges.iter().map(|e| e.faces.clone()).collect::<Vec<_>>(), solidcraft_kernel::history::edge_faces(b.record()));
-    h
-}
-
-/// Each face's origins.
-fn origins(b: &Body) -> Vec<Vec<FaceOrigin>> {
-    sketch_made(b).faces.iter().map(|f| f.origins.clone()).collect()
-}
 
 /// Mesh vertices of each face.
 fn points(b: &Body) -> Vec<Vec<Vec3>> {

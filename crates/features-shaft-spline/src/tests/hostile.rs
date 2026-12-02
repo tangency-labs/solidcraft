@@ -142,7 +142,7 @@ const PUBLIC: &[&str] = &[
 /// start of a line is a function of the module, an indented one a method of the type of the `impl`
 /// it stands in.
 fn public_functions_in_the_sources() -> Vec<String> {
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("teeth");
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files: Vec<_> = std::fs::read_dir(&folder).expect("the sources").map(|e| e.expect("a file").path()).collect();
     files.sort();
     let mut found = Vec::new();
