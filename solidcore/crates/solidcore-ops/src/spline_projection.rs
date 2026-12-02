@@ -20,9 +20,10 @@ pub const NET_WORK: usize = solidcore::prism::read::NET_WORK;
 const BIG_NET: usize = 4_096;
 /// Most controls a whole edge's net may carry for [`projected_edge_within`] to read it.
 ///
-/// Reading one whole edge costs about `n^2` steps after the net is read (measured in release:
-/// 0.93 s at n = 4097, 18.6 s at n = 16384, so about 55 ns per `n^2`); 9500 controls is
-/// about 5 s. Every net of 4096 or fewer controls, which was all the reader took before, is
+/// Reading one whole edge costs about `n^2` steps after the net is read. Measured in release on
+/// a host under load 130 to 200: 0.86 s at n = 9500 and 2.8 s at n = 16384 (about 10 ns per
+/// `n^2`); earlier runs on the same host were up to five times slower, so 9500 controls is taken
+/// as about 5 s. Every net of 4096 or fewer controls, which was all the reader took before, is
 /// far inside it.
 const MAX_EDGE_CONTROLS: usize = 9_500;
 /// Highest degree the whole-edge classification reads (as `classify_pieces`).
