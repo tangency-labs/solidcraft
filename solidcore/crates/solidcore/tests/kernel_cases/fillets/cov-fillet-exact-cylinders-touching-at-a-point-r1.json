@@ -218,9 +218,9 @@
   "outcome": {
     "ran": true,
     "raw_counts": {
-      "edges": 39,
-      "faces": 16,
-      "vertices": 25
+      "edges": 34,
+      "faces": 14,
+      "vertices": 22
     }
   },
   "records": "cov-fillet-exact-cylinders-touching-at-a-point-r1.bodies.json.gz",

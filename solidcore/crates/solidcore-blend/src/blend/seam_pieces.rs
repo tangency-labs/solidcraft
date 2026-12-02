@@ -82,7 +82,7 @@ use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
 use crate::blend::fillet_corner::p1::test_g1_continuity;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point2, Point3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::turn_seam;
 use crate::topology::brep::seam_turn::{join_on_copy, SeamSplit};
@@ -398,7 +398,10 @@ fn split_across(
         across.sort();
         let mut pair = [g, h];
         pair.sort();
-        if across.as_slice() != pair.as_slice() || !one_closed_surface(b, g, h)? {
+        if across.as_slice() != pair.as_slice()
+            || !one_closed_surface(b, g, h)?
+            || !runs_on_seam(k, b, x, g)?
+        {
             continue;
         }
         if test_g1_continuity(k, b, Some(at), Some(e), Some(n), tol_deg)?.0 {
@@ -456,7 +459,7 @@ fn splits_beside(
             let narrows = [g, h]
                 .iter()
                 .any(|f| on_e.contains(f) && on_side.contains(f));
-            if g != h && narrows && one_closed_surface(b, g, h)? {
+            if g != h && narrows && one_closed_surface(b, g, h)? && runs_on_seam(k, b, x, g)? {
                 beside.push((x, [g, h]));
             }
         }
@@ -465,6 +468,29 @@ fn splits_beside(
         }
     }
     Ok(found)
+}
+
+/// Whether edge `x` runs on the seam of face `g`'s surface (a cone, a sphere or a torus, whose
+/// STEP u is the sweep angle and whose seam is u = 0): its middle lies within its tolerance of
+/// the seam's point at the same v. An edge the boolean left on the seam between two faces of
+/// one surface is such; a split a user made across or along the surface elsewhere is not, and
+/// is kept. `false` for an edge without curve or a face without surface.
+///
+/// # Errors
+/// Those of the edge's evaluation and of the surface's inversion and evaluation.
+fn runs_on_seam(k: &Kernel, b: &Brep, x: EdgeId, g: FaceId) -> Result<bool> {
+    let (Some(at), Some(surface)) = (middle(k, b, x)?, b.face(g)?.surface.as_ref()) else {
+        return Ok(false);
+    };
+    let tol = b.edge(x)?.tolerance.max(k.tolerances.zone_tol_3d);
+    let uv = match surface.step_inversion_unbounded(k, at, tol) {
+        Ok((uv, _)) => uv,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        // off the surface: not its seam
+        Err(_) => return Ok(false),
+    };
+    let seam = surface.evaluate_step_point(k, Point2::new(0.0, uv.y))?;
+    Ok(seam.distance(at) <= tol)
 }
 
 /// Whether faces `g` and `h` lie on one cone or one sphere: the same kind, a cone the other's
