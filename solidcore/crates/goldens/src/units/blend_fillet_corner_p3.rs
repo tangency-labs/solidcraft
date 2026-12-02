@@ -1990,6 +1990,46 @@ mod tests {
         }
     }
 
+    /// gen0276 used to return success without calling a patch builder. Its
+    /// six boundary references repeat three edges, ext=false, and the output
+    /// B-rep starts empty: there is no complete valid cap to preserve.
+    #[test]
+    fn gen0276_refuses_an_unbuilt_cap_instead_of_reporting_success() {
+        let seed = CaseContext::seed_for("blend.fillet_corner_p3", 276);
+        let value = Runner.generate(&mut Rng::new(seed)).unwrap();
+        let inputs: Inputs = serde_json::from_value(value).unwrap();
+        let Inputs::Corner {
+            op,
+            model,
+            corner,
+            geom_solvers,
+        } = &inputs
+        else {
+            panic!("gen0276 must be a corner case");
+        };
+        assert_eq!(*op, CornerOp::Patch);
+        assert_eq!(kind_of(corner.kind).unwrap(), FilletCornerKind::NByOne);
+        assert_eq!(corner.edges, [0, 2, 2, 0, 3, 2]);
+        assert!(!corner.ext);
+        let k = Kernel::default();
+        // Replay the old dispatch: neither branch ran on this six-edge,
+        // unextended cap. The harness provides no prebuilt output geometry.
+        let bodies = corner_bodies(&k, model, corner, |c, env, _| {
+            assert_ne!(c.edges.len(), 3);
+            assert!(!c.extended_surface_patch);
+            assert!(c.surfaces.is_empty());
+            assert!(env.fillet.as_ref().unwrap().brep.face_list().is_empty());
+            Ok(0.0)
+        })
+        .unwrap()
+        .unwrap_or_else(|out| panic!("case construction failed: {out:?}"));
+        assert!(bodies.fillet.face_list().is_empty());
+        assert!(bodies.surfaces.is_empty());
+        let out = corner_rust(&k, *op, model, corner, geom_solvers).unwrap();
+        assert_eq!(out.ints.get("status"), Some(&vec![1001]));
+        assert_eq!(out.ints.get("surfaces"), Some(&vec![0]));
+    }
+
     /// The eight cases whose status went from 0 to 1006 when a failing analytic corner
     /// exit started to read as `FALSE` (WR-254): each corner has an edge with no 3D curve
     /// in its input model, so no Coons patch can be bounded there.

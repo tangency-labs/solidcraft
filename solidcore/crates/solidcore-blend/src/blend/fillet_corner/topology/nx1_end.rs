@@ -970,12 +970,49 @@ fn rolled_cap_split(
         if (point - a).dot(point - b) > tol * tol {
             continue;
         }
+        // Split only if the old cap vertex is genuinely off the new support.
+        // In particular, two patches of the same cylinder need no split, even
+        // when the vertex is outside the new patch's angular trim interval.
+        if crate::blend::fillet_tangent_rollover::prismatic_support_contains_point(
+            k, target, rolled, point, direction, at,
+        )? != Some(false)
+        {
+            continue;
+        }
+        // A real boundary vertex here already connects the old side edge to
+        // the rolled face's edge on the end face. Its native cap chain needs no
+        // synthetic split vertex (for example, a boss's existing foot rim).
+        if cap_boundary_vertex_exists(target, rolled, end_face, point, tol)? {
+            continue;
+        }
         let distance = point.distance(at);
         if distance > tol && nearest.is_none_or(|(_, d)| distance < d) {
             nearest = Some((point, distance));
         }
     }
     Ok(nearest.map(|(point, _)| (point, old, rolled)))
+}
+
+/// Whether the native cap boundary already connects the two supports at the event.
+fn cap_boundary_vertex_exists(
+    target: &Brep,
+    rolled: FaceId,
+    end_face: FaceId,
+    point: Point3,
+    tol: f64,
+) -> Result<bool> {
+    for boundary in crate::topology::face::p4::edges(target, rolled, None, false, None)? {
+        if !edge::faces(target, boundary, None)?.contains(&end_face) {
+            continue;
+        }
+        let (start, end) = edge::start_end_vertices(target, boundary)?;
+        for vertex in [start, end].into_iter().flatten() {
+            if target.vertex(vertex)?.point.distance(point) <= tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Two cap edges sharing the seam event. Each is intersected on its own support;

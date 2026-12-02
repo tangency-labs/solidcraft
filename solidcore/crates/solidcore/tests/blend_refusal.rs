@@ -792,8 +792,8 @@ fn hole_rims_skip_the_search_between_their_stations() {
 #[test]
 fn notch_round_crosses_tangent_boss_seam() {
     let mut k = kernel(|_| {});
-    let cy = (24.0_f64 * 24.0 - 7.0 * 7.0).sqrt();
-    let t = cy.atan2(7.0);
+    let cy = det::sqrt(24.0_f64 * 24.0 - 7.0 * 7.0);
+    let t = det::atan2(cy, 7.0);
     let tx = 20.0 * 7.0 / 24.0;
     let ty = 20.0 * cy / 24.0;
     let curves = [
