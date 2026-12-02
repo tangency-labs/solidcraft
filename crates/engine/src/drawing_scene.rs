@@ -703,7 +703,7 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
     }
     let filled = fills.iter().map(|record| (record.id, draw_fill(drawing, record, regions.get(&record.sketch))));
     assembly.add_fills(filled);
-    assembly.add_sketches(sketched);
+    assembly.add_sketches(sketched, |view| view_turn(drawing, view));
     let fills = std::mem::take(&mut assembly.fills);
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
@@ -1053,7 +1053,7 @@ fn draw(
     }
     // What the view chooses to show ([`crate::drawing_view::measured`]), and its reference parts' reach.
     let measured = crate::drawing_view::measured(shown, view).map(|(set, extents)| {
-        let around = crate::drawing_view::shows(&set, &view.basis, &extents, view.reference_shown_percent);
+        let around = crate::drawing_view::shows(&set, &view.drawn(), &extents, view.reference_shown_percent);
         (set, extents, around)
     });
     let placing = measured.as_ref().map(|(_, extents, around)| (*extents, *around)).map_err(|why| *why);
@@ -1266,7 +1266,7 @@ fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup) -> 
 /// Flat pattern view `id`, drawing as `view` does, of its body's flat `of` ([`crate::drawing_view::flat`]):
 /// centred on the view as [`draw`]'s lines are. Its lines name no body, so nothing is picked on them.
 fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
-    let flat = crate::drawing_view::flat(s, of, CMD);
+    let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
     let none = |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new() };
@@ -1277,7 +1277,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         Ok(flat) => flat,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let frame = match crate::drawing_view::frame(view.basis, view.scale.value, &flat.model, Vec2::ZERO, CMD) {
+    let frame = match crate::drawing_view::frame(view.drawn(), view.scale.value, &flat.model, Vec2::ZERO, CMD) {
         Ok(frame) => frame,
         Err(e) => return none(Status::Failed(reason(e))),
     };
@@ -1318,6 +1318,13 @@ fn read_with<T>(
     }
 }
 
+/// How far view `view` of `d` is turned on its sheet, in degrees anticlockwise (#13044): what is
+/// placed on it, its dimensions and its sketches, turns with it. A turn is the view's own, never its
+/// parent's; a view not in `d` has none.
+fn view_turn(d: &Drawing, view: u64) -> f64 {
+    d.view(view).map_or(0.0, |view| view.rotation)
+}
+
 /// The records of `wanted` read once, each by its kind on the session its view draws from
 /// ([`read_with`]), each drawn through its view's frame (`None`: its view isn't drawn), in its line
 /// group, in `wanted`'s order. A record that can't be read says so instead.
@@ -1341,9 +1348,10 @@ fn draw_dimensions(
         Ok(Some(resolved)) => {
             // On a view that draws none of the model's edges, it has no place to draw.
             let placed = !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
+            let rotation = view_turn(d, record.view);
             let paper = frame(record.view)
                 .filter(|_| placed)
-                .and_then(|(frame, lines)| crate::drawing_dimension_paper::paper_group(record, resolved, &frame, lines, &lettering));
+                .and_then(|(frame, lines)| crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, lines, &lettering));
             let drawn = |group, fonts, why, pending, layout| DrawnDimension {
                 dimension: record.id,
                 view: record.view,
@@ -1993,8 +2001,9 @@ impl Assembly {
 
     /// Adds the sketches after dimensions/fills, using the same whole-sheet admission: a sheet's as
     /// they are, a view's through its view's frame and to its centre, as the view's dimensions go.
-    /// A view's sketch whose view isn't in the scene is left out and says so.
-    fn add_sketches<K: Borrow<DrawnSketch>>(&mut self, sketches: impl Iterator<Item = (u64, K)>) {
+    /// A view's sketch whose view isn't in the scene is left out and says so. A view's sketch turns with
+    /// its view, by `turn` of the view's id in degrees ([sketch::through]).
+    fn add_sketches<K: Borrow<DrawnSketch>>(&mut self, sketches: impl Iterator<Item = (u64, K)>, turn: impl Fn(u64) -> f64) {
         for (sketch, drawn) in sketches {
             let drawn = drawn.borrow();
             let mut status = drawn.status.clone();
@@ -2002,7 +2011,7 @@ impl Assembly {
                 let admitted = match drawn.view {
                     None => self.admit(group, &[], DrawnFor::Sheet, || group.clone()),
                     Some(view) => match self.placed.get(&view).copied() {
-                        Some((frame, centre)) => match sketch::through(group, &frame) {
+                        Some((frame, centre)) => match sketch::through(group, &frame, turn(view)) {
                             Ok(placed) => self.admit(group, &[], DrawnFor::View, || moved(&placed, centre)),
                             Err(why) => Err(LeftOut::Invalid(why)),
                         },
@@ -2159,7 +2168,7 @@ fn assemble_with_sketches<D: Borrow<Drawn>, K: Borrow<DrawnSketch>>(
     sketches: impl Iterator<Item = (u64, K)>,
 ) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<SketchState>)> {
     let mut assembly = assemble(record, projection, &Set::default(), images, &[], views)?;
-    assembly.add_sketches(sketches);
+    assembly.add_sketches(sketches, |_| 0.0);
     let sketches = std::mem::take(&mut assembly.sketches);
     let (scene, views, objects, _, _, _) = assembly.finish()?;
     Ok((scene, views, objects, sketches))
@@ -3056,7 +3065,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let sketched = sketches.iter().filter_map(|record| cache.sketches.get(&record.id).map(|e| (record.id, &e.drawn)));
                 let filled = fills.iter().filter_map(|record| cache.fills.get(&record.id).map(|entry| (record.id, &entry.drawn)));
                 assembly.add_fills(filled);
-                assembly.add_sketches(sketched);
+                assembly.add_sketches(sketched, |view| view_turn(&d, view));
                 let fills = std::mem::take(&mut assembly.fills);
                 let sketches = std::mem::take(&mut assembly.sketches);
                 let tags = std::mem::take(&mut assembly.tags);
