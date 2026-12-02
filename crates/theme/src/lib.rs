@@ -1514,6 +1514,23 @@ impl Tokens {
         note
     }
 
+    /// The sketch panel's loose end counts' ink: `warning_note` where it reads on `panel` at 4.5:1
+    /// as drawn ([`ink_reads_on`]: a translucent panel over any view, a translucent ink over that,
+    /// by either of the renderer's blends). A theme's own ink on a tab's opaque panel can fall
+    /// short, and neither may change there (a tab changes surfaces only, an authored colour stays),
+    /// so the count then takes [`Tokens::derived_warning_note`] on that panel, still a warning
+    /// colour, and failing that the dim text, the text, then black or white, as
+    /// [`panel_readable_inks`] lifts the panel's own inks. One of black and white reads on any
+    /// opaque panel (at 4.58:1 at worst), so the count always reads there. Only on a translucent
+    /// panel where nothing reads over both a black and a white view does it take the ink that reads
+    /// best ([`ink_worst_contrast`]).
+    pub fn loose_end_count_ink(&self) -> Color32 {
+        let inks = [self.warning_note, self.derived_warning_note(), self.text_dim, self.text, Color32::BLACK, Color32::WHITE];
+        inks.into_iter().find(|ink| ink_reads_on(*ink, self.panel)).unwrap_or_else(|| {
+            inks.into_iter().max_by(|a, b| ink_worst_contrast(*a, self.panel).total_cmp(&ink_worst_contrast(*b, self.panel))).unwrap_or(self.text)
+        })
+    }
+
     /// An expanded outline follows its fill, including a theme's deliberately square corners.
     pub fn outset_radius(radius: f32, outset: f32) -> f32 {
         if radius > 0.0 { radius + outset } else { 0.0 }

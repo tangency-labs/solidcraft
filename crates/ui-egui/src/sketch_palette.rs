@@ -439,21 +439,9 @@ fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
     ui.label(egui::RichText::new(text).size(t.font_small).color(count_ink(&t)))
 }
 
-/// The loose end counts' ink: the theme's `warning_note` where it reads on the panel at 4.5:1 as
-/// drawn ([`solidcraft_theme::ink_reads_on`]: a translucent panel over any view, a translucent ink
-/// over that, by either of the renderer's blends). A theme's own ink on a tab's opaque panel can
-/// fall short, and neither may change there (a tab changes surfaces only, an authored colour
-/// stays), so the count then takes the ink [`Tokens::derived_warning_note`] gives on that panel,
-/// still a warning colour, and failing that the panel's dim text, then its text. Where none of
-/// them reads, it takes the one that reads best, so the count never reads worse than the panel's
-/// own text.
+/// The loose end counts' ink ([`Tokens::loose_end_count_ink`]).
 fn count_ink(t: &Tokens) -> egui::Color32 {
-    let inks = [t.warning_note, t.derived_warning_note(), t.text_dim, t.text];
-    inks.into_iter().find(|ink| solidcraft_theme::ink_reads_on(*ink, t.panel)).unwrap_or_else(|| {
-        inks.into_iter()
-            .max_by(|a, b| solidcraft_theme::ink_worst_contrast(*a, t.panel).total_cmp(&solidcraft_theme::ink_worst_contrast(*b, t.panel)))
-            .unwrap_or(t.text)
-    })
+    t.loose_end_count_ink()
 }
 
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
@@ -1438,25 +1426,43 @@ mod tests {
         assert_eq!(forced, 122);
     }
 
-    /// Where no ink at all reads on the panel (a theme whose text and dim text sit at the panel's
-    /// own lightness, with a count ink like them), the count takes the ink with the best
-    /// worst-case contrast, the last fallback; nothing on such a panel can reach 4.5:1.
+    /// Where none of the theme's inks reads on an opaque panel (its text and dim text at the panel's
+    /// own lightness, a count ink like them), the count falls back to black or white, one of which
+    /// reads on any opaque panel: on every grey panel from black to white the count reads at 4.5:1.
     #[test]
-    fn where_no_ink_reads_the_count_takes_the_one_that_reads_best() {
+    fn where_no_theme_ink_reads_the_count_takes_black_or_white() {
         use egui::Color32;
-        use solidcraft_theme::{ink_reads_on, ink_worst_contrast};
+        use solidcraft_theme::ink_reads_on;
         let mut t = Tokens::dark();
         t.panel = Color32::from_rgb(120, 120, 120);
         t.text = Color32::from_rgb(170, 170, 170);
         t.text_dim = Color32::from_rgb(140, 140, 140);
         t.warning_note = Color32::from_rgb(125, 120, 110);
         t.warning = Color32::from_rgb(130, 125, 115);
-        let candidates = [t.warning_note, t.derived_warning_note(), t.text_dim, t.text];
-        assert!(candidates.iter().all(|ink| !ink_reads_on(*ink, t.panel)), "no ink reads here");
+        assert!([t.warning_note, t.derived_warning_note(), t.text_dim, t.text].iter().all(|ink| !ink_reads_on(*ink, t.panel)));
+        assert_eq!(count_ink(&t), Color32::BLACK, "black reads on this grey (about 4.8:1)");
+        for grey in 0..=255u8 {
+            let mut u = t;
+            u.panel = Color32::from_rgb(grey, grey, grey);
+            (u.text, u.text_dim, u.warning_note, u.warning) = (u.panel, u.panel, u.panel, u.panel);
+            let ink = count_ink(&u);
+            assert!(ink_reads_on(ink, u.panel), "grey {grey}: {ink:?}");
+        }
+    }
+
+    /// On a translucent panel over which nothing reads both over a black and over a white view
+    /// (black and white included), the count takes the ink with the best worst-case contrast.
+    #[test]
+    fn where_nothing_reads_the_count_takes_the_ink_that_reads_best() {
+        use egui::Color32;
+        use solidcraft_theme::{ink_reads_on, ink_worst_contrast};
+        let mut t = Tokens::dark();
+        t.panel = Color32::from_rgba_unmultiplied(128, 128, 128, 128);
+        let candidates = [t.warning_note, t.derived_warning_note(), t.text_dim, t.text, Color32::BLACK, Color32::WHITE];
+        assert!(candidates.iter().all(|ink| !ink_reads_on(*ink, t.panel)), "nothing reads here");
         let ink = count_ink(&t);
         let best = candidates.iter().map(|i| ink_worst_contrast(*i, t.panel)).fold(0.0, f64::max);
         assert_eq!(ink_worst_contrast(ink, t.panel), best, "{ink:?}");
-        assert_eq!(ink, t.text, "here the text reads best");
     }
 
     /// The loose end counts and the Tie button fit the panel in every language: each ends within
