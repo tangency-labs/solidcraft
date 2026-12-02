@@ -94,3 +94,68 @@ fn wr_590_on_every_start_turns_into_three_faces_of_the_pappus_volume() {
         }
     }
 }
+
+/// A crossing radial segment sweeps each inner radius twice. Closed, the reported
+/// rectangle used to produce an annulus of radii 10 and 50 rather than a disc.
+#[test]
+fn full_revolution_refuses_crossing_profiles_but_keeps_axis_contacts() {
+    use solidcore::curve::line::Line;
+    for cap in [false, true] {
+        for inner in [-10.0, 0.0, 5.0] {
+            let mut k = Kernel::default();
+            let points = [
+                Point3::new(inner, 0.0, 0.0),
+                Point3::new(50.0, 0.0, 0.0),
+                Point3::new(50.0, 0.0, 10.0),
+                Point3::new(inner, 0.0, 10.0),
+            ];
+            let curves: Vec<Curve> = (0..4)
+                .map(|i| {
+                    Curve::from(
+                        Line::create_line_segment(3, points[i], points[(i + 1) % 4], None)
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let refs: Vec<_> = curves.iter().map(Some).collect();
+            for angle in [359.999999, 360.0] {
+                let result = create_rotational_sweep(
+                    &mut k,
+                    &refs,
+                    Point3::ZERO,
+                    Vec3::Z,
+                    angle,
+                    cap,
+                );
+                if inner < 0.0 {
+                    let error = result.err().expect("overlapping full turn must be refused");
+                    assert!(
+                        error.to_string().contains("crosses the revolution axis"),
+                        "{error}"
+                    );
+                } else {
+                    let mut body = result.expect("a profile touching or clear of the axis builds");
+                    solidcore::topology::integrity::check(&body).unwrap();
+                    let want = PI * (2500.0 - inner * inner) * 10.0;
+                    let got = volume(&k, &mut body);
+                    assert!((got - want).abs() < 1e-3 * want, "{got} != {want}");
+                }
+            }
+            // An open crossing line must also report the overlap, rather than make
+            // a single annular sheet which covers the inner ten millimetres twice.
+            if inner < 0.0 {
+                let error = create_rotational_sweep(
+                    &mut k,
+                    &[Some(&curves[0])],
+                    Point3::ZERO,
+                    Vec3::Z,
+                    360.0,
+                    false,
+                )
+                .err()
+                .expect("crossing open profile must be refused");
+                assert!(error.to_string().contains("crosses the revolution axis"));
+            }
+        }
+    }
+}

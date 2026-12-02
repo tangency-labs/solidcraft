@@ -969,6 +969,34 @@ const CROSSING_PIECES: usize = 1 << 12;
 /// # Errors
 /// [`SolidError::InvalidInput`] for a profile that crosses the axis; the Bézier decomposition's.
 fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -> Result<()> {
+    if crosses_axis(walls, o, dir, e, reach)? {
+        return Err(bad(
+            "the profile crosses the axis on a plane through it: each side of the axis sweeps a coil reaching the axis, and where the sweep starts and ends the two meet along the axis alone, so the result would not be a solid; keep the profile to one side of the axis (an edge on the axis is fine)",
+        ));
+    }
+    Ok(())
+}
+
+/// A whole revolution must not turn both sides of an axial section into overlapping
+/// sheets. Reuse the screw sweep's certified curve-side test, including for open wires.
+pub(crate) fn refuse_overlapping_revolution(
+    profile: &[Curve],
+    origin: Point3,
+    axis: Vec3,
+) -> Result<()> {
+    let dir = unit_axis(axis)?;
+    let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
+    let (reach, farthest) = axis_reach(&walls, origin, dir);
+    if reach > 1e-6 && crosses_axis(&walls, origin, dir, farthest * (1.0 / reach), reach)? {
+        return Err(SolidError::invalid_input(
+            "sweep::rotational",
+            "the profile crosses the revolution axis: a full turn would overlap itself; keep the profile to one side of the axis (touching the axis is fine)",
+        ));
+    }
+    Ok(())
+}
+
+fn crosses_axis(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -> Result<bool> {
     let bound = 1e-9 * (1.0 + reach);
     let n = dir.cross(e);
     if walls
@@ -976,7 +1004,7 @@ fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -
         .flat_map(|w| &w.points)
         .any(|&p| !((p - o).dot(n).abs() <= bound))
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut budget = CROSSING_PIECES;
     let (mut near, mut far) = (false, false);
@@ -984,12 +1012,7 @@ fn refuse_crossing(walls: &[Nurbs], o: Point3, dir: Vec3, e: Vec3, reach: f64) -
         near = near || reaches_past(w, o, e * -1.0, bound, &mut budget)?;
         far = far || reaches_past(w, o, e, bound, &mut budget)?;
     }
-    if near && far {
-        return Err(bad(
-            "the profile crosses the axis on a plane through it: each side of the axis sweeps a coil reaching the axis, and where the sweep starts and ends the two meet along the axis alone, so the result would not be a solid; keep the profile to one side of the axis (an edge on the axis is fine)",
-        ));
-    }
-    Ok(())
+    Ok(near && far)
 }
 
 /// Whether the curve `w` reaches more than `bound` past the axis's point `o` along the unit `e`.
