@@ -9317,6 +9317,34 @@ fn assistant_clickable_open_tab_fallback_activates_target_tab() {
 }
 
 #[test]
+fn assistant_ignores_untitled_background_tabs_for_entity_links() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.session.doc_mut().name = "MainDesign".into();
+    crate::documents::new_tab(&mut h.app);
+    assert_eq!(h.app.session.doc.name, "Untitled");
+    crate::documents::new_tab(&mut h.app);
+    h.app.session.doc_mut().name = "SpareWheel".into();
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!((h.app.docs.count(), h.app.docs.active), (3, 0));
+
+    let index = super::entity_links::EntityIndex::from_app(&h.app);
+    assert!(index.exact("Untitled").is_none());
+    assert!(index.exact("SpareWheel").is_some());
+    let spans = index.find_in_prose("Check Untitled and SpareWheel.");
+    assert!(spans.iter().all(|(_, _, entry)| entry.name != "Untitled"));
+    assert!(spans.iter().any(|(_, _, entry)| entry.name == "SpareWheel"));
+
+    h.app.preferences.language = "fr".into();
+    let fr_index = super::entity_links::EntityIndex::from_app(&h.app);
+    assert!(fr_index.exact("Untitled").is_none());
+    assert!(fr_index.exact("Sans titre").is_none());
+    assert!(fr_index.exact("SpareWheel").is_some());
+}
+
+#[test]
 fn assistant_clickable_link_navigates_with_small_pointer_jitter_and_existing_selection() {
     let mut h = narrow_chat();
     h.app.home.open = false;

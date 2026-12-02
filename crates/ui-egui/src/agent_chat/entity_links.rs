@@ -186,22 +186,33 @@ impl EntityIndex {
         }
 
         // 6. Open document tabs (background tabs as fallback when no active-doc entity matches).
+        let localized_untitled = solidcraft_ui_text::Locale::for_language(&app.preferences.language).text("ui.untitled");
         for index in 0..app.docs.count() {
             if index == app.docs.active {
                 continue;
             }
             let Some(slot) = app.docs.slot(index) else { continue };
+            if slot.session.path.is_none()
+                && slot.session.doc.features.is_empty()
+                && is_untitled_tab_name(&slot.session.doc.name, localized_untitled)
+            {
+                continue;
+            }
             let tab = slot.tab;
             let title = crate::documents::tab_name(app, &slot.session);
-            raw.push(EntityRef { name: title, kind: EntityKind::DocumentTab, target: EntityTarget::DocumentTab { tab, index } });
-            raw.push(EntityRef {
-                name: slot.session.doc.name.clone(),
-                kind: EntityKind::DocumentTab,
-                target: EntityTarget::DocumentTab { tab, index },
-            });
+            if !is_untitled_tab_name(&title, localized_untitled) {
+                raw.push(EntityRef { name: title, kind: EntityKind::DocumentTab, target: EntityTarget::DocumentTab { tab, index } });
+            }
+            if !is_untitled_tab_name(&slot.session.doc.name, localized_untitled) {
+                raw.push(EntityRef {
+                    name: slot.session.doc.name.clone(),
+                    kind: EntityKind::DocumentTab,
+                    target: EntityTarget::DocumentTab { tab, index },
+                });
+            }
             if let Some(stem) = slot.session.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem()) {
                 let stem = stem.to_string_lossy().trim().to_string();
-                if !stem.is_empty() {
+                if !stem.is_empty() && !is_untitled_tab_name(&stem, localized_untitled) {
                     raw.push(EntityRef { name: stem, kind: EntityKind::DocumentTab, target: EntityTarget::DocumentTab { tab, index } });
                 }
             }
@@ -263,6 +274,11 @@ impl EntityIndex {
 
 fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_untitled_tab_name(name: &str, localized_untitled: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("untitled") || trimmed.eq_ignore_ascii_case(localized_untitled.trim())
 }
 
 #[derive(PartialEq, Eq)]
