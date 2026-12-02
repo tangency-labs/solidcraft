@@ -2639,6 +2639,9 @@ fn directories_allowed(app: &SolveApp, plugin_id: &str, fields: &[(Field, Input)
             solidcraft_engine::plugin::require_folder_grant(&read, Path::new(path)).map_err(|e| e.to_string())?;
             continue;
         }
+        if field.kind.read_grant() == solidcraft_engine::plugin::ReadGrant::File {
+            solidcraft_engine::plugin::folders::refuse_folder_for_file(Path::new(path)).map_err(|e| e.to_string())?;
+        }
         if let Err(error) = solidcraft_engine::plugin::require_folder_grant(grants, Path::new(path)) {
             return Err(error.to_string());
         }

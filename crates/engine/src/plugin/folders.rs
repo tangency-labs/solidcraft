@@ -44,15 +44,32 @@ pub fn chosen(path: &Path, kind: ReadGrant) -> craft_plugin::Result<PathBuf> {
     let text = path.to_string_lossy();
     solidcraft_io::vfs::check(&text).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
     let resolved = std::fs::canonicalize(path).map_err(|e| HostError::InvalidInput { field: field.into(), reason: e.to_string() })?;
-    let (kind_matches, reason) = match kind {
-        ReadGrant::Folder => (resolved.is_dir(), "not a directory"),
-        ReadGrant::File => (resolved.is_file(), "not a file"),
+    let kind_matches = match kind {
+        ReadGrant::Folder => resolved.is_dir(),
+        ReadGrant::File => resolved.is_file(),
     };
     if !kind_matches {
-        return Err(HostError::InvalidInput { field: field.into(), reason: reason.into() });
+        return Err(wrong_kind(kind));
     }
     solidcraft_io::vfs::check(&resolved.to_string_lossy()).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
     Ok(resolved)
+}
+
+/// A file field's path never names a folder, granted or not. A path that does not exist yet is
+/// left to the field's folder approval.
+pub fn refuse_folder_for_file(path: &Path) -> craft_plugin::Result<()> {
+    if path.is_dir() {
+        return Err(wrong_kind(ReadGrant::File));
+    }
+    Ok(())
+}
+
+fn wrong_kind(kind: ReadGrant) -> HostError {
+    let (field, reason) = match kind {
+        ReadGrant::Folder => ("folder", "not a directory"),
+        ReadGrant::File => ("file", "not a file"),
+    };
+    HostError::InvalidInput { field: field.into(), reason: reason.into() }
 }
 
 pub(super) fn for_entry(

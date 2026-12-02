@@ -4953,6 +4953,17 @@ fn a_file_field_without_a_file_picker_is_a_text_box_and_a_plain_one_needs_an_app
     let dialog = h.app.plugin_menu.dialog().unwrap();
     assert!(dialog.folder_consent().unwrap().folders.is_empty(), "without the annotation nothing is granted");
     assert!(dialog.ready(&h.app).is_err(), "and the file's folder needs an install approval");
+    let grants = h.app.session.plugin_state.grants.entry("files".into()).or_default();
+    grants.folders.push(solidcraft_engine::plugin::FileGrant { name: "work".into(), folder: h.dir.clone(), read: true, write: false });
+    assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_ok(), "a file in an approved folder");
+    // A folder inside the approved folder is refused as the annotated field refuses it.
+    let meshes = h.dir.join("meshes");
+    std::fs::create_dir_all(&meshes).unwrap();
+    apply_browsed_folder(&mut h.app, id, "mesh", meshes.to_string_lossy().into_owned());
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap_err(), "invalid input file: not a file");
+    // A name that does not exist yet is left to the folder approval.
+    apply_browsed_folder(&mut h.app, id, "mesh", h.dir.join("new.stl").to_string_lossy().into_owned());
+    assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_ok());
 }
 
 #[test]
