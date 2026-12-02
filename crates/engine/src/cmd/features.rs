@@ -2744,7 +2744,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             }
             // Refine near-pick distances to the exact curves so a small or shallow curved edge
             // isn't tied with an adjacent tangent edge by chord sag.
-            let near = near.into_iter().map(|(i, d, seam, dir)| (foots.get(&i).map_or(d, |(exact, _)| *exact), seam, dir)).collect();
+            let near = near.into_iter().map(|(i, d, seam, dir)| (foots.get(&i).map_or(d, |(exact, _)| *exact), seam, dir, i)).collect();
             let (d, edge) = candidates
                 .iter()
                 .filter(|(_, d)| *d <= polyline + 2.0 * chord)
@@ -7442,7 +7442,6 @@ mod corner_tests {
 
     #[test]
     fn small_fillet_arc_midpoint_on_a_large_stepped_block_is_accepted_for_fillet_and_chamfer() {
-        use solidcore_record::Vec3;
         use solidcraft_geom::prelude::*;
 
         let mut s = Session::default();
