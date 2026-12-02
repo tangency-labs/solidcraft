@@ -2328,6 +2328,7 @@ pub fn apply_network(p: &Prefs) {
 /// Callers: a launch with no file, New on a design that is already empty, `file.new`, and the
 /// blank design left when the last tab closes. A design that already has features is unchanged.
 pub fn apply_new_design(app: &mut SolveApp) {
+    app.seed_personal_materials();
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
