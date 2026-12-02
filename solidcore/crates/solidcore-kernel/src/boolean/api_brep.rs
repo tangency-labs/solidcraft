@@ -325,6 +325,11 @@ fn copy_pairs(
 ///   whatever their parameterisations: a circular arc and a curve computed along it (an
 ///   intersection's section curve) are parameterised apart. A pair not running along that
 ///   circle, or turning half of it or more, has no bound.
+/// - A line and a B-spline (either way round): the line's segment over its interval (each end
+///   with its coordinates' error bound, as for two lines) against the B-spline's NURB over its
+///   interval ([`certified_segment_hausdorff`](crate::nurbs::crv_deviation::certified_segment_hausdorff)),
+///   whatever their parameterisations: a line edge and a curve an intersection computed
+///   along it run at different speeds. A rational or 2D NURB has no bound.
 /// - Every other pair: no bound.
 pub(crate) fn coincidence_bound(
     a: &crate::curve::curve::p2::Curve,
@@ -352,6 +357,8 @@ pub(crate) fn coincidence_bound(
             let (na, nb) = (ca.nurb_ref().ok()?, cb.nurb_ref().ok()?);
             certified_hausdorff(na, [ia.min(), ia.max()], nb, [ib.min(), ib.max()]).ok()
         }
+        (CurveKind::Line(la), CurveKind::BSpline(cb)) => line_and_spline(la, ia, cb, ib),
+        (CurveKind::BSpline(ca), CurveKind::Line(lb)) => line_and_spline(lb, ib, ca, ia),
         (CurveKind::Ellipse(e), CurveKind::BSpline(cb)) => about_circle(e, e.base(), ia, cb, ib),
         (CurveKind::BSpline(ca), CurveKind::Ellipse(e)) => about_circle(e, ca, ia, e.base(), ib),
         (CurveKind::Ellipse(e), CurveKind::Ellipse(f)) => {
@@ -359,6 +366,20 @@ pub(crate) fn coincidence_bound(
         }
         _ => None,
     }
+}
+
+/// [`coincidence_bound`] of the line `l` over `il` and the B-spline `b` over `ib`; `None`
+/// without one.
+fn line_and_spline(
+    l: &crate::curve::line::Line,
+    il: &crate::geom::extent1d::Extent1d,
+    b: &crate::nurbs::b_spline_curve::BSplineCurve,
+    ib: &crate::geom::extent1d::Extent1d,
+) -> Option<f64> {
+    use crate::nurbs::crv_deviation::certified_segment_hausdorff;
+    let [(a0, e0), (a1, e1)] = l.segment_over(il)?;
+    let nb = b.nurb_ref().ok()?;
+    certified_segment_hausdorff([a0, a1], e0.max(e1), nb, [ib.min(), ib.max()]).ok()
 }
 
 /// [`coincidence_bound`] of the NURBs `a` over `ia` and `b` over `ib` through the circle of
@@ -2010,13 +2031,62 @@ mod tests {
         let d = coincidence_bound(&a, &ivl, &copy, &ivl).unwrap();
         // the hull bound charges the rounding of its refinement and elevation
         assert!(d <= 1e-11, "{d}");
-        // over half its interval the copy ends 5 short of the straight cubic's end (x = 10 t);
-        // a line against a cubic has no bound
+        // over half its interval the copy ends 5 short of the straight cubic's end (x = 10 t)
         let half = crate::geom::extent1d::Extent1d::from_min_max(0.0, 0.5);
         let d = coincidence_bound(&a, &ivl, &copy, &half).unwrap();
         assert!(d >= 5.0, "{d}");
+        // a line along the straight cubic is within rounding of it; the bumped one is not
         let line = segment([0.0; 3], [10.0, 0.0, 0.0]);
-        assert!(coincidence_bound(&a, &ivl, &line, &ivl).is_none());
+        let d = coincidence_bound(&a, &ivl, &line, &ivl).unwrap();
+        assert!(d <= 1e-11, "{d}");
+        let d = coincidence_bound(&line, &ivl, &b, &ivl).unwrap();
+        assert!(d >= peak, "bound {d}, peak {peak}");
+    }
+
+    /// A line edge and a curve an intersection computed along it, as where a straight wall
+    /// stands on the line where a small rounding of the other body starts (the wall meets the
+    /// rounding along the line edge, a cubic at its own speed): the pair has a certified
+    /// bound, so two edges of one operand at one place are known as one. The cubic runs from
+    /// x = 0 to 10 with its inner control points at x = 1 and 7, so it does not keep pace with
+    /// the line's parameter, which pairing equal parameters would read as far apart. Lifted
+    /// by h in its middle, the bound is at least the lift's peak, 3/4 h, and at most h and
+    /// rounding; a cubic ending 1 short is at least 1 from the line's end; either way round,
+    /// and with the line reversed, the bound is the same.
+    #[test]
+    fn a_line_and_a_cubic_along_it_at_another_speed_are_one_edge() {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let ivl = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+        let line = segment([0.0; 3], [10.0, 0.0, 0.0]);
+        let reversed = segment([10.0, 0.0, 0.0], [0.0; 3]);
+        let along = cubic(
+            &[[0.0; 3], [1.0, 0.0, 0.0], [7.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            knots.clone(),
+        );
+        for l in [&line, &reversed] {
+            let d = coincidence_bound(l, &ivl, &along, &ivl).unwrap();
+            assert!(d <= 1e-12, "{d}");
+            let back = coincidence_bound(&along, &ivl, l, &ivl).unwrap();
+            assert_eq!(d, back);
+        }
+        let h = 1e-4;
+        let lifted = cubic(
+            &[[0.0; 3], [1.0, h, 0.0], [7.0, h, 0.0], [10.0, 0.0, 0.0]],
+            knots.clone(),
+        );
+        let d = coincidence_bound(&line, &ivl, &lifted, &ivl).unwrap();
+        assert!((0.75 * h..=h + 1e-12).contains(&d), "{d}");
+        let short = cubic(
+            &[[0.0; 3], [1.0, 0.0, 0.0], [7.0, 0.0, 0.0], [9.0, 0.0, 0.0]],
+            knots.clone(),
+        );
+        let d = coincidence_bound(&line, &ivl, &short, &ivl).unwrap();
+        assert!((1.0..=1.0 + 1e-12).contains(&d), "{d}");
+        // part of the cubic, over the part of the line it runs along
+        let first = crate::geom::extent1d::Extent1d::from_min_max(0.0, 0.5);
+        let mid = along.evaluate_point(&Kernel::default(), 0.5).unwrap();
+        let to_mid = segment([0.0; 3], [mid.x, mid.y, mid.z]);
+        let d = coincidence_bound(&to_mid, &ivl, &along, &first).unwrap();
+        assert!(d <= 1e-12, "{d}");
     }
 
     /// #11652: two edges at one place in the boolean of an imported body with the half-space box

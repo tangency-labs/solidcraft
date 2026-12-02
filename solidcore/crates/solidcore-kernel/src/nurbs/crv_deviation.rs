@@ -11,6 +11,7 @@
 //! | [`certified_distance_floor`]   | none     |
 //! | [`SpanDistance`]               | none     |
 //! | [`certified_hausdorff`]        | none     |
+//! | [`certified_segment_hausdorff`] | none    |
 //! | [`interpolation_bound`]        | none     |
 //!
 //! [`certified_distance_by_span`] gives one bound per common span of the two curves (the
@@ -66,6 +67,7 @@ const OP: &str = "nurbs::crv_deviation::certified_distance";
 const OP_BY_SPAN: &str = "nurbs::crv_deviation::certified_distance_by_span";
 const OP_FLOOR: &str = "nurbs::crv_deviation::certified_distance_floor";
 const OP_HAUSDORFF: &str = "nurbs::crv_deviation::certified_hausdorff";
+const OP_SEGMENT: &str = "nurbs::crv_deviation::certified_segment_hausdorff";
 const OP_FIT: &str = "nurbs::crv_deviation::interpolation_bound";
 
 /// A bound `d` with `|c(u_k) - q_k| <= d` for every point `q_k` of `points` and its
@@ -359,6 +361,113 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
             OP_HAUSDORFF,
             QueryFailure::BoundOverflows,
         ));
+    }
+    Ok(bound)
+}
+
+/// A bound `d` of the Hausdorff distance between the straight segment `seg` (each end's
+/// coordinates within `seg_err` of the exact end) and the B-spline `b` over `ib`, every
+/// rounding of computing it included, whatever the two parameterisations: a line edge and a
+/// curve computed along it (an intersection's section curve) run at different speeds, so
+/// [`certified_hausdorff`], which pairs equal parameters, has no use for them.
+///
+/// `b` over `ib` lies in the convex hull of the control points of its Bezier pieces there,
+/// and the distance to a segment is a convex function, so every point of that piece of `b`
+/// is within `d1`, the largest distance of those control points from the segment. The other
+/// way round: `b`'s piece runs from `s0` to `s1`, and the ends are paired with the segment's
+/// so that each lies within `e` of its end. Projected onto the segment's line, `b` sweeps a
+/// connected range that holds both ends' projections, so a point `q` of the segment within
+/// that range is the projection of a point of `b`, which lies within `d1` of the line and
+/// so of `q`; a point of the segment outside that range lies between an end of the segment
+/// and the projection of the end of `b` paired with it, within `e` of it (a projection moves
+/// no point farther), and so within `e + d1` of that end of `b`. Hence `d = d1 + e`.
+///
+/// Both are moved into the segment's frame (minus its first end; each moved coordinate
+/// rounds once). The pieces' coordinates carry the error of [`certified_hausdorff`]'s, the
+/// ends theirs, and the nearest point formed for each control point lies within rounding of
+/// the segment; each such error enters `d1` and `e` once.
+///
+/// # Errors
+///
+/// Those of [`certified_hausdorff`] for `b`: `InvalidInput` for a rational, 2D or unclamped
+/// curve, numbers not finite, an interval reversed, of no length or not inside `b`'s
+/// domain; `BoundOverflows` for a bound past the largest number.
+pub fn certified_segment_hausdorff(
+    seg: [Vec3; 2],
+    seg_err: f64,
+    b: &Curve,
+    ib: [f64; 2],
+) -> Result<f64> {
+    check(b, OP_SEGMENT)?;
+    let [lo, hi] = ib;
+    let inside = lo.is_finite()
+        && hi.is_finite()
+        && lo < hi
+        && b.knots().first().is_some_and(|&k| k <= lo)
+        && b.knots().last().is_some_and(|&k| hi <= k);
+    let [a0, a1] = seg;
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let err_ok = seg_err.is_finite() && seg_err >= 0.0;
+    if !inside || !finite(a0) || !finite(a1) || !err_ok {
+        return Err(SolidError::invalid_input(
+            OP_SEGMENT,
+            "an interval of no length or outside the curve's domain, or a segment not finite",
+        ));
+    }
+    let overflow = || SolidError::query(OP_SEGMENT, QueryFailure::BoundOverflows);
+    let pw = b
+        .cpts()
+        .iter()
+        .map(|p| CPoint::new(p.x - a0.x, p.y - a0.y, p.z - a0.z, NOW))
+        .collect();
+    let local = Curve::new(pw, b.degree(), b.knots().to_vec())?;
+    let end = Vec3::new(a1.x - a0.x, a1.y - a0.y, a1.z - a0.z);
+    let size = largest_coordinate(&local).max(end.x.abs().max(end.y.abs()).max(end.z.abs()));
+    let moved = gamma(2) * size;
+    let (all, eb) = pieces(&local, &local, &[lo, hi], local.degree(), size, OP_SEGMENT)?;
+    let over: Vec<&Curve> = all
+        .iter()
+        .filter(|x| {
+            x.knots().first().is_some_and(|&k| lo <= k)
+                && x.knots().last().is_some_and(|&k| k <= hi)
+        })
+        .collect();
+    let (Some(first), Some(last)) = (
+        over.first().and_then(|x| x.cpts().first()),
+        over.last().and_then(|x| x.cpts().last()),
+    ) else {
+        return Err(SolidError::query(OP_SEGMENT, QueryFailure::Defect { why: "the interval's ends are breakpoints of the pieces and the interval has length, so a piece lies in it" }));
+    };
+    let length2 = end.x * end.x + end.y * end.y + end.z * end.z;
+    // the distance from `p` to a point `t end` of the segment formed with rounding: `t` is in
+    // [0, 1] whatever it rounds to, so `t end` is within rounding of the segment (added below)
+    let to_segment = |p: &CPoint| -> Option<f64> {
+        let t = if length2 > 0.0 {
+            ((p.x * end.x + p.y * end.y + p.z * end.z) / length2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let t = if t.is_finite() { t } else { 0.0 };
+        norm_up(p.x - t * end.x, p.y - t * end.y, p.z - t * end.z)
+    };
+    let mut d1 = 0.0_f64;
+    for piece in &over {
+        for p in piece.cpts() {
+            d1 = d1.max(to_segment(p).ok_or_else(overflow)?);
+        }
+    }
+    let dist = |p: &CPoint, q: Vec3| norm_up(p.x - q.x, p.y - q.y, p.z - q.z).ok_or_else(overflow);
+    let zero = Vec3::new(0.0, 0.0, 0.0);
+    let along = dist(first, zero)?.max(dist(last, end)?);
+    let across = dist(first, end)?.max(dist(last, zero)?);
+    let e = along.min(across);
+    // each coordinate error moves a point by at most sqrt(3) of it, under 2, and enters `d1`
+    // and `e` once each; a point `t end` formed with rounding is within 2 γ_1 size of the
+    // segment
+    let err = 4.0 * (seg_err + eb + moved) + 2.0 * gamma(1) * size;
+    let bound = (d1 + e + err) * (1.0 + gamma(4));
+    if !bound.is_finite() {
+        return Err(overflow());
     }
     Ok(bound)
 }
