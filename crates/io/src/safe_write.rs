@@ -70,7 +70,7 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
         });
         #[cfg(not(unix))]
         let kept = Ok(());
-        kept.and_then(|_| write_chunks(&mut f, bytes, report, watch.as_deref())).and_then(|_| flush(&f)).map(|()| f)
+        kept.and_then(|_| write_chunks(&mut f, bytes, report, watch.as_deref(), WritePhase::Staging)).and_then(|_| flush(&f)).map(|()| f)
     };
     if written.is_err() {
         let _ = fs::remove_file(path);
@@ -78,12 +78,23 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
     written
 }
 
-/// Write `bytes` to `f` a [`CHUNK`] at a time, stopping when `watch` is cancelled and, with
-/// `report`, telling it how far the write is.
-fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, watch: Option<&dyn solidcraft_kernel::watch::Watch>) -> std::io::Result<()> {
+enum WritePhase {
+    Staging,
+    Committing,
+}
+
+/// Write `bytes` to `f` a [`CHUNK`] at a time. Staging can stop on Cancel. Both phases
+/// report progress when `report` is set.
+fn write_chunks(
+    f: &mut fs::File,
+    bytes: &[u8],
+    report: bool,
+    watch: Option<&dyn solidcraft_kernel::watch::Watch>,
+    phase: WritePhase,
+) -> std::io::Result<()> {
     let mut done = 0usize;
     bytes.chunks(CHUNK).try_for_each(|chunk| {
-        if watch.is_some_and(|w| w.cancelled()) {
+        if matches!(phase, WritePhase::Staging) && watch.is_some_and(|w| w.cancelled()) {
             return Err(cancelled_error());
         }
         f.write_all(chunk)?;
@@ -341,8 +352,13 @@ fn is_document_portal(path: &Path) -> bool {
 /// that refuse creating temporary files beside the target (#23097).
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
     let watch = solidcraft_kernel::watch::current();
+    // Opening with truncate destroys the previous contents. Commit before opening so Cancel
+    // can either preserve the old file or let the replacement finish.
+    if watch.as_ref().is_some_and(|w| !w.begin_commit()) {
+        return Err(cancelled_error());
+    }
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-    write_chunks(&mut f, bytes, report, watch.as_deref())?;
+    write_chunks(&mut f, bytes, report, watch.as_deref(), WritePhase::Committing)?;
     f.set_len(bytes.len() as u64)?;
     flush(&f)?;
     Ok(f)
@@ -458,6 +474,8 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 /// the link stays), and the file keeps the permissions it had. The app's own folders (autosave,
 /// crash reports) write through this without a [`crate::vfs::PathScope`]; a command writing a
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
+/// The XDG document portal requires a direct write without a sibling backup. Cancel is accepted
+/// until that write begins.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
     write_atomic_with(path, bytes, backup, |_| {})
 }
@@ -1798,6 +1816,41 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"short new content");
         assert!(stale_temps(&path).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn document_portal_cancel_before_truncation_preserves_the_file() {
+        let directory = fresh_dir("portal-cancel");
+        let path = directory.join("test.sc");
+        fs::write(&path, b"saved design").unwrap();
+        let watch = watched(usize::MAX);
+        watch.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_kernel::watch::watching(watch, || write_atomic(&path, b"new design", true));
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"saved design");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn document_portal_save_finishes_when_cancel_is_requested_after_the_first_chunk() {
+        let directory = fresh_dir("portal-commit");
+        let path = directory.join("test.sc");
+        fs::write(&path, b"saved design").unwrap();
+        let bytes = vec![3; CHUNK + 5];
+        let watch = watched(CHUNK);
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_kernel::watch::watching(watch.clone(), || write_atomic(&path, &bytes, true));
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        result.unwrap();
+        assert_eq!(watch.reported.lock().unwrap().as_slice(), &[("writing", CHUNK, bytes.len()), ("writing", bytes.len(), bytes.len())]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(directory).unwrap();
     }
 

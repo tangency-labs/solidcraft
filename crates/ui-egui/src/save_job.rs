@@ -801,6 +801,22 @@ mod tests {
         assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.stopped").to_string()));
     }
 
+    #[test]
+    fn a_portal_save_in_commit_cannot_be_cancelled_from_the_operations_panel() {
+        let mut h = crate::scenario::Harness::new();
+        let (_finish, done) = std::sync::mpsc::channel();
+        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        h.app.saving = Some(super::Saving { command: "file.save_as", done, progress: progress.clone() });
+        solidcraft_engine::doc::progress::watch(progress.clone(), || {
+            assert!(solidcraft_engine::kernel::watch::current().unwrap().begin_commit());
+        });
+
+        let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
+        assert_eq!(listed["operations"][0]["cancellable"], false, "{listed}");
+        assert!(crate::operations::control(&mut h.app, &json!({"cancel": "save:file.save_as"})).is_err());
+        assert!(!progress.is_cancelled());
+    }
+
     /// A design holding binary data (here a plugin's file) can't be a plain JSON design: Save As
     /// .json is refused, writes nothing, keeps the design unsaved, and its toast offers Save as .sc.
     #[test]
