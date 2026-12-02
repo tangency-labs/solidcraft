@@ -21,7 +21,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::foot_on_surface;
+use crate::blend::blend_corner::patch::foot_on_surface;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;

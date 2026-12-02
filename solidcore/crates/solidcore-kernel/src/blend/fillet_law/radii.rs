@@ -5,7 +5,7 @@
 //! Not upstream: the fork's C API builds the same curve for its variable fillet
 //! (`law_along`). No recursion.
 
-use super::p1::{FilletLaw, FilletLawKind};
+use super::{FilletLaw, FilletLawKind};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;

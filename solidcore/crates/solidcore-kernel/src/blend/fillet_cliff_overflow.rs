@@ -53,11 +53,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::blend::fillet_executive::p3::NoRoomReason;
-use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_overflow::{PLANAR_NORMAL, PLANE_AXIS};
+use crate::blend::ids::FilletErrorType;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
+use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, OverflowDrop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;

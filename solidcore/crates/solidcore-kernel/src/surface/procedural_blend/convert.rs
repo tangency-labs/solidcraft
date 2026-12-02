@@ -30,7 +30,7 @@ use super::record::{
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
 use crate::blend::blend_setback::{Face, FaceKind, Round};
-use crate::blend::fillet_exact::{classify_supports, BlendSpine, ClassInputs};
+use crate::blend::fillet_exact::class::{classify_supports, BlendSpine, ClassInputs};
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
@@ -1586,7 +1586,7 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             return Ok(net);
         }
         CornerRecord::TightCorner(r) => {
-            use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+            use crate::blend::blend_corner::tight_spec::TightCornerSpec;
             let base = corner_surface_of(k, &r.base)?;
             let cylinder = corner_surface_of(k, &r.cylinder)?;
             let w0 = corner_surface_of(k, &r.walls[0])?;

@@ -3634,7 +3634,7 @@ pub(crate) mod tests {
         let refusal = SolidError::blend(
             "blend::op",
             crate::error::blend::BlendFailure::NoRoom(
-                crate::blend::fillet_executive::NoRoomReason::TangentContinuationEndUnsupported,
+                crate::error::blend::NoRoomReason::TangentContinuationEndUnsupported,
             ),
         );
         assert!(refusal.is_refusal());

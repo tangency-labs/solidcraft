@@ -31,7 +31,7 @@
 //! round, as a corner ball's rounds are, keeps its definition on its own face), so they
 //! are walked one level.
 
-use crate::blend::fillet_exact::{
+use crate::blend::fillet_exact::class::{
     arc_section_implicit, class_surface, classify_supports, BlendSpine, ClassInputs, QuadricKind,
 };
 use crate::error::{Result, SolidError};

@@ -91,10 +91,8 @@ use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::Point3;
 use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
-use crate::math::det;
 use crate::math::{EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
-use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::Surface;
 
@@ -252,117 +250,6 @@ fn deg_to_rad(deg: f64) -> f64 {
 }
 
 // ---- fillet laws -------------------------------------------------------------------------
-
-impl FilletLaw {
-    /// `SmLinearFilletLaw(dStartValue, dEndValue, pOptEdgeMap)`: a radius running
-    /// linearly from `start_value` to `end_value`. The edge map is `edge_map` when
-    /// given, and `[0, 1]` when absent or shorter than `SM_EFF_ZERO`.
-    #[must_use]
-    pub fn linear(start_value: f64, end_value: f64, edge_map: Option<&Extent1d>) -> Self {
-        let mut law = Self::new(FilletLawKind::Linear {
-            start_radius: start_value,
-            end_radius: end_value,
-        });
-        if let Some(map) = edge_map {
-            law.edge_map = *map;
-        }
-        if law.edge_map.length() < EFF_ZERO {
-            law.edge_map = Extent1d::from_raw(0.0, 1.0);
-        }
-        law
-    }
-
-    /// `SmBSplineFilletLaw(pCurve, crEdgeMap)`: the radius is the x coordinate of
-    /// `law_curve` (which the law takes over), and `edge_map` is the part of the
-    /// curve's parameter range that maps onto the edge; `[0, 1]` when it is shorter
-    /// than `SM_EFF_ZERO`.
-    #[must_use]
-    pub fn bspline(law_curve: BSplineCurve, edge_map: &Extent1d) -> Self {
-        let mut law = Self::new(FilletLawKind::BSpline {
-            law_curve,
-            extended_law: None,
-        });
-        law.edge_map = *edge_map;
-        if law.edge_map.length() < EFF_ZERO {
-            law.edge_map = Extent1d::from_raw(0.0, 1.0);
-        }
-        law
-    }
-
-    /// `SmBSplineFilletLaw(crContext, dStartRadius, dEndRadius, dOuterRadius,
-    /// dAngleSpan, dStartDeriv, dEndDeriv, pOptEdgeMap)`: an elliptical cosine/sine
-    /// blend from `start_radius` to `end_radius` under an arc of `outer_radius`
-    /// spanning `angle_span`, as a degree-2 B-spline interpolating 101 samples
-    /// `(radius, angle, 0)` at chord-length parameters. An outer radius not above
-    /// both end radii becomes their sum. `start_deriv` and `end_deriv` are unused, as
-    /// upstream.
-    ///
-    /// # Errors
-    ///
-    /// Those of the interpolation (upstream keeps a law with a null curve; no input is
-    /// known to make it fail).
-    #[allow(clippy::too_many_arguments)] // upstream's constructor
-    pub fn bspline_elliptical(
-        start_radius: f64,
-        end_radius: f64,
-        mut outer_radius: f64,
-        angle_span: f64,
-        start_deriv: f64,
-        end_deriv: f64,
-        edge_map: Option<&Extent1d>,
-    ) -> Result<Self> {
-        let _ = (start_deriv, end_deriv);
-        let mut map = Extent1d::from_raw(0.0, 1.0);
-        if let Some(m) = edge_map {
-            map = *m;
-        }
-        if map.length() < EFF_ZERO {
-            map = Extent1d::from_raw(0.0, 1.0);
-        }
-
-        if outer_radius <= end_radius || outer_radius <= start_radius {
-            // SE(SM_ERR) only logs
-            outer_radius = end_radius + start_radius;
-        }
-
-        // Change from Hermite to Elliptical cosine/sine blending. In the case where
-        // the dTotalAngle is 90 degrees it will produce an ellipse in the box case.
-        let ivl = Extent1d::from_min_max(0.0, 1.0);
-
-        let b = outer_radius - end_radius;
-        let a = outer_radius - start_radius;
-        let mut points = Vec::new();
-        let mut params = Vec::new();
-        for i in 0..=100u32 {
-            let t = ivl.evaluate(f64::from(i) / 100.0);
-            let t_ang = t * angle_span;
-            let tan = det::tan(t_ang);
-            let val = tan * a / b;
-            let t_ang2 = det::atan(val);
-            let x = a * det::cos(t_ang2);
-            let y = b * det::sin(t_ang2);
-            let rad = outer_radius - (x * x + y * y).sqrt();
-            points.push(Point3::new(rad, t_ang, 0.0));
-            params.push(t);
-        }
-
-        let law_curve = BSplineCurve::interpolate_points(
-            &points,
-            Some(&params),
-            2,
-            None,
-            None,
-            false,
-            ParamMethod::ChordLength,
-        )?;
-        let mut law = Self::new(FilletLawKind::BSpline {
-            law_curve,
-            extended_law: None,
-        });
-        law.edge_map = map;
-        Ok(law)
-    }
-}
 
 /// `SmFilletLaw::Evaluate(dParameter, crCurveInterval, bReverseOrientation, dValues)`
 /// (`blend::fillet_executive::p1`).

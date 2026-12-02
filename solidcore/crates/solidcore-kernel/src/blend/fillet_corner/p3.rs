@@ -98,6 +98,7 @@ use crate::blend::fillet_geom::p1::{
 };
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::edge_bounds_material_linked;
+pub use crate::blend::ids::FilletCornerKind;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, CornerShape, FilletSetUp};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -123,59 +124,6 @@ const OP_JOIN: &str = "blend::fillet_corner::p3::join_with";
 const SM_BIG_DOUBLE: f64 = BIG_DOUBLE;
 
 // ---- co-ported records --------------------------------------------------------------
-
-/// The derived class of a fillet corner (`SmFilletCorner` is abstract upstream).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilletCornerKind {
-    /// `SmFilletNx1Corner`.
-    NByOne,
-    /// `SmFilletDegenerateCorner`.
-    Degenerate,
-    /// `SmFilletOpenCorner` (derives from `SmFilletNx1Corner`).
-    Open,
-    /// `SmFillet3x2MixedConvexityCorner`.
-    ThreeByTwoMixed,
-    /// `SmFilletNx2Corner`.
-    NByTwo,
-    /// `SmFillet4x3Corner`.
-    FourByThree,
-    /// `SmFilletConvexNxNCorner` (derives from `SmFilletNxNCorner`).
-    ConvexNByN,
-    /// `SmFilletConcaveNxNCorner` (derives from `SmFilletConvexNxNCorner`).
-    ConcaveNByN,
-}
-
-impl FilletCornerKind {
-    /// `GetCornerType()` of the derived class.
-    #[must_use]
-    pub const fn corner_type(self) -> FilletCornerType {
-        match self {
-            Self::NByOne => FilletCornerType::NByOne,
-            Self::Degenerate => FilletCornerType::Degenerate,
-            Self::Open => FilletCornerType::Open,
-            Self::ThreeByTwoMixed => FilletCornerType::ThreeByTwoMixed,
-            Self::NByTwo => FilletCornerType::NByTwo,
-            Self::FourByThree => FilletCornerType::FourByThree,
-            Self::ConvexNByN => FilletCornerType::NByNConvex,
-            Self::ConcaveNByN => FilletCornerType::NByNConcave,
-        }
-    }
-
-    /// `GetName()` of the derived class.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::NByOne => "SmFilletNx1Corner",
-            Self::Degenerate => "SmFilletDegenerateCorner",
-            Self::Open => "SmFilletOpenCorner",
-            Self::ThreeByTwoMixed => "SmFillet3x2MixedConvexityCorner",
-            Self::NByTwo => "SmFilletNx2Corner",
-            Self::FourByThree => "SmFillet4x3Corner",
-            Self::ConvexNByN => "SmFilletConvexNxNCorner",
-            Self::ConcaveNByN => "SmFilletConcaveNxNCorner",
-        }
-    }
-}
 
 /// An object identity recorded in [`FilletExecutiveData::error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

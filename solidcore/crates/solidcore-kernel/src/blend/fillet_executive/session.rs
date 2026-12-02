@@ -190,6 +190,7 @@ fn edge_without_curve(op: &'static str, id: EdgeId) -> SolidError {
 }
 
 pub use crate::blend::fillet_classification::FilletBody;
+use crate::error::{TargetEdge, TargetFace, TargetVertex};
 
 /// A reference to an actual object in a single executive's object store.
 ///
@@ -286,6 +287,55 @@ impl SolutionObject for FilletObject {
             Self::Topology(_, EntityRef::Face(_))
             | Self::IntermediateTopology(EntityRef::Face(_)) => ObjectKind::Face,
             _ => ObjectKind::Other,
+        }
+    }
+}
+
+/// A fillet session object as the caller's entity it is, when it is one (an object of the
+/// session's target body): the mapping a refusal's site uses.
+pub trait OfFilletObject: Sized {
+    /// The caller's entity `object` is: `Some` only for one of the session's target body.
+    fn of_fillet_object(object: &FilletObject) -> Option<Self>;
+}
+
+/// The topology of the caller's body a blend object is, when it is that: an object of the
+/// fillet session's target body ([`crate::blend::fillet_classification::FilletBody::Target`]).
+fn target_entity(object: &FilletObject) -> Option<EntityRef> {
+    match *object {
+        FilletObject::Topology(FilletBody::Target, entity) => Some(entity),
+        _ => None,
+    }
+}
+
+impl OfFilletObject for TargetEdge {
+    /// The edge of the caller's body a blend object is: `Some` only for an edge of the fillet
+    /// session's target body.
+    fn of_fillet_object(object: &FilletObject) -> Option<Self> {
+        match target_entity(object)? {
+            EntityRef::Edge(e) => Some(Self::of_target(e)),
+            _ => None,
+        }
+    }
+}
+
+impl OfFilletObject for TargetFace {
+    /// The face of the caller's body a blend object is: `Some` only for a face of the fillet
+    /// session's target body.
+    fn of_fillet_object(object: &FilletObject) -> Option<Self> {
+        match target_entity(object)? {
+            EntityRef::Face(f) => Some(Self::of_target(f)),
+            _ => None,
+        }
+    }
+}
+
+impl OfFilletObject for TargetVertex {
+    /// The vertex of the caller's body a blend object is: `Some` only for a vertex of the
+    /// fillet session's target body.
+    fn of_fillet_object(object: &FilletObject) -> Option<Self> {
+        match target_entity(object)? {
+            EntityRef::Vertex(v) => Some(Self::of_target(v)),
+            _ => None,
         }
     }
 }
@@ -1366,9 +1416,7 @@ fn end_passing_over_end_face(
     .with_fit(crate::error::Fit::new(
         fit,
         crate::error::FitMeasure::Radius,
-        edge_object
-            .as_ref()
-            .and_then(crate::error::TargetEdge::of_fillet_object),
+        edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
     ));
     if let Some(v) = vertex {
         failure = failure.at(EntityRef::Vertex(v));
@@ -3749,8 +3797,8 @@ impl<'target> FilletSession<'target> {
         let edge = fit
             .edge
             .as_ref()
-            .and_then(crate::error::TargetEdge::of_fillet_object)
-            .map(crate::error::TargetEdge::id);
+            .and_then(TargetEdge::of_fillet_object)
+            .map(TargetEdge::id);
         Some(crate::blend::fillet_executive::FitSize {
             size: fit.size,
             edge,
@@ -9615,9 +9663,7 @@ impl SessionObjects<'_> {
             .with_fit(crate::error::Fit::new(
                 fit,
                 crate::error::FitMeasure::Radius,
-                edge_object
-                    .as_ref()
-                    .and_then(crate::error::TargetEdge::of_fillet_object),
+                edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
             ));
         if let Some(v) = vertex {
             failure = failure.at(EntityRef::Vertex(v));
@@ -11065,7 +11111,7 @@ mod tests {
         session.create_corners(&k, None).unwrap();
         let site = session.error_site();
         assert_eq!(
-            (site.vertex.map(crate::error::TargetVertex::id), site.at),
+            (site.vertex.map(TargetVertex::id), site.at),
             (Some(apex), Some(apex_point))
         );
         // a later no-room refusal noted without a site does not name the apex
@@ -11093,7 +11139,7 @@ mod tests {
         );
         let site = session.error_site();
         assert_eq!(
-            (site.vertex.map(crate::error::TargetVertex::id), site.at),
+            (site.vertex.map(TargetVertex::id), site.at),
             (Some(apex), Some(apex_point))
         );
     }

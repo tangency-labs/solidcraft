@@ -124,19 +124,25 @@ use std::collections::BTreeMap;
 use crate::blend::fillet_executive::p3::{
     ErrorInfo, ExecutionOptions, ExecutiveAccess, FilletExecutive,
 };
+pub use crate::blend::fillet_executive::supported::is_radius_supported;
+pub(crate) use crate::blend::fillet_executive::supported::SUPPORTED_TOLERANCES;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletCornerType, FilletEdgeType, FilletErrorType};
+use crate::blend::fillet_law::null_defect;
+pub use crate::blend::fillet_law::{
+    BSPLINE_FILLET_LAW_TYPE, FILLET_LAW_TYPE, LINEAR_FILLET_LAW_TYPE,
+};
 pub use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
-use crate::blend::round_room::{self, RoundRefusal};
+#[cfg(test)]
+use crate::blend::round_room::RoundRefusal;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::error::blend::BlendFailure;
 use crate::error::EntityRef;
-use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::object;
 use crate::geom::solution_array::SolutionObject;
 use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
-use crate::math::{Point3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
+use crate::math::{Point3, EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::surface::surface::Surface;
 use crate::topology::brep::{p4 as brep_p4, p5 as brep_p5};
@@ -144,20 +150,11 @@ use crate::topology::edge as topo_edge;
 use crate::topology::face::{p1 as face_p1, p2 as face_p2};
 use crate::topology::{loopuse, vertex, Brep, EdgeId};
 
-const OP_EVAL: &str = "blend::fillet_executive::p1::FilletLaw::evaluate";
 const OP_NOTE: &str = "blend::fillet_executive::p1::FilletExecutive::note_fillet_error";
 
 /// Why a filleted vertex without a corner entry is the kernel's fault.
 const NO_CORNER_ENTRY: &str = "a filleted vertex has no corner entry: loading a solver pushes \
      each new filleted vertex and inserts its corner entry together, and nothing removes either";
-
-/// A missing thing the executive built: a [`BlendFailure::Defect`] keeping the upstream
-/// `NER` status `SM_ERR_NULL_POINTER`.
-fn null_defect(op: &'static str, why: &'static str) -> SolidError {
-    Failure::new(op, BlendFailure::Defect { why })
-        .with_status(SM_ERR_NULL_POINTER)
-        .into_error()
-}
 
 /// The curve of `edge`, an edge of the caller's body joined into a smooth sequence.
 fn edge_curve<'b>(
@@ -179,340 +176,6 @@ fn edge_curve_mut<'b>(
     target.edge_mut(edge)?.curve.as_mut().ok_or_else(|| {
         SolidError::blend_at(op, BlendFailure::EdgeWithoutCurve, EntityRef::Edge(edge))
     })
-}
-
-/// `TOPO_BASE_TYPE`.
-const TOPO_BASE_TYPE: i64 = 16000;
-/// `SmFilletLaw_TYPE` (`TOPO_BASE_TYPE + 39`).
-pub const FILLET_LAW_TYPE: i64 = TOPO_BASE_TYPE + 39;
-/// `SmLinearFilletLaw_TYPE` (`TOPO_BASE_TYPE + 40`).
-pub const LINEAR_FILLET_LAW_TYPE: i64 = TOPO_BASE_TYPE + 40;
-/// `SmBSplineFilletLaw_TYPE` (`TOPO_BASE_TYPE + 41`).
-pub const BSPLINE_FILLET_LAW_TYPE: i64 = TOPO_BASE_TYPE + 41;
-
-impl FilletLaw {
-    /// `GetLawCurve`: the B-spline radius function (`None` for the other kinds).
-    #[must_use]
-    pub const fn law_curve(&self) -> Option<&BSplineCurve> {
-        match &self.kind {
-            FilletLawKind::BSpline { law_curve, .. } => Some(law_curve),
-            _ => None,
-        }
-    }
-
-    /// `GetExtendedCurve`: the extension of the law curve the last out-of-domain
-    /// evaluation created (`None` before that, and for the other kinds).
-    #[must_use]
-    pub const fn extended_curve(&self) -> Option<&BSplineCurve> {
-        match &self.kind {
-            FilletLawKind::BSpline { extended_law, .. } => extended_law.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// `GetType`: the run-time type code of the law's class.
-    #[must_use]
-    pub const fn type_code(&self) -> i64 {
-        match &self.kind {
-            FilletLawKind::Base => FILLET_LAW_TYPE,
-            FilletLawKind::Linear { .. } => LINEAR_FILLET_LAW_TYPE,
-            FilletLawKind::BSpline { .. } => BSPLINE_FILLET_LAW_TYPE,
-        }
-    }
-
-    /// `GetTypeString`.
-    #[must_use]
-    pub const fn type_string(&self) -> &'static str {
-        match &self.kind {
-            FilletLawKind::Base => "SmFilletLaw_TYPE",
-            FilletLawKind::Linear { .. } => "SmLinearFilletLaw_TYPE",
-            FilletLawKind::BSpline { .. } => "SmBSplineFilletLaw_TYPE",
-        }
-    }
-
-    /// `IsKindOf`: the law's own type, `SmFilletLaw_TYPE` or `SmObject_TYPE`.
-    #[must_use]
-    pub const fn is_kind_of(&self, t: i64) -> bool {
-        t == self.type_code() || t == FILLET_LAW_TYPE || object::is_kind_of(t)
-    }
-
-    /// `Evaluate(dParameter, crCurveInterval, bReverseOrientation, dValues)`: the
-    /// fillet radius at `parameter` of the edge interval `interval` and its first two
-    /// derivatives with respect to that parameter (`reverse`: the law runs from the
-    /// interval's end to its start).
-    ///
-    /// A linear law evaluates anywhere. A B-spline law maps the parameter through the
-    /// edge map onto the law curve; a parameter within `SM_EFF_ZERO * (1 + |min| +
-    /// |max|)` outside the curve's domain snaps to the end, a parameter further out
-    /// continues the curve as its end span's polynomial (to twice the overshoot and at
-    /// least a tenth of the domain) and keeps the extension for later evaluations. Inside the
-    /// curve's domain it evaluates the curve itself even once an extension exists (not
-    /// upstream, which then evaluates the extension everywhere, reproducing the curve only to
-    /// rounding).
-    ///
-    /// # Errors
-    ///
-    /// `SM_ERR` for the base law and for a zero-length `interval` of a B-spline law;
-    /// [`SolidError::RoundRefused`] ([`RoundRefusal::LawRadiusUnusable`]) where a B-spline
-    /// law continued past its curve gives a radius or slope that is not finite; the errors of [`BSplineCurve::create_continued_curve`]
-    /// and [`BSplineCurve::evaluate`].
-    pub fn evaluate(
-        &mut self,
-        parameter: f64,
-        interval: &Extent1d,
-        reverse: bool,
-    ) -> Result<[f64; 3]> {
-        let edge_map = self.edge_map;
-        match &mut self.kind {
-            FilletLawKind::Base => Err(SolidError::blend(OP_EVAL, BlendFailure::LawHasNoValue)),
-            FilletLawKind::Linear {
-                start_radius,
-                end_radius,
-            } => Ok(linear_evaluate(
-                *start_radius,
-                *end_radius,
-                &edge_map,
-                parameter,
-                interval,
-                reverse,
-            )),
-            FilletLawKind::BSpline {
-                law_curve,
-                extended_law,
-            } => bspline_evaluate(
-                law_curve,
-                extended_law,
-                &edge_map,
-                parameter,
-                interval,
-                reverse,
-            ),
-        }
-    }
-
-    /// `SmVariableRadiusFS::GetFilletRadius`: the radius [`FilletLaw::evaluate`] gives at
-    /// `parameter`. A corner's law interval can be narrowed to its setback
-    /// (`FilletCorner::adjust_vertex_law_intervals`), so a station of the edge itself can
-    /// be past the law's curve.
-    ///
-    /// Deviation: upstream's `SER` inside that `double` function returns a failed
-    /// evaluation's `SmStatus` (1001, 1007) as the radius; this returns the error instead
-    /// (#21908), as the solvers' other law evaluations do.
-    ///
-    /// # Errors
-    /// Those of [`FilletLaw::evaluate`], among them [`RoundRefusal::LawRadiusUnusable`]
-    /// for a law continued past its curve to a radius the solver cannot use (#2706).
-    pub fn fillet_radius(
-        &mut self,
-        parameter: f64,
-        interval: &Extent1d,
-        reverse: bool,
-    ) -> Result<f64> {
-        let [radius, _, _] = self.evaluate(parameter, interval, reverse)?;
-        Ok(radius)
-    }
-}
-
-/// `SmLinearFilletLaw::Evaluate`.
-fn linear_evaluate(
-    start_value: f64,
-    end_value: f64,
-    edge_map: &Extent1d,
-    parameter: f64,
-    interval: &Extent1d,
-    reverse: bool,
-) -> [f64; 3] {
-    // Map dParameter into domain of Law which is contained in the edge map.
-    let d_min = interval.min();
-    let d_max = interval.max();
-    let t_norm = if reverse {
-        (d_max - parameter) / (d_max - d_min)
-    } else {
-        (parameter - d_min) / (d_max - d_min)
-    };
-    let t = edge_map.min() + t_norm * (edge_map.max() - edge_map.min());
-
-    // evaluate function, 1st, and 2nd derivatives at param = dParameter
-    let value = start_value + t * (end_value - start_value);
-    let end_map_value = start_value + edge_map.max() * (end_value - start_value);
-    let start_map_value = start_value + edge_map.min() * (end_value - start_value);
-    let mut deriv1 = (end_map_value - start_map_value) / interval.length();
-    let deriv2 = 0.0;
-
-    // negate 1st derivatives for reversed orientations
-    if reverse {
-        deriv1 = -deriv1;
-    }
-
-    [value, deriv1, deriv2]
-}
-
-/// `SmBSplineFilletLaw::Evaluate`.
-fn bspline_evaluate(
-    law_curve: &BSplineCurve,
-    extended_law: &mut Option<BSplineCurve>,
-    edge_map: &Extent1d,
-    parameter: f64,
-    interval: &Extent1d,
-    reverse: bool,
-) -> Result<[f64; 3]> {
-    if interval.length() == 0.0 {
-        return Err(SolidError::blend(OP_EVAL, BlendFailure::LawIntervalEmpty));
-    }
-
-    // select function to evaluate
-    let law = extended_law.as_ref().unwrap_or(law_curve);
-
-    // Compute the scale difference between the parameters of the map and the curve.
-    let ivl = law.natural_interval();
-    let crv_ivl_size = interval.length();
-    let map_ivl_size = edge_map.length();
-    let param_scale = crv_ivl_size / map_ivl_size;
-
-    // Map parameter to unitized range accounting for bReverseOrientation
-    let d_min = interval.min();
-    let d_max = interval.max();
-
-    let t = if reverse {
-        (d_max - parameter) / (d_max - d_min)
-    } else {
-        (parameter - d_min) / (d_max - d_min)
-    };
-
-    // Map parameter back to interval of the curve.
-    let mut law_t = edge_map.evaluate(t);
-
-    // Not upstream: within the law curve's own domain (its ends snapped within the parameter
-    // tolerance, as below) the law is its curve. An extension an earlier evaluation past the
-    // domain cached continues the curve there, but evaluated inside the domain it only
-    // reproduces the curve to rounding (3e-15 where the curve is 0), which upstream reads
-    // once the extension exists.
-    let curve_ivl = law_curve.natural_interval();
-    if extended_law.is_some() {
-        let curve_tol = EFF_ZERO * (1.0 + curve_ivl.min().abs() + curve_ivl.max().abs());
-        let mut on_curve = None;
-        if curve_ivl.contains_value(law_t, 0.0) {
-            on_curve = Some(law_t);
-        } else if law_t < curve_ivl.min() && law_t + curve_tol > curve_ivl.min() {
-            on_curve = Some(curve_ivl.min());
-        } else if law_t > curve_ivl.max() && law_t - curve_tol < curve_ivl.max() {
-            on_curve = Some(curve_ivl.max());
-        }
-        if let Some(at) = on_curve {
-            return law_values(law_curve, at, param_scale, reverse);
-        }
-    }
-
-    // when parameter is beyond current range
-    let mut new_extension = None;
-    if !ivl.contains_value(law_t, 0.0) {
-        // select param space tolerance
-        let scaled_tol = EFF_ZERO * (1.0 + ivl.min().abs() + ivl.max().abs());
-
-        // Try to snap to begin point.
-        if law_t < ivl.min() && law_t + scaled_tol > ivl.min() {
-            law_t = ivl.min();
-        }
-
-        // Try to snap to end point.
-        if law_t > ivl.max() && law_t - scaled_tol < ivl.max() {
-            law_t = ivl.max();
-        }
-
-        // when parameter is still beyond current range
-        if !ivl.contains_value(law_t, 0.0) {
-            // create an extension of the curve to the requested param point
-            // But extend farther than requested, so that we won't have to do this too often.
-            // This doubles the extension distance:
-            let mut ext_param = if law_t < ivl.min() {
-                law_t - (ivl.min() - law_t)
-            } else {
-                law_t + (law_t - ivl.max())
-            };
-            // But never do a really tiny extension: it might get snapped to the end,
-            // and therefor not extended at all.  [Fillet 308]
-            let len = ivl.length();
-            if ext_param < ivl.min() {
-                if ext_param > ivl.min() - len / 10.0 {
-                    ext_param = ivl.min() - len / 10.0;
-                }
-            } else if ext_param < ivl.max() + len / 10.0 {
-                ext_param = ivl.max() + len / 10.0;
-            }
-
-            // precise extension (otherwise it adds another length of sIvl);
-            // C-infinity works better than G1_G2.  [B551]
-            // The law is the function x(t) of its parameter, so it is continued as one and
-            // never wrapped round as a closed curve (#2706: upstream's CreateExtendedCurve
-            // tests the curve for G1 closure, which fails on a law that is one point).
-            new_extension = Some(law.create_continued_curve(ext_param)?);
-        } // end need to extend fillet-radius function check after snapping to endPoints
-    } // end need to extend fillet-radius function check
-
-    if let Some(extension) = new_extension {
-        // save and use the extended curve (the previous one is dropped)
-        *extended_law = extension;
-        if extended_law.is_none() {
-            // create_extended_curve found the parameter inside the NURB's own bounds
-            // (Ok(None)), which needs natural_interval and those bounds to disagree;
-            // upstream would dereference the NULL curve here
-            return Err(null_defect(
-                OP_EVAL,
-                "continuing the radius law past its curve gave no curve: the continuation is \
-                 asked only for a parameter outside the law curve's natural interval, which \
-                 lies inside its NURB bounds, so it always builds one",
-            ));
-        }
-    }
-    let law = extended_law.as_ref().unwrap_or(law_curve);
-    let values = law_values(law, law_t, param_scale, reverse)?;
-
-    // A law continued past its curve's ends is its end span's polynomial (#2706). Where
-    // that overflows, the radius is one the solver cannot use: it is refused, naming the
-    // station, rather than passed on. A continued radius that is finite is passed on even
-    // when it is zero or below: past the edge's ends the solver only traces the round's
-    // run-on, which the end faces trim away, and the round of a law positive along its
-    // edge builds whatever its continuation does out there.
-    let continued = !curve_ivl.contains_value(law_t, 0.0);
-    if continued && !values.iter().all(|v| v.is_finite()) {
-        let [radius, _, _] = values;
-        return Err(round_room::refused(
-            OP_EVAL,
-            RoundRefusal::LawRadiusUnusable {
-                at: (parameter - d_min) / (d_max - d_min),
-                radius,
-            },
-        ));
-    }
-    Ok(values)
-}
-
-/// The radius and its first two derivatives by the edge parameter, from `law` at `law_t`
-/// (`param_scale`: the edge interval's length over the edge map's; `reverse`: the law runs
-/// from the interval's end).
-fn law_values(law: &BSplineCurve, law_t: f64, param_scale: f64, reverse: bool) -> Result<[f64; 3]> {
-    let pv = law.evaluate(law_t, 2, true, true)?;
-    let x = |i: usize| {
-        pv.get(i).map(|v| v.x).ok_or_else(|| {
-            SolidError::blend(
-                OP_EVAL,
-                BlendFailure::Defect {
-                    why: "the radius law's evaluation returned fewer than the value and two \
-                          derivatives it was asked for, which a B-spline evaluation always \
-                          returns",
-                },
-            )
-        })
-    };
-
-    let value = x(0)?;
-    let mut deriv1 = x(1)? / param_scale;
-    if reverse {
-        deriv1 = -deriv1;
-    }
-    let deriv2 = x(2)? / (param_scale * param_scale);
-
-    Ok([value, deriv1, deriv2])
 }
 
 // ---- SmFilletErrorInfo ---------------------------------------------------------------------
@@ -803,17 +466,6 @@ pub struct ExecutiveObjects<O> {
     /// `m_pAttributeE`: a new `SmAttribute(SM_AI_ALL_FILLET_EDGES,
     /// SM_AB_STANDALONE_REFERENCE)`.
     pub edge_attribute: O,
-}
-
-/// The least radius or chamfer width [`is_radius_supported`] takes, in B-rep tolerances.
-pub(crate) const SUPPORTED_TOLERANCES: f64 = 8.0;
-
-/// `SmFilletExecutive::IsRadiusSupported`: `false` for a radius or chamfer width below
-/// [`SUPPORTED_TOLERANCES`] (8) times the B-rep tolerance `brep_tol` (below that, some
-/// fillets come out non-manifold, crash or hang), and for NaN.
-#[must_use]
-pub fn is_radius_supported(radius: f64, brep_tol: f64) -> bool {
-    radius >= SUPPORTED_TOLERANCES * brep_tol * (1.0 - EFF_ZERO_SQRT)
 }
 
 impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {

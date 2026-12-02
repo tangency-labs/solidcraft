@@ -15,7 +15,7 @@
 //!
 //! | Rust                                   | Fork                                              |
 //! |----------------------------------------|---------------------------------------------------|
-//! | [`calc_rational_spine_fillet_geom`]    | `SmFilletSolver::CalcRationalSpineFilletGeom`     |
+//! | `spine_geom::calc_rational_spine_fillet_geom` | `SmFilletSolver::CalcRationalSpineFilletGeom`     |
 //! | `Poly`, `VPoly`, `Segment` (private)   | `sm_Poly`, `sm_VPoly`, `sm_Segment`               |
 //! | `binom`, `elevate`, `mul`, `add`, `scale`, `eval`, `split` (private) | `sm_Binom`, `sm_Elevate`, `sm_Mul`, `sm_Add`, `sm_Scale`, `sm_Eval`, `sm_Split` |
 //! | `v_const`, `v_add`, `v_mul`, `v_scale`, `dot`, `dot_const`, `v_eval` (private) | `sm_VConst`, `sm_VAdd`, `sm_VMul`, `sm_VScale`, `sm_Dot`, `sm_DotConst`, `sm_VEval` |
@@ -73,30 +73,25 @@
 use crate::math::det;
 use std::collections::VecDeque;
 
-use super::{BlendQuadric, BlendSpine, ExactBlend, QuadricKind};
-use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
-use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
-use crate::blend::fillet_solver::p2::{eval_offset, store_parts, FilletGeomParts};
-use crate::curve::curve::p1::GlobalPointSolveOptions;
+#[cfg(test)]
+use crate::blend::fillet_exact::class::BlendSpine;
+use crate::blend::fillet_exact::class::{BlendQuadric, ExactBlend, QuadricKind};
 use crate::curve::curve::Curve;
-use crate::error::blend::{
-    BlendFailure, BlendInput, NodalArc as NodalArcReason, SectionShape, WeightStep,
-};
+use crate::error::blend::{BlendFailure, NodalArc as NodalArcReason, SectionShape, WeightStep};
 use crate::error::{Result, SolidError};
-use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::vector2d::Point2;
-use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
+#[cfg(test)]
+use crate::math::PI;
+use crate::math::{max2, min2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
 use crate::surface::surface::Surface;
-use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{edge, Brep};
 
-const OP: &str = "blend::fillet_exact::rational";
+pub(crate) const OP: &str = "blend::fillet_exact::rational";
 
 /// The most spine segments a conic is cut into before the weights are made positive.
 pub const MAX_SPINE_SEGMENTS: f64 = 1.0e5;
@@ -106,13 +101,13 @@ type Poly = Vec<f64>;
 
 /// `sm_VPoly`: three polynomials, a vector's coordinates.
 #[derive(Debug, Clone, Default)]
-struct VPoly {
+pub(crate) struct VPoly {
     a: [Poly; 3],
 }
 
 /// `sm_Segment`: a rational Bezier segment, homogeneous `(M, w)`.
 #[derive(Debug, Clone, Default)]
-struct Segment {
+pub(crate) struct Segment {
     m: VPoly,
     w: Poly,
 }
@@ -130,7 +125,7 @@ fn put(p: &mut [f64], i: usize, v: f64) {
 }
 
 /// `x > 0.0` (`!positive` is the fork's `!( x > 0.0 )`, true for NaN).
-fn positive(x: f64) -> bool {
+pub(crate) fn positive(x: f64) -> bool {
     x.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater)
 }
 
@@ -270,7 +265,7 @@ fn v_scale(a: &VPoly, d: f64) -> VPoly {
 }
 
 /// `sm_Dot`.
-fn dot(a: &VPoly, b: &VPoly) -> Poly {
+pub(crate) fn dot(a: &VPoly, b: &VPoly) -> Poly {
     let [a0, a1, a2] = &a.a;
     let [b0, b1, b2] = &b.a;
     add(&add(&mul(a0, b0), &mul(a1, b1), 1.0), &mul(a2, b2), 1.0)
@@ -416,7 +411,7 @@ fn round_rows(
 
 /// `sm_ConicKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConicKind {
+pub(crate) enum ConicKind {
     Ellipse,
     Hyperbola,
     Parabola,
@@ -425,12 +420,12 @@ enum ConicKind {
 /// `sm_Conic`: ellipse `C + cos t A1 + sin t A2`, hyperbola `C + s (cosh t A1 + sinh t A2)`
 /// on the branch `s = +-1`, parabola `C + t A2 + t^2 A1`.
 #[derive(Debug, Clone, Copy)]
-struct Conic {
-    kind: ConicKind,
-    c: Point3,
-    a1: Vec3,
+pub(crate) struct Conic {
+    pub kind: ConicKind,
+    pub c: Point3,
+    pub a1: Vec3,
     a2: Vec3,
-    branch: f64,
+    pub branch: f64,
 }
 
 /// `sm_PlaneSection(crPoint, crNormal, crQ, rConic)`: the conic in which the plane through
@@ -442,7 +437,7 @@ struct Conic {
 /// and `s²+t² = 1`. Thus `L N - B² = R H`: completing the square gives
 /// the centred constant `R H pn²/L - k0` directly, without a matrix eigensolve.
 #[allow(clippy::many_single_char_names)]
-fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Conic> {
+pub(crate) fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Conic> {
     // A rotational quadric has radial coefficient R and axial coefficient H.
     // Use the cutting plane's principal directions: u perpendicular to the
     // quadric's axis, v in the plane containing that axis and the plane normal.
@@ -595,7 +590,7 @@ fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Conic>
 }
 
 /// `sm_ConicPoint`.
-fn conic_point(k: &Conic, t: f64) -> Point3 {
+pub(crate) fn conic_point(k: &Conic, t: f64) -> Point3 {
     match k.kind {
         ConicKind::Ellipse => k.c + k.a1 * det::cos(t) + k.a2 * det::sin(t),
         ConicKind::Hyperbola => k.c + (k.a1 * det::cosh(t) + k.a2 * det::sinh(t)) * k.branch,
@@ -604,7 +599,7 @@ fn conic_point(k: &Conic, t: f64) -> Point3 {
 }
 
 /// `sm_ConicParam`: the conic's parameter of a point on it (or near it).
-fn conic_param(k: &Conic, x: Point3) -> f64 {
+pub(crate) fn conic_param(k: &Conic, x: Point3) -> f64 {
     let d = x - k.c;
     let px = d.dot(k.a1) / k.a1.dot(k.a1);
     let py = d.dot(k.a2) / k.a2.dot(k.a2);
@@ -634,7 +629,7 @@ fn conic_param(k: &Conic, x: Point3) -> f64 {
 /// conic ahead of the axis (the axis crosses the plane outside it, which a plane section of
 /// the axis's own cylinder or cone never does): the exact blend given is then not the one of
 /// the edge, the way round is unknown, and is not read about the conic's centre instead.
-fn ellipse_param_about_axis(
+pub(crate) fn ellipse_param_about_axis(
     k: &Conic,
     at: Point3,
     normal: Vec3,
@@ -692,7 +687,7 @@ fn ellipse_param_about_axis(
 }
 
 /// `sm_ConicSegment`: one rational quadratic segment of the conic from `t0` to `t1`.
-fn conic_segment(k: &Conic, t0: f64, t1: f64) -> Segment {
+pub(crate) fn conic_segment(k: &Conic, t0: f64, t1: f64) -> Segment {
     let p0 = conic_point(k, t0);
     let p2 = conic_point(k, t1);
     let tm = 0.5 * (t0 + t1);
@@ -735,7 +730,7 @@ fn bil(m: &[[f64; 3]; 3], x: &[f64; 3], y: &[f64; 3]) -> f64 {
 }
 
 /// A nodal quartic's rational cone construction and both branch tangents at its node.
-struct NodalArc {
+pub(crate) struct NodalArc {
     quadric: [[f64; 3]; 3],
     cone: [[f64; 3]; 3],
     node: Point3,
@@ -743,7 +738,7 @@ struct NodalArc {
     ray: Vec3,
     from: Vec3,
     to: Vec3,
-    branch: [Vec3; 2],
+    pub branch: [Vec3; 2],
 }
 
 impl NodalArc {
@@ -764,7 +759,7 @@ impl NodalArc {
     }
 
     /// `G = gradient.V` and `W = V.A.V`, evaluated without power coefficients.
-    fn gw(&self, t: f64) -> (f64, f64) {
+    pub(crate) fn gw(&self, t: f64) -> (f64, f64) {
         let w = self.direction(t);
         let v = self.polar(w, w);
         let a = [v.x, v.y, v.z];
@@ -801,7 +796,7 @@ impl NodalArc {
         }
     }
     /// The builder's 16 nodal segments, with their homogeneous sign chosen at the midpoint.
-    fn segments(&self, s0: f64, s1: f64) -> Vec<Segment> {
+    pub(crate) fn segments(&self, s0: f64, s1: f64) -> Vec<Segment> {
         let mut segs = Vec::new();
         let wsign = if self.gw(0.5).1 > 0.0 { 1.0 } else { -1.0 };
         let n = 16;
@@ -828,7 +823,7 @@ impl NodalArc {
 /// point on it of the lines through one of its rays `v0` (a branch's tangent there) in
 /// the directions `w(s) = (1 - s) from + s to`; the point of the quartic along `v` is
 /// `q - 2 (g1.v) / (v.A1.v) v`.
-fn nodal_quartic(
+pub(crate) fn nodal_quartic(
     o1: &BlendQuadric,
     o2: &BlendQuadric,
     node: Point3,
@@ -944,349 +939,6 @@ fn nodal_quartic(
     })
 }
 
-/// `SmFilletSolver::CalcRationalSpineFilletGeom(crBlend, rTsectPnts, pFilletGeom)`: the
-/// round of a conic, conic-pair or nodal-quartic class as the exact rational surface of the ball's arcs
-/// (a chamfer's lines), from the ball's centre at the trace's first point to its last
-/// (round the whole loop on a closed edge), extended at each end as the solver asks;
-/// stored in `fillet_geom` (`None`: the solver's first) with its rails (the v = min and
-/// v = max isoparameter curves) and the spine as its centre line. The round is checked
-/// against the ball (its rails on their faces, every point at the radius from the spine)
-/// before it is kept.
-///
-/// # Errors
-///
-/// Named [`BlendFailure`] causes with `SM_ERR` for unusable sections or nodal arcs,
-/// an empty closest-point solve, unavailable rational weights or a round outside tolerance;
-/// [`BlendFailure::Defect`] for violated nodal or evaluator invariants;
-/// [`BlendFailure::InputMissing`] with `SM_ERR_NULL_POINTER` for absent caller inputs;
-/// [`SolidError::InvalidInput`] for a class other than conic, conic pair or nodal quartic; those of `SetupOffsetValues`, the solves, evaluations and constructors.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one fork routine
-pub fn calc_rational_spine_fillet_geom(
-    ops: &mut dyn FilletSolverOps,
-    k: &Kernel,
-    b: &Brep,
-    pseudo: &mut FilletBrep,
-    blend: &ExactBlend,
-    tsects: &[TsectPnt],
-    fillet_geom: Option<FilletGeomId>,
-) -> Result<()> {
-    let (Some(first), Some(last)) = (tsects.first(), tsects.last()) else {
-        return Err(SolidError::invalid_input(OP, "no points"));
-    };
-    let eu0 = ops.solver().edgeuse(0)?.ok_or_else(|| {
-        SolidError::blend(
-            OP,
-            BlendFailure::InputMissing(BlendInput::SolverEdgeuse { rail: 0 }),
-        )
-    })?;
-    let e = eu::edge(b, eu0)?.ok_or_else(|| {
-        SolidError::blend(
-            OP,
-            BlendFailure::InputMissing(BlendInput::EdgeuseEdge { edgeuse: eu0 }),
-        )
-    })?;
-    let curve: Curve = edge::curve(b, e)?.cloned().ok_or_else(|| {
-        SolidError::blend(
-            OP,
-            BlendFailure::InputMissing(BlendInput::EdgeCurve { edge: e }),
-        )
-    })?;
-    let ivl = edge::interval(b, e)?;
-    let tol = b.tolerance();
-    let arc = ops
-        .solver()
-        .fsg
-        .as_ref()
-        .ok_or_else(|| {
-            SolidError::blend(OP, BlendFailure::InputMissing(BlendInput::SurfaceGenerator))
-        })?
-        .fillet_surface_generator_type()
-        == FilletSurfaceGeneratorType::Circular;
-
-    // the ball's centre at the trace's ends, and the edge's direction there
-    ops.setup_offset_values(first, None)?;
-    let start = eval_offset(k, ops.solver_mut(), 0, first.uv_pos(SrfIndex::First))?;
-    ops.setup_offset_values(last, None)?;
-    let end = eval_offset(k, ops.solver_mut(), 0, last.uv_pos(SrfIndex::First))?;
-    let closed = curve.is_closed(k, &ivl, 0.0)?;
-    // the edge's middle, and its direction at the trace's first point (for a closed edge,
-    // the way round the trace runs)
-    let edge_mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
-    let edge_dir = {
-        let sols = curve.global_point_solve(
-            k,
-            &ivl,
-            SolverOperation::Minimize,
-            start,
-            EFF_ZERO_SQRT,
-            SolutionRequested::Single,
-            &GlobalPointSolveOptions::<crate::topology::ObjectHandle>::default(),
-        )?;
-        let t = sols
-            .get(0)
-            .ok_or_else(|| {
-                SolidError::blend(
-                    OP,
-                    BlendFailure::CurveProjectionEmpty {
-                        x: start.x,
-                        y: start.y,
-                        z: start.z,
-                    },
-                )
-            })?
-            .start
-            .param(0)?;
-        let pv = curve.evaluate(k, t, 1, true, false)?;
-        pv.get(1).copied().ok_or_else(|| {
-            SolidError::blend(
-                OP,
-                BlendFailure::Defect {
-                    why: "the edge curve's evaluation succeeded but returned no first derivative, \
-                          which the evaluator promises for the orders asked",
-                },
-            )
-        })?
-    };
-
-    let s = ops.solver();
-    let [o0, o1] = blend.offsets;
-    let mut segs: Vec<Segment> = Vec::new();
-    if matches!(blend.spine, BlendSpine::Conic | BlendSpine::ConicPair) {
-        // the conic: the plane's section of the other quadric (either, for a pair)
-        let (q, q_face) = if o0.kind == QuadricKind::Plane {
-            (o1, blend.faces[1])
-        } else {
-            (o0, blend.faces[0])
-        };
-        let mut kc = plane_section(blend.point, blend.dir, &q)?;
-        if kc.kind == ConicKind::Hyperbola && (start - kc.c).dot(kc.a1) < 0.0 {
-            kc.branch = -1.0;
-        }
-        let mut t0 = conic_param(&kc, start);
-        let t1 = conic_param(&kc, end);
-        // from the first point to the last: round the loop the way the edge runs on a
-        // closed edge, else the way along an ellipse that passes the edge's middle
-        // (tangency-labs/smlib@dda3b5d), read round the quadric's axis (not the fork's)
-        let mut span = t1 - t0;
-        let mut dir = if span >= 0.0 { 1.0 } else { -1.0 };
-        if kc.kind == ConicKind::Ellipse {
-            if closed {
-                let h = 1e-6;
-                let tan = conic_point(&kc, t0 + h) - conic_point(&kc, t0 - h);
-                dir = if tan.dot(edge_dir) >= 0.0 { 1.0 } else { -1.0 };
-                span = dir * 2.0 * PI;
-            } else {
-                // the arc t0 -> t1 one way or the other, by where the edge's middle lies
-                // round the quadric's axis
-                let mid =
-                    ellipse_param_about_axis(&kc, blend.point, blend.dir, &q, &q_face, edge_mid)?;
-                let within = |a: f64, span: f64, t: f64| {
-                    let mut d = (t - a) * if span >= 0.0 { 1.0 } else { -1.0 };
-                    d -= 2.0 * PI * (d / (2.0 * PI)).floor();
-                    d <= span.abs()
-                };
-                while span <= 0.0 {
-                    span += 2.0 * PI;
-                }
-                while span > 2.0 * PI {
-                    span -= 2.0 * PI;
-                }
-                // Not upstream (#23831): the edge's middle lies on the edge, the trace's ends
-                // on the spine, a radius away: where the arc between those ends is narrower
-                // than that shift (a plane all but along the quadric's axis, its section a
-                // long ellipse), the middle falls outside the short arc it belongs to. The
-                // edge's own arc, its ends read round the axis as its middle is, says which
-                // arc it is by its length; only where both arcs are near that length does the
-                // middle decide.
-                let place = |t: f64| -> Result<f64> {
-                    ellipse_param_about_axis(
-                        &kc,
-                        blend.point,
-                        blend.dir,
-                        &q,
-                        &q_face,
-                        curve.evaluate_point(k, ivl.evaluate(t))?,
-                    )
-                };
-                // an end the axis cannot place leaves the choice to the middle
-                let edge_arc = match (place(0.0), place(1.0)) {
-                    (Ok(from), Ok(to)) => {
-                        let mut ahead = to - from;
-                        ahead -= 2.0 * PI * (ahead / (2.0 * PI)).floor();
-                        Some(if within(from, ahead, mid) {
-                            ahead
-                        } else {
-                            2.0 * PI - ahead
-                        })
-                    }
-                    (Err(err), _) | (_, Err(err)) if err.is_unported_or_cancelled() => {
-                        return Err(err)
-                    }
-                    _ => None,
-                };
-                // how far each way round from t0 to t1 is from the edge's own arc
-                let clear = 0.25;
-                let forward = match edge_arc {
-                    Some(arc) if (arc - span).abs() + clear < (arc - (2.0 * PI - span)).abs() => {
-                        true
-                    }
-                    Some(arc) if (arc - (2.0 * PI - span)).abs() + clear < (arc - span).abs() => {
-                        false
-                    }
-                    _ => within(t0, span, mid),
-                };
-                if !forward {
-                    span -= 2.0 * PI;
-                }
-                dir = if span >= 0.0 { 1.0 } else { -1.0 };
-            }
-        }
-        // extensions
-        if !closed {
-            let mut ext = s.surface_extension_factor * span.abs();
-            if kc.kind == ConicKind::Ellipse {
-                ext = min2(ext, 0.25 * (2.0 * PI - span.abs()));
-            }
-            if s.extend_before {
-                t0 -= dir * ext;
-                span += dir * ext;
-            }
-            if s.extend_after {
-                span += dir * ext;
-            }
-        }
-        let dmax = if kc.kind == ConicKind::Ellipse {
-            0.5 * PI
-        } else {
-            0.5
-        };
-        let nf = (span.abs() / dmax).ceil();
-        if !nf.is_finite() || nf > MAX_SPINE_SEGMENTS {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::RationalWeightsUnavailable {
-                    step: WeightStep::SegmentPartition,
-                    observed: nf,
-                    limit: MAX_SPINE_SEGMENTS,
-                },
-            ));
-        }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let mut n = nf as usize;
-        if kc.kind == ConicKind::Parabola {
-            n = 4;
-        }
-        if n < 2 {
-            n = 2;
-        }
-        for i in 0..n {
-            segs.push(conic_segment(
-                &kc,
-                t0 + span * i as f64 / n as f64,
-                t0 + span * (i + 1) as f64 / n as f64,
-            ));
-        }
-    } else if blend.spine == BlendSpine::NodalQuartic {
-        // tangency-labs/smlib@dda3b5d: from the node toward the trace's ends; an end at the
-        // node (the round fading out there) leaves it along a branch's tangent
-        let from_pt = start - blend.point;
-        let to_pt = end - blend.point;
-        let from_node = from_pt.length() <= tol;
-        let to_node = to_pt.length() <= tol;
-        if from_node && to_node {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::NodalArcUnavailable {
-                    reason: NodalArcReason::BothEndsAtNode,
-                    discriminant: None,
-                    candidates: 0,
-                },
-            ));
-        }
-        let mut arc_q = nodal_quartic(&o0, &o1, blend.point, from_pt, to_pt, false)?;
-        // the arc from start to end that keeps off the node: G (g1.v) is not zero inside
-        // it, nor W
-        let mut found = false;
-        let mut cand = 0;
-        let mut tried = 0;
-        while cand < 4 && !found {
-            let end_branch = cand / 2;
-            let sign = if cand % 2 == 0 { 1.0 } else { -1.0 };
-            cand += 1;
-            let [branch0, branch1] = arc_q.branch;
-            // cand < 4 makes end_branch 0 or 1.
-            let eb = if end_branch == 0 { branch0 } else { branch1 };
-            let from = if from_node { eb } else { from_pt } * sign;
-            let to = if to_node { eb } else { to_pt };
-            if !from_node && !to_node && end_branch == 1 {
-                continue;
-            }
-            // the base ray: the branch no end leaves along
-            let second_base = (from_node || to_node) && end_branch == 0;
-            arc_q = nodal_quartic(&o0, &o1, blend.point, from, to, second_base)?;
-            tried += 1;
-            let mut ok = true;
-            let (g, w) = arc_q.gw(0.5);
-            let mut kk = 1;
-            while kk < 64 && ok {
-                let t = f64::from(kk) / 64.0;
-                let (gt, wt) = arc_q.gw(t);
-                if !positive(gt * g) || !positive(wt * w) {
-                    ok = false;
-                }
-                kk += 1;
-            }
-            if !positive(arc_q.gw(0.0).1 * w) || !positive(arc_q.gw(1.0).1 * w) {
-                ok = false;
-            }
-            found = ok;
-        }
-        if !found {
-            // The candidates run through the node or infinity, or fail the endpoint checks.
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::NodalArcUnavailable {
-                    reason: NodalArcReason::NoFiniteRegularArc,
-                    discriminant: None,
-                    candidates: tried,
-                },
-            ));
-        }
-        // s runs from the trace's first point to its last
-        let mut s0 = 0.0;
-        let mut s1 = 1.0;
-        {
-            // extend, as far as the node and the point at infinity allow
-            let (g0, w0) = arc_q.gw(0.5);
-            let clear = |sv: f64| {
-                let (g, w) = arc_q.gw(sv);
-                g * g0 > 0.0 && w * w0 > 0.0
-            };
-            let ext = s.surface_extension_factor;
-            for kk in 1..=32 {
-                let sv = -ext * f64::from(kk) / 32.0;
-                if !s.extend_before || !clear(sv - ext / 32.0) {
-                    break;
-                }
-                s0 = sv;
-            }
-            for kk in 1..=32 {
-                let sv = 1.0 + ext * f64::from(kk) / 32.0;
-                if !s.extend_after || !clear(sv + ext / 32.0) {
-                    break;
-                }
-                s1 = sv;
-            }
-        }
-        segs = arc_q.segments(s0, s1);
-    } else {
-        return Err(SolidError::invalid_input(OP, "not a rational spine"));
-    }
-
-    let parts = rational_spine_parts(k, blend, segs, arc, tol)?;
-    store_parts(ops.solver(), pseudo, fillet_geom, parts)
-}
-
 /// Build the surface, rails and leader from the rational spine's segments.
 ///
 /// Both the solver and the mixed-quadric regressions use this construction, including
@@ -1297,7 +949,7 @@ pub fn calc_rational_spine_fillet_geom(
 ///
 /// Those of the original construction: nonpositive or excessive weight ranges, invalid
 /// canonical data, a surface off its ball or supports, and curve/surface evaluations.
-fn rational_spine_parts(
+pub(crate) fn rational_spine_parts(
     k: &Kernel,
     blend: &ExactBlend,
     mut segs: Vec<Segment>,
@@ -1732,10 +1384,27 @@ fn balance_segment_weights(wts: &mut [f64], nseg: usize, deg: usize, nv: usize) 
     x.iter().map(|&v| det::exp(v)).collect()
 }
 
+/// The analytic fillet geometry a `Calc*FilletGeom` method builds before storing it into
+/// the fillet geometry: the fillet surface (`m_pFilletSurface`), the rail curves
+/// (`GetRail(i)->SetCurve`) with the interval each rail edge gets (`SetInterval`, `None`
+/// where upstream sets none) and the centre line (`m_pCenterLineCurve`, `None` where
+/// upstream sets none).
+#[derive(Debug, Clone)]
+pub struct FilletGeomParts {
+    /// The fillet surface.
+    pub surface: Surface,
+    /// The rail curves.
+    pub rails: [Curve; 2],
+    /// The rail edge intervals.
+    pub rail_intervals: [Option<Extent1d>; 2],
+    /// The centre line.
+    pub center_line: Option<Curve>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::fillet_exact::{classify_supports, ClassInputs};
+    use crate::blend::fillet_exact::class::{classify_supports, ClassInputs};
     use crate::curve::curve::CurveKind;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::surface::cone::Cone;

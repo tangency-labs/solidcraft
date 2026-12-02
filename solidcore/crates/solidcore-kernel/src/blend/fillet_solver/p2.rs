@@ -93,6 +93,7 @@
 //!   The later rail classification and trimming still use the faces' boundaries.
 
 use crate::blend::fillet_custom_solver::OffsetSurface;
+pub use crate::blend::fillet_exact::rational::FilletGeomParts;
 use crate::blend::fillet_exact::{circle_spine_station, BlendQuadric, ExactBlend, QuadricKind};
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_geom::p1::{
@@ -241,23 +242,6 @@ fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// The analytic fillet geometry a `Calc*FilletGeom` method builds before storing it into
-/// the fillet geometry: the fillet surface (`m_pFilletSurface`), the rail curves
-/// (`GetRail(i)->SetCurve`) with the interval each rail edge gets (`SetInterval`, `None`
-/// where upstream sets none) and the centre line (`m_pCenterLineCurve`, `None` where
-/// upstream sets none).
-#[derive(Debug, Clone)]
-pub struct FilletGeomParts {
-    /// The fillet surface.
-    pub surface: Surface,
-    /// The rail curves.
-    pub rails: [Curve; 2],
-    /// The rail edge intervals.
-    pub rail_intervals: [Option<Extent1d>; 2],
-    /// The centre line.
-    pub center_line: Option<Curve>,
 }
 
 /// The reference arguments of [`find_rollover_side_edge`] (`rlCurrIndx` and

@@ -5,11 +5,11 @@
 //! Upstream: `source/SMLib/inc/SmFilletExecutive.h`, `source/SMLib/src/SmFilletExecutive.cpp`.
 
 pub mod api;
-mod law_radii;
 pub mod p1;
 pub mod p2;
 pub mod p3;
 pub mod session;
+pub mod supported;
 pub mod topology_changes;
 
 // Supported public paths; numbered modules are implementation partitions.

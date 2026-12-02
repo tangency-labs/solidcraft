@@ -28,7 +28,7 @@
 //!
 //! Deviations: none (not upstream). No recursion.
 
-use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent, BlendTurn};
+use crate::blend::blend_corner::event::{BlendCorner, BlendCornerEvent, BlendTurn};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, TagData};
 use crate::surface::surface::{Surface, SurfaceKind};

@@ -118,7 +118,7 @@
 //!   `SM_DEBUG_CODE` blocks (graphics and jump statistics).
 //!
 
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::p6::DropPointCaches;
 use crate::curve::curve::Curve;

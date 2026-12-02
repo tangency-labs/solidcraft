@@ -5,6 +5,7 @@
 //! The file is split into parts (the port's unit plan, units `blend.fillet_corner_p1` ..
 //! `blend.fillet_corner_p3`); each part is a submodule.
 
+pub mod g1;
 pub mod p1;
 pub mod p2;
 pub mod p3;

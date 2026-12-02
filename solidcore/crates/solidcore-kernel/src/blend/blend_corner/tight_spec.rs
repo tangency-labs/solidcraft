@@ -1,0 +1,837 @@
+//! A tight corner's specification: the base, the corner cylinder, the walls and the round's
+//! radius, and the exact patch they make. The corner surface's definition keeps it.
+
+use crate::blend::blend_corner::patch::{bernstein_product_21, foot_on_surface, rational_span};
+use crate::blend::fillet_exact::class::{BlendQuadric, QuadricKind};
+use crate::blend::fillet_exact::rational::FilletGeomParts;
+use crate::blend::fillet_section::station::as_b_spline;
+use crate::curve::curve::Curve;
+use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::kernel::Kernel;
+use crate::math::{det, Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, KnotType};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::surface::implicit::{lies_on, AnalyticSupport};
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::Surface;
+use core::f64::consts::FRAC_1_SQRT_2;
+
+const OP_CREATE: &str = "blend::blend_corner::tight_corner::TightCornerSpec::new";
+
+/// Minimum half-turn cosine `cos(theta_0 / 2)` accepted (keeps the sharp-corner control point
+/// finite and well-conditioned; corresponds to turn angles up to ~179.988 deg).
+const MIN_HALF_TURN_COS: f64 = 1.0e-4;
+
+/// Maximum `|n_i . n_F|` tolerated for walls square to the floor plane.
+pub(crate) const ORTHO_TOL: f64 = 1.0e-6;
+
+/// Minimum `1 - cos(theta_0 / 2)` accepted (excludes parallel walls `theta_0 ~ 0`).
+const MIN_TURN_DROP: f64 = 1.0e-10;
+
+/// Relative tolerance for certifying the lifted rational cubic UV curve on a flanking cylinder.
+const UV_LIFT_REL_TOL: f64 = 1.0e-12;
+
+/// The exact geometric specification of a tight-corner corner patch where a floor round of
+/// radius `round_radius` (`R >= r`) crosses a concave vertical cylinder of radius
+/// `corner_radius` (`r`) between two planar walls square to the floor plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TightCornerSpec {
+    /// Point `O_r` on the vertical concave cylinder's axis, lying in the floor plane `F`.
+    pub axis_origin: Point3,
+    /// Unit outward normal `n_F` of the floor plane `F` (pointing into air / toward the ball).
+    pub base_normal: Vec3,
+    /// Unit outward normals `[n_1, n_2]` of the two flanking planar walls (pointing into air /
+    /// toward `O_r`), ordered from the start (`u = 0`) to the end (`u = 1`) of the arc edge.
+    pub wall_normals: [Vec3; 2],
+    /// Radius `r > 0` of the vertical concave cylinder `Cr`.
+    pub corner_radius: f64,
+    /// Radius `R >= r` of the floor round.
+    pub round_radius: f64,
+}
+
+fn is_finite_point(p: Point3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+/// Extracts `(axis_point, unit_axis, radius)` from a cylindrical support surface and proves via
+/// [`lies_on`] that its NURBS form lies on that exact cylinder.
+fn certified_cylinder(k: &Kernel, surface: &Surface, tol: f64) -> Result<(Point3, Vec3, f64)> {
+    let form = as_b_spline(k, surface)?
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| {
+            SolidError::invalid_input(OP_CREATE, "tight-corner cylinder support has no NURBS form")
+        })?;
+    if let Some(AnalyticSupport::Cylinder { placement, radius }) = AnalyticSupport::of(surface) {
+        let cyl = AnalyticSupport::Cylinder { placement, radius }.implicit();
+        if !lies_on(&form, &cyl)? {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner cylinder support's form is off its analytic cylinder",
+            ));
+        }
+        let axis = placement.x_axis().cross(placement.y_axis()).unitize()?;
+        return Ok((placement.origin(), axis, radius));
+    }
+    let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
+    let q = BlendQuadric::from_surface(k, surface, mid, tol)?;
+    if q.kind != QuadricKind::Cylinder || !(q.radius.is_finite() && q.radius > EFF_ZERO) {
+        return Err(SolidError::invalid_input(
+            OP_CREATE,
+            "tight-corner corner support is not a circular cylinder",
+        ));
+    }
+    let axis = q.dir.unitize()?;
+    let ref_vec = if axis.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let x_axis = axis.cross(ref_vec).unitize()?;
+    let y_axis = axis.cross(x_axis).unitize()?;
+    let placement = Axis2Placement::from_stored(q.point, x_axis, y_axis);
+    let cyl = AnalyticSupport::Cylinder {
+        placement,
+        radius: q.radius,
+    }
+    .implicit();
+    if !lies_on(&form, &cyl)? {
+        return Err(SolidError::invalid_input(
+            OP_CREATE,
+            "tight-corner cylinder support's form is off its derived cylinder",
+        ));
+    }
+    Ok((q.point, axis, q.radius))
+}
+
+impl TightCornerSpec {
+    /// Derives the tight-corner specification, virtual sharp corner `V_0`, and exact floor apex
+    /// `P` (intersection of the base plane `F` with both flanking wall planes offset by
+    /// `round_radius`) directly from the four actual support surfaces (`base`, `cylinder`,
+    /// `walls`), using `(ball_base_hint, ball_wall_hints)` to orient the plane normals onto the
+    /// ball side and verify alignment.
+    ///
+    /// Proves that `base` and `walls` are planes, `cylinder` is a certified circular cylinder
+    /// perpendicular to `base`, both walls are perpendicular to `base` and tangent to `cylinder`
+    /// on the ball side, and `0 < r <= round_radius`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if any support face fails its geometric certification or precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_from_supports(
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        round_radius: f64,
+        ball_base_hint: Vec3,
+        ball_wall_hints: [Vec3; 2],
+        tol: f64,
+    ) -> Result<(Self, Point3, Point3)> {
+        if !(round_radius.is_finite() && round_radius > EFF_ZERO && tol.is_finite() && tol > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner round radius and tolerance must be finite and positive",
+            ));
+        }
+        let hint_base = ball_base_hint.unitize()?;
+        let hint_w0 = ball_wall_hints[0].unitize()?;
+        let hint_w1 = ball_wall_hints[1].unitize()?;
+
+        let (cyl_point, cyl_axis, r) = certified_cylinder(k, cylinder, tol)?;
+        if !(r.is_finite() && r > EFF_ZERO && round_radius + EFF_ZERO >= r) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner cylinder radius must satisfy 0 < r <= R",
+            ));
+        }
+        let sin_tol = (tol / r).clamp(1.0e-9, 1.0e-3);
+
+        let bp = base.is_planar(k, tol)?;
+        if !bp.is_planar {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner base support is not planar",
+            ));
+        }
+        let n_f = if bp.normal.dot(hint_base) >= 0.0 {
+            bp.normal
+        } else {
+            -bp.normal
+        }
+        .unitize()?;
+        if n_f.cross(hint_base).length() > sin_tol {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner base plane normal disagrees with ball-side normal",
+            ));
+        }
+        if cyl_axis.cross(n_f).length() > sin_tol.max(ORTHO_TOL) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner cylinder axis is not perpendicular to the base plane",
+            ));
+        }
+        let axis_origin = cyl_point - n_f * (cyl_point - bp.point).dot(n_f);
+
+        let [w0, w1] = walls;
+        let wp0 = w0.is_planar(k, tol)?;
+        let wp1 = w1.is_planar(k, tol)?;
+        if !wp0.is_planar || !wp1.is_planar {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner flanking wall supports must be planar",
+            ));
+        }
+        let orient_wall = |n: Vec3, hint: Vec3| -> Result<Vec3> {
+            let oriented = if n.dot(hint) >= 0.0 { n } else { -n }.unitize()?;
+            if oriented.cross(hint).length() > sin_tol {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner wall plane normal disagrees with ball-side normal",
+                ));
+            }
+            if oriented.dot(n_f).abs() > sin_tol.max(ORTHO_TOL) {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner wall plane is not perpendicular to the base plane",
+                ));
+            }
+            Ok(oriented)
+        };
+        let n0 = orient_wall(wp0.normal, hint_w0)?;
+        let n1 = orient_wall(wp1.normal, hint_w1)?;
+        if ((axis_origin - wp0.point).dot(n0) - r).abs() > tol
+            || ((axis_origin - wp1.point).dot(n1) - r).abs() > tol
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner flanking walls are not tangent to the corner cylinder on the ball side",
+            ));
+        }
+
+        // Project wall normals strictly orthogonal to n_f and solve the exact 3-plane intersections
+        // for the virtual sharp corner V_0 = F ∩ W1 ∩ W2 and the offset-by-R corner centre
+        // P = F ∩ (W1 + R n1) ∩ (W2 + R n2).
+        let n0_h = (n0 - n_f * n0.dot(n_f)).unitize()?;
+        let n1_h = (n1 - n_f * n1.dot(n_f)).unitize()?;
+        let det_12 = n0_h.cross(n1_h).dot(n_f);
+        if det_12.abs() <= 1.0e-6 {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "tight-corner flanking walls are parallel or anti-parallel",
+            ));
+        }
+        let d0_sharp = (wp0.point - axis_origin).dot(n0_h);
+        let d1_sharp = (wp1.point - axis_origin).dot(n1_h);
+        let u1 = n1_h.cross(n_f);
+        let u2 = n_f.cross(n0_h);
+        let inv_det = 1.0 / det_12;
+        let v_sharp = axis_origin + (u1 * d0_sharp + u2 * d1_sharp) * inv_det;
+        let p_apex = axis_origin
+            + (u1 * (d0_sharp + round_radius) + u2 * (d1_sharp + round_radius)) * inv_det;
+
+        let spec = Self::new(axis_origin, n_f, [n0_h, n1_h], r, round_radius)?;
+        Ok((spec, v_sharp, p_apex))
+    }
+    /// Validates and constructs a [`TightCornerSpec`].
+    ///
+    /// Checks finiteness, `corner_radius > 0`, `round_radius >= corner_radius`, unit normals,
+    /// walls perpendicular to the floor plane, and a strict concave turn angle `theta_0 in (0, pi)`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if any geometric precondition fails.
+    pub fn new(
+        axis_origin: Point3,
+        base_normal: Vec3,
+        wall_normals: [Vec3; 2],
+        corner_radius: f64,
+        round_radius: f64,
+    ) -> Result<Self> {
+        let [w0, w1] = wall_normals;
+        if !is_finite_point(axis_origin)
+            || !is_finite_point(base_normal)
+            || !is_finite_point(w0)
+            || !is_finite_point(w1)
+            || !corner_radius.is_finite()
+            || !round_radius.is_finite()
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner's numbers must be finite",
+            ));
+        }
+        if corner_radius <= EFF_ZERO || round_radius + EFF_ZERO < corner_radius {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner requires 0 < corner_radius <= round_radius",
+            ));
+        }
+        let nf = base_normal.unitize()?;
+        let n0 = w0.unitize()?;
+        let n1 = w1.unitize()?;
+        if n0.dot(nf).abs() > ORTHO_TOL || n1.dot(nf).abs() > ORTHO_TOL {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner's walls must be perpendicular to the floor plane",
+            ));
+        }
+        // Project wall normals strictly orthogonal to n_F and re-unitize so every derived
+        // point lies in the floor plane to machine precision.
+        let n0 = (n0 - nf * n0.dot(nf)).unitize()?;
+        let n1 = (n1 - nf * n1.dot(nf)).unitize()?;
+        let sum = n0 + n1;
+        let half_cos = 0.5 * sum.length();
+        if !(half_cos > MIN_HALF_TURN_COS && 1.0 - half_cos > MIN_TURN_DROP) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner requires a strict turn angle between 0 and pi",
+            ));
+        }
+        let round_radius = round_radius.max(corner_radius);
+        Ok(Self {
+            axis_origin,
+            base_normal: nf,
+            wall_normals: [n0, n1],
+            corner_radius,
+            round_radius,
+        })
+    }
+
+    /// Validates an already-normalized [`TightCornerSpec`] read from a record or definition
+    /// without altering its stored floating-point bits (so record round-trip is bit-exact).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if any vector is non-unit, non-orthogonal, or any scalar precondition fails.
+    pub fn from_stored(self) -> Result<Self> {
+        let [w0, w1] = self.wall_normals;
+        if !is_finite_point(self.axis_origin)
+            || !is_finite_point(self.base_normal)
+            || !is_finite_point(w0)
+            || !is_finite_point(w1)
+            || !self.corner_radius.is_finite()
+            || !self.round_radius.is_finite()
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner's numbers must be finite",
+            ));
+        }
+        if self.corner_radius <= EFF_ZERO || self.round_radius + EFF_ZERO < self.corner_radius {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner requires 0 < corner_radius <= round_radius",
+            ));
+        }
+        for v in [self.base_normal, w0, w1] {
+            if (v.length() - 1.0).abs() > ORTHO_TOL {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "a tight-corner corner's stored normals must be unit vectors",
+                ));
+            }
+        }
+        if w0.dot(self.base_normal).abs() > ORTHO_TOL || w1.dot(self.base_normal).abs() > ORTHO_TOL
+        {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner's walls must be perpendicular to the floor plane",
+            ));
+        }
+        let half_cos = 0.5 * (w0 + w1).length();
+        if !(half_cos > MIN_HALF_TURN_COS && 1.0 - half_cos > MIN_TURN_DROP) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a tight-corner corner requires a strict turn angle between 0 and pi",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Half-angle cosine `c_h = cos(theta_0 / 2) = ||n_1 + n_2|| / 2 in (0, 1)`.
+    #[must_use]
+    pub fn half_turn_cos(&self) -> f64 {
+        let [n0, n1] = self.wall_normals;
+        0.5 * (n0 + n1).length()
+    }
+
+    /// Unit bisector `b = (n_1 + n_2) / ||n_1 + n_2||`, pointing from the virtual sharp corner
+    /// into the pocket interior along the floor plane.
+    ///
+    /// # Errors
+    ///
+    /// Those of `Vec3::unitize` if the spec was constructed without [`Self::new`].
+    pub fn bisector(&self) -> Result<Vec3> {
+        let [n0, n1] = self.wall_normals;
+        (n0 + n1).unitize()
+    }
+
+    /// Virtual sharp corner `V_0 = O_r - (r / c_h) b` in the floor plane `F`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate.
+    pub fn sharp_corner(&self) -> Result<Point3> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let b = self.bisector()?;
+        Ok(self.axis_origin - b * (self.corner_radius / ch))
+    }
+
+    /// Exact floor apex `P = O_r + ((R - r) / c_h) b` in the floor plane `F`, at distance `R`
+    /// from both walls `W1` and `W2`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate.
+    pub fn base_apex(&self) -> Result<Point3> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let b = self.bisector()?;
+        Ok(self.axis_origin + b * ((self.round_radius - self.corner_radius) / ch))
+    }
+
+    /// Wall-floor tangent contact points `[V_1, V_2] = [O_r - r n_1, O_r - r n_2]` on `F`.
+    #[must_use]
+    pub fn wall_contacts(&self) -> [Point3; 2] {
+        let [n0, n1] = self.wall_normals;
+        [
+            self.axis_origin - n0 * self.corner_radius,
+            self.axis_origin - n1 * self.corner_radius,
+        ]
+    }
+
+    /// Top wall rail endpoints `[U_1, U_2] = [V_1 + R n_F, V_2 + R n_F]` on `Cr` at height `R`.
+    #[must_use]
+    pub fn wall_rail_ends(&self) -> [Point3; 2] {
+        let [v0, v1] = self.wall_contacts();
+        let up = self.base_normal * self.round_radius;
+        [v0 + up, v1 + up]
+    }
+
+    /// Orthogonal floor contact points `[Q_1, Q_2] = [V_1 + R n_1, V_2 + R n_2]` of the two
+    /// flanking `R`-cylinders at stations `V_1` and `V_2`.
+    #[must_use]
+    pub fn flanking_base_contacts(&self) -> [Point3; 2] {
+        let [v0, v1] = self.wall_contacts();
+        let [n0, n1] = self.wall_normals;
+        [v0 + n0 * self.round_radius, v1 + n1 * self.round_radius]
+    }
+
+    /// Unit tangent directions `[t_1, t_2]` along walls `W1` and `W2` in the floor plane,
+    /// pointing away from the virtual sharp corner `V_0` toward the interiors of the flanking
+    /// edges (`V_i - V_0`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::sharp_corner`] and `Vec3::unitize`.
+    pub fn flanking_wall_tangents(&self) -> Result<[Vec3; 2]> {
+        let v0 = self.sharp_corner()?;
+        let [c0, c1] = self.wall_contacts();
+        Ok([(c0 - v0).unitize()?, (c1 - v0).unitize()?])
+    }
+
+    /// Overhang distance `(R - r) tan(theta_0 / 2)` by which the floor apex `P` lies inside each
+    /// flanking straight edge past its tangent vertex `V_i`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate.
+    pub fn base_setback_from_tangent(&self) -> Result<f64> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let sh = (1.0 - ch * ch).max(0.0).sqrt();
+        Ok((self.round_radius - self.corner_radius) * (sh / ch))
+    }
+
+    /// Builds the canonical exact `3 x 3` rational biquadratic Bézier surface (`u` from `V_1` to
+    /// `V_2`, `v = 0` at top arc `U_1 -> U_2`, `v = 1` at degenerate floor pole `P`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::sharp_corner`], [`Self::base_apex`], and [`BSplineSurface::create_canonical`].
+    pub fn patch(&self) -> Result<BSplineSurface> {
+        self.patch_for_rails(false)
+    }
+
+    /// Builds the exact `3 x 3` rational biquadratic Bézier surface oriented for a fillet solver's
+    /// rail order: `u in [0, 1]` runs from `V_1` (`side 0`) to `V_2` (`side 1`); when
+    /// `base_is_rail0` is `false`, `v = 0` is the cylinder top arc and `v = 1` is the floor
+    /// apex pole `P`; when `base_is_rail0` is `true`, `v = 0` is `P` and `v = 1` is the top arc.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::sharp_corner`], [`Self::base_apex`], and [`BSplineSurface::create_canonical`].
+    pub fn patch_for_rails(&self, base_is_rail0: bool) -> Result<BSplineSurface> {
+        let v_sharp = self.sharp_corner()?;
+        let p_apex = self.base_apex()?;
+        self.patch_from_points(base_is_rail0, v_sharp, p_apex)
+    }
+
+    /// Builds the exact `3 x 3` rational biquadratic Bézier surface from explicit virtual sharp
+    /// corner `v_sharp` (`F ∩ W1 ∩ W2`) and floor apex `p_apex` (`F ∩ (W1 + R n1) ∩ (W2 + R n2)`),
+    /// derived directly from the actual support faces.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineSurface::create_canonical`].
+    pub fn patch_from_points(
+        &self,
+        base_is_rail0: bool,
+        v_sharp: Point3,
+        p_apex: Point3,
+    ) -> Result<BSplineSurface> {
+        let ch = self.half_turn_cos();
+        let [v0, v1] = self.wall_contacts();
+        let up = self.base_normal * self.round_radius;
+
+        let base_row = [v0, v_sharp, v1];
+        let top_row = [v0 + up, v_sharp + up, v1 + up];
+        let pole_row = [p_apex, p_apex, p_apex];
+        let wu = [1.0, ch, 1.0];
+        let wv = [1.0, FRAC_1_SQRT_2, 1.0];
+
+        // Control points in u-major order: index = i * 3 + j.
+        let mut points = [Point3::default(); 9];
+        let mut weights = [0.0_f64; 9];
+        let mut idx = 0_usize;
+        for (((&top_p, &base_p), &pole_p), &w_u) in
+            top_row.iter().zip(&base_row).zip(&pole_row).zip(&wu)
+        {
+            let cols = if base_is_rail0 {
+                [pole_p, base_p, top_p]
+            } else {
+                [top_p, base_p, pole_p]
+            };
+            for (&pt, &w_v) in cols.iter().zip(&wv) {
+                if let (Some(p_slot), Some(w_slot)) = (points.get_mut(idx), weights.get_mut(idx)) {
+                    *p_slot = pt;
+                    *w_slot = w_u * w_v;
+                }
+                idx += 1;
+            }
+        }
+        let knots = [0.0, 1.0];
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+    }
+
+    /// Exact 3D rational quadratic elliptical seam curve along `side` (`0` = `V_1`, `1` = `V_2`)
+    /// over `[0, 1]`.
+    ///
+    /// When `from_wall_to_floor` is `true`, the curve runs from `U_i` (`s = 0`) through control
+    /// point `V_i` to `P` (`s = 1`); otherwise from `P` (`s = 0`) through `V_i` to `U_i` (`s = 1`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `side > 1`; those of [`Self::base_apex`] and curve creation.
+    pub fn seam_curve(&self, side: usize, from_wall_to_floor: bool) -> Result<BSplineCurve> {
+        let [v0, v1] = self.wall_contacts();
+        let [u0, u1] = self.wall_rail_ends();
+        let (v_pt, u_pt) = match side {
+            0 => (v0, u0),
+            1 => (v1, u1),
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner seam side must be 0 or 1",
+                ))
+            }
+        };
+        let p_apex = self.base_apex()?;
+        let pts = if from_wall_to_floor {
+            [u_pt, v_pt, p_apex]
+        } else {
+            [p_apex, v_pt, u_pt]
+        };
+        let weights = [1.0, FRAC_1_SQRT_2, 1.0];
+        rational_span(
+            3,
+            2,
+            &pts,
+            &weights,
+            BSplineCurveForm::EllipticArc,
+            [0.0, 1.0],
+        )
+    }
+
+    /// Exact 2D UV trim curve of the seam along `side` (`0` -> `u = 0`, `1` -> `u = 1`) on
+    /// [`Self::patch_for_rails`], parameterized on `[0, 1]` to match [`Self::seam_curve`]
+    /// pointwise identically (`S(uv(s)) == C(s)` for all `s in [0, 1]`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `side > 1`; those of line segment creation.
+    pub fn patch_seam_uv_curve(
+        &self,
+        side: usize,
+        base_is_rail0: bool,
+        from_wall_to_floor: bool,
+    ) -> Result<BSplineCurve> {
+        let u = match side {
+            0 => 0.0,
+            1 => 1.0,
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "tight-corner seam side must be 0 or 1",
+                ))
+            }
+        };
+        let (v_wall, v_floor) = if base_is_rail0 {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        };
+        let (v0, v1) = if from_wall_to_floor {
+            (v_wall, v_floor)
+        } else {
+            (v_floor, v_wall)
+        };
+        BSplineCurve::create_line_segment(2, Point3::new(u, v0, 0.0), Point3::new(u, v1, 0.0))
+    }
+
+    /// Exact 2D rational cubic UV trim curve of `seam_3d` on a flanking cylindrical round
+    /// `cylinder_surface`, parameterized on `seam_3d.natural_interval()` (`[0, 1]`).
+    ///
+    /// Because `seam_3d` is a planar rational quadratic ellipse `[1, 1/sqrt(2), 1]` lying on a
+    /// circular cylinder whose rational parameterization is linear along the ruling and Möbius
+    /// across the circular arc, its exact UV lift is a rational cubic with denominator
+    /// `W(s) (g s + 1)`. Returns `Ok(None)` if `cylinder_surface` does not admit this exact lift
+    /// within `1e-12 * size`.
+    ///
+    /// # Errors
+    ///
+    /// Those of surface evaluation, curve drop, foot solving, and curve creation.
+    pub fn cylinder_seam_uv_curve(
+        k: &Kernel,
+        cylinder_surface: &Surface,
+        seam_3d: &Curve,
+        tol: f64,
+    ) -> Result<Option<BSplineCurve>> {
+        let curve_ivl = seam_3d.natural_interval();
+        let domain = cylinder_surface.natural_uv_domain_with_nurb(k)?;
+        let dropped = cylinder_surface
+            .drop_curve::<NoObject>(k, &domain, seam_3d, &curve_ivl, tol, false, None, true)?;
+        let ([drop], false) = (dropped.uv_curves.as_slice(), dropped.max_drop_to_surf > tol) else {
+            return Ok(None);
+        };
+        let at_s = [0.0, 0.5, 1.0, 0.25, 0.75, 0.125, 0.875];
+        let mut uv_at = [Point2::default(); 7];
+        let mut on = [Point3::default(); 7];
+        let mut max_coord = 0.0_f64;
+        for (kk, &s_at) in at_s.iter().enumerate() {
+            let guess = drop.evaluate_point(k, drop.natural_interval().evaluate(s_at))?;
+            let p = seam_3d.evaluate_point(k, curve_ivl.evaluate(s_at))?;
+            max_coord = max_coord.max(p.max_dimension());
+            let Some(found) =
+                foot_on_surface(k, cylinder_surface, p, Point2::new(guess.x, guess.y))?
+            else {
+                return Ok(None);
+            };
+            if let (Some(uv_slot), Some(on_slot)) = (uv_at.get_mut(kk), on.get_mut(kk)) {
+                *uv_slot = found;
+                *on_slot = p;
+            }
+        }
+        let ws = [1.0, FRAC_1_SQRT_2, 1.0];
+        let size = 1.0 + max_coord;
+        let coord = |kk: usize, dir: usize| -> f64 {
+            uv_at
+                .get(kk)
+                .map_or(0.0, |p| if dir == 0 { p.x } else { p.y })
+        };
+        for across in 0..2_usize {
+            let p0 = coord(0, across);
+            let ph = coord(1, across);
+            let p1 = coord(2, across);
+            if (ph - p1).abs() <= EFF_ZERO {
+                continue;
+            }
+            let gg = (p1 + p0 - 2.0 * ph) / (ph - p1);
+            let l1 = 1.0 + gg;
+            if l1 <= 0.0 {
+                continue;
+            }
+            let l = [1.0, l1];
+            let num = [p0, p1 * l1];
+            let along = 1 - across;
+            let u0 = coord(0, along);
+            let uh = coord(1, along);
+            let u1 = coord(2, along);
+            let [w0, w1, w2] = ws;
+            let wh = 0.25 * (w0 + 2.0 * w1 + w2);
+            let n = [u0 * w0, 0.5 * (4.0 * uh * wh - u0 * w0 - u1 * w2), u1 * w2];
+            let den = bernstein_product_21(ws, l);
+            let along_c = bernstein_product_21(n, l);
+            let across_c = bernstein_product_21(ws, num);
+            let mut uv_points = Vec::new();
+            let mut positive_den = true;
+            for ((&dj, &aj), &cj) in den.iter().zip(&along_c).zip(&across_c) {
+                if dj <= EFF_ZERO {
+                    positive_den = false;
+                    break;
+                }
+                let da = aj / dj;
+                let dc = cj / dj;
+                uv_points.push(if across == 1 {
+                    Point3::new(da, dc, 0.0)
+                } else {
+                    Point3::new(dc, da, 0.0)
+                });
+            }
+            if !positive_den {
+                continue;
+            }
+            let try_uv = rational_span(
+                2,
+                3,
+                &uv_points,
+                &den,
+                BSplineCurveForm::Unspecified,
+                [curve_ivl.min(), curve_ivl.max()],
+            )?;
+            let mut holds = true;
+            for (&s_at, &want) in at_s.iter().zip(&on) {
+                let w_pt = try_uv.evaluate_point(try_uv.natural_interval().evaluate(s_at))?;
+                let on_round = cylinder_surface.evaluate_point(k, Point2::new(w_pt.x, w_pt.y))?;
+                if on_round.distance(want) > UV_LIFT_REL_TOL * size {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                return Ok(Some(try_uv));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Builds [`FilletGeomParts`] for the tight-corner patch derived directly from its four
+    /// actual support surfaces (`base`, `cylinder`, `walls`), attaching its certified
+    /// [`crate::surface::procedural_blend::corner::CornerDefinition`] (`TightCorner`, bound `0`).
+    ///
+    /// # Errors
+    ///
+    /// Those of support derivation, patch creation, corner definition attachment, and iso-curve
+    /// extraction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_fillet_geom_parts(
+        &self,
+        k: &Kernel,
+        base: &Surface,
+        cylinder: &Surface,
+        walls: [&Surface; 2],
+        base_is_rail0: bool,
+        tol: f64,
+    ) -> Result<FilletGeomParts> {
+        use crate::surface::procedural_blend::corner::CornerDefinition;
+        let (derived, v_sharp, p_apex) = Self::derive_from_supports(
+            k,
+            base,
+            cylinder,
+            walls,
+            self.round_radius,
+            self.base_normal,
+            self.wall_normals,
+            tol,
+        )?;
+        let net = derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?;
+        let mut surface = Surface::from(net);
+        let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
+        surface.set_corner_definition(definition);
+
+        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let rail_crv0 = surface
+            .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.min.y, 0.0, None, false)?
+            .curve;
+        let crv_ivl0 = rail_crv0.natural_interval();
+        let rail_crv1 = surface
+            .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.max.y, 0.0, None, false)?
+            .curve;
+        let crv_ivl1 = rail_crv1.natural_interval();
+
+        Ok(FilletGeomParts {
+            surface,
+            rails: [rail_crv0, rail_crv1],
+            rail_intervals: [Some(crv_ivl0), Some(crv_ivl1)],
+            center_line: None,
+        })
+    }
+
+    /// Exact closed-form solid volume directly under this corner patch (bounded laterally by the
+    /// vertical planes through `(P, V_1)` and `(P, V_2)` and the cylinder `Cr`):
+    /// `(1 / 3) R (r (R - r) tan(theta_0 / 2) + (1 / 2) r^2 theta_0)`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate.
+    pub fn patch_volume_delta(&self) -> Result<f64> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let sh = (1.0 - ch * ch).max(0.0).sqrt();
+        let theta_0 = 2.0 * det::acos(ch.clamp(-1.0, 1.0));
+        let r = self.corner_radius;
+        let big_r = self.round_radius;
+        let base_area = r * (big_r - r) * (sh / ch) + 0.5 * r * r * theta_0;
+        Ok(big_r * base_area / 3.0)
+    }
+
+    /// Exact closed-form total solid volume added in the virtual sharp-corner kite `V_0 Q_1 P Q_2`
+    /// (the corner patch plus the two slanted ends of the flanking `R`-cylinders past `Q_1`, `Q_2`):
+    /// `(1 / 3) R ((R^2 - r^2) tan(theta_0 / 2) + (1 / 2) r^2 theta_0)`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if `half_turn_cos` is degenerate.
+    pub fn corner_volume_delta(&self) -> Result<f64> {
+        let ch = self.half_turn_cos();
+        if ch <= MIN_HALF_TURN_COS {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "degenerate half-turn cosine",
+            ));
+        }
+        let sh = (1.0 - ch * ch).max(0.0).sqrt();
+        let theta_0 = 2.0 * det::acos(ch.clamp(-1.0, 1.0));
+        let r = self.corner_radius;
+        let big_r = self.round_radius;
+        Ok(big_r * ((big_r * big_r - r * r) * (sh / ch) + 0.5 * r * r * theta_0) / 3.0)
+    }
+}

@@ -203,38 +203,6 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
 /// processing status of a solver and of fillet geometries, vertices and edges.
 pub use crate::blend::fillet_geom::p1::FilStatus;
 
-/// The kind of a fillet solver (`SmFilletSolverType`, `SmFilletSolver.h`; the
-/// `GetSolverType` overrides belong to the derived solvers' units); discriminants are
-/// the upstream values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FilletSolverType {
-    /// `SM_FS_UNKNOWN`.
-    Unknown = 0,
-    /// `SM_FS_SURF_SURF`.
-    SurfSurf = 1,
-    /// `SM_FS_CONST_RADIUS`.
-    ConstRadius = 2,
-    /// `SM_FS_VARIABLE_RADIUS`.
-    VariableRadius = 3,
-    /// `SM_FS_CONST_DIST`.
-    ConstDist = 4,
-    /// `SM_FS_CURVE_BASED`.
-    CurveBased = 5,
-    /// `SM_FS_CONST_RADIUS_ASSISTED`.
-    ConstRadiusAssisted = 6,
-}
-
-impl FilletSolverType {
-    /// Whether the solver's ball changes its radius along the round (a radius law, or a
-    /// constant chord between faces whose angle changes), so a circular section is the
-    /// circle along which the balls' envelope touches the ball rather than its great
-    /// circle (the fork's `SmGnSectionFSG::CircleSurface`, WR-685, f2ec002).
-    #[must_use]
-    pub const fn ball_radius_varies(self) -> bool {
-        matches!(self, Self::VariableRadius | Self::ConstDist)
-    }
-}
-
 /// `SmFilletSurfaceGeneratorType`; discriminants are the upstream values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilletSurfaceGeneratorType {
@@ -3905,6 +3873,7 @@ pub fn trim_rail(k: &Kernel, b: &mut Brep, rail: EdgeId, trim_interval: &Extent1
 
 #[path = "p1/rails.rs"]
 pub(crate) mod rails;
+pub use crate::blend::ids::FilletSolverType;
 pub use rails::{
     compute_support_edge, split_rail, split_rail_along, RailOwnership, RetainedRailOwnership,
 };

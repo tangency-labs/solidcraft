@@ -193,10 +193,6 @@ const OP_BASE: &str = "blend::fillet_standard_solver::p1::CurveBasedFs::evaluate
 const OP_CIRC: &str =
     "blend::fillet_standard_solver::p1::CircularCrossSectionFsg::create_surface_from_curves";
 const OP_VR: &str = "blend::fillet_standard_solver::p1::VariableRadiusFs";
-/// Why an evaluation asked for one derivative has it: it returns the point and the
-/// derivative.
-const ONE_DERIVATIVE: &str =
-    "an evaluation asked for one derivative returns the point and the derivative";
 /// Why a surface evaluation asked for first partials has them.
 pub(super) const FIRST_PARTIALS: &str =
     "a surface evaluation asked for first partials returns them";
@@ -277,6 +273,8 @@ fn singularity_status(
 /// How a fillet surface is trimmed (`SmBoundaryTrimmingType`): the enum co-ported by
 /// `blend.fillet_geom_p1` (PR #147), re-exported here.
 pub use crate::blend::fillet_geom::p1::BoundaryTrimmingType;
+use crate::blend::fillet_law::ONE_DERIVATIVE;
+pub use crate::blend::fillet_law::{FilletLaw, FilletLawKind};
 
 // ---- the SmFilletSolver base --------------------------------------------------------------
 
@@ -1990,166 +1988,6 @@ impl CurveBasedFs {
 }
 
 // ---- co-ported fillet laws ----------------------------------------------------------------
-
-/// The kind of a fillet law (CO-PORTED from unit `blend.fillet_executive_p1`): the
-/// data of `SmFilletLaw` and its subclasses the variable-radius solver reads.
-#[derive(Debug, Clone)]
-pub enum FilletLawKind {
-    /// `SmFilletLaw` itself.
-    Base,
-    /// `SmLinearFilletLaw`: the radius runs linearly from `start_radius` to
-    /// `end_radius` (`m_dStartValue`, `m_dEndValue`).
-    Linear {
-        /// `GetStartRadius`.
-        start_radius: f64,
-        /// `GetEndRadius`.
-        end_radius: f64,
-    },
-    /// `SmBSplineFilletLaw`: the radius is the x coordinate of `law_curve`
-    /// (`m_pLawCurve`).
-    BSpline {
-        /// `GetLawCurve`.
-        law_curve: BSplineCurve,
-        /// `m_pExtendedLaw` (`GetExtendedCurve`): the extension of `law_curve` the
-        /// evaluation creates once a parameter leaves the curve's domain
-        /// (`blend::fillet_executive::p1`).
-        extended_law: Option<BSplineCurve>,
-    },
-}
-
-/// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
-/// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
-/// unit): the radius along the filleted edge and the extended edge curve it keeps.
-#[derive(Debug, Clone)]
-pub struct FilletLaw {
-    /// The law's class and its data.
-    pub kind: FilletLawKind,
-    /// `m_vEdgeMap`: the subset of the radius function that maps to the edge
-    /// (`[0, 1]` by default).
-    pub edge_map: Extent1d,
-    /// `m_dEdgeArcLength` (`SetEdgeArcLength`).
-    pub edge_arc_length: f64,
-    /// `m_pExtended`: the extended edge curve.
-    pub extended: Option<BSplineCurve>,
-}
-
-impl FilletLaw {
-    /// A law of `kind` with the default edge map `[0, 1]`, no arc length and no
-    /// extended edge curve (`SmFilletLaw::SmFilletLaw`).
-    #[must_use]
-    pub const fn new(kind: FilletLawKind) -> Self {
-        Self {
-            kind,
-            edge_map: Extent1d::from_raw(0.0, 1.0),
-            edge_arc_length: 0.0,
-            extended: None,
-        }
-    }
-
-    /// `IsLinearLaw`: a linear law, or a B-spline law of degree 1.
-    ///
-    /// # Errors
-    ///
-    /// Those of the law curve's `GetDegree`.
-    pub fn is_linear_law(&self) -> Result<bool> {
-        Ok(match &self.kind {
-            FilletLawKind::Base => false,
-            FilletLawKind::Linear { .. } => true,
-            FilletLawKind::BSpline { law_curve, .. } => law_curve.degree()? == 1,
-        })
-    }
-
-    /// `GetExtendedEdgeCurve`.
-    #[must_use]
-    pub const fn extended_edge_curve(&self) -> Option<&BSplineCurve> {
-        self.extended.as_ref()
-    }
-
-    /// `SetExtendedEdgeCurve`.
-    pub fn set_extended_edge_curve(&mut self, curve: Option<BSplineCurve>) {
-        self.extended = curve;
-    }
-
-    /// `GetCornerParameters` (the fork's 6eecf04, not upstream): the parameters inside the
-    /// fillet edge's interval `curve_interval` where the radius has a corner, ascending.
-    /// For a B-spline law (`SmBSplineFilletLaw`), an interior knot of the law curve inside
-    /// the edge map where its slope from the left and from the right differ, taken to the
-    /// edge by the inverse of the map `Evaluate` applies (running from the interval's end
-    /// when `reverse`); none for the other laws (the base's default). The fillet's centre
-    /// curve and rails turn at such a parameter.
-    ///
-    /// The slope is the law curve's `x'` alone, as the fork's: the radius is the law
-    /// curve's x at the curve parameter the edge map gives (`Evaluate`), its `y` not read,
-    /// so a jump in `x'` is a corner of the radius the fillet is built with, and nothing
-    /// else is.
-    ///
-    /// Deviation from the fork: an edge interval or edge map that is not finite or has no
-    /// length is refused, where the fork returns no corners.
-    ///
-    /// # Errors
-    ///
-    /// [`SolidError::InvalidInput`] for an edge interval or edge map that is not finite or
-    /// has no length; those of the law curve's `GetKnots` and `Evaluate`.
-    pub fn corner_parameters(&self, curve_interval: &Extent1d, reverse: bool) -> Result<Vec<f64>> {
-        for (ivl, what) in [
-            (
-                curve_interval,
-                "a law's corners need a finite edge interval with length",
-            ),
-            (
-                &self.edge_map,
-                "a law's corners need a finite edge map with length",
-            ),
-        ] {
-            if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.length() > 0.0) {
-                return Err(SolidError::invalid_input(OP_CORNERS, what));
-            }
-        }
-        let FilletLawKind::BSpline { law_curve, .. } = &self.kind else {
-            return Ok(Vec::new());
-        };
-        let map_length = self.edge_map.length();
-        let (knots, _) = law_curve.knots(None)?;
-        let ivl = law_curve.natural_interval();
-        let mut corners = Vec::new();
-        let mut previous: Option<f64> = None;
-        for &law_t in &knots {
-            let repeated = previous == Some(law_t);
-            previous = Some(law_t);
-            if repeated
-                || law_t <= ivl.min()
-                || law_t >= ivl.max()
-                || law_t <= self.edge_map.min()
-                || law_t >= self.edge_map.max()
-            {
-                continue;
-            }
-            // slopes in the lower and the upper interval at the knot
-            let left = law_curve.evaluate(law_t, 1, false, false)?;
-            let right = law_curve.evaluate(law_t, 1, true, false)?;
-            let (Some(left), Some(right)) = (left.get(1), right.get(1)) else {
-                return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
-            };
-            let (d_left, d_right) = (left.x, right.x);
-            if (d_left - d_right).abs() <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) {
-                continue;
-            }
-            // the edge parameter of the knot (the inverse of the map in Evaluate)
-            let t = (law_t - self.edge_map.min()) / map_length;
-            corners.push(if reverse {
-                curve_interval.max() - t * curve_interval.length()
-            } else {
-                curve_interval.min() + t * curve_interval.length()
-            });
-        }
-        if reverse {
-            corners.reverse();
-        }
-        Ok(corners)
-    }
-}
-
-const OP_CORNERS: &str = "blend::fillet_standard_solver::p1::FilletLaw::corner_parameters";
 
 // ---- SmVariableRadiusFS -------------------------------------------------------------------
 

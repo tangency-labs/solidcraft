@@ -51,8 +51,7 @@ use super::{
     SM_ERR_INVALID_INPUT, SM_ERR_NOT_CONVERGING, SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_NULL_POINTER,
     SM_ERR_OUTSIDE_OF_DOMAIN,
 };
-use crate::blend::fillet_executive::NoRoomReason;
-use crate::blend::fillet_geom::p1::FilStatus;
+use crate::blend::ids::FilStatus;
 
 mod band;
 mod cliff;
@@ -66,6 +65,7 @@ mod law_corner;
 mod no_room;
 mod overflow;
 mod rational;
+mod refusal;
 mod removal;
 mod rib;
 mod section;
@@ -89,12 +89,13 @@ pub use ease::EaseStop;
 pub use input::BlendInput;
 pub use keep::KeepStop;
 pub use law_corner::LawCornerSearch;
-pub use no_room::no_room_class;
+pub use no_room::{no_room_class, FitKind, FitSize, NoRoomReason};
 pub use overflow::OverflowDrop;
 pub use overflow::OverflowInput;
 pub use rational::NodalArc;
 pub use rational::SectionShape;
 pub use rational::WeightStep;
+pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 pub use removal::removal_class;
 pub use removal::RemovalInput;
 pub use removal::RemovalRefusal;
@@ -231,7 +232,7 @@ pub enum BlendFailure {
     /// wedge (each must be more than the other's cosine of it), any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
     /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
-    /// is [`crate::blend::blend_refusal::BlendRefusal::ChamferAngleTooLarge`] instead. A
+    /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
     ChamferSizeInvalid,
@@ -580,9 +581,9 @@ pub enum BlendFailure {
     /// Neither end vertex of a fillet-by-fillet edge was placed: their calculations returned
     /// leaving the statuses `start` and `end`. The class is theirs
     /// ([`unplaced_ends_class`]): a rail that meets no side edge use
-    /// ([`crate::blend::fillet_geom::p1::FilStatus::NoIntRailEu`]) is an empty search, a
+    /// ([`crate::blend::ids::FilStatus::NoIntRailEu`]) is an empty search, a
     /// solver that did not converge
-    /// ([`crate::blend::fillet_geom::p1::FilStatus::SolverNotConverge`]) is not converged,
+    /// ([`crate::blend::ids::FilStatus::SolverNotConverge`]) is not converged,
     /// and any other status is a defect. Status `SM_ERR`.
     FilletXFilletEndsUnplaced {
         /// The start vertex's status.
@@ -946,7 +947,7 @@ pub enum BlendFailure {
         /// The edge's index in the edges given.
         index: usize,
         /// The radius type given.
-        kind: crate::blend::fillet_solver::p1::FilletSolverType,
+        kind: crate::blend::ids::FilletSolverType,
     },
     /// The local solve of the crossing of two solvers' rails on the face `face` stopped
     /// without finding it. The solve reports neither its residual nor its iterations, so the
@@ -1244,7 +1245,7 @@ pub enum BlendFailure {
     /// ([`ErrorKind::Unsupported`]); status `SM_ERR`.
     SqueezeEndNotRailEdgeuse {
         /// The type of the vertex the squeeze would delete.
-        vertex_type: crate::blend::fillet_geom::p1::FilletVertexType,
+        vertex_type: crate::blend::ids::FilletVertexType,
     },
     /// A surface/surface intersection asked for the curve that leaves its start along the
     /// heading it was given (`SrfSrfOptions::closed_by_start_direction`) found curves
@@ -2907,7 +2908,8 @@ impl crate::SolidError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::fillet_exact::BlendSpine;
+    use crate::blend::fillet_exact::class::BlendSpine;
+    use crate::blend::fillet_executive::session::OfFilletObject;
     use crate::SolidError;
 
     /// The phrase causes that took their class from their status have it whatever status
@@ -3058,7 +3060,7 @@ mod tests {
 
     #[test]
     fn the_class_is_derived_from_the_cause() {
-        use crate::blend::fillet_executive::NoRoomReason as R;
+        use crate::error::blend::NoRoomReason as R;
         let cases = [
             (
                 BlendFailure::NoRoom(R::BallDoesNotFit),
@@ -3649,7 +3651,7 @@ mod tests {
     /// defect, with the status of the site it replaces and the entity it names.
     #[test]
     fn a_corner_input_invalid_is_invalid_input_with_its_sites_status() {
-        use crate::blend::fillet_corner::p3::FilletCornerKind;
+        use crate::blend::ids::FilletCornerKind;
         use CornerInput as I;
         let inputs = [
             (
@@ -3787,7 +3789,7 @@ mod tests {
 
     #[test]
     fn typed_causes_are_worded_from_their_numbers() {
-        use crate::blend::fillet_executive::NoRoomReason as R;
+        use crate::error::blend::NoRoomReason as R;
         let station = SolidError::blend(
             "blend::op",
             BlendFailure::StationDidNotConverge {
@@ -3884,7 +3886,7 @@ mod tests {
     /// a defect or a refusal.
     #[test]
     fn the_fillet_geometry_p2_solver_causes_are_the_callers_input() {
-        let fillet_geom = crate::blend::fillet_geom::p1::FilletGeomId(2);
+        let fillet_geom = crate::blend::ids::FilletGeomId(2);
         let cases = [
             (
                 SolverFailure::EdgeUseWithoutFace,
@@ -4441,7 +4443,7 @@ mod tests {
         );
         assert_named_cause(
             BlendFailure::SqueezeEndNotRailEdgeuse {
-                vertex_type: crate::blend::fillet_geom::p1::FilletVertexType::Mate,
+                vertex_type: crate::blend::ids::FilletVertexType::Mate,
             },
             ErrorKind::Unsupported,
             SM_ERR,
@@ -4720,7 +4722,7 @@ mod tests {
 
     #[test]
     fn the_stage_error_is_the_source_and_the_classes_follow_the_cause_chain() {
-        use crate::blend::fillet_executive::NoRoomReason as R;
+        use crate::error::blend::NoRoomReason as R;
         use std::error::Error as _;
         let refusal = SolidError::blend("blend::stage", BlendFailure::NoRoom(R::BandsOverlap));
         let collapsed = Failure::new("blend::op", BlendFailure::Failed("the stage failed"))
@@ -4915,7 +4917,7 @@ mod tests {
             (
                 BlendFailure::RadiusTypeNotForEdges {
                     index: 0,
-                    kind: crate::blend::fillet_solver::p1::FilletSolverType::SurfSurf,
+                    kind: crate::blend::ids::FilletSolverType::SurfSurf,
                 },
                 ErrorKind::InvalidInput,
                 SM_ERR_INVALID_INPUT,
