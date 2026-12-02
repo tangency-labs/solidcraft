@@ -568,8 +568,8 @@ fn cone_draft(
     }))
 }
 
-/// Maps a net edit that fails on its input (`SolidError::is_operation_failure`) to the
-/// refusal [`DraftRefusal::ConeCloses`]; any other error is passed on.
+/// Maps a net edit that fails with an operation failure (`SolidError::is_operation_failure`)
+/// to the refusal [`DraftRefusal::ConeCloses`]; any other error is passed on.
 fn cone_edit<T>(r: Result<T>) -> Result<std::result::Result<T, DraftRefusal>> {
     match r {
         Ok(v) => Ok(Ok(v)),

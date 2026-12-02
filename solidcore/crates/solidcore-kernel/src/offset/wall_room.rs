@@ -74,7 +74,7 @@ impl FaceSet {
     }
 
     /// `add`: `false` when the face's box or shape cannot be made (an operation failure,
-    /// `SolidError::is_operation_failure`).
+    /// `SolidError::is_operation_failure`); any other error is passed on.
     fn add(&mut self, k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
         let bx = match face_bounding_box(k, b, f, false) {
             Ok(bx) => bx,
@@ -93,8 +93,8 @@ impl FaceSet {
     }
 
     /// `nearest`: the distance from `p` to the nearest face, with the nearest point; infinite
-    /// when none answers (a face whose solve fails on its input is skipped). A face whose box is
-    /// farther than the nearest face so far is skipped.
+    /// when none answers (a face whose solve ends in an operation failure is skipped). A face
+    /// whose box is farther than the nearest face so far is skipped.
     fn nearest(
         &self,
         k: &Kernel,
@@ -172,7 +172,7 @@ pub enum WallRoom {
 /// is then certified ([`face_distance_lower_bound`]): its clearance from the offset faces,
 /// each ball of its path proved free of the boundary farther than the step to the next, and
 /// the first ball's gap at its sample. A witness that does not certify is passed over.
-/// Samples and faces whose evaluations or solves fail on their input
+/// Samples and faces whose evaluations or solves end in an operation failure
 /// (`SolidError::is_operation_failure`) are skipped; the face classifications may make UV
 /// trims on `b`.
 ///

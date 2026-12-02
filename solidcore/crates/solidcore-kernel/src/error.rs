@@ -1899,13 +1899,15 @@ impl SolidError {
         }
     }
 
-    /// True for a failure the operation reports on its input: a typed failure
-    /// ([`SolidError::Failed`]), a status not typed yet ([`SolidError::Upstream`]) or a
-    /// refused blend ([`SolidError::FilletRefused`], [`SolidError::BlendRefused`],
-    /// [`SolidError::RoundRefused`]). The other variants check an argument or an id, stop
-    /// the call, or are also used for solidcore's own checks, so a caller that skips an
-    /// entity a call fails on passes them on. Written on the variants, not on the status:
-    /// these are exactly the variants [`SolidError::sm_status`] answers for.
+    /// True for the five variants that carry a status today: a typed failure
+    /// ([`SolidError::Failed`]), a status not typed yet ([`SolidError::Upstream`]) and the
+    /// refused blends ([`SolidError::FilletRefused`], [`SolidError::BlendRefused`],
+    /// [`SolidError::RoundRefused`]), named without reading the status, so it answers as
+    /// `sm_status().is_some()` for every error. A [`SolidError::Failed`] counts whatever its
+    /// cause chain holds, so unlike [`SolidError::is_status_answer`] it is true over a port
+    /// failure or a cancellation. Callers that skip an entity when a call fails use it to
+    /// pass every other variant on; redefining it on the cause would change what they skip,
+    /// a behaviour step of its own (RFC 0024 §11 step 7).
     #[must_use]
     pub const fn is_operation_failure(&self) -> bool {
         match self {
@@ -3672,7 +3674,7 @@ mod tests {
     }
 
     /// `is_operation_failure` names the variants without reading a status, and answers as
-    /// `sm_status().is_some()` did for one error of every variant (RFC 0024 step 2d).
+    /// `sm_status().is_some()` does for one error of every variant (RFC 0024 step 2d).
     #[test]
     fn an_operation_failure_is_one_of_the_variants_that_carried_a_status() {
         use crate::blend::blend_refusal::BlendRefusal;

@@ -3355,7 +3355,8 @@ mod tests {
     }
 
     /// The offset routines decide on what an error is, never on its status number: their
-    /// library code calls neither `sm_status` nor `upstream_status` (RFC 0024 step 2d).
+    /// library code calls none of `sm_status`, `upstream_status` and `is_status_answer`
+    /// (RFC 0024 step 2d).
     #[test]
     fn the_offset_routines_read_no_status() {
         use super::super::bare_scan::{is_ident, library_code, library_files};
@@ -3363,7 +3364,7 @@ mod tests {
         for (rel, text) in library_files("offset", 20) {
             let code = library_code(&text);
             for (i, line) in code.lines().enumerate() {
-                for name in ["sm_status", "upstream_status"] {
+                for name in ["sm_status", "upstream_status", "is_status_answer"] {
                     let read = line.match_indices(name).any(|(at, _)| {
                         let before = line.as_bytes().get(at.wrapping_sub(1)).copied();
                         let after = line.as_bytes().get(at + name.len()).copied();
