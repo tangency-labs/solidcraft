@@ -25,7 +25,6 @@
 
 pub mod cutting;
 pub mod enclosing;
-pub mod local_operation;
 pub mod mirror;
 pub mod outer_shells;
 pub mod p1;

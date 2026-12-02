@@ -188,6 +188,23 @@ fn wedge_relief(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Option
     Ok(Ok(Wedge { centre }))
 }
 
+/// The centre of the relief circle of the inside corner whose walls leave it in unit directions
+/// `a` and `b` (the void the wedge between them), walls `la` and `lb` long, along an edge in unit
+/// direction `axis`, as an offset from the corner point: what [`edge_relief`] places its cylinder
+/// on, for a caller that builds its own corners (only a T-bone reads the lengths and the axis, to
+/// choose its side; of two equally long walls `Longer` takes the one from which the void turns
+/// counter-clockwise about `axis` turned to point up, see [`Side::Longer`]).
+///
+/// At a square corner: [`Style::Normal`] gives `r (a + b) / √2`, a T-bone `r` along the wall it
+/// bites.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for options out of range, a direction or length that is not
+/// finite, or walls in line.
+pub fn corner_centre(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Options) -> Result<std::result::Result<Vec3, Skip>> {
+    Ok(wedge_relief(a, b, axis, la, lb, options)?.map(|w| w.centre))
+}
+
 /// `axis` turned so that its component of largest size (the first of equal ones) is positive.
 fn up(axis: Vec3) -> Vec3 {
     let c = [axis.x, axis.y, axis.z];
@@ -213,16 +230,41 @@ fn up(axis: Vec3) -> Vec3 {
 /// at 90°, a minimal circle whose gap is within rounding of the largest that reaches), and a
 /// cylinder tangent to a face is no cut to send to the boolean.
 fn bites(centre: Vec3, d: Vec3, r: f64) -> bool {
-    // |s d - c|² = r²: s² - 2 s (c·d) + |c|² - r² = 0.
+    wall_chord(centre, d, r).is_some_and(|(near, far)| far - near > (8.0 * r * EFF_ZERO).sqrt())
+}
+
+/// The stretch of the wall that leaves a corner along unit `d` lying inside the circle of radius
+/// `r` about `centre` (relative to the corner): `(near, far)`, distances from the corner along
+/// `d`, `near` clamped to the corner (0) and `0 <= near <= far`. `None` when the circle misses
+/// the wall's ray (its line, or the part of it behind the corner) or a number is not finite. A
+/// circle that only touches the wall gives a stretch of length 0 (or within rounding of it).
+///
+/// For a circle through the corner on the bisector of a 90° corner this is `(0, r√2)` on each
+/// wall; for a T-bone's at 90°, `(0, 2r)` on the wall it bites and `(0, 0)` on the other.
+#[must_use]
+pub fn wall_chord(centre: Vec3, d: Vec3, r: f64) -> Option<(f64, f64)> {
+    // |s d - c|² = r²: s = h ± √(r² − p²), h = c·d the foot of the centre on the line and p
+    // the centre's distance from it. (r − p)(r + p) from p, not h² − (|c|² − r²): a centre far
+    // from the corner would lose the chord to cancellation.
     let h = centre.dot(d);
-    let disc = h * h - (centre.length_squared() - r * r);
-    if disc < 0.0 {
-        return false;
+    let p = (centre - d * h).length();
+    if !(h.is_finite() && p.is_finite() && r.is_finite()) {
+        return None;
     }
-    let root = disc.sqrt();
+    // Tangent (p = r within rounding, as a T-bone's centre on its other wall at 90°): a chord of
+    // length 0 at the foot. Farther off, the circle misses the line.
+    let root = if (p - r).abs() <= 4.0 * f64::EPSILON * r {
+        0.0
+    } else if p < r {
+        ((r - p) * (r + p)).sqrt()
+    } else {
+        return None;
+    };
     let far = h + root;
-    let near = (h - root).max(0.0);
-    far - near > (8.0 * r * EFF_ZERO).sqrt()
+    if far < 0.0 {
+        return None;
+    }
+    Some(((h - root).max(0.0), far))
 }
 
 /// A straight edge of a solid, by its two ends.
