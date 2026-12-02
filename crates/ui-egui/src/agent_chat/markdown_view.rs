@@ -275,13 +275,13 @@ fn spans_in(
         let release_pos = response.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos())));
         let press_origin = ui.input(|i| i.pointer.press_origin());
         let primary_released = ui.input(|i| i.pointer.primary_released());
-        let small_move = press_origin.zip(release_pos).is_none_or(|(a, b)| a.distance(b) <= 6.0);
+        let small_move = press_origin.zip(release_pos).is_none_or(|(a, b)| (b - a).length() <= 6.0);
         let clicked_here = (response.clicked() || (primary_released && response.hovered())) && !response.double_clicked() && small_move;
         if clicked_here
             && let Some(click_pos) = release_pos
             && let Some(m) = hit_at(pos, &galley, &matches, click_pos)
             && press_origin.is_none_or(|origin| {
-                origin.distance(click_pos) <= 6.0
+                (click_pos - origin).length() <= 6.0
                     || hit_at(pos, &galley, &matches, origin).is_some_and(|start| start.start == m.start && start.end == m.end)
             })
         {

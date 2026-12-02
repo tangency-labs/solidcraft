@@ -3919,7 +3919,7 @@ mod tests {
             composer_height: None,
             mixed_picker: false,
             busy_other_tab: None,
-            entity_index: None,
+            entity_index: Default::default(),
         }
     }
 
