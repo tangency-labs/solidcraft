@@ -1273,6 +1273,34 @@ fn linked_part_properties_of_old_links_fill_gaps_without_overwriting_and_follow_
 }
 
 #[test]
+fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() {
+    let dir = folder("part-properties-large-floats");
+    let part_path = dir.join("part.sc");
+    let expected = json!({"figure": 3.1e11, "negative": -2_147_483_647.0});
+    numbered_part(&part_path, json!({"com.example.test": expected}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    // Also set a large float directly on a local component via component.metadata.set.
+    let local = run(&mut s, "component.create", json!({"name": "Local"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": local, "values": {"com.example.local": {"resistivity": 1.0e12}}}));
+
+    // Save both packed (.sc) and text (.json) assemblies and reopen each.
+    for file in ["assembly.sc", "assembly.json"] {
+        let path = dir.join(file);
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut cold = Session::default();
+        run(&mut cold, "doc.open", json!({"path": path}));
+        let linked = cold.doc.components.iter().find(|comp| comp.id == c).unwrap();
+        assert_eq!(linked.metadata.get("com.example.test"), Some(&expected), "{file}");
+        assert_eq!(cold.doc.links[&c].inherited_metadata.get("com.example.test"), Some(&expected), "{file}");
+        let local_comp = cold.doc.components.iter().find(|comp| comp.id == local).unwrap();
+        assert_eq!(local_comp.metadata.get("com.example.local"), Some(&json!({"resistivity": 1.0e12})), "{file}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn relink_repairs_a_moved_source_for_every_instance_in_one_undo_step() {
     let dir = folder("moved");
     let old = dir.join("old.solidcraft");
