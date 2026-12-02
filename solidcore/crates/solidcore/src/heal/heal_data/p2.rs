@@ -3817,7 +3817,12 @@ fn empty_voxels() -> ObjsInVoxels<VertexPropsId> {
 ///
 /// Those of [`edge::create_trimmed_nurbs_curve`] and [`curve_face_gap_bound`] (a dangling face,
 /// the kernel's unported and cancelled statuses).
-fn certified_edge_face_gap(k: &Kernel, b: &Brep, e: EdgeId, floor: f64) -> Result<Option<f64>> {
+pub(in crate::heal) fn certified_edge_face_gap(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    floor: f64,
+) -> Result<Option<f64>> {
     use crate::curve::curve::CurveKind;
     use crate::query::curve_surface_gap::curve_face_gap_bound;
     use crate::surface::surface::{Surface, SurfaceKind};
