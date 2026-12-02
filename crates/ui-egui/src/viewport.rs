@@ -13878,25 +13878,24 @@ mod tests {
         h.frame_with(vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
     }
 
-    /// Pencil mode: a finger tap in the view selects nothing (fingers move the view); with the
-    /// preference off it selects as a click does, as before.
+    /// A short finger tap selects a face with Pencil mode on or off.
     #[test]
-    fn pencil_mode_finger_taps_in_the_view_do_not_select() {
+    fn pencil_mode_finger_taps_in_the_view_select() {
         let mut h = pencil_box();
         let top = screen(&mut h, [5.0, 5.0, 10.0]);
         finger_tap(&mut h, top, 1);
         h.frames(30);
-        assert!(!h.app.session.has_selection(), "{:?}", h.app.session.selection);
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
         assert!(h.app.session.active_sketch.is_none());
 
+        h.app.session.selection.clear();
         h.app.preferences.pencil_mode = false;
         finger_tap(&mut h, top, 2);
         h.frames(30);
         assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
     }
 
-    /// Pencil mode: a finger double-tap on a flat face selects it and starts a sketch on it; one
-    /// on empty space, or two taps too far apart in time, do nothing.
+    /// A finger double-tap on a flat face starts a sketch. Empty space and slow taps start none.
     #[test]
     fn pencil_mode_finger_double_tap_on_a_face_sketches_on_it() {
         let mut h = pencil_box();
@@ -14240,6 +14239,55 @@ mod tests {
             let mut raw = egui::RawInput { time: Some(1.1), events: vec![button(pen_pos, pressed)], ..Default::default() };
             crate::pencil::filter(&mut h.app, &ctx, &mut raw, &taps);
             assert!(matches!(raw.events.as_slice(), [egui::Event::PointerButton { pressed: p, .. }] if *p == pressed));
+        }
+    }
+
+    #[test]
+    fn pencil_mode_only_short_still_single_finger_taps_click() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+
+        let mut h = pencil_box();
+        let ctx = h.ctx.clone();
+        let at = screen(&mut h, [5.0, 5.0, 10.0]);
+        let away = at + egui::vec2(30.0, 0.0);
+        let touch = |id, phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+        let cases = [
+            ("still tap", vec![], 0.1, TouchPhase::End, true),
+            ("small motion", vec![touch(1, TouchPhase::Move, at + egui::vec2(2.0, 0.0))], 0.1, TouchPhase::End, true),
+            ("hold", vec![], 0.6, TouchPhase::End, false),
+            ("cancel", vec![], 0.1, TouchPhase::Cancel, false),
+            ("drag returns", vec![touch(1, TouchPhase::Move, away), touch(1, TouchPhase::Move, at)], 0.1, TouchPhase::End, false),
+            ("two fingers", vec![touch(2, TouchPhase::Start, at), touch(2, TouchPhase::End, at)], 0.1, TouchPhase::End, false),
+        ];
+        for (name, motion, duration, phase, clicks) in cases {
+            h.app.viewport.fingers = Default::default();
+            let mut down = egui::RawInput { time: Some(1.0), events: vec![button(true), touch(1, TouchPhase::Start, at)], ..Default::default() };
+            crate::pencil::filter(&mut h.app, &ctx, &mut down, &crate::pencil::PlatformTaps { finger_down: Some(at), ..Default::default() });
+            assert!(!down.events.iter().any(|e| matches!(e, Event::PointerButton { .. })), "{name}: no press before lift");
+            let mut moving = egui::RawInput { time: Some(1.05), events: motion.clone(), ..Default::default() };
+            crate::pencil::filter(&mut h.app, &ctx, &mut moving, &Default::default());
+            assert_eq!(moving.events, motion, "{name}: navigation keeps the touches");
+            let mut up = egui::RawInput {
+                time: Some(1.0 + duration),
+                events: vec![button(false), Event::PointerGone, touch(1, phase, at)],
+                ..Default::default()
+            };
+            crate::pencil::filter(&mut h.app, &ctx, &mut up, &Default::default());
+            let buttons: Vec<_> = up
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(buttons, if clicks { vec![(at, true), (at, false)] } else { vec![] }, "{name}");
+            assert!(
+                up.events.iter().all(|e| !matches!(e, Event::PointerButton { modifiers, .. } if *modifiers != Modifiers::SHIFT)),
+                "{name}: keep modifiers"
+            );
+            assert!(up.events.contains(&touch(1, phase, at)), "{name}: navigation keeps the lift");
         }
     }
 

@@ -1,14 +1,14 @@
-//! Pencil mode (Preferences › Sketch, web app): a pen selects and fingers move the view.
+//! Pencil mode (Preferences › Sketch, web app): pen and finger taps select; fingers move the view.
 //!
 //! With the preference on:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
-//! - a finger that goes down in the open view never clicks there: the press the browser makes
-//!   for it is taken out of the frame ([`filter`]), and the touch itself is left for navigation
-//!   (touchscreen orbit, pan and pinch read the touch events, not the press). A finger on a
-//!   panel, a window, a button over the view or the view's axes still clicks as usual;
+//! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out
+//!   of the frame until then, so drags and holds remain navigation (touchscreen orbit, pan and
+//!   pinch read the touch events, not the press). A finger on a panel, a window, a button over
+//!   the view or the view's axes still clicks as usual;
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it
 //!   ([`finger_double_tap`]);
 //! - a palm, one touch that lands while the pen tip is down, neither clicks nor moves the view
@@ -139,7 +139,8 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 }
 
 /// Before the frame: while a finger that went down in the open view is down, take the primary
-/// presses and releases the browser makes for it out of the frame, and note finger double-taps.
+/// presses and releases the browser makes for it out of the frame. On lift, a short, still tap
+/// becomes a click; finger double-taps are also noted.
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
 /// Pen touches leave the frame with Pencil mode off too; fingers keep their usual behavior.
@@ -178,7 +179,17 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             _ => None,
         })
         .collect();
+    let modifiers = raw
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::ModifiersChanged(modifiers) | Event::PointerButton { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or_else(|| ctx.input(|i| i.modifiers));
     let mut pen_touches = Vec::new();
+    let mut clicks = Vec::new();
     for (index, device, id, phase, pos) in touches {
         let fingers = &mut app.viewport.fingers;
         let pen = taps.stylus.contains(&id) || (phase != TouchPhase::Start && fingers.pens.contains(&id));
@@ -238,7 +249,8 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let Some(i) = fingers.contacts.iter().position(|c| c.device == device && c.id == id) else { continue };
                 let c = fingers.contacts.remove(i);
                 let end = if pos.is_finite() { pos } else { c.at };
-                let tap = phase == TouchPhase::End
+                let tap = !taps.lost
+                    && phase == TouchPhase::End
                     && fingers.holding
                     && !fingers.several
                     && !c.moved
@@ -246,6 +258,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                     && now - c.since <= TAP_TIME
                     && end.distance(c.start) <= TAP_SLOP;
                 if tap {
+                    clicks.push(end);
                     match fingers.last_tap.take() {
                         Some((at, when)) if now - when <= DOUBLE_TAP_TIME && end.distance(at) <= DOUBLE_TAP_SLOP => fingers.double_tap = Some(end),
                         _ => fingers.last_tap = Some((end, now)),
@@ -275,6 +288,17 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             }
         }
     }
+    // The original press was suppressed: replay a complete click only after the tap is known.
+    // Keep the touch events intact for navigation, and leave simultaneous pen buttons alone.
+    if !taps.pen_down && taps.pen_press.is_none() && taps.pen_release.is_none() {
+        for pos in clicks {
+            raw.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+            }
+            raw.events.push(Event::PointerGone);
+        }
+    }
     // The last finger has lifted (its release was just taken out), or a finger reported down
     // never sent its touch events: presses are the pointer's again.
     let lifted =
@@ -287,8 +311,8 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
 }
 
 /// Palm rejection while the pen tip is down. A single touch that lands while the pen is down
-/// is a palm: it is followed here, kept from clicking in the view (as any finger there is) and
-/// left out of navigation and finger taps until it lifts. A second touch that lands while that
+/// is a palm: it is followed here, kept from clicking in the view and left out of navigation
+/// and finger taps until it lifts. A second touch that lands while that
 /// palm is still down makes both fingers: a two-finger gesture still pans and zooms the view
 /// while the pen draws. Returns whether the touch is a palm and is done with.
 #[allow(clippy::too_many_arguments)]
