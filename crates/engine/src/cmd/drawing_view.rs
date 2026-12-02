@@ -1741,7 +1741,8 @@ fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: 
         Ok(frame.to_paper(origin))
     };
     let ours = crate::drawing_view::on_sheet_from(sessions, staged, id, AUXILIARY)?;
-    // A view that looks along a reference has no fold line to line up across: it stays on its parent's centre.
+    // A view that looks along a reference has no fold line to line up across: it is not shifted to
+    // line up, and starts from its parent's centre before it slides along `toward` below.
     let shift = if lined_up { shows_origin(parent, theirs)? - shows_origin(id, &ours)? } else { Vec2::new(0.0, 0.0) };
     let (lo, hi) = (ours.boundary.min + shift, ours.boundary.max + shift);
     let (their_lo, their_hi) = (theirs.boundary.min, theirs.boundary.max);

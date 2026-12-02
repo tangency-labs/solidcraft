@@ -251,9 +251,10 @@ pub enum ViewKind {
         toward: [f64; 2],
     },
     /// A view of `parent` that looks along `look` (a unit in the design's frame: an edge's direction,
-    /// a face's outward normal, read exactly from the model), its paper x horizontal in the parent,
-    /// at its scale and settings, placed apart on the side `toward` of it ([`looking_basis`]). An
-    /// edge along `look` is seen end-on and a face square to it at its true shape.
+    /// or into a face, against its outward normal, read exactly from the model), its paper x
+    /// horizontal in the parent, at its scale and settings, placed apart on the side `toward` of it
+    /// ([`looking_basis`]). An edge along `look` is seen end-on and a face square to it at its true
+    /// shape.
     Looking {
         #[serde(with = "crate::ids")]
         parent: u64,
