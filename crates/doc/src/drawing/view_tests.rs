@@ -794,6 +794,7 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
         depth,
         spans,
         exact: true,
+        bore: None,
     };
     let candidates = vec![
         edge("a", 6.0, 0.0, &[1, 2], &[], vec![(0.0, PI)]),
@@ -1527,4 +1528,68 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
         let got = with(bodies.clone());
         assert!(got.contains(why), "{bodies}: {got}");
     }
+}
+
+#[test]
+fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
+    use crate::drawing::auto_marks::{CircularEdge, group_candidates};
+    use crate::drawing::dimension::ModelEdge;
+    use solidcore_record::Vec2;
+    use std::f64::consts::TAU;
+
+    // A hole of radius 3 at (10, 20) with a keyway 0.6 rad wide: each rim (the top at depth 0,
+    // the bottom at depth -2) is one arc from 0.3 sweeping TAU - 0.6, which leaves a 0.6 rad gap, so
+    // neither is a full rim. Both run round the wall face 5.
+    let rim = |name: &str, depth: f64, bore: Option<usize>| CircularEdge {
+        edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
+        index: name.as_bytes().first().copied().unwrap_or_default() as usize,
+        faces: vec![5],
+        center: Vec2::new(10.0, 20.0),
+        radius: 3.0,
+        depth,
+        spans: vec![(0.3, TAU - 0.6)],
+        exact: true,
+        bore,
+    };
+    let marks = group_candidates(&[rim("a", 0.0, Some(0)), rim("b", -2.0, Some(0))]).unwrap();
+    assert_eq!(marks.len(), 1, "one hole, one mark: {marks:?}");
+    assert_eq!((marks[0].center, marks[0].radius), (Vec2::new(10.0, 20.0), 3.0));
+    assert_eq!(marks[0].sources.len(), 2);
+    // The same arcs with no bore are partial rims: no mark, as before.
+    assert!(group_candidates(&[rim("a", 0.0, None), rim("b", -2.0, None)]).unwrap().is_empty());
+}
+
+#[test]
+fn bolt_circles_need_three_or_more_equal_holes_evenly_round_one_circle() {
+    use crate::drawing::auto_marks::{MarkCandidate, bolt_circles};
+    use solidcore_record::{Plane, Vec2, Vec3};
+
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let mark = |x: f64, y: f64, radius: f64| MarkCandidate { center: Vec2::new(x, y), radius, sources: Vec::new(), exact: true };
+    // Four Ø6 holes at (+-10, 0) and (0, +-10): all on the circle of radius 10 about the origin,
+    // 90 degrees apart, so diameter 20 centred on the origin.
+    let four = [mark(10.0, 0.0, 3.0), mark(0.0, 10.0, 3.0), mark(-10.0, 0.0, 3.0), mark(0.0, -10.0, 3.0)];
+    let found = bolt_circles(&four, &top);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].diameter - 20.0).abs() < 1e-9 && found[0].center.x.abs() < 1e-9 && found[0].center.y.abs() < 1e-9, "{found:?}");
+    // Three at 0, 120 and 240 degrees round (5, 5) with radius 10: neighbours are all 10*sqrt(3)
+    // apart, so the circle is diameter 20 centred on (5, 5).
+    let s = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).sin();
+    let c = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).cos();
+    let three = [mark(15.0, 5.0, 3.0), mark(5.0 + c, 5.0 + s, 3.0), mark(5.0 + c, 5.0 - s, 3.0)];
+    let found = bolt_circles(&three, &top);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0].diameter - 20.0).abs() < 1e-9 && (found[0].center.x - 5.0).abs() < 1e-9 && (found[0].center.y - 5.0).abs() < 1e-9, "{found:?}");
+    // A row of three, two holes, a 20 x 10 rectangle (concyclic but not even: sides 20 and 10)
+    // and a ring of mixed sizes (each size has fewer than three) draw nothing.
+    assert!(bolt_circles(&[mark(0.0, 0.0, 3.0), mark(10.0, 0.0, 3.0), mark(20.0, 0.0, 3.0)], &top).is_empty());
+    assert!(bolt_circles(&four[..2], &top).is_empty());
+    let rect = [mark(0.0, 0.0, 3.0), mark(20.0, 0.0, 3.0), mark(20.0, 10.0, 3.0), mark(0.0, 10.0, 3.0)];
+    assert!(bolt_circles(&rect, &top).is_empty());
+    let mixed = [mark(10.0, 0.0, 3.0), mark(0.0, 10.0, 4.0), mark(-10.0, 0.0, 5.0), mark(0.0, -10.0, 6.0)];
+    assert!(bolt_circles(&mixed, &top).is_empty());
+    // Hostile values draw nothing and do not panic.
+    let hostile = [mark(f64::NAN, 0.0, 3.0), mark(1.0, f64::INFINITY, 3.0), mark(0.0, 0.0, -3.0)];
+    assert!(bolt_circles(&hostile, &top).is_empty());
+    assert!(bolt_circles(&[], &top).is_empty());
 }

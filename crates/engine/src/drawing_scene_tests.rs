@@ -8700,3 +8700,121 @@ fn cross_bore_svg_number(s: &str) -> Option<(f64, &str)> {
     }
     s[..i].parse().ok().map(|n| (n, &s[i..]))
 }
+
+/// A plate 100 across (x), 20 thick (y) and 100 tall (z), with Ø6 holes through it at the given
+/// (x, z) centres, drawn by a front view that looks along y at 1:2 with automatic marks on.
+fn bolted(centres: &[[f64; 2]]) -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Plate"}));
+    for (i, [x, z]) in centres.iter().enumerate() {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 3, "height": 22, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Bolt{i}")}),
+        );
+    }
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    (s, sheet, front)
+}
+
+/// Four holes at (75, 50), (50, 75), (25, 50) and (50, 25) lie 25 from (50, 50) and 90 degrees
+/// apart: a bolt circle of diameter 50 centred on (50, 50). The view is 1:2, so on paper it is a
+/// circle of radius 25 * 0.5 = 12.5 about the middle of the four marks, drawn as two chain-dashed
+/// half circles beside the four crosses.
+#[test]
+fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let scene = settled(&mut s, sheet).scene;
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+    let groups = automatic_scene_groups(&scene, front);
+    assert_eq!(groups.len(), 5, "four marks and one bolt circle");
+    let (crosses, circles): (Vec<_>, Vec<_>) = groups.iter().partition(|g| {
+        g.items.iter().all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcore_record::Seg2::Line { .. }))))
+    });
+    assert_eq!((crosses.len(), circles.len()), (4, 1));
+    let boxes: Vec<_> = crosses.iter().map(|g| reach(g)).collect();
+    let middle = boxes.iter().fold(Vec2::ZERO, |sum, (lo, hi, _)| sum + (*lo + *hi) * 0.5) * 0.25;
+    for item in &circles[0].items {
+        let Item::Stroke { path, pattern, .. } = item else { panic!("a stroke") };
+        let Some(solidcore_record::Seg2::Arc { center, radius, .. }) = path.first() else { panic!("an arc") };
+        assert!((radius - 12.5).abs() < 1e-6 && center.dist(middle) < 1e-6, "{center:?} {radius}");
+        assert!(pattern.is_some());
+    }
+    assert_eq!(circles[0].items.len(), 2);
+}
+
+/// Rows, scatters, uneven rings and fewer than three holes have no bolt circle; each hole keeps
+/// its mark. Three holes on a row at x = 20, 50, 80; three that are not evenly round their
+/// circle (at 0, 90 and 180 degrees about (50, 50) at radius 25) are 35.36, 35.36 and 50 apart.
+#[test]
+fn rows_and_uneven_rings_draw_marks_but_no_bolt_circle() {
+    for (centres, marks) in [
+        (vec![[20.0, 50.0], [50.0, 50.0], [80.0, 50.0]], 3),
+        (vec![[75.0, 50.0], [50.0, 75.0], [25.0, 50.0]], 3),
+        (vec![[30.0, 30.0], [70.0, 30.0]], 2),
+    ] {
+        let (mut s, sheet, front) = bolted(&centres);
+        let scene = settled(&mut s, sheet).scene;
+        let groups = automatic_scene_groups(&scene, front);
+        assert_eq!(groups.len(), marks, "{centres:?}");
+        assert!(groups.iter().all(|g| {
+            g.items.iter().all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcore_record::Seg2::Line { .. }))))
+        }));
+    }
+}
+
+/// Without the view's automatic marks, a bolt pattern has neither marks nor a circle; switching
+/// them off again takes both away, and undo and redo bring the same bytes back.
+#[test]
+fn a_view_without_automatic_marks_draws_no_bolt_circle_and_undo_redo_restore_it() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let view = ids::encode(front);
+    let on = settled(&mut s, sheet).scene;
+    assert_eq!(automatic_scene_groups(&on, front).len(), 5);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": false}));
+    assert!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&on));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).len(), 5);
+}
+
+/// A hole of radius 6 about (50, 50) with a keyway 4 wide (z 48 to 52) cut from its wall out to
+/// x = 59 leaves a wall that covers 2 * pi - 2 * asin(2 / 6) = 5.60 radians, over pi + 0.1: still a
+/// round hole, with one mark at its centre and none for the keyway's own straight edges.
+#[test]
+fn a_hole_with_a_keyway_gets_one_mark() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 22, "base": [50, -1, 50], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Bore"}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [50, -1, 48], "length": 9, "width": 22, "height": 4, "operation": "cut"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let scene = settled(&mut s, sheet).scene;
+    let groups = automatic_scene_groups(&scene, front);
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    let (lo, hi, _) = reach(&groups[0]);
+    // The cross is centred on the hole: its two strokes are the hole's diameter 12 * 0.5 plus
+    // twice the 2 mm overshoot, 10, long.
+    let (width, height) = (hi.x - lo.x, hi.y - lo.y);
+    assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+}
+
+/// Holes far from the origin and a hostile scale never panic: the sheet is drawn or its marks
+/// fail with a reason.
+#[test]
+fn bolt_patterns_at_extreme_places_never_panic() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    for scale in ["1:1000", "1000:1", "1:1"] {
+        let _ = s.execute("drawing.view.edit", &json!({"view": ids::encode(front), "set": {"scale": scale}}));
+        let _ = built(&s, sheet);
+    }
+}

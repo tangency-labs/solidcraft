@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec2;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::auto_marks::{CircularEdge, MAX_GROUP_EDGES, MarkCandidate, circular_edges, group_candidates, resolve_exclusions};
+use solidcraft_doc::drawing::auto_marks::{
+    CircularEdge, MAX_GROUP_EDGES, MarkCandidate, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
+};
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
@@ -143,7 +145,7 @@ pub(super) fn groups(
                     excluded.insert((edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone()));
                 }
             }
-            Ok(candidates
+            let kept: Vec<_> = candidates
                 .into_iter()
                 .filter(|mark| {
                     !mark
@@ -151,12 +153,21 @@ pub(super) fn groups(
                         .iter()
                         .any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
                 })
+                .collect();
+            let mut out: Vec<Mark> = kept
+                .iter()
                 .map(|mark| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
                     let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
-                .collect())
+                .collect();
+            // The circle through the centres of equal holes laid evenly round one circle.
+            for circle in bolt_circles(&kept, &view.basis) {
+                let centre = frame.to_paper(view.basis.to_world(circle.center)) + *at;
+                out.push(automatic(*id, Ok(bolt_circle_group(*id, centre, circle.diameter / 2.0 * frame.scale().factor()))));
+            }
+            Ok(out)
         })();
         match result {
             Ok(marks) => groups.extend(marks),
@@ -252,6 +263,26 @@ pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Resul
     let lines = drawing_centre_mark::strokes(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
     let items = lines.into_iter().map(stroke).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
+}
+
+/// The pitch circle of a bolt pattern as a chain-dashed stroke of two half circles, `radius`
+/// paper millimetres about `centre`. A radius that is not finite and positive has no strokes.
+fn bolt_circle_group(id: u64, centre: Vec2, radius: f64) -> Group {
+    use std::f64::consts::PI;
+    let mut items = Vec::new();
+    if centre.is_finite() && radius.is_finite() && radius > 0.0 {
+        let (lengths_mm, phase_mm) = (vec![3.6, 0.54, 0.18, 0.54], 0.0);
+        for start in [0.0, PI] {
+            let arc = solidcore_record::Seg2::Arc { center: centre, radius, start, sweep: PI };
+            items.push(Item::Stroke {
+                path: vec![arc],
+                closed: false,
+                width_mm: WIDTH_MM,
+                pattern: Some(Dashes { lengths_mm: lengths_mm.clone(), phase_mm }),
+            });
+        }
+    }
+    Group { object: id, kind: ObjectKind::CentreMark, items }
 }
 
 fn stroke(line: solidcore_record::Seg2) -> Item {

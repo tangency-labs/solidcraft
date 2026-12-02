@@ -4,7 +4,7 @@
 use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
-use solidcore_record::{Plane, Seg2, Vec2};
+use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
@@ -104,6 +104,11 @@ pub struct CircularEdge {
     pub depth: f64,
     pub spans: Vec<(f64, f64)>,
     pub exact: bool,
+    /// The round hole (by its index in the kernel's bores of this body) whose wall this edge
+    /// runs round, when it is one. A hole a keyway or notch interrupts has only partial arcs
+    /// on its rims; the hole, not the arcs, then says they belong to one feature. A slot's end
+    /// is not a round hole and has none.
+    pub bore: Option<usize>,
 }
 
 /// Read one placed body's circular edges from the exact planar-edge facility, independently of
@@ -131,6 +136,16 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
     let count = named.mesh.edges.len();
     if count > MAX_SCANNED_EDGES {
         return Err(DocError::Invalid(format!("a body has more than {MAX_SCANNED_EDGES} edges to scan for centre marks")));
+    }
+    // The record's edge indices are the mesh's: a rim edge a bore names is one of `named`'s.
+    // A body the kernel cannot read the bores of is marked by its complete rims alone.
+    let mut bore_of = std::collections::BTreeMap::new();
+    for (bore, found) in solidcraft_kernel::hole_bores(body.body.record()).unwrap_or_default().into_iter().enumerate() {
+        if found.slot.is_none() {
+            for rim in found.rims {
+                bore_of.insert(rim, bore);
+            }
+        }
     }
     let indices: Vec<usize> = (0..count).collect();
     let projected = body.body.planar_edges(basis, &indices);
@@ -174,7 +189,7 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
         let edge = ModelEdge { body: body.definition_name().to_string(), origin_feature: body.feature, name: name.to_string(), path: path.to_vec() };
         check_edge(&edge)?;
         let faces = named.mesh.edge_faces.get(index).cloned().unwrap_or_default();
-        out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index) });
+        out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index), bore: bore_of.get(&index).copied() });
     }
     Ok(out)
 }
@@ -312,7 +327,9 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
         if spans.len() > MAX_RIM_ARCS {
             return Err(DocError::Invalid(format!("a rim has more than {MAX_RIM_ARCS} arcs")));
         }
-        if !full_rim(&spans, RIM_GAP_RADIANS) {
+        // A hole a keyway interrupts never closes its rim: its arcs are the whole rim there.
+        let one_bore = first.bore.is_some() && members.iter().all(|edge| edge.bore == first.bore);
+        if !one_bore && !full_rim(&spans, RIM_GAP_RADIANS) {
             continue;
         }
         let mut sources: Vec<_> = members.iter().map(|edge| edge.edge.clone()).collect();
@@ -362,4 +379,54 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
             .then_with(|| a.radius.total_cmp(&b.radius))
     });
     Ok(marks)
+}
+
+/// A circle through the centres of several equal holes: a bolt circle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoltCircle {
+    pub center: Vec2,
+    pub diameter: f64,
+    /// The holes' mark sources: the circle goes when every one of them goes.
+    pub sources: Vec<ModelEdge>,
+}
+
+/// The bolt circle of `marks`, the marks of one view in `basis`, when all of the holes of one
+/// size lie evenly round one circle. Three or more equal holes are needed; the kernel's
+/// `hole_spacing` decides what is a circle and what is evenly spaced, so a row, a scatter and
+/// an unevenly spaced ring draw nothing. Marks of different sizes are separate sets and a set
+/// is judged whole: a view with two rings of one hole size draws no circle for either.
+pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Vec<BoltCircle> {
+    let mut by_size: Vec<&MarkCandidate> = marks.iter().filter(|m| m.center.is_finite() && m.radius.is_finite() && m.radius > 0.0).collect();
+    by_size.sort_by(|a, b| a.radius.total_cmp(&b.radius));
+    let axis: [f64; 3] = basis.normal().into();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < by_size.len() {
+        let end = by_size
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, m)| by_size.get(start).is_none_or(|first| !close_length(first.radius, m.radius)))
+            .map_or(by_size.len(), |(i, _)| i);
+        let set = by_size.get(start..end).unwrap_or_default();
+        start = end.max(start + 1);
+        if set.len() < 3 {
+            continue;
+        }
+        let items: Vec<([f64; 3], [f64; 3])> = set.iter().map(|m| (basis.to_world(m.center).into(), axis)).collect();
+        let Ok(spacing) = solidcraft_kernel::points::hole_spacing(&items) else { continue };
+        let Some(circle) = spacing.circle else { continue };
+        if spacing.pattern != solidcraft_kernel::points::SpacingPattern::Circle || !spacing.even {
+            continue;
+        }
+        let center = basis.to_local(Vec3::new(circle.centre[0], circle.centre[1], circle.centre[2]));
+        if !center.is_finite() || !circle.diameter.is_finite() || circle.diameter <= 0.0 {
+            continue;
+        }
+        let mut sources: Vec<_> = set.iter().flat_map(|m| m.sources.iter().cloned()).collect();
+        sources.sort_by(source_order);
+        sources.dedup();
+        out.push(BoltCircle { center, diameter: circle.diameter, sources });
+    }
+    out
 }

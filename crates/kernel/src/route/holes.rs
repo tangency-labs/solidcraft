@@ -1,7 +1,7 @@
 //! The router's hole stacks ([`solidcraft_kernel_api::HoleStacks`]).
 
 use solidcore_record::brep::Brep;
-use solidcore_record::hole_stacks::{Options, Stacks};
+use solidcore_record::hole_stacks::{Bore, Options, Stacks};
 use solidcraft_kernel_api::hole_stacks::HoleStacksRefused;
 use solidcraft_kernel_api::{HoleStacks, OpKind};
 
@@ -19,6 +19,18 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksR
     }
 }
 
+/// The bores of one `record`: every round hole (a wall a keyway interrupts too) and every
+/// obround slot, each with its diameter and extent and the record's faces and rim edges that
+/// make it.
+///
+/// # Errors
+/// The kernel's refusal, in its words.
+pub fn hole_bores(record: &Brep) -> Result<Vec<Bore>, HoleStacksRefused> {
+    match which(OpKind::HoleStacks) {
+        Which::Solidcore => Solidcore.hole_bores(record),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,5 +45,13 @@ mod tests {
         let routed = hole_stacks(&records, &o).unwrap();
         assert_eq!(routed, solidcore_ops::hole_stacks::hole_stacks(&records, &o).unwrap());
         assert!(routed.stacks.is_empty() && routed.lone.is_empty(), "two plain blocks have no holes: {routed:?}");
+    }
+
+    #[test]
+    fn routed_hole_bores_are_solidcores() {
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let routed = hole_bores(a.record()).unwrap();
+        assert_eq!(routed, solidcore_ops::hole_stacks::bores(a.record()).unwrap());
+        assert!(routed.is_empty(), "a plain block has no bores: {routed:?}");
     }
 }

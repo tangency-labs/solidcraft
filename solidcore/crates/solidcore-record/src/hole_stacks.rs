@@ -74,6 +74,28 @@ pub struct Lone {
     pub slot: Option<Slot>,
 }
 
+/// One bore of one record: a round hole, or an obround slot. It names the record's faces and
+/// edges that make it, so a caller can tell which of a body's rim edges belong to one hole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bore {
+    /// A point on the bore's axis: a round hole's own; a slot's, halfway between its ends.
+    pub point: Vec3,
+    /// The unit axis, either way round.
+    pub axis: Vec3,
+    /// The bore's diameter, in mm.
+    pub d: f64,
+    /// The wall's extent along `axis` from `point`, in mm.
+    pub t: [f64; 2],
+    /// The slot's shape.
+    pub slot: Option<Slot>,
+    /// The record's faces that make the bore, ascending: its wall (both halves of one cut in
+    /// two, both ends of a slot) and any countersink or chamfer that opens out of it.
+    pub faces: Vec<usize>,
+    /// The record's edges that run round the axis at one height, ascending: the rims of those
+    /// faces. A wall a keyway interrupts has only the arcs it keeps.
+    pub rims: Vec<usize>,
+}
+
 /// The stacks among bodies' records, and the bores in none.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stacks {

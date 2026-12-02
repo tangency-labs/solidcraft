@@ -15,7 +15,7 @@ use crate::error::Error;
 /// diameter ranges.
 const MAX_HOLES: usize = 100_000;
 
-pub use solidcore_record::hole_stacks::{Layer, Lone, Options, Slot, Stack, Stacks};
+pub use solidcore_record::hole_stacks::{Bore, Layer, Lone, Options, Slot, Stack, Stacks};
 
 /// The hole stacks among bodies' records: every set of coaxial holes through two or more
 /// touching bodies, and the holes in no stack. Each record's bores — its round holes and
@@ -32,17 +32,7 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> crate::Result<Stacks> {
     let mut count = 0usize;
     for r in records {
         let mut bores = Vec::new();
-        // A shell's `forward` is about each face's NURBS form, and a mirrored body's form runs
-        // against its label: turn it to the label's, as `machinability::analyse` does. A face
-        // whose form does not evaluate has no known side and gives no bore.
-        let mut record = kernel_record(r);
-        for (face, source) in record.faces.iter_mut().zip(&r.faces) {
-            face.forward = match (face.forward, crate::label::form_turns(source)) {
-                (Some(forward), Some(turns)) => Some(forward != turns),
-                _ => None,
-            };
-        }
-        for b in k::bores(&record).map_err(crate::error::status)? {
+        for b in kernel_bores(r)? {
             if !o.slots && b.slot.is_some() {
                 continue;
             }
@@ -87,6 +77,43 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> crate::Result<Stacks> {
         stacks: out.stacks.iter().map(|s| one_stack(s, &bodies)).collect(),
         lone,
     })
+}
+
+/// The kernel's bores of one record.
+fn kernel_bores(r: &Brep) -> crate::Result<Vec<k::Bore>> {
+    // A shell's `forward` is about each face's NURBS form, and a mirrored body's form runs
+    // against its label: turn it to the label's, as `machinability::analyse` does. A face
+    // whose form does not evaluate has no known side and gives no bore.
+    let mut record = kernel_record(r);
+    for (face, source) in record.faces.iter_mut().zip(&r.faces) {
+        face.forward = match (face.forward, crate::label::form_turns(source)) {
+            (Some(forward), Some(turns)) => Some(forward != turns),
+            _ => None,
+        };
+    }
+    k::bores(&record).map_err(crate::error::status)
+}
+
+/// The bores of one record: every round hole (a wall a keyway or notch interrupts too) and
+/// every obround slot, each with its diameter, extent, the faces that make it and its rim
+/// edges, as indices into the record's faces and edges. Nothing here filters: the diameter and
+/// slot choices of [`hole_stacks`] belong to its callers.
+///
+/// # Errors
+/// The kernel's refusal for a record of more than 20000 faces.
+pub fn bores(record: &Brep) -> crate::Result<Vec<Bore>> {
+    Ok(kernel_bores(record)?
+        .into_iter()
+        .map(|b| Bore {
+            point: record_vec3(b.point),
+            axis: record_vec3(b.axis),
+            d: b.d,
+            t: b.t,
+            slot: b.slot.map(slot),
+            faces: b.faces,
+            rims: b.rims,
+        })
+        .collect())
 }
 
 /// One kernel stack as this module's, with its layers' slot shapes mapped.

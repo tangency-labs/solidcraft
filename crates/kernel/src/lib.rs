@@ -545,6 +545,7 @@ pub use route::gusset_support_pick;
 pub use route::gusset_support_plane;
 pub use route::hatch;
 pub use route::held_kernel;
+pub use route::hole_bores;
 pub use route::hole_stacks;
 pub use route::loft;
 pub use route::loft_regions;
