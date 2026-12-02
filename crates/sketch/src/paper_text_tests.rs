@@ -6,10 +6,10 @@
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec2;
 use solidcraft_geom::paper::text::{Embed, Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::fonts::fallback::{Han, Query};
 use crate::fonts::font_data;
@@ -574,6 +574,20 @@ fn the_status_names_what_fell_back_and_looks_for_nothing() {
         paper_fallback_notes(&dirs, "", "ja", ["A\u{4e2d}\u{30c6}", "B"]),
         ["Han set in BIZ UDPGothic for Japanese", "Kana set in BIZ UDPGothic"]
     );
+}
+
+#[test]
+fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
+    let callout = "⌴ Ø12 ↧ 4\n⌵ Ø10 × 90°";
+    let style = TextStyle::default();
+    let (runs, fonts) = mixed(paper_text_in(&[], callout, None, "", AT, 5.0, 0.0, &style).unwrap().unwrap());
+    let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
+    assert_eq!(symbols.embed, Embed::Subset);
+    assert_eq!(symbols.glyphs.len(), 3);
+    assert!(symbols.glyphs.values().all(|glyph| !glyph.outline.is_empty()));
+    let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "⌴↧⌵");
+    assert!(fonts.iter().any(|font| font.family == "Liberation Sans"));
 }
 
 /// No font folders, as in the browser: each script the web covers waits for its own font, is set by

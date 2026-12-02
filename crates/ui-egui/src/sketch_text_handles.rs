@@ -9,8 +9,8 @@ use std::cell::RefCell;
 
 use egui::{Align2, CursorIcon, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, LinkSource};
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::viewport::{Hit, Proj};
@@ -192,7 +192,7 @@ pub(crate) fn grab_inside(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Hit>
     let ss = state.sketch(sketch)?;
     let curve = ss.sketch.curves.iter().find(|c| c.id == id)?;
     let straight = matches!(curve.kind, CurveKind::Line { .. });
-    Some(Hit::SketchCurve { sketch, id, straight, point: ss.plane.to_world(at) })
+    Some(Hit::SketchCurve { sketch, id, straight, point: ss.plane.to_world(at), ink_frame: None })
 }
 
 /// Where the pointer is on the active sketch's plane.

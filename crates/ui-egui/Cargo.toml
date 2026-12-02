@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-ui-egui"
 description = "SolidCraft user interface (egui + wgpu): the swappable front end"
 version.workspace = true
@@ -36,6 +38,8 @@ solidcraft-look = { workspace = true }
 solidcraft-ui-registry = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-ui-text = { workspace = true }
+# `msg!`: a message id the English catalog lacks does not compile, and becomes a number.
+solidcraft-ui-text-macros = { workspace = true }
 # The token contract every component draws with; the theme system here resolves and sets it.
 solidcraft-theme = { workspace = true }
 egui = { workspace = true }
@@ -60,6 +64,8 @@ semver = { workspace = true }
 sha2 = { workspace = true }
 minisign-verify = "0.3"
 zip = { workspace = true }
+# Workshop links: the signed index's Ed25519 signature (already in the tree through solidcraft-io).
+ed25519-dalek = { workspace = true }
 # Rasterises the icon SVGs (crates/look/icons/design/svg) at the size they are drawn.
 tiny-skia = { workspace = true }
 # The random installation id of usage statistics (MIT/Apache-2.0; already in the tree, `js` for
@@ -76,11 +82,14 @@ nix = { workspace = true }
 winreg = "0.56"
 
 [dev-dependencies]
+craft-plugin-wasm = { workspace = true }
+solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile"] }
+# test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through
@@ -93,16 +102,20 @@ quote = { workspace = true }
 # Pictures pasted into the agent chat; already in the tree, with the same features, through
 # egui-winit's clipboard.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Our own window painter's frame hook, which the blur draws through (tests paint as it does).
+solidcraft-window-gpu = { workspace = true }
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 fontdb = { workspace = true }
-lopdf = { version = "0.45", default-features = false }
 # Waits for wgpu error scopes when a plugin background effect is built.
 pollster = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "wayland", "x11"] }
 wat = "1"
 
 [build-dependencies]
 serde_json = { workspace = true }
-# Packs the message catalogs the app embeds (build.rs).
+# The catalogs packed as tables of numbered texts (`solidcraft_ui_text::numbered`), in display order.
+solidcraft-ui-text = { workspace = true }
+# Deflates the tables of the message catalogs the app embeds (build.rs).
 flate2 = { workspace = true }

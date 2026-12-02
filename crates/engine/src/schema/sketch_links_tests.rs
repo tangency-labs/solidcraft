@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     FreezeLinkResult, LinkVisibilityParams, LinkVisibilityResult, LinksParams, ReferencesParams, ReferencesResult, RemoveLinkResult,
@@ -11,7 +12,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ReferencesParams>(), &["sketch"]);
-    assert_keys(input_schema_for::<UpdateReferencesParams>(), &["capture", "files", "sketch"]);
+    assert_keys(input_schema_for::<UpdateReferencesParams>(), &["capture", "files", "reproject", "sketch"]);
     assert_keys(input_schema_for::<LinksParams>(), &["entities", "link", "links", "sketch"]);
     assert_keys(input_schema_for::<LinkVisibilityParams>(), &["entities", "link", "links", "sketch", "visible"]);
     assert_keys(input_schema_for::<RepairLinkParams>(), &["body", "link", "ref"]);
@@ -58,6 +59,7 @@ fn replies_match_the_output_schema() {
     check(&mut s, "sketch.link_visibility", json!({"link": link}), output_schema_for::<LinkVisibilityResult>());
     check(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"body": "B", "face": [5, 5, 10]}}), output_schema_for::<RepairLinkResult>());
     check(&mut s, "sketch.update_references", json!({"capture": true, "files": true}), output_schema_for::<UpdateReferencesResult>());
+    check(&mut s, "sketch.update_references", json!({"reproject": true}), output_schema_for::<UpdateReferencesResult>());
     check(&mut s, "sketch.finish", json!({}), schemars::json_schema!(true));
     check(&mut s, "sketch.references", json!({"sketch": 2}), output_schema_for::<ReferencesResult>());
     check(&mut s, "sketch.update_references", json!({"sketch": 2}), output_schema_for::<UpdateReferencesResult>());

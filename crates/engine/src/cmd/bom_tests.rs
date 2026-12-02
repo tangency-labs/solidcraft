@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::bom::{self, Bom, Group, Mass, Request, Tree, Unknown, View};
 
 use crate::Session;

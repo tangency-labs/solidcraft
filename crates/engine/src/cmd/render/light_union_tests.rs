@@ -1,5 +1,6 @@
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 use solidcraft_render::job::RaytraceOptions;
 use solidcraft_render::job::{CpuHost, DirectionalLightOptions, PunctualLightOptions, RectangleLightOptions};
