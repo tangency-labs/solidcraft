@@ -919,8 +919,9 @@ impl std::fmt::Display for OffsetRefusal {
                 limit: [lo, hi],
             } => write!(
                 f,
-                "the requested {distance} mm offset would close a thread land. The land first closes \
-                 between {lo} mm and {hi} mm. Use an offset below {lo} mm"
+                "the requested offset magnitude of {distance} mm would close a thread land. The land \
+                 first closes between {lo} mm and {hi} mm. Use a magnitude below {lo} mm \
+                 in the requested direction"
             ),
             OffsetRefusal::DraftClosesWall { largest } => write!(
                 f,
