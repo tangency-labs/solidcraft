@@ -38,12 +38,12 @@ pub enum EmbossRefusal {
     #[error("sketch normal must point outwards from the exterior wall")]
     SketchFacesIntoWall,
     /// Stop at face edge on a cylinder wall: the sketch's normal runs along the wall's axis.
-    #[error(
-        "the sketch's normal runs along the wall's axis, so the profiles never reach the wall"
-    )]
+    #[error("the sketch's normal runs along the wall's axis, so the profiles never reach the wall")]
     NormalAlongAxis,
     /// Normal to face on a plane: the profiles run off it onto more than one round tangent to it.
-    #[error("the profiles run off the target face onto {count} rounds beside it, and an emboss carries on onto one: move them so they run onto one round, or pick it")]
+    #[error(
+        "the profiles run off the target face onto {count} rounds beside it, and an emboss carries on onto one: move them so they run onto one round, or pick it"
+    )]
     OntoSeveralWalls {
         /// How many rounds the profiles run onto.
         count: usize,
@@ -53,7 +53,9 @@ pub enum EmbossRefusal {
     DepthReachesCentre,
     /// Normal to face on a sphere: the profiles reach so far from their middle that a length
     /// would shrink by more than a tenth (`SIZE_TOLERANCE` in features-plastic).
-    #[error("on this sphere a profile keeps its size within 10% only within {most:.2} mm of the middle of the profiles, and they reach {reach:.2} mm: make them smaller, or use Normal to sketch")]
+    #[error(
+        "on this sphere a profile keeps its size within 10% only within {most:.2} mm of the middle of the profiles, and they reach {reach:.2} mm: make them smaller, or use Normal to sketch"
+    )]
     ShrinksOnSphere {
         /// How far from the middle a profile may reach.
         most: f64,
@@ -83,9 +85,7 @@ pub enum EmbossRefusal {
     #[error("this face could not be offset to the emboss's depth ({0}): try a smaller depth, or Normal to sketch")]
     NotOffset(String),
     /// Several target faces: a profile lies over none of them along the sketch's normal.
-    #[error(
-        "a profile lies over none of the target faces along the sketch's normal: move it over one"
-    )]
+    #[error("a profile lies over none of the target faces along the sketch's normal: move it over one")]
     OverNoTargetFace,
     /// The profiles would cut the whole body away.
     #[error("the profiles would leave nothing of the body")]
@@ -102,11 +102,7 @@ fn runs_off(profiles: &[usize], of: usize) -> String {
 }
 
 fn them(profiles: &[usize]) -> &'static str {
-    if profiles.len() > 1 {
-        "them"
-    } else {
-        "it"
-    }
+    if profiles.len() > 1 { "them" } else { "it" }
 }
 
 #[cfg(test)]
@@ -115,24 +111,11 @@ mod tests {
 
     #[test]
     fn refusals_name_the_profiles_that_run_off() {
-        let one = EmbossRefusal::RunsOffFace {
-            profiles: vec![1],
-            of: 2,
-        };
+        let one = EmbossRefusal::RunsOffFace { profiles: vec![1], of: 2 };
         assert_eq!(one.to_string(), "profile 1 of 2 runs off the target face: move it onto the face, or turn on Stop at face edge to trim it");
-        let two = EmbossRefusal::RunsOffFace {
-            profiles: vec![1, 3],
-            of: 3,
-        };
-        assert!(two
-            .to_string()
-            .starts_with("profiles 1 and 3 of 3 run off the target face: move them"));
-        let any = EmbossRefusal::RunsOffFace {
-            profiles: vec![],
-            of: 3,
-        };
-        assert!(any
-            .to_string()
-            .starts_with("a profile runs off the target face: move it"));
+        let two = EmbossRefusal::RunsOffFace { profiles: vec![1, 3], of: 3 };
+        assert!(two.to_string().starts_with("profiles 1 and 3 of 3 run off the target face: move them"));
+        let any = EmbossRefusal::RunsOffFace { profiles: vec![], of: 3 };
+        assert!(any.to_string().starts_with("a profile runs off the target face: move it"));
     }
 }

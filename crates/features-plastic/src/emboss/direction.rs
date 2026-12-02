@@ -22,13 +22,13 @@ use super::{
     apply_pieces, cylinder_emboss_anchor, emboss_anchor, emboss_cylinder, emboss_cylinder_at, emboss_project_face, face_axial_bounds,
     infer_cylinder_emboss, record, wall_angles,
 };
+use crate::ops::emboss_direction::{self as ops, EmbossRefusal, FaceKind, Route, TangentWall};
+use solidcore_ops::cylinder_wall::WallFrame;
+use solidcore_record::brep::Brep;
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::offset::{Surf, face_edges, surf_of};
 use solidcraft_kernel::{BoolOp, KernelError, Result, guard};
-use solidcore_ops::cylinder_wall::WallFrame;
-use crate::ops::emboss_direction::{self as ops, EmbossRefusal, FaceKind, Route, TangentWall};
-use solidcore_record::brep::Brep;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// Which way an emboss raises its profiles: along the sketch's normal (the default) or the face's.
 pub use crate::ops::emboss_direction::Direction as EmbossDirection;
@@ -150,7 +150,8 @@ pub fn emboss_on_faces(
             continue;
         }
         let built = emboss_on_face(body, *face, *at, plane, group, depth, direction, stop_at_edge)?;
-        let change = if depth > 0.0 { solidcraft_kernel::boolean(&built, body, BoolOp::Cut)? } else { solidcraft_kernel::boolean(body, &built, BoolOp::Cut)? };
+        let change =
+            if depth > 0.0 { solidcraft_kernel::boolean(&built, body, BoolOp::Cut)? } else { solidcraft_kernel::boolean(body, &built, BoolOp::Cut)? };
         let Some(change) = change else { continue };
         result = solidcraft_kernel::boolean(&result, &change, op)?.ok_or(EmbossRefusal::NothingLeft)?;
     }
@@ -271,13 +272,15 @@ fn face_on_sphere(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[
         let rec = record(body)?;
         let over = cell(body, &rec, face, cones.slab)?;
         let (r_in, r_out) = cones.radii;
-        let shell = solidcraft_kernel::boolean(&solidcraft_kernel::sphere(centre, r_out)?, &solidcraft_kernel::sphere(centre, r_in)?, BoolOp::Cut)?.ok_or_else(|| failed("shell"))?;
+        let shell = solidcraft_kernel::boolean(&solidcraft_kernel::sphere(centre, r_out)?, &solidcraft_kernel::sphere(centre, r_in)?, BoolOp::Cut)?
+            .ok_or_else(|| failed("shell"))?;
         let mut pieces = Vec::new();
         let mut off = Vec::new();
         for (i, reg) in cones.profiles.iter().enumerate() {
             let mut cone = solidcraft_kernel::loft_to_point(&cones.base, &reg.outer, centre)?;
             for hole in &reg.holes {
-                cone = solidcraft_kernel::boolean(&cone, &solidcraft_kernel::loft_to_point(&cones.base, hole, centre)?, BoolOp::Cut)?.ok_or_else(|| failed("profile"))?;
+                cone = solidcraft_kernel::boolean(&cone, &solidcraft_kernel::loft_to_point(&cones.base, hole, centre)?, BoolOp::Cut)?
+                    .ok_or_else(|| failed("profile"))?;
             }
             let piece = solidcraft_kernel::boolean(&cone, &over, BoolOp::Intersect)?;
             if !stop {
@@ -382,7 +385,11 @@ fn cell(body: &Body, rec: &Brep, face: usize, (lo, hi): (f64, f64)) -> Result<Bo
             (FaceKind::Sphere { centre, radius, convex }, _) if seams_only(rec, f) => {
                 let (r_in, r_out) = ops::offset_radii(radius, (lo, hi), convex);
                 let outer = solidcraft_kernel::sphere(centre, r_out)?;
-                if r_in > 1e-6 { solidcraft_kernel::boolean(&outer, &solidcraft_kernel::sphere(centre, r_in)?, BoolOp::Cut)?.ok_or_else(|| failed("shell"))? } else { outer }
+                if r_in > 1e-6 {
+                    solidcraft_kernel::boolean(&outer, &solidcraft_kernel::sphere(centre, r_in)?, BoolOp::Cut)?.ok_or_else(|| failed("shell"))?
+                } else {
+                    outer
+                }
             }
             (FaceKind::Cylinder { axis, radius, convex, .. }, Some((base, length))) => {
                 let (r_in, r_out) = ops::offset_radii(radius, (lo, hi), convex);
@@ -512,7 +519,11 @@ fn wrap_to_edge(
             solidcraft_kernel::boolean(&disc(ops::bore_reach(r, depth))?, &disc(r)?, BoolOp::Cut)?.ok_or_else(|| failed("wall"))?
         };
         let wrapped = emboss_cylinder(&whole, plane, regions, depth)?;
-        let tool = if depth > 0.0 { solidcraft_kernel::boolean(&wrapped, &whole, BoolOp::Cut)? } else { solidcraft_kernel::boolean(&whole, &wrapped, BoolOp::Cut)? };
+        let tool = if depth > 0.0 {
+            solidcraft_kernel::boolean(&wrapped, &whole, BoolOp::Cut)?
+        } else {
+            solidcraft_kernel::boolean(&whole, &wrapped, BoolOp::Cut)?
+        };
         let tool = tool.ok_or_else(|| failed("the profiles"))?;
         keep_over(body, &rec, face, vec![tool], depth, true, &[])
     })
@@ -662,7 +673,11 @@ mod tests {
         let at = Vec3::new(0., 7.5, 5.);
         let side = (0..cone.face_count())
             .min_by(|a, b| {
-                let gap = |f: &usize| solidcraft_kernel::point_closest(at, &cone, solidcraft_kernel::Members::Faces(&[*f])).unwrap().map_or(f64::INFINITY, |h| h.distance);
+                let gap = |f: &usize| {
+                    solidcraft_kernel::point_closest(at, &cone, solidcraft_kernel::Members::Faces(&[*f]))
+                        .unwrap()
+                        .map_or(f64::INFINITY, |h| h.distance)
+                };
                 gap(a).total_cmp(&gap(b))
             })
             .unwrap();

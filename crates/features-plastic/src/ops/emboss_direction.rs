@@ -8,16 +8,15 @@
 //! ([`solidcore::surface::cylinder_wall`]); this picks the samples, compares those numbers with
 //! the tolerances and reports.
 
-use solidcore::query::section_corners::square_axes;
 use crate::emboss_direction as k;
+use solidcore::query::section_corners::square_axes;
 use solidcore_convert::{loop2, record_loop2, record_vec3, vec3};
 use solidcore_record::{Plane, Region2, Vec2, Vec3};
 
-use solidcore_ops::cylinder_wall::{wall_frame, WallFrame};
 use crate::ops::lay_frame::{
-    central_reach, central_shrink, crossing_side, lay_frame, lay_frame_at, line_step,
-    projected_stretch, roll_frame, toward, LaySurface,
+    LaySurface, central_reach, central_shrink, crossing_side, lay_frame, lay_frame_at, line_step, projected_stretch, roll_frame, toward,
 };
+use solidcore_ops::cylinder_wall::{WallFrame, wall_frame};
 
 pub use crate::emboss_direction::SIZE_TOLERANCE;
 pub use solidcraft_kernel::EmbossRefusal;
@@ -119,10 +118,7 @@ fn vec(a: [f64; 3]) -> Vec3 {
 
 /// Points along the profiles' outer loops to bound them by.
 fn outline_points(regions: &[Region2]) -> Vec<[f64; 2]> {
-    regions
-        .iter()
-        .flat_map(|r| k::loop_points(&loop2(&r.outer), 256))
-        .collect()
+    regions.iter().flat_map(|r| k::loop_points(&loop2(&r.outer), 256)).collect()
 }
 
 /// A depth and a number of profiles an emboss takes: finite, not zero, at most 1e6, and 1 to
@@ -132,11 +128,7 @@ fn outline_points(regions: &[Region2]) -> Vec<[f64; 2]> {
 /// [`EmbossRefusal::DepthOrProfiles`] otherwise.
 pub fn checked(depth: f64, profiles: usize) -> Result<(), EmbossRefusal> {
     let depth_ok = depth.is_finite() && depth.abs() >= 1e-6 && depth.abs() <= 1e6;
-    if depth_ok && (1..=4096).contains(&profiles) {
-        Ok(())
-    } else {
-        Err(EmbossRefusal::DepthOrProfiles)
-    }
+    if depth_ok && (1..=4096).contains(&profiles) { Ok(()) } else { Err(EmbossRefusal::DepthOrProfiles) }
 }
 
 /// The middle of the bounds of the profiles' outlines.
@@ -144,8 +136,7 @@ pub fn checked(depth: f64, profiles: usize) -> Result<(), EmbossRefusal> {
 /// # Errors
 /// [`EmbossRefusal::DepthOrProfiles`] for profiles with no points.
 pub fn middle(regions: &[Region2]) -> Result<Vec2, EmbossRefusal> {
-    let [u, v] =
-        k::bounds_middle(&outline_points(regions)).ok_or(EmbossRefusal::DepthOrProfiles)?;
+    let [u, v] = k::bounds_middle(&outline_points(regions)).ok_or(EmbossRefusal::DepthOrProfiles)?;
     Ok(Vec2::new(u, v))
 }
 
@@ -158,12 +149,7 @@ pub fn reach(regions: &[Region2], mid: Vec2) -> f64 {
 /// The world point of the sketch point `uv` of `plane`.
 #[must_use]
 pub fn sketch_point(plane: &Plane, uv: Vec2) -> Vec3 {
-    vec(k::frame_point(
-        arr(plane.origin),
-        arr(plane.x),
-        arr(plane.y),
-        [uv.x, uv.y],
-    ))
+    vec(k::frame_point(arr(plane.origin), arr(plane.x), arr(plane.y), [uv.x, uv.y]))
 }
 
 /// The unit normal of `plane`.
@@ -171,33 +157,16 @@ pub fn sketch_point(plane: &Plane, uv: Vec2) -> Vec3 {
 /// # Errors
 /// [`EmbossRefusal::BadSketchFrame`] for axes that are parallel or not finite.
 pub fn sketch_normal(plane: &Plane) -> Result<Vec3, EmbossRefusal> {
-    k::frame_normal(arr(plane.x), arr(plane.y))
-        .map(vec)
-        .ok_or(EmbossRefusal::BadSketchFrame)
+    k::frame_normal(arr(plane.x), arr(plane.y)).map(vec).ok_or(EmbossRefusal::BadSketchFrame)
 }
 
 /// The surface of a face of `kind` that a frame is laid on; `None` for a cone, torus or
 /// freeform face.
 fn lay_surface(kind: &FaceKind) -> Option<LaySurface> {
     Some(match *kind {
-        FaceKind::Plane { normal, offset } => LaySurface::Plane {
-            point: k::along([0.0; 3], arr(normal), offset),
-            normal: arr(normal),
-        },
-        FaceKind::Cylinder {
-            origin,
-            axis,
-            radius,
-            ..
-        } => LaySurface::Cylinder {
-            origin: arr(origin),
-            axis: arr(axis),
-            radius,
-        },
-        FaceKind::Sphere { centre, radius, .. } => LaySurface::Sphere {
-            centre: arr(centre),
-            radius,
-        },
+        FaceKind::Plane { normal, offset } => LaySurface::Plane { point: k::along([0.0; 3], arr(normal), offset), normal: arr(normal) },
+        FaceKind::Cylinder { origin, axis, radius, .. } => LaySurface::Cylinder { origin: arr(origin), axis: arr(axis), radius },
+        FaceKind::Sphere { centre, radius, .. } => LaySurface::Sphere { centre: arr(centre), radius },
         FaceKind::Other => return None,
     })
 }
@@ -216,14 +185,7 @@ pub struct Laid {
 /// misses it or the face is of another kind.
 #[must_use]
 pub fn point_under(kind: &FaceKind, plane: &Plane, mid: Vec2, near: Vec3) -> Option<Vec3> {
-    let f = lay_frame(
-        arr(plane.origin),
-        arr(plane.x),
-        arr(plane.y),
-        (mid.x, mid.y),
-        lay_surface(kind)?,
-        arr(near),
-    )?;
+    let f = lay_frame(arr(plane.origin), arr(plane.x), arr(plane.y), (mid.x, mid.y), lay_surface(kind)?, arr(near))?;
     Some(vec(f.at))
 }
 
@@ -237,32 +199,13 @@ pub fn point_under(kind: &FaceKind, plane: &Plane, mid: Vec2, near: Vec3) -> Opt
 /// wall or sphere.
 pub fn lay(kind: &FaceKind, plane: &Plane, mid: Vec2, near: Vec3) -> Result<Laid, EmbossRefusal> {
     let surface = lay_surface(kind).ok_or(EmbossRefusal::MiddleOffFace)?;
-    let f = lay_frame(
-        arr(plane.origin),
-        arr(plane.x),
-        arr(plane.y),
-        (mid.x, mid.y),
-        surface,
-        arr(near),
-    )
-    .ok_or(EmbossRefusal::MiddleOffFace)?;
+    let f = lay_frame(arr(plane.origin), arr(plane.x), arr(plane.y), (mid.x, mid.y), surface, arr(near)).ok_or(EmbossRefusal::MiddleOffFace)?;
     match kind {
-        FaceKind::Cylinder { convex: true, .. } if !f.facing => {
-            return Err(EmbossRefusal::FacesAwayFromWall)
-        }
-        FaceKind::Sphere { convex: true, .. } if !f.facing => {
-            return Err(EmbossRefusal::FacesAwayFromSphere)
-        }
+        FaceKind::Cylinder { convex: true, .. } if !f.facing => return Err(EmbossRefusal::FacesAwayFromWall),
+        FaceKind::Sphere { convex: true, .. } if !f.facing => return Err(EmbossRefusal::FacesAwayFromSphere),
         _ => {}
     }
-    Ok(Laid {
-        plane: Plane {
-            origin: vec(f.origin),
-            x: vec(f.x),
-            y: vec(f.y),
-        },
-        at: vec(f.at),
-    })
+    Ok(Laid { plane: Plane { origin: vec(f.origin), x: vec(f.x), y: vec(f.y) }, at: vec(f.at) })
 }
 
 /// The line along the sketch's normal through the middle of the profiles `mid`: its point there,
@@ -271,11 +214,7 @@ pub fn lay(kind: &FaceKind, plane: &Plane, mid: Vec2, near: Vec3) -> Result<Laid
 ///
 /// # Errors
 /// [`EmbossRefusal::BadSketchFrame`] for a sketch frame with no normal.
-pub fn line_under(
-    plane: &Plane,
-    mid: Vec2,
-    pick: Vec3,
-) -> Result<(Vec3, Vec3, Vec3), EmbossRefusal> {
+pub fn line_under(plane: &Plane, mid: Vec2, pick: Vec3) -> Result<(Vec3, Vec3, Vec3), EmbossRefusal> {
     let m = sketch_point(plane, mid);
     let n = sketch_normal(plane)?;
     Ok((m, n, vec(line_step(arr(m), arr(n), arr(pick)))))
@@ -287,47 +226,23 @@ pub fn line_under(
 /// # Errors
 /// [`EmbossRefusal::FacesAwayFromFace`] where the sketch faces the face's other side;
 /// [`EmbossRefusal::BadSketchFrame`] for a frame that cannot be laid.
-pub fn lay_on_normal(
-    plane: &Plane,
-    mid: Vec2,
-    at: Vec3,
-    normal: Vec3,
-) -> Result<Plane, EmbossRefusal> {
-    let f = lay_frame_at(
-        arr(plane.x),
-        arr(plane.y),
-        (mid.x, mid.y),
-        arr(at),
-        arr(normal),
-    )
-    .ok_or(EmbossRefusal::BadSketchFrame)?;
+pub fn lay_on_normal(plane: &Plane, mid: Vec2, at: Vec3, normal: Vec3) -> Result<Plane, EmbossRefusal> {
+    let f = lay_frame_at(arr(plane.x), arr(plane.y), (mid.x, mid.y), arr(at), arr(normal)).ok_or(EmbossRefusal::BadSketchFrame)?;
     if !f.facing {
         return Err(EmbossRefusal::FacesAwayFromFace);
     }
-    Ok(Plane {
-        origin: vec(f.origin),
-        x: vec(f.x),
-        y: vec(f.y),
-    })
+    Ok(Plane { origin: vec(f.origin), x: vec(f.x), y: vec(f.y) })
 }
 
 /// Points of the profiles' outlines and holes to check a face under, in `plane`: every
 /// segment's ends and points between, about 400 in all.
 #[must_use]
 pub fn outline_samples(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
-    let loops: Vec<_> = regions
-        .iter()
-        .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
-        .map(loop2)
-        .collect();
+    let loops: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).map(loop2).collect();
     let segs: Vec<_> = loops.iter().flat_map(|l| &l.segs).collect();
     let each = (400 / segs.len().max(1)).clamp(1, 4);
     let stride = segs.len() / 400 + 1;
-    segs.iter()
-        .step_by(stride)
-        .flat_map(|s| k::segment_points(s, each))
-        .map(|[u, v]| sketch_point(plane, Vec2::new(u, v)))
-        .collect()
+    segs.iter().step_by(stride).flat_map(|s| k::segment_points(s, each)).map(|[u, v]| sketch_point(plane, Vec2::new(u, v))).collect()
 }
 
 /// Normal to face on a cone, torus or freeform face: how much a length under the profiles
@@ -349,19 +264,8 @@ pub fn curved_stretch(normal: Vec3, normals: &[Vec3]) -> Result<f64, EmbossRefus
 /// each plane and the side kept) that hold the face under the profiles, either side of the
 /// tangent plane at `anchor` (unit `normal`) by the face's sag under them and the slab's reach.
 #[must_use]
-pub fn curved_sides(
-    anchor: Vec3,
-    normal: Vec3,
-    regions: &[Region2],
-    mid: Vec2,
-    (stretch, depth, tol): (f64, f64, f64),
-) -> [(Vec3, Vec3); 2] {
-    let band = k::sag_band(
-        reach(regions, mid),
-        stretch,
-        k::slab_reach(depth, false),
-        tol,
-    );
+pub fn curved_sides(anchor: Vec3, normal: Vec3, regions: &[Region2], mid: Vec2, (stretch, depth, tol): (f64, f64, f64)) -> [(Vec3, Vec3); 2] {
+    let band = k::sag_band(reach(regions, mid), stretch, k::slab_reach(depth, false), tol);
     k::band_sides(arr(anchor), arr(normal), band).map(|(p, side)| (vec(p), vec(side)))
 }
 
@@ -424,27 +328,13 @@ pub fn sphere_cones(
     // on a cylinder.
     let far = reach(regions, mid);
     if central_shrink(far, radius) > SIZE_TOLERANCE {
-        return Err(EmbossRefusal::ShrinksOnSphere {
-            most: central_reach(radius, SIZE_TOLERANCE),
-            reach: far,
-        });
+        return Err(EmbossRefusal::ShrinksOnSphere { most: central_reach(radius, SIZE_TOLERANCE), reach: far });
     }
-    let (origin, scale) = k::cone_base(arr(centre), radius, slab, arr(laid.origin))
-        .ok_or(EmbossRefusal::BadSketchFrame)?;
+    let (origin, scale) = k::cone_base(arr(centre), radius, slab, arr(laid.origin)).ok_or(EmbossRefusal::BadSketchFrame)?;
     let scaled = |l| record_loop2(&k::scaled_loop(&loop2(l), scale));
     Ok(SphereCones {
-        base: Plane {
-            origin: vec(origin),
-            x: laid.x,
-            y: laid.y,
-        },
-        profiles: regions
-            .iter()
-            .map(|r| Region2 {
-                outer: scaled(&r.outer),
-                holes: r.holes.iter().map(scaled).collect(),
-            })
-            .collect(),
+        base: Plane { origin: vec(origin), x: laid.x, y: laid.y },
+        profiles: regions.iter().map(|r| Region2 { outer: scaled(&r.outer), holes: r.holes.iter().map(scaled).collect() }).collect(),
         radii,
         slab,
     })
@@ -462,22 +352,10 @@ pub fn kept_whole(kept: f64, full: f64) -> bool {
 ///
 /// # Errors
 /// [`EmbossRefusal::BadSketchFrame`] for a `side` of no length.
-pub fn half_space(
-    min: Vec3,
-    max: Vec3,
-    o: Vec3,
-    side: Vec3,
-) -> Result<(Plane, f64), EmbossRefusal> {
+pub fn half_space(min: Vec3, max: Vec3, o: Vec3, side: Vec3) -> Result<(Plane, f64), EmbossRefusal> {
     let reach = k::past_reach(arr(min), arr(max), arr(o));
     let (x, y) = square_axes(vec3(side)).map_err(|_| EmbossRefusal::BadSketchFrame)?;
-    Ok((
-        Plane {
-            origin: o,
-            x: record_vec3(x),
-            y: record_vec3(y),
-        },
-        reach,
-    ))
+    Ok((Plane { origin: o, x: record_vec3(x), y: record_vec3(y) }, reach))
 }
 
 /// Normal to sketch, stopped, on a cylinder wall about `axis` through `o`: the half of the wall
@@ -486,9 +364,7 @@ pub fn half_space(
 /// # Errors
 /// [`EmbossRefusal::NormalAlongAxis`] where the sketch's normal runs along the axis.
 pub fn wall_half(o: Vec3, axis: Vec3, normal: Vec3, pick: Vec3) -> Result<Vec3, EmbossRefusal> {
-    crossing_side(arr(axis), arr(normal), k::from_point(arr(o), arr(pick)))
-        .map(vec)
-        .ok_or(EmbossRefusal::NormalAlongAxis)
+    crossing_side(arr(axis), arr(normal), k::from_point(arr(o), arr(pick))).map(vec).ok_or(EmbossRefusal::NormalAlongAxis)
 }
 
 /// Normal to sketch, stopped, on a sphere about `centre`: the half of it the pick `pick` is on.
@@ -496,29 +372,16 @@ pub fn wall_half(o: Vec3, axis: Vec3, normal: Vec3, pick: Vec3) -> Result<Vec3, 
 /// # Errors
 /// [`EmbossRefusal::BadSketchFrame`] for a normal of no length.
 pub fn sphere_half(centre: Vec3, normal: Vec3, pick: Vec3) -> Result<Vec3, EmbossRefusal> {
-    toward(arr(normal), k::from_point(arr(centre), arr(pick)))
-        .map(vec)
-        .ok_or(EmbossRefusal::BadSketchFrame)
+    toward(arr(normal), k::from_point(arr(centre), arr(pick))).map(vec).ok_or(EmbossRefusal::BadSketchFrame)
 }
 
 /// Where `plane` touches the wall (`o`, unit `axis`, `radius`; `convex` for an outside wall,
 /// which needs the plane's normal pointing away from the axis), within `tol`: the frame of the
 /// line of contact. `None` where it does not touch it.
 #[must_use]
-pub fn touches(
-    plane: &Plane,
-    (o, axis, radius, convex): (Vec3, Vec3, f64, bool),
-    tol: f64,
-) -> Option<WallFrame> {
+pub fn touches(plane: &Plane, (o, axis, radius, convex): (Vec3, Vec3, f64, bool), tol: f64) -> Option<WallFrame> {
     let normal = k::frame_normal(arr(plane.x), arr(plane.y))?;
-    wall_frame(
-        normal,
-        k::from_point(arr(o), arr(plane.origin)),
-        arr(axis),
-        radius,
-        convex,
-        tol,
-    )
+    wall_frame(normal, k::from_point(arr(o), arr(plane.origin)), arr(axis), radius, convex, tol)
 }
 
 /// A round beside a plane face, tangent to it, that an emboss can carry on onto.
@@ -544,12 +407,7 @@ pub struct TangentWall {
 ///
 /// # Errors
 /// [`EmbossRefusal::OntoSeveralWalls`] when they run onto more than one.
-pub fn onto_wall(
-    laid: &Plane,
-    regions: &[Region2],
-    walls: &[TangentWall],
-    tol: f64,
-) -> Result<Option<usize>, EmbossRefusal> {
+pub fn onto_wall(laid: &Plane, regions: &[Region2], walls: &[TangentWall], tol: f64) -> Result<Option<usize>, EmbossRefusal> {
     let points: Vec<[f64; 3]> = regions
         .iter()
         .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
@@ -563,14 +421,7 @@ pub fn onto_wall(
             let Some(side) = k::wall_side(w.angles, w.radius, tol) else {
                 return false;
             };
-            let contact = k::wall_point(
-                arr(w.origin),
-                arr(w.axis),
-                w.radius,
-                (w.frame.radial, w.frame.tangent),
-                0.0,
-                0.0,
-            );
+            let contact = k::wall_point(arr(w.origin), arr(w.axis), w.radius, (w.frame.radial, w.frame.tangent), 0.0, 0.0);
             k::past_contact(&points, contact, w.frame.tangent, side, tol)
         })
         .map(|(i, _)| i)
@@ -598,32 +449,10 @@ pub fn beside(wall: &TangentWall, tol: f64) -> bool {
 /// [`EmbossRefusal::BadSketchFrame`] where the frame cannot be rolled.
 pub fn rolled_onto(laid: &Plane, wall: &TangentWall) -> Result<(Vec3, Plane), EmbossRefusal> {
     let turn = k::middle_of(wall.angles);
-    let (origin, x, y) = roll_frame(
-        arr(laid.origin),
-        arr(laid.x),
-        arr(laid.y),
-        arr(wall.origin),
-        arr(wall.axis),
-        wall.radius,
-        turn,
-    )
-    .ok_or(EmbossRefusal::BadSketchFrame)?;
-    let on = k::wall_point(
-        arr(wall.origin),
-        arr(wall.axis),
-        wall.radius,
-        (wall.frame.radial, wall.frame.tangent),
-        turn,
-        k::middle_of(wall.heights),
-    );
-    Ok((
-        vec(on),
-        Plane {
-            origin: vec(origin),
-            x: vec(x),
-            y: vec(y),
-        },
-    ))
+    let (origin, x, y) = roll_frame(arr(laid.origin), arr(laid.x), arr(laid.y), arr(wall.origin), arr(wall.axis), wall.radius, turn)
+        .ok_or(EmbossRefusal::BadSketchFrame)?;
+    let on = k::wall_point(arr(wall.origin), arr(wall.axis), wall.radius, (wall.frame.radial, wall.frame.tangent), turn, k::middle_of(wall.heights));
+    Ok((vec(on), Plane { origin: vec(origin), x: vec(x), y: vec(y) }))
 }
 
 /// The whole wall a stopped wrap is built on before it is trimmed: the frame of its base disc
@@ -640,25 +469,11 @@ pub fn whole_wall(
     frame: &WallFrame,
     depth: f64,
 ) -> Result<(Plane, f64), EmbossRefusal> {
-    let points: Vec<[f64; 3]> = outline_points(regions)
-        .into_iter()
-        .map(|[u, v]| arr(sketch_point(plane, Vec2::new(u, v))))
-        .collect();
+    let points: Vec<[f64; 3]> = outline_points(regions).into_iter().map(|[u, v]| arr(sketch_point(plane, Vec2::new(u, v)))).collect();
     let span = k::heights(&points, arr(o), arr(axis)).ok_or(EmbossRefusal::DepthOrProfiles)?;
     let (z_lo, length) = k::padded(span, k::depth_margin(depth));
-    let y = if convex {
-        frame.tangent
-    } else {
-        k::reversed(frame.tangent)
-    };
-    Ok((
-        Plane {
-            origin: vec(k::along(arr(o), arr(axis), z_lo)),
-            x: vec(frame.radial),
-            y: vec(y),
-        },
-        length,
-    ))
+    let y = if convex { frame.tangent } else { k::reversed(frame.tangent) };
+    Ok((Plane { origin: vec(k::along(arr(o), arr(axis), z_lo)), x: vec(frame.radial), y: vec(y) }, length))
 }
 
 /// The radius a bore's whole wall is built out to for a stopped wrap: past the depth by the
@@ -672,12 +487,7 @@ pub fn bore_reach(radius: f64, depth: f64) -> f64 {
 /// base and length of the ring between its offsets. `None` where it does not go the whole way
 /// round.
 #[must_use]
-pub fn whole_turn_ring(
-    o: Vec3,
-    axis: Vec3,
-    angles: (f64, f64),
-    heights: (f64, f64),
-) -> Option<(Vec3, f64)> {
+pub fn whole_turn_ring(o: Vec3, axis: Vec3, angles: (f64, f64), heights: (f64, f64)) -> Option<(Vec3, f64)> {
     if !k::whole_turn(angles) {
         return None;
     }
@@ -691,32 +501,18 @@ pub fn whole_turn_ring(
 ///
 /// # Errors
 /// [`EmbossRefusal::BadSketchFrame`] for a sketch frame with no normal.
-pub fn through_body(
-    min: Vec3,
-    max: Vec3,
-    plane: &Plane,
-    depth: f64,
-) -> Result<(f64, f64), EmbossRefusal> {
+pub fn through_body(min: Vec3, max: Vec3, plane: &Plane, depth: f64) -> Result<(f64, f64), EmbossRefusal> {
     let normal = sketch_normal(plane)?;
-    let corners: Vec<[f64; 3]> = [min.x, max.x]
-        .into_iter()
-        .flat_map(|x| {
-            [min.y, max.y]
-                .into_iter()
-                .flat_map(move |y| [min.z, max.z].map(|z| [x, y, z]))
-        })
-        .collect();
-    let span = k::heights(&corners, arr(plane.origin), arr(normal))
-        .ok_or(EmbossRefusal::BadSketchFrame)?;
+    let corners: Vec<[f64; 3]> =
+        [min.x, max.x].into_iter().flat_map(|x| [min.y, max.y].into_iter().flat_map(move |y| [min.z, max.z].map(|z| [x, y, z]))).collect();
+    let span = k::heights(&corners, arr(plane.origin), arr(normal)).ok_or(EmbossRefusal::BadSketchFrame)?;
     Ok(k::widened(span, k::depth_margin(depth)))
 }
 
 /// Two unit axes square to each other and to `axis`, to measure angles round it by.
 #[must_use]
 pub fn axes_about(axis: Vec3) -> Option<(Vec3, Vec3)> {
-    square_axes(vec3(axis))
-        .ok()
-        .map(|(x, y)| (record_vec3(x), record_vec3(y)))
+    square_axes(vec3(axis)).ok().map(|(x, y)| (record_vec3(x), record_vec3(y)))
 }
 
 /// The distance between two points.
@@ -731,153 +527,46 @@ mod tests {
     use solidcore_record::Loop2;
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
-        Region2 {
-            outer: Loop2::polygon(&[
-                Vec2::new(x0, y0),
-                Vec2::new(x1, y0),
-                Vec2::new(x1, y1),
-                Vec2::new(x0, y1),
-            ]),
-            holes: vec![],
-        }
+        Region2 { outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]), holes: vec![] }
     }
 
-    const POST: FaceKind = FaceKind::Cylinder {
-        origin: Vec3::ZERO,
-        axis: Vec3 {
-            x: 0.0,
-            y: 0.0,
-            z: 1.0,
-        },
-        radius: 10.0,
-        convex: true,
-    };
+    const POST: FaceKind = FaceKind::Cylinder { origin: Vec3::ZERO, axis: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, radius: 10.0, convex: true };
 
     #[test]
     fn the_route_is_decided_by_the_face_kind_the_direction_and_the_stop() {
-        let plane = FaceKind::Plane {
-            normal: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-            offset: 0.0,
-        };
-        let ball = FaceKind::Sphere {
-            centre: Vec3::ZERO,
-            radius: 1.0,
-            convex: true,
-        };
+        let plane = FaceKind::Plane { normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, offset: 0.0 };
+        let ball = FaceKind::Sphere { centre: Vec3::ZERO, radius: 1.0, convex: true };
         assert_eq!(route(Direction::Sketch, false, &POST), Route::AsBefore);
-        assert_eq!(
-            route(Direction::Sketch, true, &POST),
-            Route::SketchToWallEdge
-        );
-        assert_eq!(
-            route(Direction::Sketch, true, &ball),
-            Route::SketchToSphereEdge
-        );
-        assert_eq!(
-            route(Direction::Sketch, true, &plane),
-            Route::SketchToFaceEdge
-        );
+        assert_eq!(route(Direction::Sketch, true, &POST), Route::SketchToWallEdge);
+        assert_eq!(route(Direction::Sketch, true, &ball), Route::SketchToSphereEdge);
+        assert_eq!(route(Direction::Sketch, true, &plane), Route::SketchToFaceEdge);
         assert_eq!(route(Direction::Face, true, &plane), Route::FaceOnPlane);
         assert_eq!(route(Direction::Face, false, &POST), Route::FaceOnWall);
         assert_eq!(route(Direction::Face, false, &ball), Route::FaceOnSphere);
-        assert_eq!(
-            route(Direction::Face, false, &FaceKind::Other),
-            Route::FaceOnCurved
-        );
+        assert_eq!(route(Direction::Face, false, &FaceKind::Other), Route::FaceOnCurved);
     }
 
     #[test]
     fn a_sketch_facing_into_an_outside_wall_is_refused_by_name() {
         // The plane y = 30 seen from -y: its normal points at the axis.
-        let inward = Plane {
-            origin: Vec3 {
-                x: 0.0,
-                y: 30.0,
-                z: 0.0,
-            },
-            x: Vec3 {
-                x: 1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            y: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-        };
-        let near = Vec3 {
-            x: 0.0,
-            y: 10.0,
-            z: 5.0,
-        };
-        assert_eq!(
-            lay(&POST, &inward, Vec2::new(0.0, 5.0), near),
-            Err(EmbossRefusal::FacesAwayFromWall)
-        );
-        let outward = Plane {
-            x: Vec3 {
-                x: -1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            ..inward
-        };
+        let inward = Plane { origin: Vec3 { x: 0.0, y: 30.0, z: 0.0 }, x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 0.0, z: 1.0 } };
+        let near = Vec3 { x: 0.0, y: 10.0, z: 5.0 };
+        assert_eq!(lay(&POST, &inward, Vec2::new(0.0, 5.0), near), Err(EmbossRefusal::FacesAwayFromWall));
+        let outward = Plane { x: Vec3 { x: -1.0, y: 0.0, z: 0.0 }, ..inward };
         let laid = lay(&POST, &outward, Vec2::new(0.0, 5.0), near).unwrap();
         assert!(distance(laid.at, near) < 1e-12);
-        assert_eq!(
-            lay(&FaceKind::Other, &outward, Vec2::new(0.0, 5.0), near),
-            Err(EmbossRefusal::MiddleOffFace)
-        );
+        assert_eq!(lay(&FaceKind::Other, &outward, Vec2::new(0.0, 5.0), near), Err(EmbossRefusal::MiddleOffFace));
     }
 
     #[test]
     fn a_profile_running_past_the_line_of_contact_runs_onto_that_wall_only() {
         // The plane y = 10 seen from +y touches the post along x = 0; a half wall runs from there
         // round towards -x.
-        let laid = Plane {
-            origin: Vec3 {
-                x: 0.0,
-                y: 10.0,
-                z: 0.0,
-            },
-            x: Vec3 {
-                x: -1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            y: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-        };
-        let frame = touches(
-            &laid,
-            (
-                Vec3::ZERO,
-                Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 1.0,
-                },
-                10.0,
-                true,
-            ),
-            1e-8,
-        )
-        .unwrap();
+        let laid = Plane { origin: Vec3 { x: 0.0, y: 10.0, z: 0.0 }, x: Vec3 { x: -1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 0.0, z: 1.0 } };
+        let frame = touches(&laid, (Vec3::ZERO, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, 10.0, true), 1e-8).unwrap();
         let wall = TangentWall {
             origin: Vec3::ZERO,
-            axis: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
+            axis: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
             radius: 10.0,
             frame,
             angles: (0.0, std::f64::consts::PI),
@@ -885,64 +574,19 @@ mod tests {
         };
         assert!(beside(&wall, 1e-8));
         // From x = 5 to -4: past the line by 4.
-        assert_eq!(
-            onto_wall(&laid, &[rect(-5.0, 1.0, 4.0, 2.0)], &[wall], 1e-8),
-            Ok(Some(0))
-        );
-        assert_eq!(
-            onto_wall(&laid, &[rect(-5.0, 1.0, -1.0, 2.0)], &[wall], 1e-8),
-            Ok(None)
-        );
-        assert_eq!(
-            onto_wall(&laid, &[rect(-5.0, 1.0, 4.0, 2.0)], &[wall, wall], 1e-8),
-            Err(EmbossRefusal::OntoSeveralWalls { count: 2 })
-        );
+        assert_eq!(onto_wall(&laid, &[rect(-5.0, 1.0, 4.0, 2.0)], &[wall], 1e-8), Ok(Some(0)));
+        assert_eq!(onto_wall(&laid, &[rect(-5.0, 1.0, -1.0, 2.0)], &[wall], 1e-8), Ok(None));
+        assert_eq!(onto_wall(&laid, &[rect(-5.0, 1.0, 4.0, 2.0)], &[wall, wall], 1e-8), Err(EmbossRefusal::OntoSeveralWalls { count: 2 }));
         let (on, rolled) = rolled_onto(&laid, &wall).unwrap();
-        assert!(
-            distance(
-                on,
-                Vec3 {
-                    x: -10.0,
-                    y: 0.0,
-                    z: 10.0
-                }
-            ) < 1e-9,
-            "{on:?}"
-        );
+        assert!(distance(on, Vec3 { x: -10.0, y: 0.0, z: 10.0 }) < 1e-9, "{on:?}");
         // Rolled a quarter turn, the frame touches the wall along x = -10, its x along -y; its
         // origin lay on the first line of contact, a quarter turn of arc (5π) back along -x.
-        assert!(
-            distance(
-                rolled.origin,
-                Vec3 {
-                    x: -10.0,
-                    y: 5.0 * std::f64::consts::PI,
-                    z: 0.0
-                }
-            ) < 1e-9,
-            "{rolled:?}"
-        );
+        assert!(distance(rolled.origin, Vec3 { x: -10.0, y: 5.0 * std::f64::consts::PI, z: 0.0 }) < 1e-9, "{rolled:?}");
     }
 
     #[test]
     fn a_sphere_refuses_profiles_reaching_too_far_and_depths_reaching_its_centre() {
-        let laid = Plane {
-            origin: Vec3 {
-                x: 0.0,
-                y: 10.0,
-                z: 0.0,
-            },
-            x: Vec3 {
-                x: -1.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            y: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-        };
+        let laid = Plane { origin: Vec3 { x: 0.0, y: 10.0, z: 0.0 }, x: Vec3 { x: -1.0, y: 0.0, z: 0.0 }, y: Vec3 { x: 0.0, y: 0.0, z: 1.0 } };
         let ball = (Vec3::ZERO, 10.0, true);
         let small = [rect(-2.0, -1.0, 2.0, 1.0)];
         let cones = sphere_cones(ball, &laid, &small, Vec2::new(0.0, 0.0), 1.0, 1e-7).unwrap();
@@ -950,37 +594,17 @@ mod tests {
         assert!((cones.base.origin.y - 12.0).abs() < 1e-12);
         let big = [rect(-5.0, -5.0, 5.0, 5.0)];
         match sphere_cones(ball, &laid, &big, Vec2::new(0.0, 0.0), 1.0, 1e-7) {
-            Err(e @ EmbossRefusal::ShrinksOnSphere { .. }) => assert!(
-                e.to_string().contains("within 10% only within 3.33 mm"),
-                "{e}"
-            ),
+            Err(e @ EmbossRefusal::ShrinksOnSphere { .. }) => assert!(e.to_string().contains("within 10% only within 3.33 mm"), "{e}"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(
-            sphere_cones(ball, &laid, &small, Vec2::new(0.0, 0.0), -10.5, 1e-7),
-            Err(EmbossRefusal::DepthReachesCentre)
-        );
+        assert_eq!(sphere_cones(ball, &laid, &small, Vec2::new(0.0, 0.0), -10.5, 1e-7), Err(EmbossRefusal::DepthReachesCentre));
     }
 
     #[test]
     fn a_whole_turn_wall_takes_a_ring_and_a_part_wall_does_not() {
-        let z = Vec3 {
-            x: 0.0,
-            y: 0.0,
-            z: 1.0,
-        };
+        let z = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
         let tau = std::f64::consts::TAU;
-        assert_eq!(
-            whole_turn_ring(Vec3::ZERO, z, (0.0, tau), (2.0, 5.0)),
-            Some((
-                Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 2.0
-                },
-                3.0
-            ))
-        );
+        assert_eq!(whole_turn_ring(Vec3::ZERO, z, (0.0, tau), (2.0, 5.0)), Some((Vec3 { x: 0.0, y: 0.0, z: 2.0 }, 3.0)));
         assert_eq!(whole_turn_ring(Vec3::ZERO, z, (0.0, 3.0), (2.0, 5.0)), None);
         assert_eq!(checked(0.0, 1), Err(EmbossRefusal::DepthOrProfiles));
         assert_eq!(checked(1.0, 0), Err(EmbossRefusal::DepthOrProfiles));

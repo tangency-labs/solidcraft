@@ -50,31 +50,21 @@ pub fn segment_point(seg: &Seg2, t: f64) -> [f64; 2] {
 #[must_use]
 pub fn segment_points(seg: &Seg2, count: usize) -> Vec<[f64; 2]> {
     let n = count.max(1);
-    (0..n)
-        .map(|i| segment_point(seg, i as f64 / n as f64))
-        .collect()
+    (0..n).map(|i| segment_point(seg, i as f64 / n as f64)).collect()
 }
 
 /// The middle of the bounds of `points`; `None` for no points.
 #[must_use]
 pub fn bounds_middle(points: &[[f64; 2]]) -> Option<[f64; 2]> {
     let first = *points.first()?;
-    let (lo, hi) = points.iter().fold((first, first), |(l, h), p| {
-        (
-            [l[0].min(p[0]), l[1].min(p[1])],
-            [h[0].max(p[0]), h[1].max(p[1])],
-        )
-    });
+    let (lo, hi) = points.iter().fold((first, first), |(l, h), p| ([l[0].min(p[0]), l[1].min(p[1])], [h[0].max(p[0]), h[1].max(p[1])]));
     Some([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5])
 }
 
 /// How far the farthest of `points` is from `from`.
 #[must_use]
 pub fn reach(points: &[[f64; 2]], from: [f64; 2]) -> f64 {
-    points
-        .iter()
-        .map(|p| det::hypot(p[0] - from[0], p[1] - from[1]))
-        .fold(0.0, f64::max)
+    points.iter().map(|p| det::hypot(p[0] - from[0], p[1] - from[1])).fold(0.0, f64::max)
 }
 
 /// The point `(u, v)` of the frame (`origin`, `x`, `y`).
@@ -86,9 +76,7 @@ pub fn frame_point(origin: [f64; 3], x: [f64; 3], y: [f64; 3], [u, v_]: [f64; 2]
 /// The unit normal `x × y` of a frame; `None` where `x` and `y` are parallel or not finite.
 #[must_use]
 pub fn frame_normal(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
-    v(x).cross(v(y))
-        .length_and_unit()
-        .map(|(_, n)| n.to_array())
+    v(x).cross(v(y)).length_and_unit().map(|(_, n)| n.to_array())
 }
 
 /// The point `t` along `direction` from `p`.
@@ -113,11 +101,7 @@ pub fn slab_reach(depth: f64, exact: bool) -> (f64, f64) {
     let d = depth.abs();
     let overlap = (d * 0.2).clamp(0.1, 2.0);
     let past = if exact { overlap } else { 0.0 };
-    if depth > 0.0 {
-        (-overlap, d + past)
-    } else {
-        (-d - past, overlap)
-    }
+    if depth > 0.0 { (-overlap, d + past) } else { (-d - past, overlap) }
 }
 
 /// The inner and outer radii of the offsets `lo` and `hi` (along the outward normal) of a
@@ -125,11 +109,7 @@ pub fn slab_reach(depth: f64, exact: bool) -> (f64, f64) {
 /// centre.
 #[must_use]
 pub fn offset_radii(radius: f64, (lo, hi): (f64, f64), convex: bool) -> (f64, f64) {
-    if convex {
-        (radius + lo, radius + hi)
-    } else {
-        (radius - hi, radius - lo)
-    }
+    if convex { (radius + lo, radius + hi) } else { (radius - hi, radius - lo) }
 }
 
 /// The base of the cones a sphere's emboss is built from: the tangent plane at `contact` on the
@@ -137,12 +117,7 @@ pub fn offset_radii(radius: f64, (lo, hi): (f64, f64), convex: bool) -> (f64, f6
 /// `(lo, hi)` by 1. Returns the scaled contact point and the scale, which a profile drawn in the
 /// tangent plane about that point takes too.
 #[must_use]
-pub fn cone_base(
-    centre: [f64; 3],
-    radius: f64,
-    (lo, hi): (f64, f64),
-    contact: [f64; 3],
-) -> Option<([f64; 3], f64)> {
+pub fn cone_base(centre: [f64; 3], radius: f64, (lo, hi): (f64, f64), contact: [f64; 3]) -> Option<([f64; 3], f64)> {
     let k = (radius + lo.abs().max(hi.abs()) + 1.0) / radius;
     let origin = v(centre) + (v(contact) - v(centre)) * k;
     let origin = origin.to_array();
@@ -159,29 +134,9 @@ pub fn scaled_loop(l: &Loop2, k: f64) -> Loop2 {
             .iter()
             .map(|seg| match *seg {
                 Seg2::Line { a, b } => Seg2::Line { a: s(a), b: s(b) },
-                Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep,
-                } => Seg2::Arc {
-                    center: s(center),
-                    radius: radius * k,
-                    start,
-                    sweep,
-                },
-                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
-                    p0: s(p0),
-                    p1: s(p1),
-                    p2: s(p2),
-                    p3: s(p3),
-                },
-                Seg2::Conic { a, apex, b, w } => Seg2::Conic {
-                    a: s(a),
-                    apex: s(apex),
-                    b: s(b),
-                    w,
-                },
+                Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: s(center), radius: radius * k, start, sweep },
+                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: s(p0), p1: s(p1), p2: s(p2), p3: s(p3) },
+                Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: s(a), apex: s(apex), b: s(b), w },
                 Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(s) },
             })
             .collect(),
@@ -211,14 +166,7 @@ pub fn heights(points: &[[f64; 3]], o: [f64; 3], direction: [f64; 3]) -> Option<
     if points.is_empty() {
         return None;
     }
-    Some(
-        points
-            .iter()
-            .map(|p| (v(*p) - v(o)).dot(v(direction)))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
-                (l.min(x), h.max(x))
-            }),
-    )
+    Some(points.iter().map(|p| (v(*p) - v(o)).dot(v(direction))).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x))))
 }
 
 /// Whether a wall face spanning the angles `lo ..= hi` about its axis goes the whole way round.
@@ -252,29 +200,14 @@ pub fn wall_side((lo, hi): (f64, f64), radius: f64, tol: f64) -> Option<f64> {
 /// that line by more than `tol` on the wall's `side` (`1.0` along `tangent`, `-1.0` against it):
 /// a profile there runs off the plane onto the wall.
 #[must_use]
-pub fn past_contact(
-    points: &[[f64; 3]],
-    contact: [f64; 3],
-    tangent: [f64; 3],
-    side: f64,
-    tol: f64,
-) -> bool {
-    points
-        .iter()
-        .any(|p| (v(*p) - v(contact)).dot(v(tangent)) * side > tol)
+pub fn past_contact(points: &[[f64; 3]], contact: [f64; 3], tangent: [f64; 3], side: f64, tol: f64) -> bool {
+    points.iter().any(|p| (v(*p) - v(contact)).dot(v(tangent)) * side > tol)
 }
 
 /// The point at angle `turn` (from `radial` towards `tangent`) round the wall of `radius` about
 /// the axis through `o` along unit `axis`, `height` along it.
 #[must_use]
-pub fn wall_point(
-    o: [f64; 3],
-    axis: [f64; 3],
-    radius: f64,
-    (radial, tangent): ([f64; 3], [f64; 3]),
-    turn: f64,
-    height: f64,
-) -> [f64; 3] {
+pub fn wall_point(o: [f64; 3], axis: [f64; 3], radius: f64, (radial, tangent): ([f64; 3], [f64; 3]), turn: f64, height: f64) -> [f64; 3] {
     let (sin, cos) = det::sin_cos(turn);
     (v(along(o, axis, height)) + (v(radial) * cos + v(tangent) * sin) * radius).to_array()
 }
@@ -315,10 +248,7 @@ pub fn depth_margin(depth: f64) -> f64 {
 /// the side kept.
 #[must_use]
 pub fn band_sides(anchor: [f64; 3], normal: [f64; 3], band: f64) -> [([f64; 3], [f64; 3]); 2] {
-    [
-        (along(anchor, normal, -band), normal),
-        (along(anchor, normal, band), reversed(normal)),
-    ]
+    [(along(anchor, normal, -band), normal), (along(anchor, normal, band), reversed(normal))]
 }
 
 /// Whether the volume `kept` is the whole volume `full`, to the volumes' rounding.
@@ -347,14 +277,7 @@ mod tests {
     fn square(a: f64, b: f64) -> Loop2 {
         let p = |x, y| Point2::new(x, y);
         let corners = [p(a, a), p(b, a), p(b, b), p(a, b)];
-        Loop2 {
-            segs: (0..4)
-                .map(|i| Seg2::Line {
-                    a: corners[i],
-                    b: corners[(i + 1) % 4],
-                })
-                .collect(),
-        }
+        Loop2 { segs: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect() }
     }
 
     #[test]
@@ -368,14 +291,7 @@ mod tests {
 
     #[test]
     fn a_circle_is_bounded_by_its_points_and_scales_about_the_origin() {
-        let circle = Loop2 {
-            segs: vec![Seg2::Arc {
-                center: Point2::new(2.0, 0.0),
-                radius: 1.0,
-                start: 0.0,
-                sweep: TAU,
-            }],
-        };
+        let circle = Loop2 { segs: vec![Seg2::Arc { center: Point2::new(2.0, 0.0), radius: 1.0, start: 0.0, sweep: TAU }] };
         let points = loop_points(&circle, 4);
         assert_eq!(points.len(), 5);
         let mid = bounds_middle(&points).unwrap();
@@ -419,28 +335,9 @@ mod tests {
         // The plane y = 10 touches the wall about z of radius 10 along x = 0; the wall runs
         // towards -x. A point at x = -1 lies past the line; one at x = 4 does not.
         let (contact, tangent) = ([0.0, 10.0, 0.0], [-1.0, 0.0, 0.0]);
-        assert!(past_contact(
-            &[[-1.0, 10.0, 3.0]],
-            contact,
-            tangent,
-            1.0,
-            tol
-        ));
-        assert!(!past_contact(
-            &[[4.0, 10.0, 3.0]],
-            contact,
-            tangent,
-            1.0,
-            tol
-        ));
-        let p = wall_point(
-            [0.0; 3],
-            [0.0, 0.0, 1.0],
-            10.0,
-            ([0.0, 1.0, 0.0], tangent),
-            std::f64::consts::FRAC_PI_2,
-            5.0,
-        );
+        assert!(past_contact(&[[-1.0, 10.0, 3.0]], contact, tangent, 1.0, tol));
+        assert!(!past_contact(&[[4.0, 10.0, 3.0]], contact, tangent, 1.0, tol));
+        let p = wall_point([0.0; 3], [0.0, 0.0, 1.0], 10.0, ([0.0, 1.0, 0.0], tangent), std::f64::consts::FRAC_PI_2, 5.0);
         assert!(distance(p, [-10.0, 0.0, 5.0]) < 1e-12);
     }
 
@@ -450,14 +347,7 @@ mod tests {
         let s = std::f64::consts::SQRT_2 - 1.0;
         assert!((sag_band(2.0, s, (-0.2, 1.0), 0.0) - 3.0).abs() < 1e-12);
         assert_eq!(heights(&[], [0.0; 3], [0.0, 0.0, 1.0]), None);
-        assert_eq!(
-            heights(
-                &[[0.0, 0.0, 2.0], [1.0, 1.0, -1.0]],
-                [0.0; 3],
-                [0.0, 0.0, 1.0]
-            ),
-            Some((-1.0, 2.0))
-        );
+        assert_eq!(heights(&[[0.0, 0.0, 2.0], [1.0, 1.0, -1.0]], [0.0; 3], [0.0, 0.0, 1.0]), Some((-1.0, 2.0)));
         assert!((past_reach([0.0; 3], [3.0, 4.0, 0.0], [3.0, 4.0, 0.0]) - 11.0).abs() < 1e-12);
         assert_eq!(padded((1.0, 3.0), 0.5), (0.5, 3.0));
         assert_eq!(widened((1.0, 3.0), 0.5), (0.5, 3.5));
@@ -467,9 +357,6 @@ mod tests {
         assert_eq!(low, ([0.0, 0.0, -2.0], [0.0, 0.0, 1.0]));
         assert_eq!(high, ([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]));
         assert_eq!(bore_reach(10.0, -1.0), 13.0);
-        assert_eq!(
-            frame_normal([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-            Some([0.0, 0.0, 1.0])
-        );
+        assert_eq!(frame_normal([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), Some([0.0, 0.0, 1.0]));
     }
 }

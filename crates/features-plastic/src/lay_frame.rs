@@ -12,11 +12,7 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -85,14 +81,7 @@ pub struct LaidFrame {
 /// it, the one nearer `near`. `None` where the line along the normal misses the surface or runs
 /// along it, or the input is not finite.
 #[must_use]
-pub fn lay_frame(
-    origin: [f64; 3],
-    x: [f64; 3],
-    y: [f64; 3],
-    (u, v): (f64, f64),
-    surface: LaySurface,
-    near: [f64; 3],
-) -> Option<LaidFrame> {
+pub fn lay_frame(origin: [f64; 3], x: [f64; 3], y: [f64; 3], (u, v): (f64, f64), surface: LaySurface, near: [f64; 3]) -> Option<LaidFrame> {
     let normal = unit(cross(x, y))?;
     let p = add(origin, add(scale(x, u), scale(y, v)));
     let (at, face_normal) = match surface {
@@ -105,11 +94,7 @@ pub fn lay_frame(
             let t = dot(sub(point, p), n) / along;
             (add(p, scale(normal, t)), n)
         }
-        LaySurface::Cylinder {
-            origin: o,
-            axis,
-            radius,
-        } => {
+        LaySurface::Cylinder { origin: o, axis, radius } => {
             let axis = unit(axis)?;
             if !(radius.is_finite() && radius > 0.0) {
                 return None;
@@ -145,66 +130,33 @@ pub fn lay_frame(
 
 /// Of the two points `p + t normal` with `a t² + 2 b t + c = 0` (`disc` = b² - a c), the one
 /// nearer `near`; `None` where there are none.
-fn nearer(
-    p: [f64; 3],
-    normal: [f64; 3],
-    (a, b, disc): (f64, f64, f64),
-    near: [f64; 3],
-) -> Option<[f64; 3]> {
+fn nearer(p: [f64; 3], normal: [f64; 3], (a, b, disc): (f64, f64, f64), near: [f64; 3]) -> Option<[f64; 3]> {
     if disc.is_nan() || disc < 0.0 || a.is_nan() || a <= 0.0 {
         return None;
     }
     let root = disc.sqrt();
     let [first, second] = [(-b - root) / a, (-b + root) / a].map(|t| add(p, scale(normal, t)));
     let gap = |h: [f64; 3]| dot(sub(h, near), sub(h, near));
-    Some(if gap(second) < gap(first) {
-        second
-    } else {
-        first
-    })
+    Some(if gap(second) < gap(first) { second } else { first })
 }
 
 /// Lays a frame (unit `x`, unit `y` square to it) so its point `(u, v)` lands on `at`, turned by the least rotation that takes its normal onto `face_normal` (the surface's
 /// unit normal at `at`), or onto its reverse where that is on the other side. `None` where the
 /// input is not finite.
 #[must_use]
-pub fn lay_frame_at(
-    x: [f64; 3],
-    y: [f64; 3],
-    (u, v): (f64, f64),
-    at: [f64; 3],
-    face_normal: [f64; 3],
-) -> Option<LaidFrame> {
+pub fn lay_frame_at(x: [f64; 3], y: [f64; 3], (u, v): (f64, f64), at: [f64; 3], face_normal: [f64; 3]) -> Option<LaidFrame> {
     let normal = unit(cross(x, y))?;
     let face_normal = unit(face_normal)?;
     let facing = dot(normal, face_normal) >= 0.0;
-    let target = if facing {
-        face_normal
-    } else {
-        scale(face_normal, -1.0)
-    };
+    let target = if facing { face_normal } else { scale(face_normal, -1.0) };
     // Rodrigues' rotation taking `normal` onto `target`; their dot is not negative here.
     let k = cross(normal, target);
     let c = dot(normal, target);
-    let turn = |w: [f64; 3]| {
-        add(
-            add(scale(w, c), cross(k, w)),
-            scale(k, dot(k, w) / (1.0 + c)),
-        )
-    };
+    let turn = |w: [f64; 3]| add(add(scale(w, c), cross(k, w)), scale(k, dot(k, w) / (1.0 + c)));
     let (lx, ly) = (unit(turn(x))?, unit(turn(y))?);
     let laid_origin = sub(at, add(scale(lx, u), scale(ly, v)));
     let all = [laid_origin, lx, ly, at];
-    all.iter()
-        .flatten()
-        .all(|c| c.is_finite())
-        .then_some(LaidFrame {
-            origin: laid_origin,
-            x: lx,
-            y: ly,
-            at,
-            facing,
-        })
+    all.iter().flatten().all(|c| c.is_finite()).then_some(LaidFrame { origin: laid_origin, x: lx, y: ly, at, facing })
 }
 
 /// The point of the line through `point` along the unit `direction` nearest `p`: a step of the
@@ -235,15 +187,8 @@ pub fn central_reach(radius: f64, shrink: f64) -> f64 {
 /// them, less 1. Infinite where a normal is square to `normal` or turned away from it.
 #[must_use]
 pub fn projected_stretch(normal: [f64; 3], normals: &[[f64; 3]]) -> f64 {
-    let least = normals
-        .iter()
-        .map(|n| dot(*n, normal))
-        .fold(1.0_f64, f64::min);
-    if least.is_nan() || least <= 0.0 {
-        f64::INFINITY
-    } else {
-        1.0 / least - 1.0
-    }
+    let least = normals.iter().map(|n| dot(*n, normal)).fold(1.0_f64, f64::min);
+    if least.is_nan() || least <= 0.0 { f64::INFINITY } else { 1.0 / least - 1.0 }
 }
 
 /// Rolls a frame tangent to a cylinder (axis through `axis_origin` along unit `axis`, radius
@@ -269,29 +214,17 @@ pub fn roll_frame(
         return None;
     }
     let w = sub(origin, axis_origin);
-    let radial = if dot(w, normal) < 0.0 {
-        scale(normal, -1.0)
-    } else {
-        normal
-    };
+    let radial = if dot(w, normal) < 0.0 { scale(normal, -1.0) } else { normal };
     let t = cross(axis, radial);
     let along = dot(w, t);
     let contact = sub(origin, scale(t, along));
     let (sin, cos) = solidcore::math::det::sin_cos(angle);
-    let turn = |v: [f64; 3]| {
-        add(
-            add(scale(v, cos), scale(cross(axis, v), sin)),
-            scale(axis, dot(axis, v) * (1.0 - cos)),
-        )
-    };
+    let turn = |v: [f64; 3]| add(add(scale(v, cos), scale(cross(axis, v), sin)), scale(axis, dot(axis, v) * (1.0 - cos)));
     let turned_t = turn(t);
     let rolled_contact = add(axis_origin, turn(sub(contact, axis_origin)));
     let rolled = add(rolled_contact, scale(turned_t, along - radius * angle));
     let all = [rolled, turn(x), turn(y)];
-    all.iter()
-        .flatten()
-        .all(|c| c.is_finite())
-        .then_some((rolled, turn(x), turn(y)))
+    all.iter().flatten().all(|c| c.is_finite()).then_some((rolled, turn(x), turn(y)))
 }
 
 /// The half of a cylinder a line along `normal` crosses once: the unit part of `normal` square
@@ -309,29 +242,18 @@ pub fn crossing_side(axis: [f64; 3], normal: [f64; 3], towards: [f64; 3]) -> Opt
 #[must_use]
 pub fn toward(direction: [f64; 3], towards: [f64; 3]) -> Option<[f64; 3]> {
     let d = unit(direction)?;
-    Some(if dot(towards, d) < 0.0 {
-        scale(d, -1.0)
-    } else {
-        d
-    })
+    Some(if dot(towards, d) < 0.0 { scale(d, -1.0) } else { d })
 }
 
 /// Whether two cylinders (a point of the axis, its unit direction, the radius, and whether the
 /// normal points away from the axis) are one surface within `tol`.
 #[must_use]
-pub fn same_cylinder(
-    a: ([f64; 3], [f64; 3], f64, bool),
-    b: ([f64; 3], [f64; 3], f64, bool),
-    tol: f64,
-) -> bool {
+pub fn same_cylinder(a: ([f64; 3], [f64; 3], f64, bool), b: ([f64; 3], [f64; 3], f64, bool), tol: f64) -> bool {
     let (ao, aa, ar, ac) = a;
     let (bo, ba, br, bc) = b;
     let w = sub(bo, ao);
     let off = sub(w, scale(aa, dot(w, aa)));
-    ac == bc
-        && (ar - br).abs() <= tol
-        && dot(aa, ba).abs() > 1.0 - 1e-8
-        && dot(off, off).sqrt() <= tol
+    ac == bc && (ar - br).abs() <= tol && dot(aa, ba).abs() > 1.0 - 1e-8 && dot(off, off).sqrt() <= tol
 }
 
 #[cfg(test)]
@@ -344,19 +266,8 @@ mod tests {
 
     #[test]
     fn a_frame_parallel_to_a_plane_moves_onto_it_unturned() {
-        let plane = LaySurface::Plane {
-            point: [0.0, 0.0, 5.0],
-            normal: [0.0, 0.0, 1.0],
-        };
-        let f = lay_frame(
-            [1.0, 2.0, 30.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            (3.0, 4.0),
-            plane,
-            [0.0; 3],
-        )
-        .unwrap();
+        let plane = LaySurface::Plane { point: [0.0, 0.0, 5.0], normal: [0.0, 0.0, 1.0] };
+        let f = lay_frame([1.0, 2.0, 30.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], (3.0, 4.0), plane, [0.0; 3]).unwrap();
         assert!(close(f.at, [4.0, 6.0, 5.0]));
         assert!(close(f.origin, [1.0, 2.0, 5.0]));
         assert!(close(f.x, [1.0, 0.0, 0.0]) && close(f.y, [0.0, 1.0, 0.0]));
@@ -366,31 +277,16 @@ mod tests {
     #[test]
     fn a_tilted_frame_turns_onto_a_plane_keeping_lengths() {
         let s = std::f64::consts::FRAC_1_SQRT_2;
-        let plane = LaySurface::Plane {
-            point: [0.0; 3],
-            normal: [0.0, 0.0, 1.0],
-        };
+        let plane = LaySurface::Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0] };
         // Tilted 45 degrees about x: its y runs up the slope.
-        let f = lay_frame(
-            [0.0, 0.0, 10.0],
-            [1.0, 0.0, 0.0],
-            [0.0, s, s],
-            (0.0, 0.0),
-            plane,
-            [0.0; 3],
-        )
-        .unwrap();
+        let f = lay_frame([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], [0.0, s, s], (0.0, 0.0), plane, [0.0; 3]).unwrap();
         assert!(close(f.at, [0.0, 10.0, 0.0]));
         assert!(close(f.x, [1.0, 0.0, 0.0]) && close(f.y, [0.0, 1.0, 0.0]));
     }
 
     #[test]
     fn a_frame_through_a_cylinders_axis_lands_on_the_side_nearest_the_pick() {
-        let wall = LaySurface::Cylinder {
-            origin: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-            radius: 10.0,
-        };
+        let wall = LaySurface::Cylinder { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], radius: 10.0 };
         // The XZ plane seen from +y: x is -X, y is Z.
         let (o, x, y) = ([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let front = lay_frame(o, x, y, (0.0, 3.0), wall, [0.0, 10.0, 0.0]).unwrap();
@@ -430,25 +326,14 @@ mod tests {
         let back = toward([0.0, 2.0, 0.0], [0.0, -1.0, 5.0]).unwrap();
         assert!(close(back, [0.0, -1.0, 0.0]));
         let wall = ([0.0; 3], z, 10.0, true);
-        assert!(same_cylinder(
-            wall,
-            ([0.0, 0.0, 7.0], [0.0, 0.0, -1.0], 10.0, true),
-            1e-9
-        ));
-        assert!(!same_cylinder(
-            wall,
-            ([0.0, 0.0, 7.0], z, 10.0, false),
-            1e-9
-        ));
+        assert!(same_cylinder(wall, ([0.0, 0.0, 7.0], [0.0, 0.0, -1.0], 10.0, true), 1e-9));
+        assert!(!same_cylinder(wall, ([0.0, 0.0, 7.0], z, 10.0, false), 1e-9));
         assert!(!same_cylinder(wall, ([0.1, 0.0, 0.0], z, 10.0, true), 1e-9));
     }
 
     #[test]
     fn a_frame_lands_on_a_sphere_on_the_side_nearest_the_pick_and_turns_square_to_it() {
-        let ball = LaySurface::Sphere {
-            centre: [0.0; 3],
-            radius: 10.0,
-        };
+        let ball = LaySurface::Sphere { centre: [0.0; 3], radius: 10.0 };
         // The XZ plane seen from +y; the point (6, 0) of it is x = -6.
         let (o, x, y) = ([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let f = lay_frame(o, x, y, (6.0, 0.0), ball, [0.0, 10.0, 0.0]).unwrap();
@@ -461,14 +346,7 @@ mod tests {
 
     #[test]
     fn a_frame_laid_at_a_point_keeps_its_point_there() {
-        let f = lay_frame_at(
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            (2.0, 3.0),
-            [5.0, 5.0, 5.0],
-            [0.0, 0.0, -2.0],
-        )
-        .unwrap();
+        let f = lay_frame_at([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], (2.0, 3.0), [5.0, 5.0, 5.0], [0.0, 0.0, -2.0]).unwrap();
         assert!(!f.facing && close(f.x, [1.0, 0.0, 0.0]) && close(f.y, [0.0, 1.0, 0.0]));
         assert!(close(f.origin, [3.0, 2.0, 5.0]));
     }
@@ -494,18 +372,11 @@ mod tests {
 
     #[test]
     fn a_line_missing_the_surface_or_along_its_axis_has_no_frame() {
-        let wall = LaySurface::Cylinder {
-            origin: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-            radius: 10.0,
-        };
+        let wall = LaySurface::Cylinder { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], radius: 10.0 };
         let o = [0.0, 30.0, 0.0];
         assert!(lay_frame(o, [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], (11.0, 0.0), wall, o).is_none());
         assert!(lay_frame(o, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], (0.0, 0.0), wall, o).is_none());
-        let plane = LaySurface::Plane {
-            point: [0.0; 3],
-            normal: [0.0, 0.0, 1.0],
-        };
+        let plane = LaySurface::Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0] };
         assert!(lay_frame(o, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], (0.0, 0.0), plane, o).is_none());
     }
 }

@@ -7,14 +7,7 @@ pub use crate::lay_frame::{LaidFrame, LaySurface};
 /// point `uv` along its normal, the nearer `near` of a cylinder's two
 /// ([`crate::lay_frame::lay_frame`]).
 #[must_use]
-pub fn lay_frame(
-    origin: [f64; 3],
-    x: [f64; 3],
-    y: [f64; 3],
-    uv: (f64, f64),
-    surface: LaySurface,
-    near: [f64; 3],
-) -> Option<LaidFrame> {
+pub fn lay_frame(origin: [f64; 3], x: [f64; 3], y: [f64; 3], uv: (f64, f64), surface: LaySurface, near: [f64; 3]) -> Option<LaidFrame> {
     crate::lay_frame::lay_frame(origin, x, y, uv, surface, near)
 }
 
@@ -44,11 +37,7 @@ pub fn crossing_side(axis: [f64; 3], normal: [f64; 3], towards: [f64; 3]) -> Opt
 /// Whether two cylinders (axis point, unit axis, radius, convex) are one surface within `tol`
 /// ([`crate::lay_frame::same_cylinder`]).
 #[must_use]
-pub fn same_cylinder(
-    a: ([f64; 3], [f64; 3], f64, bool),
-    b: ([f64; 3], [f64; 3], f64, bool),
-    tol: f64,
-) -> bool {
+pub fn same_cylinder(a: ([f64; 3], [f64; 3], f64, bool), b: ([f64; 3], [f64; 3], f64, bool), tol: f64) -> bool {
     crate::lay_frame::same_cylinder(a, b, tol)
 }
 
@@ -61,13 +50,7 @@ pub fn toward(direction: [f64; 3], towards: [f64; 3]) -> Option<[f64; 3]> {
 /// A frame (`x`, `y`) laid so its point `uv` lands on `at`, turned square to `face_normal`
 /// ([`crate::lay_frame::lay_frame_at`]).
 #[must_use]
-pub fn lay_frame_at(
-    x: [f64; 3],
-    y: [f64; 3],
-    uv: (f64, f64),
-    at: [f64; 3],
-    face_normal: [f64; 3],
-) -> Option<LaidFrame> {
+pub fn lay_frame_at(x: [f64; 3], y: [f64; 3], uv: (f64, f64), at: [f64; 3], face_normal: [f64; 3]) -> Option<LaidFrame> {
     crate::lay_frame::lay_frame_at(x, y, uv, at, face_normal)
 }
 
