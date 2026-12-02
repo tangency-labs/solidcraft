@@ -141,7 +141,14 @@ pub fn extent<K: Lines>(kernel: &K, m: &Member, ends: &[Option<Plane>; 2]) -> Re
 /// # Errors
 /// A [`TrimRefusal`]: the kernel's for the member or a target, two targets moving one end, or
 /// none meeting the member.
-pub fn trim<K: Lines>(kernel: &K, m: &Member, ends: &[Option<Plane>; 2], end: End, targets: &[Target<'_>], gap: f64) -> Result<[Option<Cut>; 2], TrimRefusal> {
+pub fn trim<K: Lines>(
+    kernel: &K,
+    m: &Member,
+    ends: &[Option<Plane>; 2],
+    end: End,
+    targets: &[Target<'_>],
+    gap: f64,
+) -> Result<[Option<Cut>; 2], TrimRefusal> {
     let axis = km::axis(kernel, &m.0, &frames(ends)).map_err(|why| TrimRefusal::Member { target: None, why })?;
     let mut out: [Option<Cut>; 2] = [None, None];
     let mut by: [Option<usize>; 2] = [None, None];
@@ -150,13 +157,12 @@ pub fn trim<K: Lines>(kernel: &K, m: &Member, ends: &[Option<Plane>; 2], end: En
         let cut = match target {
             Target::Member { member, ends: target_ends, side } => {
                 let target_axis = km::axis(kernel, &member.0, &frames(target_ends)).map_err(refused)?;
-                km::butt(kernel, &m.0, &axis, crate::convert::end(end), &member.0, &target_axis, side.map(crate::convert::side), gap).map_err(refused)?
+                km::butt(kernel, &m.0, &axis, crate::convert::end(end), &member.0, &target_axis, side.map(crate::convert::side), gap)
+                    .map_err(refused)?
             }
             Target::Plane(plane) => km::to_plane(kernel, &m.0, &axis, crate::convert::end(end), &Frame::of(plane), gap),
             Target::Point(at) => km::to_point(kernel, &m.0, &axis, crate::convert::end(end), v3(*at), gap),
-            Target::Line { at, along } => {
-                km::to_line(kernel, &m.0, &axis, crate::convert::end(end), v3(*at), v3(*along), gap).map_err(refused)?
-            }
+            Target::Line { at, along } => km::to_line(kernel, &m.0, &axis, crate::convert::end(end), v3(*at), v3(*along), gap).map_err(refused)?,
         };
         let Some((which, cut)) = cut else { continue };
         if let Some(first) = by.get(which).copied().flatten() {

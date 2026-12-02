@@ -14,9 +14,7 @@ pub enum Refusal {
     #[error("no plane square to the member")]
     Frame,
     /// Two consecutive curves do not meet; the index names the later curve.
-    #[error(
-        "curve {0} is not connected end to end in path order; pick the curves in order along the path"
-    )]
+    #[error("curve {0} is not connected end to end in path order; pick the curves in order along the path")]
     Connection(usize),
     /// Two consecutive curves do not have the same tangent; the index names the later curve.
     #[error("curve {0} is not tangent to the previous curve; draw a bend arc")]

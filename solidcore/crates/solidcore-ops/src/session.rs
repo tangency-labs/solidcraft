@@ -723,13 +723,7 @@ pub fn run_declining<T, R: std::fmt::Display>(
     kind: &'static str,
     f: impl FnOnce() -> std::result::Result<T, R>,
 ) -> Result<std::result::Result<T, R>> {
-    run(call, |_| {
-        Ok(Declining {
-            answer: f(),
-            kind,
-        })
-    })
-    .map(|d| d.answer)
+    run(call, |_| Ok(Declining { answer: f(), kind })).map(|d| d.answer)
 }
 
 /// The panic's message.

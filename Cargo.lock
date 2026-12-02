@@ -6479,10 +6479,9 @@ dependencies = [
 name = "solidcraft-features-frames"
 version = "0.54.0"
 dependencies = [
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

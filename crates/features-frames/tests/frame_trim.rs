@@ -4,9 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
+use solidcraft_features_frames::ops::frame_trim::{Cut, End, Member, Refusal, Side, Target, TrimRefusal, axis, extent, trim};
 use solidcraft_kernel::Solidcore;
 use solidcraft_kernel_api::{Plane, Vec2, Vec3};
-use solidcraft_features_frames::ops::frame_trim::{Cut, End, Member, Refusal, Side, Target, TrimRefusal, axis, extent, trim};
 
 /// A 45 × 45 bar centred on the line from `a` to `b` along +x, its section in y and z.
 fn rail(a: f64, b: f64) -> Member {
@@ -66,7 +66,10 @@ fn the_kernels_refusal_names_the_target_it_is_about() {
     let (rail, post) = (rail(100.0, 300.0), post());
     let none = [None, None];
     let away = [Target::Member { member: &post, ends: &none, side: Some(Side::Right) }];
-    assert_eq!(trim(&Solidcore, &rail, &none, End::Nearer, &away, 0.0).unwrap_err(), TrimRefusal::Member { target: Some(0), why: Refusal::FacesAway });
+    assert_eq!(
+        trim(&Solidcore, &rail, &none, End::Nearer, &away, 0.0).unwrap_err(),
+        TrimRefusal::Member { target: Some(0), why: Refusal::FacesAway }
+    );
     let along = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
     let bad = [None, Some(along)];
     assert_eq!(

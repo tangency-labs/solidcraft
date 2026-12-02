@@ -56,16 +56,7 @@ impl Piece {
     /// [`Refusal::Line`] or [`Refusal::Arc`] for data no line or arc of the kernel has, or a
     /// guarded kernel-call failure.
     pub fn from_data<K: Runtime>(kernel: &K, data: &PieceData) -> Result<Self, Failure<K::Error>> {
-        query(kernel, || {
-            km::Piece::from_parts(
-                v3(data.a),
-                v3(data.b),
-                v3(data.t0),
-                v3(data.t1),
-                crate::convert::segment(&data.segment),
-            )
-            .map(Piece)
-        })
+        query(kernel, || km::Piece::from_parts(v3(data.a), v3(data.b), v3(data.t0), v3(data.t1), crate::convert::segment(&data.segment)).map(Piece))
     }
 
     /// The line's length; `None` for a bend.
@@ -161,7 +152,13 @@ pub fn terminal_planes<K: Runtime>(kernel: &K, path: &[Piece], at: Vec2, turn: f
 ///
 /// # Errors
 /// The kernel's clearance refusal or a guarded kernel-call failure.
-pub fn check_bend_clearance<K: Runtime + Regions>(kernel: &K, path: &[Piece], region: &Region2, at: Vec2, turn: f64) -> Result<(), Failure<K::Error>> {
+pub fn check_bend_clearance<K: Runtime + Regions>(
+    kernel: &K,
+    path: &[Piece],
+    region: &Region2,
+    at: Vec2,
+    turn: f64,
+) -> Result<(), Failure<K::Error>> {
     if path.is_empty() || path.len() > 1000 {
         return Err(Failure::Geometry(Refusal::Count));
     }

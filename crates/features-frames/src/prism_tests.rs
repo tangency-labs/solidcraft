@@ -178,8 +178,14 @@ mod member {
         assert!(near(cut.normal.dot(n), 1.0), "{cut:?}");
         // On the cut plane, where it crosses the middle line: (200, 0, 0).
         assert!(near((Point3::new(200.0, 0.0, 0.0) - cut.origin).dot(n), 0.0), "{cut:?}");
-        assert_eq!(to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 0.0, 0.0), 0.0).unwrap_err(), Refusal::RunsAlong);
-        assert_eq!(to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(0.0, 0.0, 0.0), 0.0).unwrap_err(), Refusal::Degenerate);
+        assert_eq!(
+            to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 0.0, 0.0), 0.0).unwrap_err(),
+            Refusal::RunsAlong
+        );
+        assert_eq!(
+            to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(0.0, 0.0, 0.0), 0.0).unwrap_err(),
+            Refusal::Degenerate
+        );
     }
 
     /// A box's six faces (repeats among them): a move of 2 along each of the six, and for each of

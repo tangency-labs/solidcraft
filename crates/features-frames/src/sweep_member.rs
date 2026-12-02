@@ -124,7 +124,7 @@ impl Piece {
         let y = Vec3::from(plane.y_axis);
         let at = |p: Point2| Vec3::from(plane.origin) + x * p.x + y * p.y;
         match *segment {
-            Seg2::Line { a, b } => Self::line(at(a), at(b)),
+            Seg2::Line { a, b } => Self::line(at(v2(a)), at(v2(b))),
             Seg2::Arc { center, sweep, .. } => {
                 Self::arc(at(seg_start(segment)), at(seg_end(segment)), at(v2(center)), x.cross(y) * sweep.signum(), sweep.abs())
             }
