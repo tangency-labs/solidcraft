@@ -27,6 +27,7 @@
 use solidcore::error::{Result, SolidError};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
+use solidcore::topology::Brep;
 
 /// Two plane normals within this angle (radians) of each other are parallel; a normal within it
 /// of square to another is square. Picked well under any angle a person draws on purpose and well
@@ -460,7 +461,7 @@ pub fn strip_defects(sigma: &solidcore::prism::profile::Region2, d: solidcore::m
 /// exactly in P; those of the topology walk.
 pub fn footprint_on(
     k: &solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
+    t: &Brep,
     frame: &solidcore::eval::Frame,
     tol: f64,
 ) -> Result<Vec<solidcore::prism::profile::Region2>> {
@@ -513,7 +514,7 @@ pub fn footprint_on(
 /// `Unsupported` it was refused with before; those of the section.
 pub fn footprint_across(
     k: &solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
+    t: &Brep,
     frame: &solidcore::eval::Frame,
     tol: f64,
 ) -> Result<Vec<solidcore::prism::profile::Region2>> {
@@ -675,13 +676,7 @@ pub fn footprint_across(
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite; `Unsupported` for a far face
 /// whose outward side is not decided, or a section and face whose overlap is not decided; those
 /// of the reads and the section.
-pub fn passes_through(
-    k: &solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
-    t: &solidcore::topology::Brep,
-    frame: &solidcore::eval::Frame,
-    tol: f64,
-) -> Result<bool> {
+pub fn passes_through(k: &solidcore::kernel::Kernel, s: &Brep, t: &Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<bool> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -864,7 +859,7 @@ struct FaceRead {
 }
 
 /// Every face of `b` read over `frame` ([`FaceRead`]); nothing is changed and no region is built.
-fn read_faces(k: &solidcore::kernel::Kernel, b: &solidcore::topology::Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<Vec<FaceRead>> {
+fn read_faces(k: &solidcore::kernel::Kernel, b: &Brep, frame: &solidcore::eval::Frame, tol: f64) -> Result<Vec<FaceRead>> {
     let read = std::cell::RefCell::new(Vec::new());
     solidcore::prism::sheet::planar_face_regions(k, b, frame, tol, |face, normal| {
         let loops = solidcore::query::api_queries::face_get_boundary_loops(b, face)?;
@@ -920,12 +915,7 @@ fn frame_of(p: Plane) -> Result<solidcore::eval::Frame> {
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane; those of the
 /// face reads.
-pub fn slot_face(
-    k: &mut solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<Vec<solidcore::prism::profile::Region2>> {
+pub fn slot_face(k: &mut solidcore::kernel::Kernel, s: &Brep, p: Plane, tol: f64) -> Result<Vec<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -937,7 +927,7 @@ pub fn slot_face(
 /// [`slot_face`] in `frame` (`p`'s, already checked).
 fn face_regions_in(
     k: &mut solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
+    s: &Brep,
     p: Plane,
     frame: &solidcore::eval::Frame,
     tol: f64,
@@ -962,13 +952,7 @@ fn face_regions_in(
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane;
 /// `Unsupported` for an overlap not decided; those of the reads and the section.
-pub fn strip(
-    k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<Option<solidcore::prism::profile::Region2>> {
+pub fn strip(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, tol: f64) -> Result<Option<solidcore::prism::profile::Region2>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1026,7 +1010,7 @@ pub fn strip_across(sigma: &solidcore::prism::profile::Region2, d: solidcore::ma
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane; those of the
 /// face reads.
-pub fn slot_thickness(k: &mut solidcore::kernel::Kernel, s: &solidcore::topology::Brep, p: Plane, tol: f64) -> Result<Option<f64>> {
+pub fn slot_thickness(k: &mut solidcore::kernel::Kernel, s: &Brep, p: Plane, tol: f64) -> Result<Option<f64>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1064,7 +1048,7 @@ pub enum FarSide {
 /// placement cannot decide; those of the face reads.
 pub fn slot_thickness_under(
     k: &mut solidcore::kernel::Kernel,
-    s: &solidcore::topology::Brep,
+    s: &Brep,
     p: Plane,
     outline: &solidcore::prism::profile::Loop2,
     tol: f64,
@@ -1134,13 +1118,7 @@ fn boxes_apart(a: &solidcore::prism::profile::Loop2, b: &solidcore::prism::profi
 ///
 /// [`SolidError::InvalidInput`] for a bad plane, a `t_s` not finite and positive or an `over`
 /// not finite and non-negative; those of the extrusion.
-pub fn slot_prism(
-    k: &mut solidcore::kernel::Kernel,
-    p: Plane,
-    outline: &solidcore::prism::profile::Region2,
-    t_s: f64,
-    over: f64,
-) -> Result<solidcore::topology::Brep> {
+pub fn slot_prism(k: &mut solidcore::kernel::Kernel, p: Plane, outline: &solidcore::prism::profile::Region2, t_s: f64, over: f64) -> Result<Brep> {
     check_plane(p)?;
     if !(t_s.is_finite() && t_s > 0.0 && over.is_finite() && over >= 0.0) {
         return Err(invalid("the slot plate's thickness must be positive and the overshoot non-negative"));
@@ -1163,7 +1141,7 @@ pub fn tab_prism(
     d: solidcore::math::Vec2,
     outline: &solidcore::prism::profile::Region2,
     faces: (f64, f64),
-) -> Result<solidcore::topology::Brep> {
+) -> Result<Brep> {
     check_plane(p)?;
     if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
@@ -1196,8 +1174,8 @@ fn first_touch(t_faces: &[FaceRead], p: Plane, tol: f64) -> Result<Option<f64>> 
 /// from T's section by `p` (`across_has_area`); `frame` is `p`'s, already checked.
 fn sigma_of(
     k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
+    t: &Brep,
+    s: &Brep,
     p: Plane,
     frame: &solidcore::eval::Frame,
     touch: Option<f64>,
@@ -1259,13 +1237,7 @@ fn sigma_of(
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite or a bad plane;
 /// `Unsupported` for an overlap or a distance not decided, a face whose outward side is not
 /// decided; those of the reads, the section and [`pair`].
-pub fn pair_at(
-    k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    tol: f64,
-) -> Result<core::result::Result<PairJoint, PairSkip>> {
+pub fn pair_at(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, tol: f64) -> Result<core::result::Result<PairJoint, PairSkip>> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("tol must be positive and finite"));
     }
@@ -1360,14 +1332,7 @@ fn seg_distance(seg: &solidcore::prism::profile::Seg2, q: solidcore::math::Point
 /// # Errors
 ///
 /// Those of [`strip`]; [`SolidError::InvalidInput`] for a `near` that is not finite.
-pub fn contact_distance(
-    k: &mut solidcore::kernel::Kernel,
-    t: &solidcore::topology::Brep,
-    s: &solidcore::topology::Brep,
-    p: Plane,
-    near: Point3,
-    tol: f64,
-) -> Result<Option<f64>> {
+pub fn contact_distance(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, near: Point3, tol: f64) -> Result<Option<f64>> {
     if !(near.x.is_finite() && near.y.is_finite() && near.z.is_finite()) {
         return Err(invalid("the face pick is not finite"));
     }
