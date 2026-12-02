@@ -536,8 +536,9 @@ impl IntersectFailure {
 
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::StageFailed`] for
     /// [`IntersectFailure::StageFailed`] and [`IntersectFailure::Defect`], a defect;
-    /// [`ErrorKind::Missing`] for
-    /// [`IntersectFailure::Missing`], [`ErrorKind::OutsideDomain`] for
+    /// [`ErrorKind::Missing`] for [`IntersectFailure::Missing`],
+    /// [`IntersectFailure::NoEndSector`], [`IntersectFailure::NoSectorEdgeuse`] and
+    /// [`IntersectFailure::SurfaceCacheNotBuilt`], [`ErrorKind::OutsideDomain`] for
     /// [`IntersectFailure::OutsideDomain`], [`IntersectFailure::SeamJumpNotSnapped`] and
     /// [`IntersectFailure::ParameterOffClassifiedCurve`],
     /// [`ErrorKind::NotWithinTolerance`] for [`IntersectFailure::PointsWhereAPlaneCrosses`]
@@ -588,18 +589,53 @@ impl IntersectFailure {
             | Self::PositionNotAnEnd
             | Self::ReversalLeftNoPoints
             | Self::StartPointLost => ErrorKind::InvalidInput,
-            Self::CurveCacheNotBuilt => ErrorKind::Failed,
+            Self::ApproachHitBoundary
+            | Self::ApproachNotCertified { .. }
+            | Self::ApproachStepNotFound { .. }
+            | Self::BoundaryDropNotOneOrTwo { .. }
+            | Self::BoundaryFixRefused
+            | Self::CurveCacheNotBuilt
+            | Self::Failed(_)
+            | Self::Inconsistent(_)
+            | Self::IntervalCountsDiffer { .. }
+            | Self::IntervalEndMisplaced
+            | Self::IntervalNotDegenerate
+            | Self::LawParameterNotInverted { .. }
+            | Self::NoDeltaStep { .. }
+            | Self::NoFoot
+            | Self::NoIntersection
+            | Self::NoKnots
+            | Self::NotClassifiedWithinSamples { .. }
+            | Self::NotOnSplitEdges { .. }
+            | Self::NotOneFoot { .. }
+            | Self::OnlyInterval
+            | Self::PointClassNotInserted
+            | Self::RepairDidNotSettle { .. }
+            | Self::SeamTouchOffSeam
+            | Self::SphereTrimNotCertified { .. }
+            | Self::SqueezeStalled
+            | Self::StepTangentTooShort
+            | Self::Tangent
+            | Self::ThroughPointNotEvaluated
+            | Self::TouchesUnpaired { .. }
+            | Self::UvPolygonNotInDomain => ErrorKind::Failed,
             Self::DegenerateDomain
             | Self::DegenerateTangent
             | Self::NoSurfaceNormal
             | Self::PointAtEye
             | Self::TangentAlongNormal { .. } => ErrorKind::Degenerate,
-            Self::PointOutsideDomain { .. } => ErrorKind::OutsideDomain,
+            Self::Missing(_)
+            | Self::NoEndSector
+            | Self::NoSectorEdgeuse
+            | Self::SurfaceCacheNotBuilt => ErrorKind::Missing,
+            Self::OutsideDomain(_)
+            | Self::ParameterOffClassifiedCurve { .. }
+            | Self::PointOutsideDomain { .. }
+            | Self::SeamJumpNotSnapped => ErrorKind::OutsideDomain,
             Self::PointsWhereAPlaneCrosses { .. } | Self::MoveNotProved { .. } => {
                 ErrorKind::NotWithinTolerance
             }
             Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
-            _ => ErrorKind::of_status(self.comparison_status()),
         }
     }
 }
@@ -908,6 +944,102 @@ impl crate::SolidError {
 pub(super) mod tests {
     use super::*;
     use crate::SolidError;
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn intersect_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (IntersectFailure::ApproachHitBoundary, ErrorKind::Failed),
+            (
+                IntersectFailure::ApproachNotCertified { points: 16 },
+                ErrorKind::Failed,
+            ),
+            (
+                IntersectFailure::ApproachStepNotFound { tries: 3 },
+                ErrorKind::Failed,
+            ),
+            (
+                IntersectFailure::BoundaryDropNotOneOrTwo { found: 3 },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::BoundaryFixRefused, ErrorKind::Failed),
+            (IntersectFailure::Failed("x"), ErrorKind::Failed),
+            (IntersectFailure::Inconsistent("x"), ErrorKind::Failed),
+            (
+                IntersectFailure::IntervalCountsDiffer { this: 1, other: 2 },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::IntervalEndMisplaced, ErrorKind::Failed),
+            (IntersectFailure::IntervalNotDegenerate, ErrorKind::Failed),
+            (
+                IntersectFailure::LawParameterNotInverted { parameter: 0.5 },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::Missing("x"), ErrorKind::Missing),
+            (
+                IntersectFailure::NoDeltaStep { tries: 3 },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::NoEndSector, ErrorKind::Missing),
+            (IntersectFailure::NoFoot, ErrorKind::Failed),
+            (IntersectFailure::NoIntersection, ErrorKind::Failed),
+            (IntersectFailure::NoKnots, ErrorKind::Failed),
+            (IntersectFailure::NoSectorEdgeuse, ErrorKind::Missing),
+            (
+                IntersectFailure::NotClassifiedWithinSamples { limit: 8 },
+                ErrorKind::Failed,
+            ),
+            (
+                IntersectFailure::NotOnSplitEdges { parameter: 0.5 },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::NotOneFoot { found: 2 }, ErrorKind::Failed),
+            (IntersectFailure::OnlyInterval, ErrorKind::Failed),
+            (
+                IntersectFailure::OutsideDomain("x"),
+                ErrorKind::OutsideDomain,
+            ),
+            (
+                IntersectFailure::ParameterOffClassifiedCurve {
+                    past_end: true,
+                    distance: 1e-3,
+                    tolerance: 1e-6,
+                },
+                ErrorKind::OutsideDomain,
+            ),
+            (IntersectFailure::PointClassNotInserted, ErrorKind::Failed),
+            (
+                IntersectFailure::RepairDidNotSettle { restarts: 4 },
+                ErrorKind::Failed,
+            ),
+            (
+                IntersectFailure::SeamJumpNotSnapped,
+                ErrorKind::OutsideDomain,
+            ),
+            (IntersectFailure::SeamTouchOffSeam, ErrorKind::Failed),
+            (
+                IntersectFailure::SphereTrimNotCertified {
+                    why:
+                        crate::intersect::surface_intersector::sphere_span::SweepRefusal::TurnsBack,
+                },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::SqueezeStalled, ErrorKind::Failed),
+            (IntersectFailure::StepTangentTooShort, ErrorKind::Failed),
+            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Missing),
+            (IntersectFailure::Tangent, ErrorKind::Failed),
+            (
+                IntersectFailure::ThroughPointNotEvaluated,
+                ErrorKind::Failed,
+            ),
+            (
+                IntersectFailure::TouchesUnpaired { count: 3 },
+                ErrorKind::Failed,
+            ),
+            (IntersectFailure::UvPolygonNotInDomain, ErrorKind::Failed),
+        ]);
+    }
 
     #[test]
     fn intersect_failures_keep_the_status_and_kind_of_the_upstream_they_replace() {
