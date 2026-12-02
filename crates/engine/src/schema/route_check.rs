@@ -110,7 +110,8 @@ pub struct RouteTurn {
     /// The length of the bend's arc at `radius_mm`, in mm, or `null` with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arc_mm: Option<f64>,
-    /// How far the bend's arc reaches from the corner it rounds, in mm, or `null` with it.
+    /// The bend's sagitta: how far the arc dips from the chord joining its ends, in mm — how
+    /// much the bend cuts inside the polyline corner — or `null` with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bulge_mm: Option<f64>,
 }
@@ -126,19 +127,26 @@ pub struct RouteSlackLoop {
     pub depth_mm: f64,
 }
 
-/// The tube around the route, nearest to the parts it was checked against.
+/// The tube around the route, nearest to the parts it was checked against. With `od` given it
+/// is always present: a budget that stops the check before one measurement leaves the measured
+/// fields `null` and says where it stopped.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteClearance {
     /// The smallest gap over the motion, in mm: the mesh distance less both chord tolerances, so
-    /// it is never more than the real gap. A bend's outside is chorded across, short of the
-    /// cable's real reach there by the bend's `bulge_mm`.
-    pub min_mm: f64,
-    /// The pose of the smallest gap.
-    pub at_sample: usize,
-    /// The part the tube came nearest to, by name.
-    pub part: String,
-    /// The nearest point on that part, world, in mm.
-    pub at: [f64; 3],
+    /// it is never more than the real gap. `null`: the budget stopped before one measurement. A
+    /// bend's outside is chorded across, short of the cable's real reach at a bend — the turn's
+    /// `bulge_mm` gives the scale of that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_mm: Option<f64>,
+    /// The pose of the smallest gap, or `null` with `min_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_sample: Option<usize>,
+    /// The part the tube came nearest to, by name, or `null` with `min_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// The nearest point on that part, world, in mm, or `null` with `min_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
     /// The sample the check stopped at, or `null`: it ran to the end of the motion. Past the
     /// work or time budget it stops with what it found.
     #[serde(skip_serializing_if = "Option::is_none")]

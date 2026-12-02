@@ -148,7 +148,7 @@ pub(super) struct ContactGeometry {
 /// tessellation (made once per body content through the session's mesh cache), its offset in
 /// its component and the path placing it. `step` shrinks to a quarter of the thinnest body
 /// found, as a sweep's step. Mesh bodies are refused, as a contact sweep refuses them.
-fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64) -> Result<Vec<CachedBody>> {
+fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64, mesh_refused: &str) -> Result<Vec<CachedBody>> {
     let state = s.model.state();
     let doc = s.doc.active_assembly();
     let mut bodies = Vec::new();
@@ -173,7 +173,7 @@ fn bodies_under(s: &Session, keep: impl Fn(&[u64]) -> bool, step: &mut f64) -> R
         }
         for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
             if body.body.is_mesh() {
-                return Err(limit("contact sweep does not support mesh bodies; disable their contact set to move them"));
+                return Err(limit(mesh_refused));
             }
             if bodies.len() >= MAX_BODIES {
                 return Err(limit("too many bodies for a contact sweep"));
@@ -229,7 +229,12 @@ pub(super) struct AgainstBody {
 /// against chosen parts without contact sets: `route.check` measures its tube against these.
 pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<AgainstBody>> {
     let mut step = f64::INFINITY;
-    let bodies = bodies_under(s, |path| path.iter().any(|id| occurrences.contains(id)), &mut step)?;
+    let bodies = bodies_under(
+        s,
+        |path| path.iter().any(|id| occurrences.contains(id)),
+        &mut step,
+        "route check does not measure against mesh bodies; leave them out of `against`",
+    )?;
     let name = |path: &[u64]| {
         path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or_else(|| "root".to_string(), |o| o.name.clone())
     };
@@ -267,7 +272,12 @@ impl ContactGeometry {
             return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY });
         }
         let mut step = f64::INFINITY;
-        let bodies = bodies_under(s, |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))), &mut step)?;
+        let bodies = bodies_under(
+            s,
+            |path| sets.iter().any(|set| path.iter().any(|id| set.contains(id))),
+            &mut step,
+            "contact sweep does not support mesh bodies; disable their contact set to move them",
+        )?;
         let mut out = Self { bodies, pairs: Vec::new(), step };
         let mut pairs = BTreeSet::new();
         for set in sets {

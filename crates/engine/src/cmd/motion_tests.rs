@@ -3529,3 +3529,28 @@ fn route_check_reports_the_tubes_clearance_to_a_part() {
     );
     assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "against": ["Wall"], "joint": "Turn", "from": 0, "to": 360})).is_err());
 }
+
+#[test]
+fn route_check_clearance_stops_and_refuses_what_it_cannot_follow() {
+    let mut s = arm();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -50], "length": 10, "width": 100, "height": 100, "body_name": "Wall"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    let anchors = json!([{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}]);
+    // A budget that is gone at once stops the clearance with no measurement: the reply keeps
+    // the stop instead of losing the clearance.
+    let stopped = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": anchors, "od": 6, "against": ["Wall"], "budget_s": 0.000000001, "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    assert!(stopped["clearance"]["min_mm"].is_null(), "{stopped}");
+    assert_eq!(stopped["clearance"]["stopped_at"].as_u64(), Some(0), "{stopped}");
+    // A study that keys a parameter rebuilds parts as it plays: the checked meshes would be
+    // from before the rebuild, so clearance is refused.
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "30 mm"}));
+    run(&mut s, "motion.study", json!({"name": "Grow", "steps": 4, "params": [{"step": 2, "name": "reach", "value": "40 mm"}]}));
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "od": 6, "against": ["Wall"], "study": "Grow", "samples": 3})).is_err());
+}

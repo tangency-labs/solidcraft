@@ -9,8 +9,8 @@
 use solidcraft_geom::prelude::*;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::mesh_distance::TriangleSet;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
@@ -60,8 +60,8 @@ fn norm(a: [f64; 3]) -> f64 {
 /// The route's tube as triangle buffers in world coordinates: a prism along each span, with
 /// caps over the anchors. The cross-section polygon sits inside the cable's round surface by
 /// its chord, which the clearance takes off again; a bend's outside is chorded across, short of
-/// the cable's real reach there by the bend's `bulge_mm`. Winding is not read: distance queries
-/// do not see it.
+/// the cable's real reach at a bend — the turn's `bulge_mm` gives the scale of that. Winding is
+/// not read: distance queries do not see it.
 fn tube(route: &[[f64; 3]], radius: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let mut positions: Vec<Vec3> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
@@ -165,6 +165,15 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let clearance = match (od, p.get("against")) {
         (None, None) => None,
         (Some(od), Some(raw)) => {
+            // A study that keys configuration switches or parameter overrides rebuilds parts as
+            // it plays: the anchors ride placements and stay right, but the checked meshes would
+            // be the ones from before the rebuild.
+            if p.get("study").is_some() && s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).is_some_and(|m| m.has_model_keys()) {
+                return Err(bad(
+                    cmd,
+                    "clearance does not follow a study that rebuilds parts: give a study without model keys, or drive a `joint` from `from` to `to`",
+                ));
+            }
             let ids = super::occurrences(s, &json!({"occurrences": raw}), cmd)?;
             let bodies = super::contact_sweep::against_bodies(s, &ids)?;
             if bodies.is_empty() {
@@ -334,7 +343,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm,
             slack_loop: slack_loop.map(|(span, at_sample, depth_mm)| RouteSlackLoop { span, at_sample, depth_mm }),
-            clearance: clearance_best.map(|(at_sample, part, at, min_mm)| RouteClearance { min_mm, at_sample, part, at, stopped_at: clearance_stop }),
+            clearance: clearance.is_some().then(|| RouteClearance {
+                min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
+                at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),
+                part: clearance_best.as_ref().map(|(_, part, _, _)| part.clone()),
+                at: clearance_best.as_ref().map(|&(_, _, at, _)| at),
+                stopped_at: clearance_stop,
+            }),
             param_warnings: Vec::new(),
         },
     )
