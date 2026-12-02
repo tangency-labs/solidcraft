@@ -1267,6 +1267,9 @@ fn base_scene_key(app: &SolveApp) -> u64 {
         seam.order.hash(&mut h);
         seam.points.first().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).hash(&mut h);
     }
+    // A Thickness analysis draws bodies from their triangles with a value at each corner
+    // ([`thickness_of`]); its limits only change the colours, not the scene.
+    matches!(app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. })).hash(&mut h);
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -20192,6 +20195,27 @@ mod tests {
         assert_eq!(d.items().len(), 2, "a rim and a wall are two measurement targets");
         d.pick(&app.session, Sel::Face { body: b.name.clone(), index: faces[0] as usize, point: Vec3::new(-10.0, 0.0, 10.0) });
         assert_eq!(d.items().len(), 1, "a pick across the seam toggles the same wall");
+    }
+
+    /// Turning a Thickness analysis on builds the scene again (its bodies are drawn with a value
+    /// at each corner); its limits and the other analyses only shade it.
+    #[test]
+    fn a_thickness_analysis_builds_the_scene_again() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":4})).unwrap();
+        let plain = scene_key(&h.app);
+        h.app.run("inspect.draft", json!({})).unwrap();
+        assert_eq!(scene_key(&h.app), plain);
+        h.app.run("inspect.thickness", json!({"min": 2})).unwrap();
+        let measured = scene_key(&h.app);
+        assert_ne!(measured, plain);
+        h.app.run("inspect.thickness", json!({"min": 3, "max": 8})).unwrap();
+        assert_eq!(scene_key(&h.app), measured);
+        let st = h.app.session.model.state();
+        let map = thickness_of(&h.app, &st.bodies[0]).expect("a solid body is measured");
+        assert!(map.values.iter().all(|v| v.is_finite()));
+        h.app.run("inspect.thickness", json!({"clear": true})).unwrap();
+        assert_eq!(scene_key(&h.app), plain);
     }
 
     #[test]
