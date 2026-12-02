@@ -713,6 +713,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     "ui.findBrowser" => {
                                         crate::context_menu::run_item(app, &picked, chip_rect.left_top());
                                     }
+                                    "ui.attributes" => {
+                                        let name = app.session.doc.feature(fid).map(|f| f.name.clone()).unwrap_or_default();
+                                        crate::object_metadata_ui::open_attributes(app, solidcraft_engine::doc::MetadataTarget::Feature(fid), name);
+                                    }
                                     "edit" => {
                                         action_to_edit = Some(fid);
                                     }
@@ -2140,6 +2144,7 @@ fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, tar
     }
     if sel_count <= 1 {
         items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
+        items.push(Item::action("ui.attributes", solidcraft_ui_text::tr_by_id("ui.object_metadata.attributes"), "settings"));
     }
     let suppress_key = if is_suppressed { "timeline.unsuppress_features" } else { "timeline.suppress_features" };
     let suppress_icon = if is_suppressed { "eye" } else { "suppress" };

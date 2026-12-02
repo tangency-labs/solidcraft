@@ -2594,7 +2594,7 @@ fn attributes_item_for(app: &SolveApp, target: &Target) -> Option<Item> {
                 let name = app.session.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.name.as_str()).unwrap_or("");
                 json!({"target_type": "occurrence", "target": occ_id, "title": name})
             }
-            [Sel::Body { name }] | [Sel::Face { body: name, .. }] | [Sel::Edge { body: name, .. }] => {
+            [Sel::Body { name }] => {
                 json!({"target_type": "body", "target": name, "title": name})
             }
             [Sel::Feature { id }] => {
