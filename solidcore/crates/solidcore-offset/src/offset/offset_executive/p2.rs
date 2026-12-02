@@ -3018,7 +3018,7 @@ impl OffsetExecutive {
             open_use,
             interval.evaluate(0.5),
             true,
-            &Default::default(),
+            &crate::topology::edgeuse::p3::BinormalOptions::default(),
         )?;
         Ok(Some(OpeningTube {
             edge,
