@@ -22,6 +22,7 @@
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::compute_crvs_normal_written;
 use crate::curve::curve::{Curve, CurveKind};
+use crate::error::curve::CurveFailure;
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -350,12 +351,12 @@ pub fn prepare_curve_sweep(
     let mut orientation = None;
     if options.orient_profile_perpendicular_to_path {
         let as_curves: Vec<_> = profiles.iter().cloned().map(Curve::from).collect();
-        // Only `SM_ERR` takes the fallback; any other status keeps the normal
-        // `ComputeCrvsNormal` wrote ((0, 0, 1) for a zero normal), as upstream and the
-        // fork test `== SM_ERR` here
-        let (written, status) = compute_crvs_normal_written(k, &as_curves)?;
-        let mut normal = match status {
-            Some(e) if e.upstream_status() == Some(1001) => {
+        // A profile that is one straight line spans no plane (upstream's and the fork's
+        // `== SM_ERR` here): its normal is x crossed with its tangent. Any other failure
+        // keeps the normal `ComputeCrvsNormal` wrote ((0, 0, 1) for a zero normal)
+        let (written, failure) = compute_crvs_normal_written(k, &as_curves)?;
+        let mut normal = match failure {
+            Some(e) if e.curve_failure() == Some(&CurveFailure::SingleLinearCurve) => {
                 let first = profiles
                     .first()
                     .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoProfiles))?;
@@ -424,8 +425,15 @@ mod tests {
             orient_profile_perpendicular_to_path: true,
             ..SweepOptions::default()
         };
-        let prepared =
-            prepare_curve_sweep(&k, &[Some(Curve::from(line))], &path, None, None, options, false)?;
+        let prepared = prepare_curve_sweep(
+            &k,
+            &[Some(Curve::from(line))],
+            &path,
+            None,
+            None,
+            options,
+            false,
+        )?;
         assert!(prepared.orientation.is_some());
         let profile = prepared
             .profiles
