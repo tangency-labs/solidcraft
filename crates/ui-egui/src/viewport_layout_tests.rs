@@ -1283,7 +1283,6 @@ fn escape_ends_navigation_before_cancelling_a_dialog() {
 fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
     use crate::prefs::{NAV_PRESETS, NavButton};
     use egui::{Event, Modifiers, PointerButton};
-    use solidcraft_engine::Sel;
     let mut failed = Vec::new();
     for preset in NAV_PRESETS {
         let mut drags: Vec<(PointerButton, Modifiers)> = preset
@@ -1303,22 +1302,8 @@ fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
         drags.push((PointerButton::Primary, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }));
         for (button, modifiers) in drags {
             let case = format!("{}: {button:?} drag with {modifiers:?}", preset.id);
-            let mut h = Harness::new();
-            h.app.preferences.nav = preset.id.into();
-            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-            h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
-            h.app.run("sketch.finish", json!({})).unwrap();
-            let sketch = h.app.session.model.state().sketches[0].feature;
-            h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
-            h.app.start("solid.extrude");
-            h.frames_after_preview(5);
+            let (mut h, from) = extrude_open_with_preview(preset.id, &case);
             let picked = h.app.dialog.as_ref().map(|d| d.items());
-            assert!(picked.as_ref().is_some_and(|p| !p.is_empty()), "{case}: Extrude opens with the profile");
-            assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows before the drag");
-            let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
-            let from = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
-            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-            assert!(crate::viewport::pick(&h.app, &proj, from).is_empty() && !crate::shell::covered(&h.app, from), "{case}: empty space");
             let before = h.app.cam;
             let shown = |h: &Harness| h.app.preview.active && !h.app.preview.rolled_back;
             h.app.synthetic.extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers }]);
@@ -1346,6 +1331,42 @@ fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A harness with the navigation preset `nav` and Extrude open on a 10 x 10 mm rectangle, its
+/// preview shown, and a point of empty space in the view.
+fn extrude_open_with_preview(nav: &str, case: &str) -> (Harness, egui::Pos2) {
+    let mut h = Harness::new();
+    h.app.preferences.nav = nav.into();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.model.state().sketches[0].feature;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.items().is_empty()), "{case}: Extrude opens with the profile");
+    assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows");
+    let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
+    let empty = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(crate::viewport::pick(&h.app, &proj, empty).is_empty() && !crate::shell::covered(&h.app, empty), "{case}: empty space");
+    (h, empty)
+}
+
+/// #22918: the key that hides the preview to pick what it covers still hides it while no button
+/// is down, also where that key moves the view without a button (Touchpad: Alt orbits).
+#[test]
+fn the_preview_reselect_key_without_a_button_still_hides_the_preview() {
+    use egui::{Event, Modifiers};
+    let (mut h, p) = extrude_open_with_preview(crate::prefs::TOUCHPAD_NAV, "touchpad");
+    h.app.preferences.preview_reselect_modifier = crate::tool_modifiers::PreviewModifier::Alt;
+    h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(p), Event::PointerMoved(p + egui::vec2(4.0, 0.0))]);
+    h.frames_after_preview(4);
+    assert!(h.app.preview.rolled_back, "Alt held with no button hides the preview for picking");
+    h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(p)]);
+    h.frames_after_preview(4);
+    assert!(h.app.preview.active && !h.app.preview.rolled_back, "letting Alt go shows the preview again");
 }
 
 #[test]
