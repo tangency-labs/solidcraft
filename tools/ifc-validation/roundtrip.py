@@ -110,6 +110,17 @@ def products(f):
     return {p.GlobalId: p for p in f.by_type("IfcElement") if not p.is_a("IfcOpeningElement")}
 
 
+def checked_rule_attributes(f):
+    """Only the QTY001 measurement-method and IFC102 storey-elevation scenarios."""
+    for q in f.by_type("IfcElementQuantity"):
+        if (q.Name or "").startswith("Qto_") and q.MethodOfMeasurement != "BaseQuantities":
+            yield f"QTY001 {q.Name} #{q.id()}: MethodOfMeasurement={q.MethodOfMeasurement!r}"
+    if f.schema == "IFC4X3":
+        for st in f.by_type("IfcBuildingStorey"):
+            if st.Elevation is not None:
+                yield f"IFC102 {st.Name} #{st.id()}: Elevation={st.Elevation}"
+
+
 def metrics(obj):
     s = geom.settings()
     s.set("use-world-coords", True)
@@ -157,6 +168,7 @@ def verify(row):
     try:
         row["schema_issues"] = validation(p)
         f = ifc.open(str(p))
+        faults.extend(checked_rule_attributes(f))
         check(f.schema_identifier.upper() == VERSIONS[row["schema"]], f"wrong schema: {f.schema_identifier}")
         ps = products(f)
         shapes = f.by_type("IfcShapeRepresentation")

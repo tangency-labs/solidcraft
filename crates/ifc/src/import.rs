@@ -183,8 +183,15 @@ pub fn import_ifc_watched(text: &str, watch: &dyn Watch) -> Result<ImportedModel
     for st in file.of_type("IFCBUILDINGSTOREY") {
         // Elements name their storey, so two storeys cannot share a name.
         let name = storey_names.take(st.attr(2).as_str().unwrap_or("Storey"));
-        let elevation_mm = Some(st.attr(9).as_f64().unwrap_or(0.0) * units.length_to_mm).filter(|x| x.is_finite()).unwrap_or(0.0);
-        let building = whole_of.get(&st.id).and_then(|whole| building_of.iter().find(|(id, _)| id == whole)).map_or(0, |(_, index)| *index);
+        let parent = whole_of.get(&st.id).and_then(|whole| building_of.iter().find(|(id, _)| id == whole));
+        let building = parent.map_or(0, |(_, index)| *index);
+        let elevation_mm = match storey_elevation(&file, &units, st, parent.and_then(|(id, _)| file.get(*id))) {
+            Ok(z) => z,
+            Err(why) => {
+                out.issues.push(format!("#{}: storey elevation unavailable: {why}", st.id));
+                0.0
+            }
+        };
         out.model.storeys.push(Storey { global_id: gid(st), name: name.clone(), elevation_mm, building });
         storey_of.push((st.id, name));
     }
@@ -1590,12 +1597,24 @@ fn read_item(
     issues: &mut Vec<String>,
 ) -> Option<ImportedGeometry> {
     match item.name.as_str() {
-        "IFCEXTRUDEDAREASOLID" => {
-            let profile_entity = file.deref(item.attr(0))?;
-            let (profile, holes) = read_profile(file, units, profile_entity, profile_hint, issues)?;
-            let position = item.attr(1).as_ref_id().and_then(|id| file.get(id)).map(|p| axis2placement3d(file, units, p)).unwrap_or_default();
-            let direction = file.deref(item.attr(2)).and_then(dir3).unwrap_or([0.0, 0.0, 1.0]);
-            let depth_mm = item.attr(3).as_f64()? * units.length_to_mm;
+        "IFCEXTRUDEDAREASOLID" | "IFCBLOCK" => {
+            let (profile, holes, analytic_rings, position, direction, depth_mm) = if item.name == "IFCBLOCK" {
+                let length = |n| item.attr(n).as_f64().map(|value| value * units.length_to_mm).filter(|v| v.is_finite() && *v > 0.0);
+                let (x, y, z) = (length(1)?, length(2)?, length(3)?);
+                let axis = file.deref(item.attr(0)).filter(|p| p.name == "IFCAXIS2PLACEMENT3D")?;
+                let coords = file.deref(axis.attr(0)).filter(|p| p.name == "IFCCARTESIANPOINT")?.attr(0).as_list()?;
+                if coords.len() != 3 || !coords.iter().all(|c| c.as_f64().is_some_and(|x| (x * units.length_to_mm).is_finite())) {
+                    return None;
+                }
+                // A block starts at its placement origin, unlike a centred IfcRectangleProfileDef.
+                (vec![[0., 0.], [x, 0.], [x, y], [0., y]], vec![], vec![], axis2placement3d(file, units, axis), [0., 0., 1.], z)
+            } else {
+                let profile_entity = file.deref(item.attr(0))?;
+                let (profile, holes) = read_profile(file, units, profile_entity, profile_hint, issues)?;
+                let position = file.deref(item.attr(1)).map(|p| axis2placement3d(file, units, p)).unwrap_or_default();
+                let direction = file.deref(item.attr(2)).and_then(dir3).unwrap_or([0.0, 0.0, 1.0]);
+                (profile, holes, analytic_profile_rings(file, profile_entity), position, direction, item.attr(3).as_f64()? * units.length_to_mm)
+            };
             let Some(image) = frame.sweep(&position, direction, depth_mm) else {
                 issues.push(format!("#{element_id}: sheared extrusion is not supported"));
                 return None;
@@ -1603,7 +1622,7 @@ fn read_item(
             Some(ImportedGeometry::Extrusion(Extrusion {
                 profile: image.ring(profile),
                 holes: holes.into_iter().map(|ring| image.ring(ring)).collect(),
-                analytic_rings: analytic_profile_rings(file, profile_entity),
+                analytic_rings,
                 depth_mm: image.depth,
                 direction: image.direction,
                 placement: image.placement,
@@ -2013,6 +2032,19 @@ fn profile_outline(
 /// Deepest chain of placements followed: far more than a building has (site, building, storey,
 /// element, part), and an end for a file whose placements go round in a circle.
 const MAX_PLACEMENTS: usize = 64;
+
+fn storey_elevation(file: &StepFile, units: &UnitScales, storey: &StepEntity, building: Option<&StepEntity>) -> Result<f64, String> {
+    let z = if let Some(value) = storey.attr(9).as_f64() {
+        value * units.length_to_mm
+    } else if matches!(storey.attr(5), StepValue::Null) {
+        0.0
+    } else {
+        let floor = resolve_placement(file, units, storey.attr(5))?;
+        let base = building.map(|b| resolve_placement(file, units, b.attr(5))).transpose()?.unwrap_or_default();
+        crate::faceted_exchange::geometry::relative(floor.origin, base.origin).iter().zip(base.z_axis).map(|(d, z)| d * z).sum()
+    };
+    z.is_finite().then_some(z).ok_or_else(|| "non-finite height".into())
+}
 
 /// Resolve a (possibly chained) IfcLocalPlacement into one world placement.
 fn resolve_placement(file: &StepFile, units: &UnitScales, v: &StepValue) -> Result<Placement, String> {

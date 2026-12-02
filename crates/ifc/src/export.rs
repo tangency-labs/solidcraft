@@ -416,7 +416,8 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
     for (index, (building, building_placement)) in buildings.iter().enumerate() {
         let mut of_building = Vec::new();
         for (name, elevation_mm, _, global_id) in storeys.iter().filter(|(_, _, at, _)| *at == index) {
-            let placement = local_placement(&mut w, Some(*building_placement), [0.0; 3]);
+            let (z, elevation) = if v == IfcVersion::Ifc4x3 { (*elevation_mm, StepValue::Null) } else { (0.0, r(*elevation_mm)) };
+            let placement = local_placement(&mut w, Some(*building_placement), [0.0, 0.0, z]);
             let id = w.add(
                 "IFCBUILDINGSTOREY",
                 &[
@@ -429,7 +430,7 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
                     StepValue::Null,
                     StepValue::Null,
                     e("ELEMENT"),
-                    r(*elevation_mm),
+                    elevation,
                 ],
             );
             storey_ids.push((name.clone(), id));
@@ -1274,7 +1275,8 @@ fn write_quantities(w: &mut StepWriter, ids: &mut GuidSeq, v: IfcVersion, oh: u6
             quants.push(rf(w.add(kind, &attrs)));
         }
         if !quants.is_empty() {
-            let eq = w.add("IFCELEMENTQUANTITY", &[s(ids.next()), rf(oh), s(&set.name), StepValue::Null, StepValue::Null, list(quants)]);
+            let method = if set.name.starts_with("Qto_") { s("BaseQuantities") } else { StepValue::Null };
+            let eq = w.add("IFCELEMENTQUANTITY", &[s(ids.next()), rf(oh), s(&set.name), StepValue::Null, method, list(quants)]);
             w.add("IFCRELDEFINESBYPROPERTIES", &[s(ids.next()), rf(oh), StepValue::Null, StepValue::Null, list(vec![rf(elem_id)]), rf(eq)]);
         }
     }

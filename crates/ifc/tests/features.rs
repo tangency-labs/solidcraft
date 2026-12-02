@@ -633,6 +633,46 @@ fn built_mesh(text: &str) -> Mesh {
 }
 
 #[test]
+fn a_storey_without_elevation_is_measured_in_its_buildings_frame() {
+    let text = wall_with(
+        "#100=IFCCARTESIANPOINT((12.,34.,56.));\n#101=IFCDIRECTION((0.,1.,0.));\n#102=IFCDIRECTION((1.,0.,0.));\n\
+         #103=IFCAXIS2PLACEMENT3D(#100,#101,#102);\n#104=IFCLOCALPLACEMENT($,#103);\n\
+         #105=IFCBUILDING('0000000000000000000002',$,'Building',$,$,#104,$,$,.ELEMENT.,$,$,$);\n\
+         #106=IFCCARTESIANPOINT((0.,0.,-23.));\n#107=IFCAXIS2PLACEMENT3D(#106,$,$);\n#108=IFCLOCALPLACEMENT(#104,#107);\n\
+         #109=IFCBUILDINGSTOREY('0000000000000000000003',$,'Lower',$,$,#108,$,$,.ELEMENT.,$);\n\
+         #110=IFCRELAGGREGATES('0000000000000000000004',$,$,$,#105,(#109));",
+        "#23",
+    );
+    let back = import_ifc(&text).unwrap();
+    assert!(back.issues.is_empty(), "{:?}", back.issues);
+    assert_eq!(back.model.storey_named("Lower").unwrap().elevation_mm, -23.0);
+}
+
+#[test]
+fn placed_blocks_start_at_the_corner_and_keep_their_enclosed_cut() {
+    let text = wall_with(
+        "#100=IFCCARTESIANPOINT((4.,2.,1.));\n#101=IFCDIRECTION((0.,1.,0.));\n#102=IFCAXIS2PLACEMENT3D(#100,#13,#101);\n\
+         #103=IFCBLOCK(#102,2.,3.,1.);\n#104=IFCCARTESIANPOINT((2.,2.5,1.25));\n#105=IFCAXIS2PLACEMENT3D(#104,$,$);\n\
+         #106=IFCBLOCK(#105,0.5,0.5,0.5);\n#107=IFCBOOLEANRESULT(.DIFFERENCE.,#103,#106);\n#108=IFCCSGSOLID(#107);",
+        "#108",
+    )
+    .replace(".MILLI.", "$");
+    let built = solidcraft_ifc::build(&text).unwrap();
+    assert!(built.issues.is_empty(), "{:?}", built.issues);
+    assert_eq!(built.bodies.len(), 1);
+    let mesh = built.bodies[0].shape.mesh("Wall", &mut vec![]);
+    assert_eq!(mesh.bounds(), Some(([1000., 2000., 1000.], [4000., 4000., 2000.])));
+    assert!(solidcraft_ifc::mend::shown_closed(&mesh));
+    assert!((mesh.volume_mm3() - 5.875e9).abs() < 1e-4);
+    for bad in ["0.", "-2.", "$", "1.E307"] {
+        let invalid = text.replace("IFCBLOCK(#102,2.", &format!("IFCBLOCK(#102,{bad}"));
+        let imported = import_ifc(&invalid).unwrap();
+        assert!(imported.elements[0].geometry.is_empty(), "{bad}");
+        assert!(imported.issues.iter().any(|issue| issue.contains("#103 (IFCBLOCK)")), "{bad}: {:?}", imported.issues);
+    }
+}
+
+#[test]
 fn the_selected_projects_units_ignore_other_assignments() {
     let text = wall_with(
         "#90=IFCPROJECT('0000000000000000000090',$,'Project',$,$,$,$,$,#6);\n\

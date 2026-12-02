@@ -114,6 +114,19 @@ fn roundtrip(version: IfcVersion) -> ifc::ImportedModel {
     let model = sample_model();
     let text =
         export_ifc(&ExportInput { model: &model, geometry: sample_geometry(), version, file_name: "test.ifc".into() }).expect("valid IFC fixture");
+    let file = ifc::step::parse(&text).unwrap();
+    for st in file.of_type("IFCBUILDINGSTOREY") {
+        let z = model.storey_named(st.attr(2).as_str().unwrap()).unwrap().elevation_mm;
+        if version == IfcVersion::Ifc4x3 {
+            assert_eq!(st.attr(9), &ifc::step::StepValue::Null);
+            let placement = file.deref(st.attr(5)).unwrap();
+            let axes = file.deref(placement.attr(1)).unwrap();
+            let point = file.deref(axes.attr(0)).unwrap();
+            assert_eq!(point.attr(0).as_list().unwrap()[2].as_f64(), Some(z));
+        } else {
+            assert_eq!(st.attr(9).as_f64(), Some(z));
+        }
+    }
     import_ifc(&text).expect("exported file parses")
 }
 
@@ -174,9 +187,15 @@ fn named_quantities_survive_all_schemas_without_summary_relabelling() {
             export_ifc(&ExportInput { model: &model, geometry: Vec::new(), version, file_name: "quantities.ifc".into() }).expect("valid IFC fixture");
         let imported = import_ifc(&text).unwrap();
         assert_eq!(imported.model.elements[0].quantity_sets, model.elements[0].quantity_sets, "{version:?}");
-        assert!(!text.contains("'BaseQuantities'"), "the lossy summary must not add or relabel quantities");
+        let step = ifc::step::parse(&text).unwrap();
+        for set in step.of_type("IFCELEMENTQUANTITY") {
+            match set.attr(2).as_str().unwrap() {
+                "Qto_WallBaseQuantities" => assert_eq!(set.attr(4).as_str(), Some("BaseQuantities")),
+                "OtherQuantities" => assert_eq!(set.attr(4), &ifc::step::StepValue::Null),
+                name => panic!("unexpected quantity set {name}"),
+            }
+        }
         if version == IfcVersion::Ifc4x3 {
-            let step = ifc::step::parse(&text).unwrap();
             let count = step.entities.values().find(|e| e.name == "IFCQUANTITYCOUNT").unwrap();
             assert_eq!(count.attrs.get(3), Some(&ifc::step::StepValue::Integer(3)));
             assert_eq!(step.of_type("IFCQUANTITYNUMBER").count(), 2);
@@ -241,9 +260,14 @@ fn distant_meshes_share_one_product_frame_without_moving_in_the_world() {
         let point = file.deref(axes.attr(0)).unwrap();
         let values = |v: &ifc::step::StepValue| v.as_list().unwrap().iter().map(|n| n.as_f64().unwrap()).collect::<Vec<_>>();
         assert_eq!(values(point.attr(0)), anchor);
-        // The large offset occurs in the placement alone, not in either item's vertices.
-        for p in file.of_type("IFCCARTESIANPOINT").filter(|p| p.id != point.id) {
-            assert!(values(p.attr(0)).iter().all(|x| x.abs() <= 20.0));
+        // Check the face vertices, not the origins of other placements such as the storeys'.
+        if version == IfcVersion::Ifc2x3 {
+            assert!(file.of_type("IFCPOLYLOOP").next().is_some());
+        }
+        for poly in file.of_type("IFCPOLYLOOP") {
+            for vertex in poly.attr(0).as_list().unwrap() {
+                assert!(values(file.deref(vertex).unwrap().attr(0)).iter().all(|x| x.abs() <= 20.0));
+            }
         }
         for points in file.of_type("IFCCARTESIANPOINTLIST3D") {
             assert!(points.attr(0).as_list().unwrap().iter().all(|p| values(p).iter().all(|x| x.abs() <= 20.0)));
@@ -339,6 +363,7 @@ fn roundtrip_preserves_the_model_in_every_version() {
                 assert_eq!(mesh.triangles().len(), 2);
                 // Corners shared by the two triangles are one point each.
                 assert_eq!(mesh.positions().len(), 4);
+                assert_eq!(mesh.bounds(), Some(([0., 0., 0.], [1000., 0., 2800.])), "storey elevation must not move world geometry");
             }
             other => panic!("expected mesh, got {other:?}"),
         }

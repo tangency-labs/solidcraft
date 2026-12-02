@@ -94,6 +94,8 @@ Planarity and boundary separation are checked on the coordinates actually writte
 
 Products with `IfcLocalPlacement` and 3D axis placements are positioned on import. Grid and linear placements are not yet resolved; affected elements are retained without geometry and reported in `issues` rather than placed at the origin.
 
+An `IfcBlock` starts at its placed corner and extends along its positive local axes. It is read as a rectangular extrusion, both on its own and as a Boolean operand. Standard `Qto_` quantity sets are exported with `MethodOfMeasurement = 'BaseQuantities'`; other sets are not assigned this method. In IFC4X3 the storey's height is written in its placement, not in the deprecated `Elevation` attribute. If the attribute is absent on import, the height is measured in the building's frame. This does not change product positions.
+
 ## Limits
 
 - IFC2X3 and mesh-only bodies do not gain exact curved faces on export.
@@ -116,7 +118,7 @@ Products with `IfcLocalPlacement` and 3D axis placements are positioned on impor
 
 The [buildingSMART IFC Validation Service](https://technical.buildingsmart.org/services/validation-service/) can check an individual exported file against the standard. To generate synthetic IFC4 and IFC4X3 samples (a cone and a curved revolution), set `IFC_VALIDATION_DIR` to an existing output folder and run `cargo test -p solidcraft-io --lib cone_and_curved_revolution_keep_their_exact_faces`. This writes the samples locally; it uploads nothing. A passing file report is not buildingSMART software certification; no certification is claimed for this exporter.
 
-For these two samples the service reported valid STEP syntax and normative IFC rules. After the `Body` subcontext change it no longer reported `GEM052`. It still reported `GRF003` (these samples have no CRS) and an invalid schema result: `IfcRationalBSplineSurfaceWithKnots.WeightValuesGreaterZero` raised a list/integer type error on two surfaces in each file. All 54 weights in each sample were positive. These results concern those files, not all exports.
+For these two samples the service reported valid STEP syntax and normative IFC rules. After the `Body` subcontext change it no longer reported `GEM052`. It still reported `GRF003` (these samples have no CRS) and an invalid schema result: `IfcRationalBSplineSurfaceWithKnots.WeightValuesGreaterZero` raised a list/integer type error on two surfaces in each file. All 54 weights in each sample were positive. IfcOpenShell 0.9.0.post1's EXPRESS rules raise the same error locally for a minimal rational surface with positive weights that IfcOpenShell itself wrote, so the error comes from the rule evaluator, not from these weights. These results concern those files, not all exports.
 
 For a broader local check, run the [round-trip matrix](../tools/ifc-validation/roundtrip.py)
 with a built SolidCraft CLI and a new output directory. In a separate Python environment
@@ -131,7 +133,9 @@ two STL inputs, and uses seven synthetic STEP parts from the repository. It vali
 IFC inputs before opening them, exercises both IFC import modes and all three output schemas,
 and checks 54 exports including tessellation quality variants. It compares geometry in world
 coordinates (bounds within 0.1 mm, volume within 1% for closed bodies), checks BIM data and
-georeferencing, and runs IfcOpenShell's schema and EXPRESS rules. The CSV and JSON reports
+georeferencing, and runs IfcOpenShell's schema and EXPRESS rules. It also checks two specific
+record requirements: the measurement method on `Qto_` sets and the omission of `Elevation`
+on IFC4X3 storeys. These checks are not a full implementation of the buildingSMART rules. The CSV and JSON reports
 record findings and export warnings separately. A finding produces a nonzero exit; a missing
 body is a finding even in a schema-valid file. Nothing is uploaded.
 
@@ -139,19 +143,38 @@ On the 2026-12-02 matrix run (IfcOpenShell 0.9.0.post1), SolidCraft wrote all 54
 files; 52 had no local schema/EXPRESS finding and 43 passed all comparisons. All 18
 class-catalog conversions passed, including the documented target-class mappings.
 Six mixed-model conversions retained an element's data but not its shape: its Boolean
-operands were `IfcBlock`, which the importer reports as unsupported. The corresponding
+operands were `IfcBlock`, which that version of the importer reported as unsupported. The corresponding
 faceted cavity and the wall opening survived. For the two IFC4/IFC4X3 cone exports, the
 reader's mesh exceeded the volume tolerance and the weight rule raised the error above.
 For the two dome exports the reader tessellated only the base, despite a spherical face
 in the file. The remaining finding was a deliberately coarse IFC2X3 cylinder (`chord`
-0.2 mm): its faceted volume was 1.49% below the reference. These are interoperability
+0.2 mm): its faceted volume was 1.49% below the reference. It honours that setting: its
+24 vertices lie on the 10 mm radius and its facets are at most 0.177 mm inside the surface,
+so its 140.4 mm³ deficit is below the 502.7 mm³ that 0.2 mm allows over the 2513.3 mm²
+surface. These are interoperability
 measurements, not proof that the exact surfaces in the files have those volumes.
+IfcOpenShell 0.9.0.post1 (source `b5e509b`) builds an advanced face's B-spline surface
+without its weights (`src/ifcgeom/kernels/opencascade/face.cpp`), so it reads the exact
+cone as a non-rational surface up to about 0.6 mm outside it. Its `IfcSphericalSurface`
+mapping returns no surface (`src/ifcgeom/mapping/IfcSphericalSurface.cpp`), so it drops
+the dome's spherical face.
 
 Six of those outputs (catalog and mixed model in each schema) were also checked by
 buildingSMART: all passed STEP syntax and schema; only the IFC2X3 and IFC4 catalogs
 passed normative rules. `QTY001` flagged the missing `BaseQuantities` method on the mixed
 models' standard quantity set. `IFC102` flagged the deprecated storey elevation attribute
 in both IFC4X3 outputs. These checks do not compare a file with its source geometry.
+
+After the fixes, the same 54 exports were repeated locally using the original input files
+(including their GlobalIds). All six mixed-model conversions preserved the closed block
+with its internal cavity: net volume 0.784 m³, surface area 8.16 m², and world bounds
+(40, 2, 1) to (41, 3, 2) m. All six `Qto_` sets had the required measurement method,
+and all eight exported IFC4X3 storeys omitted `Elevation`. In total, 49/54 passed all
+local comparisons and 52/54 passed schema/EXPRESS. The two cone, two dome and one
+coarse-cylinder findings were unchanged. The same six outputs, corrected, were checked
+by buildingSMART again on 2026-12-02: all six passed STEP syntax, schema and normative IFC
+rules, with no `QTY001` or `IFC102` result. Industry practices reported `GRF003` for the
+IFC4 and IFC4X3 catalogs, which have no CRS. These reports cover only those six files.
 
 The committed regressions check malformed profiles and their warnings, verified face-bound repairs (including Boolean cutters), shell ownership, all three schema round trips, document metadata and saving and reopening all-solid imports. Closure is checked on each owning body: a cavity and a separate sibling filling it have coincident surfaces, not one manifold boundary. Run the IFC, application and UI integration tests together with:
 
