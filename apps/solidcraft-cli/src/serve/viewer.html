@@ -7678,6 +7678,8 @@ button.badge:hover:not(:disabled) {
       glState.selectionLineDraw = createColoredLineDraw(gl, linePos, lineCol);
       if (glState.selectionLineDraw) {
         glState.selectionLineDraw.bodyName = null;
+        glState.selectionLineDraw.rawSegments = linePos;
+        glState.selectionLineDraw.color = bColor;
       }
     } else if (Array.isArray(hit.highlight_points) && hit.highlight_points.length >= 6) {
       const hlColor = hit.kind === "edge" ? [1.0, 0.88, 0.24] : [0.35, 0.96, 1.0];
@@ -7685,6 +7687,8 @@ button.badge:hover:not(:disabled) {
       glState.selectionLineDraw = createColoredLineDraw(gl, linePos, lineCol);
       if (glState.selectionLineDraw) {
         glState.selectionLineDraw.bodyName = hit.kind === "edge" && hit.body ? hit.body : null;
+        glState.selectionLineDraw.rawSegments = linePos;
+        glState.selectionLineDraw.color = hlColor;
       }
     }
     glState.needsRedraw = true;
@@ -8352,24 +8356,137 @@ button.badge:hover:not(:disabled) {
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
 
-    // 6. On-top 3D Selection Highlight Polylines / Borders & Crisp Pick Marker
+    // 6. On-top 3D Selection Highlight Polylines / Borders (thick screen-space ribbons) & Crisp Pick Marker
     gl.depthFunc(gl.ALWAYS);
     if (glState.selectionLineDraw) {
       const sld = glState.selectionLineDraw;
-      gl.useProgram(glState.lineProg);
-      gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
-      gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
-      gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, sld.bodyName ? getBodyTransform(sld.bodyName) : IDENTITY_MAT4);
-      gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
-      gl.bindVertexArray(sld.vao);
-      gl.drawArrays(gl.LINES, 0, sld.vertCount);
-      gl.bindVertexArray(null);
+      const bodyMat = sld.bodyName ? getBodyTransform(sld.bodyName) : IDENTITY_MAT4;
+      if (sld.rawSegments && sld.rawSegments.length >= 6) {
+        drawThickHighlightSegments(gl, view, proj, b, w, h, sld.rawSegments, sld.color || [0.35, 0.96, 1.0], bodyMat);
+      } else {
+        gl.useProgram(glState.lineProg);
+        gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+        gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+        gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, bodyMat);
+        gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
+        gl.bindVertexArray(sld.vao);
+        gl.drawArrays(gl.LINES, 0, sld.vertCount);
+        gl.bindVertexArray(null);
+      }
     }
     if (appState.pickMarker && Array.isArray(appState.pickMarker.point) && appState.pickMarker.point.length === 3) {
-      drawPickMarker(gl, view, proj, b.eye, b.right, b.up, appState.pickMarker);
+      drawPickMarker(gl, view, proj, b.eye, b.right, b.up, appState.pickMarker, h);
     }
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
+  }
+
+  function ensureOverlayTriDraw(gl) {
+    if (!glState.overlayTriDraw) {
+      const vao = gl.createVertexArray();
+      const posBuf = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.disableVertexAttribArray(1);
+      gl.bindVertexArray(null);
+      glState.overlayTriDraw = { vao: vao, posBuf: posBuf };
+    }
+    return glState.overlayTriDraw;
+  }
+
+  function drawOverlayTriangles(gl, view, proj, bodyMat, verts, color, opacity) {
+    if (!verts.length) return;
+    const od = ensureOverlayTriDraw(gl);
+    gl.bindBuffer(gl.ARRAY_BUFFER, od.posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    gl.useProgram(glState.meshProg);
+    gl.uniformMatrix4fv(glState.meshLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.meshLocs.uProj, false, proj);
+    gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, bodyMat);
+    gl.uniform3fv(glState.meshLocs.uColor, color);
+    gl.uniform3fv(glState.meshLocs.uTintColor, color);
+    gl.uniform1f(glState.meshLocs.uTintAmount, 1.0);
+    gl.uniform1f(glState.meshLocs.uRimBoost, 0.0);
+    gl.uniform1f(glState.meshLocs.uOpacity, opacity);
+    gl.uniform1i(glState.meshLocs.uHasNormals, 0);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.bindVertexArray(od.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, verts.length / 3);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
+  }
+
+  function pushBillboardDisk(verts, cx, cy, cz, right, up, radius, segs) {
+    const step = (Math.PI * 2) / segs;
+    for (let i = 0; i < segs; i++) {
+      const a0 = i * step;
+      const a1 = (i + 1) * step;
+      const c0 = Math.cos(a0) * radius, s0 = Math.sin(a0) * radius;
+      const c1 = Math.cos(a1) * radius, s1 = Math.sin(a1) * radius;
+      verts.push(
+        cx, cy, cz,
+        cx + right[0] * c0 + up[0] * s0, cy + right[1] * c0 + up[1] * s0, cz + right[2] * c0 + up[2] * s0,
+        cx + right[0] * c1 + up[0] * s1, cy + right[1] * c1 + up[1] * s1, cz + right[2] * c1 + up[2] * s1
+      );
+    }
+  }
+
+  function drawThickHighlightSegments(gl, view, proj, basis, vpW, vpH, segs, color, bodyMat) {
+    const tanHalf = Math.tan(camera.fov * 0.5);
+    const pxScale = (2.0 * tanHalf) / Math.max(vpH, 1);
+    const eye = basis.eye;
+    const haloVerts = [];
+    const coreVerts = [];
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const haloHalfPx = 3.8 * dpr;
+    const coreHalfPx = 1.9 * dpr;
+
+    for (let i = 0; i + 5 < segs.length; i += 6) {
+      const ax = segs[i], ay = segs[i + 1], az = segs[i + 2];
+      const bx = segs[i + 3], by = segs[i + 4], bz = segs[i + 5];
+      const dx = bx - ax, dy = by - ay, dz = bz - az;
+      if (dx * dx + dy * dy + dz * dz < 1e-12) continue;
+
+      const mx = (ax + bx) * 0.5, my = (ay + by) * 0.5, mz = (az + bz) * 0.5;
+      const vx = eye[0] - mx, vy = eye[1] - my, vz = eye[2] - mz;
+      const dist = Math.max(Math.hypot(vx, vy, vz), 1e-3);
+
+      // Perpendicular to segment and view ray -> screen-space ribbon normal
+      let nx = dy * vz - dz * vy;
+      let ny = dz * vx - dx * vz;
+      let nz = dx * vy - dy * vx;
+      const nLen = Math.hypot(nx, ny, nz);
+      if (nLen < 1e-9) continue;
+      nx /= nLen; ny /= nLen; nz /= nLen;
+
+      const wWorld = dist * pxScale;
+      const hw = wWorld * haloHalfPx;
+      const cw = wWorld * coreHalfPx;
+
+      haloVerts.push(
+        ax - nx * hw, ay - ny * hw, az - nz * hw,
+        ax + nx * hw, ay + ny * hw, az + nz * hw,
+        bx + nx * hw, by + ny * hw, bz + nz * hw,
+        ax - nx * hw, ay - ny * hw, az - nz * hw,
+        bx + nx * hw, by + ny * hw, bz + nz * hw,
+        bx - nx * hw, by - ny * hw, bz - nz * hw
+      );
+      coreVerts.push(
+        ax - nx * cw, ay - ny * cw, az - nz * cw,
+        ax + nx * cw, ay + ny * cw, az + nz * cw,
+        bx + nx * cw, by + ny * cw, bz + nz * cw,
+        ax - nx * cw, ay - ny * cw, az - nz * cw,
+        bx + nx * cw, by + ny * cw, bz + nz * cw,
+        bx - nx * cw, by - ny * cw, bz - nz * cw
+      );
+    }
+
+    drawOverlayTriangles(gl, view, proj, bodyMat, haloVerts, color, 0.34);
+    drawOverlayTriangles(gl, view, proj, bodyMat, coreVerts, color, 1.0);
   }
 
   function pushDiamondMarker(pos, col, pt, right, up, radius, color) {
@@ -8464,7 +8581,7 @@ button.badge:hover:not(:disabled) {
     gl.bindVertexArray(null);
   }
 
-  function drawPickMarker(gl, view, proj, eye, camRight, camUp, marker) {
+  function drawPickMarker(gl, view, proj, eye, camRight, camUp, marker, vpH) {
     const pt = marker.point;
     const isPointHit =
       marker.kind === "vertex" ||
@@ -8472,23 +8589,42 @@ button.badge:hover:not(:disabled) {
       marker.kind === "construction_point" ||
       marker.kind === "joint" ||
       (marker.kind === "origin_item" && marker.itemKind === "point");
-    const camDist = Math.hypot(pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]);
-    const s = Math.max(camDist * 0.016, 0.15);
+    const camDist = Math.max(Math.hypot(pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]), 1e-3);
+    const s = Math.max(camDist * 0.018, 0.16);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pxWorld = (camDist * 2.0 * Math.tan(camera.fov * 0.5)) / Math.max(vpH || el.glCanvas.height || 600, 1);
 
     const pos = [];
     const col = [];
     if (isPointHit) {
-      const bright = marker.kind === "vertex" ? [1.0, 0.90, 0.25] : [0.35, 0.98, 1.0];
-      pushDiamondMarker(pos, col, pt, camRight, camUp, s * 1.15, bright);
-      pushDiamondMarker(pos, col, pt, camRight, camUp, s * 0.65, [1.0, 1.0, 1.0]);
+      const bright = marker.kind === "vertex" ? [1.0, 0.90, 0.22] : [0.32, 0.96, 1.0];
+      const haloDisk = [];
+      const coreDisk = [];
+      const centerDisk = [];
+      pushBillboardDisk(haloDisk, pt[0], pt[1], pt[2], camRight, camUp, pxWorld * 11.5 * dpr, 20);
+      pushBillboardDisk(coreDisk, pt[0], pt[1], pt[2], camRight, camUp, pxWorld * 6.2 * dpr, 20);
+      pushBillboardDisk(centerDisk, pt[0], pt[1], pt[2], camRight, camUp, pxWorld * 2.6 * dpr, 14);
+      drawOverlayTriangles(gl, view, proj, IDENTITY_MAT4, haloDisk, bright, 0.34);
+      drawOverlayTriangles(gl, view, proj, IDENTITY_MAT4, coreDisk, bright, 0.96);
+      drawOverlayTriangles(gl, view, proj, IDENTITY_MAT4, centerDisk, [1.0, 1.0, 1.0], 1.0);
+
+      const crossR = pxWorld * 13.5 * dpr;
       pos.push(
-        pt[0] - camRight[0] * s * 1.4, pt[1] - camRight[1] * s * 1.4, pt[2] - camRight[2] * s * 1.4,
-        pt[0] + camRight[0] * s * 1.4, pt[1] + camRight[1] * s * 1.4, pt[2] + camRight[2] * s * 1.4,
-        pt[0] - camUp[0] * s * 1.4, pt[1] - camUp[1] * s * 1.4, pt[2] - camUp[2] * s * 1.4,
-        pt[0] + camUp[0] * s * 1.4, pt[1] + camUp[1] * s * 1.4, pt[2] + camUp[2] * s * 1.4
+        pt[0] - camRight[0] * crossR, pt[1] - camRight[1] * crossR, pt[2] - camRight[2] * crossR,
+        pt[0] + camRight[0] * crossR, pt[1] + camRight[1] * crossR, pt[2] + camRight[2] * crossR,
+        pt[0] - camUp[0] * crossR, pt[1] - camUp[1] * crossR, pt[2] - camUp[2] * crossR,
+        pt[0] + camUp[0] * crossR, pt[1] + camUp[1] * crossR, pt[2] + camUp[2] * crossR
       );
       for (let i = 0; i < 4; i++) col.push(bright[0], bright[1], bright[2]);
     } else {
+      const dotColor = marker.isEdge ? [1.0, 0.88, 0.24] : [0.35, 0.96, 1.0];
+      const haloDisk = [];
+      const coreDisk = [];
+      pushBillboardDisk(haloDisk, pt[0], pt[1], pt[2], camRight, camUp, pxWorld * 7.5 * dpr, 16);
+      pushBillboardDisk(coreDisk, pt[0], pt[1], pt[2], camRight, camUp, pxWorld * 3.8 * dpr, 16);
+      drawOverlayTriangles(gl, view, proj, IDENTITY_MAT4, haloDisk, dotColor, 0.32);
+      drawOverlayTriangles(gl, view, proj, IDENTITY_MAT4, coreDisk, [1.0, 1.0, 1.0], 0.95);
+
       const rawN = Array.isArray(marker.normal) && marker.normal.length === 3 ? marker.normal : [0, 0, 1];
       const nLen = Math.hypot(rawN[0], rawN[1], rawN[2]) || 1;
       const n = [rawN[0] / nLen, rawN[1] / nLen, rawN[2] / nLen];
