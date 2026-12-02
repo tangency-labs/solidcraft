@@ -2196,10 +2196,12 @@ impl Assembly<'_> {
                 if from == la { (k, at) } else { (at, k) }
             }
             None => {
-                let middle = blocked
-                    .as_ref()
-                    .and_then(Blocked::widest_clear)
-                    .ok_or_else(|| unsupported("a band whose other loops leave its seam no angle"))?;
+                let middle = match blocked.as_ref().map(|b| (b, b.widest_clear())) {
+                    Some((_, Some(m))) => m,
+                    // No ruling from rim to rim misses the other loops: the seam runs through them.
+                    Some((b, None)) if ax.kind == Kind::Ruled => return self.seam_through_loops(fi, la, lb, ax, eval, b, splits),
+                    _ => return Err(unsupported("a band whose other loops leave its seam no angle")),
+                };
                 let target = middle + offset;
                 let (ea, ta, pa) = self.meets(&a_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
                 let (eb, tb, pb) = self.meets(&b_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
@@ -2240,38 +2242,7 @@ impl Assembly<'_> {
     fn wound_band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         let frame = Perpendicular::new(ax);
         let height = |p: Vec3| (p - ax.origin).dot(ax.z);
-        // Each loop's uses in order: the use, its edge's NURBS form, and the form's pieces along
-        // the loop (reversed, their angle's way with them, on a use against its edge).
-        let face = self.faces.get(fi).ok_or("face reference")?;
-        let mut loops: Vec<(usize, Vec<WoundUse>)> = Vec::new();
-        let mut points: Vec<Vec3> = Vec::new();
-        for (li, l) in face.loops.iter().enumerate() {
-            let es = match l {
-                Bound::Edges(es) => es,
-                Bound::Vertex(v) => {
-                    points.push(self.vpoint(*v)?);
-                    continue;
-                }
-            };
-            let mut uses = Vec::new();
-            for &(e, forward) in es {
-                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-                let form = nurbs_form(&edge.curve, edge.interval).map(|(c, _)| c);
-                let mut pieces = frame.pieces(&edge.curve, edge.interval, self.tol);
-                if !forward {
-                    pieces.reverse();
-                    for p in &mut pieces {
-                        p.runs = p.runs.map(|r| -r);
-                    }
-                }
-                let form = match form {
-                    Some(c) => Some(CurveEval::new(&c).map_err(|m| m.to_string())?),
-                    None => None,
-                };
-                uses.push(WoundUse { edge: e, forward, form, pieces });
-            }
-            loops.push((li, uses));
-        }
+        let (loops, points) = self.uses_about(fi, &frame)?;
         // Candidate starts: (loop, use) whose start vertex has the loop's way on both sides.
         let mut starts = Vec::new();
         for (from, way) in [(la, 1i8), (lb, -1i8)] {
@@ -2387,6 +2358,178 @@ impl Assembly<'_> {
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
         }
         Err(unsupported("a band winding round its axis whose rulings from its vertices meet another loop first"))
+    }
+
+    /// Each edge loop of face `fi` (its index) with its uses in order: the use, its edge's NURBS
+    /// form, and the form's pieces about `frame` along the loop (reversed, their angle's way with
+    /// them, on a use against its edge); and the points of its vertex loops.
+    fn uses_about(&self, fi: usize, frame: &Perpendicular) -> R<(Vec<(usize, Vec<WoundUse>)>, Vec<Vec3>)> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let mut loops: Vec<(usize, Vec<WoundUse>)> = Vec::new();
+        let mut points: Vec<Vec3> = Vec::new();
+        for (li, l) in face.loops.iter().enumerate() {
+            let es = match l {
+                Bound::Edges(es) => es,
+                Bound::Vertex(v) => {
+                    points.push(self.vpoint(*v)?);
+                    continue;
+                }
+            };
+            let mut uses = Vec::new();
+            for &(e, forward) in es {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let form = nurbs_form(&edge.curve, edge.interval).map(|(c, _)| c);
+                let mut pieces = frame.pieces(&edge.curve, edge.interval, self.tol);
+                if !forward {
+                    pieces.reverse();
+                    for p in &mut pieces {
+                        p.runs = p.runs.map(|r| -r);
+                    }
+                }
+                let form = match form {
+                    Some(c) => Some(CurveEval::new(&c).map_err(|m| m.to_string())?),
+                    None => None,
+                };
+                uses.push(WoundUse { edge: e, forward, form, pieces });
+            }
+            loops.push((li, uses));
+        }
+        Ok((loops, points))
+    }
+
+    /// The seam of band face `fi` on a cylinder or cone, between its loops `la` (running +u, the
+    /// face above it along the axis) and `lb` (running −u), when its other loops together reach
+    /// every angle, so no ruling from one to the other misses them (#25089: a tube with windows
+    /// overlapping in angle). The seam runs along one ruling through the loops it crosses: from
+    /// `la` up to the first other loop, on from where the ruling leaves that loop to the next, and
+    /// so on to `lb`. Each crossed loop is split where the ruling meets it, and each stretch of the
+    /// ruling inside the face is a seam edge joining the loops at its ends, out and back, as
+    /// [`Self::join_by_seam`] joins two. Cut so, the band with its holes is one disc on the
+    /// surface's parameters: each stretch joins two of its boundaries into one.
+    ///
+    /// A ruling is taken where the face's loops meet it only at points it decides: every piece of
+    /// every loop meets it once or not at all by [`meets`] (one that may meet it anywhere over its
+    /// hull rules it out), no vertex loop is on it, and its crossings, from the lowest up, are one
+    /// of `la`, two of each other loop it meets, one after the other, and one of `lb`, each further
+    /// than the tolerance from the next. Between the two crossings of another loop the ruling is in
+    /// that loop's hole, so the stretches it leaves in the face join `la`, each crossed loop once,
+    /// and `lb` in turn. The rulings tried are the middles of the ranges between the ends of the
+    /// `blocked` arcs, widest first: away from the loops' vertices and the joints of their pieces.
+    #[allow(clippy::too_many_arguments)]
+    fn seam_through_loops(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, blocked: &Blocked, splits: &mut usize) -> R<()> {
+        let frame = Perpendicular::new(ax);
+        let height = |p: Vec3| (p - ax.origin).dot(ax.z);
+        let (loops, points) = self.uses_about(fi, &frame)?;
+        let mut ends: Vec<f64> = blocked.arcs.iter().flat_map(|[a, b]| [a.rem_euclid(TAU), b.rem_euclid(TAU)]).filter(|a| a.is_finite()).collect();
+        ends.sort_by(f64::total_cmp);
+        ends.dedup();
+        // (width, middle) of each range between two ends, round the turn.
+        let mut ranges: Vec<(f64, f64)> = Vec::new();
+        for (k, a) in ends.iter().enumerate() {
+            let next = ends.get(k + 1).copied().or_else(|| ends.first().map(|f| f + TAU));
+            if let Some(b) = next {
+                ranges.push((b - a, a + 0.5 * (b - a)));
+            }
+        }
+        ranges.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.total_cmp(&y.1)));
+        // (height, loop, edge, point, parameter of the edge's form) where the ruling meets a loop.
+        type Crossing = (f64, usize, u32, Vec3, f64);
+        let mut chosen: Option<Vec<Crossing>> = None;
+        'ruling: for &(width, theta) in ranges.iter().take(100) {
+            if !(width > 0.0) {
+                break;
+            }
+            if points.iter().any(|&p| !(Blocked { arcs: vec![frame.point_arc(p, self.tol)] }).clear(theta)) {
+                continue;
+            }
+            let mut crossings: Vec<Crossing> = Vec::new();
+            for (li, uses) in &loops {
+                for w in uses {
+                    for piece in &w.pieces {
+                        match meets(&frame, &w.form, piece, theta, height, |h| h, self.tol)? {
+                            Meets::Clear => {}
+                            Meets::Once { d, p, x } => crossings.push((d, *li, w.edge, p, x)),
+                            Meets::Hull(_) => continue 'ruling,
+                        }
+                    }
+                }
+            }
+            crossings.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let n = crossings.len();
+            let loop_at = |k: usize| crossings.get(k).map(|c| c.1);
+            let mut others: Vec<usize> = Vec::new();
+            let mut ordered = n >= 4 && n % 2 == 0 && loop_at(0) == Some(la) && n.checked_sub(1).and_then(loop_at) == Some(lb);
+            for k in (1..n.saturating_sub(1)).step_by(2) {
+                let (Some(a), Some(b)) = (loop_at(k), loop_at(k + 1)) else { break };
+                ordered &= a == b && a != la && a != lb && !others.contains(&a);
+                others.push(a);
+            }
+            let apart = crossings.windows(2).all(|w| matches!(w, [p, q] if q.0 - p.0 > self.tol));
+            if ordered && apart {
+                chosen = Some(crossings);
+                break;
+            }
+        }
+        let crossings = chosen.ok_or_else(|| unsupported("a band whose other loops leave its seam no angle"))?;
+        // Each crossing's vertex: an end of its edge it is at, else a split of the edge there. An
+        // edge met twice (a round hole of one closed edge) is split at its higher parameter first,
+        // so it keeps the lower one.
+        let mut vertex: Vec<Option<u32>> = crossings.iter().map(|_| None).collect();
+        let mut cuts: Vec<(u32, f64, usize)> = Vec::new();
+        for (k, &(_, _, e, p, x)) in crossings.iter().enumerate() {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            let at = edge.vertices.into_iter().find(|&v| self.vpoint(v).is_ok_and(|q| q.dist(p) <= self.tol));
+            match at {
+                Some(v) => {
+                    if let Some(slot) = vertex.get_mut(k) {
+                        *slot = Some(v);
+                    }
+                }
+                None => {
+                    let t = self.edge_parameter(e, x, p)?.ok_or_else(|| unsupported("a band's seam through a loop off its edge"))?;
+                    cuts.push((e, t, k));
+                }
+            }
+        }
+        cuts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        *splits += cuts.len();
+        if *splits > MAX_SPLITS {
+            return Err(format!("more than {MAX_SPLITS} edges split for seams"));
+        }
+        for (e, t, k) in cuts {
+            let v = self.split_edge(e, t)?;
+            if let Some(slot) = vertex.get_mut(k) {
+                *slot = Some(v);
+            }
+        }
+        // The stretches inside the face, from the lowest: `la` to the first other loop, out of
+        // each to the next, the last to `lb`; each joins the loops at its ends into one.
+        for k in (0..vertex.len()).step_by(2) {
+            let (Some(Some(lo)), Some(Some(hi))) = (vertex.get(k).copied(), vertex.get(k + 1).copied()) else {
+                return Err("a seam crossing with no vertex".into());
+            };
+            let (li, lj) = (self.loop_starting_at(fi, lo)?, self.loop_starting_at(fi, hi)?);
+            if li == lj {
+                return Err("a band's seam stretch from a loop to itself".into());
+            }
+            let (i, j) = (self.use_at(fi, li, lo)?, self.use_at(fi, lj, hi)?);
+            self.join_by_seam(fi, li, lj, i, j, ax, eval)?;
+        }
+        Ok(())
+    }
+
+    /// The edge loop of face `fi` with a use that starts at vertex `v`.
+    fn loop_starting_at(&self, fi: usize, v: u32) -> R<usize> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        for (li, l) in face.loops.iter().enumerate() {
+            let Bound::Edges(es) = l else { continue };
+            for u in es {
+                if self.start(*u)? == v {
+                    return Ok(li);
+                }
+            }
+        }
+        Err("the split vertex is not on its face".into())
     }
 
     /// Join loops `la` and `lb` of face `fi`, from their uses `i` and `j`, by a seam between
