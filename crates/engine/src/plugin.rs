@@ -567,6 +567,9 @@ pub struct Package {
     pub manifest: Manifest,
     pub approval: String,
     pub component: Vec<u8>,
+    /// Validated package-local presentation catalogs. Invalid catalogs are omitted; translations
+    /// never affect plugin execution or approval identity.
+    pub localizations: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// Reads through the caller's existing file scope; no permissions are added here.
@@ -582,9 +585,74 @@ pub fn read_package(path: &str) -> Result<Package> {
     } else {
         Vec::new()
     };
+    let localizations = read_localizations_for_ui(dir, &manifest);
     let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
-    Ok(Package { requested_limits, manifest, approval, component })
+    Ok(Package { requested_limits, manifest, approval, component, localizations })
+}
+
+/// Read bounded plugin catalogs. The manifest path validator prevents traversal, and `vfs::read`
+/// enforces the byte cap before JSON parsing. Duplicate keys are rejected rather than silently
+/// selecting one translation.
+pub fn read_localizations_for_ui(dir: &Path, manifest: &Manifest) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    const MAX_CATALOG_BYTES: usize = 256 * 1024;
+    let mut catalogs = std::collections::BTreeMap::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let Ok(package_root) = solidcraft_io::vfs::canonicalize(&dir.to_string_lossy()) else { return catalogs };
+    for (language, relative) in &manifest.localizations {
+        let path = dir.join(relative);
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = {
+            let Ok(canonical_path) = solidcraft_io::vfs::canonicalize(&path.to_string_lossy()) else { continue };
+            if !canonical_path.starts_with(&package_root) {
+                continue;
+            }
+            let Ok(bytes) = solidcraft_io::vfs::read(&canonical_path.to_string_lossy(), MAX_CATALOG_BYTES) else { continue };
+            bytes
+        };
+        #[cfg(target_arch = "wasm32")]
+        let Ok(bytes) = solidcraft_io::vfs::read(&path.to_string_lossy(), MAX_CATALOG_BYTES) else { continue };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        let Ok(entries) = serde_json::from_str::<StrictCatalog>(text) else { continue };
+        if entries.0.len() > 2048
+            || entries.0.iter().any(|(key, text)| {
+                key.is_empty()
+                    || key.len() > 256
+                    || key.chars().any(char::is_control)
+                    || text.chars().count() > 2048
+                    || text.chars().any(char::is_control)
+            })
+        {
+            continue;
+        }
+        catalogs.insert(language.clone(), entries.0);
+    }
+    catalogs
+}
+
+struct StrictCatalog(std::collections::BTreeMap<String, String>);
+
+impl<'de> serde::Deserialize<'de> for StrictCatalog {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{MapAccess, Visitor};
+        struct CatalogVisitor;
+        impl<'de> Visitor<'de> for CatalogVisitor {
+            type Value = StrictCatalog;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a flat object of unique string keys and string values")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = std::collections::BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    if entries.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate catalog key"));
+                    }
+                }
+                Ok(StrictCatalog(entries))
+            }
+        }
+        deserializer.deserialize_map(CatalogVisitor)
+    }
 }
 
 /// A live-screen plugin (`screen@0.1`) ready to start, checked as a run is: the package at `path`
@@ -748,6 +816,7 @@ fn update_dialog_with_schema(
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
+        scratch.plugin_localizations.clone_from(&package.localizations);
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
@@ -988,6 +1057,7 @@ fn run_package(
         }
         let groups: BTreeSet<String> = rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect();
         let mut scratch = session.scratch();
+        scratch.plugin_localizations.clone_from(&package.localizations);
         panels::register_package(&mut scratch, &package)?;
         scratch.plugin_state.workspace_hook = read_only;
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
@@ -1160,10 +1230,12 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn translate(&self, key: &str, default: Option<&str>) -> String {
+        craft_plugin::localization::translate(&self.session.plugin_localizations, &self.session.interface_language, key, default).to_owned()
+    }
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
     }
-
     fn open_form(&mut self, entry: &str, params: &Value) -> craft_plugin::Result<()> {
         self.request_form(entry, params)
     }

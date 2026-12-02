@@ -144,6 +144,7 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
                 manifest,
                 approval: package.approval.clone(),
                 component: package.component.clone(),
+                localizations: package.localizations.clone(),
             };
             let result = run(&mut scratch, invocation, &listener.entry, &event)
                 .and_then(|reply| publish_listener(session, &scratch, &id, &listener.entry, reply.result).map_err(EngineError::from));

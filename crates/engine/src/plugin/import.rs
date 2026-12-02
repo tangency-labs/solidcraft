@@ -64,15 +64,25 @@ pub fn format_slots(session: &Session, kind: EntryKind) -> Vec<FormatSlot> {
         }
         // An installed format slot is read with the app's authority: a caller names a file, not it.
         let Ok(manifest) = with_installed(session, &folder, || read_manifest(&folder)) else { continue };
+        let catalogs = with_installed(session, &folder, || read_localizations_for_ui(Path::new(&folder), &manifest));
+        let language = if session.interface_language.is_empty() { "en" } else { &session.interface_language };
+        let plugin_name = craft_plugin::localization::translate(&catalogs, language, "plugin.name", Some(&manifest.name));
         let Some(runtime) = manifest.runtime.as_ref() else { continue };
         for entry in runtime.entries.iter().filter(|e| e.kind == kind && kind.is_format()) {
+            let label = craft_plugin::localization::translate_optional(
+                &catalogs,
+                language,
+                &format!("entry.{}.label", entry.name),
+                (!entry.label.is_empty()).then_some(entry.label.as_str()),
+            )
+            .unwrap_or_default();
             found.push(FormatSlot {
                 id: format!("{}.{}", manifest.id, entry.name),
                 plugin_id: manifest.id.clone(),
                 entry: entry.name.clone(),
                 kind,
-                name: manifest.name.clone(),
-                label: entry.label.clone(),
+                name: plugin_name.clone(),
+                label,
                 extensions: entry.extensions.clone(),
                 input_schema: entry.input_schema.clone(),
                 needs_plugin_data: entry.needs_plugin_data,
@@ -273,6 +283,8 @@ fn run_importer<R>(
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
+        scratch.interface_language.clone_from(&session.interface_language);
+        scratch.plugin_localizations.clone_from(&package.localizations);
         scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         let prompt = session.plugin_state.user.import_prompt.take();
@@ -509,6 +521,8 @@ pub fn import_dialog(
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
+        scratch.interface_language.clone_from(&session.interface_language);
+        scratch.plugin_localizations.clone_from(&package.localizations);
         scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller =

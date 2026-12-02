@@ -9,6 +9,31 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+fn unique_localizations<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueMap;
+    impl<'de> serde::de::Visitor<'de> for UniqueMap {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("unique language tags mapped to catalog paths")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((language, path)) = map.next_entry::<String, String>()? {
+                if entries.insert(language.clone(), path).is_some() {
+                    return Err(serde::de::Error::custom(format!("duplicate localization language `{language}`")));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(UniqueMap)
+}
+
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
@@ -80,6 +105,7 @@ pub mod dialog;
 pub mod images;
 mod input;
 pub mod layout;
+pub mod localization;
 mod schema_order;
 mod schema_refs;
 pub mod swatches;
@@ -226,6 +252,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("localization", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -405,9 +432,12 @@ impl FileGrant {
 /// An importer with user storage leaves its transaction pending after conversion; the app
 /// commits only when it accepts the validated design, or discards it on failure.
 pub trait PluginHost {
+    /// Translate static plugin interface text using the active app language, then default/key.
+    fn translate(&self, key: &str, default: Option<&str>) -> String {
+        default.unwrap_or(key).to_owned()
+    }
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
-
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -882,6 +912,7 @@ impl From<EntryDeclaration> for Entry {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     pub version: String,
     /// The oldest supported host version, as a complete semantic version (`1.2.3`).
@@ -889,6 +920,10 @@ pub struct Manifest {
     pub min_host_version: Option<String>,
     #[serde(default)]
     pub description: String,
+    /// Optional package-local interface catalogs keyed by BCP-47 language tag. Catalog files
+    /// contain presentation strings only; they never change command schemas or values.
+    #[serde(default, deserialize_with = "unique_localizations", skip_serializing_if = "BTreeMap::is_empty")]
+    pub localizations: BTreeMap<String, String>,
     /// The host capabilities the plugin needs, as `name@major.minor` (`commands@0.1`). A runtime
     /// needs `commands`. The host refuses a capability it does not serve, before any code runs.
     #[serde(default)]
@@ -916,6 +951,19 @@ pub struct Manifest {
     /// Where newer versions are published. SolidCraft before 0.49 refuses the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
+}
+
+/// Whether `language` is a bounded language tag and `path` is a safe package-relative JSON file.
+pub fn valid_localization(language: &str, path: &str) -> bool {
+    let language_ok = (2..=35).contains(&language.len())
+        && language.split('-').all(|part| !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let path_ok = path.len() <= 240
+        && path.ends_with(".json")
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    language_ok && path_ok
 }
 
 /// The plugin's GitHub repository, `owner/repo`: its latest release is the update.
@@ -996,6 +1044,7 @@ pub struct RuntimeManifest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RibbonGroup {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// A package-relative SVG path, checked and loaded by the host like an entry icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1161,10 +1210,10 @@ impl RuntimeManifest {
         let mut grouped = BTreeSet::new();
         for (index, group) in self.ribbon_groups.iter().enumerate() {
             let field = format!("runtime.ribbon_groups.{index}");
-            if !plain(&group.label, 80) {
+            if !group.label.is_empty() && !plain(&group.label, 80) {
                 return Err(invalid(format!("{field}.label"), "requires 1..80 printable characters"));
             }
-            if !labels.insert(group.label.trim()) {
+            if !group.label.is_empty() && !labels.insert(group.label.trim()) {
                 return Err(invalid(format!("{field}.label"), format!("ribbon group `{}` is listed twice", group.label.trim())));
             }
             if group.icon.as_deref().is_some_and(|icon| !valid_icon_path(icon)) {
@@ -1500,6 +1549,7 @@ pub fn parse_manifest_with_layouts(
     // Read with each schema's declared property order stored beside it: expansion below works on
     // a sorted JSON value, and a schema's order would be alphabetical by then.
     let mut parsed = serde_json::from_slice::<schema_order::MarkedManifest>(text).ok().map(|marked| marked.0);
+    let name_missing = serde_json::from_slice::<Value>(text).ok().is_some_and(|value| value.get("name").is_none());
     if let Some(value) = &parsed {
         if let Some(minimum) = value.get("min_host_version") {
             let minimum = minimum.as_str().ok_or_else(|| invalid("min_host_version", "must be a semantic version string, e.g. \"1.2.3\""))?;
@@ -1542,6 +1592,9 @@ pub fn parse_manifest_with_layouts(
         None => serde_json::from_slice(text),
     }
     .map_err(|error| invalid("manifest", error.to_string()))?;
+    if name_missing {
+        manifest.name = manifest.id.clone();
+    }
     manifest.name = manifest.name.trim().to_string();
     manifest.version = manifest.version.trim().to_string();
     manifest.description = manifest.description.trim().to_string();
@@ -1565,6 +1618,15 @@ pub fn parse_manifest_with_layouts(
     }
     if manifest.description.chars().count() > 240 || manifest.description.chars().any(char::is_control) {
         return Err(invalid("description", "requires at most 240 printable characters"));
+    }
+    let mut localization_languages = BTreeSet::new();
+    if manifest.localizations.len() > 64
+        || manifest
+            .localizations
+            .iter()
+            .any(|(language, path)| !valid_localization(language, path) || !localization_languages.insert(language.to_ascii_lowercase()))
+    {
+        return Err(invalid("localizations", "requires at most 64 language tags mapped to safe package-relative JSON paths"));
     }
     check_capability_declarations(&manifest.capabilities, &manifest.optional_capabilities)?;
     check_capabilities(&manifest.capabilities, app)?;

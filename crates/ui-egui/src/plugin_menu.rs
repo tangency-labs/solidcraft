@@ -925,6 +925,81 @@ fn standalone_ribbon_title(plugin: &Listed, entry: &solidcraft_engine::plugin::E
     }
 }
 
+fn localized(plugin: &Listed, language: &str, key: &str, fallback: &str) -> String {
+    craft_plugin::localization::translate(&plugin.localizations, solidcraft_ui_text::effective_language(language), key, Some(fallback))
+}
+
+fn localized_entry_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry, language: &str) -> String {
+    let fallback = command_title(plugin, entry);
+    localized(plugin, language, &format!("entry.{}.menu", entry.name), &fallback)
+}
+
+pub(crate) fn localized_slot_label(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry, kind: &str, language: &str) -> String {
+    let fallback = slot_label_or_name(entry, kind)
+        .or_else(|| (!entry.label.trim().is_empty()).then(|| entry.label.trim().to_owned()))
+        .unwrap_or_else(|| command_title(plugin, entry));
+    localized(plugin, language, &format!("entry.{}.{}", entry.name, kind), &fallback)
+}
+
+fn localized_entry_description(plugin: &Listed, entry_id: &str, language: &str, fallback: Option<&str>) -> Option<String> {
+    let key = format!("entry.{entry_id}.description");
+    craft_plugin::localization::translate_optional(&plugin.localizations, solidcraft_ui_text::effective_language(language), &key, fallback)
+}
+
+fn key_segment(text: &str) -> String {
+    text.replace('%', "%25").replace('.', "%2E")
+}
+
+fn localized_field_text(plugin: &Listed, entry_id: &str, field_key: &str, part: &str, language: &str, fallback: &str) -> String {
+    let language = solidcraft_ui_text::effective_language(language);
+    let canonical_part = part.strip_prefix("option.").map_or_else(|| key_segment(part), |value| format!("option.{}", key_segment(value)));
+    let contextual = format!("entry.{entry_id}.field.{}.{canonical_part}", key_segment(field_key));
+    let legacy = format!("field.{}.{canonical_part}", key_segment(field_key));
+    let raw_contextual = format!("entry.{entry_id}.field.{field_key}.{part}");
+    let raw_legacy = format!("field.{field_key}.{part}");
+    [contextual, raw_contextual, legacy, raw_legacy]
+        .into_iter()
+        .find(|key| craft_plugin::localization::contains(&plugin.localizations, language, key))
+        .map_or_else(|| fallback.to_owned(), |key| localized(plugin, language, &key, fallback))
+}
+
+fn translated_field(field: &mut Field, plugin: &Listed, entry_id: &str, language: &str) {
+    let key = field.key.clone();
+    if let Some(entry) = plugin.entries.iter().find(|entry| entry.name == entry_id) {
+        if let Some(property) = entry.input_schema.get("properties").and_then(|properties| properties.get(&key)) {
+            let base_title = property.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(&key);
+            field.label = localized_field_text(plugin, entry_id, &key, "title", language, base_title);
+            if field.hook.is_none() {
+                let description = property.get("description").and_then(Value::as_str).unwrap_or("");
+                field.tip = Some(localized_field_text(plugin, entry_id, &key, "description", language, description)).filter(|s| !s.is_empty());
+            }
+            if let Some(section) = property.get(craft_plugin::layout::SECTION).and_then(Value::as_str) {
+                field.layout.section = Some(localized_field_text(plugin, entry_id, &key, "section", language, section));
+            } else {
+                let section = localized_field_text(plugin, entry_id, &key, "section", language, "");
+                if !section.is_empty() {
+                    field.layout.section = Some(section);
+                }
+            }
+            if let Kind::Choice { values, titles } = &mut field.kind {
+                for (index, value) in values.iter().enumerate() {
+                    if let Some(title) = titles.get_mut(index) {
+                        let source = property
+                            .get("oneOf")
+                            .and_then(Value::as_array)
+                            .and_then(|options| options.get(index))
+                            .and_then(|option| option.get("title"))
+                            .and_then(Value::as_str)
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or(value);
+                        *title = localized_field_text(plugin, entry_id, &key, &format!("option.{value}"), language, source);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn schema_text<'a>(entry: &'a solidcraft_engine::plugin::Entry, key: &str) -> Option<&'a str> {
     entry.input_schema.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
 }
@@ -1022,34 +1097,39 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
     }
     let mut buttons = Vec::new();
     for plugin in app.plugin_menu.listed.iter().filter(|p| shown(app, p)) {
+        let plugin_name = localized(plugin, &app.preferences.language, "plugin.name", &plugin.name);
         // A live-screen plugin's button opens its screen's menu (on Face, Stop).
         if let Some(spec) = &plugin.screen {
             buttons.push(RibbonButton {
                 id: format!("{RIBBON_GROUP_PREFIX}{}:{SCREEN_GROUP}", plugin.id),
                 label: spec.title.clone(),
-                name: format!("{}: {}", plugin.name, spec.title),
+                name: format!("{plugin_name}: {}", spec.title),
                 icon: crate::plugin_images::GENERIC.to_owned(),
             });
         }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
             let icon = group.icon.as_ref().and_then(|path| plugin.images.get(path)).map_or(crate::plugin_images::GENERIC, String::as_str);
-            buttons.push(RibbonButton {
-                id: format!("{RIBBON_GROUP_PREFIX}{}:{index}", plugin.id),
-                label: group.label.trim().to_owned(),
-                name: format!("{}: {}", plugin.name, group.label.trim()),
-                icon: icon.to_owned(),
-            });
+            let fallback = if group.label.trim().is_empty() { format!("Group {}", index + 1) } else { group.label.trim().to_owned() };
+            let label = localized(plugin, &app.preferences.language, &format!("ribbon.{}.label", index), &fallback);
+            let name = format!("{plugin_name}: {label}");
+            buttons.push(RibbonButton { id: format!("{RIBBON_GROUP_PREFIX}{}:{index}", plugin.id), label, name, icon: icon.to_owned() });
         }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
             if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }
-            let title = standalone_ribbon_title(plugin, entry);
-            let name = if title == plugin.name { title.clone() } else { format!("{}: {title}", plugin.name) };
+            let source_title = standalone_ribbon_title(plugin, entry);
+            let title = localized_entry_title(plugin, entry, &app.preferences.language);
+            let name = if source_title == plugin.name { title.clone() } else { format!("{plugin_name}: {title}") };
             buttons.push(RibbonButton {
                 id: format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name),
-                label: slot_label_or_name(entry, "ribbon").unwrap_or(title),
+                label: localized(
+                    plugin,
+                    &app.preferences.language,
+                    &format!("entry.{}.ribbon", entry.name),
+                    &slot_label_or_name(entry, "ribbon").unwrap_or(title),
+                ),
                 name,
                 icon: command_icon(plugin, entry).to_owned(),
             });
@@ -1091,7 +1171,11 @@ fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
         .iter()
         .filter_map(|name| {
             let (e, entry) = plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name)?;
-            Some(crate::ui_kit::Item::action(&format!("entry:{p}:{e}"), &command_title(plugin, entry), command_icon(plugin, entry)))
+            Some(crate::ui_kit::Item::action(
+                &format!("entry:{p}:{e}"),
+                &localized_entry_title(plugin, entry, &app.preferences.language),
+                command_icon(plugin, entry),
+            ))
         })
         .collect()
 }
@@ -1175,14 +1259,15 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // A live-screen plugin (`screen@0.1`) has no entries: its rows start and stop its screen.
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p)) {
         if let Some(spec) = &plugin.screen {
-            rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", crate::plugin_screens::menu_rows(app, p, spec, &plugin.id)));
+            let name = localized(plugin, &app.preferences.language, "plugin.name", &plugin.name);
+            rows.push(Item::submenu(&format!("plugin:{p}"), &name, "", crate::plugin_screens::menu_rows(app, p, spec, &plugin.id)));
         }
     }
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p) && !p.entries.is_empty()) {
         let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
             // Keep the menu's unillustrated rows for entries without an annotation.
             let icon = if entry.input_schema.get(crate::plugin_images::KEY).is_some() { command_icon(plugin, entry) } else { "" };
-            Item::action(&format!("entry:{p}:{e}"), &format!("{}…", command_title(plugin, entry)), icon)
+            Item::action(&format!("entry:{p}:{e}"), &format!("{}…", localized_entry_title(plugin, entry, &app.preferences.language)), icon)
         };
         // Like the ribbon, the declared groups come first, each a nested submenu named after the
         // group with its entries in the group's order; entries in no group follow, flat.
@@ -1196,7 +1281,9 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
                 .map(|(e, entry)| row(e, entry))
                 .collect();
             if !children.is_empty() {
-                entries.push(Item::submenu(&format!("plugin:{p}:group:{g}"), group.label.trim(), "", children));
+                let fallback = if group.label.trim().is_empty() { format!("Group {}", g + 1) } else { group.label.trim().to_owned() };
+                let label = localized(plugin, &app.preferences.language, &format!("ribbon.{g}.label"), &fallback);
+                entries.push(Item::submenu(&format!("plugin:{p}:group:{g}"), &label, "", children));
             }
         }
         entries.extend(
@@ -1213,8 +1300,14 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         }
         match <[Item; 1]>::try_from(entries) {
             Ok([one]) if one.children.is_empty() => rows.push(one),
-            Ok([one]) => rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", vec![one])),
-            Err(entries) => rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", entries)),
+            Ok([one]) => {
+                let name = localized(plugin, &app.preferences.language, "plugin.name", &plugin.name);
+                rows.push(Item::submenu(&format!("plugin:{p}"), &name, "", vec![one]));
+            }
+            Err(entries) => {
+                let name = localized(plugin, &app.preferences.language, "plugin.name", &plugin.name);
+                rows.push(Item::submenu(&format!("plugin:{p}"), &name, "", entries));
+            }
         }
     }
     rows
@@ -1823,7 +1916,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
     });
     app.plugin_menu.dialogs.push(EntryDialog {
         id,
-        label: command_title(&plugin, entry),
+        label: localized_entry_title(&plugin, entry, &app.preferences.language),
         icon: command_icon(&plugin, entry).to_owned(),
         entry: entry.name.clone(),
         read: entry.effect == solidcraft_engine::plugin::Effect::Read,
@@ -3042,6 +3135,9 @@ fn dialog_window_id(dialog: &EntryDialog, remember_position: bool) -> egui::Id {
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
 /// that asks for the viewport's picks.
 fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog) -> (bool, bool, Claim) {
+    if let Some(entry) = dialog.plugin.entries.iter().find(|entry| entry.name == dialog.entry) {
+        dialog.label = localized_entry_title(&dialog.plugin, entry, &app.preferences.language);
+    }
     if dialog.session != app.session.uid
         && let Ok(mut validation) = dialog.validation.lock()
     {
@@ -3057,6 +3153,9 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         }
     }
     if let Some(fields) = &mut dialog.fields {
+        for (field, _) in fields.iter_mut() {
+            translated_field(field, &dialog.plugin, &dialog.entry, &app.preferences.language);
+        }
         refresh_conditions(fields);
     }
     let ready = dialog.ready(app);
@@ -3250,8 +3349,10 @@ fn body(
     let plugin = &dialog.plugin;
     // What this command is for, when its schema says so; the plugin's own name, version and
     // description belong in Preferences › Plugins, not above every form (#23388).
-    if let Some(purpose) = command_description(plugin, &dialog.entry) {
-        ui_kit::text(ui, purpose, ui_kit::Text::Note("entry_description"));
+    if let Some(purpose) = localized_entry_description(plugin, &dialog.entry, &app.preferences.language, command_description(plugin, &dialog.entry))
+        .filter(|text| !text.trim().is_empty())
+    {
+        ui_kit::text(ui, &purpose, ui_kit::Text::Note("entry_description"));
     }
     let missing = missing_groups(app, plugin);
     let other_design = dialog.session != app.session.uid;

@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let namespace = namespace.replace('-', "_");
     let name = name.replace('-', "_");
     let output = format!(
-        "use bindings::{namespace}::{name}::{{clock, commands, control, design_state, files, forms, log, storage, user_storage, types::{{self, PluginError}}}};\n\
+        "use bindings::{namespace}::{name}::{{clock, commands, control, design_state, files, forms, localization, log, storage, user_storage, types::{{self, PluginError}}}};\n\
          macro_rules! call_entry {{ ($guest:expr, $store:expr, $entry:expr, $params:expr) => {{ $guest.{namespace}_{name}_entry().call_execute($store, $entry, $params) }}; }}\n"
     );
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("aliases.rs"), output)?;
@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                  world: \"importer-plugin\",\n\
                  with: {{\n\
                      \"{package_name}/types\": super::bindings::{namespace}::{name}::types,\n\
+                     \"{package_name}/localization\": super::bindings::{namespace}::{name}::localization,\n\
                      \"{package_name}/log\": super::bindings::{namespace}::{name}::log,\n\
                      \"{package_name}/control\": super::bindings::{namespace}::{name}::control,\n\
                      \"{package_name}/clock\": super::bindings::{namespace}::{name}::clock,\n\
@@ -42,6 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                  world: \"importer-plugin-with-storage\",\n\
                  with: {{\n\
                      \"{package_name}/types\": super::bindings::{namespace}::{name}::types,\n\
+                     \"{package_name}/localization\": super::bindings::{namespace}::{name}::localization,\n\
                      \"{package_name}/log\": super::bindings::{namespace}::{name}::log,\n\
                      \"{package_name}/control\": super::bindings::{namespace}::{name}::control,\n\
                      \"{package_name}/clock\": super::bindings::{namespace}::{name}::clock,\n\
@@ -61,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                  world: \"importer-dialog-plugin\",\n\
                  with: {{\n\
                      \"{package_name}/types\": super::bindings::{namespace}::{name}::types,\n\
+                     \"{package_name}/localization\": super::bindings::{namespace}::{name}::localization,\n\
                      \"{package_name}/log\": super::bindings::{namespace}::{name}::log,\n\
                      \"{package_name}/control\": super::bindings::{namespace}::{name}::control,\n\
                      \"{package_name}/clock\": super::bindings::{namespace}::{name}::clock,\n\
@@ -87,6 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                  world: \"exporter-plugin\",\n\
                  with: {{\n\
                      \"{package_name}/types\": super::bindings::{namespace}::{name}::types,\n\
+                     \"{package_name}/localization\": super::bindings::{namespace}::{name}::localization,\n\
                      \"{package_name}/commands\": super::bindings::{namespace}::{name}::commands,\n\
                      \"{package_name}/log\": super::bindings::{namespace}::{name}::log,\n\
                      \"{package_name}/control\": super::bindings::{namespace}::{name}::control,\n\
@@ -104,6 +108,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                  world: \"panel-plugin\",\n\
                  with: {{\n\
                      \"{package_name}/types\": super::bindings::{namespace}::{name}::types,\n\
+                     \"{package_name}/localization\": super::bindings::{namespace}::{name}::localization,\n\
                      \"{package_name}/commands\": super::bindings::{namespace}::{name}::commands,\n\
                      \"{package_name}/log\": super::bindings::{namespace}::{name}::log,\n\
                      \"{package_name}/control\": super::bindings::{namespace}::{name}::control,\n\
@@ -125,7 +130,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let older = "../craft-plugin/wit-0.1/plugin.wit";
     println!("cargo:rerun-if-changed={older}");
     let (_, additive) = source.split_once("\ninterface dialog-provider").ok_or("missing dialog interfaces")?;
-    let older_wit = format!("{}\ninterface dialog-provider{additive}", fs::read_to_string(older)?);
+    // The additive dialog worlds are copied onto the frozen 0.1 API, which predates localization.
+    // Strip the new import there so legacy components keep their original import contract.
+    let additive_0_1 = additive.replace("    import localization;\n", "");
+    let older_wit = format!("{}\ninterface dialog-provider{additive_0_1}", fs::read_to_string(older)?);
     let dialog = format!(
         "mod dialog_bindings {{\n\
              wasmtime::component::bindgen!({{\n\

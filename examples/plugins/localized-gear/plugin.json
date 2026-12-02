@@ -1,0 +1,11 @@
+{
+  "id": "localized-gear",
+  "version": "1.0.0",
+  "localizations": {
+    "en": "locales/en.json",
+    "pt-BR": "locales/pt-BR.json",
+    "ja": "locales/ja.json"
+  },
+  "capabilities": [],
+  "runtime": null
+}

@@ -338,6 +338,7 @@ fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
         manifest: parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap(),
         approval: "approved".into(),
         component: vec![],
+        localizations: Default::default(),
     };
     let before = session.doc.clone();
     let state = session.plugin_state.clone();
@@ -683,6 +684,7 @@ fn panel_host() -> SolidCraftHost {
         manifest: parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap(),
         approval: "approved".into(),
         component: Vec::new(),
+        localizations: Default::default(),
     };
     let mut session = Session::default();
     panels::register_package(&mut session, &package).unwrap();
@@ -702,6 +704,50 @@ fn panel_host() -> SolidCraftHost {
         form_source: None,
         messages: Vec::new(),
     }
+}
+
+#[test]
+fn plugin_catalogs_are_flat_bounded_and_reject_duplicate_keys() {
+    use std::collections::BTreeMap;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("locales")).unwrap();
+    std::fs::write(root.path().join("locales/en.json"), r#"{"entry.make.menu":"Make","field.size.title":"Size"}"#).unwrap();
+    std::fs::write(root.path().join("locales/pt.json"), r#"{"entry.make.menu":"Criar","entry.make.menu":"Duplicado"}"#).unwrap();
+    std::fs::write(root.path().join("locales/bad.json"), r#"{"entry.make.menu":3}"#).unwrap();
+    #[cfg(unix)]
+    let _outside = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("escape.json"), r#"{"outside":"must not load"}"#).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("escape.json"), root.path().join("locales/escape.json")).unwrap();
+        outside
+    };
+    let mut manifest = parse_manifest(manifest().to_string().as_bytes(), "sample").unwrap();
+    let mut localizations =
+        BTreeMap::from([("en".into(), "locales/en.json".into()), ("pt".into(), "locales/pt.json".into()), ("ja".into(), "locales/bad.json".into())]);
+    #[cfg(unix)]
+    localizations.insert("de".into(), "locales/escape.json".into());
+    manifest.localizations = localizations;
+    let catalogs = read_localizations_for_ui(root.path(), &manifest);
+    assert_eq!(catalogs.len(), 1);
+    assert_eq!(catalogs["en"]["field.size.title"], "Size");
+}
+
+#[test]
+fn guest_translation_uses_the_session_locale_and_catalog_fallback() {
+    use std::collections::BTreeMap;
+    let mut host = panel_host();
+    host.session.interface_language = "pt-BR".into();
+    host.session.plugin_localizations = BTreeMap::from([
+        ("pt".into(), BTreeMap::from([("base".into(), "Base".into()), ("en-only".into(), "English fallback".into())])),
+        ("en".into(), BTreeMap::from([("english".into(), "Hello".into())])),
+        ("pt-br".into(), BTreeMap::from([("exact".into(), "Exato".into())])),
+    ]);
+    assert_eq!(PluginHost::translate(&host, "exact", Some("Default")), "Exato");
+    assert_eq!(PluginHost::translate(&host, "base", Some("Default")), "Base");
+    assert_eq!(PluginHost::translate(&host, "english", Some("Default")), "Hello");
+    assert_eq!(PluginHost::translate(&host, "en-only", Some("Default")), "English fallback");
+    assert_eq!(PluginHost::translate(&host, "missing", Some("Default")), "Default");
+    assert_eq!(PluginHost::translate(&host, "missing", None), "missing");
 }
 
 #[test]
@@ -1373,11 +1419,15 @@ mod native {
             s.execute("plugin.run", &json!({"path":self.path(),"approval":approval,"entry":"make","params":{}}))
         }
         fn install(&self, s: &mut Session, approve: Value) -> String {
-            let bytes = solidcraft_io::safe_zip::write(&[
-                ("plugin.json", &std::fs::read(self.0.join("sample/plugin.json")).unwrap()),
-                ("plugin.wasm", &std::fs::read(self.0.join("sample/plugin.wasm")).unwrap()),
-            ])
-            .unwrap();
+            let manifest = std::fs::read(self.0.join("sample/plugin.json")).unwrap();
+            let wasm = std::fs::read(self.0.join("sample/plugin.wasm")).unwrap();
+            let catalog = self.0.join("sample/locales/en.json");
+            let catalog = catalog.exists().then(|| std::fs::read(catalog).unwrap());
+            let mut files = vec![("plugin.json", manifest.as_slice()), ("plugin.wasm", wasm.as_slice())];
+            if let Some(catalog) = &catalog {
+                files.push(("locales/en.json", catalog.as_slice()));
+            }
+            let bytes = solidcraft_io::safe_zip::write(&files).unwrap();
             let zip = self.0.join("package.zip");
             std::fs::write(&zip, bytes).unwrap();
             s.plugin_state.plugins_dir = Some(self.0.join("installed"));
@@ -4092,10 +4142,19 @@ mod native {
     fn installed_entries_are_tools_that_run_as_one_undo_step_until_removed() {
         let f = Fixture::new("call $box");
         let mut m = manifest();
-        m["description"] = json!("Makes a box");
-        m["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"size":{"type":"number"}}}}]);
+        m.as_object_mut().unwrap().remove("name");
+        m.as_object_mut().unwrap().remove("description");
+        m["localizations"] = json!({"en":"locales/en.json"});
+        m["runtime"]["entries"] = json!([{"name":"make","description":"Builds an item","input_schema":{"type":"object","properties":{"size":{"type":"number","default":2}}}}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        std::fs::create_dir_all(f.0.join("sample/locales")).unwrap();
+        std::fs::write(
+            f.0.join("sample/locales/en.json"),
+            r#"{"plugin.name":"Localized Sample","entry.make.description":"Builds a box with translated context."}"#,
+        )
+        .unwrap();
         let mut s = Session::default();
+        s.interface_language.clear();
         f.install(&mut s, json!({}));
         let listed = s.execute("plugin.tools", &json!({})).unwrap();
         let tools = listed["tools"].as_array().unwrap();
@@ -4105,8 +4164,9 @@ mod native {
             (&tool["name"], &tool["kind"], &tool["plugin"], &tool["effect"]),
             (&json!("sample.make"), &json!("command"), &json!("sample"), &json!("edit"))
         );
-        assert_eq!((&tool["plugin_name"], &tool["description"]), (&json!("Sample"), &json!("Makes a box")));
+        assert_eq!((&tool["plugin_name"], &tool["description"]), (&json!("Localized Sample"), &json!("Builds a box with translated context.")));
         assert_eq!(tool["input_schema"]["additionalProperties"], false, "the listed inputs are as strict as the check");
+        assert_eq!(tool["input_schema"]["properties"]["size"]["default"], 2, "presentation lookup never changes the execution schema");
         assert!(tool.get("approval").is_none(), "a listing reads no component");
         let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
         assert!(approval.is_string());
@@ -7273,7 +7333,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         "sample",
     )
     .unwrap();
-    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
+    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new(), localizations: Default::default() };
     let mut s = Session::default();
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");

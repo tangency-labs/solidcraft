@@ -2557,6 +2557,7 @@ mod tests {
                 name: "Sample".into(),
                 version: "1".into(),
                 description: String::new(),
+                localizations: Default::default(),
                 path: String::new(),
                 approval: "reviewed".into(),
                 disabled: false,

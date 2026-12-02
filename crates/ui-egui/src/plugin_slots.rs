@@ -119,18 +119,18 @@ pub(crate) fn menu_name(name: &str) -> Option<&'static str> {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
+fn declared(plugin: &plugins::Plugin, language: &str) -> Vec<Item> {
     let mut items = Vec::new();
     for entry in &plugin.entries {
         for slot in &entry.slots {
-            let (slot, slot_label) = match slot {
-                UiSlot::Menu { name, label } => {
+            let (slot, kind) = match slot {
+                UiSlot::Menu { name, .. } => {
                     let Some(name) = menu_name(name) else { continue };
-                    (Slot::Menu(name), label.as_deref())
+                    (Slot::Menu(name), "menu")
                 }
-                UiSlot::Ribbon { name, label, .. } => {
+                UiSlot::Ribbon { name, .. } => {
                     let Some(name) = ribbon_name(name) else { continue };
-                    (Slot::Ribbon(name), label.as_deref())
+                    (Slot::Ribbon(name), "ribbon")
                 }
             };
             let command = format!("{}.{}", plugin.id, entry.name);
@@ -140,17 +140,13 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
             if items.iter().any(|item: &Item| item.command == command && item.slot == slot) {
                 continue;
             }
-            let button_label = slot_label
-                .filter(|l| !l.trim().is_empty())
-                .map(str::trim)
-                .or_else(|| (!entry.label.trim().is_empty()).then(|| entry.label.trim()))
-                .unwrap_or(entry.name.as_str())
-                .to_owned();
+            let button_label = crate::plugin_menu::localized_slot_label(plugin, entry, kind, language);
+            let plugin_name = craft_plugin::localization::translate(&plugin.localizations, language, "plugin.name", Some(&plugin.name));
             items.push(Item {
                 command,
-                plugin: plugin.name.clone(),
+                plugin: plugin_name.clone(),
                 button_label: button_label.clone(),
-                label: format!("{} · {}", plugin.name, button_label),
+                label: format!("{plugin_name} · {button_label}"),
                 slot,
                 importer: entry.kind == solidcraft_engine::plugin::EntryKind::Importer,
                 icon: crate::plugin_menu::command_icon(plugin, entry).to_owned(),
@@ -176,7 +172,8 @@ fn discovered(app: &mut SolveApp, inventory: Inventory) {
             let present = |id: &str| inventory.plugins.iter().any(|p| p.id == id) || inventory.skipped.iter().any(|s| s.folder == id);
             crate::plugin_shaders::drop_pictures_not_in(app, &present);
         }
-        app.plugin_slots.items = inventory.plugins.iter().flat_map(declared).take(8192).collect();
+        let language = solidcraft_ui_text::effective_language(&app.preferences.language);
+        app.plugin_slots.items = inventory.plugins.iter().flat_map(|plugin| declared(plugin, language)).take(8192).collect();
     }
     crate::plugin_workspaces::discovered(app, &inventory.plugins);
     let root = inventory.root.clone();
@@ -536,6 +533,7 @@ mod tests {
             name: "Cabinet".into(),
             version: "1".into(),
             description: String::new(),
+            localizations: Default::default(),
             path: String::new(),
             approval: String::new(),
             disabled: false,
@@ -579,6 +577,7 @@ mod tests {
             name: "Helper".into(),
             version: "1".into(),
             description: String::new(),
+            localizations: Default::default(),
             path: String::new(),
             approval: String::new(),
             disabled: false,
@@ -609,7 +608,7 @@ mod tests {
             shader_settings: Default::default(),
             pictures: Vec::new(),
         };
-        let items = declared(&plugin);
+        let items = declared(&plugin, "en");
         assert_eq!(items.len(), 3, "unmapped menus and the Model tab are omitted and repeated placements are deduplicated");
         assert_eq!(items[0].slot, Slot::Ribbon("INSPECT"));
         assert_eq!(items[1].slot, Slot::Menu("File"));
