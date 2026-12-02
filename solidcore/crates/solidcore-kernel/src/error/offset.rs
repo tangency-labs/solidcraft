@@ -3354,6 +3354,30 @@ mod tests {
         super::super::bare_scan::assert_waiting("offset", 20, &[]);
     }
 
+    /// The offset routines decide on what an error is, never on its status number: their
+    /// library code calls neither `sm_status` nor `upstream_status` (RFC 0024 step 2d).
+    #[test]
+    fn the_offset_routines_read_no_status() {
+        use super::super::bare_scan::{is_ident, library_code, library_files};
+        let mut reads = Vec::new();
+        for (rel, text) in library_files("offset", 20) {
+            let code = library_code(&text);
+            for (i, line) in code.lines().enumerate() {
+                for name in ["sm_status", "upstream_status"] {
+                    let read = line.match_indices(name).any(|(at, _)| {
+                        let before = line.as_bytes().get(at.wrapping_sub(1)).copied();
+                        let after = line.as_bytes().get(at + name.len()).copied();
+                        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+                    });
+                    if read {
+                        reads.push(format!("{rel}:{}: {name}", i + 1));
+                    }
+                }
+            }
+        }
+        assert!(reads.is_empty(), "status reads: {reads:#?}");
+    }
+
     /// The sites that build a offset phrase cause only fall:
     /// per file, in the library code of `solidcore` and `solidcore-ops`, as
     /// [`super::super::site_scan`] counts them. A PR that converts sites lowers its
