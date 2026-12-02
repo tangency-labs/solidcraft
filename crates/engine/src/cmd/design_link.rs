@@ -109,7 +109,39 @@ pub(super) fn link_target(file: &Path) -> PathBuf {
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
 /// for a missing file, or on the web, which has no such links).
 pub(super) fn real_file(file: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(file).ok()
+    let real = std::fs::canonicalize(file).ok()?;
+    // Windows answers in the verbatim form, which never compares equal to the design's folder or
+    // a typed path (#25574). Paths on other systems never start with its prefix.
+    Some(real.to_str().and_then(ordinary_windows_path).map_or(real, PathBuf::from))
+}
+
+/// A Windows verbatim path (`\\?\C:\...`, `\\?\UNC\server\share\...`) in its ordinary form (`C:\...`,
+/// `\\server\share\...`). `None`: not a verbatim drive or share path, or it holds a name only the
+/// verbatim form can spell (a trailing dot or space, a device name such as `CON`), which the ordinary
+/// form would read as another file.
+fn ordinary_windows_path(path: &str) -> Option<String> {
+    let (lead, rest) = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => (r"\\", share),
+        None => ("", path.strip_prefix(r"\\?\")?),
+    };
+    let mut names = rest.split('\\');
+    let root_ok = if lead.is_empty() {
+        names.next().is_some_and(|drive| matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())) && rest.len() > 2
+    } else {
+        names.next().is_some_and(|server| !server.is_empty()) && names.next().is_some_and(|share| !share.is_empty())
+    };
+    (root_ok && names.filter(|name| !name.is_empty()).all(win32_name)).then(|| format!("{lead}{rest}"))
+}
+
+/// Whether a file or folder name means the same in an ordinary Windows path as in a verbatim one.
+fn win32_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let numbered = |kind: &str| {
+        stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(kind))
+            && stem.get(3..).is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
+    };
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|d| stem.eq_ignore_ascii_case(d)) || numbered("COM") || numbered("LPT");
+    !name.ends_with(['.', ' ']) && !device
 }
 
 /// The file a stored link path names, for a design saved at `design`.
@@ -802,5 +834,33 @@ mod tests {
             assert!(same_file(&file, &alias));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows' verbatim paths compare in their ordinary form, unless a name in them means another
+    /// file there (#25574).
+    #[test]
+    fn a_verbatim_windows_path_compares_in_its_ordinary_form() {
+        assert_eq!(ordinary_windows_path(r"\\?\C:\Users\a\board.kicad_pcb").as_deref(), Some(r"C:\Users\a\board.kicad_pcb"));
+        assert_eq!(ordinary_windows_path(r"\\?\d:\").as_deref(), Some(r"d:\"));
+        assert_eq!(ordinary_windows_path(r"\\?\UNC\server\share\x.sc").as_deref(), Some(r"\\server\share\x.sc"));
+        for kept in [
+            r"C:\Users\a.sc",
+            "/home/a/board.kicad_pcb",
+            r"\\server\share\x.sc",
+            r"\\?\C:",
+            r"\\?\Volume{0b1c}\a.sc",
+            r"\\?\UNC\server",
+            r"\\?\C:\dir.\a.sc",
+            r"\\?\C:\dir \a.sc",
+            r"\\?\C:\con\a.sc",
+            r"\\?\C:\dir\nul.txt",
+            r"\\?\C:\dir\COM1",
+            r"\\?\C:\dir\lpt²",
+            r"\\?\UNC\server\share\aux .sc",
+        ] {
+            assert_eq!(ordinary_windows_path(kept), None, "{kept}");
+        }
+        assert_eq!(ordinary_windows_path(r"\\?\C:\dir\console.sc").as_deref(), Some(r"C:\dir\console.sc"));
+        assert_eq!(ordinary_windows_path(r"\\?\C:\dir\COM10").as_deref(), Some(r"C:\dir\COM10"));
     }
 }
