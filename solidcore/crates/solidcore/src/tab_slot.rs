@@ -908,7 +908,9 @@ pub fn roots_skip(start: f64, width: f64, roots: &[Region2]) -> Option<TabSkip> 
     };
     let circles: Vec<(Point2, f64)> = roots.iter().filter_map(circle).collect();
     let end = start + width;
-    let spans = circles.iter().any(|&(c, r)| c.x - r <= start && c.x + r >= end);
+    let spans = circles
+        .iter()
+        .any(|&(c, r)| c.x - r <= start && c.x + r >= end);
     let meet = match circles.as_slice() {
         [(a, ra), (b, rb)] => det::hypot(b.x - a.x, b.y - a.y) <= ra + rb,
         _ => false,
