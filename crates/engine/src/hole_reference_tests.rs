@@ -1,13 +1,15 @@
 //! A Single hole placed by distances from reference edges (#37): the centre sits at the typed
 //! distances from straight edges of its face, measured in the face's plane, follows the edges
 //! when the part changes (also after the design is saved and reopened), and a bad reference is
-//! refused with an error. A cylinder takes the same references for its base (#6380).
+//! refused with an error. A cylinder takes the same references for its base (#6380). A hole or
+//! a cylinder may instead go on the centre of a round edge, moved by an offset on its face (#18047).
 
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
 
 use crate::{EngineError, Session};
@@ -175,6 +177,51 @@ fn a_referenced_hole_can_be_patterned_and_mirrored() {
 }
 
 #[test]
+fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() {
+    // #24660: an 80 × 40 × 10 extrude of a sketch rectangle, a hole 15 mm from the right top
+    // edge (x = 40) and 12 mm from the front top edge (y = -20), so at (25, -8), and then a fillet
+    // on that right edge. The copies place the hole as it was placed: the rounded edge's name
+    // finds no edge in the model after the fillet, and they were refused ("the reference …
+    // no longer exists as it was picked").
+    for (command, params, copy) in [
+        ("solid.mirror", json!({"features": ["H"], "plane": "YZ", "name": "M"}), (-25.0, -8.0)),
+        ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 12, "name": "P"}), (25.0, 4.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -20], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": 10}));
+        let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        let block = measure(&mut s);
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 5, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"edge": [40, 0, 10], "distance": 15}, {"edge": [0, -20, 10], "distance": 12}]}),
+        );
+        bore_at(&s, 25.0, -8.0, 10.0);
+        let drilled = measure(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 2}));
+        let rounded = measure(&mut s);
+        let r = s.execute(command, &params);
+        assert!(r.is_ok(), "{command}: {r:?}");
+        bore_at(&s, 25.0, -8.0, 10.0);
+        bore_at(&s, copy.0, copy.1, 10.0);
+        // The copy is one more bore like the hole's, in the same one shell.
+        let copied = measure(&mut s);
+        let volume = |m: &Value| m["volume_mm3"].as_f64().expect("a volume");
+        let want = volume(&rounded) - (volume(&block) - volume(&drilled));
+        assert!((volume(&copied) - want).abs() < 1e-6 * want, "{command}: {} mm³, expected {want} mm³", volume(&copied));
+        let count = |m: &Value, what: &str| m[what].as_i64().expect("a count");
+        assert_eq!(copied["kernel"]["shells"].as_i64(), Some(1), "{command}: {copied}");
+        for what in ["faces", "edges", "vertices"] {
+            let want = count(&rounded, what) + count(&drilled, what) - count(&block, what);
+            assert_eq!(count(&copied, what), want, "{command}: {what}: block {block}, drilled {drilled}, rounded {rounded}, copied {copied}");
+        }
+    }
+}
+
+#[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();
     run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "diameter": 10, "name": "Bore"}));
@@ -223,6 +270,10 @@ fn hostile_references_never_panic() {
             json!([{"edge": v, "distance": 5}]),
             json!([{"edge": [0, 20, 10], "distance": v}]),
             json!([{"edge": [0, 20, 10], "distance": 5}, {"edge": v, "distance": v}]),
+            json!([{"circle": v}]),
+            json!([{"circle": [30, 20, 10], "offset": v}]),
+            json!([{"circle": [30, 20, 10], "offset": [v, v]}]),
+            json!([{"circle": v, "offset": [0, v]}, {"edge": v, "distance": 5}]),
         ] {
             for at in [json!([30, 25, 10]), json!([0, 0, 10]), json!([1e300, 0, 10]), v.clone()] {
                 let p = json!({"position": at, "diameter": 5, "references": refs});
@@ -547,4 +598,121 @@ fn a_copied_hole_on_a_chamfer_hinge_keeps_the_face_it_was_drilled_into() {
     for y in [40.0, -5.0, -50.0] {
         wide_bore_at(&s, 170.0, y);
     }
+}
+
+/// The plate with a Ø16 × 5 boss on its top, its centre at (`bx`, `by`): parameters.
+fn plate_with_boss() -> Session {
+    let mut s = plate();
+    run(&mut s, "parameters.add", json!({"name": "bx", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "by", "expression": "15 mm"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": ["bx", "by", "10 mm"], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join", "name": "Boss"}),
+    );
+    s
+}
+
+/// A Ø5 × 4 hole picked on the boss's top (z = 15), placed on the centre of the boss's top edge
+/// (picked at its +x side) moved by `offset`.
+fn on_boss(offset: Value) -> Value {
+    json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "name": "H", "references": [{"circle": [28, 15, 15], "offset": offset}]})
+}
+
+#[test]
+fn a_hole_goes_on_the_centre_of_a_round_edge_and_follows_it() {
+    let mut s = plate_with_boss();
+    run(&mut s, "solid.hole", on_boss(json!([0, 0])));
+    let (position, refs) = hole(&s);
+    assert!(position.dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "the hole is on the boss's centre, not {position:?}");
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].circle.is_some(), "{refs:?}");
+    bore_at(&s, 20.0, 15.0, 15.0);
+    let f = s.doc.find_feature("H").unwrap();
+    let id = f.id;
+    assert_eq!(f.edge_names.len(), 1, "the circle keeps its persistent name");
+    // The offsets are the hole's inputs, named like its other inputs.
+    let labels: Vec<&str> = f.kind.inputs().iter().map(|(label, _, _)| *label).collect();
+    for l in ["Offset X", "Offset Y"] {
+        assert!(labels.contains(&l), "{labels:?}");
+    }
+    // The boss moves: the hole stays on its centre.
+    run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "by", "expression": "22 mm"}));
+    assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+    bore_at(&s, 30.0, 22.0, 15.0);
+    assert!(solid_at(&s, Vec3::new(20.0, 15.0, 8.0)), "the old spot is solid again");
+    // Saved and reopened, it keeps its reference and its place.
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    bore_at(&t, 30.0, 22.0, 15.0);
+    assert_eq!(hole(&t).1, hole(&s).1);
+    run(&mut t, "parameters.change", json!({"name": "bx", "expression": "25 mm"}));
+    bore_at(&t, 25.0, 22.0, 15.0);
+}
+
+#[test]
+fn a_hole_on_a_round_edge_moves_by_its_offset() {
+    let mut s = plate_with_boss();
+    // X and Y are the world's on a face square to Z; the offsets are expressions.
+    run(&mut s, "solid.hole", on_boss(json!([2, "-1 mm"])));
+    let (position, _) = hole(&s);
+    assert!(position.dist(Vec3::new(22.0, 14.0, 15.0)) < 1e-6, "the offset moves the hole to (22, 14), not {position:?}");
+    bore_at(&s, 22.0, 14.0, 15.0);
+    // An offset is a parameter: changing it moves the hole.
+    let f = s.doc.find_feature("H").unwrap();
+    let k = f.kind.inputs().iter().position(|(label, _, _)| *label == "Offset X").unwrap();
+    let x = f.param_names[k].clone();
+    run(&mut s, "parameters.change", json!({"name": x, "expression": "-2 mm"}));
+    bore_at(&s, 18.0, 14.0, 15.0);
+    // The rim at the boss's foot (z = 10) places a hole on its top just the same: the centre is
+    // on the hole's face. (Undo the offset's change, then the hole.)
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.hole", json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "name": "H", "references": [{"circle": [28, 15, 10]}]}));
+    assert!(hole(&s).0.dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "{:?}", hole(&s).0);
+    bore_at(&s, 20.0, 15.0, 15.0);
+}
+
+#[test]
+fn a_bad_reference_circle_is_refused() {
+    let mut s = plate_with_boss();
+    let before = s.doc.features.len();
+    let circle = |p: [f64; 3]| json!({"circle": p});
+    for (refs, why) in [
+        (json!([circle([20.0, 15.0, 15.0])]), "no edge"),
+        (json!([circle([0.0, 20.0, 10.0])]), "not a circle"),
+        (json!([circle([28.0, 15.0, 15.0]), {"edge": [0, 20, 10], "distance": 5}]), "only reference"),
+        (json!([{"edge": [0, 20, 10], "distance": 5}, circle([28.0, 15.0, 15.0])]), "only reference"),
+        (json!([{"circle": [28, 15, 15], "offset": [1, 2, 3]}]), "offset"),
+        (json!([{"circle": [28, 15, 15], "offset": [1, "5 deg"]}]), "references"),
+        (json!([{"circle": [28, 15]}]), "circle"),
+    ] {
+        let p = json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "references": refs});
+        match s.execute("solid.hole", &p) {
+            Err(EngineError::Internal(..)) | Ok(_) => panic!("{refs} is refused"),
+            Err(e) => assert!(e.to_string().contains(why), "{refs}: {e}"),
+        }
+        assert_eq!(s.doc.features.len(), before, "{refs} adds nothing");
+    }
+    // A hole drilled into the plate's side can't take the boss's top circle: its axis is Z.
+    let p = json!({"position": [0, 20, 5], "direction": [1, 0, 0], "diameter": 3, "depth": 4, "references": [circle([28.0, 15.0, 15.0])]});
+    match s.execute("solid.hole", &p) {
+        Err(e) => assert!(e.to_string().contains("axis"), "{e}"),
+        Ok(_) => panic!("a circle square to the drill is refused"),
+    }
+}
+
+#[test]
+fn a_cylinder_stands_on_the_centre_of_a_round_edge() {
+    let mut s = plate_with_boss();
+    // A Ø6 pin on the boss's top, concentric with it.
+    let p = json!({"base": [21, 16, 15], "axis": [0, 0, 1], "radius": 3, "height": 5, "operation": "join", "name": "Pin", "references": [{"circle": [28, 15, 15]}]});
+    run(&mut s, "solid.cylinder", p);
+    let (base, _) = cylinder(&s);
+    assert_eq!(base.map(|c| c.to_string()), ["20", "15", "15"].map(String::from), "the base keeps where the circle put it");
+    let at = |x: f64, y: f64| Vec3::new(x, y, 17.5);
+    assert!(solid_at(&s, at(20.0, 15.0)) && solid_at(&s, at(22.0, 15.0)) && !solid_at(&s, at(24.0, 15.0)), "the pin stands on the boss's centre");
+    run(&mut s, "parameters.change", json!({"name": "bx", "expression": "30 mm"}));
+    assert!(solid_at(&s, at(30.0, 15.0)) && !solid_at(&s, at(20.0, 15.0)), "the pin follows the boss");
 }

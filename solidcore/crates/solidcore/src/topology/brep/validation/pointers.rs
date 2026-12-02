@@ -1724,27 +1724,48 @@ fn planar_trimmed_face_clears(
     let pos = plane.position();
     let uv_scale = plane.uv_scale();
     let o = pos.origin();
-    let eu = pos.x_axis() * uv_scale.x;
-    let ev = pos.y_axis() * uv_scale.y;
-    if ![o, eu, ev]
+    let px = pos.x_axis();
+    let py = pos.y_axis();
+    if ![o, px, py]
         .iter()
         .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        || !uv_scale.x.is_finite()
+        || !uv_scale.y.is_finite()
     {
         return Ok(false);
     }
-    let cross = eu.cross(ev);
-    let cross_len = cross.length();
-    let a = eu.dot(eu);
-    let b_dot = eu.dot(ev);
-    let c = ev.dot(ev);
+    let ivl = crate::blend::fillet_section::interval::Ivl::from;
+    let eu = (
+        ivl(px.x) * ivl(uv_scale.x),
+        ivl(px.y) * ivl(uv_scale.x),
+        ivl(px.z) * ivl(uv_scale.x),
+    );
+    let ev = (
+        ivl(py.x) * ivl(uv_scale.y),
+        ivl(py.y) * ivl(uv_scale.y),
+        ivl(py.z) * ivl(uv_scale.y),
+    );
+    let cross = (
+        eu.1 * ev.2 - eu.2 * ev.1,
+        eu.2 * ev.0 - eu.0 * ev.2,
+        eu.0 * ev.1 - eu.1 * ev.0,
+    );
+    let cross_len = (cross.0 * cross.0 + cross.1 * cross.1 + cross.2 * cross.2).sqrt();
+    let a = eu.0 * eu.0 + eu.1 * eu.1 + eu.2 * eu.2;
+    let b_dot = eu.0 * ev.0 + eu.1 * ev.1 + eu.2 * ev.2;
+    let c = ev.0 * ev.0 + ev.1 * ev.1 + ev.2 * ev.2;
     let det = a * c - b_dot * b_dot;
-    if !(cross_len > 0.0 && det > 0.0 && cross_len.is_finite() && det.is_finite()) {
+    if !(cross_len.lo > 0.0 && cross_len.hi.is_finite() && det.lo > 0.0 && det.hi.is_finite()) {
         return Ok(false);
     }
-    let n = cross / cross_len;
+    let n = (
+        cross.0 / cross_len,
+        cross.1 / cross_len,
+        cross.2 / cross_len,
+    );
     let u_scale = (c / det).sqrt();
     let v_scale = (a / det).sqrt();
-    if !(u_scale.is_finite() && v_scale.is_finite()) {
+    if !(u_scale.hi.is_finite() && v_scale.hi.is_finite()) {
         return Ok(false);
     }
 
@@ -1812,10 +1833,19 @@ fn planar_trimmed_face_clears(
         }
     }
 
-    let pad_3d = radius + face_zone;
-    let pad_u = pad_3d * u_scale * (1.0 + 1e-11) + 1e-11;
-    let pad_v = pad_3d * v_scale * (1.0 + 1e-11) + 1e-11;
-    let uv_trim_pad = face_zone * u_scale.max(v_scale) + 1e-9;
+    let pad_3d_ivl = ivl(radius) + ivl(face_zone);
+    let pad_3d = pad_3d_ivl.hi;
+    let pad_u = (pad_3d_ivl * u_scale).hi;
+    let pad_v = (pad_3d_ivl * v_scale).hi;
+    let max_uv_scale = if u_scale.hi >= v_scale.hi {
+        u_scale
+    } else {
+        v_scale
+    };
+    let uv_trim_pad = (ivl(face_zone) * max_uv_scale).hi;
+    if !(pad_3d.is_finite() && pad_u.is_finite() && pad_v.is_finite() && uv_trim_pad.is_finite()) {
+        return Ok(false);
+    }
 
     let project_box_to_plane = |bbox: &Extent3d| -> Option<(Extent2d, f64, f64)> {
         let (lo, hi) = (bbox.min(), bbox.max());
@@ -1825,36 +1855,39 @@ fn planar_trimmed_face_clears(
         let mut v_max = f64::NEG_INFINITY;
         let mut z_min = f64::INFINITY;
         let mut z_max = f64::NEG_INFINITY;
-        let mut max_abs = 1.0_f64;
         for x in [lo.x, hi.x] {
             for y in [lo.y, hi.y] {
                 for z in [lo.z, hi.z] {
-                    let d = Vec3::new(x, y, z) - o;
-                    let z_c = d.dot(n);
-                    let du = d.dot(eu);
-                    let dv = d.dot(ev);
+                    let dx = ivl(x) - ivl(o.x);
+                    let dy = ivl(y) - ivl(o.y);
+                    let dz = ivl(z) - ivl(o.z);
+                    let z_c = dx * n.0 + dy * n.1 + dz * n.2;
+                    let du = dx * eu.0 + dy * eu.1 + dz * eu.2;
+                    let dv = dx * ev.0 + dy * ev.1 + dz * ev.2;
                     let u_c = (du * c - dv * b_dot) / det;
                     let v_c = (a * dv - b_dot * du) / det;
-                    if !(z_c.is_finite() && u_c.is_finite() && v_c.is_finite()) {
+                    if !(z_c.lo.is_finite()
+                        && z_c.hi.is_finite()
+                        && u_c.lo.is_finite()
+                        && u_c.hi.is_finite()
+                        && v_c.lo.is_finite()
+                        && v_c.hi.is_finite())
+                    {
                         return None;
                     }
-                    u_min = u_min.min(u_c);
-                    u_max = u_max.max(u_c);
-                    v_min = v_min.min(v_c);
-                    v_max = v_max.max(v_c);
-                    z_min = z_min.min(z_c);
-                    z_max = z_max.max(z_c);
-                    max_abs = max_abs.max(d.x.abs()).max(d.y.abs()).max(d.z.abs());
+                    u_min = u_min.min(u_c.lo);
+                    u_max = u_max.max(u_c.hi);
+                    v_min = v_min.min(v_c.lo);
+                    v_max = v_max.max(v_c.hi);
+                    z_min = z_min.min(z_c.lo);
+                    z_max = z_max.max(z_c.hi);
                 }
             }
         }
-        let eps_z = max_abs * 1e-11;
-        let eps_u = max_abs * u_scale * 1e-11 + 1e-12;
-        let eps_v = max_abs * v_scale * 1e-11 + 1e-12;
         Some((
-            Extent2d::from_bounds(u_min - eps_u, v_min - eps_v, u_max + eps_u, v_max + eps_v),
-            z_min - eps_z,
-            z_max + eps_z,
+            Extent2d::from_bounds(u_min, v_min, u_max, v_max),
+            z_min,
+            z_max,
         ))
     };
 
@@ -1878,12 +1911,14 @@ fn planar_trimmed_face_clears(
         if z_min >= pad_3d || z_max <= -pad_3d {
             continue;
         }
-        let uv_expanded = Extent2d::from_bounds(
-            uv_c.min().x - pad_u,
-            uv_c.min().y - pad_v,
-            uv_c.max().x + pad_u,
-            uv_c.max().y + pad_v,
-        );
+        let u0 = (ivl(uv_c.min().x) - ivl(pad_u)).lo;
+        let v0 = (ivl(uv_c.min().y) - ivl(pad_v)).lo;
+        let u1 = (ivl(uv_c.max().x) + ivl(pad_u)).hi;
+        let v1 = (ivl(uv_c.max().y) + ivl(pad_v)).hi;
+        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
+            return Ok(false);
+        }
+        let uv_expanded = Extent2d::from_bounds(u0, v0, u1, v1);
         if extents2d_disjoint(&uv_expanded, &domain) {
             continue;
         }
@@ -3912,6 +3947,12 @@ mod issue_891_tests {
         assert!(
             edge_tube_reaches_trimmed(&k, &mut b, e_int).unwrap(),
             "interior wire edge inside trims must reach bottom face"
+        );
+        let cross_curve = b.edge(e_cross).unwrap().curve.clone().unwrap();
+        assert!(
+            !planar_trimmed_face_clears(&k, &mut b, bottom, &surf, &cross_curve, &interval, 0.01)
+                .unwrap(),
+            "crossing wire edge must fail planar_trimmed_face_clears against bottom face directly"
         );
         assert!(
             edge_tube_reaches_trimmed(&k, &mut b, e_cross).unwrap(),

@@ -1,8 +1,9 @@
 //! `sketch.trim.path`: dragging across curves trims each piece the path crosses, as clicking it
 //! with `sketch.trim` would, in one undo step.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::Shape;
 

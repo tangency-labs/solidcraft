@@ -2761,7 +2761,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::WeldNotBuilt(WeldGap::BeadsMeetAtVertex) => write!(
                 f,
-                "{}: weld beads that meet at a vertex are not built yet (their corner, #17916)",
+                "{}: this corner of weld beads meeting at a vertex is not built yet (#17916)",
                 self.class()
             ),
             Self::WeldNotBuilt(WeldGap::ConcaveNotProved) => write!(
@@ -2777,16 +2777,6 @@ impl core::fmt::Display for BlendFailure {
             Self::WeldNotBuilt(WeldGap::CurvedJoint) => write!(
                 f,
                 "{}: the exact weld bead is built only along a straight edge between two planes; the bead body builds on any joint",
-                self.class()
-            ),
-            Self::WeldNotBuilt(WeldGap::EndShapeOfFlatBead) => write!(
-                f,
-                "{}: a tapered or rounded end of a flat bead (sagitta 0) is not built yet; give the bead a sagitta",
-                self.class()
-            ),
-            Self::WeldNotBuilt(WeldGap::EndShapeOnCurvedJoint) => write!(
-                f,
-                "{}: a tapered or rounded bead end is built only straight between two planes so far",
                 self.class()
             ),
             Self::WeldNotBuilt(WeldGap::FaceBeyondToe) => write!(
@@ -3222,14 +3212,6 @@ mod tests {
             ),
             (
                 BlendFailure::WeldNotBuilt(WeldGap::CurvedJoint),
-                ErrorKind::Unsupported,
-            ),
-            (
-                BlendFailure::WeldNotBuilt(WeldGap::EndShapeOfFlatBead),
-                ErrorKind::Unsupported,
-            ),
-            (
-                BlendFailure::WeldNotBuilt(WeldGap::EndShapeOnCurvedJoint),
                 ErrorKind::Unsupported,
             ),
             (

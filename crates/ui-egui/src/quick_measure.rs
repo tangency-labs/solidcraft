@@ -77,7 +77,9 @@ fn wanted(app: &SolveApp) -> bool {
         && !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. }))
 }
 
-/// Can `sel` be measured here? A sketch's curves, points and regions are, open or only shown.
+/// Can `sel` be measured here? A sketch's curves, points and regions are, open or only shown, and
+/// so are origin and construction planes, axes and points, which the Measure tool measures too: a
+/// point and a plane give the distance square to the plane.
 fn measurable(sel: &Sel) -> bool {
     matches!(
         sel,
@@ -89,6 +91,9 @@ fn measurable(sel: &Sel) -> bool {
             | Sel::ExternalSketchCurve { .. }
             | Sel::ExternalSketchPoint { .. }
             | Sel::Profile { .. }
+            | Sel::Plane { .. }
+            | Sel::Axis { .. }
+            | Sel::ConstructionPoint { .. }
     )
 }
 

@@ -15,7 +15,7 @@ mod cell_grid;
 mod curves;
 mod develop;
 mod dxf;
-mod exchange;
+pub(crate) mod exchange;
 mod frames;
 mod hatch;
 mod hole_stacks;
@@ -32,6 +32,7 @@ mod runtime;
 mod sections;
 mod shaft_spline;
 mod tessellate;
+mod threads;
 mod tube_cope;
 
 use crate::body::Body;

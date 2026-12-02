@@ -2,6 +2,7 @@
 //! are refused atomically rather than silently filling the hole (#1184).
 
 use super::*;
+use solidcraft_derive::json;
 
 /// A sketch `name` at height `z` with circles of radius 20 and 12 about the origin.
 fn ring(s: &mut Session, name: &str, z: f64) {

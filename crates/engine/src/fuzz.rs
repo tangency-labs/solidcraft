@@ -88,7 +88,8 @@ fn classify(e: &EngineError) -> Outcome {
         | EngineError::FileChangedOnDisk(_)
         | EngineError::Refused { .. }
         | EngineError::Cancelled(_)
-        | EngineError::UnknownCommand(_) => Outcome::new("rejected", msg),
+        | EngineError::UnknownCommand(_)
+        | EngineError::LinkCycle { .. } => Outcome::new("rejected", msg),
         // A failed boolean is a failure even when it says "not supported": those are the cases
         // to fix. Features the kernel doesn't do yet are limitations.
         // Picks the generator got wrong (a centroid off its face).

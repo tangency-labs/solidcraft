@@ -93,6 +93,10 @@ pub const ROLLS_INTO_SMOOTH_END: &str = "Fillet Error: the round's contact line 
 /// across a seam's vertex into the rest of the same curve, not blended.
 pub const RUNS_ON_ACROSS_SEAM: &str = "Fillet Error: the round's edge runs on across a seam's vertex into the rest of the same curve between the same two faces, which is not blended, and a round does not end at a seam: blend that edge with it";
 
+/// Not the fork's (#3465): the comment of an End on its end face whose end rib fails where a
+/// rail runs past its side edge onto the face the end face runs on into tangentially.
+pub const END_RUNS_ON_PAST_END_FACE: &str = "Fillet Error: the blend's contact line runs past the end of its end face's edge, where the end face runs on smoothly into the next face, and an end across both faces is not built yet";
+
 /// The fork's comment of an End at a smooth vertex whose cap face fails
 /// (`CreateEndPatchOfEnd`).
 pub const SMOOTH_END_CAP_FAILED: &str =
@@ -949,6 +953,52 @@ fn end_face_runs_on_past_side_edge(
     let eu = eu1::primary_edgeuse(target, e3)?
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
     check_tangential_edgeuse_at_vertex(k, target, eu, far, rad_to_deg(corner.tangency_tol_radians))
+}
+
+/// Not the fork's (#3465): whether the End `corner` on its end face has a side edge, between a
+/// face the blend runs along and the end face, past whose far end the end face runs on
+/// tangentially into a face that also bounds that face ([`end_face_runs_on_past_side_edge`]):
+/// a rail run past that end then ends on the face beyond the end face, and the End's rib on the
+/// end face alone does not close the blend. `false` for any other corner.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+pub fn end_face_runs_on_past_a_side_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    corner: &FilletCorner,
+) -> Result<bool> {
+    if !corner
+        .blend
+        .is_some_and(super::BlendCorner::is_end_on_end_face)
+    {
+        return Ok(false);
+    }
+    let (Some(vertex), Some(&fil_eu)) = (
+        corner.filleted_vertex(),
+        corner.solver_eus.as_deref().and_then(<[_]>::first),
+    ) else {
+        return Ok(false);
+    };
+    let fil_edge = edge_of(target, fil_eu)?;
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    for e in vertex::edges(target, vertex, None)? {
+        if e == fil_edge {
+            continue;
+        }
+        let Some(side_eu) = eu1::primary_edgeuse(target, e)? else {
+            continue;
+        };
+        let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
+        for &rail in &fil_faces {
+            if side_faces.contains(&rail)
+                && end_face_runs_on_past_side_edge(k, target, corner, side_eu, rail)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Not the fork's (#15767): whether the rail's face F (`rail_face`) runs on tangentially past

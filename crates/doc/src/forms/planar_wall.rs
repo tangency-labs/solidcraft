@@ -71,7 +71,7 @@ pub(crate) fn build(body: &kernel::Body, thickness: f64, symmetric: bool) -> Res
     let wall = kernel::stitch(&parts, tolerance)?;
     if wall.is_surface()
         || wall.shell_count() != 1
-        || wall.record().material_regions().len() != 1
+        || wall.material_region_count() != 1
         || wall.face_count() != parts.iter().map(|part| part.face_count()).sum::<usize>()
         || !kernel::validity(&wall).ok()
     {

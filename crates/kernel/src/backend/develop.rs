@@ -101,6 +101,11 @@ fn bead_against(r: ops::BeadAgainst) -> BeadAgainst {
 }
 
 /// The kernel's refusal of a contour, as the interface's.
+/// The bends' zones as `solidcore-ops` takes them.
+fn hole_bends(bends: &[HoleBend<ops::Bent>]) -> Vec<ops::HoleBend> {
+    bends.iter().map(|b| ops::HoleBend { zone: b.zone.clone(), bent: b.bent, tabs: b.tabs.clone() }).collect()
+}
+
 fn hole_refusal(r: ops::HoleRefusal) -> HoleRefusal {
     match r {
         ops::HoleRefusal::Thickness => HoleRefusal::Thickness,
@@ -111,6 +116,8 @@ fn hole_refusal(r: ops::HoleRefusal) -> HoleRefusal {
         ops::HoleRefusal::TwoBends => HoleRefusal::TwoBends,
         ops::HoleRefusal::Unreadable => HoleRefusal::Unreadable,
         ops::HoleRefusal::NoVolume => HoleRefusal::NoVolume,
+        ops::HoleRefusal::Meet { fields } => HoleRefusal::Meet { fields },
+        ops::HoleRefusal::KeepOut { field } => HoleRefusal::KeepOut { field },
     }
 }
 
@@ -242,8 +249,18 @@ impl Develop for Solidcore {
         holes: &[(Vec2, f64)],
         t: f64,
     ) -> Result<Vec<HoleMass>, HoleRefusal> {
-        let bends: Vec<ops::HoleBend> = bends.iter().map(|b| ops::HoleBend { zone: b.zone.clone(), bent: b.bent, tabs: b.tabs.clone() }).collect();
-        ops::hole_masses(panels, material, &bends, holes, t).map_err(hole_refusal)
+        ops::hole_masses(panels, material, &hole_bends(bends), holes, t).map_err(hole_refusal)
+    }
+
+    fn cut_holes(
+        &self,
+        panels: &[HolePanel],
+        material: &[(usize, Region2)],
+        bends: &[HoleBend<ops::Bent>],
+        holes: &[((Vec2, f64), u64, bool)],
+        keep_out: &[Region2],
+    ) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+        ops::cut_holes(panels, material, &hole_bends(bends), holes, keep_out).map_err(hole_refusal)
     }
 
     fn zone_middle(&self, zone: &Zone) -> Vec2 {

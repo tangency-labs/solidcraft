@@ -152,7 +152,7 @@ pub fn report_card(
     let card = crate::Container::show_backing(
         ui,
         egui::Frame::NONE
-            .fill(t.table_fill())
+            .fill(t.card_fill)
             .stroke(t.container_border(if *expanded { t.form_primary } else { t.border }))
             .corner_radius(t.radius_lg)
             .inner_margin(egui::Margin::same(t.space_4 as i8)),
@@ -188,7 +188,7 @@ pub fn report_card(
                             egui::pos2(chevron.right() + t.space_8 + t.control_height / 2.0, rect.center().y),
                             vec2(t.control_height, t.control_height),
                         );
-                        ui.painter().rect_filled(tile, t.control_radius, t.table_fill().lerp_to_gamma(summary.ink, 0.14));
+                        ui.painter().rect_filled(tile, t.control_radius, t.card_fill.lerp_to_gamma(summary.ink, 0.14));
                         if summary.icon == "warning" {
                             // The warning master has a filled face: a flat mask loses its exclamation mark.
                             crate::icons::paint_danger(ui.painter(), tile.shrink(t.space_6), summary.icon, 1.0);

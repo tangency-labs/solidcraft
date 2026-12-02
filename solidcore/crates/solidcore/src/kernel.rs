@@ -152,6 +152,11 @@ pub struct Caches {
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
+    /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
+    /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -197,6 +202,7 @@ impl Default for Caches {
             curve_analysis: Arc::default(),
             trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
+            uv_drop_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -283,6 +289,7 @@ pub struct WorkCounters {
     fitted_trim_bisections: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
+    band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -290,6 +297,7 @@ pub struct WorkCounters {
     move_trim_bisection_pieces: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    ball_sections: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -716,6 +724,15 @@ impl WorkCounters {
         self.band_edge_solves.get()
     }
 
+    /// Pairs of rails of two blends on one face whose points the band check samples to learn
+    /// whether one rail lies in the other's band
+    /// (`blend::fillet_executive::session::SessionObjects::geometry_bands_clear_other_rails`):
+    /// those its boxes do not prove apart. Not the fork's (#13611).
+    #[must_use]
+    pub fn band_pairs_sampled(&self) -> u64 {
+        self.band_pairs_sampled.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -773,6 +790,15 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Ball sections solved square to a blended edge
+    /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
+    /// check how many the refusals before a blend's construction solve per edge. Not the
+    /// fork's (#21435).
+    #[must_use]
+    pub fn ball_sections(&self) -> u64 {
+        self.ball_sections.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -826,6 +852,7 @@ impl WorkCounters {
         self.fitted_trim_bisections.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
+        self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.apart_unions.set(0);
@@ -833,6 +860,7 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.ball_sections.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -845,6 +873,12 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts one ball section solved square to a blended edge.
+    pub(crate) fn add_ball_section(&self) {
+        self.ball_sections
+            .set(self.ball_sections.get().saturating_add(1));
     }
 
     /// Counts one uncached edge/face gap calculation inside `fit_tolerance`.
@@ -863,6 +897,12 @@ impl WorkCounters {
     pub(crate) fn add_band_edge_solve(&self) {
         self.band_edge_solves
             .set(self.band_edge_solves.get().saturating_add(1));
+    }
+
+    /// Counts one pair of rails the band check samples.
+    pub(crate) fn add_band_pair_sampled(&self) {
+        self.band_pairs_sampled
+            .set(self.band_pairs_sampled.get().saturating_add(1));
     }
 
     /// Counts one shell of a whole body.
@@ -1734,6 +1774,7 @@ pub struct SharedMemos {
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
 }
 
 impl Clone for SharedMemos {
@@ -1746,6 +1787,7 @@ impl Clone for SharedMemos {
             curve_analysis: Arc::clone(&self.curve_analysis),
             trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.uv_drop_memo),
         }
     }
 }
@@ -1762,6 +1804,7 @@ impl Kernel {
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
             trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
         }
     }
 
@@ -1774,6 +1817,7 @@ impl Kernel {
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
         self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
+        self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
     }
 }
 
@@ -1787,6 +1831,7 @@ impl Kernel {
             seed: k.seed,
             caches: Caches {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
