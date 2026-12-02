@@ -7418,3 +7418,56 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
 }
+
+/// #24625: a 40 diameter, 60 tall cylinder, its top edge rounded 4 (the round's tangent edge on
+/// the top is the circle of radius 16), with a 4.8 diameter, 4.8 tall boss on the top at
+/// x = `x`, shelled 2 inward open at the top. At x = 14 and 15 the boss's side (out to x + 2.4)
+/// crosses the round's tangent edge onto the round. Those were refused ("an end of the step
+/// between them falls off its edge"); a boss clear of the edge (x = 13) built.
+///
+/// Closed form, the same at each x (the boss's cavity stays inside the tangent circle):
+/// - the part: the cylinder, pi 400 60, less the round's corner swept about the axis,
+///   2 pi (288 - 64 pi - 64/3) (the integral of r (4 - sqrt(16 - (r - 16)^2)) over 16..20),
+///   plus the boss, pi 2.4^2 4.8. Where the boss overhangs the round, the space under it is
+///   outside the part.
+/// - the main cavity: the cylinder of radius 18 from z = 2 to the open top, pi 324 58, less its
+///   inset round's corner, 2 pi (136 - 16 pi - 8/3) (radius 2 about the same circle; the
+///   integral over 16..18).
+/// - the boss's cavity: the column of radius 0.4 from the open top to 2 under the boss's top,
+///   pi 0.4^2 2.8, open into the main cavity. Its edge reaches x + 0.4, at most 15.4, inside
+///   the tangent circle, so the boss's overhang over the round does not reach it.
+///
+/// So the shell is 16556.589842 at x = 13, 14 and 15. The clear boss's 13 is the control.
+#[test]
+fn a_boss_crossing_a_rounds_tangent_edge_on_the_open_face_shells_as_a_clear_one() {
+    all_fixes();
+    let part = boss_on_a_rounded_cylinder_shelled();
+    for x in [13.0, 14.0, 15.0] {
+        let b = turned_cylinder([0.0, 0.0, 0.0], 20.0, 60.0);
+        let edge = edge_at(&b, [0.0, -20.0, 60.0]);
+        blend(&b, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).unwrap();
+        let boss = turned_cylinder([x, 0.0, 60.0], 2.4, 4.8);
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 60.0).abs() < 1e-9
+                && (bx.max().z - 60.0).abs() < 1e-9
+                && bx.min().x < -10.0
+        });
+        shell(&b, &o, &[top], -2.0).unwrap_or_else(|e| panic!("boss at x = {x}: {e:?}"));
+        let got = volume(&b);
+        assert!(rel(got, part) < 1e-9, "boss at x = {x}: {got} vs {part}");
+    }
+}
+
+/// The shell of [`a_boss_crossing_a_rounds_tangent_edge_on_the_open_face_shells_as_a_clear_one`]
+/// in closed form: the part less the main cavity and the boss's.
+fn boss_on_a_rounded_cylinder_shelled() -> f64 {
+    let part =
+        PI * 400.0 * 60.0 - 2.0 * PI * (288.0 - 64.0 * PI - 64.0 / 3.0) + PI * 2.4 * 2.4 * 4.8;
+    let main = PI * 324.0 * 58.0 - 2.0 * PI * (136.0 - 16.0 * PI - 8.0 / 3.0);
+    let boss = PI * 0.4 * 0.4 * 2.8;
+    part - main - boss
+}
