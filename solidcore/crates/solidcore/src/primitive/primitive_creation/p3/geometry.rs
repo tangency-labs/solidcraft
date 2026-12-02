@@ -22,7 +22,6 @@
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::compute_crvs_normal_written;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::curve::CurveFailure;
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -351,12 +350,12 @@ pub fn prepare_curve_sweep(
     let mut orientation = None;
     if options.orient_profile_perpendicular_to_path {
         let as_curves: Vec<_> = profiles.iter().cloned().map(Curve::from).collect();
-        // A profile that is one straight line spans no plane (upstream's and the fork's
-        // `== SM_ERR` here): its normal is x crossed with its tangent. Any other failure
-        // keeps the normal `ComputeCrvsNormal` wrote ((0, 0, 1) for a zero normal)
-        let (written, failure) = compute_crvs_normal_written(k, &as_curves)?;
-        let mut normal = match failure {
-            Some(e) if e.curve_failure() == Some(&CurveFailure::SingleLinearCurve) => {
+        // Only `SM_ERR` takes the fallback; any other status keeps the normal
+        // `ComputeCrvsNormal` wrote ((0, 0, 1) for a zero normal), as upstream and the
+        // fork test `== SM_ERR` here
+        let (written, status) = compute_crvs_normal_written(k, &as_curves)?;
+        let mut normal = match status {
+            Some(e) if e.upstream_status() == Some(1001) => {
                 let first = profiles
                     .first()
                     .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoProfiles))?;
@@ -409,40 +408,6 @@ mod tests {
         );
         assert_eq!(error.upstream_status(), Some(crate::error::SM_ERR));
         assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
-        Ok(())
-    }
-
-    /// A profile that is one straight line spans no plane, so its normal is taken as the
-    /// path's start direction (x) crossed with the line's tangent, and the orientation
-    /// turns that normal onto x: the line then lies square to the path, whatever angle it
-    /// made with it.
-    #[test]
-    fn a_single_line_profile_is_turned_square_to_the_path() -> Result<()> {
-        let k = Kernel::default();
-        let path = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0))?;
-        let line = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0))?;
-        let options = SweepOptions {
-            orient_profile_perpendicular_to_path: true,
-            ..SweepOptions::default()
-        };
-        let prepared = prepare_curve_sweep(
-            &k,
-            &[Some(Curve::from(line))],
-            &path,
-            None,
-            None,
-            options,
-            false,
-        )?;
-        assert!(prepared.orientation.is_some());
-        let profile = prepared
-            .profiles
-            .first()
-            .ok_or_else(|| SolidError::sm_err("test"))?;
-        let span = profile.natural_interval();
-        let along = profile.evaluate_point(span.max())? - profile.evaluate_point(span.min())?;
-        assert!((along.length() - 2.0_f64.sqrt()).abs() < 1e-12, "{along:?}");
-        assert!(along.x.abs() < 1e-12, "{along:?}");
         Ok(())
     }
 

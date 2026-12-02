@@ -54,7 +54,8 @@
 //!   documents "must be presized" and resizes its clamped vectors to the interval
 //!   dimension). Only a linear solve that finds the matrix singular (upstream's
 //!   `SM_ERR`) ends the iteration with [`TerminationReason::BadJacobian`] as upstream;
-//!   its other errors (unreachable with an `N x N` Jacobian) are returned.
+//!   its other errors (only a system of more than `MAX_MATRIX_SIZE` equations reaches
+//!   one) are returned.
 //! - `ComputeJacobian` is a free function over any [`EvalNFunctions`]; Jacobian
 //!   writes outside the matrix return `InvalidInput` (upstream writes out of bounds).
 //!   As upstream, on failure the evaluated parameter is left perturbed in `x`.
@@ -73,8 +74,9 @@ use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 /// Whether the Jacobian system's solve found the matrix singular (the system is not
 /// solvable), which ends the iteration: [`GeomFailure::Singular`], from the decomposition
 /// (a zero row, kept as the cause of the solve's failure) or from the back substitution
-/// (a zero diagonal). These are the solve's only failures with upstream's `SM_ERR`; its
-/// other failures are the caller's arguments and pass on.
+/// (a zero diagonal). These are the only failures with upstream's `SM_ERR` an `N x N`
+/// Jacobian can reach; the solve's other failures check the caller's arguments and pass
+/// on.
 fn is_bad_jacobian(error: &SolidError) -> bool {
     matches!(
         error.root_cause().geom_failure(),
