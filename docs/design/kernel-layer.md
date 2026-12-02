@@ -435,10 +435,12 @@ Each conversion is counted per call site, so the rig shows what each stage still
   copied into a SolidCraft version, which would be a second implementation of one job.
 - **A feature's maths is the app's.** Maths on plain values one feature owns (a cell grid's layout
   in a sketch region, hole spacing, frame member lines, a tube cope's template, a shaft spline's
-  teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/features-*`,
-  `crates/feature-sheet-metal`, `crates/feature-mesh-fit`). It is not a kernel job and not a `kernel-api` family, so
-  no second kernel re-implements it; it hands the kernel bodies, curves or surfaces only to build
-  or cut.
+  teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/feature-*`). It is not
+  a kernel job and not a `kernel-api` family, so no second kernel re-implements it; it hands the
+  kernel bodies, curves or surfaces only to build or cut, through `kernel-api`. A feature crate
+  depends on no `solidcore*` crate: its plain values are `cad-values`', and the maths several
+  features share is SolidCraft's own, in `crates/math`, which no kernel depends on either. Each
+  side keeps its own maths, so a kernel behind the interface needs none of ours.
 - **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
   kernel. If it is one feature's maths on plain values, it goes in that feature's crate. If it is
   plain-value maths the kernel needs too, it goes in the neutral crate.
