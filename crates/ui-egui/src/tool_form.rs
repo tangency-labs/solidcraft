@@ -130,21 +130,20 @@ fn show(
         },
 
         Element::Step { label, value, hint, step, advance } => kit::step_row(ui, label, value, hint, step, advance),
-        Element::PickChoice { label, selected, options, picked } => {
-            *picked = kit::row(ui, label, |ui| kit::dropdown_picked(ui, id, selected, options));
-            false
-        }
         Element::Text(label, value) => kit::text_row(ui, label, value, "").0,
-        Element::Choice { label, selected, options, targets } => {
+        Element::Choice { label, selected, options, targets, picked } => {
             if let Some(targets) = targets {
-                let rect = kit::row(ui, label, |ui| {
+                let response = kit::row(ui, label, |ui| {
                     ui.scope(|ui| {
                         kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })
                     })
-                    .response
-                    .rect
                 });
-                *control_rect = Some(rect);
+                *control_rect = Some(response.response.rect);
+                if let Some(picked) = picked {
+                    *picked = response.inner;
+                }
+            } else if let Some(picked) = picked {
+                *picked = kit::row(ui, label, |ui| kit::dropdown_picked(ui, id, selected, options));
             } else {
                 *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_with_keyboard_close(ui, id, selected, options)).rect);
             }

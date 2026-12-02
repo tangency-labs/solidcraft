@@ -33,18 +33,15 @@ pub enum Element<'a> {
         step: &'a str,
         advance: &'a dyn Fn(&str, i64) -> Option<String>,
     },
-    PickChoice {
-        label: &'a str,
-        selected: &'a mut usize,
-        options: &'a [&'a str],
-        picked: &'a mut bool,
-    },
+
     Text(&'a str, &'a mut String),
     Choice {
         label: &'a str,
         selected: &'a mut usize,
         options: &'a [&'a str],
         targets: Option<&'a [&'a str]>,
+        /// An explicit pick also fires when the selected option is chosen again.
+        picked: Option<&'a mut bool>,
     },
     Binary {
         label: &'a str,
@@ -119,10 +116,13 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Toggle(label, value))
     }
     pub fn choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None })
     }
     pub fn segments(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], targets: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets) })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), picked: None })
+    }
+    pub fn segments_picked(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), picked: Some(picked) })
     }
     pub fn step(
         id: &'a str,
@@ -135,7 +135,7 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Step { label, value, hint, step, advance })
     }
     pub fn pick_choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::PickChoice { label, selected, options, picked })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
     }
     pub fn text(id: &'a str, label: &'a str, value: &'a mut String) -> Self {
         Self::new(id, Element::Text(label, value))

@@ -1507,10 +1507,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
             if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
-                let current = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
-                let mut selected = current;
-                render(ui, [Field::segments("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &[])]);
-                if selected != current {
+                let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
+                let mut picked = false;
+                render(ui, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
+                if picked {
                     d.extra.insert("combine".into(), json!(selected == 1));
                     crate::preview::mirror_operation_picked(app, d);
                 }
@@ -1603,7 +1603,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 let labels: Vec<_> = cells
                     .iter()
                     .enumerate()
-                    .map(|(i, (_, label, _))| format!("{} {} · {label}", solidcraft_ui_text::tr_label("Cell"), i + 1))
+                    .map(|(i, (_, label, _))| tr!("boundary_fill.cell_label", number = &(i + 1).to_string(), label = label))
                     .collect();
                 for (i, ((key, _, on), label)) in cells.iter_mut().zip(&labels).enumerate() {
                     render(ui, [Field::toggle(&format!("cell_{key:?}"), label, on).target(&format!("dialog:Cell {}", i + 1))]);

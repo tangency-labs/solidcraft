@@ -18,7 +18,7 @@ pub(crate) fn fitted(ui: &egui::Ui, text: &str, width: f32, color: Color32) -> s
 fn paint_icon(ui: &egui::Ui, rect: egui::Rect, tex: Option<egui::TextureId>, name: &str) {
     match tex {
         Some(id) => {
-            ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            egui::Image::new((id, rect.size())).paint_at(ui, rect);
         }
         None => {
             let t = Tokens::get();

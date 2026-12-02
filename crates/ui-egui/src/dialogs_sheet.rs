@@ -1129,7 +1129,7 @@ fn flange_edge_cards(
     }
     let edges = picks.iter().filter_map(|s| if let Sel::Edge { body, index, point } = s { Some((body, index, *point)) } else { None });
     let mut enter = false;
-    for ((body, index, point), key) in edges.zip(&refs.keys) {
+    for (position, ((body, index, point), key)) in edges.zip(&refs.keys).enumerate() {
         let own_index = own_slot(own, point);
         let segment_index = segments_slot(segments, point);
         let Some((_, own_angle, own_height)) = own.get_mut(own_index) else { continue };
@@ -1138,8 +1138,10 @@ fn flange_edge_cards(
         let mut stretches: Vec<_> = list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, flip)).collect();
         let mut split = false;
         let mut hovered = false;
-        let angle_target = format!("dialog:{key}:angle");
-        let height_target = format!("dialog:{key}:height");
+        let number = position + 1;
+        let card_target = format!("dialog:flange:edge:{number}");
+        let angle_target = format!("dialog:Edge {number} angle");
+        let height_target = format!("dialog:Edge {number} height");
         let mut children = vec![
             Field::expr("override_angle", "sheet.flange.edge_angle", own_angle, angle).target(&angle_target),
             Field::expr("override_height", "sheet.flange.edge_height", own_height, height).target(&height_target),
@@ -1150,7 +1152,7 @@ fn flange_edge_cards(
             children.extend(fields.fields(row));
         }
         let label = tr!("sheet.flange.reference_edge", body = body, edge = &index.to_string());
-        enter |= render(ui, [Field::reference_card(key, &label, "flange", expanded, &mut hovered, children)]);
+        enter |= render(ui, [Field::reference_card(key, &label, "flange", expanded, &mut hovered, children).target(&card_target)]);
         if hovered {
             refs.hovered = Some(Sel::Edge { body: body.clone(), index: *index, point });
         }
