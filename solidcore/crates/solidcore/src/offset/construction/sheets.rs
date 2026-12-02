@@ -964,23 +964,85 @@ fn joint_meets(
     let before = at
         .checked_sub(1)
         .ok_or_else(|| invalid("a joint at the domain's end"))?;
+    patches_meet(joint_pairs(ps, along_u, before, at)?, along_u, d, tol, b)
+}
+
+/// The patches either side of the joint between patch row (`along_u`) or column `before` and
+/// `after` of `ps`, left then right, along the joint.
+fn joint_pairs(
+    ps: &[Vec<Patch>],
+    along_u: bool,
+    before: usize,
+    after: usize,
+) -> Result<Vec<(&Patch, &Patch)>> {
+    if along_u {
+        let (Some(left), Some(right)) = (ps.get(before), ps.get(after)) else {
+            return Err(invalid("no patch row at the joint"));
+        };
+        Ok(left.iter().zip(right.iter()).collect())
+    } else {
+        ps.iter()
+            .map(|row| match (row.get(before), row.get(after)) {
+                (Some(l), Some(r)) => Ok((l, r)),
+                _ => Err(invalid("no patch column at the joint")),
+            })
+            .collect()
+    }
+}
+
+/// Whether `s` closes on itself in u (`along_u`) or v: its last row (column) of control
+/// points is its first, and the joint where they meet, its last patches' high end against
+/// its first patches' low end, is proved tangent continuous as [`joint_meets`] proves an
+/// interior one (to half `tol` at the distance `d`). Its offset is then closed and tangent
+/// continuous across that seam, as the offset of any other proved joint is, and
+/// [`certified_offset`] builds it so ([`close_seam`]): the seam is the parametrisation's,
+/// not the surface's (a closed outline's sweep, drafted or not).
+///
+/// # Errors
+///
+/// Those of the joint's test.
+fn seam_meets(
+    s: &Nurb,
+    ps: &[Vec<Patch>],
+    along_u: bool,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+) -> Result<bool> {
+    let closed = if along_u {
+        match (s.rows().next(), s.rows().last()) {
+            (Some(first), Some(last)) => first == last,
+            _ => false,
+        }
+    } else {
+        s.rows().all(|row| row.first() == row.last())
+    };
+    let count = if along_u {
+        ps.len()
+    } else {
+        ps.first().map_or(0, Vec::len)
+    };
+    let Some(last) = count.checked_sub(1) else {
+        return Ok(false);
+    };
+    if !closed {
+        return Ok(false);
+    }
+    patches_meet(joint_pairs(ps, along_u, last, 0)?, along_u, d, tol, b)
+}
+
+/// [`joint_meets`]'s test of the joint's `pairs` of patches, left then right.
+fn patches_meet(
+    pairs: Vec<(&Patch, &Patch)>,
+    along_u: bool,
+    d: f64,
+    tol: f64,
+    b: &Binomials,
+) -> Result<bool> {
     let s = tol / (2.0 * core::f64::consts::SQRT_2 * d.abs());
     if !(s.is_finite() && positive(s)) {
         return Ok(false);
     }
-    let pairs: Vec<(&Patch, &Patch)> = if along_u {
-        let (Some(left), Some(right)) = (ps.get(before), ps.get(at)) else {
-            return Err(invalid("no patch row at the joint"));
-        };
-        left.iter().zip(right.iter()).collect()
-    } else {
-        ps.iter()
-            .map(|row| match (row.get(before), row.get(at)) {
-                (Some(l), Some(r)) => Ok((l, r)),
-                _ => Err(invalid("no patch column at the joint")),
-            })
-            .collect::<Result<_>>()?
-    };
     for (left, right) in pairs {
         let nl = factored_reduced_normal(left, b)?;
         let nr = factored_reduced_normal(right, b)?;
@@ -1154,10 +1216,62 @@ fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3
     Ok(x)
 }
 
+/// Closes the degree-[`DEGREE`] curve with control points `line` on the clamped knots `k`
+/// across its two ends, where it interpolates the offset of a base closed tangent
+/// continuously there ([`seam_meets`]): the two ends take one point, their mean, and the two
+/// ends' derivatives one vector, their mean (a clamped cubic's end derivative is
+/// `3 (P1 - P0) / (k[4] - k[1])` at its start, `3 (Pn - Pn-1) / (k[L-1] - k[L-4])` at its end,
+/// `L` the last knot's index), by moving the end points and their neighbours. The exact offset
+/// is closed and tangent continuous there, and the two ends' independent fits of it differ by
+/// their interpolation's error; [`certified_offset`] certifies the closed net as any other (a
+/// round that does not certify refines it).
+///
+/// # Errors
+///
+/// `InvalidInput` for a curve of fewer than [`DEGREE`] + 1 points or knots not of its length.
+fn close_seam(line: &mut [Vec3], k: &[f64]) -> Result<()> {
+    let n = line.len();
+    let last_knot = k.len().checked_sub(1);
+    let spans = |a: usize, b: usize| match (k.get(a), k.get(b)) {
+        (Some(&x), Some(&y)) if y > x => Some((y - x) / DEGREE as f64),
+        _ => None,
+    };
+    let (Some(c0), Some(c1)) = (
+        spans(1, DEGREE + 1),
+        last_knot.and_then(|l| spans(l.checked_sub(DEGREE + 1)?, l.checked_sub(1)?)),
+    ) else {
+        return Err(invalid("a seam's knots"));
+    };
+    if n < DEGREE + 1 || k.len() != n + DEGREE + 1 {
+        return Err(invalid("a seam's curve"));
+    }
+    let (Some(&p0), Some(&p1), Some(&q1), Some(&q0)) =
+        (line.first(), line.get(1), line.get(n - 2), line.last())
+    else {
+        return Err(invalid("a seam's curve"));
+    };
+    let mid = (p0 + q0) * 0.5;
+    let tangent = ((p1 - p0) * (1.0 / c0) + (q0 - q1) * (1.0 / c1)) * 0.5;
+    let ends = [
+        (0, mid),
+        (1, mid + tangent * c0),
+        (n - 2, mid - tangent * c1),
+        (n - 1, mid),
+    ];
+    for (i, p) in ends {
+        if let Some(slot) = line.get_mut(i) {
+            *slot = p;
+        }
+    }
+    Ok(())
+}
+
 /// The bicubic B-spline on the knots `ku`, `kv` interpolating `grid[i][j]` at
 /// `(gu[i], gv[j])`: columns in u, then rows in v. Any boundary in `pole_clamps` is clamped
 /// bit-identically to its exact offset pole point so floating-point back-substitution noise
-/// does not turn an exact pole boundary into an approximate one.
+/// does not turn an exact pole boundary into an approximate one. A direction in `seams`
+/// (u, then v) where the base closes on itself tangent continuously ([`seam_meets`]) is
+/// closed across its seam ([`close_seam`]) before the clamps.
 fn interpolate(
     grid: &[Vec<Vec3>],
     gu: &[f64],
@@ -1165,6 +1279,7 @@ fn interpolate(
     ku: &[f64],
     kv: &[f64],
     pole_clamps: &[(PoleSide, Vec3)],
+    seams: [bool; 2],
 ) -> Result<Nurb> {
     let m = gv.len();
     let mut cols: Vec<Vec<Vec3>> = Vec::new();
@@ -1173,7 +1288,11 @@ fn interpolate(
             .iter()
             .map(|row| row.get(j).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
-        cols.push(interpolate_1d(ku, gu, &column)?);
+        let mut column = interpolate_1d(ku, gu, &column)?;
+        if seams[0] {
+            close_seam(&mut column, ku)?;
+        }
+        cols.push(column);
     }
     let mut net: Vec<Vec<CPoint>> = Vec::new();
     for i in 0..gu.len() {
@@ -1181,9 +1300,12 @@ fn interpolate(
             .iter()
             .map(|c| c.get(i).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
+        let mut row = interpolate_1d(kv, gv, &row)?;
+        if seams[1] {
+            close_seam(&mut row, kv)?;
+        }
         net.push(
-            interpolate_1d(kv, gv, &row)?
-                .into_iter()
+            row.into_iter()
                 .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
                 .collect(),
         );
@@ -1717,6 +1839,11 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     };
     let smooth_u = smooth(&sub_mults, p, true)?;
     let smooth_v = smooth(&svb_mults, q, false)?;
+    // a base closed on itself tangent continuously: its offset is closed so too
+    let seams = [
+        seam_meets(s, &ps, true, d, tol, &b)?,
+        seam_meets(s, &ps, false, d, tol, &b)?,
+    ];
     // On a smooth order-1 polar cap boundary, the exact offset is one constant point
     // `pole + n_apex * d` across all patches touching that boundary; evaluating it once from
     // the common tangent plane avoids narrow-span derivative noise and spline ringing.
@@ -1758,7 +1885,7 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
             }
             grid.push(row);
         }
-        let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps)?;
+        let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;

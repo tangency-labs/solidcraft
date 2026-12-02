@@ -99,7 +99,14 @@ S1 of the construction (`offset/construction/sheets.rs`, `certified_offset`) app
 O = S + d n of a rational B-spline S by a bicubic B-spline G. G interpolates exact points of O at
 the Greville abscissae of its knots [11]: S's breakpoints, each interior one taken as many times
 as keeps G as smooth as n (a joint at multiplicity p is a crease unless `joint_meets` proves it
-tangent continuous), plus knots inserted where the bound is too large. With S = P / w and the
+tangent continuous), plus knots inserted where the bound is too large. A seam is a joint too:
+where S closes on itself (its last row of control points is its first, as a closed outline's
+sweep is) and `seam_meets` proves the joint between its last patches and its first tangent
+continuous, O is closed and tangent continuous across it, and G is made so (`close_seam`: its
+two ends take their mean point and their mean end derivative). Fitted independently, the two
+ends of G part by their interpolation errors; on a drafted closed outline (a seam kink of
+6.5e-7 rad) a shell's offset then left its seam open by about a micrometre, an open surface
+whose boundaries coincide, which a valid body may not hold. With S = P / w and the
 homogeneous tangents A_u = P_u w − P w_u, A_v, and D′ = G w − P, all exact Bernstein polynomials
 (`bernstein.rs`), the module bounds on every Bézier patch of the common refinement:
 - e = |G − S|² − d², from the coefficients of D′·D′ − d²w² over w²;
