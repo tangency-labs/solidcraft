@@ -51,6 +51,19 @@ use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
 const OP: &str = "topology::brep::validation";
 const BREP_TYPE: i64 = 16011;
+const FACE_TYPE: i64 = 16002;
+
+/// The face named as a topology owner by a B-rep validation report.
+/// Geometry report keys may identify derived surfaces and carry no face ID.
+#[must_use]
+pub fn reported_face(report: &AssertReport) -> Option<FaceId> {
+    let key = report.owner?.0;
+    if report.owner_type != FACE_TYPE || key >> 32 != FACE_TYPE as u64 {
+        return None;
+    }
+    let index = u32::try_from(key & u64::from(u32::MAX)).ok()?;
+    Some(FaceId::from_index(index))
+}
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -78,7 +91,7 @@ fn topology_type(entity: EntityRef) -> (i64, &'static str, u32) {
         EntityRef::Brep(x) => (BREP_TYPE, "SmBrep", x.index()),
         EntityRef::Region(x) => (16012, "SmRegion", x.index()),
         EntityRef::Shell(x) => (16013, "SmShell", x.index()),
-        EntityRef::Face(x) => (16002, "SmFace", x.index()),
+        EntityRef::Face(x) => (FACE_TYPE, "SmFace", x.index()),
         EntityRef::Faceuse(x) => (16022, "SmFaceuse", x.index()),
         EntityRef::Loop(x) => (16003, "SmLoop", x.index()),
         EntityRef::Loopuse(x) => (16004, "SmLoopuse", x.index()),

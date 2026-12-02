@@ -101,6 +101,18 @@ pub struct MeshReconstruction {
     pub kind: ReconstructionKind,
 }
 
+#[derive(Debug)]
+pub(crate) enum ReconstructionError {
+    Kernel(SolidError),
+    FacetedValidity { check: &'static str, detail: Option<String> },
+}
+
+impl From<SolidError> for ReconstructionError {
+    fn from(error: SolidError) -> Self {
+        Self::Kernel(error)
+    }
+}
+
 /// Convert a closed indexed source mesh to certified analytic geometry or its own facets.
 /// Analytic work limits and failed certificates select the faceted representation of the
 /// unchanged welded source; they never refuse a closed mesh solely because it is complex.
@@ -109,20 +121,32 @@ pub struct MeshReconstruction {
 /// Malformed source geometry, an invalid tolerance, an original input over its hard budget,
 /// cancellation, or a kernel failure while constructing or exporting the solid.
 pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction> {
+    reconstruct_with_diagnostics(k, positions, triangles, tolerance).map_err(|error| match error {
+        ReconstructionError::Kernel(error) => error,
+        ReconstructionError::FacetedValidity { check, .. } => invalid(check),
+    })
+}
+
+pub(crate) fn reconstruct_with_diagnostics(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
-        return Err(invalid("tolerance must be between 0.000001 and 1 mm"));
+        return Err(invalid("tolerance must be between 0.000001 and 1 mm").into());
     }
     let mesh = weld(positions, triangles, tolerance)?;
     let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
     let mut axes: BTreeMap<(i64, i64, i64), (Vec3, f64)> = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
         let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a as usize), mesh.positions.get(b as usize), mesh.positions.get(c as usize)) else {
-            return Err(invalid("triangle refers to a missing vertex"));
+            return Err(invalid("triangle refers to a missing vertex").into());
         };
         let cross = (*pb - *pa).cross(*pc - *pa);
         // Welding dropped the triangles of no area.
         let Some(mut n) = normalize(cross) else {
-            return Err(invalid("degenerate triangle"));
+            return Err(invalid("degenerate triangle").into());
         };
         for (a, b) in [(a, b), (b, c), (c, a)] {
             let entry = edges.entry((a.min(b), a.max(b))).or_default();
@@ -137,7 +161,7 @@ pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], t
         entry.1 += cross.length();
     }
     if edges.values().any(|&(count, balance)| count != 2 || balance != 0) {
-        return Err(invalid("mesh must be closed and consistently oriented, with two triangles per edge"));
+        return Err(invalid("mesh must be closed and consistently oriented, with two triangles per edge").into());
     }
     let mut axes: Vec<_> = axes.into_values().collect();
     axes.sort_by(|a, b| b.1.total_cmp(&a.1));
