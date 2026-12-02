@@ -1656,14 +1656,15 @@ fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[R
                 chat.quote_anchor.pos = hit_pos;
             }
         }
-    } else if primary_down && !chat.quote_anchor.pressing_button {
-        if let Some(p) = latest_pos {
-            if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || in_reply(p)) {
-                chat.quote_anchor.selecting = true;
-            }
-            if chat.quote_anchor.selecting {
-                chat.quote_anchor.pos = Some(p);
-            }
+    } else if primary_down
+        && !chat.quote_anchor.pressing_button
+        && let Some(p) = latest_pos
+    {
+        if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || in_reply(p)) {
+            chat.quote_anchor.selecting = true;
+        }
+        if chat.quote_anchor.selecting {
+            chat.quote_anchor.pos = Some(p);
         }
     }
     if primary_released && !chat.quote_anchor.pressing_button {
@@ -3289,7 +3290,7 @@ fn user_text(
         })
     };
     let quote_look = |id: u32| {
-        quotes.iter().any(|q| q.id == id).then(|| pills::Look {
+        quotes.iter().any(|q| q.id == id).then_some(pills::Look {
             background: if in_bubble { t.chip } else { t.accent_soft },
             text: if in_bubble { t.on_accent } else { t.selected_ink },
             gone: false,
