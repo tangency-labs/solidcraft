@@ -1011,7 +1011,7 @@ impl crate::SolidError {
     /// `SolidError::nl_ser`, which this replaces: no upstream status stands for
     /// them, and callers match them at the top. Use as
     /// `.map_err(SolidError::nurbs_routine(OP))`.
-    pub(crate) fn nurbs_routine(operation: &'static str) -> impl Fn(Self) -> Self {
+    pub fn nurbs_routine(operation: &'static str) -> impl Fn(Self) -> Self {
         move |e| match e {
             Self::Unported { .. }
             | Self::Cancelled { .. }
