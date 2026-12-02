@@ -7,3 +7,6 @@ pub mod ops;
 pub mod symbol_mark;
 pub mod weld_bead;
 pub mod weld_symbol;
+pub mod symbol_drawing;
+#[cfg(test)]
+mod symbol_drawing_tests;
