@@ -822,8 +822,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         crate::dim_view::show_sheet_editor(app, ui.ctx());
     }
+    let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     // What is hovered or selected is drawn again in the accent colour, as a sketch draws its
-    // hovered and selected dimensions and curves: no box round it.
+    // hovered and selected dimensions and curves: no box round it. After the views' state boxes,
+    // so a view that can't be drawn shows its accent box over its red one.
     let mut lit = view_tools::selected(app, drawing.id);
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| hit.object));
     if !lit.is_empty()
@@ -831,7 +833,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
