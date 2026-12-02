@@ -13,12 +13,14 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::construct::{ConstructGeom, DatumItem};
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, joints, mat_inverse, mat_mul};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::vfs::{self, PathScope};
-use solidcraft_engine::kernel::api::Vec3;
+use solidcraft_engine::kernel::api::{Plane, Vec2, Vec3};
 use solidcraft_engine::schema::ParamCheck;
-use solidcraft_engine::view::Guides;
+use solidcraft_engine::sketch::CurveKind;
+use solidcraft_engine::view::{self, Guides};
 use solidcraft_mcp::{Backend, DesignState, Headless, Options as McpOptions, Server as McpServer};
 use solidcraft_viewport::{Camera, StandardView};
 
@@ -1513,6 +1515,544 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
     }))
 }
 
+struct SceneSketchCurve {
+    id: String,
+    kind: &'static str,
+    construction: bool,
+    color: [u8; 3],
+    points: Vec<Vec3>,
+}
+
+struct SceneSketchPoint {
+    id: String,
+    point: Vec3,
+}
+
+struct SceneSketch {
+    feature_id: u64,
+    name: String,
+    node_id: String,
+    visible: bool,
+    active: bool,
+    curves: Vec<SceneSketchCurve>,
+    points: Vec<SceneSketchPoint>,
+}
+
+enum SceneConstructionDetail {
+    Plane { normal: Vec3, u: Vec3, v: Vec3, size: f64, quad: [Vec3; 4] },
+    Axis { dir: Vec3, endpoints: [Vec3; 2] },
+    Point,
+}
+
+struct SceneConstructionItem {
+    feature_id: u64,
+    name: String,
+    node_id: String,
+    kind: &'static str,
+    visible: bool,
+    origin: Vec3,
+    detail: SceneConstructionDetail,
+}
+
+enum SceneOriginDetail {
+    Point,
+    Axis { dir: Vec3, endpoints: [Vec3; 2], color: [u8; 3] },
+    Plane { normal: Vec3, u: Vec3, v: Vec3, size: f64, quad: [Vec3; 4] },
+}
+
+struct SceneOriginItem {
+    name: String,
+    label: String,
+    node_id: String,
+    select_name: String,
+    kind: &'static str,
+    visible: bool,
+    origin: Vec3,
+    detail: SceneOriginDetail,
+}
+
+struct SceneJointItem {
+    id: u64,
+    name: String,
+    kind: &'static str,
+    visible: bool,
+    node_id: String,
+    origin: Vec3,
+    axis: Vec3,
+}
+
+fn vec3_f32(v: Vec3) -> [f32; 3] {
+    [v.x as f32, v.y as f32, v.z as f32]
+}
+
+fn vec3_f64(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn flatten_points_f32(pts: &[Vec3]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(pts.len() * 3);
+    for p in pts {
+        out.push(p.x as f32);
+        out.push(p.y as f32);
+        out.push(p.z as f32);
+    }
+    out
+}
+
+fn feature_browser_node_id(s: &Session, feature_id: u64, prefix: char) -> String {
+    let comp = s.doc.feature(feature_id).map_or(0, |f| f.component);
+    if comp == 0 {
+        format!("{prefix}:{feature_id}")
+    } else {
+        let path = s.feature_path(comp);
+        if path.is_empty() { format!("{prefix}:{feature_id}") } else { format!("{}/{prefix}:{feature_id}", occurrence_key(&path)) }
+    }
+}
+
+fn sketch_curve_kind_label(kind: &CurveKind) -> &'static str {
+    match kind {
+        CurveKind::Line { .. } => "line",
+        CurveKind::Circle { .. } => "circle",
+        CurveKind::Arc { .. } => "arc",
+        CurveKind::Ellipse { .. } => "ellipse",
+        CurveKind::Spline { .. } => "spline",
+        CurveKind::Conic { .. } => "conic",
+    }
+}
+
+fn origin_size_for_session(s: &Session) -> f64 {
+    let half_h = view::home_camera(s).map(|c| c.half_height()).unwrap_or(45.0);
+    (half_h * 2.0 * 0.075).max(3.0)
+}
+
+fn extract_scene_sketches(s: &Session, world: &solidcraft_engine::doc::ModelState) -> Vec<SceneSketch> {
+    // Dark-background readable SolidCraft sketch palette colors.
+    const COL_SKETCH: [u8; 3] = [88, 162, 255];
+    const COL_DONE: [u8; 3] = [180, 212, 248];
+    const COL_CONSTRUCTION: [u8; 3] = [235, 148, 56];
+    const COL_CENTERLINE: [u8; 3] = [224, 130, 72];
+    const COL_LOCKED: [u8; 3] = [88, 206, 118];
+    const COL_PROJECTED: [u8; 3] = [182, 108, 232];
+    const COL_LOST: [u8; 3] = [226, 78, 108];
+
+    let mut out = Vec::with_capacity(world.sketches.len());
+    for ss in &world.sketches {
+        let active = s.active_sketch == Some(ss.feature) || s.feature_edit_sketch == Some(ss.feature);
+        let visible = view::sketch_shown(s, ss.feature);
+        let name = s.doc.feature(ss.feature).map(|f| f.name.clone()).unwrap_or_else(|| format!("Sketch {}", ss.feature));
+        let node_id = feature_browser_node_id(s, ss.feature, 's');
+
+        let mut curves = Vec::new();
+        for (i, c) in ss.sketch.curves.iter().enumerate() {
+            if !view::sketch_curve_visible(&ss.sketch, i) {
+                continue;
+            }
+            let color = if c.link.is_some() && !ss.sketch.is_text_curve(i) {
+                if ss.sketch.is_lost_curve(i) { COL_LOST } else { COL_PROJECTED }
+            } else if c.fixed {
+                COL_LOCKED
+            } else if c.centerline {
+                COL_CENTERLINE
+            } else if c.construction {
+                COL_CONSTRUCTION
+            } else if active {
+                COL_SKETCH
+            } else {
+                COL_DONE
+            };
+            let kind = sketch_curve_kind_label(&c.kind);
+            let is_construction = c.construction || c.centerline;
+            for pts in view::world_curve_parts(&ss.sketch, i, &ss.plane) {
+                if pts.len() >= 2 {
+                    curves.push(SceneSketchCurve { id: c.id.clone(), kind, construction: is_construction, color, points: pts });
+                }
+            }
+        }
+
+        let hidden_link = |w: &solidcraft_engine::sketch::Wire| w.link.as_deref().and_then(|l| ss.sketch.link(l)).is_some_and(|l| l.hidden);
+        for w in
+            ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !ss.sketch.view.hide_projected) && !hidden_link(w))
+        {
+            if w.pts.len() < 2 {
+                continue;
+            }
+            let color = if w.fit.is_empty() {
+                COL_PROJECTED
+            } else if active {
+                COL_SKETCH
+            } else {
+                COL_DONE
+            };
+            let kind = if w.fit.len() == 2 && w.pts.len() == 2 { "line" } else { "spline" };
+            curves.push(SceneSketchCurve { id: w.id.clone(), kind, construction: false, color, points: w.pts.clone() });
+        }
+
+        let mut points = Vec::new();
+        if !ss.sketch.view.hide_points {
+            let pvis = view::SketchPointVisibility::new(&ss.sketch);
+            for p in &ss.sketch.points {
+                if (!active && p.id == "origin") || !pvis.takes(p) {
+                    continue;
+                }
+                let wp = ss.plane.to_world(p.pos);
+                if wp.is_finite() {
+                    points.push(SceneSketchPoint { id: p.id.clone(), point: wp });
+                }
+            }
+        }
+
+        out.push(SceneSketch { feature_id: ss.feature, name, node_id, visible, active, curves, points });
+    }
+    out
+}
+
+fn expand_aabb_into_plane(pl: &Plane, b: &solidcraft_engine::geom::Aabb3, u_range: &mut (f64, f64), v_range: &mut (f64, f64)) {
+    if b.is_empty() {
+        return;
+    }
+    for cx in [b.min.x, b.max.x] {
+        for cy in [b.min.y, b.max.y] {
+            for cz in [b.min.z, b.max.z] {
+                let lp = pl.to_local(Vec3::new(cx, cy, cz));
+                if lp.x.is_finite() && lp.y.is_finite() {
+                    u_range.0 = u_range.0.min(lp.x);
+                    u_range.1 = u_range.1.max(lp.x);
+                    v_range.0 = v_range.0.min(lp.y);
+                    v_range.1 = v_range.1.max(lp.y);
+                }
+            }
+        }
+    }
+}
+
+fn extract_scene_construction(s: &Session, world: &solidcraft_engine::doc::ModelState, origin_sz: f64) -> Vec<SceneConstructionItem> {
+    let mut visible_body_aabbs = Vec::new();
+    let mut model_aabb = solidcraft_engine::geom::Aabb3::EMPTY;
+    for b in &world.bodies {
+        if !s.body_visible(&b.name) {
+            continue;
+        }
+        let ab = b.outline_bounds();
+        if !ab.is_empty() {
+            model_aabb.add(ab.min);
+            model_aabb.add(ab.max);
+            visible_body_aabbs.push(ab);
+        }
+    }
+
+    let attached_faces: HashMap<String, (String, Vec<usize>)> =
+        view::construction_plane_faces(s).into_iter().map(|(pname, bname, faces)| (pname, (bname, faces))).collect();
+
+    let mut out = Vec::new();
+
+    for (id, name, pl) in view::construction_planes(s) {
+        let visible = s.construction_visible(&name);
+        let node_id = feature_browser_node_id(s, id, 'p');
+        let pad = (origin_sz * 1.2).max(4.0);
+        let mut u_range = (-pad, pad);
+        let mut v_range = (-pad, pad);
+
+        if let Some((bname, _faces)) = attached_faces.get(&name)
+            && let Some(body) = world.body(bname)
+        {
+            expand_aabb_into_plane(&pl, &body.outline_bounds(), &mut u_range, &mut v_range);
+        } else {
+            for ab in &visible_body_aabbs {
+                expand_aabb_into_plane(&pl, ab, &mut u_range, &mut v_range);
+            }
+        }
+
+        let u_pad = ((u_range.1 - u_range.0) * 0.12).max(2.0);
+        let v_pad = ((v_range.1 - v_range.0) * 0.12).max(2.0);
+        let (u0, u1) = (u_range.0 - u_pad, u_range.1 + u_pad);
+        let (v0, v1) = (v_range.0 - v_pad, v_range.1 + v_pad);
+
+        let q0 = pl.to_world(Vec2::new(u0, v0));
+        let q1 = pl.to_world(Vec2::new(u1, v0));
+        let q2 = pl.to_world(Vec2::new(u1, v1));
+        let q3 = pl.to_world(Vec2::new(u0, v1));
+        let center = (q0 + q2) * 0.5;
+        let n = pl.normal().normalized().unwrap_or(Vec3::Z);
+        let size = 0.5 * (u1 - u0).max(v1 - v0);
+
+        out.push(SceneConstructionItem {
+            feature_id: id,
+            name,
+            node_id,
+            kind: "plane",
+            visible,
+            origin: center,
+            detail: SceneConstructionDetail::Plane { normal: n, u: pl.x, v: pl.y, size, quad: [q0, q1, q2, q3] },
+        });
+    }
+
+    for (id, name, origin, dir) in view::construction_axes(s) {
+        let visible = s.construction_visible(&name);
+        let node_id = feature_browser_node_id(s, id, 'p');
+        let d = dir.normalized().unwrap_or(Vec3::Z);
+        let mut s_min = -(origin_sz * 1.6).max(5.0);
+        let mut s_max = (origin_sz * 1.6).max(5.0);
+        if !model_aabb.is_empty() {
+            for cx in [model_aabb.min.x, model_aabb.max.x] {
+                for cy in [model_aabb.min.y, model_aabb.max.y] {
+                    for cz in [model_aabb.min.z, model_aabb.max.z] {
+                        let t = (Vec3::new(cx, cy, cz) - origin).dot(d);
+                        if t.is_finite() {
+                            s_min = s_min.min(t - origin_sz * 0.5);
+                            s_max = s_max.max(t + origin_sz * 0.5);
+                        }
+                    }
+                }
+            }
+        }
+        let endpoints = [origin + d * s_min, origin + d * s_max];
+        out.push(SceneConstructionItem {
+            feature_id: id,
+            name,
+            node_id,
+            kind: "axis",
+            visible,
+            origin,
+            detail: SceneConstructionDetail::Axis { dir: d, endpoints },
+        });
+    }
+
+    for (id, name, pt) in view::construction_points(s) {
+        let visible = s.construction_visible(&name);
+        let node_id = feature_browser_node_id(s, id, 'p');
+        out.push(SceneConstructionItem { feature_id: id, name, node_id, kind: "point", visible, origin: pt, detail: SceneConstructionDetail::Point });
+    }
+
+    out
+}
+
+fn origin_item_from_geom(
+    name: String,
+    label: String,
+    node_id: String,
+    select_name: String,
+    visible: bool,
+    geom: &ConstructGeom,
+    origin_sz: f64,
+) -> SceneOriginItem {
+    const AXIS_COLORS: [[u8; 3]; 3] = [[224, 92, 92], [87, 199, 122], [82, 158, 245]];
+    match geom {
+        ConstructGeom::Point(p) => {
+            SceneOriginItem { name, label, node_id, select_name, kind: "point", visible, origin: *p, detail: SceneOriginDetail::Point }
+        }
+        ConstructGeom::Axis { origin, dir } => {
+            let d = dir.normalized().unwrap_or(Vec3::Z);
+            let axis_len = origin_sz * 1.4;
+            let color = if label == "X" {
+                AXIS_COLORS[0]
+            } else if label == "Y" {
+                AXIS_COLORS[1]
+            } else {
+                AXIS_COLORS[2]
+            };
+            SceneOriginItem {
+                name,
+                label,
+                node_id,
+                select_name,
+                kind: "axis",
+                visible,
+                origin: *origin,
+                detail: SceneOriginDetail::Axis { dir: d, endpoints: [*origin, *origin + d * axis_len], color },
+            }
+        }
+        ConstructGeom::Plane(pl) => {
+            let s = origin_sz;
+            let q0 = pl.origin;
+            let q1 = pl.origin + pl.x * s;
+            let q2 = pl.origin + pl.x * s + pl.y * s;
+            let q3 = pl.origin + pl.y * s;
+            let n = pl.normal().normalized().unwrap_or(Vec3::Z);
+            SceneOriginItem {
+                name,
+                label,
+                node_id,
+                select_name,
+                kind: "plane",
+                visible,
+                origin: pl.origin,
+                detail: SceneOriginDetail::Plane { normal: n, u: pl.x, v: pl.y, size: s, quad: [q0, q1, q2, q3] },
+            }
+        }
+    }
+}
+
+fn extract_origin_items(s: &Session, origin_sz: f64) -> Vec<SceneOriginItem> {
+    let mut out = Vec::new();
+    let root_origin_vis = s.visibility.origin_hidden != Some(true);
+
+    for k in solidcraft_engine::origins::ITEMS {
+        let Some(datum) = DatumItem::parse(k) else { continue };
+        let visible = root_origin_vis && !s.visibility.hidden_origin.iter().any(|h| h == k);
+        let geom = datum.geom();
+        out.push(origin_item_from_geom(k.to_string(), k.to_string(), format!("origin:{k}"), k.to_string(), visible, &geom, origin_sz));
+    }
+
+    for (key, geom) in s.shown_component_origins() {
+        let label = key.rsplit('/').next().unwrap_or(&key).to_string();
+        out.push(origin_item_from_geom(key.clone(), label, key.clone(), key, true, &geom, origin_sz));
+    }
+
+    out
+}
+
+fn extract_scene_joints(s: &Session) -> Vec<SceneJointItem> {
+    let model_state = s.model.state();
+    let placed_doc = s.placed_document();
+    let inactive = s.doc.inactive_pattern_occurrences();
+    let mut out = Vec::new();
+    for j in &s.doc.assembly.joints {
+        if j.suppressed || j.uses_any_occurrence(&inactive) {
+            continue;
+        }
+        let Ok(m_base) = placed_doc.origin_world(&model_state, &j.a) else {
+            continue;
+        };
+        let m = j.offset_frame_a(m_base);
+        let origin = apply_point(&m, Vec3::ZERO);
+        let axis_raw = Vec3::new(m[2][0], m[2][1], m[2][2]);
+        let axis = axis_raw.normalized().unwrap_or(Vec3::Z);
+        if !origin.is_finite() || !axis.is_finite() {
+            continue;
+        }
+        let visible = s.joint_drawn(j.id);
+        out.push(SceneJointItem {
+            id: j.id,
+            name: j.name.clone(),
+            kind: joint_kind_label(j.kind),
+            visible,
+            node_id: format!("joint:{}", j.id),
+            origin,
+            axis,
+        });
+    }
+    out
+}
+
+fn scene_sketches_json(sketches: &[SceneSketch]) -> Vec<Value> {
+    sketches
+        .iter()
+        .map(|sk| {
+            let curves: Vec<Value> = sk
+                .curves
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "kind": c.kind,
+                        "construction": c.construction,
+                        "color": c.color,
+                        "points": flatten_points_f32(&c.points),
+                    })
+                })
+                .collect();
+            let points: Vec<Value> = sk
+                .points
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "point": vec3_f32(p.point),
+                    })
+                })
+                .collect();
+            json!({
+                "feature_id": sk.feature_id,
+                "name": sk.name,
+                "node_id": sk.node_id,
+                "visible": sk.visible,
+                "active": sk.active,
+                "curves": curves,
+                "points": points,
+            })
+        })
+        .collect()
+}
+
+fn scene_construction_json(items: &[SceneConstructionItem]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|c| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("feature_id".to_string(), json!(c.feature_id));
+            obj.insert("name".to_string(), json!(c.name));
+            obj.insert("node_id".to_string(), json!(c.node_id));
+            obj.insert("kind".to_string(), json!(c.kind));
+            obj.insert("visible".to_string(), json!(c.visible));
+            obj.insert("origin".to_string(), json!(vec3_f32(c.origin)));
+            match &c.detail {
+                SceneConstructionDetail::Plane { normal, u, v, size, quad } => {
+                    obj.insert("normal".to_string(), json!(vec3_f32(*normal)));
+                    obj.insert("u".to_string(), json!(vec3_f32(*u)));
+                    obj.insert("v".to_string(), json!(vec3_f32(*v)));
+                    obj.insert("size".to_string(), json!(*size as f32));
+                    obj.insert("quad".to_string(), json!(flatten_points_f32(quad)));
+                }
+                SceneConstructionDetail::Axis { dir, endpoints } => {
+                    obj.insert("dir".to_string(), json!(vec3_f32(*dir)));
+                    obj.insert("endpoints".to_string(), json!(flatten_points_f32(endpoints)));
+                }
+                SceneConstructionDetail::Point => {}
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+fn scene_origin_items_json(items: &[SceneOriginItem]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".to_string(), json!(item.name));
+            obj.insert("label".to_string(), json!(item.label));
+            obj.insert("node_id".to_string(), json!(item.node_id));
+            obj.insert("select_name".to_string(), json!(item.select_name));
+            obj.insert("kind".to_string(), json!(item.kind));
+            obj.insert("visible".to_string(), json!(item.visible));
+            obj.insert("origin".to_string(), json!(vec3_f32(item.origin)));
+            match &item.detail {
+                SceneOriginDetail::Point => {}
+                SceneOriginDetail::Axis { dir, endpoints, color } => {
+                    obj.insert("dir".to_string(), json!(vec3_f32(*dir)));
+                    obj.insert("endpoints".to_string(), json!(flatten_points_f32(endpoints)));
+                    obj.insert("color".to_string(), json!(color));
+                }
+                SceneOriginDetail::Plane { normal, u, v, size, quad } => {
+                    obj.insert("normal".to_string(), json!(vec3_f32(*normal)));
+                    obj.insert("u".to_string(), json!(vec3_f32(*u)));
+                    obj.insert("v".to_string(), json!(vec3_f32(*v)));
+                    obj.insert("size".to_string(), json!(*size as f32));
+                    obj.insert("quad".to_string(), json!(flatten_points_f32(quad)));
+                }
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+fn scene_joints_json(joints: &[SceneJointItem]) -> Vec<Value> {
+    joints
+        .iter()
+        .map(|j| {
+            json!({
+                "id": j.id,
+                "name": j.name,
+                "kind": j.kind,
+                "visible": j.visible,
+                "node_id": j.node_id,
+                "origin": vec3_f32(j.origin),
+                "axis": vec3_f32(j.axis),
+            })
+        })
+        .collect()
+}
+
 fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
     let world = s.world_state().map_err(|e| e.to_string())?;
     let active_names = active_body_name_set(s);
@@ -1573,6 +2113,34 @@ fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
                 edges.push(pair[1].z as f32);
             }
         }
+        let edge_chord = (body.body.size() * 1e-3).max(1e-4);
+        let edge_polylines: Vec<Value> = body
+            .body
+            .edges(edge_chord)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.points.len() >= 2)
+            .map(|e| {
+                json!({
+                    "edge": e.index as u32,
+                    "points": flatten_points_f32(&e.points),
+                })
+            })
+            .collect();
+        let vertices: Vec<Value> = if body.body.is_mesh() {
+            Vec::new()
+        } else {
+            (0..body.body.vertex_count())
+                .filter_map(|v| {
+                    body.body.vertex_point(v).map(|pt| {
+                        json!({
+                            "vertex": v as u32,
+                            "point": vec3_f32(pt),
+                        })
+                    })
+                })
+                .collect()
+        };
         let color = body_color(s, body);
         let opacity = (s.doc.model_body_opacity(body) * disp_opacity) as f32;
         let faded = is_body_faded(s, body, &active_names);
@@ -1592,7 +2160,35 @@ fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
             "indices": indices,
             "face_ids": &mesh.tri_face,
             "edges": edges,
+            "edge_polylines": edge_polylines,
+            "vertices": vertices,
         }));
+    }
+
+    let origin_sz = origin_size_for_session(s);
+    let sketches = extract_scene_sketches(s, &world);
+    let construction = extract_scene_construction(s, &world, origin_sz);
+    let origin_items = extract_origin_items(s, origin_sz);
+    let joints = extract_scene_joints(s);
+
+    for sk in &sketches {
+        if !sk.visible {
+            continue;
+        }
+        for c in &sk.curves {
+            for pt in &c.points {
+                if pt.is_finite() {
+                    visible_bounds.add(*pt);
+                    all_bounds.add(*pt);
+                }
+            }
+        }
+        for pt in &sk.points {
+            if pt.point.is_finite() {
+                visible_bounds.add(pt.point);
+                all_bounds.add(pt.point);
+            }
+        }
     }
 
     let scene_bounds = if visible_bounds.is_empty() { all_bounds } else { visible_bounds };
@@ -1603,6 +2199,10 @@ fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
         "isolated": s.visibility.before_isolate.is_some(),
         "bounds": bounds_json(scene_bounds),
         "bodies": bodies,
+        "sketches": scene_sketches_json(&sketches),
+        "construction": scene_construction_json(&construction),
+        "origin_items": scene_origin_items_json(&origin_items),
+        "joints": scene_joints_json(&joints),
     }))
 }
 
@@ -2513,6 +3113,121 @@ fn parse_pick_vec3(payload: &Value, key: &str) -> Result<[f64; 3], String> {
     Ok([x, y, z])
 }
 
+fn ray_point_distance(ro: Vec3, rd: Vec3, p: Vec3) -> Option<(f64, f64)> {
+    let diff = p - ro;
+    let depth = diff.dot(rd);
+    if !depth.is_finite() || depth < 0.0 {
+        return None;
+    }
+    let closest = ro + rd * depth;
+    Some((depth, closest.dist(p)))
+}
+
+fn ray_segment_closest(ro: Vec3, rd: Vec3, a: Vec3, b: Vec3) -> Option<(f64, f64, Vec3)> {
+    let d1 = rd;
+    let d2 = b - a;
+    let r = ro - a;
+    let a_dot = d1.dot(d1);
+    let e_dot = d2.dot(d2);
+    let f = d2.dot(r);
+    if a_dot <= 1e-18 {
+        return None;
+    }
+    let (mut s, mut t) = if e_dot <= 1e-18 {
+        let depth = (a - ro).dot(d1) / a_dot;
+        (depth.max(0.0), 0.0)
+    } else {
+        let c = d1.dot(r);
+        let b_dot = d1.dot(d2);
+        let denom = a_dot * e_dot - b_dot * b_dot;
+        let (mut s, mut t) = if denom.abs() > 1e-18 {
+            let s0 = (b_dot * f - c * e_dot) / denom;
+            let mut t0 = (b_dot * s0 + f) / e_dot;
+            let mut s1 = s0;
+            if !(0.0..=1.0).contains(&t0) {
+                t0 = t0.clamp(0.0, 1.0);
+                s1 = (t0 * b_dot - c) / a_dot;
+            }
+            (s1, t0)
+        } else {
+            let s0 = -c / a_dot;
+            let s1 = (b_dot - c) / a_dot;
+            if s0 >= 0.0 && s1 >= 0.0 { if s0 <= s1 { (s0, 0.0) } else { (s1, 1.0) } } else { (0.0, (f / e_dot).clamp(0.0, 1.0)) }
+        };
+        if s < 0.0 {
+            s = 0.0;
+            t = (f / e_dot).clamp(0.0, 1.0);
+        }
+        (s, t)
+    };
+    if !s.is_finite() || !t.is_finite() || s < 0.0 {
+        return None;
+    }
+    s = s.max(0.0);
+    t = t.clamp(0.0, 1.0);
+    let p_ray = ro + d1 * s;
+    let p_seg = a + d2 * t;
+    Some((s, p_ray.dist(p_seg), p_seg))
+}
+
+fn ray_polyline_closest(ro: Vec3, rd: Vec3, pts: &[Vec3]) -> Option<(f64, f64, Vec3)> {
+    let mut best: Option<(f64, f64, Vec3)> = None;
+    for pair in pts.windows(2) {
+        if let Some((depth, dist, hit_pt)) = ray_segment_closest(ro, rd, pair[0], pair[1])
+            && best.is_none_or(|(bd, bdist, _)| dist < bdist - 1e-9 || ((dist - bdist).abs() <= 1e-9 && depth < bd))
+        {
+            best = Some((depth, dist, hit_pt));
+        }
+    }
+    best
+}
+
+fn ray_quad_intersect(ro: Vec3, rd: Vec3, quad: [Vec3; 4], edge_tol: f64) -> Option<(f64, Vec3, Vec3)> {
+    let u = quad[1] - quad[0];
+    let v = quad[3] - quad[0];
+    let n = u.cross(v).normalized()?;
+    let denom = rd.dot(n);
+    if denom.abs() > 1e-6 {
+        let t = (quad[0] - ro).dot(n) / denom;
+        if t.is_finite() && t >= 0.0 {
+            let hit_pt = ro + rd * t;
+            let rel = hit_pt - quad[0];
+            let uu = u.dot(u);
+            let vv = v.dot(v);
+            if uu > 1e-12 && vv > 1e-12 {
+                let u_frac = rel.dot(u) / uu;
+                let v_frac = rel.dot(v) / vv;
+                let u_pad = edge_tol / uu.sqrt();
+                let v_pad = edge_tol / vv.sqrt();
+                if u_frac >= -u_pad && u_frac <= 1.0 + u_pad && v_frac >= -v_pad && v_frac <= 1.0 + v_pad {
+                    let oriented_n = if denom < 0.0 { n } else { -n };
+                    return Some((t, hit_pt, oriented_n));
+                }
+            }
+        }
+    }
+    // Grazing fallback along quad border edges.
+    let edges = [(quad[0], quad[1]), (quad[1], quad[2]), (quad[2], quad[3]), (quad[3], quad[0])];
+    let mut best_border: Option<(f64, f64, Vec3)> = None;
+    for (a, b) in edges {
+        if let Some((depth, dist, pt)) = ray_segment_closest(ro, rd, a, b)
+            && dist <= edge_tol
+            && best_border.is_none_or(|(bd, bdist, _)| dist < bdist - 1e-9 || ((dist - bdist).abs() <= 1e-9 && depth < bd))
+        {
+            best_border = Some((depth, dist, pt));
+        }
+    }
+    best_border.map(|(depth, _, pt)| {
+        let oriented_n = if rd.dot(n) < 0.0 { n } else { -n };
+        (depth, pt, oriented_n)
+    })
+}
+
+enum ResolvedPick {
+    Match { select_item: Option<Value>, hit: Value },
+    Miss,
+}
+
 fn handle_pick(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
     if !payload.is_object() {
         return Err("request body must be a JSON object".to_string());
@@ -2527,6 +3242,25 @@ fn handle_pick(state: &mut EngineState, payload: &Value) -> Result<Value, String
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("`additive` must be a boolean".to_string()),
     };
+    let pixel_radius_mm = match payload.get("pixel_radius_mm") {
+        None | Some(Value::Null) => 0.5,
+        Some(Value::Number(n)) => {
+            let v = n.as_f64().ok_or_else(|| "`pixel_radius_mm` must be finite".to_string())?;
+            if !v.is_finite() || v < 0.0 {
+                return Err("`pixel_radius_mm` must be non-negative".to_string());
+            }
+            v
+        }
+        Some(_) => return Err("`pixel_radius_mm` must be a number".to_string()),
+    };
+    let camera_distance = match payload.get("camera_distance") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let v = n.as_f64().ok_or_else(|| "`camera_distance` must be finite".to_string())?;
+            (v.is_finite() && v > 0.0).then_some(v)
+        }
+        Some(_) => return Err("`camera_distance` must be a number".to_string()),
+    };
 
     let scope_now = state.current_scope();
     if clear {
@@ -2535,99 +3269,574 @@ fn handle_pick(state: &mut EngineState, payload: &Value) -> Result<Value, String
         return Ok(json!({ "hit": null, "selection": [] }));
     }
 
-    let origin = parse_pick_vec3(payload, "origin")?;
-    let dir = parse_pick_vec3(payload, "dir")?;
-    if dir[0] == 0.0 && dir[1] == 0.0 && dir[2] == 0.0 {
-        return Err("`dir` must be non-zero".to_string());
-    }
+    let origin_arr = parse_pick_vec3(payload, "origin")?;
+    let dir_arr = parse_pick_vec3(payload, "dir")?;
+    let ro = Vec3::new(origin_arr[0], origin_arr[1], origin_arr[2]);
+    let rd = Vec3::new(dir_arr[0], dir_arr[1], dir_arr[2]).normalized().ok_or_else(|| "`dir` must be non-zero".to_string())?;
 
     let pick_params = json!({
         "rays": [{
-            "origin": origin,
-            "dir": dir,
+            "origin": origin_arr,
+            "dir": [rd.x, rd.y, rd.z],
         }]
     });
     let pick_out =
         vfs::scoped(Some(scope_now.clone()), || state.headless.borrow_mut().session.execute("view.pick", &pick_params).map_err(|e| e.to_string()))?;
 
     let raw_hit = pick_out.get("hits").and_then(Value::as_array).and_then(|arr| arr.first()).cloned().unwrap_or(Value::Null);
-    let Some(body_name) = raw_hit.get("body").and_then(Value::as_str).map(str::to_string) else {
-        if !additive {
-            vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.clear", &json!({})).map_err(|e| e.to_string()))?;
-            state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
-            return Ok(json!({ "hit": null, "selection": [] }));
+    let face_depth = raw_hit.get("point").and_then(Value::as_array).and_then(|arr| {
+        if arr.len() != 3 {
+            return None;
         }
-        let sel_json = {
-            let h = state.headless.borrow();
-            serde_json::to_value(&h.session.selection).map_err(|e| e.to_string())?
-        };
-        return Ok(json!({ "hit": null, "selection": sel_json }));
-    };
-
-    let face = raw_hit.get("face").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-    let edge = raw_hit.get("edge").and_then(|e| e.get("index")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-    let point = raw_hit.get("point").cloned();
-
-    let select_item = match (edge, face, point.as_ref()) {
-        (Some(edge_idx), _, Some(pt)) => json!({ "type": "edge", "body": body_name, "index": edge_idx, "point": pt }),
-        (None, Some(face_idx), Some(pt)) => json!({ "type": "face", "body": body_name, "index": face_idx, "point": pt }),
-        _ => json!({ "type": "body", "name": body_name }),
-    };
-
-    let set_params = json!({
-        "items": [select_item],
-        "add": additive,
+        let p = Vec3::new(arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?);
+        let d = (p - ro).dot(rd);
+        d.is_finite().then_some(d)
     });
-    vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.set", &set_params).map_err(|e| e.to_string()))?;
-    // Update fingerprint without bumping serve_revision so clicking does not trigger a full scene reload.
-    state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
 
-    let (hit_val, selection_val) = {
+    let tol_at = |depth: f64| -> f64 {
+        match camera_distance {
+            Some(cam_d) => pixel_radius_mm * (depth / cam_d).clamp(0.1, 10.0),
+            None => pixel_radius_mm,
+        }
+    };
+    let wire_slack = (pixel_radius_mm * 0.25).clamp(0.05, 0.35);
+    let not_occluded_wire = |depth: f64| -> bool { face_depth.is_none_or(|fd| depth <= fd + wire_slack) };
+    let not_occluded_plane = |depth: f64| -> bool { face_depth.is_none_or(|fd| depth < fd - 1e-4) };
+
+    let resolved = {
         let h = state.headless.borrow();
         let s = &h.session;
         let world = s.world_state().map_err(|e| e.to_string())?;
-        let body_ref = world.body(&body_name);
-        let owner_feature = body_ref.and_then(|b| body_owning_feature(s, b));
-        let face_name = body_ref.and_then(|b| {
-            let idx = face?;
-            let names = solidcraft_engine::doc::naming::face_names(b);
-            names.get(idx).filter(|n| !n.is_empty()).cloned()
-        });
+        let shown_bodies: Vec<&solidcraft_engine::doc::ModelBody> =
+            world.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
 
-        let mut hit_obj = serde_json::Map::new();
-        hit_obj.insert("body".to_string(), json!(body_name));
-        hit_obj.insert("face".to_string(), face.map_or(Value::Null, |f| json!(f)));
-        if let Some(fname) = face_name {
-            hit_obj.insert("face_name".to_string(), json!(fname));
+        // 1. Exact B-rep Vertices
+        let mut best_vertex: Option<(f64, f64, &solidcraft_engine::doc::ModelBody, usize, Vec3)> = None;
+        if let Some(bname) = raw_hit.get("body").and_then(Value::as_str)
+            && let Some(v_idx) = raw_hit.get("vertex").and_then(|v| v.get("index")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
+            && let Some(body) = world.body(bname)
+            && let Some(pt) = body.body.vertex_point(v_idx)
+            && let Some((depth, dist)) = ray_point_distance(ro, rd, pt)
+        {
+            best_vertex = Some((dist, depth, body, v_idx, pt));
         }
-        if let Some(edge_val) = raw_hit.get("edge") {
-            hit_obj.insert("edge".to_string(), edge_val.clone());
+        for &body in &shown_bodies {
+            if body.body.is_mesh() {
+                continue;
+            }
+            for v_idx in 0..body.body.vertex_count() {
+                let Some(pt) = body.body.vertex_point(v_idx) else { continue };
+                let Some((depth, dist)) = ray_point_distance(ro, rd, pt) else { continue };
+                if !not_occluded_wire(depth) || dist > tol_at(depth) * 1.4 {
+                    continue;
+                }
+                if best_vertex.is_none_or(|(bdist, bdepth, ..)| dist < bdist - 1e-9 || ((dist - bdist).abs() <= 1e-9 && depth < bdepth)) {
+                    best_vertex = Some((dist, depth, body, v_idx, pt));
+                }
+            }
         }
-        if let Some(vertex_val) = raw_hit.get("vertex") {
-            hit_obj.insert("vertex".to_string(), vertex_val.clone());
+
+        if let Some((_dist, _depth, body, v_idx, pt)) = best_vertex {
+            let owner_feature = body_owning_feature(s, body);
+            let node_id = format!("b:{}", body.name);
+            let pt_arr = vec3_f64(pt);
+            let hit = json!({
+                "kind": "vertex",
+                "label": format!("Vertex #{v_idx} · {}", body.name),
+                "body": body.name,
+                "vertex": { "index": v_idx },
+                "point": pt_arr,
+                "node_id": node_id,
+                "feature_id": owner_feature.as_ref().map(|(id, _)| id.as_str()),
+                "feature_name": owner_feature.as_ref().map(|(_, name)| name.as_str()),
+                "highlight_points": flatten_points_f32(&[pt]),
+            });
+            ResolvedPick::Match { select_item: Some(json!({ "type": "vertex", "body": body.name, "point": pt_arr })), hit }
+        } else {
+            // 2. Exact B-rep Edges
+            let mut best_edge: Option<(f64, f64, &solidcraft_engine::doc::ModelBody, usize, Vec3, Vec<Vec3>)> = None;
+            for &body in &shown_bodies {
+                if body.body.is_mesh() {
+                    continue;
+                }
+                let chord = (body.body.size() * 1e-3).max(1e-4);
+                for einfo in body.body.edges(chord).unwrap_or_default() {
+                    if einfo.points.len() < 2 {
+                        continue;
+                    }
+                    let Some((depth, dist, hit_pt)) = ray_polyline_closest(ro, rd, &einfo.points) else { continue };
+                    if !not_occluded_wire(depth) || dist > tol_at(depth) {
+                        continue;
+                    }
+                    if best_edge.as_ref().is_none_or(|(bdist, bdepth, ..)| dist < *bdist - 1e-9 || ((dist - *bdist).abs() <= 1e-9 && depth < *bdepth))
+                    {
+                        best_edge = Some((dist, depth, body, einfo.index, hit_pt, einfo.points));
+                    }
+                }
+            }
+            if best_edge.is_none()
+                && let Some(bname) = raw_hit.get("body").and_then(Value::as_str)
+                && let Some(edge_idx) = raw_hit.get("edge").and_then(|e| e.get("index")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
+                && let Some(body) = world.body(bname)
+                && let Some(pt_arr) = raw_hit.get("point").and_then(Value::as_array)
+                && pt_arr.len() == 3
+                && let (Some(px), Some(py), Some(pz)) = (pt_arr[0].as_f64(), pt_arr[1].as_f64(), pt_arr[2].as_f64())
+            {
+                let chord = (body.body.size() * 1e-3).max(1e-4);
+                let pts = body.body.edges(chord).unwrap_or_default().into_iter().find(|e| e.index == edge_idx).map(|e| e.points).unwrap_or_default();
+                let pt = Vec3::new(px, py, pz);
+                let depth = (pt - ro).dot(rd).max(0.0);
+                best_edge = Some((0.0, depth, body, edge_idx, pt, pts));
+            }
+
+            if let Some((_dist, depth, body, edge_idx, pt, poly)) = best_edge {
+                let owner_feature = body_owning_feature(s, body);
+                let edge_names = solidcraft_engine::doc::naming::edge_names(body);
+                let edge_name = edge_names.get(edge_idx).filter(|n| !n.is_empty()).cloned();
+                let mut edge_obj = serde_json::Map::new();
+                edge_obj.insert("index".to_string(), json!(edge_idx));
+                if let Some(ref ename) = edge_name {
+                    edge_obj.insert("name".to_string(), json!(ename));
+                }
+                let pt_arr = vec3_f64(pt);
+                let face = if raw_hit.get("body").and_then(Value::as_str) == Some(body.name.as_str()) {
+                    raw_hit.get("face").and_then(Value::as_u64)
+                } else {
+                    None
+                };
+                let mut hit_obj = serde_json::Map::new();
+                hit_obj.insert("kind".to_string(), json!("edge"));
+                hit_obj.insert("label".to_string(), json!(format!("Edge #{edge_idx} · {}", body.name)));
+                hit_obj.insert("body".to_string(), json!(body.name));
+                hit_obj.insert("edge".to_string(), Value::Object(edge_obj));
+                if let Some(fidx) = face {
+                    hit_obj.insert("face".to_string(), json!(fidx));
+                }
+                hit_obj.insert("point".to_string(), json!(pt_arr));
+                if let Some(normal) = raw_hit.get("normal") {
+                    hit_obj.insert("normal".to_string(), normal.clone());
+                }
+                hit_obj.insert("depth".to_string(), json!(depth));
+                hit_obj.insert("node_id".to_string(), json!(format!("b:{}", body.name)));
+                hit_obj.insert("feature_id".to_string(), owner_feature.as_ref().map_or(Value::Null, |(id, _)| json!(id)));
+                hit_obj.insert("feature_name".to_string(), owner_feature.as_ref().map_or(Value::Null, |(_, name)| json!(name)));
+                hit_obj.insert("highlight_points".to_string(), json!(flatten_points_f32(&poly)));
+                ResolvedPick::Match {
+                    select_item: Some(json!({ "type": "edge", "body": body.name, "index": edge_idx, "point": pt_arr })),
+                    hit: Value::Object(hit_obj),
+                }
+            } else {
+                // 3. Visible 2D & 3D Sketch Points and Curves
+                let sketches = extract_scene_sketches(s, &world);
+                let mut best_sk_pt: Option<(f64, f64, &SceneSketch, &SceneSketchPoint)> = None;
+                for sk in sketches.iter().filter(|sk| sk.visible) {
+                    for sp in &sk.points {
+                        let Some((depth, dist)) = ray_point_distance(ro, rd, sp.point) else { continue };
+                        if (!sk.active && !not_occluded_wire(depth)) || dist > tol_at(depth) * 1.2 {
+                            continue;
+                        }
+                        if best_sk_pt.is_none_or(|(bdist, bdepth, ..)| dist < bdist - 1e-9 || ((dist - bdist).abs() <= 1e-9 && depth < bdepth)) {
+                            best_sk_pt = Some((dist, depth, sk, sp));
+                        }
+                    }
+                }
+
+                if let Some((_dist, depth, sk, sp)) = best_sk_pt {
+                    let select_item = if s.active_sketch == Some(sk.feature_id) {
+                        json!({ "type": "sketch_point", "id": sp.id })
+                    } else {
+                        json!({ "type": "external_sketch_point", "sketch": sk.feature_id, "id": sp.id })
+                    };
+                    let hit = json!({
+                        "kind": "sketch_point",
+                        "label": format!("Sketch Point · {}", sk.name),
+                        "sketch_id": sk.feature_id,
+                        "sketch_name": sk.name,
+                        "entity_id": sp.id,
+                        "feature_id": sk.feature_id.to_string(),
+                        "feature_name": sk.name,
+                        "node_id": sk.node_id,
+                        "point": vec3_f64(sp.point),
+                        "depth": depth,
+                        "highlight_points": flatten_points_f32(&[sp.point]),
+                    });
+                    ResolvedPick::Match { select_item: Some(select_item), hit }
+                } else {
+                    let mut best_sk_curve: Option<(f64, f64, Vec3, &SceneSketch, &SceneSketchCurve)> = None;
+                    for sk in sketches.iter().filter(|sk| sk.visible) {
+                        for sc in &sk.curves {
+                            let Some((depth, dist, hit_pt)) = ray_polyline_closest(ro, rd, &sc.points) else { continue };
+                            if (!sk.active && !not_occluded_wire(depth)) || dist > tol_at(depth) {
+                                continue;
+                            }
+                            if best_sk_curve.is_none_or(|(bdist, bdepth, ..)| dist < bdist - 1e-9 || ((dist - bdist).abs() <= 1e-9 && depth < bdepth))
+                            {
+                                best_sk_curve = Some((dist, depth, hit_pt, sk, sc));
+                            }
+                        }
+                    }
+
+                    if let Some((_dist, depth, hit_pt, sk, sc)) = best_sk_curve {
+                        let select_item = if s.active_sketch == Some(sk.feature_id) {
+                            json!({ "type": "sketch_curve", "id": sc.id, "sketch": sk.feature_id })
+                        } else {
+                            json!({ "type": "external_sketch_curve", "sketch": sk.feature_id, "id": sc.id })
+                        };
+                        let hit = json!({
+                            "kind": "sketch_curve",
+                            "label": format!("Sketch {} · {}", sc.kind, sk.name),
+                            "sketch_id": sk.feature_id,
+                            "sketch_name": sk.name,
+                            "entity_id": sc.id,
+                            "feature_id": sk.feature_id.to_string(),
+                            "feature_name": sk.name,
+                            "node_id": sk.node_id,
+                            "point": vec3_f64(hit_pt),
+                            "depth": depth,
+                            "highlight_points": flatten_points_f32(&sc.points),
+                        });
+                        ResolvedPick::Match { select_item: Some(select_item), hit }
+                    } else {
+                        // 4. Visible Construction Geometry & Origin Items (Point -> Axis -> Plane)
+                        let origin_sz = origin_size_for_session(s);
+                        let construction = extract_scene_construction(s, &world, origin_sz);
+                        let origin_items = extract_origin_items(s, origin_sz);
+
+                        enum DatumPoint<'a> {
+                            Construction(&'a SceneConstructionItem),
+                            Origin(&'a SceneOriginItem),
+                        }
+                        let mut best_datum_pt: Option<(f64, f64, DatumPoint<'_>)> = None;
+                        for c in construction.iter().filter(|c| c.visible && matches!(c.detail, SceneConstructionDetail::Point)) {
+                            if let Some((depth, dist)) = ray_point_distance(ro, rd, c.origin)
+                                && not_occluded_wire(depth)
+                                && dist <= tol_at(depth) * 1.2
+                                && best_datum_pt
+                                    .as_ref()
+                                    .is_none_or(|(bd, bdepth, _)| dist < *bd - 1e-9 || ((dist - *bd).abs() <= 1e-9 && depth < *bdepth))
+                            {
+                                best_datum_pt = Some((dist, depth, DatumPoint::Construction(c)));
+                            }
+                        }
+                        for o in origin_items.iter().filter(|o| o.visible && matches!(o.detail, SceneOriginDetail::Point)) {
+                            if let Some((depth, dist)) = ray_point_distance(ro, rd, o.origin)
+                                && not_occluded_wire(depth)
+                                && dist <= tol_at(depth) * 1.2
+                                && best_datum_pt
+                                    .as_ref()
+                                    .is_none_or(|(bd, bdepth, _)| dist < *bd - 1e-9 || ((dist - *bd).abs() <= 1e-9 && depth < *bdepth))
+                            {
+                                best_datum_pt = Some((dist, depth, DatumPoint::Origin(o)));
+                            }
+                        }
+
+                        if let Some((_dist, depth, dp)) = best_datum_pt {
+                            match dp {
+                                DatumPoint::Construction(c) => {
+                                    let hit = json!({
+                                        "kind": "construction_point",
+                                        "label": format!("Construction Point · {}", c.name),
+                                        "construction_name": c.name,
+                                        "feature_id": c.feature_id.to_string(),
+                                        "feature_name": c.name,
+                                        "node_id": c.node_id,
+                                        "point": vec3_f64(c.origin),
+                                        "depth": depth,
+                                        "highlight_points": flatten_points_f32(&[c.origin]),
+                                    });
+                                    ResolvedPick::Match { select_item: Some(json!({ "type": "construction_point", "name": c.name })), hit }
+                                }
+                                DatumPoint::Origin(o) => {
+                                    let sel = if o.select_name == "O" {
+                                        json!({ "type": "vertex", "body": "", "point": [0.0, 0.0, 0.0] })
+                                    } else {
+                                        json!({ "type": "construction_point", "name": o.select_name })
+                                    };
+                                    let hit = json!({
+                                        "kind": "origin_item",
+                                        "item_kind": "point",
+                                        "label": format!("Origin {}", o.label),
+                                        "construction_name": o.select_name,
+                                        "node_id": o.node_id,
+                                        "point": vec3_f64(o.origin),
+                                        "depth": depth,
+                                        "highlight_points": flatten_points_f32(&[o.origin]),
+                                    });
+                                    ResolvedPick::Match { select_item: Some(sel), hit }
+                                }
+                            }
+                        } else {
+                            enum DatumAxis<'a> {
+                                Construction(&'a SceneConstructionItem, [Vec3; 2], Vec3),
+                                Origin(&'a SceneOriginItem, [Vec3; 2], Vec3),
+                            }
+                            let mut best_axis: Option<(f64, f64, Vec3, DatumAxis<'_>)> = None;
+                            for c in &construction {
+                                let SceneConstructionDetail::Axis { dir, endpoints } = &c.detail else { continue };
+                                if !c.visible {
+                                    continue;
+                                }
+                                if let Some((depth, dist, hit_pt)) = ray_segment_closest(ro, rd, endpoints[0], endpoints[1])
+                                    && not_occluded_wire(depth)
+                                    && dist <= tol_at(depth)
+                                    && best_axis
+                                        .as_ref()
+                                        .is_none_or(|(bd, bdepth, ..)| dist < *bd - 1e-9 || ((dist - *bd).abs() <= 1e-9 && depth < *bdepth))
+                                {
+                                    best_axis = Some((dist, depth, hit_pt, DatumAxis::Construction(c, *endpoints, *dir)));
+                                }
+                            }
+                            for o in &origin_items {
+                                let SceneOriginDetail::Axis { dir, endpoints, .. } = &o.detail else { continue };
+                                if !o.visible {
+                                    continue;
+                                }
+                                if let Some((depth, dist, hit_pt)) = ray_segment_closest(ro, rd, endpoints[0], endpoints[1])
+                                    && not_occluded_wire(depth)
+                                    && dist <= tol_at(depth)
+                                    && best_axis
+                                        .as_ref()
+                                        .is_none_or(|(bd, bdepth, ..)| dist < *bd - 1e-9 || ((dist - *bd).abs() <= 1e-9 && depth < *bdepth))
+                                {
+                                    best_axis = Some((dist, depth, hit_pt, DatumAxis::Origin(o, *endpoints, *dir)));
+                                }
+                            }
+
+                            if let Some((_dist, depth, hit_pt, da)) = best_axis {
+                                match da {
+                                    DatumAxis::Construction(c, endpoints, dir) => {
+                                        let hit = json!({
+                                            "kind": "construction_axis",
+                                            "label": format!("Construction Axis · {}", c.name),
+                                            "construction_name": c.name,
+                                            "feature_id": c.feature_id.to_string(),
+                                            "feature_name": c.name,
+                                            "node_id": c.node_id,
+                                            "point": vec3_f64(hit_pt),
+                                            "normal": vec3_f64(dir),
+                                            "depth": depth,
+                                            "highlight_points": flatten_points_f32(&endpoints),
+                                        });
+                                        ResolvedPick::Match { select_item: Some(json!({ "type": "axis", "name": c.name })), hit }
+                                    }
+                                    DatumAxis::Origin(o, endpoints, dir) => {
+                                        let hit = json!({
+                                            "kind": "origin_item",
+                                            "item_kind": "axis",
+                                            "label": format!("Origin {}", o.label),
+                                            "construction_name": o.select_name,
+                                            "node_id": o.node_id,
+                                            "point": vec3_f64(hit_pt),
+                                            "normal": vec3_f64(dir),
+                                            "depth": depth,
+                                            "highlight_points": flatten_points_f32(&endpoints),
+                                        });
+                                        ResolvedPick::Match { select_item: Some(json!({ "type": "axis", "name": o.select_name })), hit }
+                                    }
+                                }
+                            } else {
+                                enum DatumPlane<'a> {
+                                    Construction(&'a SceneConstructionItem, [Vec3; 4]),
+                                    Origin(&'a SceneOriginItem, [Vec3; 4]),
+                                }
+                                let mut best_plane: Option<(f64, Vec3, Vec3, DatumPlane<'_>)> = None;
+                                for c in &construction {
+                                    let SceneConstructionDetail::Plane { quad, .. } = &c.detail else { continue };
+                                    if !c.visible {
+                                        continue;
+                                    }
+                                    let approx_depth = (c.origin - ro).dot(rd).max(1.0);
+                                    if let Some((depth, hit_pt, normal)) = ray_quad_intersect(ro, rd, *quad, tol_at(approx_depth))
+                                        && not_occluded_plane(depth)
+                                        && best_plane.as_ref().is_none_or(|(bdepth, ..)| depth < *bdepth)
+                                    {
+                                        best_plane = Some((depth, hit_pt, normal, DatumPlane::Construction(c, *quad)));
+                                    }
+                                }
+                                for o in &origin_items {
+                                    let SceneOriginDetail::Plane { quad, .. } = &o.detail else { continue };
+                                    if !o.visible {
+                                        continue;
+                                    }
+                                    let approx_depth = (o.origin - ro).dot(rd).max(1.0);
+                                    if let Some((depth, hit_pt, normal)) = ray_quad_intersect(ro, rd, *quad, tol_at(approx_depth))
+                                        && not_occluded_plane(depth)
+                                        && best_plane.as_ref().is_none_or(|(bdepth, ..)| depth < *bdepth)
+                                    {
+                                        best_plane = Some((depth, hit_pt, normal, DatumPlane::Origin(o, *quad)));
+                                    }
+                                }
+
+                                if let Some((depth, hit_pt, normal, dpl)) = best_plane {
+                                    match dpl {
+                                        DatumPlane::Construction(c, quad) => {
+                                            let hit = json!({
+                                                "kind": "construction_plane",
+                                                "label": format!("Construction Plane · {}", c.name),
+                                                "construction_name": c.name,
+                                                "feature_id": c.feature_id.to_string(),
+                                                "feature_name": c.name,
+                                                "node_id": c.node_id,
+                                                "point": vec3_f64(hit_pt),
+                                                "normal": vec3_f64(normal),
+                                                "depth": depth,
+                                                "highlight_quad": flatten_points_f32(&quad),
+                                            });
+                                            ResolvedPick::Match { select_item: Some(json!({ "type": "plane", "name": c.name })), hit }
+                                        }
+                                        DatumPlane::Origin(o, quad) => {
+                                            let hit = json!({
+                                                "kind": "origin_item",
+                                                "item_kind": "plane",
+                                                "label": format!("Origin {}", o.label),
+                                                "construction_name": o.select_name,
+                                                "node_id": o.node_id,
+                                                "point": vec3_f64(hit_pt),
+                                                "normal": vec3_f64(normal),
+                                                "depth": depth,
+                                                "highlight_quad": flatten_points_f32(&quad),
+                                            });
+                                            ResolvedPick::Match { select_item: Some(json!({ "type": "plane", "name": o.select_name })), hit }
+                                        }
+                                    }
+                                } else {
+                                    // 5. Visible Joint markers
+                                    let joints = extract_scene_joints(s);
+                                    let glyph_len = (origin_sz * 0.7).max(2.0);
+                                    let mut best_joint: Option<(f64, f64, &SceneJointItem)> = None;
+                                    for j in joints.iter().filter(|j| j.visible) {
+                                        let seg_end = j.origin + j.axis * glyph_len;
+                                        let pt_cand = ray_point_distance(ro, rd, j.origin);
+                                        let seg_cand = ray_segment_closest(ro, rd, j.origin, seg_end).map(|(d, dist, _)| (d, dist));
+                                        let cand = match (pt_cand, seg_cand) {
+                                            (Some(a), Some(b)) => Some(if a.1 <= b.1 { a } else { b }),
+                                            (Some(a), None) => Some(a),
+                                            (None, Some(b)) => Some(b),
+                                            (None, None) => None,
+                                        };
+                                        if let Some((depth, dist)) = cand
+                                            && not_occluded_wire(depth)
+                                            && dist <= tol_at(depth) * 1.5
+                                            && best_joint
+                                                .is_none_or(|(bd, bdepth, _)| dist < bd - 1e-9 || ((dist - bd).abs() <= 1e-9 && depth < bdepth))
+                                        {
+                                            best_joint = Some((dist, depth, j));
+                                        }
+                                    }
+
+                                    if let Some((_dist, depth, j)) = best_joint {
+                                        let axis_end = j.origin + j.axis * glyph_len;
+                                        let hit = json!({
+                                            "kind": "joint",
+                                            "label": format!("Joint · {}", j.name),
+                                            "joint_id": j.id,
+                                            "joint_name": j.name,
+                                            "joint_kind": j.kind,
+                                            "node_id": j.node_id,
+                                            "point": vec3_f64(j.origin),
+                                            "normal": vec3_f64(j.axis),
+                                            "depth": depth,
+                                            "highlight_points": flatten_points_f32(&[j.origin, axis_end]),
+                                        });
+                                        ResolvedPick::Match { select_item: None, hit }
+                                    } else if let Some(body_name) = raw_hit.get("body").and_then(Value::as_str).map(str::to_string) {
+                                        // 6. Exact B-rep Face (or Body fallback) from view.pick
+                                        let face = raw_hit.get("face").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+                                        let point = raw_hit.get("point").cloned();
+                                        let select_item = match (face, point.as_ref()) {
+                                            (Some(face_idx), Some(pt)) => {
+                                                json!({ "type": "face", "body": body_name, "index": face_idx, "point": pt })
+                                            }
+                                            _ => json!({ "type": "body", "name": body_name }),
+                                        };
+                                        let body_ref = world.body(&body_name);
+                                        let owner_feature = body_ref.and_then(|b| body_owning_feature(s, b));
+                                        let face_name = body_ref.and_then(|b| {
+                                            let idx = face?;
+                                            let names = solidcraft_engine::doc::naming::face_names(b);
+                                            names.get(idx).filter(|n| !n.is_empty()).cloned()
+                                        });
+                                        let kind = if face.is_some() { "face" } else { "body" };
+                                        let label = match (face, &face_name) {
+                                            (_, Some(fname)) => format!("Face \"{fname}\" · {body_name}"),
+                                            (Some(idx), None) => format!("Face #{idx} · {body_name}"),
+                                            (None, None) => format!("Body \"{body_name}\""),
+                                        };
+
+                                        let mut hit_obj = serde_json::Map::new();
+                                        hit_obj.insert("kind".to_string(), json!(kind));
+                                        hit_obj.insert("label".to_string(), json!(label));
+                                        hit_obj.insert("body".to_string(), json!(body_name));
+                                        hit_obj.insert("node_id".to_string(), json!(format!("b:{body_name}")));
+                                        hit_obj.insert("face".to_string(), face.map_or(Value::Null, |f| json!(f)));
+                                        if let Some(fname) = face_name {
+                                            hit_obj.insert("face_name".to_string(), json!(fname));
+                                        }
+                                        if let Some(pt) = point {
+                                            hit_obj.insert("point".to_string(), pt);
+                                        }
+                                        if let Some(normal) = raw_hit.get("normal") {
+                                            hit_obj.insert("normal".to_string(), normal.clone());
+                                        }
+                                        if let Some(depth) = raw_hit.get("depth") {
+                                            hit_obj.insert("depth".to_string(), depth.clone());
+                                        }
+                                        if let Some(occurrence) = raw_hit.get("occurrence") {
+                                            hit_obj.insert("occurrence".to_string(), occurrence.clone());
+                                        }
+                                        if let Some(occ_name) = raw_hit.get("occurrence_name") {
+                                            hit_obj.insert("occurrence_name".to_string(), occ_name.clone());
+                                        }
+                                        if let Some(component) = raw_hit.get("component") {
+                                            hit_obj.insert("component".to_string(), component.clone());
+                                        }
+                                        hit_obj.insert("feature_id".to_string(), owner_feature.as_ref().map_or(Value::Null, |(id, _)| json!(id)));
+                                        hit_obj
+                                            .insert("feature_name".to_string(), owner_feature.as_ref().map_or(Value::Null, |(_, name)| json!(name)));
+                                        ResolvedPick::Match { select_item: Some(select_item), hit: Value::Object(hit_obj) }
+                                    } else {
+                                        ResolvedPick::Miss
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let Some(pt) = point {
-            hit_obj.insert("point".to_string(), pt);
+    };
+
+    let hit_val = match resolved {
+        ResolvedPick::Miss => {
+            if !additive {
+                vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.clear", &json!({})).map_err(|e| e.to_string()))?;
+                state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
+                return Ok(json!({ "hit": null, "selection": [] }));
+            }
+            let sel_json = {
+                let h = state.headless.borrow();
+                serde_json::to_value(&h.session.selection).map_err(|e| e.to_string())?
+            };
+            return Ok(json!({ "hit": null, "selection": sel_json }));
         }
-        if let Some(normal) = raw_hit.get("normal") {
-            hit_obj.insert("normal".to_string(), normal.clone());
+        ResolvedPick::Match { select_item, hit } => {
+            if let Some(item) = select_item {
+                let set_params = json!({
+                    "items": [item],
+                    "add": additive,
+                });
+                vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.set", &set_params).map_err(|e| e.to_string()))?;
+            } else if !additive {
+                vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.clear", &json!({})).map_err(|e| e.to_string()))?;
+            }
+            state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
+            hit
         }
-        if let Some(depth) = raw_hit.get("depth") {
-            hit_obj.insert("depth".to_string(), depth.clone());
-        }
-        if let Some(occurrence) = raw_hit.get("occurrence") {
-            hit_obj.insert("occurrence".to_string(), occurrence.clone());
-        }
-        if let Some(occ_name) = raw_hit.get("occurrence_name") {
-            hit_obj.insert("occurrence_name".to_string(), occ_name.clone());
-        }
-        if let Some(component) = raw_hit.get("component") {
-            hit_obj.insert("component".to_string(), component.clone());
-        }
-        hit_obj.insert("feature_id".to_string(), owner_feature.as_ref().map_or(Value::Null, |(id, _)| json!(id)));
-        hit_obj.insert("feature_name".to_string(), owner_feature.as_ref().map_or(Value::Null, |(_, name)| json!(name)));
-        let sel_json = serde_json::to_value(&s.selection).map_err(|e| e.to_string())?;
-        (Value::Object(hit_obj), sel_json)
+    };
+
+    let selection_val = {
+        let h = state.headless.borrow();
+        serde_json::to_value(&h.session.selection).map_err(|e| e.to_string())?
     };
 
     Ok(json!({

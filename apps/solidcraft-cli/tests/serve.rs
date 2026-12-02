@@ -1722,3 +1722,177 @@ fn serve_pick_updates_selection_and_clears() {
     assert_eq!(http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [0, 0, 10], "dir": [0, 0, 0]}), &[]).status, 400);
     assert_eq!(http_post_json(addr, "/api/v1/pick", None, &json!({"dir": [0, 0, -1]}), &[]).status, 400);
 }
+
+#[test]
+fn serve_scene_and_pick_all_feature_types() {
+    let dir = TempDir::new("pick-all");
+    let (_guard, addr, _) = spawn_serve(&dir, &["--listen", "127.0.0.1:0", "--no-token"], &[]);
+
+    let exec = |cmd: &str, params: Value| {
+        let resp = http_post_json(addr, "/api/v1/execute", None, &json!({"command": cmd, "params": params}), &[]);
+        assert_eq!(resp.status, 200, "{cmd}: {}", resp.text());
+        resp.json()
+    };
+
+    // 1. Box offset from origin: [10..40, 10..30, 0..10].
+    exec("solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [10, 10, 0], "body_name": "Block"}));
+
+    // 2. Offset construction plane above the box at z = 25.
+    exec("construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Above"}));
+
+    // 3. Visible sketch with normal line, construction line, and point away from the box.
+    exec("sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    exec("sketch.line", json!({"points": [[50, 10], [80, 10]]}));
+    exec("sketch.line", json!({"points": [[50, 20], [80, 20]], "construction": true}));
+    exec("sketch.finish", json!({}));
+
+    // 4. Add a joint at (-20, 0, 5) between two small components.
+    exec("component.activate", json!({"component": "root"}));
+    exec("component.create", json!({"name": "CompA"}));
+    exec("solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-25, -5, 0], "body_name": "BodyA"}));
+    exec("component.activate", json!({"component": "root"}));
+    exec("component.create", json!({"name": "CompB"}));
+    exec("solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-25, 10, 0], "body_name": "BodyB"}));
+    exec("component.activate", json!({"component": "root"}));
+    exec(
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "a": {"occurrence": "CompA", "face": [-20, 0, 5]},
+            "b": {"occurrence": "CompB", "face": [-20, 15, 5]},
+            "flip": true,
+            "name": "Pivot1"
+        }),
+    );
+
+    // Inspect /api/v1/scene for all expected structures.
+    let scene = http_get(addr, "/api/v1/scene", None, &[]).json();
+    let block = scene["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Block").expect("missing Block in scene");
+    let edge_polylines = block["edge_polylines"].as_array().expect("edge_polylines missing");
+    assert_eq!(edge_polylines.len(), 12, "box should have 12 exact edge polylines: {edge_polylines:?}");
+    for ep in edge_polylines {
+        assert!(ep["edge"].as_u64().is_some());
+        assert!(ep["points"].as_array().unwrap().len() >= 6);
+    }
+    let vertices = block["vertices"].as_array().expect("vertices missing");
+    assert_eq!(vertices.len(), 8, "box should have 8 vertices: {vertices:?}");
+    for v in vertices {
+        assert!(v["vertex"].as_u64().is_some());
+        assert_eq!(v["point"].as_array().unwrap().len(), 3);
+    }
+
+    let sketches = scene["sketches"].as_array().expect("sketches missing");
+    let profile = sketches.iter().find(|s| s["name"] == "Profile").expect("missing Profile sketch");
+    assert_eq!(profile["visible"], true);
+    let sk_curves = profile["curves"].as_array().unwrap();
+    assert_eq!(sk_curves.len(), 2, "{sk_curves:?}");
+    assert!(sk_curves.iter().any(|c| c["construction"] == false && !c["points"].as_array().unwrap().is_empty()));
+    assert!(sk_curves.iter().any(|c| c["construction"] == true && !c["points"].as_array().unwrap().is_empty()));
+    assert!(!profile["points"].as_array().unwrap().is_empty());
+
+    let construction = scene["construction"].as_array().expect("construction missing");
+    let above = construction.iter().find(|c| c["name"] == "Above").expect("missing Above construction plane");
+    assert_eq!(above["kind"], "plane");
+    assert_eq!(above["visible"], true);
+    assert_eq!(above["quad"].as_array().unwrap().len(), 12);
+    assert_eq!(above["normal"].as_array().unwrap().len(), 3);
+
+    let origin_items = scene["origin_items"].as_array().expect("origin_items missing");
+    for req_name in ["O", "X", "Y", "Z", "XY", "XZ", "YZ"] {
+        assert!(origin_items.iter().any(|o| o["name"] == req_name), "missing origin item {req_name}");
+    }
+
+    let joints = scene["joints"].as_array().expect("joints missing");
+    let pivot = joints.iter().find(|j| j["name"] == "Pivot1").expect("missing Pivot1 joint");
+    assert_eq!(pivot["visible"], true);
+    assert_eq!(pivot["origin"].as_array().unwrap().len(), 3);
+    assert_eq!(pivot["axis"].as_array().unwrap().len(), 3);
+
+    let sel_get = || -> Value { exec("selection.get", json!({"detail": false}))["result"]["items"].clone() };
+
+    // A. Construction plane at z = 25 (from z = 50 above everything).
+    let pick_plane =
+        http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [25.0, 20.0, 50.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}), &[]);
+    assert_eq!(pick_plane.status, 200, "{}", pick_plane.text());
+    let jp = pick_plane.json();
+    assert_eq!(jp["hit"]["kind"], "construction_plane", "{jp}");
+    assert_eq!(jp["hit"]["construction_name"], "Above", "{jp}");
+    assert_eq!(jp["hit"]["highlight_quad"].as_array().unwrap().len(), 12, "{jp}");
+    assert_eq!(jp["selection"][0]["type"], "plane", "{jp}");
+    assert_eq!(sel_get()[0]["type"], "plane");
+
+    // B. Exact B-rep vertex near corner (40, 30, 10), firing from z = 20 (below Above plane at z = 25).
+    let pick_vert =
+        http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [40.3, 30.3, 20.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}), &[]);
+    assert_eq!(pick_vert.status, 200, "{}", pick_vert.text());
+    let jv = pick_vert.json();
+    assert_eq!(jv["hit"]["kind"], "vertex", "{jv}");
+    assert_eq!(jv["hit"]["body"], "Block", "{jv}");
+    assert!(jv["hit"]["vertex"]["index"].as_u64().is_some(), "{jv}");
+    assert!((jv["hit"]["point"][0].as_f64().unwrap() - 40.0).abs() < 1e-6, "{jv}");
+    assert!((jv["hit"]["point"][1].as_f64().unwrap() - 30.0).abs() < 1e-6, "{jv}");
+    assert!((jv["hit"]["point"][2].as_f64().unwrap() - 10.0).abs() < 1e-6, "{jv}");
+    assert_eq!(jv["selection"][0]["type"], "vertex", "{jv}");
+    assert_eq!(sel_get()[0]["type"], "vertex");
+
+    // C. Exact B-rep edge near top edge (y = 10, z = 10, away from corners).
+    let pick_edge =
+        http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [25.0, 10.25, 20.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}), &[]);
+    assert_eq!(pick_edge.status, 200, "{}", pick_edge.text());
+    let je = pick_edge.json();
+    assert_eq!(je["hit"]["kind"], "edge", "{je}");
+    assert_eq!(je["hit"]["body"], "Block", "{je}");
+    assert!(je["hit"]["edge"]["index"].as_u64().is_some(), "{je}");
+    assert!(je["hit"]["highlight_points"].as_array().unwrap().len() >= 6, "{je}");
+    assert_eq!(je["selection"][0]["type"], "edge", "{je}");
+    assert_eq!(sel_get()[0]["type"], "edge");
+
+    // D. Exact B-rep face at center of Block top face (25, 20, 10).
+    let pick_face =
+        http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [25.0, 20.0, 20.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}), &[]);
+    assert_eq!(pick_face.status, 200, "{}", pick_face.text());
+    let jf = pick_face.json();
+    assert_eq!(jf["hit"]["kind"], "face", "{jf}");
+    assert_eq!(jf["hit"]["body"], "Block", "{jf}");
+    assert!(jf["hit"]["face"].as_u64().is_some(), "{jf}");
+    assert_eq!(jf["selection"][0]["type"], "face", "{jf}");
+    assert_eq!(sel_get()[0]["type"], "face");
+
+    // E. Visible sketch curve along [50..80, 10, 0].
+    let pick_sketch =
+        http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [65.0, 10.2, 20.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}), &[]);
+    assert_eq!(pick_sketch.status, 200, "{}", pick_sketch.text());
+    let jsk = pick_sketch.json();
+    assert_eq!(jsk["hit"]["kind"], "sketch_curve", "{jsk}");
+    assert_eq!(jsk["hit"]["sketch_name"], "Profile", "{jsk}");
+    assert!(jsk["hit"]["node_id"].as_str().is_some_and(|s| s.starts_with("s:")), "{jsk}");
+    assert!(jsk["hit"]["highlight_points"].as_array().unwrap().len() >= 6, "{jsk}");
+    assert_eq!(jsk["selection"][0]["type"], "external_sketch_curve", "{jsk}");
+    assert_eq!(sel_get()[0]["type"], "external_sketch_curve");
+
+    // F. Joint marker (fire from z = 20, below Above plane at z = 25).
+    let jx = pivot["origin"][0].as_f64().unwrap();
+    let jy = pivot["origin"][1].as_f64().unwrap();
+    let jz = pivot["origin"][2].as_f64().unwrap();
+    let pick_joint = http_post_json(
+        addr,
+        "/api/v1/pick",
+        None,
+        &json!({"origin": [jx + 0.2, jy + 0.2, jz + 15.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}),
+        &[],
+    );
+    assert_eq!(pick_joint.status, 200, "{}", pick_joint.text());
+    let jj = pick_joint.json();
+    assert_eq!(jj["hit"]["kind"], "joint", "pivot={pivot} jj={jj}");
+    assert_eq!(jj["hit"]["joint_name"], "Pivot1", "{jj}");
+    assert!(jj["hit"]["node_id"].as_str().is_some_and(|s| s.starts_with("joint:")), "{jj}");
+
+    // G. Origin point O at (0, 0, 0).
+    let pick_origin =
+        http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [0.15, 0.15, 20.0], "dir": [0.0, 0.0, -1.0], "pixel_radius_mm": 0.8}), &[]);
+    assert_eq!(pick_origin.status, 200, "{}", pick_origin.text());
+    let jo = pick_origin.json();
+    assert_eq!(jo["hit"]["kind"], "origin_item", "{jo}");
+    assert_eq!(jo["hit"]["construction_name"], "O", "{jo}");
+    assert_eq!(jo["hit"]["node_id"], "origin:O", "{jo}");
+}

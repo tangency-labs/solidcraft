@@ -5510,6 +5510,9 @@ button.badge:hover:not(:disabled) {
     if (typeof rebuildSelectedFaceOverlays === "function") {
       rebuildSelectedFaceOverlays();
     }
+    if (typeof rebuildSelectionHighlightGeometry === "function") {
+      rebuildSelectionHighlightGeometry();
+    }
     glState.needsRedraw = true;
 
     if (refreshOnRevChange !== false && prevRev !== appState.revision) {
@@ -5581,6 +5584,9 @@ button.badge:hover:not(:disabled) {
     }
     if (typeof rebuildSelectedFaceOverlays === "function") {
       rebuildSelectedFaceOverlays();
+    }
+    if (typeof rebuildSelectionHighlightGeometry === "function") {
+      rebuildSelectionHighlightGeometry();
     }
     renderTimelineBar();
     if (scrollTimeline && nextFid) {
@@ -5945,6 +5951,12 @@ button.badge:hover:not(:disabled) {
     const bodyCount = appState.selectedBodies.size;
 
     if (hit && selItems.length <= 1 && bodyCount <= 1) {
+      if (hit.label) {
+        const suffix = (hit.body && hit.feature_name) ? (' · Feature "' + hit.feature_name + '"') : "";
+        el.selectionPillText.textContent = "Selected: " + hit.label + suffix;
+        el.selectionPill.classList.add("visible");
+        return;
+      }
       const parts = [];
       const bodyLabel = hit.body || "";
       if (bodyLabel) {
@@ -6011,13 +6023,27 @@ button.badge:hover:not(:disabled) {
     const hit = appState.activePick;
     if (hit && appState.hostSelection.length <= 1 && appState.selectedBodies.size <= 1) {
       const featPart = hit.feature_name ? (' (feature "' + hit.feature_name + '")') : "";
-      if (hit.edge && typeof hit.edge.index === "number") {
+      if (hit.kind === "vertex" && hit.vertex && typeof hit.vertex.index === "number") {
+        refText = 'Vertex ' + hit.vertex.index + ' of body "' + hit.body + '"' + featPart;
+      } else if ((hit.kind === "edge" || (hit.edge && typeof hit.edge.index === "number")) && hit.body) {
         refText = 'Edge ' + hit.edge.index + ' of body "' + hit.body + '"' + featPart;
+      } else if (hit.kind === "sketch_curve" || hit.kind === "sketch_point") {
+        const entityKind = hit.kind === "sketch_point" ? "Sketch point" : "Sketch curve";
+        refText = entityKind + (hit.entity_id ? (' "' + hit.entity_id + '"') : "") + ' in "' + (hit.sketch_name || ("Sketch #" + hit.sketch_id)) + '"';
+      } else if (hit.kind === "construction_plane" || hit.kind === "construction_axis" || hit.kind === "construction_point") {
+        const kindLabel = hit.kind.replace("construction_", "Construction ");
+        refText = kindLabel + ' "' + (hit.construction_name || hit.feature_name || "") + '"';
+      } else if (hit.kind === "origin_item") {
+        refText = 'Origin item "' + (hit.construction_name || hit.label || "") + '"';
+      } else if (hit.kind === "joint") {
+        refText = 'Joint "' + (hit.joint_name || ("Joint #" + hit.joint_id)) + '"';
       } else if (typeof hit.face === "number") {
         const fLabel = hit.face_name ? ('"' + hit.face_name + '" (face ' + hit.face + ')') : ("face " + hit.face);
         refText = 'Face ' + fLabel + ' of body "' + hit.body + '"' + featPart;
       } else if (hit.body) {
         refText = 'Body "' + hit.body + '"' + featPart;
+      } else if (hit.label) {
+        refText = hit.label;
       }
     } else if (appState.selectedBodies.size === 1) {
       const onlyBody = Array.from(appState.selectedBodies)[0];
@@ -6082,6 +6108,9 @@ button.badge:hover:not(:disabled) {
     if (typeof rebuildSelectedFaceOverlays === "function") {
       rebuildSelectedFaceOverlays();
     }
+    if (typeof rebuildSelectionHighlightGeometry === "function") {
+      rebuildSelectionHighlightGeometry();
+    }
     syncBrowserHighlightClasses();
     renderTimelineBar();
     renderSelectionReadout();
@@ -6110,6 +6139,9 @@ button.badge:hover:not(:disabled) {
     if (typeof rebuildSelectedFaceOverlays === "function") {
       rebuildSelectedFaceOverlays();
     }
+    if (typeof rebuildSelectionHighlightGeometry === "function") {
+      rebuildSelectionHighlightGeometry();
+    }
     syncBrowserHighlightClasses();
     renderTimelineBar();
     renderSelectionReadout();
@@ -6134,6 +6166,9 @@ button.badge:hover:not(:disabled) {
     appState.pickMarker = null;
     if (typeof rebuildSelectedFaceOverlays === "function") {
       rebuildSelectedFaceOverlays();
+    }
+    if (typeof rebuildSelectionHighlightGeometry === "function") {
+      rebuildSelectionHighlightGeometry();
     }
     syncBrowserHighlightClasses();
     renderTimelineBar();
@@ -7201,6 +7236,19 @@ button.badge:hover:not(:disabled) {
     lineLocs: null,
     bodyDraws: [],
     faceOverlays: [],
+    sketchLinesDraw: null,
+    sketchPointItems: [],
+    constructionPlaneDraws: [],
+    constructionLineDraw: null,
+    constructionPointItems: [],
+    originPlaneDraws: [],
+    originLineDraw: null,
+    originPointItems: [],
+    hasOriginSceneData: false,
+    jointItems: [],
+    selectionQuadDraw: null,
+    selectionLineDraw: null,
+    dynamicGlyphDraw: null,
     pickMarkerDraw: null,
     gridDraw: null,
     gridScaleKey: null,
@@ -7393,7 +7441,12 @@ button.badge:hover:not(:disabled) {
         }
       }
     }
-    if (appState.activePick && appState.activePick.body && typeof appState.activePick.face === "number" && !appState.activePick.edge) {
+    if (
+      appState.activePick &&
+      (appState.activePick.kind === "face" || (!appState.activePick.kind && !appState.activePick.edge && !appState.activePick.vertex)) &&
+      appState.activePick.body &&
+      typeof appState.activePick.face === "number"
+    ) {
       const bname = appState.activePick.body;
       if (!facesByBody.has(bname)) facesByBody.set(bname, new Set());
       facesByBody.get(bname).add(appState.activePick.face);
@@ -7444,8 +7497,202 @@ button.badge:hover:not(:disabled) {
     glState.needsRedraw = true;
   }
 
+  function disposeQuadDrawList(gl, list) {
+    if (!gl || !Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) {
+      const qd = list[i];
+      if (qd.vao) gl.deleteVertexArray(qd.vao);
+      if (qd.posBuf) gl.deleteBuffer(qd.posBuf);
+      if (qd.normBuf) gl.deleteBuffer(qd.normBuf);
+    }
+  }
+
+  function disposeLineDraw(gl, ld) {
+    if (!gl || !ld) return;
+    if (ld.vao) gl.deleteVertexArray(ld.vao);
+    if (ld.posBuf) gl.deleteBuffer(ld.posBuf);
+    if (ld.colBuf) gl.deleteBuffer(ld.colBuf);
+  }
+
+  function createColoredLineDraw(gl, positions, colors) {
+    if (!gl || !positions.length) return null;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const colBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colors), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return {
+      vao: vao,
+      posBuf: posBuf,
+      colBuf: colBuf,
+      vertCount: Math.floor(positions.length / 3)
+    };
+  }
+
+  function createQuadMeshDraw(gl, quad12, normal3, colorRgb, opacity) {
+    if (!gl || !Array.isArray(quad12) || quad12.length !== 12) return null;
+    const q0 = quad12.slice(0, 3), q1 = quad12.slice(3, 6), q2 = quad12.slice(6, 9), q3 = quad12.slice(9, 12);
+    const triPos = new Float32Array([
+      q0[0], q0[1], q0[2], q1[0], q1[1], q1[2], q2[0], q2[1], q2[2],
+      q0[0], q0[1], q0[2], q2[0], q2[1], q2[2], q3[0], q3[1], q3[2]
+    ]);
+    let nx = 0, ny = 0, nz = 1;
+    if (Array.isArray(normal3) && normal3.length === 3) {
+      nx = normal3[0]; ny = normal3[1]; nz = normal3[2];
+    } else {
+      const ux = q1[0] - q0[0], uy = q1[1] - q0[1], uz = q1[2] - q0[2];
+      const vx = q3[0] - q0[0], vy = q3[1] - q0[1], vz = q3[2] - q0[2];
+      const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+      const clen = Math.hypot(cx, cy, cz) || 1;
+      nx = cx / clen; ny = cy / clen; nz = cz / clen;
+    }
+    const triNorm = new Float32Array([
+      nx, ny, nz, nx, ny, nz, nx, ny, nz,
+      nx, ny, nz, nx, ny, nz, nx, ny, nz
+    ]);
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, triPos, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const normBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, triNorm, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return {
+      vao: vao,
+      posBuf: posBuf,
+      normBuf: normBuf,
+      vertCount: 6,
+      color: colorRgb,
+      opacity: opacity
+    };
+  }
+
+  function pushPolylineSegments(pts, r, g, b, dashed, dashLen, outPos, outCol) {
+    if (!Array.isArray(pts) || pts.length < 6) return;
+    if (!dashed) {
+      for (let j = 0; j + 5 < pts.length; j += 3) {
+        outPos.push(pts[j], pts[j + 1], pts[j + 2], pts[j + 3], pts[j + 4], pts[j + 5]);
+        outCol.push(r, g, b, r, g, b);
+      }
+      return;
+    }
+    const step = Math.max(dashLen || 1.5, 0.25);
+    const onLen = step * 0.62;
+    let accum = 0;
+    for (let j = 0; j + 5 < pts.length; j += 3) {
+      const ax = pts[j], ay = pts[j + 1], az = pts[j + 2];
+      const bx = pts[j + 3], by = pts[j + 4], bz = pts[j + 5];
+      const segLen = Math.hypot(bx - ax, by - ay, bz - az);
+      if (segLen < 1e-6) continue;
+      let s = 0;
+      while (s < segLen - 1e-6) {
+        const phase = (accum + s) % step;
+        if (phase < onLen) {
+          const piece = Math.min(onLen - phase, segLen - s);
+          const t0 = s / segLen;
+          const t1 = (s + piece) / segLen;
+          outPos.push(
+            ax + (bx - ax) * t0, ay + (by - ay) * t0, az + (bz - az) * t0,
+            ax + (bx - ax) * t1, ay + (by - ay) * t1, az + (bz - az) * t1
+          );
+          outCol.push(r, g, b, r, g, b);
+          s += piece;
+        } else {
+          s += Math.min(step - phase, segLen - s);
+        }
+      }
+      accum += segLen;
+    }
+  }
+
+  function disposeSceneFeatureDraws() {
+    const gl = glState.gl;
+    if (gl) {
+      disposeLineDraw(gl, glState.sketchLinesDraw);
+      disposeQuadDrawList(gl, glState.constructionPlaneDraws);
+      disposeLineDraw(gl, glState.constructionLineDraw);
+      disposeQuadDrawList(gl, glState.originPlaneDraws);
+      disposeLineDraw(gl, glState.originLineDraw);
+      disposeQuadDrawList(gl, glState.selectionQuadDraw ? [glState.selectionQuadDraw] : []);
+      disposeLineDraw(gl, glState.selectionLineDraw);
+    }
+    glState.sketchLinesDraw = null;
+    glState.sketchPointItems = [];
+    glState.constructionPlaneDraws = [];
+    glState.constructionLineDraw = null;
+    glState.constructionPointItems = [];
+    glState.originPlaneDraws = [];
+    glState.originLineDraw = null;
+    glState.originPointItems = [];
+    glState.jointItems = [];
+    glState.selectionQuadDraw = null;
+    glState.selectionLineDraw = null;
+  }
+
+  function rebuildSelectionHighlightGeometry() {
+    const gl = glState.gl;
+    if (gl) {
+      disposeQuadDrawList(gl, glState.selectionQuadDraw ? [glState.selectionQuadDraw] : []);
+      disposeLineDraw(gl, glState.selectionLineDraw);
+    }
+    glState.selectionQuadDraw = null;
+    glState.selectionLineDraw = null;
+    if (!gl) return;
+
+    const hit = appState.activePick;
+    if (!hit) {
+      glState.needsRedraw = true;
+      return;
+    }
+
+    const linePos = [];
+    const lineCol = [];
+    if (Array.isArray(hit.highlight_quad) && hit.highlight_quad.length === 12) {
+      const q = hit.highlight_quad;
+      const isOrigin = hit.kind === "origin_item";
+      const qColor = isOrigin ? [0.32, 0.86, 1.0] : [1.0, 0.72, 0.22];
+      const bColor = isOrigin ? [0.46, 0.96, 1.0] : [1.0, 0.88, 0.30];
+      glState.selectionQuadDraw = createQuadMeshDraw(gl, q, hit.normal, qColor, 0.32);
+      const borderIdx = [[0, 3], [3, 6], [6, 9], [9, 0]];
+      for (let i = 0; i < 4; i++) {
+        const a = borderIdx[i][0], b = borderIdx[i][1];
+        linePos.push(q[a], q[a + 1], q[a + 2], q[b], q[b + 1], q[b + 2]);
+        lineCol.push(bColor[0], bColor[1], bColor[2], bColor[0], bColor[1], bColor[2]);
+      }
+      glState.selectionLineDraw = createColoredLineDraw(gl, linePos, lineCol);
+      if (glState.selectionLineDraw) {
+        glState.selectionLineDraw.bodyName = null;
+      }
+    } else if (Array.isArray(hit.highlight_points) && hit.highlight_points.length >= 6) {
+      const hlColor = hit.kind === "edge" ? [1.0, 0.88, 0.24] : [0.35, 0.96, 1.0];
+      pushPolylineSegments(hit.highlight_points, hlColor[0], hlColor[1], hlColor[2], false, 0, linePos, lineCol);
+      glState.selectionLineDraw = createColoredLineDraw(gl, linePos, lineCol);
+      if (glState.selectionLineDraw) {
+        glState.selectionLineDraw.bodyName = hit.kind === "edge" && hit.body ? hit.body : null;
+      }
+    }
+    glState.needsRedraw = true;
+  }
+
   function disposeBodyDraws() {
     disposeFaceOverlays();
+    disposeSceneFeatureDraws();
     const gl = glState.gl;
     if (!gl) return;
     for (let i = 0; i < glState.bodyDraws.length; i++) {
@@ -7587,7 +7834,120 @@ button.badge:hover:not(:disabled) {
       });
     }
 
+    // Upload visible Sketches, Construction Geometry, Origin Items, and Joints
+    let sceneDiag = 20.0;
+    if (scene && scene.bounds && Array.isArray(scene.bounds.min) && Array.isArray(scene.bounds.max)) {
+      sceneDiag = Math.max(
+        Math.hypot(
+          scene.bounds.max[0] - scene.bounds.min[0],
+          scene.bounds.max[1] - scene.bounds.min[1],
+          scene.bounds.max[2] - scene.bounds.min[2]
+        ),
+        10.0
+      );
+    }
+    const dashLen = Math.max(sceneDiag * 0.018, 0.8);
+
+    const skLinePos = [];
+    const skLineCol = [];
+    const skPointItems = [];
+    const sketches = Array.isArray(scene && scene.sketches) ? scene.sketches : [];
+    for (let si = 0; si < sketches.length; si++) {
+      const sk = sketches[si];
+      if (!sk || sk.visible === false) continue;
+      const curves = Array.isArray(sk.curves) ? sk.curves : [];
+      for (let ci = 0; ci < curves.length; ci++) {
+        const c = curves[ci];
+        if (!c || !Array.isArray(c.points) || c.points.length < 6) continue;
+        const rgb = normalizeColorRgb(c.color || [88, 162, 255]);
+        pushPolylineSegments(c.points, rgb[0], rgb[1], rgb[2], Boolean(c.construction), dashLen, skLinePos, skLineCol);
+      }
+      const pts = Array.isArray(sk.points) ? sk.points : [];
+      for (let pi = 0; pi < pts.length; pi++) {
+        const p = pts[pi];
+        if (p && Array.isArray(p.point) && p.point.length === 3) {
+          skPointItems.push({ point: p.point, color: [0.78, 0.88, 1.0] });
+        }
+      }
+    }
+    glState.sketchLinesDraw = createColoredLineDraw(gl, skLinePos, skLineCol);
+    glState.sketchPointItems = skPointItems;
+
+    const conLinePos = [];
+    const conLineCol = [];
+    const conPtItems = [];
+    const construction = Array.isArray(scene && scene.construction) ? scene.construction : [];
+    for (let i = 0; i < construction.length; i++) {
+      const c = construction[i];
+      if (!c || c.visible === false) continue;
+      if (c.kind === "plane" && Array.isArray(c.quad) && c.quad.length === 12) {
+        const qd = createQuadMeshDraw(gl, c.quad, c.normal, [0.95, 0.64, 0.22], 0.20);
+        if (qd) glState.constructionPlaneDraws.push(qd);
+        const q = c.quad;
+        const edges = [[0, 3], [3, 6], [6, 9], [9, 0]];
+        for (let ei = 0; ei < 4; ei++) {
+          const a = edges[ei][0], b = edges[ei][1];
+          conLinePos.push(q[a], q[a + 1], q[a + 2], q[b], q[b + 1], q[b + 2]);
+          conLineCol.push(0.96, 0.68, 0.24, 0.96, 0.68, 0.24);
+        }
+      } else if (c.kind === "axis" && Array.isArray(c.endpoints) && c.endpoints.length === 6) {
+        pushPolylineSegments(c.endpoints, 0.96, 0.70, 0.26, true, dashLen * 1.4, conLinePos, conLineCol);
+      } else if (c.kind === "point" && Array.isArray(c.origin) && c.origin.length === 3) {
+        conPtItems.push({ point: c.origin, color: [0.98, 0.74, 0.28] });
+      }
+    }
+    glState.constructionLineDraw = createColoredLineDraw(gl, conLinePos, conLineCol);
+    glState.constructionPointItems = conPtItems;
+
+    const hasOriginData = Array.isArray(scene && scene.origin_items);
+    if (glState.hasOriginSceneData !== hasOriginData) {
+      glState.hasOriginSceneData = hasOriginData;
+      glState.gridScaleKey = null;
+    }
+    const orgLinePos = [];
+    const orgLineCol = [];
+    const orgPtItems = [];
+    const originItems = hasOriginData ? scene.origin_items : [];
+    for (let i = 0; i < originItems.length; i++) {
+      const o = originItems[i];
+      if (!o || o.visible === false) continue;
+      if (o.kind === "plane" && Array.isArray(o.quad) && o.quad.length === 12) {
+        let pCol = [0.92, 0.66, 0.28];
+        if (o.label === "XY") pCol = [0.36, 0.64, 0.96];
+        else if (o.label === "XZ") pCol = [0.36, 0.80, 0.52];
+        else if (o.label === "YZ") pCol = [0.90, 0.42, 0.42];
+        const qd = createQuadMeshDraw(gl, o.quad, o.normal, pCol, 0.14);
+        if (qd) glState.originPlaneDraws.push(qd);
+        const q = o.quad;
+        const edges = [[0, 3], [3, 6], [6, 9], [9, 0]];
+        for (let ei = 0; ei < 4; ei++) {
+          const a = edges[ei][0], b = edges[ei][1];
+          orgLinePos.push(q[a], q[a + 1], q[a + 2], q[b], q[b + 1], q[b + 2]);
+          orgLineCol.push(pCol[0], pCol[1], pCol[2], pCol[0], pCol[1], pCol[2]);
+        }
+      } else if (o.kind === "axis" && Array.isArray(o.endpoints) && o.endpoints.length === 6) {
+        const aCol = o.color ? normalizeColorRgb(o.color) : [0.92, 0.66, 0.28];
+        pushPolylineSegments(o.endpoints, aCol[0], aCol[1], aCol[2], false, 0, orgLinePos, orgLineCol);
+      } else if (o.kind === "point" && Array.isArray(o.origin) && o.origin.length === 3) {
+        orgPtItems.push({ point: o.origin, color: [0.96, 0.82, 0.36] });
+      }
+    }
+    glState.originLineDraw = createColoredLineDraw(gl, orgLinePos, orgLineCol);
+    glState.originPointItems = orgPtItems;
+
+    const jointItems = [];
+    const joints = Array.isArray(scene && scene.joints) ? scene.joints : [];
+    for (let i = 0; i < joints.length; i++) {
+      const j = joints[i];
+      if (!j || j.visible === false) continue;
+      if (Array.isArray(j.origin) && j.origin.length === 3 && Array.isArray(j.axis) && j.axis.length === 3) {
+        jointItems.push({ origin: j.origin, axis: j.axis });
+      }
+    }
+    glState.jointItems = jointItems;
+
     rebuildSelectedFaceOverlays();
+    rebuildSelectionHighlightGeometry();
     el.hudStats.textContent = bodies.length + (bodies.length === 1 ? " body · " : " bodies · ") + totalTris.toLocaleString() + " tris";
     glState.needsRedraw = true;
   }
@@ -7636,11 +7996,17 @@ button.badge:hover:not(:disabled) {
     pushLine(-extent, 0, 0, 0, 0, 0, 0.25, 0.28, 0.34);
     pushLine(0, -extent, 0, 0, 0, 0, 0.25, 0.28, 0.34);
 
-    // Origin +X (red), +Y (green), +Z (blue) axes
-    const axisLen = extent * 0.55;
-    pushLine(0, 0, 0, axisLen, 0, 0, 0.88, 0.36, 0.36);
-    pushLine(0, 0, 0, 0, axisLen, 0, 0.34, 0.78, 0.48);
-    pushLine(0, 0, 0, 0, 0, axisLen * 0.65, 0.32, 0.62, 0.96);
+    if (glState.hasOriginSceneData) {
+      // Positive X and Y grid center lines in major grid color (origin_items draws visible R/G/B axes)
+      pushLine(0, 0, 0, extent, 0, 0, 0.25, 0.28, 0.34);
+      pushLine(0, 0, 0, 0, extent, 0, 0.25, 0.28, 0.34);
+    } else {
+      // Fallback Origin +X (red), +Y (green), +Z (blue) axes before scene.origin_items arrives
+      const axisLen = extent * 0.55;
+      pushLine(0, 0, 0, axisLen, 0, 0, 0.88, 0.36, 0.36);
+      pushLine(0, 0, 0, 0, axisLen, 0, 0.34, 0.78, 0.48);
+      pushLine(0, 0, 0, 0, 0, axisLen * 0.65, 0.32, 0.62, 0.96);
+    }
 
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -7894,7 +8260,33 @@ button.badge:hover:not(:disabled) {
       gl.drawArrays(gl.LINES, 0, body.edgeCount);
     }
 
-    // 4. Translucent & Ghosted bodies (0.35 opacity with depth-write off)
+    // 4. Visible Sketch Curves, Construction Axes/Borders, Origin Axes/Borders, Point & Joint Glyphs
+    gl.useProgram(glState.lineProg);
+    gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+    gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, IDENTITY_MAT4);
+    gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    if (glState.originLineDraw) {
+      gl.bindVertexArray(glState.originLineDraw.vao);
+      gl.drawArrays(gl.LINES, 0, glState.originLineDraw.vertCount);
+    }
+    if (glState.constructionLineDraw) {
+      gl.bindVertexArray(glState.constructionLineDraw.vao);
+      gl.drawArrays(gl.LINES, 0, glState.constructionLineDraw.vertCount);
+    }
+    if (glState.sketchLinesDraw) {
+      gl.bindVertexArray(glState.sketchLinesDraw.vao);
+      gl.drawArrays(gl.LINES, 0, glState.sketchLinesDraw.vertCount);
+    }
+    gl.bindVertexArray(null);
+    drawScenePointAndJointGlyphs(gl, view, proj, b);
+
+    // 5. Translucent Planes (Origin & Construction) + Translucent / Ghosted Bodies + Selection Quad Highlight
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
     gl.useProgram(glState.meshProg);
     gl.uniformMatrix4fv(glState.meshLocs.uView, false, view);
     gl.uniformMatrix4fv(glState.meshLocs.uProj, false, proj);
@@ -7929,67 +8321,218 @@ button.badge:hover:not(:disabled) {
         gl.drawElements(gl.TRIANGLES, ov.idxCount, gl.UNSIGNED_INT, 0);
       }
     }
-    gl.depthMask(true);
+    const planeQuadGroups = [glState.originPlaneDraws, glState.constructionPlaneDraws];
+    for (let gi = 0; gi < planeQuadGroups.length; gi++) {
+      const grp = planeQuadGroups[gi];
+      for (let i = 0; i < grp.length; i++) {
+        const qd = grp[i];
+        gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, IDENTITY_MAT4);
+        gl.uniform3fv(glState.meshLocs.uColor, qd.color);
+        gl.uniform3fv(glState.meshLocs.uTintColor, qd.color);
+        gl.uniform1f(glState.meshLocs.uTintAmount, 0.2);
+        gl.uniform1f(glState.meshLocs.uRimBoost, 0.0);
+        gl.uniform1f(glState.meshLocs.uOpacity, qd.opacity);
+        gl.uniform1i(glState.meshLocs.uHasNormals, 1);
+        gl.bindVertexArray(qd.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, qd.vertCount);
+      }
+    }
+    if (glState.selectionQuadDraw) {
+      const qd = glState.selectionQuadDraw;
+      gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, IDENTITY_MAT4);
+      gl.uniform3fv(glState.meshLocs.uColor, qd.color);
+      gl.uniform3fv(glState.meshLocs.uTintColor, qd.color);
+      gl.uniform1f(glState.meshLocs.uTintAmount, 0.45);
+      gl.uniform1f(glState.meshLocs.uRimBoost, 0.35);
+      gl.uniform1f(glState.meshLocs.uOpacity, qd.opacity);
+      gl.uniform1i(glState.meshLocs.uHasNormals, 1);
+      gl.bindVertexArray(qd.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, qd.vertCount);
+    }
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
 
-    // 5. Crisp 3D pick marker & face-normal indicator
-    if (appState.pickMarker && Array.isArray(appState.pickMarker.point) && appState.pickMarker.point.length === 3) {
-      drawPickMarker(gl, view, proj, b.eye, appState.pickMarker);
+    // 6. On-top 3D Selection Highlight Polylines / Borders & Crisp Pick Marker
+    gl.depthFunc(gl.ALWAYS);
+    if (glState.selectionLineDraw) {
+      const sld = glState.selectionLineDraw;
+      gl.useProgram(glState.lineProg);
+      gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+      gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+      gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, sld.bodyName ? getBodyTransform(sld.bodyName) : IDENTITY_MAT4);
+      gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
+      gl.bindVertexArray(sld.vao);
+      gl.drawArrays(gl.LINES, 0, sld.vertCount);
+      gl.bindVertexArray(null);
     }
+    if (appState.pickMarker && Array.isArray(appState.pickMarker.point) && appState.pickMarker.point.length === 3) {
+      drawPickMarker(gl, view, proj, b.eye, b.right, b.up, appState.pickMarker);
+    }
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
   }
 
-  function drawPickMarker(gl, view, proj, eye, marker) {
-    const pt = marker.point;
-    const rawN = Array.isArray(marker.normal) && marker.normal.length === 3 ? marker.normal : [0, 0, 1];
-    const nLen = Math.hypot(rawN[0], rawN[1], rawN[2]) || 1;
-    const n = [rawN[0] / nLen, rawN[1] / nLen, rawN[2] / nLen];
-    const ref = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-    let ux = n[1] * ref[2] - n[2] * ref[1];
-    let uy = n[2] * ref[0] - n[0] * ref[2];
-    let uz = n[0] * ref[1] - n[1] * ref[0];
-    const uLen = Math.hypot(ux, uy, uz) || 1;
-    ux /= uLen; uy /= uLen; uz /= uLen;
-    const vx = n[1] * uz - n[2] * uy;
-    const vy = n[2] * ux - n[0] * uz;
-    const vz = n[0] * uy - n[1] * ux;
+  function pushDiamondMarker(pos, col, pt, right, up, radius, color) {
+    const rx = right[0] * radius, ry = right[1] * radius, rz = right[2] * radius;
+    const ux = up[0] * radius, uy = up[1] * radius, uz = up[2] * radius;
+    const px = pt[0], py = pt[1], pz = pt[2];
+    pos.push(
+      px + rx, py + ry, pz + rz, px + ux, py + uy, pz + uz,
+      px + ux, py + uy, pz + uz, px - rx, py - ry, pz - rz,
+      px - rx, py - ry, pz - rz, px - ux, py - uy, pz - uz,
+      px - ux, py - uy, pz - uz, px + rx, py + ry, pz + rz
+    );
+    for (let k = 0; k < 8; k++) col.push(color[0], color[1], color[2]);
+  }
 
+  function drawScenePointAndJointGlyphs(gl, view, proj, basis) {
+    const skPts = glState.sketchPointItems || [];
+    const conPts = glState.constructionPointItems || [];
+    const orgPts = glState.originPointItems || [];
+    const jnts = glState.jointItems || [];
+    if (!skPts.length && !conPts.length && !orgPts.length && !jnts.length) return;
+
+    const pos = [];
+    const col = [];
+    const s = Math.max(camera.distance * 0.008, 0.14);
+
+    for (let i = 0; i < skPts.length; i++) {
+      pushDiamondMarker(pos, col, skPts[i].point, basis.right, basis.up, s * 0.75, skPts[i].color);
+    }
+    for (let i = 0; i < conPts.length; i++) {
+      const p = conPts[i].point;
+      pushDiamondMarker(pos, col, p, basis.right, basis.up, s, conPts[i].color);
+      pos.push(
+        p[0] - s, p[1], p[2], p[0] + s, p[1], p[2],
+        p[0], p[1] - s, p[2], p[0], p[1] + s, p[2],
+        p[0], p[1], p[2] - s, p[0], p[1], p[2] + s
+      );
+      for (let k = 0; k < 6; k++) col.push(conPts[i].color[0], conPts[i].color[1], conPts[i].color[2]);
+    }
+    for (let i = 0; i < orgPts.length; i++) {
+      pushDiamondMarker(pos, col, orgPts[i].point, basis.right, basis.up, s * 1.1, orgPts[i].color);
+    }
+    for (let i = 0; i < jnts.length; i++) {
+      const o = jnts[i].origin;
+      const a = jnts[i].axis;
+      const jc = [0.22, 0.92, 0.86];
+      pushDiamondMarker(pos, col, o, basis.right, basis.up, s * 1.4, jc);
+      const axLen = s * 3.8;
+      const tx = o[0] + a[0] * axLen, ty = o[1] + a[1] * axLen, tz = o[2] + a[2] * axLen;
+      pos.push(o[0], o[1], o[2], tx, ty, tz);
+      col.push(jc[0], jc[1], jc[2], jc[0], jc[1], jc[2]);
+      const side = Math.abs(a[0]) < 0.85 ? [1, 0, 0] : [0, 1, 0];
+      let px = a[1] * side[2] - a[2] * side[1], py = a[2] * side[0] - a[0] * side[2], pz = a[0] * side[1] - a[1] * side[0];
+      const plen = Math.hypot(px, py, pz) || 1;
+      px /= plen; py /= plen; pz /= plen;
+      const tipB = axLen * 0.72, hw = s * 0.55;
+      const bx = o[0] + a[0] * tipB, by = o[1] + a[1] * tipB, bz = o[2] + a[2] * tipB;
+      pos.push(
+        tx, ty, tz, bx + px * hw, by + py * hw, bz + pz * hw,
+        tx, ty, tz, bx - px * hw, by - py * hw, bz - pz * hw
+      );
+      for (let k = 0; k < 4; k++) col.push(jc[0], jc[1], jc[2]);
+    }
+
+    if (!pos.length) return;
+    if (!glState.dynamicGlyphDraw) {
+      const vao = gl.createVertexArray();
+      const posBuf = gl.createBuffer();
+      const colBuf = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+      glState.dynamicGlyphDraw = { vao: vao, posBuf: posBuf, colBuf: colBuf };
+    }
+    const gd = glState.dynamicGlyphDraw;
+    gl.bindBuffer(gl.ARRAY_BUFFER, gd.posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gd.colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(col), gl.DYNAMIC_DRAW);
+    gl.useProgram(glState.lineProg);
+    gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+    gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, IDENTITY_MAT4);
+    gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
+    gl.bindVertexArray(gd.vao);
+    gl.drawArrays(gl.LINES, 0, pos.length / 3);
+    gl.bindVertexArray(null);
+  }
+
+  function drawPickMarker(gl, view, proj, eye, camRight, camUp, marker) {
+    const pt = marker.point;
+    const isPointHit =
+      marker.kind === "vertex" ||
+      marker.kind === "sketch_point" ||
+      marker.kind === "construction_point" ||
+      marker.kind === "joint" ||
+      (marker.kind === "origin_item" && marker.itemKind === "point");
     const camDist = Math.hypot(pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]);
     const s = Math.max(camDist * 0.016, 0.15);
-    const lift = s * 0.04;
-    const cx = pt[0] + n[0] * lift;
-    const cy = pt[1] + n[1] * lift;
-    const cz = pt[2] + n[2] * lift;
 
-    const tipLen = s * 2.2;
-    const tx = pt[0] + n[0] * tipLen;
-    const ty = pt[1] + n[1] * tipLen;
-    const tz = pt[2] + n[2] * tipLen;
-    const headBase = s * 1.65;
-    const hbx = pt[0] + n[0] * headBase;
-    const hby = pt[1] + n[1] * headBase;
-    const hbz = pt[2] + n[2] * headBase;
-    const hw = s * 0.28;
-
-    const ringCol = marker.isEdge ? [1.0, 0.85, 0.25] : [0.35, 0.92, 1.0];
-    const normCol = [1.0, 0.82, 0.28];
-    const pos = [
-      // Diamond ring on surface
-      cx + ux * s, cy + uy * s, cz + uz * s, cx + vx * s, cy + vy * s, cz + vz * s,
-      cx + vx * s, cy + vy * s, cz + vz * s, cx - ux * s, cy - uy * s, cz - uz * s,
-      cx - ux * s, cy - uy * s, cz - uz * s, cx - vx * s, cy - vy * s, cz - vz * s,
-      cx - vx * s, cy - vy * s, cz - vz * s, cx + ux * s, cy + uy * s, cz + uz * s,
-      // Crosshair
-      cx - ux * s * 0.55, cy - uy * s * 0.55, cz - uz * s * 0.55, cx + ux * s * 0.55, cy + uy * s * 0.55, cz + uz * s * 0.55,
-      cx - vx * s * 0.55, cy - vy * s * 0.55, cz - vz * s * 0.55, cx + vx * s * 0.55, cy + vy * s * 0.55, cz + vz * s * 0.55,
-      // Normal indicator arrow
-      cx, cy, cz, tx, ty, tz,
-      tx, ty, tz, hbx + ux * hw, hby + uy * hw, hbz + uz * hw,
-      tx, ty, tz, hbx - ux * hw, hby - uy * hw, hbz - uz * hw
-    ];
+    const pos = [];
     const col = [];
-    for (let i = 0; i < 12; i++) col.push(ringCol[0], ringCol[1], ringCol[2]);
-    for (let i = 0; i < 6; i++) col.push(normCol[0], normCol[1], normCol[2]);
+    if (isPointHit) {
+      const bright = marker.kind === "vertex" ? [1.0, 0.90, 0.25] : [0.35, 0.98, 1.0];
+      pushDiamondMarker(pos, col, pt, camRight, camUp, s * 1.15, bright);
+      pushDiamondMarker(pos, col, pt, camRight, camUp, s * 0.65, [1.0, 1.0, 1.0]);
+      pos.push(
+        pt[0] - camRight[0] * s * 1.4, pt[1] - camRight[1] * s * 1.4, pt[2] - camRight[2] * s * 1.4,
+        pt[0] + camRight[0] * s * 1.4, pt[1] + camRight[1] * s * 1.4, pt[2] + camRight[2] * s * 1.4,
+        pt[0] - camUp[0] * s * 1.4, pt[1] - camUp[1] * s * 1.4, pt[2] - camUp[2] * s * 1.4,
+        pt[0] + camUp[0] * s * 1.4, pt[1] + camUp[1] * s * 1.4, pt[2] + camUp[2] * s * 1.4
+      );
+      for (let i = 0; i < 4; i++) col.push(bright[0], bright[1], bright[2]);
+    } else {
+      const rawN = Array.isArray(marker.normal) && marker.normal.length === 3 ? marker.normal : [0, 0, 1];
+      const nLen = Math.hypot(rawN[0], rawN[1], rawN[2]) || 1;
+      const n = [rawN[0] / nLen, rawN[1] / nLen, rawN[2] / nLen];
+      const ref = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+      let ux = n[1] * ref[2] - n[2] * ref[1];
+      let uy = n[2] * ref[0] - n[0] * ref[2];
+      let uz = n[0] * ref[1] - n[1] * ref[0];
+      const uLen = Math.hypot(ux, uy, uz) || 1;
+      ux /= uLen; uy /= uLen; uz /= uLen;
+      const vx = n[1] * uz - n[2] * uy;
+      const vy = n[2] * ux - n[0] * uz;
+      const vz = n[0] * uy - n[1] * ux;
+
+      const lift = s * 0.04;
+      const cx = pt[0] + n[0] * lift;
+      const cy = pt[1] + n[1] * lift;
+      const cz = pt[2] + n[2] * lift;
+
+      const tipLen = s * 2.2;
+      const tx = pt[0] + n[0] * tipLen;
+      const ty = pt[1] + n[1] * tipLen;
+      const tz = pt[2] + n[2] * tipLen;
+      const headBase = s * 1.65;
+      const hbx = pt[0] + n[0] * headBase;
+      const hby = pt[1] + n[1] * headBase;
+      const hbz = pt[2] + n[2] * headBase;
+      const hw = s * 0.28;
+
+      const ringCol = marker.isEdge ? [1.0, 0.85, 0.25] : [0.35, 0.92, 1.0];
+      const normCol = [1.0, 0.82, 0.28];
+      pos.push(
+        cx + ux * s, cy + uy * s, cz + uz * s, cx + vx * s, cy + vy * s, cz + vz * s,
+        cx + vx * s, cy + vy * s, cz + vz * s, cx - ux * s, cy - uy * s, cz - uz * s,
+        cx - ux * s, cy - uy * s, cz - uz * s, cx - vx * s, cy - vy * s, cz - vz * s,
+        cx - vx * s, cy - vy * s, cz - vz * s, cx + ux * s, cy + uy * s, cz + uz * s,
+        cx - ux * s * 0.55, cy - uy * s * 0.55, cz - uz * s * 0.55, cx + ux * s * 0.55, cy + uy * s * 0.55, cz + uz * s * 0.55,
+        cx - vx * s * 0.55, cy - vy * s * 0.55, cz - vz * s * 0.55, cx + vx * s * 0.55, cy + vy * s * 0.55, cz + vz * s * 0.55,
+        cx, cy, cz, tx, ty, tz,
+        tx, ty, tz, hbx + ux * hw, hby + uy * hw, hbz + uz * hw,
+        tx, ty, tz, hbx - ux * hw, hby - uy * hw, hbz - uz * hw
+      );
+      for (let i = 0; i < 12; i++) col.push(ringCol[0], ringCol[1], ringCol[2]);
+      for (let i = 0; i < 6; i++) col.push(normCol[0], normCol[1], normCol[2]);
+    }
 
     if (!glState.pickMarkerDraw) {
       const vao = gl.createVertexArray();
@@ -8425,6 +8968,7 @@ button.badge:hover:not(:disabled) {
       if (nid) appState.selectedNodeIds.add(nid);
     }
     rebuildSelectedFaceOverlays();
+    rebuildSelectionHighlightGeometry();
     syncBrowserHighlightClasses();
     renderTimelineBar();
     renderSelectionReadout();
@@ -8452,37 +8996,47 @@ button.badge:hover:not(:disabled) {
     for (let i = 0; i < selection.length; i++) {
       const item = selection[i];
       const bname = item && (item.body || item.name);
-      if (bname) {
+      if (bname && !(item.type === "vertex" && !item.body)) {
         appState.selectedBodies.add(bname);
         const nid = appState.bodyToNodeId.get(bname) || ("b:" + bname);
         if (nid) appState.selectedNodeIds.add(nid);
       }
     }
+    let revealId = null;
+    if (hit.node_id) {
+      appState.selectedNodeIds.add(hit.node_id);
+      revealId = hit.node_id;
+    }
     if (hit.body) {
       appState.selectedBodies.add(hit.body);
       const hitNodeId = appState.bodyToNodeId.get(hit.body) || ("b:" + hit.body);
-      if (hitNodeId) appState.selectedNodeIds.add(hitNodeId);
+      if (hitNodeId) {
+        appState.selectedNodeIds.add(hitNodeId);
+        if (!revealId) revealId = hitNodeId;
+      }
     }
 
     appState.activePick = hit;
     appState.pickMarker = Array.isArray(hit.point) && hit.point.length === 3
       ? {
+          kind: hit.kind || null,
+          itemKind: hit.item_kind || null,
           point: hit.point,
           normal: hit.normal,
           body: hit.body,
-          isEdge: Boolean(hit.edge)
+          isEdge: Boolean(hit.edge) || hit.kind === "edge" || hit.kind === "sketch_curve" || hit.kind === "construction_axis"
         }
       : null;
 
     if (hit.feature_id) {
       appState.selectedFeatureId = String(hit.feature_id);
     } else if (!additive) {
-      const bmeta = findBodyMeta(hit.body);
+      const bmeta = hit.body ? findBodyMeta(hit.body) : null;
       appState.selectedFeatureId = bmeta && bmeta.feature_id ? String(bmeta.feature_id) : null;
     }
 
     rebuildSelectedFaceOverlays();
-    const revealId = hit.body ? (appState.bodyToNodeId.get(hit.body) || ("b:" + hit.body)) : null;
+    rebuildSelectionHighlightGeometry();
     if (revealId) {
       revealNodeInBrowser(revealId);
     } else {
@@ -8500,13 +9054,6 @@ button.badge:hover:not(:disabled) {
     const ray = screenRayAt(clientX, clientY);
     const localHit = pickBodyAtClient(clientX, clientY);
 
-    if (!localHit && appState.renderMode === "webgl") {
-      if (!additive) {
-        clearSelection(true);
-      }
-      return;
-    }
-
     if (localHit) {
       const bodyName = localHit.bodyDraw.name;
       const nodeId = appState.bodyToNodeId.get(bodyName) || ("b:" + bodyName);
@@ -8521,12 +9068,14 @@ button.badge:hover:not(:disabled) {
       appState.selectedBodies.add(bodyName);
       if (nodeId) appState.selectedNodeIds.add(nodeId);
       appState.pickMarker = {
+        kind: "face",
         point: localHit.point,
         normal: [0, 0, 1],
         body: bodyName,
         isEdge: false
       };
       rebuildSelectedFaceOverlays();
+      rebuildSelectionHighlightGeometry();
       revealNodeInBrowser(nodeId);
       renderTimelineBar();
       if (appState.selectedFeatureId) {
@@ -8537,6 +9086,8 @@ button.badge:hover:not(:disabled) {
     }
 
     if (!ray) return;
+    const rect = getViewportPickRect();
+    const pixelRadiusMm = (7.0 * 2.0 * camera.distance * Math.tan(camera.fov * 0.5)) / Math.max(rect ? rect.height : 1, 1);
     const seq = ++appState.pickSeq;
     apiJson("/api/v1/pick", {
       method: "POST",
@@ -8544,6 +9095,8 @@ button.badge:hover:not(:disabled) {
       body: JSON.stringify({
         origin: ray.origin,
         dir: ray.dir,
+        pixel_radius_mm: pixelRadiusMm,
+        camera_distance: camera.distance,
         additive: Boolean(additive)
       })
     })
