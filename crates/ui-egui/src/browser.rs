@@ -1203,7 +1203,7 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
-    if let Some((_, id)) = k.rsplit_once("/s:") {
+    if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
     if let Some(name) = k.strip_prefix("origin:") {
@@ -2169,15 +2169,19 @@ fn component_rows_inner(
         return;
     }
     let d = depth + 1;
-    if id == 0 && !crate::render_workspace::active(app) && !searching {
-        doc_settings(app, rows, d);
-        named_view_rows(app, rows, d, acts);
-        origin_rows(app, rows, d, acts);
-        canvas_rows(app, rows, d, acts);
-        point_clouds::rows(app, rows, d, acts);
-        analysis_rows(app, rows, d, acts);
-    }
     let render = crate::render_workspace::active(app);
+    if id == 0 && !render {
+        if !searching {
+            doc_settings(app, rows, d);
+            named_view_rows(app, rows, d, acts);
+            origin_rows(app, rows, d, acts);
+        }
+        canvas_rows(app, rows, d, acts);
+        if !searching {
+            point_clouds::rows(app, rows, d, acts);
+            analysis_rows(app, rows, d, acts);
+        }
+    }
     for (slot, folder) in root.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
         if render && folder != "bodies" {
             continue;
@@ -2351,9 +2355,16 @@ fn occurrence_rows_inner(
         toggle(app, key, true);
     }
     if r.eye {
-        let paths = selected_occurrence_paths(app, path);
-        let show = selected_eye_visible(rows.ui().ctx(), paths.iter().all(|p| app.session.occurrence_hidden(p)));
-        let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
+        // Ctrl/Command-click isolates just this occurrence; a plain click retains
+        // the newer multi-selection visibility behaviour.
+        let isolate = rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if isolate {
+            let _ = app.run("browser.visibility", json!({"visible": true, "paths": [path], "isolate": true}));
+        } else {
+            let paths = selected_occurrence_paths(app, path);
+            let show = selected_eye_visible(rows.ui().ctx(), paths.iter().all(|p| app.session.occurrence_hidden(p)));
+            let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
+        }
     }
     let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components());
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
@@ -2481,6 +2492,20 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
         } else {
             app.prefs_window.shell.open = true;
         }
+    }
+    // "Certify geometry": a click turns it over; the row says whether it is on.
+    let certify = app.session.doc.certify_geometry;
+    let label = if certify { tr!("browser.certify_geometry_on") } else { tr!("browser.certify_geometry_off") };
+    let tip = tr!("browser.certify_geometry_tip");
+    if node_row(
+        rows,
+        Spec { key: "certify_geometry", ..Default::default() },
+        Row { depth: depth + 1, icon: "settings", label, tip: Some(tip), ..Default::default() },
+    )
+    .clicked
+        && let Err(e) = app.run("document.certify_geometry", json!({ "on": !certify }))
+    {
+        app.set_status(e, true);
     }
     let params = format!("Parameters ({})", app.session.doc.params.len());
     if node_row(rows, Spec { key: "params", ..Default::default() }, Row { depth: depth + 1, icon: "params", label: &params, ..Default::default() })
@@ -2859,7 +2884,11 @@ pub const CANVASES: &str = "c0/canvases";
 
 /// The Canvases folder (reference images) with an eye per canvas.
 fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let mut canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let searching = app.tree.search.on();
+    if let Some(hits) = app.tree.search.hits() {
+        canvases.retain(|c| hits.canvas(c.0));
+    }
     if canvases.is_empty() {
         return;
     }
@@ -2871,7 +2900,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(shown), icon: "folder", label: "Canvases", dim: !shown, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(shown), icon: "folder", label: "Canvases", dim: !shown || searching, ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
@@ -2886,6 +2915,10 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let selected = app.tree.picked_canvases.contains(&id);
         let badges: &[&str] = if locked { &["lock"] } else { &[] };
         let canvas_key = format!("canvas:{id}");
+        let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
+        let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
+        let lost = canvas.and_then(|c| crate::browser_canvas::lost_frame(&app.session.doc, c));
+        let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
             Spec { key: &canvas_key, ..Default::default() },
@@ -2898,7 +2931,10 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
                 rename: true,
                 selected,
                 dim: !visible || !shown,
+                emphasis,
                 badges,
+                status: lost.as_ref().map(|_| Status::Warning),
+                status_tip: lost.as_ref(),
                 ..Default::default()
             },
         );
@@ -2952,7 +2988,9 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let locked = canvas.is_some_and(|c| c.locked);
     let why = locked.then(|| tr!("browser.canvas_locked").to_string());
     // An anchored canvas is placed by its sketch's points: change the sketch instead.
-    let follows = canvas.is_some_and(|c| c.anchor.is_some()).then(|| tr!("browser.canvas_anchored").to_string());
+    let follows = canvas
+        .filter(|c| c.anchor.is_some())
+        .map(|c| crate::browser_canvas::lost_frame(&app.session.doc, c).unwrap_or_else(|| tr!("browser.canvas_anchored").to_string()));
     let placed = why.clone().or(follows);
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
@@ -3343,7 +3381,7 @@ fn arrange(doc: &solidcraft_engine::doc::Document, comp: u64, folder: &str, pref
             }
         }
         let count = rows.iter().map(Row::count).sum();
-        Some(cache::Group { id, key: format!("{prefix}/g{id}"), label: format!("{} ({count})", g.name), count, rows })
+        Some(cache::Group { id, key: format!("{prefix}/g{id}"), label: g.name.clone(), count, rows })
     }
     let order = doc.ordered_entries(comp, folder, None);
     // Groups first, so an item in a group is never also listed loose.
@@ -3585,12 +3623,14 @@ fn folder_level(
         let gopen = is_open(app, gkey, start_open);
         let gshown = !app.session.folder_hidden(gkey);
         let group_faded = faded || !gshown;
-        let label = if render {
-            app.session.doc.browser_groups.iter().find(|g| g.id == id).map_or(group.label.as_str(), |g| g.name.as_str())
+        let label = group.label.as_str();
+        // Keep the group's exact name in the label and show its item count in the muted
+        // trailing count column, so a two-item group does not look like a duplicate "(2)" rename (#25301).
+        let count = if render {
+            if !gopen { tr!("render.tree_more", count = &group.count.to_string()) } else { String::new() }
         } else {
-            &group.label
+            group.count.to_string()
         };
-        let count = if render && !gopen { tr!("render.tree_more", count = &group.count.to_string()) } else { String::new() };
         // The top of the row puts the drop before the group; the rest puts it inside.
         let level_of = app.session.doc.group_level(id);
         let fits = |d: &ItemDrag, parent_level: usize| {
@@ -3626,6 +3666,10 @@ fn folder_level(
                 ..Default::default()
             },
         );
+        // Stable handle for automation when a group and one of its items share a name.
+        if let Some(rect) = r.rect {
+            crate::scenario::publish_handle(&format!("row:group:{id}"), rect.center());
+        }
         // Dragging a group row moves the group; a press on its arrow or eye is not a drag.
         if r.drag_started {
             rows.drag_with(vec![node_id(gkey)], Some(Payload::new(ItemDrag { comp, folder: fstatic, keys: Vec::new(), groups: vec![id] })));
@@ -3892,7 +3936,14 @@ fn entry_row(
         app.tree.reveal_construction = None;
     }
     if r.eye {
-        set_visible(app, folder, &[e], !visible);
+        // Ctrl-click (Command on macOS) isolates this body. The engine's isolate
+        // command keeps this body and hides other bodies in one undo step (#17864).
+        let isolate = folder == "bodies" && rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if isolate && !e.bodies.is_empty() {
+            let _ = app.run("browser.visibility", json!({"items": e.bodies, "visible": true, "isolate": true}));
+        } else {
+            set_visible(app, folder, &[e], !visible);
+        }
     }
     if r.double
         && folder == "sketches"
@@ -4183,14 +4234,18 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
                 crate::prefs::dimension_colour(&app.preferences, c.driven)
             };
             let galley = painter.layout_no_wrap(
-                crate::dim_view::frame_label(
-                    &frame,
-                    &c.kind,
-                    expr,
-                    c.driven,
+                crate::dim_view::canvas_label(
+                    crate::dim_view::frame_label(
+                        &frame,
+                        &c.kind,
+                        expr,
+                        c.driven,
+                        &app.session.doc.units,
+                        app.preferences.length_decimals,
+                        app.preferences.angle_decimals,
+                    ),
                     &app.session.doc.units,
-                    app.preferences.length_decimals,
-                    app.preferences.angle_decimals,
+                    app.ui.dimension_hide_design_unit,
                 ),
                 FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
                 col,

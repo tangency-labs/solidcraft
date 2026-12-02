@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -132,6 +133,28 @@ fn the_same_constraint_twice_adds_nothing() {
     };
     assert_eq!(sk.add_constraint(ConstraintKind::Parallel { a: ib, b: ia }, None).unwrap(), k.id);
     assert_eq!(sk.constraints.len(), n);
+}
+
+/// Tangent between the same line and circle, picked three times, leaves one Tangent constraint
+/// (#1174: each pick added another). The second and third picks create nothing and hand back
+/// the first as redundant, and the degrees of freedom stay where the first tangent left them.
+#[test]
+fn the_same_tangent_three_times_keeps_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 10], [20, 12]]}));
+    let first = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+    assert_eq!(ids(&first["created"]["constraints"]).len(), 1, "{first}");
+    let dof = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof;
+    for _ in 0..2 {
+        let again = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+        assert_eq!(again["redundant"], true, "{again}");
+        assert_eq!(again["constraint"], first["constraint"], "the one already there: {again}");
+        assert!(ids(&again["created"]["constraints"]).is_empty(), "{again}");
+        assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof, dof);
+    }
+    let tangents = sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).count();
+    assert_eq!(tangents, 1);
 }
 
 /// `measured` is the dimension on the solved sketch: a trough drawn 99.84 long and dimensioned
@@ -2741,6 +2764,34 @@ fn point_merge_protects_expression_referenced_points_and_remaps_draw_point_reply
     let r = run(&mut s, "sketch.constraint.coincident", json!({"a": "D", "b": "B"}));
     assert!(r.get("constraint").is_some(), "expression-referenced point stays protected: {r}");
     assert!(sketch(&s).resolve_point("B").is_some(), "point B still exists for C's expression");
+}
+
+/// A point given an `id` that lands on an existing point keeps its id: it is made coincident
+/// with that point, not merged into it, so later commands can name it (#24863).
+#[test]
+fn a_point_with_an_id_landing_on_a_point_keeps_its_id() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.point", json!({"point": [1, 2], "id": "first"}));
+    let r = run(&mut s, "sketch.point", json!({"point": [1, 2], "id": "second"}));
+    assert_eq!(r["point"], "second", "{r}");
+    let k = r["constraints"].as_array().unwrap();
+    assert_eq!(k.len(), 1, "one coincident with `first`: {r}");
+    let sk = sketch(&s);
+    let (a, b) = (sk.resolve_point("first").unwrap(), sk.resolve_point("second").unwrap());
+    assert_ne!(a, b, "two points");
+    let c = sk.constraints.iter().find(|c| c.id == k[0].as_str().unwrap()).unwrap();
+    assert!(matches!(c.kind, ConstraintKind::Coincident { p, q } if [p, q] == [a, b] || [p, q] == [b, a]), "{:?}", c.kind);
+
+    // The issue's script runs through: `second` can be dimensioned, and stays on `first`.
+    // `third` starts 8 mm away, so only the solved dimension brings it to 4.
+    run(&mut s, "sketch.point", json!({"point": [9, 2], "id": "third"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["second", "third"], "value": "4", "type": "distance"}));
+    assert_eq!(d["sketch"]["solved"], true, "{d}");
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Distance { .. })), "the dimension is kept: {d}");
+    let at = |id: &str| sk.points[sk.resolve_point(id).unwrap()].pos;
+    assert!((at("second").dist(at("third")) - 4.0).abs() < 1e-9, "{:?} {:?}", at("second"), at("third"));
+    assert!(at("first").dist(at("second")) < 1e-9);
 }
 
 #[test]

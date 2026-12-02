@@ -56,8 +56,13 @@ pub(crate) fn on_split_line(pts: &[Vec3], keep: &[Vec<Vec3>]) -> bool {
 /// (the middle one at the middle of its interval).
 pub(crate) fn edge_points(b: &Brep, e: u32) -> Vec<Vec3> {
     let Some(edge) = b.edges.get(e as usize) else { return Vec::new() };
-    let Ok(c) = CurveEval::new(edge.parameters()) else { return Vec::new() };
-    let [t0, t1] = edge.interval;
+    curve_points(edge.parameters(), edge.interval)
+}
+
+/// [`edge_points`] of an edge on `curve` over `interval`.
+pub(crate) fn curve_points(curve: &solidcore_record::brep::Curve, interval: [f64; 2]) -> Vec<Vec3> {
+    let Ok(c) = CurveEval::new(curve) else { return Vec::new() };
+    let [t0, t1] = interval;
     (0..=4).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 4.0)).collect()
 }
 
@@ -97,7 +102,8 @@ pub(crate) fn smlib_edges_for_record(keep_record: &[usize], record_edge_count: u
 /// merged into it), over `[body]`.
 pub(crate) fn heal(body: &Body, keep: &[Vec<Vec3>]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "heal");
-    let record = crate::native::brep_record(body)?;
+    // SMLib's heal, on solidcore's own form of the body.
+    let record = crate::native::shared_brep_record(body)?;
     // Each edge along a split line, by its record edge index.
     let mut kept_edges: Vec<usize> = Vec::new();
     if !keep.is_empty() {

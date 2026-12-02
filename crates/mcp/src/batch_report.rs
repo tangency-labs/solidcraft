@@ -522,8 +522,8 @@ fn bodies_section(old: &[Body], new: &[Body]) -> (Value, bool) {
     (section, any)
 }
 
-/// The `features` section: those in error now that were not before, and those that no longer are.
-fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) -> (Value, bool) {
+/// The features in error in `new` that were not in `old`, or were not there, each with its reason.
+fn newly_in_error(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) -> Vec<Value> {
     let mut broken = Vec::new();
     for (id, f) in new {
         let Some(error) = &f.error else { continue };
@@ -533,6 +533,34 @@ fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) 
         }
         broken.push(json!({"id": id, "name": f.name, "type": f.kind, "error": error, "new_feature": was.is_none()}));
     }
+    broken
+}
+
+/// Every feature's error, read before and after a batch so that a batch whose steps all went
+/// through still tells a feature it left failing (#24349). One `document.inspect` with the timeline
+/// in summary and no body (nothing measured). `None` when the design could not be read: no
+/// feature is then reported.
+pub(crate) struct Failures(Option<BTreeMap<u64, Feature>>);
+
+impl Failures {
+    pub(crate) fn read(b: &mut dyn Backend) -> Failures {
+        let listed = b.call("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": false}));
+        Failures(listed.ok().filter(|d| d["timeline"].is_array()).map(|d| features_of(&d)))
+    }
+
+    /// The features that fail in `after` and did not fail here, or were not here (`new_feature`):
+    /// `[{id, name, type, error, new_feature}]`.
+    pub(crate) fn newly_failing(&self, after: &Failures) -> Vec<Value> {
+        match (&self.0, &after.0) {
+            (Some(old), Some(new)) => newly_in_error(old, new),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The `features` section: those in error now that were not before, and those that no longer are.
+fn features_section(old: &BTreeMap<u64, Feature>, new: &BTreeMap<u64, Feature>) -> (Value, bool) {
+    let broken = newly_in_error(old, new);
     let fixed: Vec<Value> = old
         .iter()
         .filter(|(id, f)| f.error.is_some() && new.get(*id).is_some_and(|n| n.error.is_none()))

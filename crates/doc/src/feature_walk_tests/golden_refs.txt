@@ -38,6 +38,8 @@ fillet_spline
   remap_bodies: body
 chamfer
   remap_bodies: body
+vertex_chamfer
+  remap_bodies: body
 box
 cylinder
 cylinder_references
@@ -78,8 +80,8 @@ hole_hardware
 thread
 shaft_spline
 loft
-  sketches: [4, 5, 6]
-  remap_refs: rails[0].sketch, sections[0].sketch, sections[1].sketch
+  sketches: [4, 5, 6, 7]
+  remap_refs: centerline.sketch, rails[0].sketch, sections[0].sketch, sections[1].sketch
   remap_bodies: targets[0]
 sweep
   sketches: [1, 2]

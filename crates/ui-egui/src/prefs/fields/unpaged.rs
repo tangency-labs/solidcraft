@@ -45,9 +45,18 @@ macro_rules! unpaged_preferences {
             /// The grid turns to the upright origin plane facing a side view (#1470). Off by default: the
             /// grid stays on the ground plane (XY) whatever the view.
             grid_follows_view: bool = false => check_id("ui.grid_follows_view");
+            /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
+            /// references, for the next new Hole. Set by the app; no page reset discards it.
+            hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
+            /// A new Hole opens with the settings of the last new hole applied (`hole_last`): its type,
+            /// sizes, extent and thread or clearance, never its picks. A mode of the Hole tool, set in
+            /// the Options of a new Hole's dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
+            /// defaults (or the session's, with `remember_dialog_values`).
+            hole_remember: bool = false;
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
@@ -136,6 +145,11 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// The user has set touchscreen navigation themselves (in Preferences, or another way
+            /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
+            /// so fingers move the view on a device with a pen; once they have, their choice stays.
+            /// Settings loaded from another tab or an older build are not a change made here.
+            touchscreen_navigation_set_by_user: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as

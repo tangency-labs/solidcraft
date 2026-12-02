@@ -12,7 +12,7 @@
 use solidcraft_viewport::vec::Vec3Ops;
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
@@ -33,6 +33,8 @@ pub use motions::{MAX_MOTIONS, MOTIONS_PER_ROW, MotionRows, Motions, UNMOVED, UN
 #[cfg(not(target_arch = "wasm32"))]
 mod msaa_check;
 mod oit;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
@@ -3456,6 +3458,10 @@ pub struct Renderer {
     tri_cut_instanced: Option<Cut>,
     /// `tri_instanced` and `tri_cut_instanced` for flat triangles.
     tri_instanced_flat: wgpu::RenderPipeline,
+    /// `tri`, `tri_planned`, `tri_instanced` and `tri_instanced_flat` while no section is shown,
+    /// with nothing to cut away (`fs_solid_whole`: no `discard`, so the GPU may skip what nearer
+    /// faces hide).
+    tri_whole: [wgpu::RenderPipeline; 4],
     /// `glass_far`, `glass_near` and `trans` for instanced meshes, smooth and flat.
     glass_far_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
     glass_near_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
@@ -4505,6 +4511,14 @@ impl Renderer {
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
         let flat = || (solid("sc_tris_instanced_flat", "fs_solid", None, opaque(), TriSource::InstancedFlat), marks(TriSource::InstancedFlat));
         let flat_cap = || cap(TriSource::InstancedFlat);
+        let wholes = || {
+            [
+                solid("sc_tris_whole", "fs_solid_whole", None, opaque(), TriSource::Built),
+                solid("sc_tris_planned_whole", "fs_solid_whole", None, opaque(), TriSource::Planned),
+                solid("sc_tris_instanced_whole", "fs_solid_whole", None, opaque(), TriSource::Instanced),
+                solid("sc_tris_instanced_flat_whole", "fs_solid_whole", None, opaque(), TriSource::InstancedFlat),
+            ]
+        };
         let hover = || {
             (
                 solid("sc_tris_hl_hover", "fs_hl_hover", None, highlight_depth(t.depth), TriSource::Planned),
@@ -4613,6 +4627,7 @@ impl Renderer {
             let caps = jobs.spawn(caps);
             let flat = jobs.spawn(flat);
             let flat_cap = jobs.spawn(flat_cap);
+            let wholes = jobs.spawn(wholes);
             let hover = jobs.spawn(hover);
             let selected = jobs.spawn(selected);
             let see_through_tris = jobs.spawn(see_through_tris);
@@ -4755,6 +4770,7 @@ impl Renderer {
                 tri_cut_instanced: cut(instanced_marks, instanced_cap),
                 tri_instanced_flat,
                 tri_cut_instanced_flat: cut(flat_marks, flat_cap.join()),
+                tri_whole: wholes.join(),
                 glass_far_instanced: (glass_far_smooth, glass_far_flat),
                 glass_near_instanced: (glass_near_smooth, glass_near_flat),
                 trans_instanced: (trans_smooth, trans_flat),
@@ -5289,6 +5305,13 @@ impl Renderer {
     /// instead, so pointer moves and UI animations over a still view cost no scene work.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
         self.activate(0);
+        self.prepare_timed(device, queue, encoder, frame, false);
+    }
+
+    /// [`Renderer::prepare`] into an explicit retained view `slot` so capture sequences keep their
+    /// uploaded geometry separate from view `0` and from each other.
+    pub(crate) fn prepare_slot(&mut self, slot: u64, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
+        self.activate(slot);
         self.prepare_timed(device, queue, encoder, frame, false);
     }
 
@@ -5887,22 +5910,30 @@ impl Renderer {
                 all(pass, |c| &c.rest, false);
             }
             _ => {
+                // With no section shown nothing is cut away: the pipelines that can't discard.
+                // (A section drawn without a stencil keeps the ones that cut.)
+                let [tri, tri_planned, tri_instanced, tri_instanced_flat] = if sectioned {
+                    [&res.tri, &res.tri_planned, &res.tri_instanced, &res.tri_instanced_flat]
+                } else {
+                    let [a, b, c, d] = &res.tri_whole;
+                    [a, b, c, d]
+                };
                 pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-                tris(pass, &res.tri, &m.tris);
-                tris(pass, &res.tri, &m.open_tris);
-                block_class(pass, &res.tri, TriClass::Opaque);
-                planned(pass, &res.tri_planned, m, false);
-                instanced(pass, &res.tri_instanced, &res.tri_instanced_flat, m, false);
+                tris(pass, tri, &m.tris);
+                tris(pass, tri, &m.open_tris);
+                block_class(pass, tri, TriClass::Opaque);
+                planned(pass, tri_planned, m, false);
+                instanced(pass, tri_instanced, tri_instanced_flat, m, false);
                 in_moving(pass, &|pass, mv| {
-                    tris(pass, &res.tri, &mv.tris);
-                    tris(pass, &res.tri, &mv.open_tris);
-                    blocks_of(pass, &res.tri, TriClass::Opaque, mv);
-                    planned(pass, &res.tri_planned, mv, false);
-                    instanced(pass, &res.tri_instanced, &res.tri_instanced_flat, mv, false);
+                    tris(pass, tri, &mv.tris);
+                    tris(pass, tri, &mv.open_tris);
+                    blocks_of(pass, tri, TriClass::Opaque, mv);
+                    planned(pass, tri_planned, mv, false);
+                    instanced(pass, tri_instanced, tri_instanced_flat, mv, false);
                 });
                 pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
-                tris(pass, &res.tri, &pv.tris);
-                tris(pass, &res.tri, &pv.open_tris);
+                tris(pass, tri, &pv.tris);
+                tris(pass, tri, &pv.open_tris);
             }
         }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -7175,7 +7206,7 @@ mod tests {
     #[test]
     fn shared_tris_share_each_vertex_once() {
         use super::{SHARED_SIZE, SharedTris};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcore_tess::Mesh;
         let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         // Two triangles of a square, each corner its own vertex (as an STL is read).
@@ -9155,7 +9186,7 @@ mod glass_tests {
     #[test]
     fn a_frame_drawn_straight_into_the_window_binds_no_depth_pyramid() {
         use super::*;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::Arc;
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         if !gpu_cull::supported(&device) || hiz::Kernel::new(&device, 1).is_none() {
