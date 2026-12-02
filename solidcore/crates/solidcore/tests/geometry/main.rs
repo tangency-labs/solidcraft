@@ -305,8 +305,9 @@ fn endpoint_incidence_matches_pairwise_distance_queries() {
                 let expected: Vec<_> = edges
                     .iter()
                     .filter(|(_, ends)| {
-                        ends.iter()
-                            .any(|p| (p.x - point.x).hypot(p.y - point.y) <= 1.)
+                        ends.iter().any(|p| {
+                            solidcore::math::det::hypot(p.x - point.x, p.y - point.y) <= 1.
+                        })
                     })
                     .map(|(id, _)| *id)
                     .collect();
