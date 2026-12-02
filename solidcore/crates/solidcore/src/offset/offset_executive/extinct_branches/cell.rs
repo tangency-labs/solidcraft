@@ -224,6 +224,26 @@ pub(super) struct Cell {
     points: Vec<Point>,
 }
 
+impl Cell {
+    /// The convex hull of a branch's own vertices, as the body stores them: a branch that is
+    /// not convex lies inside it, so a crossing [`Cell::separates`] certifies on it holds on
+    /// the branch too. `None` when a coordinate is not finite.
+    pub(super) fn hull_of(points: &[Point3]) -> Option<Self> {
+        let mut out = Vec::new();
+        for p in points {
+            out.push(Point {
+                numerator: [
+                    checked(vec![p.x])?,
+                    checked(vec![p.y])?,
+                    checked(vec![p.z])?,
+                ],
+                denominator: vec![1.0],
+            });
+        }
+        Some(Self { points: out })
+    }
+}
+
 /// An offset sheet's plane as it is defined: through `origin`, spanned by its axes
 /// `x` and `y`. Its exact normal is `x × y` in expansion arithmetic (not the rounded
 /// unit normal), so the halfspace below is the plane's own, whatever its tilt.

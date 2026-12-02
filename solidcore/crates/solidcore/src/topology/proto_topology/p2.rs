@@ -188,7 +188,7 @@ use super::p1::proto::{
 };
 use super::p1::{
     EdgeDefId, EdgeDefinition, ProtoEdgeId, ProtoGeometry, ProtoTopology, ProtoTopologyManager,
-    ProtoVertex, ProtoVertexId, VertexDefId, VertexDefinition,
+    ProtoVertex, ProtoVertexId, SeamStraddle, VertexDefId, VertexDefinition,
 };
 
 const OP: &str = "topology::proto_topology::p2";
@@ -713,6 +713,16 @@ fn speck_on_vertex(
 fn curve_of<O: Copy>(brep: &impl ProtoBrep<O>, o: Option<O>) -> Result<&Curve> {
     o.and_then(|o| brep.curve(o))
         .ok_or(dangling("curve handle is null or unknown"))
+}
+
+/// Not upstream: whether two parameter points of one face lie more than half the face's
+/// parameter span apart in u or in v. Two points of one proto vertex (one point) so far
+/// apart in the parameters of the face they are on are near each other only across the
+/// face's seam, where the parameters jump a whole period. A NaN is not across.
+#[must_use]
+pub fn params_across_seam(a: Point2, b: Point2, domain: &Extent2d) -> bool {
+    (a.x - b.x).abs() * 2.0 > domain.u_max() - domain.u_min()
+        || (a.y - b.y).abs() * 2.0 > domain.v_max() - domain.v_min()
 }
 
 /// Not upstream: whether every point a definition takes from the topology object `o` is a
@@ -2359,6 +2369,53 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         })
     }
 
+    /// Not upstream: notes ([`ProtoTopologyManager::note_seam_straddle`]) the point of
+    /// `pc1`, `pc2`, which the proto vertex `pv` takes in as its definition `vd` on the
+    /// same objects, when on one B-rep both are on one face and their parameters lie
+    /// across the face's seam from each other ([`params_across_seam`]): `vd` then stands
+    /// for two points on either side of the seam, so for a point on it.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted definition; those of
+    /// [`find_position_from_pcs`].
+    fn note_if_across_seam(
+        &mut self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        vd: VertexDefId,
+        pc1: &mut PointClassification<O>,
+        pc2: &mut PointClassification<O>,
+    ) -> Result<()> {
+        for side in [1, 2] {
+            let new = if side == 1 { &*pc1 } else { &*pc2 };
+            let old = self.vd_ref(vd)?.brep_point_classif(side);
+            let on_one_face = new.point_class() == PointClassType::Face
+                && old.point_class() == PointClassType::Face
+                && new.object() == old.object()
+                && new.are_parameters_set()
+                && old.are_parameters_set();
+            let Some(face) = new.object().filter(|_| on_one_face) else {
+                continue;
+            };
+            let Some(domain) = brep.face_uv_domain(face) else {
+                continue;
+            };
+            if params_across_seam(new.uv_param(), old.uv_param(), &domain) {
+                let point = find_position_from_pcs(k, brep, pc1, pc2)?.position;
+                self.note_seam_straddle(SeamStraddle {
+                    pv,
+                    vd,
+                    side,
+                    point,
+                });
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Finds or creates a vertex definition of the classifications `pc1`, `pc2` at
     /// the proto vertex `pv` (`AddVertexDefinition(rPC1, rPC2, ..)`): an existing
     /// definition on the same two topology objects, or a new one
@@ -2385,6 +2442,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // no work - VertexDefintion with input Tgt SrcTopos already exists
         if let Some(vd) = self.find_matching_vertex_definition(pv, Some(topo1), Some(topo2))? {
+            // Not upstream: the point may be the existing definition's across a seam
+            self.note_if_across_seam(k, brep, pv, vd, pc1, pc2)?;
             return Ok((vd, false));
         }
 

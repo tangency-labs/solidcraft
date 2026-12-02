@@ -337,22 +337,12 @@ fn shells(
 /// The exact solid-angle integral of each planar source triangle, divided by a full sphere.
 /// Only shell nesting reads it; the reconstructed faces remain the source's own facets.
 fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
-    let mut angle = 0.;
+    let mut corners = Vec::new();
     for &i in triangles {
         let [a, b, c] = triangle(mesh, i)?;
-        let (a, b, c) = (
-            point(mesh, a)? - q,
-            point(mesh, b)? - q,
-            point(mesh, c)? - q,
-        );
-        let (la, lb, lc) = (a.length(), b.length(), c.length());
-        angle += 2.
-            * det::atan2(
-                a.dot(b.cross(c)),
-                la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb,
-            );
+        corners.push([point(mesh, a)?, point(mesh, b)?, point(mesh, c)?]);
     }
-    Ok(angle / (4. * std::f64::consts::PI))
+    Ok(crate::mesh_reduce::volume::winding_number(corners, q))
 }
 
 /// Follow the strand reached by rotating through this group's incident source triangles.

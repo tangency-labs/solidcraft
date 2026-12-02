@@ -9,7 +9,8 @@
 //!
 //! 1. online, build v1: the page loads, the service worker takes over and keeps every file; the
 //!    app's wasm, which the browser's HTTP cache can't hold, is downloaded once (by the page);
-//! 2. offline: v1 starts from the kept copy, including a worker with module and Wasm imports;
+//! 2. offline: v1 starts from the kept copy, including its compute worker (the real
+//!    `compute-worker.js`, running the page's own script and wasm);
 //! 3. the other copy (build v2) is opened and kept; offline, v1 still starts (copies at
 //!    different paths keep their own builds);
 //! 4. build v2 deployed, but only `build.json` and `sw.js` download: v1 still starts (never a
@@ -53,7 +54,9 @@
 //!
 //! The stand-in app has a content-named script, a wasm the page fetches itself (served `no-store`),
 //! a `shared.js` whose name is the same in every build (a page must get its own build's), more files under `icons/` than the browser asks for
-//! at once, and an on-demand file under `fonts/` (not kept).
+//! at once, and an on-demand file under `fonts/` (not kept). Builds v1, v3 and v4 also have the
+//! app's compute worker: the real `compute-worker.js` and a script and wasm for it to run, named
+//! the same in each of them (a worker must get its page's build's, as the page does).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -756,10 +759,12 @@ const API_TEST: &str = r#"(async () => {
         const imported = await app.execute('parameters.import', {path: sharedPath});
         check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
     }
+    // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
+    await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
-    await app.execute('file.save', {path: '/upload/linked-part.sc'});
+    await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
-    const linked = await app.execute('component.insert_design', {path: '/upload/linked-part.sc'});
+    const linked = await app.execute('component.insert_design', {path: '/opfs/linked-part.sc'});
     // The browser's persistence promise controls when Save can acknowledge this revision.
     const handle = FileSystemFileHandle.prototype;
     const createWritable = handle.createWritable;
@@ -820,8 +825,8 @@ const API_TEST: &str = r#"(async () => {
     check(!(await app.request('document.export')).dirty, 'successful OPFS save acknowledges its design');
     const links = await app.execute('component.links');
     check(links.links[0].found === true, 'linked part is found in browser storage');
-    check(links.links[0].path === '../upload/linked-part.sc', 'assembly stores a relative link');
-    check(links.links[0].file === '/upload/linked-part.sc', 'relative link resolves to a browser storage key');
+    check(links.links[0].path === 'linked-part.sc', 'assembly stores a relative link');
+    check(links.links[0].file === '/opfs/linked-part.sc', 'relative link resolves to a browser storage key');
     await app.request('ui.menu', {x: 200, y: 300, target: {type: 'occurrence', path: [linked.occurrence]}});
     let menu;
     for (let frame = 0; frame < 120; frame++) {
@@ -877,9 +882,11 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
         }
         None => {
             let registration = registration_script(root)?;
+            let loader = root.join("apps/solidcraft-web/compute-worker.js");
+            let loader = std::fs::read_to_string(&loader).map_err(|e| format!("{}: {e}", loader.display()))?;
             for (to, build) in &builds {
                 // The site without the app doesn't register a worker.
-                stand_in(to, build, if *build == "gone" { "" } else { &registration })?;
+                stand_in(to, build, if *build == "gone" { "" } else { &registration }, &loader)?;
             }
             "['started', 'shared'].every((k) => document.documentElement.dataset[k] === document.documentElement.dataset.build)"
         }
@@ -948,7 +955,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     };
     let step = |what: &str, t: Duration| println!("ok    {what} ({:.1}s)", t.as_secs_f64());
 
-    server.set(Mode::Serve(v1));
+    server.set(Mode::Serve(v1.clone()));
     let t = launch(&mut cdp, "v1")?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v1", keeps(0))?;
     // The worker kept the page's own download of the app's wasm instead of asking again.
@@ -990,8 +997,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // The other files of v2 are asked for (and held) around the page's failure; let them go.
     // Only as many as the browser sends at once (less the page's connection) are sure to be
     // asked for: the page's failure cancels the download, and with it the files still waiting
-    // for a connection (a real build has more files than that).
-    let others = kept.get(1).map_or(0, |(_, n)| n.saturating_sub(1));
+    // for a connection (a real build has more files than that). And only the files v1 doesn't
+    // have with the same bytes: the worker takes the others from the browser's HTTP cache, as a
+    // real build's copies share most files. All of them but `index.html`, which fails at once.
+    let others = changed_by(&v2, &v1)?.saturating_sub(1);
     server.wait_asked_slowly(asked + others.min(CONNECTIONS_PER_SERVER - 1))?;
     server.release();
     wait_for(&mut cdp, &state_js, "no download is left marked in progress", |s| s["caches"].get(&name2_).is_some() && s["filling"] == json!([]))?;
@@ -1124,13 +1133,16 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "v5's worker starts downloading", |s| s["caches"].get(&name5).is_some())?;
     // Chrome sends a server at most six requests at once: a build with more files has the rest
-    // wait for the first ones. v6 is deployed once all of v5's are asked for (any asked later
-    // would get v6's file, which rightly ends v5's download, but that isn't this step).
-    server.wait_asked_slowly(asked + file_count(&v5)?)?;
+    // wait for the first ones. v6 is deployed once all of v5's files that v6 changes are asked for
+    // (any asked later would get v6's file, which rightly ends v5's download, but that isn't this
+    // step). The others may never be asked for: the worker takes a copy from the browser's HTTP
+    // cache when its SHA-256 is v5's, as a real build's copies share most files.
+    server.wait_asked_slowly(asked + changed_by(&v5, &v6)?)?;
     server.set(Mode::Serve(v6));
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
+    // The app and its Forms worker are one wasm (#24433), so a finished download is a complete build.
     wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["complete"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v6", keeps(5))?;
@@ -1208,13 +1220,18 @@ const STATE_JS: &str = "(async () => {
       && !r.installing && !r.waiting && navigator.serviceWorker.controller && navigator.serviceWorker.controller.state === 'activated')) };
 })()";
 
-/// Every file this build downloads, including names shared with the next build.
-fn file_count(build: &Path) -> Result<usize, String> {
+/// How many files of `build` `next` changes: has with other bytes, or doesn't have.
+fn changed_by(build: &Path, next: &Path) -> Result<usize, String> {
     let path = build.join("build.json");
     let json: Value =
         std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| format!("{}: not readable", path.display()))?;
     let files = json["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str());
-    Ok(files.count())
+    Ok(files.filter(|f| changes(build, next, f)).count())
+}
+
+/// `next` has `file` with other bytes than `build`, or doesn't have it.
+fn changes(build: &Path, next: &Path, file: &str) -> bool {
+    std::fs::read(next.join(file)).ok() != std::fs::read(build.join(file)).ok()
 }
 
 /// The worker's cache for a build of the copy at `path` (sw.js's CACHE_PREFIX + version).
@@ -1271,25 +1288,30 @@ fn registration_script(root: &Path) -> Result<String, String> {
     html.get(start..end).map(str::to_string).ok_or_else(|| "index.html: bad registration script".into())
 }
 
-/// Start the stand-in's actual dedicated worker and run its exact cached glue and Wasm.
+/// The stand-in's script and wasm for the compute worker, named as Trunk names the app's.
+const STAND_IN_GLUE: &str = "solidcraft-web-0123456789abcdef.js";
+const STAND_IN_WASM: &str = "solidcraft-web-0123456789abcdef_bg.wasm";
+
+/// Start the stand-in's compute worker as the app does (`compute-worker.js`, sent the app's script
+/// and wasm) and read which build's script it ran.
 fn check_compute_bundle(cdp: &mut Cdp, build: &str) -> Result<(), String> {
-    let result = cdp.eval(
-        "new Promise((resolve, reject) => {
-            const loader = document.querySelector('meta[name=solidcraft-compute-worker]').content;
-            const worker = new Worker(loader, {type: 'module'});
-            const timeout = setTimeout(() => { worker.terminate(); reject(new Error('compute bundle timed out')); }, 15000);
-            worker.onmessage = e => { clearTimeout(timeout); worker.terminate(); resolve(e.data); };
-            worker.onerror = e => { clearTimeout(timeout); worker.terminate(); reject(new Error(e.message || 'compute bundle could not start')); };
-        })",
-    )?;
+    let result = cdp.eval(&format!(
+        "new Promise((resolve, reject) => {{
+            const worker = new Worker('compute-worker.js', {{type: 'module'}});
+            const timeout = setTimeout(() => {{ worker.terminate(); reject(new Error('compute worker timed out')); }}, 15000);
+            worker.onmessage = e => {{ clearTimeout(timeout); worker.terminate(); resolve(e.data); }};
+            worker.onerror = e => {{ clearTimeout(timeout); worker.terminate(); reject(new Error(e.message || 'compute worker could not start')); }};
+            worker.postMessage({{glue: './{STAND_IN_GLUE}', wasm: './{STAND_IN_WASM}'}});
+        }})"
+    ))?;
     if result != build {
-        return Err(format!("the compute bundle for {build} returned {result}"));
+        return Err(format!("the compute worker for {build} returned {result}"));
     }
     Ok(())
 }
 
 /// A stand-in app: a page and a content-named script, as Trunk builds them.
-fn stand_in(dir: &Path, build: &str, registration: &str) -> Result<(), String> {
+fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let page = format!(
@@ -1301,15 +1323,16 @@ fn stand_in(dir: &Path, build: &str, registration: &str) -> Result<(), String> {
     // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.
     std::fs::write(dir.join(format!("app-{build}.wasm")), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
     if matches!(build, "v1" | "v3" | "v4") {
-        write("solidcraft-compute-worker_loader.js", "import { build } from './solidcraft-compute-worker.js';\nself.postMessage(build);\n".into())?;
+        write("compute-worker.js", loader.to_string())?;
+        // As wasm-bindgen's script: `init` instantiates the wasm (the app's `main` then runs).
         write(
-            "solidcraft-compute-worker.js",
+            STAND_IN_GLUE,
             format!(
-                "await WebAssembly.instantiateStreaming(fetch(new URL('./solidcraft-compute-worker_bg.wasm', import.meta.url)));\nexport const build = \"{build}\";\n"
+                "export default async function init({{ module_or_path }}) {{\n  const wasm = module_or_path instanceof WebAssembly.Module ? module_or_path : await (await fetch(module_or_path)).arrayBuffer();\n  await WebAssembly.instantiate(wasm);\n  self.postMessage(\"{build}\");\n}}\n"
             ),
         )?;
         // A valid empty module: the Wasm magic bytes followed by binary format version 1.
-        std::fs::write(dir.join("solidcraft-compute-worker_bg.wasm"), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(STAND_IN_WASM), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
     }
     // More files than the browser asks for at once, as in a real build (icons, styles, wasm).
     std::fs::create_dir_all(dir.join("icons")).map_err(|e| format!("icons: {e}"))?;
@@ -1385,7 +1408,7 @@ enum Mode {
 struct Server {
     port: u16,
     mode: Arc<Mutex<Mode>>,
-    /// How many files were asked for in Mode::SlowFiles.
+    /// How many files that the next build changes were asked for in Mode::SlowFiles (and files in Mode::FailFast).
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
@@ -1539,11 +1562,14 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {
-            if !small && file.is_some() {
+            if let Some(f) = file.filter(|_| !small) {
                 // Count shared names too: switching builds before their requests arrive would
-                // serve the next build's bytes and correctly cancel this download's hash check.
-                seen.slow.fetch_add(1, Ordering::SeqCst);
-                if file.is_some_and(|f| !next.join(f).exists()) {
+                // serve the next build's other bytes and correctly cancel this download's hash
+                // check. A file with the same bytes in both is served the same either way.
+                if changes(&dir, &next, f) {
+                    seen.slow.fetch_add(1, Ordering::SeqCst);
+                }
+                if !next.join(f).exists() {
                     seen.gate.pass();
                 }
             }

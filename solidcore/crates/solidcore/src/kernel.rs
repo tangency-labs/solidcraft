@@ -152,6 +152,17 @@ pub struct Caches {
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
+    /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
+    /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
+    /// Not upstream (#25037): content-keyed memo of per-face tight bounding boxes
+    /// (`query::face::bounds_memo::FaceBoxMemo`), so unchanged faces after a local boolean reuse
+    /// their exact tight box instead of re-measuring every face from scratch. Shared as
+    /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
+    /// changes no result, only speed.
+    pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -164,7 +175,7 @@ pub struct Caches {
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
     /// which so takes `bValidateOnly` as its argument instead of setting and restoring the
     /// flag on the body it checks. Crate-private: not a kernel option.
-    pub(crate) hold_trim_raise: bool,
+    pub(crate) hold_trim_raise: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -181,6 +192,14 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
+    /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
+    /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
+    /// face is then the only one that may cover. Set only while
+    /// [`crate::topology::brep::p5::remove_splits_of_one_surface`] takes out the splits a blend
+    /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) cover_spline_by_analytic: Cell<bool>,
 }
 
 impl Default for Caches {
@@ -189,10 +208,13 @@ impl Default for Caches {
             curve_analysis: Arc::default(),
             trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
+            uv_drop_memo: Arc::default(),
+            face_box_memo: Arc::default(),
             prove_lazy_trim_raise: true,
-            hold_trim_raise: false,
+            hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            cover_spline_by_analytic: Cell::new(false),
         }
     }
 }
@@ -203,9 +225,10 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
-            hold_trim_raise: self.hold_trim_raise,
+            hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
         };
     }
@@ -273,6 +296,7 @@ pub struct WorkCounters {
     fitted_trim_bisections: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
+    band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -280,6 +304,7 @@ pub struct WorkCounters {
     move_trim_bisection_pieces: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    ball_sections: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -706,6 +731,15 @@ impl WorkCounters {
         self.band_edge_solves.get()
     }
 
+    /// Pairs of rails of two blends on one face whose points the band check samples to learn
+    /// whether one rail lies in the other's band
+    /// (`blend::fillet_executive::session::SessionObjects::geometry_bands_clear_other_rails`):
+    /// those its boxes do not prove apart. Not the fork's (#13611).
+    #[must_use]
+    pub fn band_pairs_sampled(&self) -> u64 {
+        self.band_pairs_sampled.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -763,6 +797,15 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Ball sections solved square to a blended edge
+    /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
+    /// check how many the refusals before a blend's construction solve per edge. Not the
+    /// fork's (#21435).
+    #[must_use]
+    pub fn ball_sections(&self) -> u64 {
+        self.ball_sections.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -816,6 +859,7 @@ impl WorkCounters {
         self.fitted_trim_bisections.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
+        self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.apart_unions.set(0);
@@ -823,6 +867,7 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.ball_sections.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -835,6 +880,12 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts one ball section solved square to a blended edge.
+    pub(crate) fn add_ball_section(&self) {
+        self.ball_sections
+            .set(self.ball_sections.get().saturating_add(1));
     }
 
     /// Counts one uncached edge/face gap calculation inside `fit_tolerance`.
@@ -853,6 +904,12 @@ impl WorkCounters {
     pub(crate) fn add_band_edge_solve(&self) {
         self.band_edge_solves
             .set(self.band_edge_solves.get().saturating_add(1));
+    }
+
+    /// Counts one pair of rails the band check samples.
+    pub(crate) fn add_band_pair_sampled(&self) {
+        self.band_pairs_sampled
+            .set(self.band_pairs_sampled.get().saturating_add(1));
     }
 
     /// Counts one shell of a whole body.
@@ -1556,6 +1613,13 @@ pub struct Kernel {
     /// shortcuts never change a result, only the time; `false` builds and runs
     /// everything in full, to check that.
     pub memoize_curve_caches: bool,
+    /// Not upstream: "Certify geometry" (`true` by default, every proof as before). Off, the
+    /// operations that build approximations of a definition (a blend's net, a corner patch, an
+    /// offset sheet) decide their refinement by sampling the definition instead of proving the
+    /// bound, mark what they build uncertified, and a record's stated bound is taken as it is
+    /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
+    /// call; the kernel never changes it.
+    pub certify_geometry: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -1724,6 +1788,8 @@ pub struct SharedMemos {
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
+    face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
 }
 
 impl Clone for SharedMemos {
@@ -1736,6 +1802,8 @@ impl Clone for SharedMemos {
             curve_analysis: Arc::clone(&self.curve_analysis),
             trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.uv_drop_memo),
+            face_box_memo: Arc::clone(&self.face_box_memo),
         }
     }
 }
@@ -1752,6 +1820,8 @@ impl Kernel {
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
             trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
+            face_box_memo: Arc::clone(&self.caches.face_box_memo),
         }
     }
 
@@ -1764,6 +1834,20 @@ impl Kernel {
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
         self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
+        self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
+        self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+    }
+
+    /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
+    #[must_use]
+    pub fn face_box_memo_stats(&self) -> (usize, u64, u64) {
+        crate::query::face::bounds_memo::stats(self)
+    }
+
+    /// Diagnostic `(entries, hits, misses)` of the per-curve tight bounding-box memo (#25037).
+    #[must_use]
+    pub fn curve_box_memo_stats(&self) -> (usize, u64, u64) {
+        crate::query::face::bounds_memo::curve_stats(self)
     }
 }
 
@@ -1777,6 +1861,8 @@ impl Kernel {
             seed: k.seed,
             caches: Caches {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
+                face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
@@ -1786,6 +1872,7 @@ impl Kernel {
             context: context.metadata_copy(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
+            certify_geometry: k.certify_geometry,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -1850,6 +1937,13 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
+    /// [`Kernel::certify_geometry`].
+    #[must_use]
+    pub const fn uncertified(&self) -> bool {
+        !self.certify_geometry
+    }
+
     /// Creates a kernel from options.
     #[must_use]
     pub fn new(options: &KernelOptions) -> Self {
@@ -1860,6 +1954,7 @@ impl Kernel {
             context: Context::default(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
+            certify_geometry: true,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -1915,11 +2010,24 @@ impl Kernel {
     /// value or an error: the validate-only tolerance pass's `bValidateOnly`, carried for the
     /// pass instead of written to the B-rep it checks (#21105).
     pub(crate) fn with_held_trim_raise<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
-        let held = self.caches.hold_trim_raise;
-        self.caches.hold_trim_raise = true;
+        let held = self.caches.hold_trim_raise.replace(true);
         let out = f(self);
-        self.caches.hold_trim_raise = held;
+        self.caches.hold_trim_raise.set(held);
         out
+    }
+
+    /// Runs `f` with [`Caches::hold_trim_raise`] set through `&Kernel`, restoring the
+    /// previous mode on return or unwind (#21105).
+    pub(crate) fn with_held_trim_raise_ref<T>(&self, f: impl FnOnce(&Kernel) -> T) -> T {
+        struct Guard<'a>(&'a Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let held = self.caches.hold_trim_raise.replace(true);
+        let _guard = Guard(&self.caches.hold_trim_raise, held);
+        f(self)
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

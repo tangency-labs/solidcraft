@@ -3,11 +3,11 @@
 //! record (`solidcraft_kernel::brep_record`, in the body's own face, edge and vertex order) each
 //! edge's corners and the NURBS nets, the naming every name.
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve as RecordCurve, Surface as RecordSurface};
 use solidcraft_doc::{Document, ModelBody};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::FaceSurface;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::{Brep, Curve as RecordCurve, Surface as RecordSurface};
 
 use super::Budget;
 use crate::error::{Error, Result};

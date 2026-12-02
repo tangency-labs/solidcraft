@@ -837,6 +837,13 @@ pub(crate) fn any_nested_geometry(
                                 }
                                 push(Geometry::Surface(&mixed.common));
                             }
+                            CornerDefinition::TightCorner(tc) => {
+                                push(Geometry::Surface(&tc.base));
+                                push(Geometry::Surface(&tc.cylinder));
+                                for wall in &tc.walls {
+                                    push(Geometry::Surface(wall));
+                                }
+                            }
                             // Clone shares a Setback's fill instead of cloning its surfaces; a
                             // Ball holds a sphere and B-spline boundary curves, nothing nested.
                             CornerDefinition::Setback(_) | CornerDefinition::Ball(_) => {}
@@ -8330,8 +8337,17 @@ impl crate::geom::content::Content for Surface {
             definition,
             fitted_net: _,
         } = self;
-        if definition.is_some() {
-            return None;
+        // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
+        // (a thread's or a coil's), written before its net with whether the net is fitted to
+        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
+        // their faces are never clean
+        if let Some(definition) = definition {
+            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
+                return None;
+            };
+            d.tag(0x5EE9);
+            sweep.content(d)?;
+            d.bool(self.net_is_fitted());
         }
         match self.kind() {
             SurfaceKind::BSpline(s) => {
@@ -8354,6 +8370,24 @@ impl crate::geom::content::Content for Surface {
                 d.tag(5);
                 s.content(d)
             }
+            // Not upstream: a procedural blend (a round rolled between two faces), as it
+            // evaluates and drops points ([`Surface::eval_content`]: its net and definition)
+            // with whether its net is fitted, and its two supports' own digests. So the faces
+            // and edges of a fillet a later operation leaves as they were are met again as clean,
+            // not measured again on the exact blend at every step after it. A support with no
+            // digest of its own (another blend among them) leaves the blend with none, as before.
+            SurfaceKind::ProceduralBlend(pb) => {
+                d.tag(8);
+                pb.eval_content_head(d)?;
+                d.bool(self.net_is_fitted());
+                for support in &pb.def.supports {
+                    if matches!(support.kind(), SurfaceKind::ProceduralBlend(_)) {
+                        return None;
+                    }
+                    support.content(d)?;
+                }
+                Some(())
+            }
             _ => None,
         }
     }
@@ -8362,6 +8396,75 @@ impl crate::geom::content::Content for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A procedural blend (a round rolled between two faces) has a content digest: the same for
+    /// its copy, another for a blend of another size or between other faces, and none when a
+    /// support is itself a blend. So the incremental check and the tolerance update after a
+    /// boolean meet a fillet a later operation left as it was as clean, instead of measuring its
+    /// edges' gaps on the exact blend again at every step after it.
+    #[test]
+    fn a_procedural_blend_has_a_digest_of_what_it_evaluates() {
+        use crate::geom::content::{Content, Digest};
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+
+        let k = Kernel::default();
+        let square = |z: f64| {
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, z),
+                Point3::new(10.0, 0.0, z),
+                Point3::new(0.0, 10.0, z),
+                Point3::new(10.0, 10.0, z),
+            )
+            .unwrap()
+        };
+        let line = || {
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap()
+        };
+        let (leader, seed0, seed1) = (line(), line(), line());
+        let blend = |s0: &Surface, s1: &Surface, offset: f64| {
+            let input = BlendDefinitionInput {
+                supports: [s0, s1],
+                sides: [1.0, -1.0],
+                offsets: [offset, offset],
+                law: None,
+                order: 1,
+                thumbweight: 0.0,
+                leader: &leader,
+                seeds: [&seed0, &seed1],
+                bound: 1e-6,
+                chamfer: None,
+            };
+            Surface::from(
+                ProceduralBlend::create(&k, &square(0.0), &input, |_, w| w < 1.0).unwrap(),
+            )
+        };
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let (s0, s1) = (Surface::from(square(0.0)), Surface::from(square(1.0)));
+        let round = blend(&s0, &s1, 2.0);
+        let id = digest(&round).expect("a blend between plain faces has a digest");
+        assert_eq!(digest(&round.clone()), Some(id), "its copy evaluates alike");
+        assert_ne!(digest(&blend(&s0, &s1, 3.0)), Some(id), "another size");
+        assert_ne!(
+            digest(&blend(&s0, &Surface::from(square(2.0)), 2.0)),
+            Some(id),
+            "other faces"
+        );
+        assert_eq!(
+            digest(&blend(&round, &s1, 2.0)),
+            None,
+            "a blend on a blend has none, as before"
+        );
+    }
     use crate::geom::extent3d::Extent3d;
     use crate::geom::tree::NodeId;
     use crate::geom::vector2d::Vec2;

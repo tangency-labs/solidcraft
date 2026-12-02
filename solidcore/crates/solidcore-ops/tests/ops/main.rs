@@ -31,8 +31,12 @@ mod blend_hollow;
 mod blend_overflow_first;
 #[path = "../blend_room.rs"]
 mod blend_room;
+#[path = "../blend_seam_band.rs"]
+mod blend_seam_band;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
+#[path = "../centerline.rs"]
+mod centerline;
 #[path = "../check_cost.rs"]
 mod check_cost;
 #[path = "../classify_point_grazing_ray.rs"]
@@ -163,6 +167,8 @@ mod sweep_upright;
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
 mod tangent_rollover;
+#[path = "../trigger_matrix.rs"]
+mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
 #[path = "../turn_over.rs"]

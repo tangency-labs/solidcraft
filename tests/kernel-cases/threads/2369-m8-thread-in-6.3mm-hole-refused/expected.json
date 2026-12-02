@@ -5,9 +5,13 @@
   "tangency-labs/solidcraft#2853",
   "tangency-labs/solidcraft#1018"
  ],
- "what": "a modelled thread on a hole that isn't the thread's size: refused with the size to use, never a silent change of the hole",
+ "what": "a modelled M8 thread on a 6.3 mm hole: the hole is set to the thread's minor diameter first, then cut",
  "source": "analytic",
- "method": "Decision (#1018, #2853): a modelled thread never changes the size of the hole it is on; one that isn't the thread's size is refused, naming the size to use. A fill-to-tap-drill or turn-down option would be opt-in, off by default (see #3060), and get its own case. The refusal's numbers, from ISO 68-1 (H = P sqrt3/2, basic depth 5H/8): M8 (P 1.25): the tap drill is the tap maker's, 6.8 mm (Yamawa YEU23 p.704, as tapped holes take it since 05f1c6b9a and case 2115 grades; major minus pitch, 6.75 mm, is only for a size no table lists); basic minor diameter D1 = 8 - 2 x 5H/8 = 8 - 1.353 = 6.647 mm; a 6.3 mm hole is below the minor diameter, so the thread's teeth would fill part of the hole. Expected message: \"this 6.3 mm hole is too narrow for a modelled M8 thread (its teeth would fill the hole); drill 6.8 mm for M8\".",
- "outcome": "refused",
- "refusal": "this 6.3 mm hole is too narrow for a modelled M8 thread (its teeth would fill the hole); drill 6.8 mm for M8"
+ "method": "A modelled thread first sets its face to the thread's size, a hole's to the internal thread's minor diameter, with no class the basic one (this replaces the refusal of #1018 and #2853, which kept the hole and refused a size that was not the thread's): ISO 68-1, H = P sqrt3/2, basic depth 5H/8; M8 (P 1.25): D1 = 8 - 2 x 5H/8 = 6.646835 mm, so the 6.3 mm hole is opened to it. The internal groove is P/8 wide at the major radius 4 and 3P/4 at the minor radius, widening 2 tan30 per mm inward; Pappus: 2 pi int r w(r) dr per turn = 8.32555 mm3, and the hole runs through the 5 mm nut, both ends free, so 5/1.25 = 4 whole turns. V = pi 8^2 5 - pi (D1/2)^2 5 - 4 x 8.32555 = 798.5114 mm3. Tolerance 0.3%: faceted helix as for the other thread cases.",
+ "outcome": "solid",
+ "body_count": 1,
+ "volume_mm3": 798.5114,
+ "tolerance": {
+  "rel": 0.003
+ }
 }

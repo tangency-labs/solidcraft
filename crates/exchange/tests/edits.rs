@@ -50,7 +50,7 @@ fn features_list_their_kinds_dimensions_and_faces() {
 fn a_cylinder_axis_is_its_expressions_evaluated() {
     let mut doc = holed_doc();
     let Some(solidcraft_doc::FeatureKind::Cylinder { base, axis, .. }) = doc.features.get_mut(1).map(|f| &mut f.kind) else { panic!("the cylinder") };
-    *base = solidcraft_doc::point_expr(solidcore_record::Vec3::new(10.0, 10.0, 11.0));
+    *base = solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::new(10.0, 10.0, 11.0));
     *axis = ["0".into(), "1 - 1".into(), "-2 * 3".into()];
     let s = snap_with(&doc, Vec::new()).unwrap();
     let FeatureKind::Cylinder { axis, .. } = &s.features[1].kind else { panic!("{:?}", s.features[1].kind) };

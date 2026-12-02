@@ -404,7 +404,8 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `count_field`, `Count` | Expression editor for a whole-number count (a pattern's quantity) with up/down step arrows at its right edge. `Count` gives the limits and the evaluator (the design's parameters); an arrow steps the evaluated count by one within them, replacing a plain number or adjusting an expression's trailing `+ n`, and is dimmed when it can't step. Handles `dialog:<row> up` / `down`; returns accepted Enter | field tokens, `control_border`, `control_radius`, `selected_bg`, `form_ink/dim`, `space_4` |
 | `stepped_field`, `step_row` | Expression editor with up/down step arrows at its right edge for any value, and its labelled row form. `next` says what the field's own text steps to for each arrow (`1` up, `-1` down); returning None dims that arrow, so an expression can be left as typed, and `step` (such as "10 deg" or "1") names the amount in each arrow's accessible name. Handles `dialog:<row> up` / `down`; returns accepted Enter | field and row tokens, `control_border`, `control_radius`, `selected_bg`, `form_ink/dim` |
 | `text_field`, `focused_text_field` | Plain name editor, optionally retaining focus | field tokens |
-| `multiline_text_field` | Three-line plain-text row with stable focus ID | field/row tokens |
+| `scrollable_text_field` | Single-line plain-text field with horizontal wheel and trackpad scrolling | field tokens |
+| `multiline_text_field` | Vertically scrollable three-line plain-text row with stable focus ID | field/row tokens |
 | `password_field` | Stable secret editor; excludes the secret from scenario/accessibility metadata | field tokens |
 | `message_field` | Growing message editor; owner retains scroll and Enter routing | field tokens |
 | `cell_editor`, `bounded_cell_editor`, `search_field`, `library_cell` | Stable-ID inline/search editors; bounded variant caps Unicode characters; `library_cell` attaches a Library dropdown inside the editor border | field tokens, `text/error` |
@@ -1155,8 +1156,20 @@ these shared pieces; the pages themselves arrive in later steps. Sizes follow
 | `settings_picture_choices`, `settings_picture_choices_sized`, `PictureChoice`, `PictureChoiceSize` | A labelled, wrapping radio group with stable option handles and one search result for the row or matching choice. Returns the picked index. The sized variant accepts the card width, figure aspect and caption visibility used by independent Preferences pages. | card tokens, `space_10/12/16/24` |
 | `preset_card(ui, name, word, selected, enabled, &icon, width)` | A 70 pt card with a 38 pt icon box (`icon` paints into it in the ink it is given), a name, one word and an accent check. Used for Performance, Quality and Custom. | as above, `pref_well` |
 | `help_icon(ui, text)` | The (i) after a label. Shows `text` as a tooltip on hover and in a popover after a click, Enter or Space; a click outside or Escape closes it. Exposes `text` as the button's label. | `form_dim`, `form_ink` |
-| `shortcut_binding(ui, chord, editable)` | Complete mono keycaps using the command-search painter; one focusable recorder target per binding, or a read-only label. Empty chords show dim Not assigned. `shortcut_binding_width` measures the same font and padding, including literal plus keys. Gallery: `shortcut_binding`. | `font_small/label`, `control_height`, `form_dim`, `form_primary`, `space_4/8/10`, `radius_sm` |
+| `shortcut_binding(ui, chord, unassigned, editable)` | Complete mono keycaps using the command-search painter; one focusable recorder target per binding, or a read-only label. Empty chords show a plus and the host’s Add Shortcut label. Padding and an inside stroke keep the complete hover/focus ring inside clipped table cells. `shortcut_binding_width` measures the same font and padding, including literal plus keys. Gallery: `shortcut_binding`. | `font_small/label`, `control_height`, `form_dim`, `form_primary`, `space_4/8/10/12`, `radius_sm` |
 | `theme_browser(ui, id, count, grid, reveal, item)` | The Appearance theme list: a carousel (one clipped row, an edge fade in the container fill, round arrows on a side with more cards, an arrow moves by the cards that fit, drag and horizontal wheel scroll while vertical wheel input goes to the page) or a 5-across grid with its own vertical scroll. `reveal` scrolls an index into view. The box and fades use the `settings_card_frame` fill and stroke. | `dialog_border`, `dialog_border`, `control_fill`, `hover`, `form_ink`, `radius_lg` |
+
+Preferences' Shortcuts table stays editable in Preferences, Help and search results. Its three
+columns contain the command's registered icon/name, centred shortcut bindings, and a fixed-width
+blank-header actions column. Assigned chords have separate click targets with `space_16` gaps;
+only empty rows show the centred plus and Add Shortcut caption. A quiet plus appears beside an
+assigned group on hover or keyboard focus to record another binding. The final column aligns
+bare Remove and Reset buttons to its right edge: Remove clears assigned chords, and Reset
+appears only when the bindings differ from the selected keyboard profile or registry defaults.
+`bare_icon_button_at` brightens its glyph without a border or hover background; the kit's Quiet
+presentation keeps its own hover styling. The profile picker, excluded-key reports and source
+captions under command names remain available. Empty action cells keep the column width without
+painting disabled buttons. Section bands retain their command counts.
 
 `card_look(selected, enabled, hovered, focused)` holds the state rules (border width, fill, ink, weight,
 dimming, focus ring) apart from the painting so they can be tested.
@@ -1199,3 +1212,11 @@ in both themes. `SOLIDCRAFT_PREFERENCE_WIDGET_EVIDENCE=<dir>` keeps the CPU-rend
 `preference_widgets_and_figures_board_in_both_themes`.
 
 Assistant permission cards accept an optional `SettingsChoice.icon`; Do everything uses the existing warning artwork, including its exclamation mark.
+
+`CardSurface` supplies nested card frames, bands, rules and selection painting. The optional
+`colors.card_fill` theme-file key accepts `#rrggbb` or `#rrggbbaa`; its fallback lifts
+`dialog_body` towards `form_ink` and stays translucent. Built-in Light/Dark retain their
+original card overlays. Bands mix this fill with 6% `form_primary`; outlines use
+`container_border(dialog_border)`, rules use `dialog_rule`, hover uses `hover`, and selection
+uses `selected_bg` with a derived accent wash. Page switches use `field`, `selected_bg` and
+`form_primary` through control strokes. Gallery: Tables → Table.

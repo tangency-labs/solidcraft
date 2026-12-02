@@ -38,8 +38,12 @@
       <integer>0</integer>
       <key>UsageStatistics</key>
       <integer>0</integer>
+      <key>UpdateCheckInterval</key>
+      <integer>24</integer>
       <key>OrganizationName</key>
       <string>Example Corp</string>
+      <key>UpdateFeedUrl</key>
+      <string>https://updates.example.org/solidcraft/latest.json</string>
     </dict>
   </array>
 </dict>

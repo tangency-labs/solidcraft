@@ -45,6 +45,7 @@
 //! | [`BSplineCurve::number_control_points`]      | `GetNumberControlPoints`                          |
 //! | [`BSplineCurve::greville_abscissa`]          | `GetGrevilleAbscissa`                             |
 //! | [`BSplineCurve::is_rational`]                | `IsRational`                                      |
+//! | [`BSplineCurve::is_polynomial`]              | (not upstream)                                    |
 //! | [`BSplineCurve::natural_interval`]           | `GetNaturalInterval`                              |
 //! | [`BSplineCurve::step_interval`]              | `GetSTEPInterval`                                 |
 //! | [`BSplineCurve::make_nurb`]                  | `MakeNurb`                                        |
@@ -1007,6 +1008,25 @@ impl BSplineCurve {
             .first()
             .ok_or_else(|| invalid(OP_NURB, "empty control polygon"))?;
         Ok(first.w != NOW)
+    }
+
+    /// Whether the curve is a polynomial in its parameter on every span: it has no weights,
+    /// or its weights are all the same, which cancel (not upstream).
+    ///
+    /// Such a curve of degree 1 or more lies on no circle. With `c(t)` of degree `n >= 1`
+    /// and leading coefficient `a`, `|c(t) - m|²` has the coefficient `|a|²` at `t^(2n)`,
+    /// which is not zero, so it is no constant `r²` for any centre `m`.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB.
+    pub fn is_polynomial(&self) -> Result<bool> {
+        let cur = self.nurb_ref()?;
+        let mut weights = cur.cpts().iter().map(|p| p.w);
+        let first = weights
+            .next()
+            .ok_or_else(|| invalid(OP_NURB, "empty control polygon"))?;
+        Ok(weights.all(|w| w == first))
     }
 
     /// The control points as stored: `x y z w`, homogeneous for rational points, `z`
@@ -2483,6 +2503,57 @@ mod tests {
         assert!(!c.approx_eq(&f));
         f.dim = 2;
         assert!(!BSplineCurve::new(3).approx_eq(&f));
+    }
+
+    /// A curve is a polynomial without weights or with weights that are all the same; a
+    /// circle's quarter, whose middle weight is `cos 45°` of its end ones, is not. The curve
+    /// with every weight 2 is the plain one, point for point: `(2 Σ N P) / (2 Σ N)`.
+    #[test]
+    fn a_curve_is_polynomial_without_weights_or_with_equal_ones() {
+        assert!(cubic().is_polynomial().unwrap());
+        let points = [(0.0, 0.0), (1.0, 2.0), (3.0, 2.0), (4.0, 0.0)];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let weighted = |w: [f64; 4]| {
+            let pw = points
+                .iter()
+                .zip(w)
+                .map(|(&(x, y), w)| CPoint::new(x * w, y * w, 0.0, w))
+                .collect();
+            BSplineCurve::from_nurb(Curve::new(pw, 3, knots.clone()).unwrap(), 3, false)
+        };
+        let doubled = weighted([2.0; 4]);
+        assert!(doubled.is_rational().unwrap() && doubled.is_polynomial().unwrap());
+        let plain = BSplineCurve::from_nurb(
+            Curve::new(
+                points
+                    .iter()
+                    .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+                    .collect(),
+                3,
+                knots.clone(),
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            let (a, b) = (
+                doubled.evaluate_point(t).unwrap(),
+                plain.evaluate_point(t).unwrap(),
+            );
+            assert!((a - b).length() <= 1e-15, "{t}: {a:?} against {b:?}");
+        }
+        assert!(!weighted([1.0, 2.0, 2.0, 1.0]).is_polynomial().unwrap());
+        let quarter = BSplineCurve::create_circle_segment(
+            3,
+            &Axis2Placement::default(),
+            1.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        assert!(!quarter.is_polynomial().unwrap());
     }
 
     #[test]

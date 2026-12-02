@@ -1161,6 +1161,122 @@ impl OffsetExecutive {
                 Held::None => {}
             }
         }
+        // Second pass: non-planar offset faces at `original_vertex` that hold both ends.
+        for g in bp1::faces(b, None)? {
+            if g == f {
+                continue;
+            }
+            let mut of_vertex = false;
+            for fu in self.faceuse_to_faces.firsts(g) {
+                if eu::faceuse_face(original, fu)?.is_some_and(|o| at_vertex.contains(&o)) {
+                    of_vertex = true;
+                }
+            }
+            if !of_vertex {
+                continue;
+            }
+            let Some(surface) = b.face(g)?.surface.as_ref() else {
+                continue;
+            };
+            if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                continue;
+            }
+            let surface = surface.clone();
+            let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
+            let margin = self.offset_extension_margin(g).max(from.distance(to));
+            let g_ext = self
+                .get_create_extended_surface(kernel, key, &surface, margin)?
+                .clone();
+            let g_dom = g_ext.natural_uv_domain_with_nurb(kernel)?;
+            let on_g = |p: Point3| -> Result<bool> {
+                let sols = global_point_solve_starts(
+                    kernel,
+                    &g_ext,
+                    &g_dom,
+                    SolverOperation::Minimize,
+                    p,
+                    tol,
+                    SolutionRequested::Single,
+                )?;
+                Ok(sols.first().is_some_and(|s| s.solution_value <= tol))
+            };
+            let og_from = on_g(from)?;
+            let og_to = on_g(to)?;
+            if !og_from || !og_to {
+                continue;
+            }
+            let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
+                kernel,
+                ext,
+                &g_ext,
+                Some(0.25 * tol),
+            );
+            if let Err(e) = status {
+                if e.is_cancelled() {
+                    return Err(e);
+                }
+                if is_no_section(&e) {
+                    continue;
+                }
+                return Err(Failure::new(
+                    OP,
+                    OffsetFailure::LoopGapUncertified {
+                        face: self.original_face(original, f),
+                    },
+                )
+                .caused_by(e)
+                .into_error());
+            }
+            // Find unique open section piece connecting [from, to] certified on both ext and g_ext.
+            let mut found: Option<BSplineCurve> = None;
+            let mut ambiguous = false;
+            for c in &curves {
+                let CurveKind::BSpline(section) = c.kind() else {
+                    continue;
+                };
+                let ivl = section.natural_interval();
+                if section
+                    .evaluate_point(ivl.min())?
+                    .distance(section.evaluate_point(ivl.max())?)
+                    <= tol
+                {
+                    continue;
+                }
+                let (Some((t0, d0)), Some((t1, d1))) = (
+                    closest_on(kernel, section, &ivl, from, tol)?,
+                    closest_on(kernel, section, &ivl, to, tol)?,
+                ) else {
+                    continue;
+                };
+                if d0 > tol || d1 > tol || (t1 - t0).abs() <= EFF_ZERO * (1.0 + ivl.max_dimension())
+                {
+                    continue;
+                }
+                let mut piece = section.clone();
+                let mut keep = Extent1d::from_min_max(t0.min(t1), t0.max(t1));
+                piece.trim(kernel, &mut keep, TrimMode::Notify)?;
+                if t0 > t1 {
+                    let whole = piece.natural_interval();
+                    piece.reverse_parameterization(&whole)?;
+                }
+                let ext_dom = ext.natural_uv_domain_with_nurb(kernel)?;
+                let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol)?;
+                let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol)?;
+                if ok_ext && ok_g {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(piece);
+                }
+            }
+            if ambiguous {
+                return Ok(None);
+            }
+            if let Some(piece) = found {
+                return Ok(Some(piece));
+            }
+        }
         Ok(None)
     }
 
@@ -2690,8 +2806,9 @@ fn along_an_edge(k: &Kernel, b: &Brep, p: Point3, q: Point3, tol: f64) -> Result
 #[derive(Default)]
 struct CornerEdits {
     ends: Vec<(EdgeId, bool, Point3)>,
+    curved_ends: Vec<(EdgeId, bool, Point3, FaceId, FaceId)>,
     vertices: Vec<(VertexId, Point3)>,
-    /// One of its edges is not straight: the corner is left as it is.
+    /// One of its edges cannot be moved to its split target: the corner is left as it is.
     unusable: bool,
 }
 
@@ -2742,6 +2859,10 @@ impl OffsetExecutive {
         let mut corners: BTreeMap<VertexId, CornerSplit> = BTreeMap::new();
         for v0 in bp1::vertices(original, None)? {
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {
+                corners.insert(v0, split);
+            } else if let Some(split) =
+                self.curved_corner_split(kernel, original, b, v0, &sheet_of, tol, notifications)?
+            {
                 corners.insert(v0, split);
             }
         }
@@ -2836,13 +2957,22 @@ impl OffsetExecutive {
                             continue;
                         }
                         let e = eu::edge(b, u)?.ok_or_else(|| null("edge use without edge"))?;
-                        let Some(ends) = straight_edge_ends(kernel, b, e, tol)? else {
-                            plan.unusable = true;
-                            continue;
-                        };
-                        ends_of.insert(e, ends);
-                        plan.ends
-                            .push((e, edge::start_vertex(b, e)? == Some(v), target));
+                        let at_start = edge::start_vertex(b, e)? == Some(v);
+                        if let Some(ends) = straight_edge_ends(kernel, b, e, tol)? {
+                            ends_of.insert(e, ends);
+                            plan.ends.push((e, at_start, target));
+                        } else {
+                            let [of1, of2] = edge::faces(original, o, None)?[..] else {
+                                plan.unusable = true;
+                                continue;
+                            };
+                            let (Some(&sf1), Some(&sf2)) = (sheet_of.get(&of1), sheet_of.get(&of2))
+                            else {
+                                plan.unusable = true;
+                                continue;
+                            };
+                            plan.curved_ends.push((e, at_start, target, sf1, sf2));
+                        }
                     }
                     let here = b.vertex(v)?.point;
                     let anchor = if here.distance(t_this) <= here.distance(t_next) {
@@ -2885,6 +3015,7 @@ impl OffsetExecutive {
             }
         };
         let mut moved: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut moved_curved: BTreeSet<(EdgeId, bool)> = BTreeSet::new();
         for plan in plans.values() {
             for &(e, ..) in &plan.ends {
                 if !moved.insert(e) {
@@ -2900,6 +3031,22 @@ impl OffsetExecutive {
                 let ivl = line.natural_interval();
                 set_edge_curve(kernel, b, e, line, notifications)?;
                 edge::set_interval(b, e, &ivl)?;
+            }
+            for &(e, at_start, target, sf1, sf2) in &plan.curved_ends {
+                if !moved_curved.insert((e, at_start)) {
+                    continue;
+                }
+                self.move_curved_edge_end(
+                    kernel,
+                    b,
+                    e,
+                    at_start,
+                    target,
+                    sf1,
+                    sf2,
+                    tol,
+                    notifications,
+                )?;
             }
             for &(v, point) in &plan.vertices {
                 if b.vertex(v)?.point.distance(point) <= tol {
@@ -2924,6 +3071,396 @@ impl OffsetExecutive {
     /// The caller's topology identified by the executive's provenance. A lookup that
     /// fails or has no unique source leaves that slot empty: diagnostic context never
     /// changes the operation's outcome or names an intermediate body's ids.
+    /// Generalization of [`corner_split`] to a 4-face, 4-edge corner where one or more
+    /// faces are curved (e.g. a chamfer blend meeting a plane, cylinder, and cone).
+    #[allow(clippy::too_many_lines)]
+    fn curved_corner_split(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        b: &Brep,
+        v0: VertexId,
+        sheet_of: &BTreeMap<FaceId, FaceId>,
+        tol: f64,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<Option<CornerSplit>> {
+        if pinches_an_outline(original, v0)? {
+            return Ok(None);
+        }
+        let mut edges = crate::topology::vertex::edges(original, v0, None)?;
+        edges.sort_unstable();
+        edges.dedup();
+        if edges.len() != 4 {
+            return Ok(None);
+        }
+        let p0 = original.vertex(v0)?.point;
+        let mut faces: Vec<FaceId> = Vec::new();
+        let mut pairs: Vec<[FaceId; 2]> = Vec::new();
+        for &e in &edges {
+            let [f1, f2] = edge::faces(original, e, None)?[..] else {
+                return Ok(None);
+            };
+            if f1 == f2 {
+                return Ok(None);
+            }
+            for f in [f1, f2] {
+                if !faces.contains(&f) {
+                    faces.push(f);
+                }
+            }
+            pairs.push([f1, f2]);
+        }
+        if faces.len() != 4 {
+            return Ok(None);
+        }
+        let mut sheets = Vec::with_capacity(4);
+        let mut all_planar = true;
+        for &f in &faces {
+            let Some(&sheet) = sheet_of.get(&f) else {
+                return Ok(None);
+            };
+            let Some(srf) = b.face(sheet)?.surface.as_ref() else {
+                return Ok(None);
+            };
+            if !matches!(srf.kind(), SurfaceKind::Plane(_)) {
+                all_planar = false;
+            }
+            sheets.push(sheet);
+        }
+        if all_planar {
+            return Ok(None);
+        }
+
+        let mut edge_end_pts: Vec<Point3> = Vec::new();
+        let mut max_margin = 0.0_f64;
+        for &sheet in &sheets {
+            max_margin = max2(max_margin, self.offset_extension_margin(sheet));
+            let Some(fu) = face2::upward_faceuse(b, sheet)? else {
+                continue;
+            };
+            for lu in &b.faceuse(fu)?.loopuses {
+                for u in eu::loopuse_edgeuses(b, *lu)? {
+                    if let Some(oe) = self.original_edge(original, b, u)? {
+                        if edges.contains(&oe) {
+                            let e_id = eu::edge(b, u)?.ok_or_else(|| null("eu without edge"))?;
+                            if let Some(c) = edge::create_trimmed_nurbs_curve(kernel, b, e_id)? {
+                                let ivl = c.natural_interval();
+                                let ps = c.evaluate_point(kernel, ivl.min())?;
+                                let pe = c.evaluate_point(kernel, ivl.max())?;
+                                let v_u = edgeuse_vertex(b, u)?;
+                                edge_end_pts.push(b.vertex(v_u)?.point);
+                                if ps.distance(p0) <= pe.distance(p0) {
+                                    edge_end_pts.push(ps);
+                                } else {
+                                    edge_end_pts.push(pe);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if edge_end_pts.is_empty() {
+            return Ok(None);
+        }
+        let ref_pt = edge_end_pts
+            .iter()
+            .copied()
+            .min_by(|a, c| a.distance(p0).total_cmp(&c.distance(p0)))
+            .unwrap_or(p0);
+        let search_radius = max2(4.0 * max_margin, 4.0 * ref_pt.distance(p0) + 1.0);
+
+        let mut exts = Vec::with_capacity(4);
+        let mut doms = Vec::with_capacity(4);
+        let mut outward_signs = Vec::with_capacity(4);
+        for (&of, &sheet) in faces.iter().zip(&sheets) {
+            let srf = b
+                .face(sheet)?
+                .surface
+                .as_ref()
+                .ok_or_else(|| null("sheet without surface"))?
+                .clone();
+            let key = (notifications.result_key_of)(EntityRef::Face(sheet)).key.0;
+            let margin = max2(self.offset_extension_margin(sheet), 2.0);
+            let ext = self
+                .get_create_extended_surface(kernel, key, &srf, margin)?
+                .clone();
+            let dom = ext.natural_uv_domain_with_nurb(kernel)?;
+            let _ = of;
+            let sign = match face2::upward_faceuse(b, sheet)? {
+                Some(fu) if b.faceuse(fu)?.orientation == OrientType::Opposite => -1.0,
+                _ => 1.0,
+            };
+            exts.push(ext);
+            doms.push(dom);
+            outward_signs.push(sign);
+        }
+
+        let on_surf = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<bool> {
+            let (Some(ext), Some(dom)) = (exts.get(idx), doms.get(idx)) else {
+                return Ok(false);
+            };
+            let sols = global_point_solve_starts(
+                kernel,
+                ext,
+                dom,
+                SolverOperation::Minimize,
+                pt,
+                tol,
+                SolutionRequested::Single,
+            )?;
+            Ok(sols.first().is_some_and(|s| s.solution_value <= tol))
+        };
+
+        let inside_surf = |kernel: &Kernel, idx: usize, pt: Point3| -> Result<bool> {
+            let (Some(ext), Some(dom), Some(&sign)) =
+                (exts.get(idx), doms.get(idx), outward_signs.get(idx))
+            else {
+                return Ok(false);
+            };
+            let sols = global_point_solve_starts(
+                kernel,
+                ext,
+                dom,
+                SolverOperation::Minimize,
+                pt,
+                tol,
+                SolutionRequested::Single,
+            )?;
+            let Some(sol) = sols.first() else {
+                return Ok(false);
+            };
+            let uv = Vec2::new(sol.parameters[0], sol.parameters[1]);
+            let foot = ext.evaluate_point(kernel, uv)?;
+            let n = ext.evaluate_normal(
+                kernel,
+                uv,
+                crate::nurbs::knots::Side::Left,
+                crate::nurbs::knots::Side::Left,
+            )?;
+            let Ok(n) = (n * sign).unitize() else {
+                return Ok(false);
+            };
+            Ok(n.dot(pt - foot) < -tol)
+        };
+
+        let triple_point =
+            |kernel: &mut Kernel, i: usize, j: usize, k_idx: usize| -> Result<Option<Point3>> {
+                let mut best: Option<(f64, Point3)> = None;
+                for &pt in &edge_end_pts {
+                    let d = pt.distance(ref_pt);
+                    if d > search_radius {
+                        continue;
+                    }
+                    if on_surf(kernel, i, pt)?
+                        && on_surf(kernel, j, pt)?
+                        && on_surf(kernel, k_idx, pt)?
+                        && best.is_none_or(|(bd, _)| d < bd)
+                    {
+                        best = Some((d, pt));
+                    }
+                }
+                if let Some((_, pt)) = best {
+                    return Ok(Some(pt));
+                }
+                let cost = |idx: usize| -> u8 {
+                    match exts.get(idx).map(Surface::kind) {
+                        Some(SurfaceKind::Plane(_)) => 0,
+                        Some(SurfaceKind::OffsetSurface(_) | SurfaceKind::ProceduralBlend(_)) => 3,
+                        Some(SurfaceKind::BSpline(_)) => 2,
+                        _ => 1,
+                    }
+                };
+                let mut idxs = [i, j, k_idx];
+                idxs.sort_by_key(|&x| cost(x));
+                let [s1, s2, s3] = idxs;
+                let (Some(e1), Some(e2), Some(e3)) = (exts.get(s1), exts.get(s2), exts.get(s3))
+                else {
+                    return Ok(None);
+                };
+                let (curves, status) =
+                    crate::intersect::api_intersectors::intersect_surfaces_within(
+                        kernel,
+                        e1,
+                        e2,
+                        Some(0.25 * tol),
+                    );
+                if status.is_err() {
+                    return Ok(None);
+                }
+                let mut best: Option<(f64, Point3)> = None;
+                for c in &curves {
+                    let Ok(hits) =
+                        crate::intersect::api_intersectors::intersect_curve_surface(kernel, c, e3)
+                    else {
+                        continue;
+                    };
+                    for &pt in &hits.points {
+                        let d = pt.distance(ref_pt);
+                        if d > search_radius {
+                            continue;
+                        }
+                        if on_surf(kernel, s1, pt)?
+                            && on_surf(kernel, s2, pt)?
+                            && on_surf(kernel, s3, pt)?
+                            && best.is_none_or(|(bd, _)| d < bd)
+                        {
+                            best = Some((d, pt));
+                        }
+                    }
+                }
+                Ok(best.map(|(_, p)| p))
+            };
+
+        for (a, c, bb, d) in [
+            (0, 1, 2, 3),
+            (0, 2, 1, 3),
+            (0, 3, 1, 2),
+            (1, 2, 0, 3),
+            (1, 3, 0, 2),
+            (2, 3, 0, 1),
+        ] {
+            let (Some(&fa), Some(&fb), Some(&fc)) = (faces.get(a), faces.get(bb), faces.get(c))
+            else {
+                continue;
+            };
+            if pairs.iter().any(|p| p.contains(&fa) && p.contains(&fc)) {
+                continue;
+            }
+            let (Some(t_b), Some(t_d)) = (
+                triple_point(kernel, a, bb, c)?,
+                triple_point(kernel, c, d, a)?,
+            ) else {
+                continue;
+            };
+            if t_b.distance(t_d) <= tol {
+                continue;
+            }
+            if inside_surf(kernel, d, t_b)? && inside_surf(kernel, bb, t_d)? {
+                return Ok(Some(CornerSplit { b: fb, t_b, t_d }));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn move_curved_edge_end(
+        &mut self,
+        kernel: &mut Kernel,
+        b: &mut Brep,
+        e: EdgeId,
+        at_start: bool,
+        target: Point3,
+        sf1: FaceId,
+        sf2: FaceId,
+        tol: f64,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
+            return Ok(());
+        };
+        let CurveKind::BSpline(mut curve) = trimmed.kind().clone() else {
+            return Ok(());
+        };
+        let ivl = curve.natural_interval();
+        let end_pt = curve.evaluate_point(if at_start { ivl.min() } else { ivl.max() })?;
+        let other_pt = curve.evaluate_point(if at_start { ivl.max() } else { ivl.min() })?;
+        if end_pt.distance(target) <= tol || other_pt.distance(target) <= tol {
+            return Ok(());
+        }
+        if let Some((at, dist)) = closest_on(kernel, &curve, &ivl, target, tol)? {
+            if dist <= tol {
+                let mut keep = if at_start {
+                    Extent1d::from_min_max(at, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), at)
+                };
+                if keep.length() > EFF_ZERO * (1.0 + ivl.max_dimension()) {
+                    curve.trim(kernel, &mut keep, TrimMode::Notify)?;
+                    let new_ivl = curve.natural_interval();
+                    set_edge_curve(kernel, b, e, curve, notifications)?;
+                    edge::set_interval(b, e, &new_ivl)?;
+                    return Ok(());
+                }
+            }
+        }
+        let mid_pt = curve.evaluate_point(ivl.evaluate(0.5))?;
+        let s1 = b
+            .face(sf1)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| null("sf1 no srf"))?
+            .clone();
+        let s2 = b
+            .face(sf2)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| null("sf2 no srf"))?
+            .clone();
+        let k1 = (notifications.result_key_of)(EntityRef::Face(sf1)).key.0;
+        let k2 = (notifications.result_key_of)(EntityRef::Face(sf2)).key.0;
+        let margin = max2(
+            max2(
+                self.offset_extension_margin(sf1),
+                self.offset_extension_margin(sf2),
+            ),
+            end_pt.distance(target) + 1.0,
+        );
+        let ext1 = self
+            .get_create_extended_surface(kernel, k1, &s1, margin)?
+            .clone();
+        let ext2 = self
+            .get_create_extended_surface(kernel, k2, &s2, margin)?
+            .clone();
+        let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
+            kernel,
+            &ext1,
+            &ext2,
+            Some(0.25 * tol),
+        );
+        if status.is_err() {
+            return Ok(());
+        }
+        let (start_pt, stop_pt) = if at_start {
+            (target, other_pt)
+        } else {
+            (other_pt, target)
+        };
+        for c in &curves {
+            let CurveKind::BSpline(sec) = c.kind() else {
+                continue;
+            };
+            let sivl = sec.natural_interval();
+            let (Some((t0, d0)), Some((t1, d1)), Some((tm, dm))) = (
+                closest_on(kernel, sec, &sivl, start_pt, tol)?,
+                closest_on(kernel, sec, &sivl, stop_pt, tol)?,
+                closest_on(kernel, sec, &sivl, mid_pt, tol)?,
+            ) else {
+                continue;
+            };
+            if d0 > tol || d1 > tol || dm > tol {
+                continue;
+            }
+            let (lo, hi) = (t0.min(t1), t0.max(t1));
+            if tm < lo - tol || tm > hi + tol || hi - lo <= EFF_ZERO * (1.0 + sivl.max_dimension())
+            {
+                continue;
+            }
+            let mut piece = sec.clone();
+            let mut keep = Extent1d::from_min_max(lo, hi);
+            piece.trim(kernel, &mut keep, TrimMode::Notify)?;
+            if t0 > t1 {
+                let whole = piece.natural_interval();
+                piece.reverse_parameterization(&whole)?;
+            }
+            let new_ivl = piece.natural_interval();
+            set_edge_curve(kernel, b, e, piece, notifications)?;
+            edge::set_interval(b, e, &new_ivl)?;
+            return Ok(());
+        }
+        Ok(())
+    }
+
     fn gap_site(
         &self,
         original: &Brep,
