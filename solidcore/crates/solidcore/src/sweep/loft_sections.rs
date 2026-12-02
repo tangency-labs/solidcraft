@@ -14,6 +14,7 @@
 //! | `correspond` (private)     | (none; SolidCraft's `loft_pairing::correspond`) |
 //! | `circle_breaks` (private)  | (none; SolidCraft's `numbered::circle_breaks`) |
 //! | [`match_loft_section_runs`] | (none) |
+//! | [`SectionPoint`], [`ShownConnector`], [`LoftMatch`] | (none) |
 //! | [`runs`]                   | (none) |
 //!
 //! **Winding.** Each section winds the way the section before it does about the normal they
@@ -51,6 +52,13 @@
 //! first section with a feature, starts a section that is one smooth run at its point nearest the
 //! start of the section it is paired with, and gives the runs to [`runs`], which joins each into
 //! one curve at the speed its pieces meet with.
+//!
+//! **Connectors and rails.** A connector is a point on every section the walls must join: each
+//! point is a vertex of its section, and the vertices between two connectors pair as they would
+//! without them, inside that strip (the walk through the grid is held at the connectors' pairs).
+//! A rail cuts nothing: it turns a full circle's breaks, and the start of a section that is one
+//! smooth run, so the rail's points pair. A circle's breaks are carried through the shared frame
+//! from the section it follows, so a circle at an angle to it splits as one beside it does.
 //!
 //! Deviations: the divide and conquer over the starts recurses at most [`MAX_DEPTH`] (64) deep,
 //! well above the log2 of any grid within [`MAX_CELLS`] (about 22).
@@ -571,20 +579,64 @@ fn is_circle(segs: &[Seg2]) -> bool {
         })
 }
 
-/// A loop as the matching carries it: its segments, the given segments each runs over, and
+/// What a vertex of a loop is besides hard or soft: the connector pinned there (its place in
+/// the list given), and whether it is one of the section's own vertices (given, a connector's
+/// point or the start a smooth section is given) rather than where a vertex of another section
+/// landed on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    pin: Option<usize>,
+    own: bool,
+}
+
+impl Mark {
+    /// A vertex of the section's own, pinned to no connector.
+    const OWN: Mark = Mark {
+        pin: None,
+        own: true,
+    };
+    /// Where a vertex of another section landed.
+    const LANDED: Mark = Mark {
+        pin: None,
+        own: false,
+    };
+
+    /// One vertex standing for two (a segment of no length between them dropped): pinned
+    /// where either is, its own where either is.
+    fn merged(self, other: Mark) -> Mark {
+        Mark {
+            pin: self.pin.or(other.pin),
+            own: self.own || other.own,
+        }
+    }
+}
+
+/// A loop as the matching carries it: its segments, the given segments each runs over,
 /// whether the vertex each starts at is a feature the other sections' vertices pair with
-/// (`hard`; see "Runs of one curve" in the module notes). A missing entry is hard.
+/// (`hard`; see "Runs of one curve" in the module notes; a missing entry is hard), and what
+/// else that vertex is (`marks`; a missing entry is [`Mark::OWN`]).
 #[derive(Clone, Debug)]
 struct Traced {
     segs: Vec<Seg2>,
     from: Vec<Vec<usize>>,
     hard: Vec<bool>,
+    marks: Vec<Mark>,
 }
 
 impl Traced {
     /// Whether vertex `i` is hard (a missing entry is).
     fn is_hard(&self, i: usize) -> bool {
         self.hard.get(i).copied().unwrap_or(true)
+    }
+
+    /// What vertex `i` is (a missing entry is [`Mark::OWN`]).
+    fn mark(&self, i: usize) -> Mark {
+        self.marks.get(i).copied().unwrap_or(Mark::OWN)
+    }
+
+    /// The first vertex pinned to connector `c`.
+    fn pinned(&self, c: usize) -> Option<usize> {
+        (0..self.segs.len()).find(|&i| self.mark(i).pin == Some(c))
     }
 
     fn reversed(&self) -> Traced {
@@ -595,6 +647,7 @@ impl Traced {
             // Segment j of the reversed loop starts where segment n - 1 - j ended: at the start of
             // segment n - j.
             hard: (0..n).map(|j| self.is_hard(wrap(n - j, n))).collect(),
+            marks: (0..n).map(|j| self.mark(wrap(n - j, n))).collect(),
         }
     }
 
@@ -618,21 +671,36 @@ impl Traced {
             self.from = rotated(&self.from, k);
             let hard: Vec<bool> = (0..self.segs.len()).map(|i| self.is_hard(i)).collect();
             self.hard = rotated(&hard, k);
+            let marks: Vec<Mark> = (0..self.segs.len()).map(|i| self.mark(i)).collect();
+            self.marks = rotated(&marks, k);
         }
     }
 
     /// Each segment `i` split at the parameters `cuts[i]` (increasing, inside (0, 1)), every
     /// piece over what its segment ran over; the vertex of cut `j` of segment `i` hard as
-    /// `hard[i][j]` says (a missing entry is hard).
+    /// `hard[i][j]` says (a missing entry is hard), and where another section's vertex landed.
     fn cut(&self, cuts: &[Vec<f64>], hard: &[Vec<bool>]) -> Option<Traced> {
+        self.cut_marked(cuts, hard, &[])
+    }
+
+    /// [`Traced::cut`] with the vertex of cut `j` of segment `i` marked as `marks[i][j]` says (a
+    /// missing entry is [`Mark::LANDED`]).
+    fn cut_marked(
+        &self,
+        cuts: &[Vec<f64>],
+        hard: &[Vec<bool>],
+        marks: &[Vec<Mark>],
+    ) -> Option<Traced> {
         let mut out = Traced {
             segs: Vec::new(),
             from: Vec::new(),
             hard: Vec::new(),
+            marks: Vec::new(),
         };
         for (i, s) in self.segs.iter().enumerate() {
             let from = self.from.get(i)?;
             out.hard.push(self.is_hard(i));
+            out.marks.push(self.mark(i));
             let (mut rest, mut done) = (*s, 0.0);
             // A conic's remaining piece as homogeneous control points: `conic` scales a piece's
             // end weights to one, which changes its parameter other than linearly, so the next
@@ -665,6 +733,13 @@ impl Traced {
                 out.from.push(from.clone());
                 out.hard
                     .push(hard.get(i).and_then(|h| h.get(j)).copied().unwrap_or(true));
+                out.marks.push(
+                    marks
+                        .get(i)
+                        .and_then(|m| m.get(j))
+                        .copied()
+                        .unwrap_or(Mark::LANDED),
+                );
                 rest = after;
                 done = t;
             }
@@ -693,9 +768,12 @@ impl Traced {
             segs: Vec::new(),
             from: Vec::new(),
             hard: Vec::new(),
+            marks: Vec::new(),
         };
-        // A dropped segment's vertex is the next kept one's: hard where either is.
+        // A dropped segment's vertex is the next kept one's: hard where either is, and marked
+        // as both.
         let mut pending = false;
+        let mut pending_mark: Option<Mark> = None;
         for step in 0..n {
             let i = wrap(first + step, n);
             let from = self.from.get(i)?;
@@ -703,9 +781,15 @@ impl Traced {
                 out.segs.push(*self.segs.get(i)?);
                 out.from.push(from.clone());
                 out.hard.push(self.is_hard(i) || pending);
+                let own = self.mark(i);
+                out.marks
+                    .push(pending_mark.map_or(own, |m| own.merged(m)));
                 pending = false;
+                pending_mark = None;
             } else {
                 pending |= self.is_hard(i);
+                let own = self.mark(i);
+                pending_mark = Some(pending_mark.map_or(own, |m| m.merged(own)));
                 if let Some(last) = out.from.last_mut() {
                     last.extend(from.iter().copied());
                     last.sort_unstable();
@@ -717,6 +801,9 @@ impl Traced {
             if let Some(h) = out.hard.first_mut() {
                 *h = true;
             }
+        }
+        if let (Some(m), Some(first)) = (pending_mark, out.marks.first_mut()) {
+            *first = first.merged(m);
         }
         // The segments of no length before the first kept one came round last, onto the piece
         // before them; the loop still starts at the first kept segment from its start.
@@ -765,6 +852,11 @@ impl Frame {
 
     fn dir(&self, d: Vec2) -> Vec2 {
         Vec2::new(dot(self.u, d), dot(self.v, d))
+    }
+
+    /// The plane direction of the shared direction `q` ([`Frame::dir`] undone).
+    fn undir(&self, q: Vec2) -> Vec2 {
+        self.u * q.x + self.v * q.y
     }
 
     /// The plane point of the shared point `q`.
@@ -1462,11 +1554,105 @@ enum Place {
     On(usize, f64),
 }
 
-/// The correspondence between loop `a` (in frame `fa`) and loop `b` (in frame `fb`): both wound
-/// counter-clockwise in the shared frame. Between two pairs, the lone vertices of each loop land
-/// on the other at the same share of the length between the pairs; with no pair at all, each
-/// lands on the nearest point of the segment its walk puts it on.
-fn correspond(a: &Traced, fa: Frame, b: &Traced, fb: Frame) -> Result<Correspondence> {
+/// The correspondence between loop `a` (in frame `fa`) and loop `b` (in frame `fb`, section
+/// `section` of the loft): both wound counter-clockwise in the shared frame. Between two pairs,
+/// the lone vertices of each loop land on the other at the same share of the length between the
+/// pairs; with no pair at all, each lands on the nearest point of the segment its walk puts it
+/// on. Vertices pinned to one connector on both loops pair: `a` is paired from its first pinned
+/// vertex, and the cuts and the start are given back in `a`'s own numbering.
+fn correspond(
+    a: &Traced,
+    fa: Frame,
+    b: &Traced,
+    fb: Frame,
+    section: usize,
+) -> Result<Correspondence> {
+    let m = a.segs.len();
+    let Some(k) = (0..m).find(|&i| a.mark(i).pin.is_some()).filter(|&k| k > 0) else {
+        return pair_loops(a, fa, b, fb, section);
+    };
+    let mut turned = a.clone();
+    turned.rotate_left(k);
+    let c = pair_loops(&turned, fa, b, fb, section)?;
+    // Segment i of the turned loop is segment i + k of `a`, and `a`'s vertex 0 is the turned
+    // loop's vertex m - k: once cut, after every cut before it.
+    let v = wrap(m - k, m);
+    let at = v + c.a_cuts.iter().take(v).map(Vec::len).sum::<usize>();
+    let count = c.b_cuts.iter().map(Vec::len).sum::<usize>() + b.segs.len();
+    Ok(Correspondence {
+        a_cuts: rotated(&c.a_cuts, v),
+        b_cuts: c.b_cuts,
+        a_hard: rotated(&c.a_hard, v),
+        b_hard: c.b_hard,
+        b_start: wrap(c.b_start + at, count),
+    })
+}
+
+/// The columns of `b` the pinned vertices of `a` pair with, in order round `a` from its vertex
+/// 0 (which is pinned): `(row, column)`, each column counted on round `b` from the first's so
+/// they increase within one turn.
+fn pinned_pairs(a: &Traced, b: &Traced, section: usize) -> Result<Vec<(usize, usize)>> {
+    let n = b.segs.len();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut last_pin: Option<usize> = None;
+    for i in 0..a.segs.len() {
+        let Some(c) = a.mark(i).pin else {
+            continue;
+        };
+        let j = b.pinned(c).ok_or_else(unpaired)?;
+        let mut col = j;
+        if let Some(&(_, prev)) = out.last() {
+            // At most one turn on: the pins are within one turn of the first.
+            if col <= prev {
+                col += n * ((prev - col).checked_div(n).unwrap_or(0) + 1);
+            }
+        }
+        if let (Some(&(_, first)), Some(p)) = (out.first(), last_pin) {
+            if col >= first + n {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftConnectorsCross {
+                        first: p,
+                        second: c,
+                        section,
+                    },
+                ));
+            }
+        }
+        out.push((i, col));
+        last_pin = Some(c);
+    }
+    Ok(out)
+}
+
+/// The column bounds of every row (0 to m) that force a walk from (0, `pins[0].1`) through each
+/// pinned pair: row `i_p` only at its column `c_p`, and the rows after it from `c_p + 1` up to
+/// the next pin's column (the last ones up to one turn on from the start).
+fn pinned_bounds(m: usize, n: usize, pins: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
+    let s = pins.first().map_or(0, |p| p.1);
+    let (mut lo, mut hi) = (vec![s; m + 1], vec![s + n; m + 1]);
+    for (q, &(i, c)) in pins.iter().enumerate() {
+        let (next_row, next_col) = pins.get(q + 1).copied().unwrap_or((m + 1, s + n));
+        if let (Some(l), Some(h)) = (lo.get_mut(i), hi.get_mut(i)) {
+            (*l, *h) = (c, c);
+        }
+        for r in i + 1..next_row.min(m + 1) {
+            if let (Some(l), Some(h)) = (lo.get_mut(r), hi.get_mut(r)) {
+                (*l, *h) = (c + 1, next_col);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// [`correspond`] for `a` started at its first pinned vertex, if it has any.
+fn pair_loops(
+    a: &Traced,
+    fa: Frame,
+    b: &Traced,
+    fb: Frame,
+    section: usize,
+) -> Result<Correspondence> {
     let (ha, hb): (Vec<bool>, Vec<bool>) = (
         (0..a.segs.len()).map(|i| a.is_hard(i)).collect(),
         (0..b.segs.len()).map(|i| b.is_hard(i)).collect(),
@@ -1476,7 +1662,24 @@ fn correspond(a: &Traced, fa: Frame, b: &Traced, fb: Frame) -> Result<Correspond
         b: Side::new(&b.segs, &hb, fb)?,
     };
     let (m, n) = (g.a.count(), g.b.count());
-    let w = if (m + 1).saturating_mul(n + 1) > MAX_CELLS {
+    let pins = pinned_pairs(a, b, section)?;
+    let cells = (m + 1).saturating_mul(n + 1);
+    let w = if let Some(&(_, s)) = pins.first() {
+        // Pinned pairs are a walk's fixed nodes: the whole grid is searched between them, from
+        // the first, with no search over the starts.
+        if cells > MAX_CELLS {
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftConnectorsTooLarge {
+                    first: m,
+                    second: n,
+                    most: MAX_CELLS,
+                },
+            ));
+        }
+        let (lo, hi) = pinned_bounds(m, n, &pins);
+        walk(&g, s, &lo, &hi).ok_or_else(unpaired)?
+    } else if cells > MAX_CELLS {
         banded_walk(&g, true, MAX_CELLS)?
     } else {
         best_walk(&g)?
@@ -1993,15 +2196,15 @@ fn circle_resampled(
         segs,
         from,
         hard: Vec::new(),
+        marks: Vec::new(),
     })
 }
 
 // --- Matching ------------------------------------------------------------------------------
 
-/// A section wound for the matching: its plane, its loop, whether its plane faces back from the
-/// one before, and its frame for the pairing.
+/// A section wound for the matching: its plane's axes, its loop, whether its plane faces back
+/// from the one before, and its frame for the pairing.
 struct Wound {
-    origin: Vec3,
     x: Vec3,
     y: Vec3,
     l: Traced,
@@ -2109,7 +2312,474 @@ pub fn match_loft_sections(
     sections: &[LoftSection],
     max_segments: usize,
 ) -> Result<Vec<MatchedSection>> {
-    match_loft_section_runs(sections, &[], max_segments)
+    match_loft_section_runs(sections, &[], &[], &[], max_segments).map(|m| m.sections)
+}
+
+/// A point of a loft section as given: the piece (a [`LoftSection::segs`] index) and the
+/// fraction of that piece's own parameter, in [0, 1] (0 its start, 1 its end).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionPoint {
+    /// The piece, a [`LoftSection::segs`] index.
+    pub piece: usize,
+    /// The fraction of the piece's own parameter.
+    pub fraction: f64,
+}
+
+/// A connector of the matched sections ([`match_loft_section_runs`]): one of those given, or a
+/// pair of vertices the match found by itself (each section's vertex there is one of its own
+/// and pairs, on every section that is not a full circle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownConnector {
+    /// The connector given (its place in the list), `None` for one the match found.
+    pub connector: Option<usize>,
+    /// The vertex of every matched section it runs through: the start of segment `vertex`.
+    pub vertex: usize,
+    /// Its point on each section as given, in loft order.
+    pub points: Vec<SectionPoint>,
+}
+
+/// The sections as [`match_loft_section_runs`] matches them, and the connectors it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftMatch {
+    /// The matched sections, in loft order.
+    pub sections: Vec<MatchedSection>,
+    /// The connectors, in the order of their vertices.
+    pub shown: Vec<ShownConnector>,
+}
+
+/// A connector's or a rail's points, as the order checks name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    Connector(usize),
+    Rail(usize),
+}
+
+/// The refusal of two points of `section` that come round in another order than round the
+/// first section.
+fn crossing(a: Label, b: Label, section: usize) -> SolidError {
+    let failure = match (a, b) {
+        (Label::Connector(first), Label::Connector(second)) => SweepFailure::LoftConnectorsCross {
+            first,
+            second,
+            section,
+        },
+        (Label::Connector(connector), Label::Rail(rail))
+        | (Label::Rail(rail), Label::Connector(connector)) => {
+            SweepFailure::LoftConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            }
+        }
+        (Label::Rail(first), Label::Rail(second)) => SweepFailure::LoftRailsCross {
+            first,
+            second,
+            section,
+        },
+    };
+    SolidError::sweep(OP, failure)
+}
+
+/// Where the point `p` of section `s` lies along the section's loop as the match winds it
+/// (`back`: [`Traced::oriented`]), from its start, and the loop's length.
+fn wound_position(s: &LoftSection, p: &SectionPoint, back: bool) -> Option<(f64, f64)> {
+    let lengths: Vec<f64> = s.segs.iter().map(length).collect();
+    let total: f64 = lengths.iter().sum();
+    let seg = s.segs.get(p.piece)?;
+    let along = lengths.iter().take(p.piece).sum::<f64>() + length_to(seg, p.fraction);
+    // As `oriented` turns the loop: round when clockwise, and again when facing back.
+    let reversed = !(signed_area(&s.segs) >= 0.0) != back;
+    let at = if reversed { total - along } else { along };
+    (total.is_finite() && total > 0.0 && at.is_finite()).then(|| (at.rem_euclid(total), total))
+}
+
+/// The connectors' and rails' points checked against each other: every point on its section,
+/// no two connectors meeting on one section and not on all, and every three points round every
+/// section in the order they come round the first. For each connector, the earlier connector it
+/// is (meeting it on every section), if any.
+fn checked_points(
+    sections: &[LoftSection],
+    backs: &[bool],
+    connectors: &[Vec<SectionPoint>],
+    guides: &[Vec<SectionPoint>],
+) -> Result<Vec<Option<usize>>> {
+    let count = sections.len();
+    let mut labels: Vec<Label> = Vec::new();
+    let mut places: Vec<Vec<(f64, f64)>> = Vec::new();
+    let lists = connectors
+        .iter()
+        .enumerate()
+        .map(|(c, p)| (Label::Connector(c), p))
+        .chain(guides.iter().enumerate().map(|(r, p)| (Label::Rail(r), p)));
+    for (label, points) in lists {
+        let off = |section: usize| {
+            SolidError::sweep(
+                OP,
+                match label {
+                    Label::Connector(connector) => SweepFailure::LoftConnectorOffSection {
+                        connector,
+                        section,
+                    },
+                    Label::Rail(rail) => SweepFailure::LoftRailOffSection { rail, section },
+                },
+            )
+        };
+        if points.len() != count {
+            return Err(off(points.len().min(count.saturating_sub(1))));
+        }
+        let mut row = Vec::new();
+        for (si, (s, p)) in sections.iter().zip(points).enumerate() {
+            let on = s.segs.get(p.piece).is_some() && (0.0..=1.0).contains(&p.fraction);
+            let at = backs
+                .get(si)
+                .filter(|_| on)
+                .and_then(|b| wound_position(s, p, *b))
+                .ok_or_else(|| off(si))?;
+            row.push(at);
+        }
+        labels.push(label);
+        places.push(row);
+    }
+    let at = |x: usize, si: usize| places.get(x).and_then(|r| r.get(si)).copied();
+    let near = |a: (f64, f64), b: (f64, f64)| {
+        let d = (a.0 - b.0).abs();
+        d.min(a.1 - d) < MIN_EDGE
+    };
+    // Connectors come first in `labels`.
+    let mut same: Vec<Option<usize>> = vec![None; connectors.len()];
+    for c in 0..connectors.len() {
+        for d in 0..c {
+            if same.get(d).copied().flatten().is_some() {
+                continue;
+            }
+            let meets: Vec<bool> = (0..count)
+                .map(|si| at(c, si).zip(at(d, si)).is_some_and(|(p, q)| near(p, q)))
+                .collect();
+            if meets.iter().all(|m| *m) {
+                if let Some(x) = same.get_mut(c) {
+                    *x = Some(d);
+                }
+                break;
+            }
+            if let Some(section) = meets.iter().position(|m| *m) {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftConnectorsCoincide {
+                        first: d,
+                        second: c,
+                        section,
+                    },
+                ));
+            }
+        }
+    }
+    let live: Vec<usize> = (0..labels.len())
+        .filter(|&x| match labels.get(x) {
+            Some(Label::Connector(c)) => same.get(*c).copied().flatten().is_none(),
+            Some(Label::Rail(_)) => true,
+            None => false,
+        })
+        .collect();
+    // Which way round three points come on a section: `None` where two of them meet.
+    let turn = |x: usize, y: usize, z: usize, si: usize| -> Option<bool> {
+        let ((px, l), (py, _), (pz, _)) = (at(x, si)?, at(y, si)?, at(z, si)?);
+        let (ry, rz) = ((py - px).rem_euclid(l), (pz - px).rem_euclid(l));
+        (ry >= MIN_EDGE && rz >= MIN_EDGE && (ry - rz).abs() >= MIN_EDGE).then_some(ry < rz)
+    };
+    for (a, &x) in live.iter().enumerate() {
+        for (b, &y) in live.iter().enumerate().skip(a + 1) {
+            for &z in live.iter().skip(b + 1) {
+                let mut first: Option<bool> = None;
+                for si in 0..count {
+                    let Some(t) = turn(x, y, z, si) else {
+                        continue;
+                    };
+                    match first {
+                        None => first = Some(t),
+                        Some(f) if f != t => {
+                            let label = |i: usize| labels.get(i).copied().ok_or_else(unpaired);
+                            let (ly, lz) = (label(y)?, label(z)?);
+                            let pair = if matches!((ly, lz), (Label::Rail(_), Label::Rail(_))) {
+                                (label(x)?, ly)
+                            } else {
+                                (ly, lz)
+                            };
+                            return Err(crossing(pair.0, pair.1, si));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(same)
+}
+
+/// The given loop of section `section` (its segments as given) with each connector's point a
+/// hard vertex pinned to the connector: a vertex it is within [`MIN_EDGE`] of (along the loop),
+/// otherwise a cut of its piece. Connectors that are an earlier one (`same`) are left out.
+fn pinned_loop(
+    given: &Traced,
+    section: usize,
+    connectors: &[Vec<SectionPoint>],
+    same: &[Option<usize>],
+) -> Result<Traced> {
+    let n = given.segs.len();
+    let mut out = given.clone();
+    out.hard = (0..n).map(|i| given.is_hard(i)).collect();
+    out.marks = (0..n).map(|i| given.mark(i)).collect();
+    let mut cuts: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n];
+    for (c, points) in connectors.iter().enumerate() {
+        if same.get(c).copied().flatten().is_some() {
+            continue;
+        }
+        let p = points.get(section).ok_or_else(unpaired)?;
+        let seg = given.segs.get(p.piece).ok_or_else(unpaired)?;
+        let (along, whole) = (length_to(seg, p.fraction), length(seg));
+        let vertex = if along < MIN_EDGE {
+            Some(p.piece)
+        } else if whole - along < MIN_EDGE {
+            Some(wrap(p.piece + 1, n))
+        } else {
+            None
+        };
+        match vertex {
+            Some(v) => {
+                let mark = out.marks.get_mut(v).ok_or_else(unpaired)?;
+                if let Some(first) = mark.pin {
+                    return Err(SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftConnectorsCoincide {
+                            first,
+                            second: c,
+                            section,
+                        },
+                    ));
+                }
+                mark.pin = Some(c);
+                *out.hard.get_mut(v).ok_or_else(unpaired)? = true;
+            }
+            None => cuts
+                .get_mut(p.piece)
+                .ok_or_else(unpaired)?
+                .push((p.fraction, c)),
+        }
+    }
+    for c in &mut cuts {
+        c.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let ts: Vec<Vec<f64>> = cuts
+        .iter()
+        .map(|c| c.iter().map(|x| x.0).collect())
+        .collect();
+    if !ts.iter().all(|t| valid_cuts(t)) {
+        return Err(unpaired());
+    }
+    let hard: Vec<Vec<bool>> = cuts.iter().map(|c| vec![true; c.len()]).collect();
+    let marks: Vec<Vec<Mark>> = cuts
+        .iter()
+        .map(|c| {
+            c.iter()
+                .map(|x| Mark {
+                    pin: Some(x.1),
+                    own: true,
+                })
+                .collect()
+        })
+        .collect();
+    out.cut_marked(&ts, &hard, &marks).ok_or_else(unpaired)
+}
+
+/// A point a circle's breaks keep where it follows a loop: `x` the followed loop's vertex
+/// number it lies at (a fraction of the way along the segment after it, for a rail's point),
+/// `angle` its direction from the circle's centre in the circle's plane.
+#[derive(Clone, Copy, Debug)]
+struct Pin {
+    x: f64,
+    angle: f64,
+    label: Label,
+}
+
+/// The full circle `circle` re-split at the `n` vertices of the loop `followed` it follows (in
+/// that loop's order: counter-clockwise in its plane, clockwise when `back`), keeping the
+/// `pins`. Vertex i lands where today's rule puts it ([`circle_breaks`]: at the followed
+/// directions `angles` when they go round once in order, else at the `fractions` of the
+/// perimeter), turned and spread so each pin's followed place lands at its angle: between two
+/// pins in order, each break at the same share of today's angle between them.
+fn circle_pinned(
+    circle: &Traced,
+    back: bool,
+    followed: &Traced,
+    angles: &[f64],
+    fractions: &[f64],
+    pins: &[Pin],
+    section: usize,
+) -> Result<Traced> {
+    use std::f64::consts::TAU;
+    let n = followed.segs.len();
+    let Some(Seg2::Arc { center, radius, .. }) = circle.segs.first().copied() else {
+        return Err(unpaired());
+    };
+    if n == 0 || pins.is_empty() {
+        return Err(unpaired());
+    }
+    let sign = if back { -1.0 } else { 1.0 };
+    let nf = n as f64;
+    // Today's break of each followed vertex, measured along the travel: increasing over one
+    // turn.
+    let along: Vec<f64> = angles.iter().map(|a| sign * a).collect();
+    let today: Vec<f64> = match (along.len() == n).then(|| one_turn(&along)).flatten() {
+        Some(run) => run,
+        None => {
+            let start = along
+                .first()
+                .copied()
+                .filter(|a| a.is_finite())
+                .unwrap_or(0.0);
+            let f: Vec<f64> = if usable_fractions(n, fractions) {
+                fractions.to_vec()
+            } else {
+                (0..n).map(|i| i as f64 / nf).collect()
+            };
+            f.iter().map(|f| start + TAU * f).collect()
+        }
+    };
+    // Today's angle of a place `x` round the followed loop (any number of turns on): between
+    // the breaks of the segment it is on, by the segment's parameter.
+    let first_today = today.first().copied().unwrap_or(0.0);
+    let today_at = |x: f64| -> f64 {
+        let turns = (x / nf).floor();
+        let r = x - turns * nf;
+        let k = (r.floor().max(0.0) as usize).min(n - 1);
+        let t = r - k as f64;
+        let a = today.get(k).copied().unwrap_or(first_today);
+        let b = today.get(k + 1).copied().unwrap_or(first_today + TAU);
+        a + t * (b - a) + TAU * turns
+    };
+    // The pins in order round the followed loop, their angles along the travel unwrapped to
+    // increase within one turn: otherwise two of them cross.
+    let mut order: Vec<Pin> = pins.to_vec();
+    order.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut kept: Vec<Pin> = Vec::new();
+    for p in order {
+        let mut q = p;
+        q.angle = sign * p.angle;
+        let Some(&last) = kept.last() else {
+            kept.push(q);
+            continue;
+        };
+        let first = kept.first().map_or(last.angle, |f| f.angle);
+        let step = (q.angle - last.angle).rem_euclid(TAU);
+        let same_x = (q.x - last.x).abs() <= 1e-12;
+        if same_x && step.min(TAU - step) <= MIN_SWEEP {
+            // One place pinned twice (a rail through a connector's point).
+            continue;
+        }
+        q.angle = last.angle + step;
+        if same_x || step <= MIN_SWEEP || q.angle >= first + TAU - MIN_SWEEP {
+            return Err(crossing(last.label, q.label, section));
+        }
+        kept.push(q);
+    }
+    let (Some(&head), Some(&tail)) = (kept.first(), kept.last()) else {
+        return Err(unpaired());
+    };
+    // Each vertex at its share of today's angle between the pins either side of it.
+    let mut turned: Vec<f64> = Vec::new();
+    for i in 0..n {
+        let xi = i as f64;
+        let (from, x, wrapped) = match kept.iter().rposition(|p| p.x <= xi + 1e-12) {
+            Some(q) => (q, xi, false),
+            None => (kept.len() - 1, xi + nf, true),
+        };
+        let p = kept.get(from).copied().unwrap_or(tail);
+        let (qx, qa) = match kept.get(from + 1) {
+            Some(q) => (q.x, q.angle),
+            None => (head.x + nf, head.angle + TAU),
+        };
+        let span = today_at(qx) - today_at(p.x);
+        if !(span > 0.0 && span.is_finite()) {
+            return Err(unpaired());
+        }
+        let phi = p.angle + (today_at(x) - today_at(p.x)) * (qa - p.angle) / span;
+        turned.push(if wrapped { phi - TAU } else { phi });
+    }
+    let (Some(&lo), Some(&hi)) = (turned.first(), turned.last()) else {
+        return Err(unpaired());
+    };
+    if !turned
+        .iter()
+        .zip(turned.iter().skip(1))
+        .all(|(a, b)| b - a > MIN_SWEEP)
+        || !(hi - lo < TAU - MIN_SWEEP)
+    {
+        return Err(unpaired());
+    }
+    let segs: Vec<Seg2> = (0..n)
+        .filter_map(|i| {
+            let a = *turned.get(i)?;
+            let b = turned.get(i + 1).copied().unwrap_or(lo + TAU);
+            Some(Seg2::Arc {
+                center,
+                radius,
+                start: sign * a,
+                sweep: sign * (b - a),
+            })
+        })
+        .collect();
+    let from = arc_overlaps(&segs, &circle.segs)
+        .into_iter()
+        .map(|js| {
+            js.iter()
+                .filter_map(|j| circle.from.get(*j))
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<usize>>()
+                .into_iter()
+                .collect()
+        })
+        .collect();
+    Ok(Traced {
+        segs,
+        from,
+        hard: Vec::new(),
+        marks: (0..n).map(|i| followed.mark(i)).collect(),
+    })
+}
+
+/// The point of `l` nearest the plane point `p`: how far along the loop it is from its start,
+/// and the loop's length.
+fn along_loop(l: &Traced, p: Vec2) -> Option<(f64, f64)> {
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (e, s) in l.segs.iter().enumerate() {
+        let (t, d) = nearest_closely(s, p);
+        if best.is_none_or(|b| d < b.2) {
+            best = Some((e, t, d));
+        }
+    }
+    let (e, t, _) = best?;
+    let along = l.segs.iter().take(e).map(length).sum::<f64>() + length_to(l.segs.get(e)?, t);
+    let total: f64 = l.segs.iter().map(length).sum();
+    (total > 0.0 && total.is_finite() && along.is_finite()).then_some((along, total))
+}
+
+/// The closed loop `l` (one smooth run) started so that its point nearest `here` lies at the
+/// same share of its length from the start as the point of `other` nearest `there` lies along
+/// `other` from its start: a rail through both pairs them.
+fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Option<Traced> {
+    let (at_other, total_other) = along_loop(other, there)?;
+    let (at, total) = along_loop(l, here)?;
+    let start = (at - at_other / total_other * total).rem_euclid(total);
+    let mut before = 0.0;
+    let last = l.segs.len().checked_sub(1)?;
+    for (e, s) in l.segs.iter().enumerate() {
+        let len = length(s);
+        if start < before + len || e == last {
+            return started_at(l, e, param_at(s, start - before, len));
+        }
+        before += len;
+    }
+    None
 }
 
 /// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
@@ -2125,13 +2795,41 @@ pub fn match_loft_sections(
 /// matched `joins` say which segments go on the run of the one before: where no section has a
 /// feature. With no `joins`, the sections match exactly as [`match_loft_sections`] matches them.
 ///
+/// `connectors` are points the walls must join: each one point on every section, in loft
+/// order. Each point is a hard vertex of its section (a vertex within [`MIN_EDGE`] along the
+/// loop of it, otherwise a cut of its piece), and the points of one connector pair: between two
+/// connectors the vertices pair as without them, within that strip; a full circle's breaks keep
+/// the connector's point and spread between the points at the shares of today's angles.
+/// Connectors meeting on every section are one.
+///
+/// `guides` are a loft's rails, each one point on every section where it meets it, in loft
+/// order. A rail cuts nothing and pairs no vertex: it turns the pairing of smooth sections. A
+/// full circle's breaks turn (one rail) or turn and spread (two) so each rail's point on it
+/// pairs with the rail's point on the loop it follows, at that loop's segment parameter; a
+/// section that is one smooth run starts where the first rail's point lies at the share of its
+/// length the rail's point on the section before lies at along that one. Rails go before
+/// connectors: a circle with both keeps them all.
+///
+/// The match comes back with the connectors it shows ([`ShownConnector`]): every connector
+/// given, and every vertex where each section that is not a full circle has a hard vertex of
+/// its own. With no connectors and no guides, the sections match exactly as without them.
+///
 /// # Errors
-/// As [`match_loft_sections`].
+/// As [`match_loft_sections`]; [`SolidError::Failed`] with
+/// [`SweepFailure::LoftConnectorOffSection`] or [`SweepFailure::LoftRailOffSection`] for a
+/// point that is not on its section (or a list without one point a section),
+/// [`SweepFailure::LoftConnectorsCoincide`] for two connectors meeting on a section but not on
+/// all, [`SweepFailure::LoftConnectorsCross`], [`SweepFailure::LoftConnectorCrossesRail`] or
+/// [`SweepFailure::LoftRailsCross`] for points that come round a section in another order than
+/// round the first, and [`SweepFailure::LoftConnectorsTooLarge`] for connectors on sections
+/// whose pairing grid is past [`MAX_CELLS`].
 pub fn match_loft_section_runs(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
+    connectors: &[Vec<SectionPoint>],
+    guides: &[Vec<SectionPoint>],
     max_segments: usize,
-) -> Result<Vec<MatchedSection>> {
+) -> Result<LoftMatch> {
     let joined = !joins.is_empty();
     let first = sections.first().ok_or(SolidError::InvalidInput {
         operation: OP,
@@ -2192,6 +2890,7 @@ pub fn match_loft_section_runs(
     // takes one normal onto the other.
     let (mut normal, mut axis) = (first_normal, first.x);
     let mut wound: Vec<Wound> = Vec::new();
+    let mut givens: Vec<Traced> = Vec::new();
     let mut before: Option<Vec3> = None;
     for (si, s) in sections.iter().enumerate() {
         let pn = cross3(s.x, s.y);
@@ -2231,6 +2930,7 @@ pub fn match_loft_section_runs(
             segs: s.segs.clone(),
             from: (0..s.segs.len()).map(|i| vec![i]).collect(),
             hard,
+            marks: Vec::new(),
         };
         let l = given.oriented(back);
         let frame = Frame::new(
@@ -2239,14 +2939,28 @@ pub fn match_loft_section_runs(
             &l.segs,
         );
         wound.push(Wound {
-            origin: s.origin,
             x: s.x,
             y: s.y,
             l,
             back,
             frame,
         });
+        givens.push(given);
     }
+    // The connectors' and rails' points, checked; each connector's point a pinned vertex (the
+    // frames stay those of the loops as given).
+    let backs: Vec<bool> = wound.iter().map(|w| w.back).collect();
+    let same = checked_points(sections, &backs, connectors, guides)?;
+    if !connectors.is_empty() {
+        for (si, (w, given)) in wound.iter_mut().zip(&givens).enumerate() {
+            w.l = pinned_loop(given, si, connectors, &same)?.oriented(w.back);
+        }
+    }
+    // A rail's point on section `si`, in its plane.
+    let guide_point = |r: usize, si: usize| -> Option<Vec2> {
+        let p = guides.get(r)?.get(si)?;
+        Some(sections.get(si)?.segs.get(p.piece)?.point_at(p.fraction))
+    };
     // The sections that are not circles, paired one after the other; each pairing cuts every
     // section paired before it the same way, so their segments stay matched one to one. With
     // runs, the pairing starts at the first section with a feature and goes on from it both ways,
@@ -2293,15 +3007,22 @@ pub fn match_loft_section_runs(
             reason: "a loft section has no length or a point that is not finite",
         })?;
         if joined {
-            // Started at a feature: its first, or for one smooth run the start rule's point.
+            // Started at a feature: its first, or for one smooth run the start rule's point
+            // (with a rail, where the rail's point pairs by share of length).
             if let Some(k) = (0..l.segs.len()).find(|&i| l.is_hard(i)) {
                 l.rotate_left(k);
             } else {
+                let by_rail = neighbour.and_then(|q| {
+                    let other = done.get(q)?.as_ref()?;
+                    started_by_share(&l, guide_point(0, k)?, other, guide_point(0, q)?)
+                });
                 let before = neighbour.and_then(|q| {
                     let start = done.get(q)?.as_ref()?.segs.first()?.start();
                     Some(wound.get(q)?.frame.point(start))
                 });
-                if let Some(at) = before {
+                if let Some(r) = by_rail {
+                    l = r;
+                } else if let Some(at) = before {
                     l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
                 }
                 if let Some(h) = l.hard.first_mut() {
@@ -2321,7 +3042,7 @@ pub fn match_loft_section_runs(
         else {
             return Err(unpaired());
         };
-        let c = correspond(prev, fa, &l, w.frame)?;
+        let c = correspond(prev, fa, &l, w.frame, k)?;
         let prev_segs = prev.segs.clone();
         for &q in &paired {
             if let Some(r) = done.get_mut(q).and_then(Option::as_mut) {
@@ -2343,14 +3064,6 @@ pub fn match_loft_section_runs(
         *done.get_mut(k).ok_or_else(unpaired)? = Some(next);
         paired.push(k);
     }
-    // A loop's vertices' directions from its centroid, in space.
-    let corners = |w: (Vec3, Vec3, Vec3), l: &Traced| -> Vec<Vec3> {
-        let c = to_world(w.0, w.1, w.2, centroid(&l.segs));
-        l.segs
-            .iter()
-            .map(|s| to_world(w.0, w.1, w.2, s.start()) - c)
-            .collect()
-    };
     // The share of a loop's perimeter before each of its vertices: where a circle section breaks
     // when the directions it follows do not go round in order.
     let shares_of = |l: &Traced| -> Vec<f64> {
@@ -2367,61 +3080,113 @@ pub fn match_loft_section_runs(
     // What the first section follows when it is a circle: the section the pairing started at
     // (the first that is not a circle, or with runs the first with a feature), or with circles
     // only, the one with the most segments, wound as the first.
-    let lead: Option<((Vec3, Vec3, Vec3), Traced)> = match paired.first() {
-        Some(&f) => wound
-            .get(f)
-            .map(|w| (w.origin, w.x, w.y))
-            .zip(done.get(f).cloned().flatten()),
-        None => wound.iter().max_by_key(|w| w.l.segs.len()).map(|w| {
-            let back = dot3(cross3(w.x, w.y), first_normal) < 0.0;
-            ((w.origin, w.x, w.y), w.l.oriented(back))
-        }),
+    let lead: Option<(usize, Traced)> = match paired.first() {
+        Some(&f) => done.get(f).cloned().flatten().map(|t| (f, t)),
+        None => wound
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| w.l.segs.len())
+            .map(|(f, w)| {
+                let back = dot3(cross3(w.x, w.y), first_normal) < 0.0;
+                (f, w.l.oriented(back))
+            }),
     };
-    let mut out: Vec<((Vec3, Vec3, Vec3), Traced)> = Vec::new();
+    let pinned_circles = !connectors.is_empty() || !guides.is_empty();
+    let mut out: Vec<(usize, Traced)> = Vec::new();
     for (k, w) in wound.iter().enumerate() {
         if let Some(Some(r)) = done.get(k) {
-            out.push(((w.origin, w.x, w.y), r.clone()));
+            out.push((k, r.clone()));
             continue;
         }
-        let (fp, fl) = out
+        let (fi, fl) = out
             .last()
             .cloned()
             .or_else(|| lead.clone())
             .ok_or_else(unpaired)?;
-        // Break angles: the followed corners seen in this plane. A re-split circle runs counter-
-        // clockwise in its plane; wound the other way when the plane faces back.
-        let local: Vec<Vec2> = corners(fp, &fl)
+        let followed = wound.get(fi).ok_or_else(unpaired)?;
+        // Break directions: the followed vertices' directions from its centroid, carried
+        // through the frame the sections share into this plane's axes. A re-split circle runs
+        // counter-clockwise in its plane; wound the other way when the plane faces back.
+        let fc = centroid(&fl.segs);
+        let local: Vec<Vec2> = fl
+            .segs
             .iter()
-            .map(|d| Vec2::new(dot3(*d, w.x), dot3(*d, w.y)))
+            .map(|s| w.frame.undir(followed.frame.dir(s.start() - fc)))
             .collect();
         let angles: Vec<f64> = local.iter().map(|d| angle(*d)).collect();
-        // The followed loop winds counter-clockwise about the normal the sections share, so
-        // clockwise in this plane's own axes when it faces back.
-        let mut r = circle_resampled(&w.l, fl.segs.len(), &angles, &shares_of(&fl), w.back)
-            .ok_or_else(unpaired)?
-            .oriented(w.back);
+        let mut r = if pinned_circles {
+            let Some(Seg2::Arc { center, .. }) = w.l.segs.first().copied() else {
+                return Err(unpaired());
+            };
+            let direction = |p: Vec2| angle(p - center);
+            let mut pins: Vec<Pin> = Vec::new();
+            for i in 0..fl.segs.len() {
+                let Some(c) = fl.mark(i).pin else {
+                    continue;
+                };
+                let j = w.l.pinned(c).ok_or_else(unpaired)?;
+                let at = w.l.segs.get(j).ok_or_else(unpaired)?.start();
+                pins.push(Pin {
+                    x: i as f64,
+                    angle: direction(at),
+                    label: Label::Connector(c),
+                });
+            }
+            for g in 0..guides.len() {
+                let (Some(there), Some(here)) = (guide_point(g, fi), guide_point(g, k)) else {
+                    return Err(unpaired());
+                };
+                // Where the rail meets the followed loop: its segment and that segment's
+                // parameter.
+                let mut best: Option<(usize, f64, f64)> = None;
+                for (e, s) in fl.segs.iter().enumerate() {
+                    let (t, d) = nearest_closely(s, there);
+                    if best.is_none_or(|b| d < b.2) {
+                        best = Some((e, t, d));
+                    }
+                }
+                let (e, t, _) = best.ok_or_else(unpaired)?;
+                pins.push(Pin {
+                    x: (e as f64 + t).rem_euclid(fl.segs.len() as f64),
+                    angle: direction(here),
+                    label: Label::Rail(g),
+                });
+            }
+            if pins.is_empty() {
+                return Err(unpaired());
+            }
+            circle_pinned(&w.l, w.back, &fl, &angles, &shares_of(&fl), &pins, k)?
+        } else {
+            // The followed loop winds counter-clockwise about the normal the sections share, so
+            // clockwise in this plane's own axes when it faces back.
+            let mut r = circle_resampled(&w.l, fl.segs.len(), &angles, &shares_of(&fl), w.back)
+                .ok_or_else(unpaired)?
+                .oriented(w.back);
+            // Start where every vertex lines up best with the followed one of the same number
+            // (the largest sum of dot products of their directions from the centroids).
+            let c = centroid(&r.segs);
+            let m = r.segs.len();
+            let fit = |k: usize| -> f64 {
+                local
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| r.segs.get(wrap(i + k, m)).map(|s| dot(s.start() - c, *d)))
+                    .sum()
+            };
+            if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
+                r.rotate_left(k);
+            }
+            r
+        };
         if r.segs.len() > max_segments {
             return Err(too_many(r.segs.len()));
         }
-        // Start where every vertex lines up best with the followed one of the same number (the
-        // largest sum of dot products of their directions from the centroids).
-        let c = centroid(&r.segs);
         let m = r.segs.len();
-        let fit = |k: usize| -> f64 {
-            local
-                .iter()
-                .enumerate()
-                .filter_map(|(i, d)| r.segs.get(wrap(i + k, m)).map(|s| dot(s.start() - c, *d)))
-                .sum()
-        };
-        if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
-            r.rotate_left(k);
-        }
         // A circle has no features of its own: its vertices are those it follows.
         if joined && fl.segs.len() == m {
             r.hard = (0..m).map(|i| fl.is_hard(i)).collect();
         }
-        out.push(((w.origin, w.x, w.y), r));
+        out.push((k, r));
     }
     // A joint goes on a run where no section has a feature there; every section starts at one.
     let count = out.first().map_or(0, |(_, t)| t.segs.len());
@@ -2434,17 +3199,83 @@ pub fn match_loft_section_runs(
     if let Some(j) = joins.first_mut() {
         *j = false;
     }
-    Ok(out
-        .into_iter()
-        .map(|(_, mut t)| {
-            t.rotate_left(start);
-            MatchedSection {
+    for (_, t) in &mut out {
+        t.rotate_left(start);
+    }
+    let shown = shown_connectors(sections, &wound, &out, count)?;
+    Ok(LoftMatch {
+        sections: out
+            .into_iter()
+            .map(|(_, t)| MatchedSection {
                 segs: t.segs,
                 from: t.from,
                 joins: joins.clone(),
-            }
-        })
-        .collect())
+            })
+            .collect(),
+        shown,
+    })
+}
+
+/// The connectors the matched loops `out` (each with its section's index, all started alike)
+/// show: at every vertex pinned to a connector, and at every vertex where each loop that is not
+/// a full circle has a hard vertex of its own (every vertex, with circles only).
+fn shown_connectors(
+    sections: &[LoftSection],
+    wound: &[Wound],
+    out: &[(usize, Traced)],
+    count: usize,
+) -> Result<Vec<ShownConnector>> {
+    let round: Vec<bool> = out
+        .iter()
+        .map(|(si, _)| wound.get(*si).is_some_and(|w| is_circle(&w.l.segs)))
+        .collect();
+    let mut shown = Vec::new();
+    for k in 0..count {
+        let connector = out.iter().find_map(|(_, t)| t.mark(k).pin);
+        let pairs = out
+            .iter()
+            .zip(&round)
+            .filter(|(_, r)| !**r)
+            .all(|((_, t), _)| t.is_hard(k) && t.mark(k).own);
+        if connector.is_none() && !pairs {
+            continue;
+        }
+        let points = out
+            .iter()
+            .map(|(si, t)| {
+                let given = sections.get(*si).map_or(&[][..], |s| s.segs.as_slice());
+                section_point(given, t, k).ok_or_else(unpaired)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        shown.push(ShownConnector {
+            connector,
+            vertex: k,
+            points,
+        });
+    }
+    Ok(shown)
+}
+
+/// Vertex `k` of the matched loop `t` as a point of its section as given (`given`, the
+/// section's segments): on the given segment nearest it of those the segments either side of
+/// the vertex run over.
+fn section_point(given: &[Seg2], t: &Traced, k: usize) -> Option<SectionPoint> {
+    let n = t.segs.len();
+    let p = t.segs.get(k)?.start();
+    let either = t
+        .from
+        .get(k)
+        .into_iter()
+        .flatten()
+        .chain(t.from.get(wrap(k + n - 1, n)).into_iter().flatten());
+    let mut best: Option<(usize, f64, f64)> = None;
+    for &g in either {
+        let (u, d) = nearest_closely(given.get(g)?, p);
+        if best.is_none_or(|b| d < b.2) {
+            best = Some((g, u, d));
+        }
+    }
+    best.map(|(piece, fraction, _)| SectionPoint { piece, fraction })
 }
 
 /// The parameter of the point of `s` nearest the plane point `p`, and how far it is: a line's
@@ -2485,7 +3316,6 @@ fn nearest_closely(s: &Seg2, p: Vec2) -> (f64, f64) {
 /// first of equal nearest points (within rounding of its size) along it from its own start, cut
 /// there unless it is a vertex (or within [`MIN_EDGE`] of one along the loop).
 fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
-    let n = l.segs.len();
     let size = extent(&l.segs).max(1.0);
     let mut best: Option<(usize, f64, f64)> = None;
     for (e, s) in l.segs.iter().enumerate() {
@@ -2495,6 +3325,13 @@ fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
         }
     }
     let (e, t, _) = best?;
+    started_at(l, e, t)
+}
+
+/// The closed loop `l` started at the parameter `t` of its segment `e`: cut there unless it is
+/// a vertex (or within [`MIN_EDGE`] of one along the loop); the start is a feature of its own.
+fn started_at(l: &Traced, e: usize, t: f64) -> Option<Traced> {
+    let n = l.segs.len();
     // A point within the zone tolerance of a vertex is that vertex.
     let seg = l.segs.get(e)?;
     let (along, whole) = (length_to(seg, t), length(seg));
@@ -2522,6 +3359,9 @@ fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
     };
     if let Some(h) = out.hard.first_mut() {
         *h = true;
+    }
+    if let Some(m) = out.marks.first_mut() {
+        m.own = true;
     }
     Some(out)
 }
@@ -3720,6 +4560,7 @@ mod tests {
             }],
             from: vec![vec![0]],
             hard: Vec::new(),
+            marks: Vec::new(),
         };
         let c = t.cut(&[vec![0.5, 0.75]], &[]).unwrap();
         assert_eq!(c.segs.len(), 3);
@@ -3886,5 +4727,190 @@ mod tests {
             &[at(0.0, gon(4, 1e-9)), parallel],
             100
         )));
+    }
+
+    /// A 100 x 100 square on z = 0 and a circle of radius 30 about its centre on z = 80, given
+    /// as one full arc.
+    fn square_and_circle() -> [LoftSection; 2] {
+        let square = poly(&[(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0)]);
+        let circle = vec![Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 30.0,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }];
+        [at(0.0, square), at(80.0, circle)]
+    }
+
+    /// How far apart two directions are (radians, 0 to pi).
+    fn apart(a: f64, b: f64) -> f64 {
+        let d = (a - b).rem_euclid(2.0 * PI);
+        d.min(2.0 * PI - d)
+    }
+
+    /// With no connectors and no rails the match is the one without them: the square's corners
+    /// run to the circle's diagonals, and the four corner pairs are the connectors shown.
+    #[test]
+    fn no_connectors_match_as_without_them() {
+        let given = square_and_circle();
+        let plain = match_loft_sections(&given, 100).unwrap();
+        let m = match_loft_section_runs(&given, &[], &[], &[], 100).unwrap();
+        assert_eq!(m.sections, plain);
+        for (q, c) in starts(&m.sections[0]).iter().zip(starts(&m.sections[1])) {
+            assert!(dist(*q * (30.0 / len(*q)), c) < 1e-9, "{q:?} runs to {c:?}");
+        }
+        assert_eq!(m.shown.len(), 4);
+        assert!(m.shown.iter().all(|c| c.connector.is_none()));
+    }
+
+    /// One connector from the square's corner at -45 degrees to the circle's point at -15
+    /// degrees turns every break of the circle by 30 degrees: one pinned pair is a rigid turn of
+    /// the breaks today's rule gives.
+    #[test]
+    fn one_connector_turns_a_circles_breaks() {
+        let given = square_and_circle();
+        let point = |piece, fraction| SectionPoint { piece, fraction };
+        // 345 degrees of the circle's one arc from 0.
+        let connectors = [vec![point(0, 0.0), point(0, 23.0 / 24.0)]];
+        let m = match_loft_section_runs(&given, &[], &connectors, &[], 100).unwrap();
+        sound(&m.sections);
+        let (square, circle) = (&m.sections[0], &m.sections[1]);
+        assert_eq!(square.segs.len(), 4);
+        assert_eq!(circle.segs.len(), 4);
+        let turn = 30f64.to_radians();
+        for (q, c) in starts(square).iter().zip(starts(circle)) {
+            assert!((len(c) - 30.0).abs() < 1e-9);
+            assert!(apart(angle(c), angle(*q) + turn) < 1e-9, "{q:?} runs to {c:?}");
+        }
+        let given_one: Vec<&ShownConnector> =
+            m.shown.iter().filter(|c| c.connector.is_some()).collect();
+        assert_eq!(m.shown.len(), 4);
+        assert_eq!(given_one.len(), 1);
+        assert!(near(square.segs[given_one[0].vertex].start(), (50.0, -50.0)));
+    }
+
+    /// A 100 x 100 square with corners rounded to radius 13 on z = 19 (arcs and lines in turn,
+    /// from the arc at (-50, -37)), and a circle of radius 10.3646 on the plane y = 99.698, at a
+    /// right angle to it. The circle splits at the square's vertex directions carried through
+    /// the frame the sections share: each line gets 73.0 degrees of it and each rounded corner
+    /// 17.0, the lines' pieces centred on the circle's cardinal points. Projecting the
+    /// directions on the circle's own plane collapsed them onto one line, and the circle split
+    /// at the shares of the square's perimeter instead.
+    #[test]
+    fn a_circle_at_a_right_angle_splits_at_the_carried_directions() {
+        let rounded = vec![
+            arc((-37.0, -37.0), (-50.0, -37.0), (-37.0, -50.0)),
+            line((-37.0, -50.0), (37.0, -50.0)),
+            arc((37.0, -37.0), (37.0, -50.0), (50.0, -37.0)),
+            line((50.0, -37.0), (50.0, 37.0)),
+            arc((37.0, 37.0), (50.0, 37.0), (37.0, 50.0)),
+            line((37.0, 50.0), (-37.0, 50.0)),
+            arc((-37.0, 37.0), (-37.0, 50.0), (-50.0, 37.0)),
+            line((-50.0, 37.0), (-50.0, -37.0)),
+        ];
+        let circle = LoftSection {
+            origin: Vec3::new(0.0, 99.698, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+            segs: vec![Seg2::Arc {
+                center: p(0.0, 32.822),
+                radius: 10.3646,
+                start: 0.0,
+                sweep: 2.0 * PI,
+            }],
+        };
+        let m = match_loft_sections(&[at(19.0, rounded), circle], 100).unwrap();
+        sound(&m);
+        assert_eq!(m[1].segs.len(), 8);
+        let corner = det::atan2(50.0, 37.0) - det::atan2(37.0, 50.0);
+        for (s, c) in m[0].segs.iter().zip(&m[1].segs) {
+            let (start, sweep) = match *c {
+                Seg2::Arc { start, sweep, .. } => (start, sweep),
+                _ => (f64::NAN, f64::NAN),
+            };
+            let want = if matches!(s, Seg2::Arc { .. }) {
+                corner
+            } else {
+                PI / 2.0 - corner
+            };
+            assert!((sweep.abs() - want).abs() < 1e-9, "{s:?} runs to {c:?}");
+            if matches!(s, Seg2::Line { .. }) {
+                let off = (start + 0.5 * sweep).rem_euclid(PI / 2.0);
+                assert!(off.min(PI / 2.0 - off) < 1e-9, "{s:?} runs to {c:?}");
+            }
+        }
+    }
+
+    /// Connectors that come round the second section in another order than round the first are
+    /// refused, naming two of them.
+    #[test]
+    fn crossing_connectors_are_refused() {
+        let small = poly(&[(30.0, -30.0), (30.0, 30.0), (-30.0, 30.0), (-30.0, -30.0)]);
+        let big = poly(&[(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0)]);
+        let given = [at(0.0, big), at(40.0, small)];
+        let corner = |piece| SectionPoint {
+            piece,
+            fraction: 0.0,
+        };
+        let connectors = [
+            vec![corner(0), corner(0)],
+            vec![corner(1), corner(2)],
+            vec![corner(2), corner(1)],
+        ];
+        let e = match_loft_section_runs(&given, &[], &connectors, &[], 100).unwrap_err();
+        assert!(
+            matches!(
+                e.failure().map(|f| f.reason),
+                Some(crate::error::Reason::Sweep(SweepFailure::LoftConnectorsCross {
+                    first: 1,
+                    second: 2,
+                    section: 1
+                }))
+            ),
+            "{e:?}"
+        );
+    }
+
+    /// A rail from the middle of the rounded square's bottom line to the circle's point 20
+    /// degrees on from where today's rule puts that middle (270 degrees) turns every break of
+    /// the circle by 20 degrees and cuts nothing: the circle keeps the square's eight pieces.
+    #[test]
+    fn a_rail_turns_a_circles_breaks_without_cutting() {
+        let rounded = vec![
+            arc((-37.0, -37.0), (-50.0, -37.0), (-37.0, -50.0)),
+            line((-37.0, -50.0), (37.0, -50.0)),
+            arc((37.0, -37.0), (37.0, -50.0), (50.0, -37.0)),
+            line((50.0, -37.0), (50.0, 37.0)),
+            arc((37.0, 37.0), (50.0, 37.0), (37.0, 50.0)),
+            line((37.0, 50.0), (-37.0, 50.0)),
+            arc((-37.0, 37.0), (-37.0, 50.0), (-50.0, 37.0)),
+            line((-50.0, 37.0), (-50.0, -37.0)),
+        ];
+        let circle = vec![Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 30.0,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }];
+        let given = [at(0.0, rounded), at(50.0, circle)];
+        let plain = match_loft_sections(&given, 100).unwrap();
+        let rail = [vec![
+            SectionPoint {
+                piece: 1,
+                fraction: 0.5,
+            },
+            SectionPoint {
+                piece: 0,
+                fraction: 290.0 / 360.0,
+            },
+        ]];
+        let m = match_loft_section_runs(&given, &[], &[], &rail, 100).unwrap();
+        sound(&m.sections);
+        assert_eq!(m.sections[0], plain[0]);
+        assert_eq!(m.sections[1].segs.len(), 8);
+        let turn = 20f64.to_radians();
+        for (was, now) in starts(&plain[1]).iter().zip(starts(&m.sections[1])) {
+            assert!(apart(angle(now), angle(*was) + turn) < 1e-9, "{was:?} turned to {now:?}");
+        }
     }
 }

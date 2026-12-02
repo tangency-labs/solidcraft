@@ -1680,7 +1680,176 @@ pub fn match_loft_sections(
     sections: &[LoftSection],
     max_segments: usize,
 ) -> Result<Option<Vec<MatchedSection>>> {
-    match_loft_section_runs(sections, &[], max_segments)
+    Ok(
+        match match_loft_section_runs(sections, &[], &[], &[], max_segments)? {
+            LoftMatched::Matched(m) => Some(m.sections),
+            // (no connectors or rails to refuse)
+            LoftMatched::TooLarge | LoftMatched::Refused(_) => None,
+        },
+    )
+}
+
+/// A point of a loft section as given: its piece (a [`LoftSection::segs`] index) and the
+/// fraction of that piece's own parameter in [0, 1]; and a connector the match shows, with its
+/// vertex in the matched sections and its point on each section as given (the kernel's
+/// `sweep::loft_sections`).
+pub use solidcore::sweep::loft_sections::{
+    SectionPoint as LoftSectionPoint, ShownConnector as LoftShownConnector,
+};
+
+/// Loft sections matched by [`match_loft_section_runs`], and the connectors the match shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftMatch {
+    /// The matched sections, in loft order.
+    pub sections: Vec<MatchedSection>,
+    /// Every connector given and every vertex pair the match found by itself, in the order of
+    /// their vertices.
+    pub shown: Vec<LoftShownConnector>,
+}
+
+/// Why [`match_loft_section_runs`] refuses its connectors or rails. Connectors and rails are
+/// numbered by their place in the lists given, sections in loft order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoftPointRefusal {
+    /// A connector's point is not on its section (no such piece, a fraction outside [0, 1]),
+    /// or the connector has not one point a section.
+    ConnectorOffSection {
+        /// The connector.
+        connector: usize,
+        /// The section.
+        section: usize,
+    },
+    /// A rail's point is not on its section, as for a connector.
+    RailOffSection {
+        /// The rail.
+        rail: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Two connectors meet on `section` but not on every section.
+    ConnectorsCoincide {
+        /// The first connector.
+        first: usize,
+        /// The second connector.
+        second: usize,
+        /// A section where they meet.
+        section: usize,
+    },
+    /// Two connectors come round `section` in another order than round the first section.
+    ConnectorsCross {
+        /// One connector.
+        first: usize,
+        /// The other.
+        second: usize,
+        /// The section.
+        section: usize,
+    },
+    /// A connector comes round `section` on the other side of a rail than round the first.
+    ConnectorCrossesRail {
+        /// The connector.
+        connector: usize,
+        /// The rail.
+        rail: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Two rails come round `section` in another order than round the first section.
+    RailsCross {
+        /// One rail.
+        first: usize,
+        /// The other.
+        second: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Sections with connectors whose pairing grid is past the whole-grid bound (`most`
+    /// cells): connectors are not taken there.
+    ConnectorsTooLarge {
+        /// The first section's segments.
+        first: usize,
+        /// The second section's segments.
+        second: usize,
+        /// The most cells.
+        most: usize,
+    },
+}
+
+impl LoftPointRefusal {
+    /// The refusal the kernel's error `e` is, if it is one.
+    fn of(e: &SolidError) -> Option<Self> {
+        use solidcore::error::sweep::SweepFailure as F;
+        use solidcore::error::Reason;
+        let SolidError::Failed(f) = e else {
+            return None;
+        };
+        let Reason::Sweep(failure) = f.reason else {
+            return None;
+        };
+        Some(match failure {
+            F::LoftConnectorOffSection { connector, section } => {
+                Self::ConnectorOffSection { connector, section }
+            }
+            F::LoftRailOffSection { rail, section } => Self::RailOffSection { rail, section },
+            F::LoftConnectorsCoincide {
+                first,
+                second,
+                section,
+            } => Self::ConnectorsCoincide {
+                first,
+                second,
+                section,
+            },
+            F::LoftConnectorsCross {
+                first,
+                second,
+                section,
+            } => Self::ConnectorsCross {
+                first,
+                second,
+                section,
+            },
+            F::LoftConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            } => Self::ConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            },
+            F::LoftRailsCross {
+                first,
+                second,
+                section,
+            } => Self::RailsCross {
+                first,
+                second,
+                section,
+            },
+            F::LoftConnectorsTooLarge {
+                first,
+                second,
+                most,
+            } => Self::ConnectorsTooLarge {
+                first,
+                second,
+                most,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// What [`match_loft_section_runs`] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoftMatched {
+    /// The sections matched.
+    Matched(LoftMatch),
+    /// The match would give a section more than `max_segments` segments, or the sections are
+    /// too large to pair: valid sections the caller builds another way.
+    TooLarge,
+    /// The connectors or rails are refused.
+    Refused(LoftPointRefusal),
 }
 
 /// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
@@ -1692,13 +1861,24 @@ pub fn match_loft_sections(
 /// matched `joins` saying which segments go on the run of the one before. No `joins`: as
 /// [`match_loft_sections`].
 ///
+/// `connectors`: points the walls join, each one point on every section in loft order; each is
+/// a vertex of its section (cut there where it is inside a piece) and the points of one
+/// connector pair, the vertices between two connectors pairing as without them. `guides`: a
+/// loft's rails, each one point on every section where the rail meets it; a rail cuts nothing,
+/// it turns a full circle's breaks (and the start of a section that is one smooth run) so the
+/// rail's points pair. No connectors and no guides: the match is the one without them. The
+/// match comes back with the connectors it shows (every one given, and every vertex pair it
+/// found by itself).
+///
 /// # Errors
 /// As [`match_loft_sections`].
 pub fn match_loft_section_runs(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    guides: &[Vec<LoftSectionPoint>],
     max_segments: usize,
-) -> Result<Option<Vec<MatchedSection>>> {
+) -> Result<LoftMatched> {
     use solidcore::sweep::loft_sections as kl;
     let given: Vec<kl::LoftSection> = sections
         .iter()
@@ -1709,12 +1889,18 @@ pub fn match_loft_section_runs(
             segs: s.segs.iter().map(convert::seg2).collect(),
         })
         .collect();
-    let matched = match kl::match_loft_section_runs(&given, joins, max_segments) {
-        Err(e) if kl::too_large(&e) => return Ok(None),
-        r => r.map_err(argument_or_status)?,
-    };
-    Ok(Some(
-        matched
+    let matched =
+        match kl::match_loft_section_runs(&given, joins, connectors, guides, max_segments) {
+            Err(e) if kl::too_large(&e) => return Ok(LoftMatched::TooLarge),
+            Err(e) => match LoftPointRefusal::of(&e) {
+                Some(r) => return Ok(LoftMatched::Refused(r)),
+                None => return Err(argument_or_status(e)),
+            },
+            Ok(m) => m,
+        };
+    Ok(LoftMatched::Matched(LoftMatch {
+        sections: matched
+            .sections
             .into_iter()
             .map(|m| MatchedSection {
                 segs: m.segs.iter().map(convert::record_seg2).collect(),
@@ -1722,7 +1908,8 @@ pub fn match_loft_section_runs(
                 joins: m.joins,
             })
             .collect(),
-    ))
+        shown: matched.shown,
+    }))
 }
 
 /// An exact curve of a loft section (degree, clamped knots, homogeneous control points), a
