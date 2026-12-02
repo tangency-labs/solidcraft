@@ -565,6 +565,9 @@ pub enum Growth {
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
     /// a notch.
     Emptied,
+    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
+    /// wall whose top, ends and other side are picked.
+    Stranded,
 }
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
@@ -593,7 +596,11 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     // Each rule gives the larger selections to try, in order; the first that heals wins.
     let enclosed = || vec![enclosed_faces(&rec, &del)];
     let emptied = || emptied_rounds(body, &rec, &del);
-    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 2] = [(Growth::Enclosed, &enclosed), (Growth::Emptied, &emptied)];
+    let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
+    // The faces an open-gap refusal names are tried before the corner solve's guess: the
+    // refusal has already healed with them.
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 3] =
+        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied)];
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
@@ -650,29 +657,13 @@ const OPEN_GAP: &str = "the neighbouring faces do not close the gap";
 /// The refusal for an open gap, naming the faces to add where the selection leaves faces
 /// standing with at most one other face to meet (the last side of a wall whose top, ends and
 /// other side are selected, #23699): nothing can close such a face, but with it in the selection
-/// the rest heals. A face is named only once the heal with it has been tried and works; Delete
-/// Face never takes away a face that was not picked. `None` keeps the plain refusal.
+/// the rest heals. A face is named only once the heal with it has been tried and works;
+/// [`delete_faces`] never takes away a face that was not picked ([`delete_faces_grown`] takes
+/// these). `None` keeps the plain refusal.
 fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelError> {
     let rec = crate::native::brep_record(body).ok()?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
-    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
-    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(&rec, f)).collect();
-    for (f, edges) in face_edges.iter().enumerate() {
-        for e in edges {
-            edge_faces.entry(*e).or_default().push(f);
-        }
-    }
-    let stranded: Vec<usize> = face_edges
-        .iter()
-        .enumerate()
-        .filter(|(f, _)| !del.contains(f))
-        .filter(|(f, edges)| {
-            let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
-            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
-            across().any(|g| del.contains(&g)) && met.len() <= 1
-        })
-        .map(|(f, _)| f)
-        .collect();
+    let stranded = stranded_faces(&rec, &del);
     if stranded.is_empty() {
         return None;
     }
@@ -685,6 +676,28 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
         "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
         points.join(", ")
     )))
+}
+
+/// The faces `del` leaves bordering it with at most one other face to meet.
+fn stranded_faces(rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
+    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
+    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(rec, f)).collect();
+    for (f, edges) in face_edges.iter().enumerate() {
+        for e in edges {
+            edge_faces.entry(*e).or_default().push(f);
+        }
+    }
+    face_edges
+        .iter()
+        .enumerate()
+        .filter(|(f, _)| !del.contains(f))
+        .filter(|(f, edges)| {
+            let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
+            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
+            across().any(|g| del.contains(&g)) && met.len() <= 1
+        })
+        .map(|(f, _)| f)
+        .collect()
 }
 
 fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
@@ -2300,6 +2313,24 @@ mod tests {
         let all: Vec<usize> = picked.iter().chain(&other_side).copied().collect();
         let plate_left = delete_faces(&body, &all).unwrap();
         assert!((volume(&plate_left) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&plate_left));
+    }
+
+    /// The grown entry takes the face the refusal above names, and the wall goes.
+    #[test]
+    fn the_grown_entry_takes_the_wall_side_left_standing() {
+        use super::{Growth, delete_faces_grown};
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(400.0, 200.0, 40.0)).unwrap();
+        let wall = box_solid(Vec3::new(180.0, 40.0, 40.0), Vec3::new(220.0, 160.0, 120.0)).unwrap();
+        let body = boolean(&plate, &wall, BoolOp::Union).unwrap().unwrap();
+        let top_ends_and_side =
+            [Vec3::new(200.0, 100.0, 120.0), Vec3::new(220.0, 100.0, 80.0), Vec3::new(200.0, 40.0, 80.0), Vec3::new(200.0, 160.0, 80.0)];
+        let picked = picked_faces(&body, &top_ends_and_side);
+        let other_side = picked_faces(&body, &[Vec3::new(180.0, 100.0, 80.0)]);
+        let grown = delete_faces_grown(&body, &picked).unwrap();
+        assert_eq!((grown.added, grown.growth), (other_side, Some(Growth::Stranded)));
+        assert!((volume(&grown.body) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&grown.body));
+        assert_eq!(grown.body.face_count(), 6);
     }
 
     /// A plate 40 x 20 x 4 with its corner at (0, 20) rounded r5 (centre (5, 15)), and a pocket
