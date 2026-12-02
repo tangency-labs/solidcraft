@@ -2773,6 +2773,20 @@ fn extrude_auto_cut_from_a_hidden_bodys_face_leaves_it_alone() {
     }
 }
 
+/// With `all_bodies_touched` (the window's All), the Auto Cut down from a hidden body's face cuts
+/// that body too: the probe still goes by the shown cube, but All takes hidden bodies.
+#[test]
+fn extrude_auto_cut_at_all_from_a_hidden_bodys_face_cuts_it_too() {
+    let mut s = sketch_on_a_hidden_face("body", |s, at| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": at(8.0, 2.0), "p1": at(16.0, 8.0)}));
+    });
+    let feature = run(&mut s, "solid.extrude", json!({"distance": -3, "operation": "auto", "all_bodies_touched": true}))["feature"].as_u64().unwrap();
+    let f = s.doc.feature(feature).unwrap();
+    assert!(matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. }), "{:?}", f.kind);
+    assert!(body_volume(&s, "Stock") < 1000.0 - 1.0, "Stock {:.1}", body_volume(&s, "Stock"));
+    assert!(body_volume(&s, "Block") < 1000.0 - 1.0, "Block {:.1}", body_volume(&s, "Block"));
+}
+
 #[test]
 fn extrude_join_refuses_a_hidden_top_level_sketch_face_body() {
     let mut s = sketch_on_a_hidden_face("own", rectangle_over_both_cubes);
