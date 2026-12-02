@@ -203,7 +203,7 @@ fn select_all_in_the_transcript_takes_the_whole_conversation() {
                 Item::User { text: "Make a plate".into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
                 Item::Agent { thought: false, text: reply.into() },
                 Item::Agent { thought: true, text: "THOUGHT DELTA".into() },
-                Item::Notice { text: "NOTICE EPSILON".into(), error: false },
+                Item::Notice { text: "NOTICE EPSILON".into(), error: false, auto_allowed: false },
                 Item::User { text: "Thanks".into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new() },
             ],
         );
@@ -1384,13 +1384,13 @@ fn claude_code_reads_only_what_was_sent_by_path() {
     let secret = outside.join("secret.txt");
     on_permission(&mut app, question(1, "Read photos/a.jpg".into(), Some("read"), opts(), Some(&photo)));
     assert!(declined(1), "nothing was sent by path yet: {:?}", script.calls());
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("Read photos/a.jpg")));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("Read photos/a.jpg")));
     attach_path(&mut app, &photos.to_string_lossy()).unwrap();
     send(&mut app, &ctx, "look at these".into());
     on_permission(&mut app, question(2, "Read photos/a.jpg".into(), Some("read"), opts(), Some(&photo)));
     assert_eq!(answer(2).as_deref(), Some("permission: 2 Some(\"allow\")"));
     assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("Read photos/a.jpg") && text.contains("attached")),
+        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("Read photos/a.jpg") && text.contains("attached")),
         "answered at once"
     );
     on_permission(&mut app, question(3, "Find photos".into(), Some("search"), opts(), Some(&photos)));
@@ -1467,7 +1467,7 @@ fn a_claude_adapter_started_another_way_reads_nothing_unsent() {
     script.report(Event::Unasked { tool: "Read".into() });
     poll(&mut app, &ctx);
     assert!(script.calls().iter().any(|c| c == "cancel"), "the message stops: {:?}", script.calls());
-    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.contains("Read"))));
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains("Read"))));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1523,7 +1523,9 @@ fn claude_code_writes_only_its_plan() {
     app.agent_chat.plans = Some(plans.clone());
     on_permission(&mut app, write(2, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 2).as_deref(), Some("permission: 2 Some(\"allow\")"));
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("plan-a.md") && text.contains("plan")));
+    assert!(
+        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("plan-a.md") && text.contains("plan"))
+    );
     std::fs::write(plans.join("plan-a.md"), "# Plan").unwrap();
     on_permission(&mut app, write(3, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 3).as_deref(), Some("permission: 3 Some(\"allow\")"), "a plan being revised");
@@ -1540,7 +1542,9 @@ fn claude_code_writes_only_its_plan() {
     };
     on_permission(&mut app, read(4, plans.join("plan-a.md")));
     assert_eq!(answered(&script, 4).as_deref(), Some("permission: 4 Some(\"allow\")"), "reading its plan back");
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains("plan-a.md") && text.contains("plan")));
+    assert!(
+        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains("plan-a.md") && text.contains("plan"))
+    );
     std::fs::write(d.join("notes.md"), "x").unwrap();
     on_permission(&mut app, read(5, d.join("notes.md")));
     assert_eq!(answered(&script, 5).as_deref(), Some("permission: 5 Some(\"no\")"), "any other read");
@@ -1558,7 +1562,7 @@ fn claude_code_writes_only_its_plan() {
         let key = 10 + n as u64;
         on_permission(&mut app, write(key, path.clone()));
         assert_eq!(answered(&script, key), Some(format!("permission: {key} Some(\"no\")")), "{}", path.display());
-        assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false }) if text.contains(&*path.to_string_lossy())));
+        assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: false, .. }) if text.contains(&*path.to_string_lossy())));
     }
     #[cfg(unix)]
     {
@@ -3459,7 +3463,7 @@ fn a_typed_model_is_sent_to_a_modern_agent_and_a_rejection_keeps_the_old_one() {
         app.agent_chat
             .items
             .iter()
-            .any(|i| matches!(i, Item::Notice { text, error: true } if text.contains("claude-x") && text.contains("no such model"))),
+            .any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains("claude-x") && text.contains("no such model"))),
         "the notice names the model and the reason"
     );
     assert!(!app.preferences.agent_models.contains_key("modern"));
@@ -3495,7 +3499,7 @@ fn a_typed_model_is_sent_to_a_legacy_agent_and_a_rejection_reverts_it() {
         app.agent_chat
             .items
             .iter()
-            .any(|i| matches!(i, Item::Notice { text, error: true } if text.contains("zzz") && text.contains("no such model"))),
+            .any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains("zzz") && text.contains("no such model"))),
         "the notice names the model and the reason"
     );
 
@@ -4326,7 +4330,7 @@ done
     app.agent_chat.running_id = "fake".into();
     let ctx = crate::fonts::test_context();
     let errors = |app: &SolveApp| -> Vec<String> {
-        app.agent_chat.items.iter().filter_map(|i| if let Item::Notice { text, error: true } = i { Some(text.clone()) } else { None }).collect()
+        app.agent_chat.items.iter().filter_map(|i| if let Item::Notice { text, error: true, .. } = i { Some(text.clone()) } else { None }).collect()
     };
     let t = std::time::Instant::now();
     while !(app.agent_chat.state() == State::Ready && models_shown(&app)) {
@@ -4448,7 +4452,7 @@ fn pictures_are_read_off_the_window_thread() {
     }
     settle_files(&mut app, &ctx);
     assert!(
-        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true }) if text == "fake.png: 読み込めない画像です"),
+        matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true, .. }) if text == "fake.png: 読み込めない画像です"),
         "a refused picture says why, in the language it was attached in"
     );
     assert!(app.agent_chat.attachments.is_empty());
@@ -5039,7 +5043,7 @@ fn the_plus_button_attaches_a_chosen_file_or_a_pasted_picture() {
     attach_rgba(&mut h.app, 4, 3, &[200; 47]).unwrap();
     settle_chat(&mut h);
     assert!(
-        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.starts_with("pasted picture 2.png:"))),
+        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.starts_with("pasted picture 2.png:"))),
         "not a picture: it says so once it has been read"
     );
     assert_eq!(status(&h.app)["attachments"], json!(["brief.md", "pasted picture 1.png"]));
@@ -5116,7 +5120,7 @@ fn a_cad_file_joins_the_message_once_its_import_is_in() {
     h.call("ui.agent_chat", json!({"attach": at(&d, "broken.stl")}));
     settle_chat(&mut h);
     assert!(
-        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.starts_with("broken.stl:"))),
+        h.app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.starts_with("broken.stl:"))),
         "a failed import says why"
     );
     assert_eq!(status(&h.app)["attachments"], json!(["block.stl"]), "and is not on the message");
@@ -5538,7 +5542,7 @@ fn a_connection_that_never_gets_ready_says_connection_failed_and_offers_retry() 
     poll(&mut app, &ctx);
     assert_eq!(app.agent_chat.state(), State::Failed);
     assert!(app.agent_chat.backend.is_none() && app.agent_chat.agent_id.is_none());
-    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true }) if text.contains("claude")));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Notice { text, error: true, .. }) if text.contains("claude")));
     assert!(!State::Failed.running(), "the Connect button reads Retry, not Stop");
     assert_eq!(status(&app)["state"], "failed");
 
@@ -5569,7 +5573,7 @@ fn a_connection_that_never_gets_ready_says_connection_failed_and_offers_retry() 
     assert!(entry.detail().contains(reason), "{}", entry.detail());
     connect(&mut app, &ctx);
     assert_eq!(app.agent_chat.state(), State::Failed);
-    let told = |needle: &str| app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true } if text.contains(needle)));
+    let told = |needle: &str| app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: true, .. } if text.contains(needle)));
     assert!(told(reason) && told("npm install -g opencode-ai") && told("OpenCode"), "{:?}", app.agent_chat.items);
     assert_eq!(status(&app)["agents"][0]["problem"], reason);
     // One that answered has nothing to say.
@@ -6646,7 +6650,7 @@ fn no_tool_turn_reports_empty_reply_and_unperformed_edit() {
         app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
         end_turn(&mut app);
         let expected = tr_by_id("ui.agent_chat_no_tool_call");
-        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: false } if text == expected)), "{prompt}");
+        assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: false, .. } if text == expected)), "{prompt}");
         assert_eq!(status(&app)["turnWarning"], expected);
         assert!(app.session.undo.is_empty());
         start_turn(&mut app, "What is a fillet?".into(), false, None, vec![]);
@@ -6714,7 +6718,7 @@ fn a_cut_off_or_declined_reply_says_so_instead_of_blaming_tools() {
             .agent_chat
             .items
             .iter()
-            .filter_map(|i| if let Item::Notice { text, error: false } = i { Some(text.as_str()) } else { None })
+            .filter_map(|i| if let Item::Notice { text, error: false, .. } = i { Some(text.as_str()) } else { None })
             .collect();
         assert_eq!(notices, [tr_by_id(said)], "{reason}");
     }
@@ -7090,6 +7094,64 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     assert!(h.widget("Save block.solidcraft").is_some());
     assert!(h.widget("mcp__github__create_issue").is_some());
     assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
+}
+
+/// Routine auto-allowed notices interleaved between tool calls fold inside the single collapsible
+/// group rather than splitting consecutive tool cards, and do not inflate the command count.
+#[test]
+fn interleaved_auto_allowed_notices_fold_inside_tool_group_without_inflating_count() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    for i in 1..=3 {
+        h.app.agent_chat.items.push(Item::Tool {
+            id: format!("t{i}"),
+            title: "execute: solid.extrude".into(),
+            kind: String::new(),
+            status: Some(ToolStatus::Completed),
+            input: Some(json!({"command": "solid.extrude", "params": {"sketch": format!("Sketch{i}"), "distance": 10}})),
+            output: None,
+        });
+        h.app.agent_chat.items.push(Item::Notice {
+            text: format!("Auto-allowed #{i}: inspect_design (your permission setting)"),
+            error: false,
+            auto_allowed: true,
+        });
+    }
+    h.app.agent_chat.items.push(Item::Notice { text: "Trailing non-auto notice stays outside".into(), error: false, auto_allowed: false });
+    h.frames(3);
+
+    // Single group header counting only the 3 actual tool calls (not the 3 notices).
+    let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("single tool group toggle");
+    assert!(h.widget("3 commands").is_some(), "count excludes auto-allowed notices");
+    assert!(h.widget("6 commands").is_none());
+    for i in 1..=3 {
+        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_some());
+        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_some());
+    }
+    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
+
+    // Collapsing hides both tool cards and auto-allowed notices, while keeping header and outer notice.
+    h.call("ui.click", json!({"x": toggle[0], "y": toggle[1]}));
+    h.frames(3);
+    assert!(h.widget("3 commands").is_some());
+    for i in 1..=3 {
+        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_none());
+        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_none());
+    }
+    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
+
+    // Re-expanding brings both back.
+    let header_label = h.widget("3 commands").expect("re-expand header");
+    h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
+    h.frames(3);
+    for i in 1..=3 {
+        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_some());
+        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_some());
+    }
 }
 
 /// The composer's input box fills its parent composer area on all four sides, in every layout:
@@ -8052,18 +8114,18 @@ fn an_answer_says_how_long_it_took() {
 fn item_times_stay_beside_their_items() {
     let mut chat = AgentChat::default();
     for i in 0..MAX_ITEMS {
-        chat.push(Item::Notice { text: format!("n{i}"), error: false });
+        chat.push(Item::Notice { text: format!("n{i}"), error: false, auto_allowed: false });
         if let Some(s) = chat.times.last_mut() {
             s.at = i as f64 + 1.0;
         }
     }
-    chat.push(Item::Notice { text: "last".into(), error: false });
+    chat.push(Item::Notice { text: "last".into(), error: false, auto_allowed: false });
     assert_eq!(chat.times.len(), chat.items.len());
     assert!(matches!(chat.items.first(), Some(Item::Notice { text, .. }) if text == &format!("n{}", MAX_ITEMS / 10)));
     assert_eq!(chat.stamp(0).at, (MAX_ITEMS / 10) as f64 + 1.0, "the first item kept its own time");
     // An item added without a time shows none, and the next one is still in its place.
-    chat.items.push(Item::Notice { text: "untimed".into(), error: false });
-    chat.push(Item::Notice { text: "timed".into(), error: false });
+    chat.items.push(Item::Notice { text: "untimed".into(), error: false, auto_allowed: false });
+    chat.push(Item::Notice { text: "timed".into(), error: false, auto_allowed: false });
     let n = chat.items.len();
     assert!(!chat.stamp(n - 2).known() && chat.stamp(n - 1).known());
     chat.remove_item(0);
@@ -8409,7 +8471,7 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
             input: None,
             output: Some("tool-result".into()),
         },
-        Item::Notice { text: "The agent stopped.".into(), error: true },
+        Item::Notice { text: "The agent stopped.".into(), error: true, auto_allowed: false },
         Item::Agent { thought: false, text: "The plate fits.".into() },
     ];
 

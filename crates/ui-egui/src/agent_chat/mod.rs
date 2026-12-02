@@ -345,6 +345,8 @@ pub enum Item {
     Notice {
         text: String,
         error: bool,
+        /// Routine per-tool auto-approval note folded into adjacent tool runs.
+        auto_allowed: bool,
     },
 }
 
@@ -1028,7 +1030,7 @@ impl AgentChat {
         self.notice(text.chars().take(MODELS_NOTE_CAP).collect::<String>(), true);
     }
     fn notice(&mut self, text: impl Into<String>, error: bool) {
-        self.push(Item::Notice { text: text.into(), error });
+        self.push(Item::Notice { text: text.into(), error, auto_allowed: false });
     }
     /// Keep one notice per refusal in a turn, even with other calls between repeats.
     fn gate_refused(&mut self, reason: &str) {
@@ -1044,7 +1046,7 @@ impl AgentChat {
         let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
         if *count > 1
             && let Some(Item::Notice { text, .. }) =
-                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false, .. } if text == &previous))
         {
             *text = repeated;
             return;
@@ -2925,7 +2927,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false, auto_allowed: false });
         return;
     }
     if !plan_file && (named(acp::CLAUDE_PLAN_TOOLS) || (writes.is_some() && claude)) {
@@ -2933,7 +2935,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, decline.as_deref());
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false, auto_allowed: false });
         return;
     }
     let locked = policy.locks("ai_permissions");
@@ -2965,7 +2967,11 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice { text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)), error: false });
+            chat.push(Item::Notice {
+                text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)),
+                error: false,
+                auto_allowed: true,
+            });
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -3643,7 +3649,7 @@ fn poll_background_events(
             }
             Some(Outcome::Unasked { tool }) => {
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
+                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
                 if chat.turn.is_some() {
                     cancel_on(chat);
                 }
@@ -3830,7 +3836,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 // Claude Code's reads and writes must ask (its session's ask rule) so that the chat
                 // can check each one; one that didn't means its adapter no longer honours the rule.
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
+                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
                 if app.agent_chat.turn.is_some() {
                     cancel(app);
                 }
@@ -4440,7 +4446,7 @@ pub fn status(app: &SolveApp) -> Value {
             Item::Changes { steps, summary, features, undone, .. } => {
                 json!({"changes": steps, "summary": summary, "features": features.len(), "undone": undone})
             }
-            Item::Notice { text, error } => json!({"notice": text, "error": error}),
+            Item::Notice { text, error, .. } => json!({"notice": text, "error": error}),
         })
         .collect();
     #[cfg(not(target_arch = "wasm32"))]

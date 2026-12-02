@@ -2616,16 +2616,30 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     }
                 }
             }
-            Item::Tool { .. } => {
-                if n > 0 && matches!(chat.items.get(n - 1), Some(Item::Tool { .. })) {
+            Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. } => {
+                if n > 0 && is_tool_run_item(&chat.items[n - 1]) {
                     continue;
                 }
-                let cards = chat.items.iter().skip(n).take_while(|next| matches!(next, Item::Tool { .. })).count();
-                let run = &chat.items[n..n + cards];
+                let run_len = chat.items.iter().skip(n).take_while(|next| is_tool_run_item(next)).count();
+                let run = &chat.items[n..n + run_len];
+                let tool_count = run.iter().filter(|item| matches!(item, Item::Tool { .. })).count();
+                if tool_count == 0 {
+                    for next in run {
+                        if let Item::Notice { text, error, .. } = next {
+                            ui_kit::assistant_banner(ui, if *error { ui_kit::AssistantTone::Error } else { ui_kit::AssistantTone::Neutral }, |ui| {
+                                ui.add(egui::Label::new(RichText::new(text).color(if *error { t.error } else { t.text_dim })).wrap());
+                            });
+                        }
+                    }
+                    for k in n..n + run.len() {
+                        took_line(ui, &chat.stamp(k));
+                    }
+                    continue;
+                }
                 ui_kit::assistant_tool_frame(ui, false, |ui| {
                     ui.spacing_mut().item_spacing.y = Tokens::get().space_2;
                     let mut open = true;
-                    if cards >= 2 {
+                    if tool_count >= 2 || run.len() >= 2 {
                         let id = Id::unique(("agent_chat_tools", n));
                         open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
                         if tool_group_header(ui, n, id, open, run, units) {
@@ -2635,26 +2649,33 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     }
                     if open {
                         for (offset, next) in run.iter().enumerate() {
-                            if let Item::Tool { title, kind, status, input, output, .. } = next {
-                                let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
-                                let call = ToolCall {
-                                    title,
-                                    summary: words.as_deref(),
-                                    kind,
-                                    status: *status,
-                                    input: input.as_ref(),
-                                    output: output.as_deref(),
-                                    stamp: chat.stamp(n + offset),
-                                    now,
-                                    live: busy,
-                                };
-                                tool_card(ui, n + offset, &call);
+                            match next {
+                                Item::Tool { title, kind, status, input, output, .. } => {
+                                    let words =
+                                        summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
+                                    let call = ToolCall {
+                                        title,
+                                        summary: words.as_deref(),
+                                        kind,
+                                        status: *status,
+                                        input: input.as_ref(),
+                                        output: output.as_deref(),
+                                        stamp: chat.stamp(n + offset),
+                                        now,
+                                        live: busy,
+                                    };
+                                    tool_card(ui, n + offset, &call);
+                                }
+                                Item::Notice { text, .. } => {
+                                    ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(t.font_small)).wrap());
+                                }
+                                _ => {}
                             }
                         }
                     }
                 });
                 // The answer's time goes after the cards when they end it.
-                for k in n..n + cards {
+                for k in n..n + run.len() {
                     took_line(ui, &chat.stamp(k));
                 }
                 continue;
@@ -2853,7 +2874,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     });
                 });
             }
-            Item::Notice { text, error } => {
+            Item::Notice { text, error, .. } => {
                 ui_kit::assistant_banner(ui, if *error { ui_kit::AssistantTone::Error } else { ui_kit::AssistantTone::Neutral }, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).color(if *error { t.error } else { t.text_dim })).wrap());
                 });
@@ -3515,11 +3536,17 @@ fn header_click_label(ui: &mut egui::Ui, text: RichText, truncate: bool) -> egui
     ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Whether a transcript item belongs inside a collapsible tool-call run.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_tool_run_item(item: &Item) -> bool {
+    matches!(item, Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. })
+}
+
 /// Single-click header for a run of two or more consecutive tool calls; returns whether it toggled.
 #[cfg(not(target_arch = "wasm32"))]
 fn tool_group_header(ui: &mut egui::Ui, n: usize, id: Id, open: bool, items: &[Item], units: summary::Units<'_>) -> bool {
     let t = Tokens::get();
-    let count = items.len();
+    let count = items.iter().filter(|item| matches!(item, Item::Tool { .. })).count();
     let failed = items.iter().filter(|item| matches!(item, Item::Tool { status: Some(ToolStatus::Failed), .. })).count();
     let active = (!open).then(|| active_tool_label(items, units)).flatten();
     ui.push_id(id, |ui| {
