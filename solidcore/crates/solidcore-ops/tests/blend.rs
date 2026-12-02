@@ -11789,3 +11789,71 @@ fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
         tube_chamfered(&b, before, area, d, "arc rim");
     }
 }
+
+/// A circle of radius `r` about `(cx, 0, z)` in the plane z = `z`, starting at `(cx + r, 0, z)`,
+/// as a rational quadratic B-spline.
+fn circle_at(cx: f64, r: f64, z: f64) -> Curve {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let p = |x: f64, y: f64, wt: f64| [cx + x * r, y * r, z, wt];
+    Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            p(1.0, 0.0, 1.0),
+            p(1.0, 1.0, w),
+            p(0.0, 1.0, 1.0),
+            p(-1.0, 1.0, w),
+            p(-1.0, 0.0, 1.0),
+            p(-1.0, -1.0, w),
+            p(0.0, -1.0, 1.0),
+            p(1.0, -1.0, w),
+            p(1.0, 0.0, 1.0),
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    }
+}
+
+/// #22694, #12047: a round of a loft's rim that fades to nothing where the loft touches the post
+/// on it. The loft between the r25 circle about (25, 0) at z = 0 and the r15 circle about (15, 0)
+/// at z = 30 is an oblique cone (apex (0, 0, 75)); both circles pass through the origin, so its
+/// generator there is the vertical line x = y = 0, which also lies on the r15 cylinder extruded
+/// 20 from its top. Along that line the cone and the cylinder share their tangent plane, so the
+/// rim, where they meet, is sharp everywhere but at (0, 0, 30), where its angle falls to zero
+/// (about linearly along the rim) and an R1 round's width with it. The joined body is Cavalieri's
+/// oblique frustum, 10 (625 + 375 + 225) pi = 12250 pi, plus the cylinder, 4500 pi.
+///
+/// The round must build, closed, its rails meeting the rim at (0, 0, 30) and taking off material
+/// everywhere else (the volume's closed form, the integral of the exact section area
+/// r^2 (tan(phi / 2) - phi / 2) along the rim, comes with the construction).
+#[test]
+fn a_round_of_a_loft_rim_fades_where_the_loft_touches_the_post() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let cone = solidcore_ops::sweep::loft(
+        &[
+            vec![circle_at(25.0, 25.0, 0.0)],
+            vec![circle_at(15.0, 15.0, 30.0)],
+        ],
+        1,
+        true,
+    )
+    .unwrap();
+    let post = extrude(
+        &[circle_at(15.0, 15.0, 30.0)],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let b = boolean(cone, post, BooleanOp::Union).unwrap().unwrap();
+    let before = volume(&b);
+    assert!((before - 16_750.0 * PI).abs() < 1e-6 * before, "{before}");
+    let rim = edge_at(&b, [15.0, 15.0, 30.0]);
+    let made = blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    let removed = before - volume(&b);
+    assert!(removed > 0.0, "removed {removed}");
+}
