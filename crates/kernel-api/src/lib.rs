@@ -36,6 +36,7 @@ pub mod curves;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod foot_blend;
 pub mod frames;
 pub mod hatch;
 pub mod held;
@@ -63,6 +64,7 @@ pub use curves::{CurveRefused, CurveSample, Curves};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
+pub use foot_blend::FootBlends;
 pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 pub use held::{Certainty, Rigor};
 pub use held::{
