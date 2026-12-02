@@ -156,6 +156,13 @@ impl FeatureKind {
         target_bodies.get(index).map(AsRef::as_ref)
     }
 
+    /// Whether face point `slot` of a Thread picks a face to thread (its first face and each
+    /// added one), not its optional Up To face.
+    pub fn thread_face_slot(&self, slot: usize) -> bool {
+        let FeatureKind::Thread { up_to, .. } = self else { return false };
+        !(slot == 1 && matches!(up_to, Some(crate::ThreadLimit::Face(_))))
+    }
+
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
     /// target faces, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
     /// named, and found again, on that body only.

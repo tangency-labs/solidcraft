@@ -133,8 +133,28 @@ struct SharedConditions<'a> {
 impl<'a> SharedConditions<'a> {
     fn new(schemas: Vec<&'a Value>, object: &Map<String, Value>) -> Result<Self> {
         let scopes = schemas.iter().map(|s| crate::conditions::InputConditions::parse(s)).collect::<Result<Vec<_>>>()?;
-        let controls =
-            crate::conditions::visible_values(object, scopes.iter().flat_map(|c| c.fields.iter().map(|(name, rules)| (name.as_str(), rules))))?;
+        let fields = || scopes.iter().flat_map(|c| c.fields.iter().map(|(name, rules)| (name.as_str(), rules)));
+        // A controller the caller leaves out takes the default the dialog would show for it, so a
+        // script, the CLI or MCP hides the same fields as the dialog. Only scalar defaults of
+        // missing, visible controllers are filled, controllers before their dependents.
+        let controllers: std::collections::BTreeSet<&str> =
+            scopes.iter().flat_map(|c| c.fields.values().flat_map(|f| f.dependencies().iter().map(String::as_str))).collect();
+        let mut values: Map<String, Value> =
+            object.iter().filter(|(_, v)| !v.is_object() && !v.is_array()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (schema, scope) in schemas.iter().zip(&scopes) {
+            for key in scope.order.iter().filter(|key| controllers.contains(key.as_str()) && !object.contains_key(key.as_str())) {
+                let Some(rule) = scope.fields.get(key) else { continue };
+                let controls = crate::conditions::visible_values(&values, fields())?;
+                if values.contains_key(key) || !rule.visible(&controls) {
+                    continue;
+                }
+                let default = rule.default_value(&controls).or_else(|| schema.get("properties")?.get(key)?.get("default"));
+                if let Some(default) = default.filter(|v| !v.is_object() && !v.is_array()) {
+                    values.insert(key.clone(), default.clone());
+                }
+            }
+        }
+        let controls = crate::conditions::visible_values(&values, fields())?;
         Ok(Self { schemas, scopes, controls })
     }
     fn hidden(&self, name: &str) -> bool {
@@ -371,10 +391,6 @@ fn check(schema: &Value, value: &Value, field: &str, depth: usize, steps: &mut u
         }
         if count(schema, "maxItems").is_some_and(|max| items.len() > max) {
             return Err(bad(field, "has too many items"));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        if schema.get("uniqueItems") == Some(&Value::Bool(true)) && !items.iter().all(|item| seen.insert(item.to_string())) {
-            return Err(bad(field, "has repeated items"));
         }
         if let Some(item) = schema.get("items") {
             let item_schemas: Vec<_> = schemas.iter().filter_map(|schema| schema.get("items")).collect();

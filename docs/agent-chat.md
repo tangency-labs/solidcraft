@@ -111,7 +111,7 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
 - **The agent switcher** under the title picks the agent for this conversation; switching stops
   the one running. When an ACP agent reports **configuration options** (including OpenCode V2),
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
-  supported select options, wrapping when space is tight. Hover a selector for its full label and
+  supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
@@ -235,17 +235,20 @@ file and folder by its path, up to 200 on one message, whatever their type:
 
 Each design tab has its own conversation, agent session, draft, attachments and queued messages.
 A new tab starts with an empty chat and a session of its own; a sign-in the chat confirmed in one
-tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching away stops the current turn and keeps its
-completed changes in that design's undo history. Returning restores the conversation; queued
-messages wait for **Send**. Closing a design closes its conversation. Conversations are kept
-only while the tabs remain open.
+tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching to
+another tab keeps a running chat going in the background on its own design, and several tabs can
+run independent chats at the same time; each tab's edits and undo history stay isolated to its own
+design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, closing
+the design tab, or replacing the design stops a running turn. Closing a design closes its
+conversation. Conversations are kept only while the tabs remain open.
 
 When the agent itself creates a new design or opens a file, its conversation follows the new
 design and the same turn continues. Its completed changes stay in each design's own undo
 history. The original tab starts a fresh conversation if you return to it. Opening a file that
 is already in another tab returns an error instead of displacing that tab's conversation;
-select that tab yourself to continue there. Your own New, Open and tab switches still stop
-the current turn. Stop also cancels a file the agent is still opening.
+select that tab yourself to continue there. Your own New or Open in a new tab leaves the
+previous tab's running turn going in the background; replacing the active design stops its
+current turn. Stop also cancels a file the agent is still opening.
 
 The input stays enabled during a turn. **Enter** queues the message: it shows in the conversation
 as a **Queued** bubble that you can **Edit** or remove (×) until it is sent. Several queued
@@ -405,7 +408,7 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
   Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, OpenRouter
+  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, OpenRouter
   `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
@@ -534,6 +537,13 @@ load servers you configured for them:
 - **One undo per message:** everything the agent changes while answering one message becomes
   a single undo step, named after your message. The conversation shows *N changes, one undo
   step* with **Undo these changes** while nothing else has happened since.
+- **Review a hole before cutting:** ask the Assistant to propose a simple hole on an existing
+  body and show it before applying. The review card lets you adjust the position, diameter and
+  depth in millimetres. Leave depth empty for a through hole. The viewport shows the proposed
+  cut without changing the design. **Apply** uses the values shown in the preview, and **Cancel**
+  dismisses the proposal. Changes to the design or a switch to another tab invalidate the review.
+  The Assistant requests this with a standalone `execute` call for `assistant.review_hole`, with
+  `{target, position: [x,y,z], diameter, depth?}`. It returns the ordinary Hole result after Apply.
 - **Show in model:** when a message adds or edits features, its changes card counts them.
   In a Model view, choose **Show in model** to highlight the features whose edits still match
   the Assistant's changes. **Hide highlight** clears the highlight. Closing Assistant,

@@ -112,7 +112,7 @@ impl InsertRead {
 
 /// The name the operations panel shows for a drawing being read.
 pub fn reading_label(name: &str) -> String {
-    solidcraft_ui_text::format("operations.reading_drawing", &[("name", name)])
+    tr!("operations.reading_drawing", name = name)
 }
 
 /// Open the placement for `path`, picking it for `command` (`sketch.insert_svg` / `_dxf`), with
@@ -318,9 +318,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     });
     // What X and Y place: the drawing's middle, or the file's own origin so the drawing keeps the
     // coordinates it was drawn at (#22057).
-    form_row(ui, solidcraft_ui_text::tr("ui.insert_drawing.place_by"), |ui| {
+    form_row(ui, tr!("ui.insert_drawing.place_by"), |ui| {
         let mut selected = usize::from(p.align == Align::Origin);
-        let labels = [solidcraft_ui_text::tr("ui.insert_drawing.middle"), solidcraft_ui_text::tr("ui.insert_drawing.file_origin")];
+        let labels = [tr!("ui.insert_drawing.middle"), tr!("ui.insert_drawing.file_origin")];
         let targets = ["dialog:insert:middle", "dialog:insert:origin"];
         if crate::ui_kit::segmented(ui, &mut selected, &labels, crate::ui_kit::Segments { targets: &targets, ..Default::default() }) {
             p.align = if selected == 1 { Align::Origin } else { Align::Middle };
@@ -335,7 +335,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     // An SVG's pixels are read at this resolution: a file drawn at 72 dpi comes in at the size it
     // was drawn at with 72 (#20240). The file's own size follows it.
     if !p.command.ends_with("dxf") {
-        form_row(ui, solidcraft_ui_text::tr("ui.insert_drawing.resolution"), |ui| {
+        form_row(ui, tr!("ui.insert_drawing.resolution"), |ui| {
             let r = crate::ui_kit::number_field(ui, &mut p.dpi, 1.0..=10000.0, 1.0, " dpi");
             crate::scenario::publish_handle("dialog:insert:dpi", r.rect.center());
         });
@@ -369,21 +369,22 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
         let r = crate::ui_kit::number_field(ui, &mut p.angle, -360.0..=360.0, 1.0, "\u{b0}");
         crate::scenario::publish_handle("dialog:insert:angle", r.rect.center());
     });
-    crate::ui_kit::with_row_label_tooltip(ui, solidcraft_ui_text::tr("ui.insert_simplify_tip"), |ui| {
-        form_row(ui, solidcraft_ui_text::tr("ui.insert_simplify"), |ui| {
+    crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.insert_simplify_tip"), |ui| {
+        form_row(ui, tr!("ui.insert_simplify"), |ui| {
             // Auto: the engine's smallest distance at which the drawing fits the sketch (worked
             // out with the file's size). It owns the number; turning it off keeps that number and
             // lets it be changed. A drawing no distance fits has no Auto to offer.
             let mut auto = p.auto;
-            let boxed =
-                ui.add_enabled(p.auto_value.is_some(), |ui: &mut egui::Ui| crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("Auto"), &mut auto));
+            let boxed = ui.add_enabled(p.auto_value.is_some(), |ui: &mut egui::Ui| {
+                crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_by_id("Auto"), &mut auto)
+            });
             if boxed.changed() {
                 p.auto = auto;
                 if auto {
                     p.simplify = p.auto_value.unwrap_or(0.0);
                 }
             }
-            let boxed = boxed.on_hover_text(solidcraft_ui_text::tr("ui.insert_simplify_auto_tip"));
+            let boxed = boxed.on_hover_text(tr!("ui.insert_simplify_auto_tip"));
             crate::scenario::publish_handle("dialog:insert:auto", boxed.rect.center());
             // The field stays editable, as it always was: a distance typed into it is the
             // person's, so Auto lets go of it (turn Auto back on for the fitted distance again).
@@ -987,6 +988,45 @@ mod tests {
         h.step(&json!({"drag": [{"handle": "insert:handle:5"}, {"world": [p.x - 30.0, p.y, 0]}]})).unwrap();
         h.frames(3);
         assert!((place(&h).angle - 90.0).abs() < 2.0, "turned: {}", place(&h).angle);
+    }
+
+    #[test]
+    fn camera_drags_over_a_dxf_preview_keep_its_placement() {
+        use solidcraft_engine::geom::Vec3Geom as _;
+
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        let path = h.dir.join("diagonal.dxf");
+        std::fs::write(&path, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n20\n21\n10\n0\nENDSEC\n0\nEOF\n").unwrap();
+        open(&mut h.app, "sketch.insert_dxf", path.to_string_lossy().into_owned());
+        h.frames(4);
+        let placement = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::InsertDrawing(p)) => (p.x, p.y, p.scale, p.angle),
+            other => panic!("no placement: {other:?}"),
+        };
+        let before = placement(&h);
+        for (button, modifier) in [("middle", "shift"), ("left", "ctrl"), ("left", "space")] {
+            h.step(&json!({"camera": {"yaw": 0.0, "pitch": 1.2}})).unwrap();
+            h.settle();
+            let camera = h.app.cam;
+            let at = handle_at("insert:handle:3").expect("DXF corner");
+            if modifier == "space" {
+                h.step(&json!({"key": "Space", "pressed": true})).unwrap();
+            }
+            h.step(&json!({"call": "ui.drag", "params": {
+                "x0": at.x, "y0": at.y, "x1": at.x + 60.0, "y1": at.y + 40.0,
+                "button": button, "shift": modifier == "shift", "ctrl": modifier == "ctrl", "steps": 12
+            }}))
+            .unwrap();
+            if modifier == "space" {
+                h.step(&json!({"key": "Space", "pressed": false})).unwrap();
+                assert!(h.app.cam.target.dist(camera.target) > 1.0, "Space + drag pans");
+            } else {
+                assert!(h.app.cam.back().dist(camera.back()) > 0.01, "{modifier} + {button} orbits");
+            }
+            assert_eq!(placement(&h), before, "camera drag changed the DXF placement");
+        }
     }
 
     /// An SVG is read at 96 dpi unless the Resolution row says otherwise, and only an SVG has the

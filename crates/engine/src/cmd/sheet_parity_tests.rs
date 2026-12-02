@@ -6,7 +6,8 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

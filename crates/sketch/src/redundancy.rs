@@ -84,9 +84,18 @@ impl Direction {
 /// is a combination of the rows before it. With `support`, also for the block at that index
 /// (when redundant) the earlier blocks its rows combine.
 ///
-/// A block is dependent only where it is dependent at the pose the sketch is in AND at the
-/// lifted pose (see [`super::lifted_pose`]): the radius of an arc that lies on its chord is at
-/// a turning point, so a dimension on it is dependent only there.
+/// The blocks are judged in ONE basis, at ONE pose: the lifted one (see
+/// [`super::lifted_pose`]) where the sketch has it, because there the geometry is well posed.
+/// The radius of an arc that lies on its chord is at a turning point there and nowhere else, so
+/// a dimension on it is judged against a row that says something.
+///
+/// One pose, one basis: each block is judged against the rows of the blocks before it, so two
+/// poses would answer two different questions. The own pose and the lifted one disagree about
+/// an arc that lies on its chord: at the own pose its radius row is empty, and the block after
+/// it takes the rank the radius leaves; at the lifted one the radius takes that rank itself.
+/// Intersecting the two answers marks neither block redundant, and the constraint the radius
+/// and the arc's own geometry already imply (the centre on the chord) is not reported any
+/// more.
 pub(super) fn dependent_blocks(
     sk: &Sketch,
     lay: &Layout,
@@ -103,19 +112,22 @@ pub(super) fn dependent_blocks(
     };
     let mut col = vec![usize::MAX; lay.n];
     columns(&mut col, vars, vars);
+    // The lifted pose: the arcs that lie on their chord have their centres off them there, so
+    // their radius rows are rows, and the dimension on such an arc drives the sketch.
+    let Some(lifted) = lifted else {
+        let (_, j, owner) = {
+            #[cfg(feature = "solver-profiling")]
+            let _timer = profiling::timer(Phase::RedundancyJacobian);
+            local_system(sk, lay, blocks, x, &col, vars.len())
+        };
+        return classify_rows(&j, &owner, blocks.len(), support);
+    };
     let (_, j, owner) = {
         #[cfg(feature = "solver-profiling")]
         let _timer = profiling::timer(Phase::RedundancyJacobian);
-        local_system(sk, lay, blocks, x, &col, vars.len())
+        local_system(sk, lay, blocks, lifted, &col, vars.len())
     };
-    let (dependent, by) = classify_rows(&j, &owner, blocks.len(), support);
-    let Some(lifted) = lifted else { return (dependent, by) };
-    let (_, j, owner) = local_system(sk, lay, blocks, lifted, &col, vars.len());
-    let (off, _) = classify_rows(&j, &owner, blocks.len(), None);
-    let dependent: Vec<bool> = dependent.iter().zip(&off).map(|(a, b)| *a && *b).collect();
-    // The support: what determines the block, read where the block is redundant at both poses.
-    let by = if support.is_some_and(|t| dependent.get(t).copied().unwrap_or(false)) { by } else { Vec::new() };
-    (dependent, by)
+    classify_rows(&j, &owner, blocks.len(), support)
 }
 
 fn classify_rows(j: &Mat, owner: &[usize], block_count: usize, support: Option<usize>) -> (Vec<bool>, Vec<usize>) {

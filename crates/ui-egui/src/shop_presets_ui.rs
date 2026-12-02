@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::shop_presets::slug;
 use solidcraft_engine::doc::shop_rules::{self, Profile};
-use solidcraft_ui_text::tr;
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, form_row};
@@ -66,7 +65,7 @@ pub(crate) fn profile(app: &SolveApp, id: &str) -> Option<Profile> {
 pub(crate) fn save_as(app: &mut SolveApp, from: &str, name: &str) -> Result<String, String> {
     let name = name.trim();
     if slug(name).is_some_and(|id| app.preferences.shop_presets.get(&id).is_some() || shop_rules::profile(&id).is_ok()) {
-        return Err(tr("ui.shop_presets_exists").to_string());
+        return Err(tr!("ui.shop_presets_exists").to_string());
     }
     let mut profile = app.run("sheet.shop_presets", json!({"profile": from}))?.get("profile").cloned().unwrap_or(Value::Null);
     if let Some(object) = profile.as_object_mut() {
@@ -106,8 +105,8 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
     let id = panel_id();
     let mut state = ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
     let shown = shops(app).get(*shop).cloned();
-    ui_kit::section(ui, "sm_shop_presets", tr("ui.shop_presets_title"), true, |ui| {
-        ui_kit::text(ui, tr("ui.shop_presets_note"), Text::Report("shop_presets_note", false));
+    ui_kit::section(ui, "sm_shop_presets", tr!("ui.shop_presets_title"), true, |ui| {
+        ui_kit::text(ui, tr!("ui.shop_presets_note"), Text::Report("shop_presets_note", false));
         let button = |ui: &mut egui::Ui, action: &str, label: &str, enabled: bool| {
             let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
             crate::scenario::publish_handle(&format!("dialog:shop_presets:{action}"), response.rect.center());
@@ -115,22 +114,22 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
         };
         // One under another: in a row they widen the window past its fields.
         ui.vertical(|ui| {
-            if button(ui, "save", tr("ui.shop_presets_save"), shown.is_some() && state.naming.is_none()) {
+            if button(ui, "save", tr!("ui.shop_presets_save"), shown.is_some() && state.naming.is_none()) {
                 state.naming = Some(String::new());
                 state.error = None;
                 state.confirming_delete = false;
             }
-            if button(ui, "import", tr("ui.shop_presets_import"), true) {
+            if button(ui, "import", tr!("ui.shop_presets_import"), true) {
                 state.import = true;
                 state.confirming_delete = false;
             }
-            if button(ui, "delete", tr("ui.shop_presets_delete"), shown.as_ref().is_some_and(|s| s.preset)) {
+            if button(ui, "delete", tr!("ui.shop_presets_delete"), shown.as_ref().is_some_and(|s| s.preset)) {
                 state.confirming_delete = true;
                 state.naming = None;
             }
         });
         if let (Some(name), Some(from)) = (state.naming.as_mut(), shown.as_ref()) {
-            form_row(ui, "ui.shop_presets_name", |ui| ui_kit::focused_text_field(ui, name, tr("ui.shop_presets_name_hint")));
+            form_row(ui, "ui.shop_presets_name", |ui| ui_kit::focused_text_field(ui, name, tr!("ui.shop_presets_name_hint")));
             // A name is short; keep what the field holds bounded.
             if name.chars().count() > 200 {
                 *name = name.chars().take(200).collect();
@@ -152,7 +151,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
                         Err(e) => state.error = Some(e),
                     }
                 }
-                if ui_kit::button(ui, tr("ui.cancel"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked() {
                     state.error = None;
                     done = true;
                 }
@@ -166,7 +165,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
         {
             ui.label(solidcraft_ui_text::format("ui.shop_presets_delete_prompt", &[("name", &preset.name)]));
             ui.horizontal_wrapped(|ui| {
-                if button(ui, "delete_confirm", tr("ui.shop_presets_delete_confirm"), true) {
+                if button(ui, "delete_confirm", tr!("ui.shop_presets_delete_confirm"), true) {
                     match app.run("sheet.delete_shop_preset", json!({"id": preset.id})) {
                         Ok(_) => {
                             *shop = 0;
@@ -176,7 +175,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
                     }
                     state.confirming_delete = false;
                 }
-                if ui_kit::button(ui, tr("ui.cancel"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked() {
                     state.confirming_delete = false;
                 }
             });
@@ -186,7 +185,7 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, shop: &mut usize) {
         }
     });
     if std::mem::take(&mut state.import) {
-        app.pick_file(tr("ui.shop_presets_file_kind"), &["json"], |app, path| {
+        app.pick_file(tr!("ui.shop_presets_file_kind"), &["json"], |app, path| {
             let Some(path) = path else { return };
             match app.run("sheet.save_shop_preset", json!({"path": path})) {
                 Ok(saved) => {
