@@ -183,7 +183,7 @@ struct Line {
 
 /// An edge's two ends and its middle. `None` where the curve cannot be read or a point is not
 /// finite.
-fn edge_points(curve: Option<&Curve>, interval: [f64; 2]) -> Option<([Vec3; 2], Vec3)> {
+pub(super) fn edge_points(curve: Option<&Curve>, interval: [f64; 2]) -> Option<([Vec3; 2], Vec3)> {
     let eval = CurveEval::new(curve?).ok()?;
     let a = eval.point(interval[0])?;
     let b = eval.point(interval[1])?;
@@ -402,7 +402,7 @@ fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>
 }
 
 /// The frame's axis: its origin, on the axis, and its unit z.
-fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
+pub(super) fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
     let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
     let point = v3(frame.origin);
     (point.is_finite() && axis.is_finite()).then_some((point, axis))

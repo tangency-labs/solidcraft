@@ -62,7 +62,10 @@ use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
 use std::collections::BTreeMap;
 
 mod net;
+mod opening;
 mod quadric;
+
+pub use opening::opening_crossing;
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
 const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
