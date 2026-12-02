@@ -1454,6 +1454,75 @@ fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Esc leaves the tool");
 }
 
+/// Insert Image (#19031): the button asks for a picture, whose frame then follows the pointer at its
+/// own size, its pixels at the sheet's resolution. A click places it centred there in one undo step
+/// and ends the tool. The scenario's picture is 200 x 100 pixels.
+#[test]
+fn insert_image_places_a_chosen_picture_at_its_size_where_clicked() {
+    let (mut h, _) = plate_sheet();
+    h.step(&json!({"make_image": "pic.png"})).unwrap();
+    h.step(&json!({"choose_file": "pic.png"})).unwrap();
+    let undo = h.app.session.undo.len();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.image"));
+    h.frames(4);
+    assert!(crate::drawing_workspace::placing_image(&h.app), "the picture follows the pointer");
+    let dpi = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].dpi;
+    let (w, ht) = (200.0 * 25.4 / dpi, 100.0 * 25.4 / dpi);
+    click_paper(&mut h, 300.0, 100.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    assert_eq!(drawing.sheet_images.len(), 1, "one picture is placed");
+    let [x0, y0, x1, y1] = drawing.sheet_images[0].rect_mm;
+    let want = [300.0 - w / 2.0, 100.0 - ht / 2.0, 300.0 + w / 2.0, 100.0 + ht / 2.0];
+    for (got, want) in [x0, y0, x1, y1].into_iter().zip(want) {
+        assert!((got - want).abs() < 0.5, "centred where clicked, at its size: {:?} for {want:?}", drawing.sheet_images[0].rect_mm);
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(!crate::drawing_workspace::placing_image(&h.app), "and the tool ends");
+}
+
+/// A title block text cell's right-click menu (#19031): Logo... puts the chosen picture in that cell
+/// of that sheet, one undo step, and then offers Remove Logo, which shows the cell's text again.
+#[test]
+fn a_title_block_cells_menu_sets_and_removes_its_logo() {
+    use solidcraft_engine::geom::title_block::CellKind;
+    let (mut h, _) = plate_sheet();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"})).unwrap();
+    settle(&mut h);
+    let logo = |h: &Harness, name: &str| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let block = drawing.sheets[0].title_block.as_ref().unwrap();
+        block.cells.iter().find(|cell| cell.name == name).and_then(|cell| match &cell.kind {
+            CellKind::Text(text) => text.image,
+            CellKind::ProjectionSymbol => None,
+        })
+    };
+    let (name, centre) = {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let record = &drawing.sheets[0];
+        let layout = record.title_block_layout().unwrap().unwrap();
+        let cells = record.title_block.as_ref().unwrap().cells.iter().zip(&layout.cells);
+        let (cell, placed) = cells.into_iter().find(|(cell, _)| matches!(cell.kind, CellKind::Text(_))).unwrap();
+        (cell.name.clone(), placed.rect.center())
+    };
+    h.step(&json!({"make_image": "logo.png"})).unwrap();
+    h.step(&json!({"click": on_screen(centre.x, centre.y), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert!(rows.iter().any(|row| row == "Logo\u{2026}") && !rows.iter().any(|row| row == "Remove Logo"), "{rows:?}");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"choose_file": "logo.png"})).unwrap();
+    crate::context_menu::pick(&mut h.app, "Logo\u{2026}").unwrap();
+    h.frames(4);
+    assert!(logo(&h, &name).is_some(), "the cell shows the picture");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    h.step(&json!({"click": on_screen(centre.x, centre.y), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Remove Logo").unwrap();
+    h.frames(3);
+    assert_eq!(logo(&h, &name), None, "Remove Logo shows its text again");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+}
+
 /// A balloon numbers a part placed as a component. On a body of the design itself the place is
 /// refused with the engine's reason on the status line, nothing is added and the pick is dropped.
 #[test]
