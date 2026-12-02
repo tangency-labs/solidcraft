@@ -21,7 +21,12 @@
 //! chamfered.
 //!
 //! **How it is decided**, from the three planes alone, before anything is built. The planes
-//! are parallel to the rail, so with unit outward normals n = a n1 + b n2. Every point r of
+//! are parallel to the rail, so with unit outward normals n = a n1 + b n2, and the strip is
+//! a chamfer of the wedge of N1 and N2 only where a > 0 and b > 0: n between n1 and n2, the
+//! ridge N1 ∩ N2 outside P. (A base between two flanks that lean towards each other has
+//! a < 0 and b < 0: the flanks' ridge is on the far side of the body, the base's inset is
+//! not what closes, and it is no such strip.) Only with a and b positive does the half-space
+//! of P' hold the wedge of N1' and N2' once their ridge is in it. Every point r of
 //! the ridge N1' ∩ N2' then has n · r = a (n1 · o1 - d) + b (n2 · o2 - d) (o1, o2 points of
 //! N1 and N2), and the ridge stands
 //! `h(d) = a n1 · (o1 - o) + b n2 · (o2 - o) - d (a + b - 1)` outside P' (o a point of P):
@@ -77,7 +82,8 @@ fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
 
 /// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
 /// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
-/// N2 are parallel or the value is not finite.
+/// N2 are parallel, where the normal of `p` is not strictly between theirs (a or b not
+/// positive: `p` is no chamfer of their wedge), or the value is not finite.
 fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
     let g = n1.normal.dot(n2.normal);
     let across = 1.0 - g * g;
@@ -88,6 +94,9 @@ fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
     // n = a n1 + b n2
     let a = (c1 - g * c2) / across;
     let b = (c2 - g * c1) / across;
+    if a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
+        return None;
+    }
     let value = a * n1.normal.dot(n1.origin - p.origin) + b * n2.normal.dot(n2.origin - p.origin)
         - d * (a + b - 1.0);
     value.is_finite().then_some(value)
@@ -260,5 +269,34 @@ mod tests {
         // and it reaches the inset at d = c / (1 - s)
         let closed = ridge_outside(strip, left, right, c / (1.0 - s)).unwrap();
         assert!(closed.abs() < 1e-12, "{closed}");
+    }
+
+    /// A base between two flanks that lean towards each other is no chamfer of their wedge:
+    /// the base y = 0 (material above, normal (0, -1, 0)) of a section 20 wide whose flanks
+    /// rise through (∓10, 0) to (∓1, 10), normals (∓10, 9, 0) / √181. Then
+    /// n = a n1 + b n2 needs 9 (a + b) / √181 = -1 with a = b: a = b = -√181 / 18, both
+    /// negative, at every distance.
+    #[test]
+    fn a_base_between_flanks_leaning_together_is_no_strip_of_their_wedge() {
+        let r = 181f64.sqrt();
+        let base = Plane {
+            origin: Point3::new(0.0, 0.0, 15.0),
+            normal: Vec3::new(0.0, -1.0, 0.0),
+        };
+        let left = Plane {
+            origin: Point3::new(-10.0, 0.0, 0.0),
+            normal: Vec3::new(-10.0 / r, 9.0 / r, 0.0),
+        };
+        let right = Plane {
+            origin: Point3::new(10.0, 0.0, 0.0),
+            normal: Vec3::new(10.0 / r, 9.0 / r, 0.0),
+        };
+        for d in [0.0, 1.5, 3.0, 50.0] {
+            assert!(ridge_outside(base, left, right, d).is_none(), "{d}");
+            assert!(ridge_outside(base, right, left, d).is_none(), "{d}");
+        }
+        // each rail is 200 / √181 inside the other flank: both convex
+        let inside = rail_from(base, left, right).unwrap();
+        assert!((inside + 200.0 / r).abs() < 1e-12, "{inside}");
     }
 }

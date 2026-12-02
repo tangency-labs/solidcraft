@@ -7788,3 +7788,32 @@ fn a_shell_thicker_than_a_top_between_two_chamfers_ends_in_a_ridge() {
     assert_eq!(b.counts().unwrap(), [15, 33, 22]);
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
+
+/// solidcraft#17130, the face that must stay: a 20 x 30 x 10 block with both long sides
+/// drafted inward by atan 0.3 about its base, so the section is 20 wide at the bottom and 14
+/// at the top. The bottom lies between two faces that lean towards each other, with convex
+/// edges, but it is no chamfer of their wedge (their ridge is 33.3 above the bottom, on the
+/// far side of the body), and its inset bounds the cavity. Shelled closed by 2, the cavity's
+/// section is between z = 2 and z = 8 with half-width 10 - 0.3 z - 2 √1.09 (a side's inset
+/// moves 2 / cos of the draft across): ∫ 2 (10 - 0.3 z - 2 √1.09) dz = 102 - 24 √1.09, over
+/// a length of 26. The body is (20 + 14) / 2 · 10 · 30 = 5100. Two six-faced solids: 12
+/// faces, 24 edges, 16 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_base_between_two_sides_leaning_together_keeps_its_inset() {
+    all_fixes();
+    let b = make_box([-10.0, 0.0, 0.0], [20.0, 30.0, 10.0]).unwrap();
+    let o = order(&b);
+    let sides = [
+        through(&b, &o, [-10.0, 15.0, 5.0]),
+        through(&b, &o, [10.0, 15.0, 5.0]),
+    ];
+    let z = [0.0, 0.0, 1.0];
+    super::draft(&b, &o, &sides, [0.0; 3], z, z, 0.3_f64.atan()).unwrap();
+    assert!(rel(volume(&b), 5100.0) < 1e-9, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = 5100.0 - 26.0 * (102.0 - 24.0 * 1.09_f64.sqrt());
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [12, 24, 16]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}

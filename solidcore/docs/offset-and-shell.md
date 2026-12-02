@@ -349,7 +349,9 @@ edges of it (its rails) convex and on two plane faces N1 and N2 that both move a
 parallel, the three planes parallel to one direction. Its inset is the part of its plane between
 the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
 the edge event of a straight skeleton's wavefront [14]. With unit outward normals
-n = a n1 + b n2, the ridge N1' ∩ N2' stands
+n = a n1 + b n2, a and b both positive (n between n1 and n2: the ridge of N1 and N2 is outside
+the strip, as for a chamfer, not on the far side of the body, as for a base between two flanks
+leaning together), the ridge N1' ∩ N2' stands
 h(d) = a n1 · (o1 − o) + b n2 · (o2 − o) − d (a + b − 1) outside the strip's inset (o, o1, o2
 points of the three planes), and the strip is eliminated where h(d) is at most the body's
 tolerance, so that the cavity passes the strip's inset by no more than that: for a chamfer of c
