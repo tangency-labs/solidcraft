@@ -2032,6 +2032,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if bodies_hidden(app) {
         v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
     }
+    if id == 0 {
+        v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
+    }
     if let Some(item) = isolate_component_item(app, id, &bodies) {
         v.push(item);
     }
