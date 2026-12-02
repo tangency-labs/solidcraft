@@ -15,6 +15,7 @@
 //! | `circle_breaks` (private)  | (none; SolidCraft's `numbered::circle_breaks`) |
 //! | [`match_loft_section_runs`] | (none) |
 //! | [`SectionPoint`], [`ShownConnector`], [`LoftMatch`] | (none) |
+//! | [`handles`]                | (none) |
 //! | [`open`]                   | (none; SolidCraft's open sections) |
 //! | [`points`]                 | (none) |
 //! | [`runs`]                   | (none) |
@@ -75,6 +76,7 @@ use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, Seg2, H2};
 
+pub mod handles;
 pub mod open;
 pub mod points;
 pub mod runs;

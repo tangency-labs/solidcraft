@@ -6,9 +6,11 @@
 //! section curve: one for how strongly the loft leaves the section (its length) and one that
 //! turns the direction it leaves in about the section's tangent (the end's angle).
 //!
-//! The engine says where everything is ([`solidcraft_engine::Session::loft_handles`]); this
-//! module only projects the pointer onto those polylines and writes the dialog's `connectors`
-//! and `leave`, which go to the command as they are.
+//! The engine says where everything is ([`solidcraft_engine::Session::loft_handles`]): the
+//! outlines with their lengths, each dot's place along its outline, and the directions the arrows
+//! stand in; the kernel turns the pointer into the angle arrow's angle. This module only finds the
+//! pointer on those polylines on screen and writes the dialog's `connectors` and `leave`, which go
+//! to the command as they are.
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -17,10 +19,10 @@ use crate::ui_kit::{Item, Menu};
 use crate::viewport::Proj;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleAt, LoftHandlePoint, LoftHandles};
+use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleAt, LoftHandleSection, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
@@ -111,34 +113,18 @@ struct Shown {
     places: Vec<Vec<f64>>,
 }
 
-/// A section's outline as points with the length along it at each.
+/// A section's outline as points with the length along it at each, as the engine measures it.
 #[derive(Debug)]
 struct Outline {
     at: Vec<Vec3>,
     lengths: Vec<f64>,
     closed: bool,
-    centre: Vec3,
-    /// Twice its area as a vector: which way round it runs.
-    turn: Vec3,
 }
 
 impl Outline {
-    fn new(points: &[LoftHandlePoint]) -> Outline {
-        let at: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.at)).collect();
-        let mut lengths = Vec::with_capacity(at.len());
-        let mut sum = 0.0;
-        let mut last: Option<Vec3> = None;
-        for p in &at {
-            if let Some(q) = last {
-                sum += p.dist(q);
-            }
-            lengths.push(sum);
-            last = Some(*p);
-        }
-        let centre = at.iter().fold(Vec3::default(), |s, p| s + *p) * (1.0 / at.len().max(1) as f64);
-        let turn = at.windows(2).fold(Vec3::default(), |s, w| if let [a, b] = w { s + (*a - centre).cross(*b - centre) } else { s });
-        let closed = at.len() > 2 && matches!((at.first(), at.last()), (Some(a), Some(b)) if a.dist(*b) <= sum * 1e-6);
-        Outline { at, lengths, closed, centre, turn }
+    fn new(section: &LoftHandleSection) -> Outline {
+        let at = section.outline.iter().map(|p| Vec3::from(p.at)).collect();
+        Outline { at, lengths: section.lengths.clone(), closed: section.closed }
     }
 
     fn total(&self) -> f64 {
@@ -164,32 +150,12 @@ impl Outline {
         let (i, t) = self.segment(s)?;
         Some(self.at.get(i)?.lerp(*self.at.get(i + 1)?, t))
     }
-
-    /// The place of the point of the outline nearest `p`.
-    fn place_of(&self, p: Vec3) -> f64 {
-        let mut best = (f64::INFINITY, 0.0);
-        for (i, w) in self.at.windows(2).enumerate() {
-            let ([a, b], Some(l)) = (w, self.lengths.get(i)) else { continue };
-            let ab = *b - *a;
-            let len2 = ab.dot(ab);
-            let t = if len2 > 0.0 { ((p - *a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
-            let d = (*a + ab * t).dist(p);
-            if d < best.0 {
-                best = (d, l + len2.sqrt() * t);
-            }
-        }
-        best.1
-    }
 }
 
 impl Shown {
     fn new(handles: LoftHandles) -> Shown {
-        let outlines: Vec<Outline> = handles.sections.iter().map(|s| Outline::new(&s.outline)).collect();
-        let places: Vec<Vec<f64>> = handles
-            .connectors
-            .iter()
-            .map(|c| c.points.iter().zip(&outlines).map(|(p, o)| o.place_of(Vec3::from(p.at))).collect::<Vec<f64>>())
-            .collect();
+        let outlines: Vec<Outline> = handles.sections.iter().map(Outline::new).collect();
+        let places: Vec<Vec<f64>> = handles.connectors.iter().map(|c| c.places.clone()).collect();
         Shown { handles, outlines, places }
     }
 
@@ -329,7 +295,8 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: Pos2) -> bool {
         return false;
     }
     let Some(d) = app.dialog.as_mut().filter(|d| applies(d)) else { return false };
-    let Some((_, k, place)) = d.loft_shape.near.filter(|(p, ..)| p.distance(at) <= OUTLINE_REACH) else { return false };
+    // (how far the click is from where the pointer found the outline: a segment of one point)
+    let Some((_, k, place)) = d.loft_shape.near.filter(|(p, ..)| crate::canvas::to_segment(at, *p, *p) <= OUTLINE_REACH) else { return false };
     d.loft_shape.menu_at = Some((k, place));
     crate::context_menu::open_for(app, at, crate::context_menu::Target::LoftOutline);
     true
@@ -556,15 +523,6 @@ fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> 
     state.shown.clone()
 }
 
-/// Millimetres per screen point at `c`.
-fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
-    let (_, view) = proj.ray(proj.to_screen(c)?);
-    let u = view.any_perp().normalized()?;
-    let (a, b) = (proj.to_screen(c)?, proj.to_screen(c + u)?);
-    let px = f64::from(a.distance(b));
-    (px > 1e-9).then(|| 1.0 / px)
-}
-
 /// The place along an outline (on screen as `screen`) nearest the pointer `p`, and how far the
 /// pointer is from it in points.
 fn nearest_on_screen(screen: &[Option<Pos2>], outline: &Outline, p: Pos2) -> Option<(f64, f32)> {
@@ -572,9 +530,9 @@ fn nearest_on_screen(screen: &[Option<Pos2>], outline: &Outline, p: Pos2) -> Opt
     for i in 0..screen.len().saturating_sub(1) {
         let (Some(Some(a)), Some(Some(b))) = (screen.get(i), screen.get(i + 1)) else { continue };
         let (Some(l0), Some(l1)) = (outline.lengths.get(i), outline.lengths.get(i + 1)) else { continue };
-        let v = *b - *a;
-        let t = if v.length_sq() > 0.0 { ((p - *a).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-        let dist = p.distance(*a + v * t);
+        // The screen helpers the other handles find the pointer on a segment with.
+        let t = crate::view_pick::seg_param(p, *a, *b);
+        let dist = crate::canvas::to_segment(p, *a, *b);
         if best.is_none_or(|(_, d)| dist < d) {
             best = Some((l0 + (l1 - l0) * f64::from(t), dist));
         }
@@ -817,37 +775,12 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         }
         let foot = Vec3::from(end.foot.at);
         let Some(fs) = proj.to_screen(foot) else { continue };
-        let Some(px) = mm_per_px(proj, foot) else { continue };
-        // The kernel's frame at the foot. Where it gives none (rails, holes, a section that is
-        // not planar), one from the drawn section: its plane's normal and its direction there.
-        let other = ends.get(1 - e.min(1)).map(|o| Vec3::from(o.foot.at));
-        let outline = shown.outlines.get(if e == 0 { 0 } else { shown.outlines.len().saturating_sub(1) });
-        let centre = outline.map(|o| o.centre);
-        let towards_other = |n: Vec3| if other.is_some_and(|o| (o - foot).dot(n) < 0.0) { -n } else { n };
-        let leaving = end.leaving.map(Vec3::from).and_then(|v| v.normalized()).or_else(|| {
-            let n = end.normal.map(Vec3::from).or_else(|| outline.map(|o| o.turn))?.normalized()?;
-            Some(towards_other(n))
-        });
-        let Some(l) = leaving else { continue };
-        let tangent = end.tangent.map(Vec3::from).and_then(|v| v.normalized()).or_else(|| {
-            let o = outline?;
-            let s = o.place_of(foot);
-            let span = o.total() * 0.001;
-            (o.point(s + span)? - o.point(s - span)?).normalized()
-        });
-        // The side a positive angle turns the leaving direction to, square to it: about the
-        // section's tangent towards the kernel's outward normal; without a tangent, that normal
-        // made square to the leaving direction; without either, away from the outline's middle.
-        let outward_given = end.outward.map(Vec3::from).and_then(|v| v.normalized());
-        let side = match (tangent.and_then(|t| t.cross(l).normalized()), outward_given) {
-            (Some(s), Some(out)) => Some(if s.dot(out) < 0.0 { -s } else { s }),
-            (None, Some(out)) => (out - l * out.dot(l)).normalized(),
-            (Some(s), None) => Some(if centre.is_some_and(|c| (foot - c).dot(s) < 0.0) { -s } else { s }),
-            (None, None) => None,
-        };
-        // An end that takes no angle has no angle arrow: the strength arrow stands along the
-        // leaving direction.
-        let Some(o) = side.or_else(|| (!angle_ok).then(|| l.any_perp().normalized()).flatten()) else { continue };
+        let Some(px) = crate::gizmo::mm_per_px(proj, foot) else { continue };
+        // The directions the engine stands the arrows in: the strength arrow along `direction` at
+        // angle 0, turning towards `side`. An end that takes no angle has no angle arrow, and
+        // its strength arrow stands along `direction`.
+        let Some(l) = end.direction.map(Vec3::from) else { continue };
+        let Some(o) = end.side.map(Vec3::from).or_else(|| (!angle_ok).then(Vec3::default)) else { continue };
         let (angle, strength) = leave_of(&d.extra, e);
         let angle = if angle_ok { angle } else { 0.0 };
         let turn = angle.to_radians();
@@ -918,16 +851,11 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
                 set_leave(&mut d.extra, e, 0.0, strength_now);
                 crate::dialog_drag_undo::record(d, before);
             }
+            // The angle the pointer turns the arrow to, in the plane of the two arrows (the kernel's
+            // `loft_arrow_angle`).
             let pointer_angle = |p: Pos2| -> Option<f64> {
-                let m = l.cross(o);
                 let (origin, ray) = proj.ray(p);
-                let den = ray.dot(m);
-                // Edge-on, a plane through the pointer magnifies its smallest move.
-                if den.abs() <= 0.05 {
-                    return None;
-                }
-                let q = origin + ray * ((foot - origin).dot(m) / den) - foot;
-                Some((-q.dot(l)).atan2(q.dot(o)).to_degrees())
+                solidcraft_kernel::loft_arrow_angle(origin, ray, foot, l, o)
             };
             if ar.drag_started_by(egui::PointerButton::Primary)
                 && let Some(p) = ar.interact_pointer_pos()

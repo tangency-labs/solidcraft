@@ -296,6 +296,64 @@ pub fn loft_section_point(plane: &Plane, segs: &[Seg2], point: Vec3) -> Result<O
     Ok(found.map(|(p, d)| (LoftPoint { piece: p.piece, fraction: p.fraction }, d)))
 }
 
+/// The length along a loft section's outline polyline `points` at each of its points, from 0 at
+/// the first, and whether it closes (solidcore's `solidcore_ops::sweep::loft_outline_lengths`).
+pub fn loft_outline_lengths(points: &[Vec3]) -> (Vec<f64>, bool) {
+    let given: Vec<[f64; 3]> = points.iter().map(|p| <[f64; 3]>::from(*p)).collect();
+    solidcore_ops::sweep::loft_outline_lengths(&given)
+}
+
+/// The place along a loft section's outline polyline `points` (its length from the first point;
+/// `lengths` as [`loft_outline_lengths`] gives them) of its point nearest `point` (solidcore's
+/// `solidcore_ops::sweep::loft_outline_place`).
+pub fn loft_outline_place(points: &[Vec3], lengths: &[f64], point: Vec3) -> f64 {
+    let given: Vec<[f64; 3]> = points.iter().map(|p| <[f64; 3]>::from(*p)).collect();
+    solidcore_ops::sweep::loft_outline_place(&given, lengths, point.into())
+}
+
+/// What a loft end's arrows are drawn from: their foot, the other end's foot, the kernel's frame
+/// there ([`LoftEndFrame`]; each part `None` where it gives none), and the section's outline with
+/// its [`loft_outline_lengths`].
+#[derive(Clone, Copy, Debug)]
+pub struct LoftArrowsGiven<'a> {
+    pub foot: Vec3,
+    pub other: Option<Vec3>,
+    pub leaving: Option<Vec3>,
+    pub normal: Option<Vec3>,
+    pub tangent: Option<Vec3>,
+    pub outward: Option<Vec3>,
+    pub outline: &'a [Vec3],
+    pub lengths: &'a [f64],
+}
+
+/// The directions a loft end's arrows stand in: the unit direction of the strength arrow at
+/// angle 0, and the unit direction square to it a positive angle turns it towards (`None` where
+/// none is found). `None` where no direction is found (solidcore's
+/// `solidcore_ops::sweep::loft_end_arrows`).
+pub fn loft_end_arrows(given: &LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> {
+    let arr = |v: Vec3| <[f64; 3]>::from(v);
+    let ops = solidcore_ops::sweep::LoftEndArrowsGiven {
+        foot: arr(given.foot),
+        other: given.other.map(arr),
+        leaving: given.leaving.map(arr),
+        normal: given.normal.map(arr),
+        tangent: given.tangent.map(arr),
+        outward: given.outward.map(arr),
+        outline: given.outline.iter().map(|p| arr(*p)).collect(),
+        lengths: given.lengths.to_vec(),
+    };
+    let arrows = solidcore_ops::sweep::loft_end_arrows(&ops)?;
+    Some((Vec3::from(arrows.direction), arrows.side.map(Vec3::from)))
+}
+
+/// The angle (degrees) the pointer's ray (from `origin` along the unit `ray`) turns a loft end's
+/// angle arrow to, in the plane through `foot` of the arrows' `direction` and `side`
+/// ([`loft_end_arrows`]): 0 along `side`, negative towards `direction`. `None` where the ray runs
+/// nearly in that plane (solidcore's `solidcore_ops::sweep::loft_arrow_angle`).
+pub fn loft_arrow_angle(origin: Vec3, ray: Vec3, foot: Vec3, direction: Vec3, side: Vec3) -> Option<f64> {
+    solidcore_ops::sweep::loft_arrow_angle(origin.into(), ray.into(), foot.into(), direction.into(), side.into())
+}
+
 /// The point at `fraction` (0 to 1) of a curve given as `pieces` of equal share (solidcore's
 /// `solidcore_ops::sweep::profile_curve_point`).
 pub fn profile_curve_point(pieces: &[Seg2], fraction: f64) -> Result<Vec2> {

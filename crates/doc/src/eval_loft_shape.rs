@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
+use solidcraft_kernel::api::{Loop2, Plane, Seg2, Vec2, Vec3};
 
 use super::{ModelState, SolvedSketch};
 use crate::config::ExactSketchCurves;
@@ -144,19 +144,25 @@ pub struct LoftHandleLabel {
 }
 
 /// A section's outline for the app, as a polyline whose every point says where it is on the
-/// section's curves: a connector's dot slides along it.
+/// section's curves: a connector's dot slides along it. `lengths` is the length along the
+/// polyline at each of its points (0 at the first; a dot's place along the outline is in these
+/// units) and `closed` whether it closes (solidcore's [`kernel::loft_outline_lengths`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoftHandleSection {
     pub outline: Vec<LoftHandlePoint>,
+    pub lengths: Vec<f64>,
+    pub closed: bool,
 }
 
 /// A connector the loft shows: a stored one (its place in the feature's `connectors`), or a pair
-/// of vertices the loft pairs by itself (`None`), with its point on every section in order.
+/// of vertices the loft pairs by itself (`None`), with its point on every section in order and
+/// each point's place along its section's outline (`places`, in the outline's `lengths`).
 /// Dragging a dot of one the loft found stores it as a new connector with these points.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoftHandleConnector {
     pub stored: Option<usize>,
     pub points: Vec<LoftHandlePoint>,
+    pub places: Vec<f64>,
 }
 
 /// The arrows at the first or the last section. `foot` is on the section's curve: the middle of
@@ -186,6 +192,12 @@ pub struct LoftHandleEnd {
     /// Why this end takes no strength (rails, a surface loft end above g0); `None` where it takes
     /// one.
     pub strength_refused: Option<String>,
+    /// The unit direction the strength arrow stands in at angle 0: `leaving`, else the section
+    /// plane's normal turned towards the other end (solidcore's [`kernel::loft_end_arrows`]).
+    pub direction: Option<[f64; 3]>,
+    /// The unit direction square to `direction` that a positive angle turns the strength arrow
+    /// towards, on the side of `outward` (else away from the section's middle).
+    pub side: Option<[f64; 3]>,
 }
 
 /// A point of one section, as the app asks for a new connector through it: the section's place
@@ -239,6 +251,8 @@ impl LoftHandles {
             turn(&mut e.tangent);
             turn(&mut e.normal);
             turn(&mut e.outward);
+            turn(&mut e.direction);
+            turn(&mut e.side);
         }
         self
     }
@@ -374,7 +388,9 @@ impl<'a, 'b> Lookup<'a, 'b> {
                 });
             }
         }
-        LoftHandleSection { outline }
+        let points: Vec<Vec3> = outline.iter().map(|p| Vec3::from(p.at)).collect();
+        let (lengths, closed) = kernel::loft_outline_lengths(&points);
+        LoftHandleSection { outline, lengths, closed }
     }
 
     /// The point `at` (on the section, in space) placed on the segment nearest it (solidcore's
@@ -407,6 +423,8 @@ impl<'a, 'b> Lookup<'a, 'b> {
                 frame.filter(|f| f.normal.is_none()).map(|_| "an end angle needs a section that lies in a plane: this one does not".to_string())
             }),
             strength_refused: refused.strength.clone(),
+            direction: None,
+            side: None,
         })
     }
 }
@@ -479,27 +497,55 @@ fn handles_of(
         None => [None, None],
     };
     let lookups: Vec<Lookup> = sections.iter().map(Lookup::new).collect();
+    let outlines: Vec<LoftHandleSection> = lookups.iter().map(Lookup::outline).collect();
+    let outline_points: Vec<Vec<Vec3>> = outlines.iter().map(|s| s.outline.iter().map(|p| Vec3::from(p.at)).collect()).collect();
+    // Each point with its place along its section's outline.
+    let connector = |stored: Option<usize>, points: Vec<LoftHandlePoint>| {
+        let places = points
+            .iter()
+            .zip(outlines.iter().zip(&outline_points))
+            .map(|(p, (s, pts))| kernel::loft_outline_place(pts, &s.lengths, Vec3::from(p.at)))
+            .collect();
+        LoftHandleConnector { stored, points, places }
+    };
     let connectors = shown
         .iter()
-        .map(|c| LoftHandleConnector {
-            stored: c.connector.and_then(|i| places.get(i).copied()),
-            points: c.points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect(),
+        .map(|c| {
+            let points = c.points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect();
+            connector(c.connector.and_then(|i| places.get(i).copied()), points)
         })
         .collect();
-    let ends = [lookups.first().and_then(|l| l.end(first, leave[0], refused)), lookups.last().and_then(|l| l.end(last, leave[1], refused))]
-        .into_iter()
-        .flatten()
-        .collect();
-    let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, at) {
-        Ok(points) => {
-            Some(LoftHandleConnector { stored: None, points: points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect() })
+    let ends = [lookups.first().and_then(|l| l.end(first, leave[0], refused)), lookups.last().and_then(|l| l.end(last, leave[1], refused))];
+    let mut ends: Vec<LoftHandleEnd> = ends.into_iter().flatten().collect();
+    // The directions the arrows stand in, each end's from its section's outline.
+    let feet: Vec<Vec3> = ends.iter().map(|e| Vec3::from(e.foot.at)).collect();
+    let last_section = outlines.len().saturating_sub(1);
+    for (e, end) in ends.iter_mut().enumerate() {
+        let k = if e == 0 { 0 } else { last_section };
+        let (Some(s), Some(pts), Some(foot)) = (outlines.get(k), outline_points.get(k), feet.get(e)) else { continue };
+        let given = kernel::LoftArrowsGiven {
+            foot: *foot,
+            other: feet.get(1 - e.min(1)).copied(),
+            leaving: end.leaving.map(Vec3::from),
+            normal: end.normal.map(Vec3::from),
+            tangent: end.tangent.map(Vec3::from),
+            outward: end.outward.map(Vec3::from),
+            outline: pts,
+            lengths: &s.lengths,
+        };
+        if let Some((direction, side)) = kernel::loft_end_arrows(&given) {
+            end.direction = Some(<[f64; 3]>::from(direction));
+            end.side = side.map(<[f64; 3]>::from);
         }
+    }
+    let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, at) {
+        Ok(points) => Some(connector(None, points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect())),
         Err(why) => {
             problems.push(format!("a new connector: {why}"));
             None
         }
     });
-    Ok(LoftHandles { sections: lookups.iter().map(Lookup::outline).collect(), connectors, ends, proposed, problems })
+    Ok(LoftHandles { sections: outlines, connectors, ends, proposed, problems })
 }
 
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or

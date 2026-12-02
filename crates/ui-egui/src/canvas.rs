@@ -1992,7 +1992,7 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 }
 
 /// The distance from `p` to the segment from `a` to `b` on screen.
-fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
     let t = if v.length_sq() > 0.0 { ((p - a).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
     p.distance(a + v * t)

@@ -77,6 +77,11 @@ pub struct LoftHandleLabel {
 pub struct LoftHandleSection {
     /// Its points, each placed on its curve.
     pub outline: Vec<LoftHandlePoint>,
+    /// The length along the outline at each of its points, mm, from 0 at the first: a dot's
+    /// place along the outline is in these units.
+    pub lengths: Vec<f64>,
+    /// Whether the outline closes (its last point is its first).
+    pub closed: bool,
 }
 
 /// A connector the loft shows.
@@ -87,6 +92,8 @@ pub struct LoftHandleConnector {
     pub stored: Option<usize>,
     /// Its point on every section, in order.
     pub points: Vec<LoftHandlePoint>,
+    /// Each point's place along its section's outline, in the outline's `lengths`.
+    pub places: Vec<f64>,
 }
 
 /// The arrows at the first or the last section.
@@ -112,6 +119,12 @@ pub struct LoftHandleEnd {
     pub angle_refused: Option<String>,
     /// Why this end takes no strength; `null` where it takes one.
     pub strength_refused: Option<String>,
+    /// The unit direction the strength arrow stands in at angle 0: `leaving`, else the section
+    /// plane's normal turned towards the other end.
+    pub direction: Option<[f64; 3]>,
+    /// The unit direction square to `direction` that a positive angle turns the strength arrow
+    /// towards.
+    pub side: Option<[f64; 3]>,
 }
 
 /// The reply of `solid.loft.handles` and `surface.loft.handles` ([`solidcraft_doc::LoftHandles`]):
@@ -146,10 +159,18 @@ impl From<solidcraft_doc::LoftHandlePoint> for LoftHandlePoint {
 impl From<solidcraft_doc::LoftHandles> for LoftHandles {
     fn from(h: solidcraft_doc::LoftHandles) -> Self {
         let solidcraft_doc::LoftHandles { sections, connectors, ends, proposed, problems } = h;
-        let connector =
-            |c: solidcraft_doc::LoftHandleConnector| LoftHandleConnector { stored: c.stored, points: c.points.into_iter().map(Into::into).collect() };
+        let connector = |c: solidcraft_doc::LoftHandleConnector| LoftHandleConnector {
+            stored: c.stored,
+            points: c.points.into_iter().map(Into::into).collect(),
+            places: c.places,
+        };
+        let section = |s: solidcraft_doc::LoftHandleSection| LoftHandleSection {
+            outline: s.outline.into_iter().map(Into::into).collect(),
+            lengths: s.lengths,
+            closed: s.closed,
+        };
         LoftHandles {
-            sections: sections.into_iter().map(|s| LoftHandleSection { outline: s.outline.into_iter().map(Into::into).collect() }).collect(),
+            sections: sections.into_iter().map(section).collect(),
             connectors: connectors.into_iter().map(connector).collect(),
             ends: ends
                 .into_iter()
@@ -165,8 +186,23 @@ impl From<solidcraft_doc::LoftHandles> for LoftHandles {
                         strength,
                         angle_refused,
                         strength_refused,
+                        direction,
+                        side,
                     } = e;
-                    LoftHandleEnd { foot: foot.into(), leaving, speed, tangent, normal, outward, angle, strength, angle_refused, strength_refused }
+                    LoftHandleEnd {
+                        foot: foot.into(),
+                        leaving,
+                        speed,
+                        tangent,
+                        normal,
+                        outward,
+                        angle,
+                        strength,
+                        angle_refused,
+                        strength_refused,
+                        direction,
+                        side,
+                    }
                 })
                 .collect(),
             proposed: proposed.map(connector),

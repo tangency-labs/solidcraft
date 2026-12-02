@@ -1939,6 +1939,47 @@ pub fn loft_section_point(
     .map_err(argument_or_status)
 }
 
+/// What a loft end's arrows are drawn from, and the directions they stand in (the kernel's
+/// `sweep::loft_sections::handles`).
+pub use solidcore::sweep::loft_sections::handles::{
+    EndArrows as LoftEndArrows, EndArrowsGiven as LoftEndArrowsGiven,
+};
+
+/// The length along a loft section's outline polyline at each of its points, and whether it
+/// closes (the kernel's `sweep::loft_sections::handles::outline_lengths`).
+#[must_use]
+pub fn loft_outline_lengths(points: &[[f64; 3]]) -> (Vec<f64>, bool) {
+    solidcore::sweep::loft_sections::handles::outline_lengths(points)
+}
+
+/// The place along a loft section's outline polyline (its length from the first point) of its
+/// point nearest `point` (the kernel's `sweep::loft_sections::handles::outline_place`).
+#[must_use]
+pub fn loft_outline_place(points: &[[f64; 3]], lengths: &[f64], point: [f64; 3]) -> f64 {
+    solidcore::sweep::loft_sections::handles::outline_place(points, lengths, point)
+}
+
+/// The directions a loft end's arrows stand in (the kernel's
+/// `sweep::loft_sections::handles::end_arrows`). `None` where none can be found.
+#[must_use]
+pub fn loft_end_arrows(given: &LoftEndArrowsGiven) -> Option<LoftEndArrows> {
+    solidcore::sweep::loft_sections::handles::end_arrows(given)
+}
+
+/// The angle (degrees) a pointer's ray turns a loft end's angle arrow to (the kernel's
+/// `sweep::loft_sections::handles::arrow_angle`). `None` where the ray runs nearly in the
+/// arrows' plane.
+#[must_use]
+pub fn loft_arrow_angle(
+    origin: [f64; 3],
+    ray: [f64; 3],
+    foot: [f64; 3],
+    direction: [f64; 3],
+    side: [f64; 3],
+) -> Option<f64> {
+    solidcore::sweep::loft_sections::handles::arrow_angle(origin, ray, foot, direction, side)
+}
+
 /// The point at `fraction` (0 to 1) of a curve given as `pieces` of equal share (the kernel's
 /// `sweep::loft_sections::points::profile_point`).
 ///
