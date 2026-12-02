@@ -212,14 +212,13 @@ fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
 fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
     use solidcraft_panel_layout::form::{Control, Element, Field, IconAction, validate};
 
-    let (mut h1, mut h2, mut swap) = (false, false, false);
+    let (mut hovered, mut swap) = (false, false);
     let mut corner = 1;
     let card = Field::reference_card(
         "rim:A",
         "Corner",
         "corner",
         true,
-        &mut h1,
         vec![Field::control(
             "kind",
             Control::Icons {
@@ -230,15 +229,17 @@ fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
                 leading: Some(IconAction { icon: "swap", label: "Swap sides", target: "swap", visible: true, clicked: &mut swap }),
             },
         )],
-    );
-    let mut cards = [card, Field::reference_card("rim:B", "Corner", "corner", false, &mut h2, vec![Field::value("kind", "Corner type", "Butt")])];
+    )
+    .with_card_hover(&mut hovered);
+    let mut cards = [card, Field::reference_card("rim:B", "Corner", "corner", false, vec![Field::value("kind", "Corner type", "Butt")])];
     assert!(validate(&cards).is_ok());
     cards.swap(0, 1);
-    let Element::ReferenceCard { children, .. } = &mut cards[1].element else { panic!("missing card") };
+    let Element::ReferenceCard { children, hovered: Some(on_hover), .. } = &mut cards[1].element else { panic!("missing card") };
     let Element::Control(Control::Icons { leading: Some(action), .. }) = &mut children[0].element else { panic!("missing action") };
     *action.clicked = true;
+    **on_hover = true;
     cards[0].id = cards[1].id;
     assert!(validate(&cards).is_err(), "repeated reference keys would share focus and disclosure state");
-    assert!(swap);
+    assert!(hovered && swap);
     assert_eq!(corner, 1, "swapping sides must preserve the corner type");
 }

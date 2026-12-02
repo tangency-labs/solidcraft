@@ -1229,7 +1229,7 @@ impl UnitDiff for Runner {
             // contained, enclose it, touch it, share edges with it, or do not meet it (the
             // merge then stops at its disjoint-boxes return). The touching and disjoint
             // ones compare the B-reps; the others end in an error status that C++ and Rust
-            // agree on (`both_errored`; see plan/findings.md, boolean.merge_p1).
+            // agree on (`both_errored`; see finding boolean.merge_p1).
             let doms: [[f64; 4]; 8] = [
                 [0.0, 0.0, 5.0, 5.0],
                 [0.0, 0.0, 1.0, 1.0],
