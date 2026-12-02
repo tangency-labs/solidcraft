@@ -8383,6 +8383,58 @@ fn a_detail_view_draws_its_region_cut_to_its_window_and_its_mark_on_the_parent()
     assert!(mark.is_some_and(|g| g.items.iter().any(|i| matches!(i, Item::Text(_)))), "with the letter");
 }
 
+/// A section view's cutting line on its parent (ISO 128-44, #19880), drawn with the section's label:
+/// on the block's front view at 1:2 (125..175 x 145..155), the line on its plane from (-10, 10) to
+/// (110, 10) is a narrow chain line from (120, 150) to (180, 150), wide at both ends, with an arrow at
+/// each end and the section's letter beside each. Walked from its first point with its arrows right,
+/// the arrows point down. An upright line through x = 50 with its arrows left points them left.
+#[test]
+fn a_section_draws_its_cutting_line_arrows_and_letters_on_the_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = |s: &mut Session, points: Value, arrows: &str, at: [f64; 2]| {
+        let line = json!({"kind": "full", "points": points, "arrows": arrows});
+        let made = run(s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": at}}));
+        ids::decode(made["view"].as_str().unwrap()).unwrap()
+    };
+    let across = section(&mut s, json!([[-10.0, 10.0], [110.0, 10.0]]), "right", [300.0, 100.0]);
+    let upright = section(&mut s, json!([[50.0, -10.0], [50.0, 30.0]]), "left", [300.0, 220.0]);
+    let scene = built(&s, sheet);
+    let mark = |view: u64| -> Vec<Item> {
+        let patterned = |g: &&Group| g.items.iter().any(|i| matches!(i, Item::Stroke { pattern: Some(_), .. }));
+        scene.scene.groups.iter().filter(|g| g.object == view && g.kind == ObjectKind::ViewLabel).filter(patterned).flat_map(|g| g.items.clone()).collect()
+    };
+    let wide = LineKind::Visible.width_mm(LineGroup::DEFAULT);
+    let tips = |items: &[Item]| -> Vec<Vec<Vec2>> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fill { region } => Some(region.outer.segs.iter().map(Seg2::start).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    let ours = mark(across);
+    let chain: Vec<&Vec<Seg2>> = ours
+        .iter()
+        .filter_map(|i| match i {
+            Item::Stroke { path, pattern: Some(_), .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chain.len(), 1, "one chain line: {ours:?}");
+    let (a, b) = (chain[0][0].start(), chain[0][chain[0].len() - 1].end());
+    assert!((a - Vec2::new(120.0, 150.0)).len() < 1e-9 && (b - Vec2::new(180.0, 150.0)).len() < 1e-9, "{a:?} {b:?}");
+    let ends = ours.iter().filter(|i| matches!(i, Item::Stroke { width_mm, pattern: None, .. } if *width_mm == wide)).count();
+    assert_eq!(ends, 2, "wide at both ends: {ours:?}");
+    let heads = tips(&ours);
+    assert_eq!(heads.len(), 2, "an arrow at each end");
+    assert!(heads.iter().flatten().all(|p| p.y < 150.0), "both arrows point down: {heads:?}");
+    assert_eq!(ours.iter().filter(|i| matches!(i, Item::Text(_))).count(), 2, "a letter at each end");
+    let theirs = tips(&mark(upright));
+    assert_eq!(theirs.len(), 2);
+    assert!(theirs.iter().flatten().all(|p| p.x < 150.0), "both arrows point left: {theirs:?}");
+}
+
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
 /// same view; what isn't a region, a detail of a detail and a shaded detail are refused, or fail.
 #[test]
