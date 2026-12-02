@@ -112,14 +112,18 @@ pub fn laser_g_min(clearance: f64, min_land: f64) -> Result<f64> {
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a clearance, land or reach that is not finite and
-/// non-negative.
+/// non-negative, or a spacing that overflows to infinity.
 pub fn router_g_min(clearance: f64, min_land: f64, reach: f64) -> Result<f64> {
     if !(non_negative(clearance) && non_negative(min_land) && non_negative(reach)) {
         return Err(invalid(
             "clearance, land and relief reach must be finite and non-negative",
         ));
     }
-    Ok(2.0 * (clearance + reach) + min_land)
+    let g = 2.0 * (clearance + reach) + min_land;
+    if !g.is_finite() {
+        return Err(invalid("the router tab spacing overflows"));
+    }
+    Ok(g)
 }
 
 /// The tab starts `u_k` of the stretch `[a, b]` (design 6.2, 6.3), in increasing order, or why

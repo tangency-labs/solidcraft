@@ -1042,3 +1042,12 @@ fn tab_lands_and_root_reliefs_for_a_planned_tab() {
     );
     assert!(root_reliefs_for(20.0, 10.0, 5.0, f64::NAN, 0.5, (20.0, 20.0), &r).is_err());
 }
+
+/// Review of PR 24576: a clearance that overflows `2 (c + s) + min_land` to infinity is refused,
+/// not handed on as a spacing.
+#[test]
+fn a_router_spacing_that_overflows_is_refused() {
+    assert!(router_g_min(f64::MAX, 0.5, 0.0).is_err());
+    assert!(router_g_min(0.1, f64::MAX, f64::MAX).is_err());
+    assert!((router_g_min(0.1, 0.5, 0.0).unwrap() - 0.7).abs() < 1e-12);
+}
