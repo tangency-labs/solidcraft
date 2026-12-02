@@ -4376,6 +4376,11 @@ mod tests {
 
     /// `FlushCurve` over stations at `ts` on the mock's balls, whose skin is the mock's.
     fn flush_over(mut mock: SkinMock, ts: &[f64]) -> Result<()> {
+        flush_over_with(&mut mock, ts)
+    }
+
+    /// [`flush_over`] with the caller's mock, whose record it keeps.
+    fn flush_over_with(mock: &mut SkinMock, ts: &[f64]) -> Result<()> {
         let k = &Kernel::default();
         let (a, b) = surfaces();
         let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
@@ -4386,7 +4391,7 @@ mod tests {
             fi.base.base.add_point_to_curve(id).unwrap();
         }
         let mut out = TsectCurves::default();
-        fi.flush_curve(&mut mock, k, &mut FilletBrep::new(), &mut out)
+        fi.flush_curve(mock, k, &mut FilletBrep::new(), &mut out)
     }
 
     /// A caller's solver whose smoothing hands back fewer curves than it took is the
@@ -4693,6 +4698,42 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A span whose skin was kept is not solved again in the next round (#15482): its
+    /// middle section depends only on its two stations, which stay, so it is kept with them.
+    /// The mock's tube of radius 1 is off its balls (radius `1 + 2 tol t`) by `2 tol t`: the
+    /// spans near `t = 0` are kept every round and those past the middle split every round,
+    /// to the cap. Each solve starts from its span's stations' middle (the mock records it):
+    /// a span the check or the equaliser splits is gone, so a start seen twice is a kept
+    /// span solved again.
+    #[test]
+    fn a_kept_span_is_not_solved_again_in_the_next_skin_round() {
+        let tol = mock_tol();
+        let skin = skin_bound::tests::bulged_tube(1.0, 0.0);
+        let mut mock = SkinMock::new(1.0, 2.0 * tol, Some(skin));
+        let e = flush_over_with(&mut mock, &[0.0, 0.25, 0.5, 0.75, 1.0]).unwrap_err();
+        match e.blend_failure() {
+            Some(&BlendFailure::SkinPastStationCap { rounds, .. }) => {
+                assert!(rounds >= 2, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            mock.starts.iter().any(|[a, _]| a.x < 0.25),
+            "a span near the start is solved: {:?}",
+            mock.starts
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let again: Vec<[Point2; 2]> = mock
+            .starts
+            .iter()
+            .copied()
+            .filter(|[a, b]| {
+                !seen.insert([a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()])
+            })
+            .collect();
+        assert!(again.is_empty(), "kept spans solved again: {again:?}");
     }
 
     /// A cancellation reaches the skin check's rounds.
