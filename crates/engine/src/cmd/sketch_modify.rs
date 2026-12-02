@@ -134,7 +134,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "curve: id, at: [x,y] (split at the nearest crossing or constrained point on each side, keeping all pieces. ",
             "At a shared end, the selected curve gets its own end there.) ",
             "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged). ",
-            "A circle needs two distinct boundaries or projected points",
+            "A circle needs two distinct boundaries or projected points. ",
+            "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
+            "the new pieces are in created.wires",
             created_doc!()
         )),
     CommandSpec::new("sketch.scale", "Sketch Scale", crate::checked!("sketch.scale", scale))
@@ -183,7 +185,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_rect_pattern")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], count, spacing; count2?, spacing2?; counts: positive integer numbers or expressions, at most 500 instances total; spacings: length numbers or expressions; direction?, direction2?: sketch line ids (live references); dir?, dir2?: [x,y] vectors (defaults: sketch x, perpendicular to direction 1); alignment?, alignment2?: left|center|right (default right). Signed spacings reverse each direction. reversed?, reversed2?: bool (default false); reverses placement and the extra side of even centered totals. Quantities include the original. Adds associative pattern constraints. Returns pattern id. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", created_doc!())),
+        .params(concat!("entities: [ids], count, spacing; count2?, spacing2?; counts: positive integer numbers or expressions, at most 500 instances total; spacings: length numbers or expressions; direction?, direction2?: sketch line ids (live references); dir?, dir2?: [x,y] vectors (defaults: sketch x, perpendicular to direction 1); alignment?, alignment2?: left|center|right (default right). Signed spacings reverse each direction. reversed?, reversed2?: bool (default false); reverses placement and the extra side of even centered totals. distance1?, distance2?: count_spacing (default) | count_extent | spacing_extent | count_list, what sets each direction, as in solid.pattern.rectangular; extent1?, extent2?: original to last copy, a length number or expression above zero (count_extent spreads the count over it, spacing_extent fits as many spacings as it holds); spacing_list1?, spacing_list2?: [lengths] the gaps of count_list, used in turn; copy_at_end1?, copy_at_end2?: bool, with spacing_extent a last copy at the extent's end. A count or spacing the type works out is not read. Quantities include the original. Adds associative pattern constraints. Returns pattern id. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", created_doc!())),
 ];
 
 /// A reply built from its typed value, which is what the command's output schema describes.
@@ -1168,10 +1170,19 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break";
     let points = if p.get("points").is_some() { Some(vec2_list(cmd, p, "points", MAX_BREAK_POINTS)?) } else { None };
     let model_edit = !s.sheet_sketching();
+    // A drawn 3D curve splits at the places picked over it (#23110).
+    if model_edit
+        && let Some(wire) = str_(p, "curve")
+        && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
+    {
+        let at = match points {
+            Some(list) => list,
+            None => vec![req_vec2(cmd, p, "at")?],
+        };
+        let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
+        return reply(cmd, BreakResult { curves: out, sketch: info, created: None, param_warnings: Vec::new() });
+    }
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
-        if let Some(id) = str_(p, "curve").filter(|id| sk.wire_index(id).is_some()) {
-            return Err(bad(cmd, format!("Break supports curves in the sketch plane; `{id}` is a 3D curve")));
-        }
         let ci = curve_arg(sk, p, cmd)?;
         if points.is_none()
             && let Some(end) = break_shared_end(sk, ci, req_vec2(cmd, p, "at")?)
@@ -1778,20 +1789,53 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         return add_line_extension(sk, end, q, stop, cutter);
     }
 
+    // An end that is only held on curves (a coincident to an edge) lets go of them, so the line
+    // itself runs on (#25266). When the solve can't put it there, nothing is released.
+    let on_curve = |c: &solidcraft_sketch::Constraint| matches!(c.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { p, .. } if p == end);
+    if sk.constraints.iter().any(on_curve) && !sk.constraints.iter().any(|c| !on_curve(c) && holds(&c.kind, end)) {
+        let mut released = sk.clone();
+        released.constraints.retain(|c| !on_curve(c));
+        if let Some(moved) = move_end(&mut released, end, q, stop, cutter)? {
+            *sk = released;
+            return Ok(moved);
+        }
+    }
+
+    // An end that is fixed, or held on a point no curve uses, leaves that point where it is and
+    // the line takes a new end (#25266).
+    if held_by_a_point(sk, end) {
+        let mut detached = sk.clone();
+        let new = detached.add_point(q, None)?;
+        if let Some(line) = detached.curves.get_mut(ci) {
+            line.kind.map_points(&|p| if p == end { new } else { p });
+        }
+        // An id naming this line's own end goes on naming it: the point left behind takes the
+        // new one.
+        let named_for_line = detached
+            .points
+            .get(end)
+            .zip(detached.curves.get(ci))
+            .is_some_and(|(p, line)| p.id.strip_prefix(line.id.as_str()).is_some_and(|role| role == ".start" || role == ".end"));
+        if named_for_line {
+            let ids = detached.points.get(end).zip(detached.points.get(new)).map(|(a, b)| (a.id.clone(), b.id.clone()));
+            if let Some((own, fresh)) = ids {
+                if let Some(p) = detached.points.get_mut(end) {
+                    p.id = fresh;
+                }
+                if let Some(p) = detached.points.get_mut(new) {
+                    p.id = own;
+                }
+            }
+        }
+        if let Some(moved) = move_end(&mut detached, new, q, stop, cutter)? {
+            *sk = detached;
+            return Ok(moved);
+        }
+    }
+
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
     // extension is a new line from it.
-    let end_is_held = sk.constraints.iter().any(|c| {
-        use solidcraft_sketch::ConstraintKind::*;
-        match c.kind {
-            Coincident { p, q } => p == end || q == end,
-            Fix { p } => p == end,
-            PointOnCurve { p, .. } | PointAlong { p, .. } => p == end,
-            Midpoint { p, .. } => p == end,
-            HorizontalPoints { p, q } | VerticalPoints { p, q } => p == end || q == end,
-            Symmetric { p, q, .. } => p == end || q == end,
-            _ => false,
-        }
-    }) || {
+    let end_is_held = sk.constraints.iter().any(|c| holds(&c.kind, end)) || {
         // Geometric check: does the endpoint lie on any circle or arc?
         let ep = sk.point(end).unwrap_or_default();
         sk.curves.iter().any(|curve| match curve.kind {
@@ -1808,9 +1852,45 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         return add_line_extension(sk, end, q, stop, cutter);
     }
 
-    // A free end moves along instead, if the solver lets it. The attempt is made on a copy,
-    // so an end the solver cannot put where it belongs leaves the sketch as it was for the
-    // new line below.
+    // A free end moves along instead, if the solver lets it; else a new line.
+    match move_end(sk, end, q, stop, cutter)? {
+        Some(moved) => Ok(moved),
+        None => add_line_extension(sk, end, q, stop, cutter),
+    }
+}
+
+/// Whether point `end` stays put for its own sake: it is fixed, or coincident with points no
+/// curve uses, and no other constraint (a dimension of the line, say) speaks of it.
+fn held_by_a_point(sk: &Sketch, end: usize) -> bool {
+    use solidcraft_sketch::ConstraintKind::*;
+    let bare = |p: usize| !sk.curves.iter().any(|c| uses(c, p));
+    let mut held = sk.points.get(end).is_some_and(|p| p.fixed);
+    for constraint in &sk.constraints {
+        match constraint.kind {
+            Fix { p } if p == end => held = true,
+            Coincident { p, q } if (p == end && bare(q)) || (q == end && bare(p)) => held = true,
+            PointOnCurve { p, .. } if p == end => {}
+            ref kind if kind.refers_to_point(end) => return false,
+            _ => {}
+        }
+    }
+    held
+}
+
+/// Whether constraint `kind` holds point `end` where Extend would have to move it.
+fn holds(kind: &ConstraintKind, end: usize) -> bool {
+    use solidcraft_sketch::ConstraintKind::*;
+    match *kind {
+        Coincident { p, q } | HorizontalPoints { p, q } | VerticalPoints { p, q } => p == end || q == end,
+        Fix { p } | PointOnCurve { p, .. } | PointAlong { p, .. } | Midpoint { p, .. } => p == end,
+        Symmetric { p, q, .. } => p == end || q == end,
+        _ => false,
+    }
+}
+
+/// Move point `end` to `q`, held to what stopped it. The attempt is made on a copy, so an end the
+/// solver cannot put there leaves the sketch as it was and gives `None`.
+fn move_end(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<Option<String>> {
     let mut attempt = sk.clone();
     if let Some(pt) = attempt.points.get_mut(end) {
         pt.pos = q;
@@ -1832,10 +1912,9 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         && attempt.points.iter().enumerate().all(|(i, point)| i == end || point.pos.dist(before[i]) <= TOL);
     if moved {
         *sk = attempt;
-        return Ok(sk.points.get(end).map(|x| x.id.clone()).unwrap_or_default());
+        return Ok(Some(sk.points.get(end).map(|x| x.id.clone()).unwrap_or_default()));
     }
-    // The solve could not put the end where it belongs: add a new line instead.
-    add_line_extension(sk, end, q, stop, cutter)
+    Ok(None)
 }
 
 /// The two-curve form of `sketch.extend`: `curves` names exactly two curves, `at` optionally one
@@ -2257,6 +2336,16 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     let (na, nb) = (if t >= 0.5 { a1 } else { a0 }, if u >= 0.5 { b1 } else { b0 });
     // An end already at the meeting point does not move, so what holds it does not matter.
     let at_meet = |sk: &Sketch, e: usize| sk.point(e).is_some_and(|q| q.dist(meet) <= 1e-9 * (1.0 + meet.len()));
+    // A distance from end `e` of line `l` to a line held parallel to `l` places the whole line, not
+    // the end: sliding the end along its line keeps that distance. A released offset line carries
+    // its offset distance this way (#8903), so its end stays free to move to the corner, and the
+    // distance moves to the line's other end, which stays (#24878).
+    let slides = |sk: &Sketch, l: usize, e: usize, k: &ConstraintKind| match *k {
+        ConstraintKind::PointLineDistance { p, l: from, .. } if p == e && from != l => {
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
+        }
+        _ => false,
+    };
     for (l, e) in [(la, na), (lb, nb)] {
         if at_meet(sk, e) {
             continue;
@@ -2264,7 +2353,8 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || sk.constraints.iter().any(|k| k.kind.refers_to_point(e)) {
+        let held = sk.constraints.iter().any(|k| k.kind.refers_to_point(e) && !slides(sk, l, e, &k.kind));
+        if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || held {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its end that would move there is held by other geometry")));
         }
         let sized = sk.constraints.iter().any(|k| {
@@ -2273,6 +2363,21 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         });
         if sized {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its length is held: extending or cutting it would change that")));
+        }
+    }
+    // The distances that slide move to the line's end that stays.
+    let mut moved: Vec<(usize, usize)> = Vec::new();
+    for (l, e) in [(la, na), (lb, nb)] {
+        if at_meet(sk, e) {
+            continue;
+        }
+        let Some((x, y)) = ends(l) else { continue };
+        let stays = if x == e { y } else { x };
+        moved.extend(sk.constraints.iter().enumerate().filter(|(_, k)| slides(sk, l, e, &k.kind)).map(|(i, _)| (i, stays)));
+    }
+    for (i, stays) in moved {
+        if let Some(ConstraintKind::PointLineDistance { p, .. }) = sk.constraints.get_mut(i).map(|k| &mut k.kind) {
+            *p = stays;
         }
     }
     for e in [na, nb] {
@@ -4705,16 +4810,19 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
-    let pts = involved_points(sk, cs, ps);
+    let mut pts = involved_points(sk, cs, ps);
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
-    // two it is, so the user knows what to move instead (#16164).
+    // two it is, so the user knows what to move instead (#16164). One the transform takes onto
+    // itself, as a turn or scale about the origin takes the origin, is left where it is (#24823).
+    let held = |x: &solidcraft_sketch::SPoint| x.fixed || x.link.is_some();
     if let Some((id, reason)) = pts.iter().find_map(|q| {
         let x = sk.points.get(*q)?;
-        (x.fixed || x.link.is_some()).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
+        (held(x) && (f(x.pos) - x.pos).len() > TOL).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
     }) {
         return Err(bad(cmd, format!("point `{id}` is {reason} and cannot move")));
     }
+    pts.retain(|q| sk.points.get(*q).is_some_and(|x| !held(x)));
     // A point the origin holds goes where the move takes it: the coincidence that held it
     // there is dropped (#5034).
     let moved: Vec<usize> = pts

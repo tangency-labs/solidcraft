@@ -987,6 +987,14 @@ keyword_param!(
     "Where each relief sits in its corner: normal (the default), on the corner's bisector, the circle through the sharp corner; minimal, on the bisector, stopping `gap` short of the sharp corner; or t_bone (alias tbone), centred on one wall's line, the longer or the shorter one (`side`), the circle through the corner: at a square corner it bites that wall only, at a sharper corner it also bites the other wall. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.tab_slot`'s `relief`.
+    TabSlotReliefParam,
+    "relief",
+    &["none", "dogbone", "tbone", "t_bone"],
+    "none, dogbone or tbone",
+    "The router relief cut at the joint's inside corners, so a router bit's round leaves room for the square tab: none (the default), a laser joint as before; dogbone, a round across each corner (Dogbone's normal style); or tbone (alias t_bone), a round into one wall of each corner (`relief_side`). Needs `bit_diameter`. Matching ignores case."
+);
+keyword_param!(
     /// `solid.dogbone`'s `side`.
     DogboneSideParam,
     "side",
@@ -1362,7 +1370,7 @@ impl JsonSchema for ProfilesParam {
                                 "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
-                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right"]}},
+                                        "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},
                                         "required": ["curve", "side"], "additionalProperties": false
                                     }
                                 }}
@@ -1771,7 +1779,7 @@ impl JsonSchema for PlaneParam {
         "Plane".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         json_schema!({
             "description": "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"} or {\"origin\"?, \"normal\"}: directions [x, y, z] (two that aren't parallel, or a normal that isn't zero; the two directions win over normal when both are points) and an origin in mm, each coordinate a number or a length expression (default: the origin).",
@@ -1782,8 +1790,8 @@ impl JsonSchema for PlaneParam {
                     "type": "object",
                     "properties": {"origin": origin},
                     "anyOf": [
-                        {"properties": {"x_dir": point, "y_dir": point}, "required": ["x_dir", "y_dir"]},
-                        {"properties": {"normal": point}, "required": ["normal"]}
+                        {"properties": {"x_dir": direction, "y_dir": direction}, "required": ["x_dir", "y_dir"]},
+                        {"properties": {"normal": direction}, "required": ["normal"]}
                     ]
                 }
             ]

@@ -136,10 +136,31 @@ pub fn unit_direction(direction: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// Whether two directions point the same way: their unit vectors have a dot product of at least
+/// 1 - 1e-8 (about 0.008 degrees, the tolerance a drill axis is called parallel to a wall by).
+/// A zero or non-finite direction has no way, so it is never the same as another.
+#[must_use]
+pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
+    match (unit_direction(a), unit_direction(b)) {
+        (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2] >= 1.0 - 1e-8,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use solidcore_ops::measure;
+
+    /// Two directions are the same when they point one way, whatever their length: [0, 0, 5] and
+    /// [0, 0, 1] are, [0, 0, 1] and [0.3, 0, 1] (16.7 degrees apart) or [0, 0, -1] are not.
+    #[test]
+    fn same_direction_ignores_length_and_nothing_else() {
+        assert!(same_direction([0.0, 0.0, 5.0], [0.0, 0.0, 1.0]));
+        assert!(!same_direction([0.0, 0.0, 1.0], [0.3, 0.0, 1.0]));
+        assert!(!same_direction([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]));
+        assert!(!same_direction([0.0; 3], [0.0; 3]));
+    }
 
     #[test]
     fn routed_points_are_solidcores() {
@@ -160,10 +181,10 @@ mod tests {
         }
         let z = [0.0, 0.0, 1.0];
         let row = [([0.0; 3], z), ([10.0, 0.0, 0.0], z), ([30.0, 0.0, 4.0], z)];
-        let (s, k) = (hole_spacing(&row).unwrap(), solidcore_ops::hole_spacing::spacing(&row).unwrap());
+        let (s, k) = (hole_spacing(&row).unwrap(), solidcraft_features_holes::ops::hole_spacing::spacing(&row).unwrap());
         assert_eq!((s.pattern, &s.order, &s.gaps, s.span, s.even, s.pitch), (SpacingPattern::Line, &k.order, &k.gaps, k.span, k.even, k.pitch));
         assert_eq!((s.gaps.as_slice(), s.span), ([10.0, 20.0].as_slice(), 30.0));
-        let words = solidcore_ops::hole_spacing::spacing(&row[..1]).unwrap_err().to_string();
+        let words = solidcraft_features_holes::ops::hole_spacing::spacing(&row[..1]).unwrap_err().to_string();
         assert_eq!(hole_spacing(&row[..1]), Err(PointsRefused(words)));
         // a refusal carries solidcore's words whole
         let words = measure::point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]).unwrap_err().to_string();

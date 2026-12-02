@@ -643,7 +643,7 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "10", "3"]),
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
         ("solid.emboss", &["1", "", ""]),
@@ -675,7 +675,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("joint.cam", &["5"]),
         ("sketch.offset", &["2", "2"]),
         ("sketch.move", &["0", "0"]),
-        ("sketch.pattern.rectangular", &["20", "20"]),
+        // Spacing and Spacing 2, then the Extent of each direction (#23878).
+        ("sketch.pattern.rectangular", &["20", "20", "40", "40"]),
         ("sketch.fillet", &["2", "2"]),
         ("sketch.chamfer.two_distance", &["2", "2"]),
     ];

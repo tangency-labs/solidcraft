@@ -1,6 +1,7 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, features, and joints, as the browser
-//! lists them. The browser's search field and the `browser.find` command both use it, so they always agree.
+//! bodies, sketches, construction planes, axes and points, joints, canvases and features, as
+//! the browser lists them. The browser's search field and the `browser.find` command both use it,
+//! so they always agree.
 
 use std::collections::HashMap;
 
@@ -32,11 +33,12 @@ pub enum Kind {
     Sketch,
     Construction,
     Joint,
+    Canvas,
     Feature,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Feature];
+    pub const ALL: [Kind; 7] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas, Kind::Feature];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -45,6 +47,7 @@ impl Kind {
             Kind::Sketch => "sketch",
             Kind::Construction => "construction",
             Kind::Joint => "joint",
+            Kind::Canvas => "canvas",
             Kind::Feature => "feature",
         }
     }
@@ -160,11 +163,11 @@ pub struct Found {
     /// The name it is listed under.
     pub name: String,
     /// The browser's key for it: a body's name in its component, a sketch's or construction
-    /// feature's id, a placement's occurrence id, a joint's id.
+    /// feature's id, a placement's occurrence id, a joint's id, or a canvas's id.
     pub key: String,
     /// The placement it is listed in, or a component's own placement (empty: the design itself).
     pub path: Vec<u64>,
-    /// What `select.set` takes for it (none for a joint).
+    /// What `select.set` takes for it (none for a joint or a canvas).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub item: Option<Sel>,
@@ -173,8 +176,8 @@ pub struct Found {
 /// What a search found.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
 pub struct Search {
-    /// The matches in browser order (folders, then joints, then placements, each placement's
-    /// contents after it), at most 10000 (`MAX_LISTED`).
+    /// The matches in browser order (canvases, folders, then joints, then placements, each
+    /// placement's contents after it), at most 10000 (`MAX_LISTED`).
     pub found: Vec<Found>,
     /// Every match, listed or not.
     pub total: usize,
@@ -184,7 +187,7 @@ pub struct Search {
     /// browser's kind list shows them. Not part of `browser.find`'s reply.
     #[serde(skip)]
     #[schemars(skip)]
-    by_kind: [usize; 6],
+    by_kind: [usize; 7],
 }
 
 impl Search {
@@ -208,6 +211,9 @@ pub fn find(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]) -> Search {
 
 pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind], listed: usize, placements: usize) -> Search {
     let mut walk = Walk { s, pattern, kinds, max_listed: listed, placements_left: placements, out: Search::default() };
+    for c in &s.doc.canvases {
+        walk.hit(Kind::Canvas, &c.name, || (c.id.to_string(), None), &[]);
+    }
     walk.folders(0, &[], None);
     for j in &s.doc.assembly.joints {
         walk.hit(Kind::Joint, &j.name, || (j.id.to_string(), None), &[]);

@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
@@ -1086,6 +1087,98 @@ fn a_sketch_and_extrude_on_a_moving_tube_keep_their_faces_when_the_frame_is_resi
     let grown = total_volume(&mut s) - v;
     let tubes = tube_area() * 2.0 * (22.1 + 20.1);
     assert!(rel(grown, tubes) < 1e-3, "{grown} vs {tubes}");
+}
+
+/// #23812: every face of a Frame Member made now has a name no other body has, the pieces of a tube split where
+/// another overlaps it too, so a reference finds its face by name alone, not by the point it was picked at (which
+/// a resize can move off it). The brace of [`rail_and_brace`] is built whole and then cut where the rail overlaps it
+/// (`resolve_overlaps`), into two pieces, `T (2)` and `T (2) · T`.
+#[test]
+fn every_piece_of_a_split_tube_has_face_names_of_its_own() {
+    let mut s = rail_and_brace(0.0, "auto", json!({}));
+    let faces = built(&mut s).1;
+    assert_eq!(faces.keys().collect::<Vec<_>>(), ["T", "T (2)", "T (2) · T"]);
+    // Each face named after its own tube: `F<n>:<member>:…`, never a bare `F<n>:face:…`, `F<n>:overlap:…` or
+    // `F<n>:corner_…` that every tube of the frame can have.
+    for (body, names) in &faces {
+        for name in names {
+            let own = name.split_once(':').map_or("", |(_, r)| r);
+            assert!(!["face:", "overlap:", "corner_"].iter().any(|bare| own.starts_with(bare)), "{body}: `{name}` in {names:?}");
+        }
+    }
+    let mut owner: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (body, names) in &faces {
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            if let Some(other) = owner.insert(name, body)
+                && other != body
+            {
+                panic!("`{name}` names a face of both `{other}` and `{body}`");
+            }
+        }
+    }
+}
+
+/// #23812: a reference to a face of each piece of a split tube still finds that piece after the tubes move. A rail
+/// (0, 0)…(600, 0) and two braces across it at x = 200 and x = 400, from y = −200 to 200, all point pairs on the sketch
+/// `Marks`: each brace is built whole and then cut where the rail overlaps it, into two pieces. A pin is extruded
+/// (Join) through each of the four pieces, from a sketch on the piece's side x + 20 to its side x − 20. Then both
+/// braces move 50 along the rail, off the points the faces were picked at. Without names of their own, the pieces
+/// of the two braces shared their face names, and the pins lost their faces.
+#[test]
+fn references_on_the_pieces_of_split_tubes_follow_them_when_they_move() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    for (id, p) in [("r0", [0, 0]), ("r1", [600, 0]), ("a0", [200, -200]), ("a1", [200, 200]), ("b0", [400, -200]), ("b1", [400, 200])] {
+        run(&mut s, "sketch.point", json!({"point": p, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mark = |a: &str, b: &str| json!({"a": {"sketch": "Marks", "point": a}, "b": {"sketch": "Marks", "point": b}});
+    run(
+        &mut s,
+        "frame.member",
+        json!({"profile": tube(), "pairs": [mark("r0", "r1"), mark("a0", "a1"), mark("b0", "b1")], "corner": "auto", "body_name": "T"}),
+    );
+    let names: Vec<String> = bodies(&mut s).into_iter().map(|b| b.0).collect();
+    assert_eq!(names, ["T", "T (2)", "T (2) · T", "T (3)", "T (3) · T"]);
+    // A pin of radius 5 through each piece's bore, at y = ±110, from its side x + 20 to its side x − 20.
+    for (k, (x, y)) in [(200.0, -110.0), (200.0, 110.0), (400.0, -110.0), (400.0, 110.0)].into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": {"face": [x + 20.0, y, 0.0]}, "name": format!("Pin{k}")}));
+        let plane = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().plane;
+        let ([ox, oy, oz], u, v): ([f64; 3], [f64; 3], [f64; 3]) = (plane.origin.into(), plane.x.into(), plane.y.into());
+        let at = [x + 20.0 - ox, y - oy, -oz];
+        let dot = |d: [f64; 3]| at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+        run(&mut s, "sketch.circle.center", json!({"center": [dot(u), dot(v)], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": format!("Pin{k}"), "to": [x - 20.0, y, 0.0], "operation": "join", "name": format!("Pin{k}")}));
+    }
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    let volumes = |s: &mut Session| bodies(s).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    let before = volumes(&mut s);
+    // Each piece holds its pin: 34 of bore filled, radius 5.
+    let pin = PI * 25.0 * 34.0;
+    let piece = tube_area() * 180.0;
+    for (name, v) in &before {
+        if name != "T" {
+            assert!(rel(*v, piece + pin) < 1e-3, "{name}: {v} vs {}", piece + pin);
+        }
+    }
+    // Both braces move 50 along the rail.
+    run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+    for (id, to) in [("a0", [250, -200]), ("a1", [250, 200]), ("b0", [450, -200]), ("b1", [450, 200])] {
+        run(&mut s, "sketch.move_point", json!({"point": id, "to": to}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // Every piece still holds its own pin, and moved with it.
+    let after = volumes(&mut s);
+    assert_eq!(after.iter().map(|b| &b.0).collect::<Vec<_>>(), before.iter().map(|b| &b.0).collect::<Vec<_>>());
+    for ((name, a), (_, b)) in after.iter().zip(&before) {
+        assert!(rel(*a, *b) < 1e-6, "{name}: {a} vs {b}");
+    }
+    for b in bodies(&mut s).into_iter().filter(|b| b.0 != "T") {
+        let x = (b.2[0] + b.3[0]) / 2.0;
+        assert!((x - 250.0).abs() < 1e-6 || (x - 450.0).abs() < 1e-6, "{b:?}");
+    }
 }
 
 /// Edit Feature keeps how a Frame Member names its faces (#23812): one made now keeps `section_face_order` and its
@@ -7173,24 +7266,88 @@ fn groups_refuse_unsupported_finishing_and_pairs_without_changing_the_design() {
         let points: Vec<String> = s.doc.sketch(sketch).unwrap().points.iter().map(|p| p.id.clone()).collect();
         let pair = json!({"a": {"sketch": sketch, "point": points[0]}, "b": {"sketch": sketch, "point": points[1]}});
         let before = s.doc.to_json();
-        for extra in [
-            json!({"corner": "auto"}),
-            json!({"corner": "mitre"}),
-            json!({"corner": "butt"}),
-            json!({"corners": [{"members": [&rails[0], &posts[0]], "kind": "none"}]}),
-            json!({"flip": true}),
-            json!({"fit_ends": true}),
-            json!({"coped": true}),
-            json!({"gap": "0 mm"}),
-            json!({"gap": "2 mm"}),
-            json!({"pairs": [pair]}),
+        let mirrored = |p: &mut Value| p["groups"][1]["mirror"] = json!(true);
+        for (extra, mirror, want) in [
+            // Finishing without a corner type finishes nothing.
+            (json!({"flip": true}), false, "only with a corner type"),
+            (json!({"fit_ends": true}), false, "only with a corner type"),
+            (json!({"coped": true}), false, "only with a corner type"),
+            (json!({"gap": "2 mm"}), false, "only with a corner type"),
+            (json!({"pairs": [pair]}), false, "not supported yet: frame member groups with point pairs"),
+            // Groups finished together share one section.
+            (json!({"corner": "mitre"}), true, "not supported yet: corners between mirrored and unmirrored"),
         ] {
             let mut p = grouped(&rails, &posts);
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            if mirror {
+                mirrored(&mut p);
+            }
             let err = s.execute("frame.member", &p).unwrap_err().to_string();
-            assert!(err.contains("not supported yet: frame member groups"), "{p}: {err}");
+            assert!(err.contains(want), "{p}: {err}");
             assert_eq!(s.doc.to_json(), before, "refusing an unsupported combination is atomic");
         }
+    }
+}
+
+/// Groups with a corner type are one frame: its corners are finished across the groups, and a
+/// corner override between a rail and a post sets that one joint's type, order and gap. A square
+/// tube looks the same turned a quarter, so the posts' group turn changes nothing: the grouped
+/// frame is the flat frame, member for member, named by its groups.
+#[test]
+fn groups_with_a_corner_type_finish_their_corners_together() {
+    let build = |grouped_lines: bool, extra: Value| {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let (rails, posts) = rails_and_posts(&s);
+        let mut p = if grouped_lines {
+            json!({"sketch": "Frame", "profile": tube(), "groups": [
+                {"lines": rails, "body_name": "Rail"},
+                {"lines": posts, "angle": "90 deg", "body_name": "Post"},
+            ]})
+        } else {
+            json!({"sketch": "Frame", "profile": tube()})
+        };
+        let corner = json!([{"members": [&posts[0], &rails[0]], "kind": "butt", "gap": "3 mm"}]);
+        let extra = if extra == json!("override") { json!({"corner": "mitre", "corners": corner}) } else { extra };
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "frame.member", p);
+        let b = bodies(&mut s);
+        // (volume, box), by where each member lies: bodies come in group order, flat ones in drawing order.
+        let mut got: Vec<(f64, [f64; 3], [f64; 3])> = b.iter().map(|x| (x.1, x.2, x.3)).collect();
+        got.sort_by(|a, c| (a.1[0] + a.2[0], a.1[1] + a.2[1]).partial_cmp(&(c.1[0] + c.2[0], c.1[1] + c.2[1])).unwrap());
+        (got, b.iter().map(|x| x.0.clone()).collect::<Vec<_>>())
+    };
+    for extra in [json!({"corner": "mitre"}), json!({"corner": "butt", "gap": "2 mm"}), json!("override")] {
+        let (flat, _) = build(false, extra.clone());
+        let (joined, names) = build(true, extra.clone());
+        for (k, (f, j)) in flat.iter().zip(&joined).enumerate() {
+            assert!(rel(j.0, f.0) < 1e-9 && near3(j.1, f.1) && near3(j.2, f.2), "{extra}: member {k}: {j:?} vs flat {f:?}");
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["Post", "Post (2)", "Rail", "Rail (2)"], "{extra}");
+    }
+    // The override butts the first post against the bottom rail with its own 3 mm gap, unlike a mitre.
+    let (mitred, _) = build(true, json!({"corner": "mitre"}));
+    let (overridden, _) = build(true, json!("override"));
+    assert!(overridden.iter().zip(&mitred).any(|(o, m)| rel(o.0, m.0) > 1e-3), "the override changes that corner: {overridden:?} vs {mitred:?}");
+    // Each group keeps its own placement in one frame: the angle rails keep their 40 mm leg up, the
+    // posts turned a quarter put their 60 mm leg up, and the mitres shorten nobody's section.
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let (rails, posts) = rails_and_posts(&s);
+    let mut p = grouped(&rails, &posts);
+    p["corner"] = json!("mitre");
+    run(&mut s, "frame.member", p);
+    let bs = boxes(&mut s);
+    let size = |name: &str| {
+        let (lo, hi) = bs[name];
+        [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    };
+    for (name, across) in [("Rail", [60.0, 40.0]), ("Rail (2)", [60.0, 40.0]), ("Post", [40.0, 60.0]), ("Post (2)", [40.0, 60.0])] {
+        let got = size(name);
+        let (w, h) = if name.starts_with("Rail") { (got[1], got[2]) } else { (got[0], got[2]) };
+        assert!((w - across[0]).abs() < 1e-6 && (h - across[1]).abs() < 1e-6, "{name}: {got:?} {bs:?}");
     }
 }
 
@@ -7872,8 +8029,8 @@ fn a_member_is_coped_to_a_body_and_reads_as_changed() {
 
 #[test]
 fn a_member_coped_to_a_channel_with_a_weld_gap_stands_off_every_face_it_meets() {
-    // A channel rail with root rounds across the bar's way (Auto corners: a body, not a member Trim/Extend
-    // rebuilds). Coped to it with a 2 mm gap, the bar stands 2 clear of every face of the channel it meets, its
+    // A channel rail with root rounds across the bar's way (given as a body: coped to, not butted against;
+    // Auto corners). Coped to it with a 2 mm gap, the bar stands 2 clear of every face of the channel it meets, its
     // flanges' faces and their corners included: grown by 1.9 it misses the channel, by 2.1 it meets it.
     let mut s = Session::default();
     let (m, _, _) = bar_along_x(&mut s);
@@ -7911,7 +8068,7 @@ fn a_cope_that_cannot_be_made_is_refused() {
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": "Nope"}})).unwrap_err().to_string();
     assert!(err.contains("no body"), "{err}");
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"body": m[0]}})).unwrap_err().to_string();
-    assert!(err.contains("is a member"), "{err}");
+    assert!(err.contains("can't be trimmed to itself"), "{err}");
     assert_eq!(s.doc.features.len(), before + 1);
 }
 
@@ -8367,18 +8524,202 @@ fn an_off_centre_rectangular_member_rotates_then_trims_and_caps_after_reopen() {
     }
 }
 
-/// A cornered frame must not be reconstructed as unjointed stock by a later Trim.
+/// The member of an L frame (0,0)-(300,0)-(300,300) that runs along x, and the one along y.
+fn l_frame_members(s: &mut Session) -> (Measured, Measured) {
+    let bs = bodies(s);
+    assert_eq!(bs.len(), 2, "{bs:?}");
+    let along_x = bs.iter().find(|b| (b.3[1] - b.2[1] - 40.0).abs() < 1e-6).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+    let along_y = bs.iter().find(|b| b.0 != along_x.0).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+    (along_x, along_y)
+}
+
+/// Trimming the free end of a jointed member keeps the cut at its corner: the member loses only
+/// what lies before the trim plane, and the other member is untouched.
 #[test]
-fn general_trim_refuses_cornered_members_without_losing_their_cuts() {
+fn trimming_a_jointed_members_free_end_keeps_its_corner_cut() {
     for corner in ["auto", "mitre", "butt"] {
         let (mut s, made) = polyline_frame(json!([[0, 0], [300, 0], [300, 300]]), corner);
         made.unwrap();
-        let members = bodies(&mut s);
-        assert_eq!(members.len(), 2, "{corner}: {members:?}");
-        let before = s.doc.to_json();
-        let err = s.execute("frame.trim", &json!({"members": [members[0].0], "to": {"plane": "XY"}})).unwrap_err().to_string();
-        assert!(err.contains("not supported yet: Trim/Extend") && err.contains("existing cuts must be kept"), "{corner}: {err}");
-        assert_eq!(s.doc.to_json(), before, "{corner}: refused trim changed the design");
+        let (a, b) = l_frame_members(&mut s);
+        run(&mut s, "frame.trim", json!({"members": [a.0], "to": {"plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for mut session in [s, reopened] {
+            let trimmed = measured(&mut session, &a.0);
+            // Only the 100 mm before the plane goes: the corner end, its cut and its reach stay.
+            assert!(rel(trimmed.1, a.1 - tube_area() * 100.0) < MEASURED, "{corner}: {trimmed:?} from {a:?}");
+            assert!(near3(trimmed.2, [100.0, a.2[1], a.2[2]]) && near3(trimmed.3, a.3), "{corner}: {trimmed:?} from {a:?}");
+            assert_eq!(measured(&mut session, &b.0), b, "{corner}: the other member changed");
+        }
+    }
+}
+
+/// Trimming a jointed member at its corner replaces that corner's cut with the trim's.
+#[test]
+fn trimming_a_jointed_member_at_its_corner_replaces_the_corner_cut() {
+    for corner in ["auto", "mitre", "butt"] {
+        let (mut s, made) = polyline_frame(json!([[0, 0], [300, 0], [300, 300]]), corner);
+        made.unwrap();
+        let (a, _) = l_frame_members(&mut s);
+        run(&mut s, "frame.trim", json!({"members": [a.0], "to": {"plane": {"origin": [200, 0, 0], "normal": [1, 0, 0]}}, "end": "end"}));
+        let trimmed = measured(&mut s, &a.0);
+        // Square at its start (x = 0), square at the plane.
+        assert!(rel(trimmed.1, tube_area() * 200.0) < MEASURED, "{corner}: {trimmed:?}");
+        assert!(near3(trimmed.2, [0.0, -20.0, -20.0]) && near3(trimmed.3, [200.0, 20.0, 20.0]), "{corner}: {trimmed:?}");
+    }
+}
+
+/// A coped end is no plane: trimming the other end of a coped member cuts it there and keeps the
+/// cope, as it does the plain butt of the member it is coped to.
+#[test]
+fn trimming_the_free_end_of_a_coped_member_keeps_its_cope() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [300, 0], [300, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "V", "profile": tube(), "corner": "butt", "coped": true}));
+    let (a, b) = l_frame_members(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [a.0], "to": {"plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+    run(&mut s, "frame.trim", json!({"members": [b.0], "to": {"plane": {"origin": [0, 200, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let (ta, tb) = (measured(&mut s, &a.0), measured(&mut s, &b.0));
+    // Each loses only the square-ended 100 mm past its plane; its corner end is as it was.
+    assert!(rel(ta.1, a.1 - tube_area() * 100.0) < MEASURED, "{ta:?} from {a:?}");
+    assert!(near3(ta.2, [100.0, a.2[1], a.2[2]]) && near3(ta.3, a.3), "{ta:?} from {a:?}");
+    assert!(rel(tb.1, b.1 - tube_area() * 100.0) < MEASURED, "{tb:?} from {b:?}");
+    assert!(near3(tb.2, b.2) && near3(tb.3, [b.3[0], 200.0, b.3[2]]), "{tb:?} from {b:?}");
+}
+
+/// In a channel frame (600 x 400, Auto, Fit Ends), I-beams (Butt, Fit Ends) up x = 300 and along the
+/// diagonal (0, 0)-(600, 400): the post is split where the diagonal crosses it, its first piece from
+/// the top channel down to the diagonal. Trimmed to the diagonal it is cut there, its fitted top
+/// end kept, whichever end it is told to move or Nearer End: read as the piece it is, not its line.
+#[test]
+fn a_piece_split_where_a_beam_crosses_trims_to_that_beam() {
+    for end in [None, Some("end")] {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+        run(&mut s, "sketch.line", json!({"points": [[300, 400], [300, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 400]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+        run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+        let bs = bodies(&mut s);
+        // The post's top piece: up x = 300, from the top channel down to the diagonal.
+        let post = bs
+            .iter()
+            .find(|b| (b.2[0] - 275.0).abs() < 1e-6 && (b.3[0] - 325.0).abs() < 1e-6 && b.3[1] > 350.0)
+            .cloned()
+            .unwrap_or_else(|| panic!("{bs:?}"));
+        let diagonal = bs.iter().find(|b| b.3[0] - b.2[0] > 400.0 && b.3[1] - b.2[1] > 300.0).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+        let mut p = json!({"members": [post.0], "to": diagonal.0});
+        if let Some(end) = end {
+            p["end"] = json!(end);
+        }
+        run(&mut s, "frame.trim", p);
+        let cut = measured(&mut s, &post.0);
+        assert!(near3(cut.3, post.3) && cut.1 > 0.0 && cut.2[1] > 150.0 && cut.2[1] < 250.0, "{end:?}: {cut:?} from {post:?}");
+    }
+}
+
+/// The same frame: the post's lower piece, split off below the diagonal, is a member as any other.
+/// The bottom channel, which crosses it, is trimmed back to it at its end, against the side it
+/// meets; then the piece, trimmed at its end (the bottom) to a plane at y = 100, is cut there, its
+/// top kept where the diagonal split it.
+/// An L of box tube with a mitred corner at the origin: members on x = 0…`along_x` and y = 0…500.
+fn mitred_l(s: &mut Session, along_x: f64, size: f64, wall: f64) -> Vec<String> {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(s, "sketch.line", json!({"points": [[along_x, 0], [0, 0], [0, 500]]}));
+    run(s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "rect_tube", "width": size, "height": size, "wall": wall});
+    made(&run(s, "frame.member", json!({"sketch": "L", "profile": tube, "corner": "mitre", "body_name": "M"})))
+}
+
+/// The free end of a mitred member (square at x = 1000) trimmed to the slanted plane x + y = 1010: it lies past part
+/// of the end (y > 10) and short of the rest, so the end is both cut and extended to it. The section is symmetric
+/// about y = 0, so the member gains 10 mm of its section: 1% of its 1000 mm.
+#[test]
+fn a_jointed_members_end_trimmed_to_a_slanted_plane_is_cut_and_extended_to_it() {
+    let mut s = Session::default();
+    let m = mitred_l(&mut s, 1000.0, 40.0, 3.0);
+    let volume = |s: &mut Session| bodies(s).into_iter().find(|b| b.0 == m[0]).unwrap();
+    let before = volume(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"plane": {"origin": [1010, 0, 0], "normal": [1, 1, 0]}}}));
+    let after = volume(&mut s);
+    assert!((after.3[0] - 1030.0).abs() < 1e-6, "the end reaches x = 1030 at y = -20: {after:?}");
+    assert!((after.1 - before.1 * 1.01).abs() < 1e-6 * before.1, "{before:?} -> {after:?}");
+}
+
+/// A 60 mm member of 80 mm box tube, mitred at x = 0 (the mitre reaches x = 40, past its middle at x = 30), extended
+/// to x = 200: the stock run out to the new end keeps the mitre, so the member is its section times 200 mm.
+#[test]
+fn a_short_mitred_member_extended_keeps_its_mitre() {
+    let mut s = Session::default();
+    let m = mitred_l(&mut s, 60.0, 80.0, 5.0);
+    let volume = |s: &mut Session| bodies(s).into_iter().find(|b| b.0 == m[0]).unwrap().1;
+    let before = volume(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"plane": {"origin": [200, 0, 0], "normal": [1, 0, 0]}}}));
+    let after = volume(&mut s);
+    assert!((after - before * 200.0 / 60.0).abs() < 1e-6 * after, "{before} -> {after}");
+}
+
+#[test]
+fn a_piece_split_off_a_line_trims_and_is_trimmed_to() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[300, 400], [300, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    let bs = bodies(&mut s);
+    let lower = bs
+        .iter()
+        .find(|b| (b.2[0] - 275.0).abs() < 1e-6 && (b.3[0] - 325.0).abs() < 1e-6 && b.2[1] < 50.0)
+        .cloned()
+        .unwrap_or_else(|| panic!("{bs:?}"));
+    let bottom = bs.iter().find(|b| b.3[1] < 30.0 && b.3[0] - b.2[0] > 500.0).cloned().unwrap_or_else(|| panic!("{bs:?}"));
+    run(&mut s, "frame.trim", json!({"members": [bottom.0], "to": lower.0, "end": "end"}));
+    let back = measured(&mut s, &bottom.0);
+    // Its end moved back to the post's near side (x = 275 or 325), whichever way its line runs.
+    let kept = if back.2[0] < 0.0 { back.3[0] - 275.0 } else { back.2[0] - 325.0 };
+    assert!(kept.abs() < 1e-6, "{back:?} from {bottom:?}");
+    run(&mut s, "frame.trim", json!({"members": [lower.0], "to": {"plane": {"origin": [0, 100, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let cut = measured(&mut s, &lower.0);
+    assert!((cut.2[1] - 100.0).abs() < 1e-6 && (cut.3[1] - lower.3[1]).abs() < 1e-6, "{cut:?} from {lower:?}");
+}
+
+/// A channel frame (Auto, Fit Ends) with an I-beam butted across it (Butt, Fit Ends): both of the
+/// I-beam's ends are fitted to the channels. It is trimmed back at one end, then extended there
+/// past the frame; its other end keeps its fit throughout.
+#[test]
+fn an_i_beam_fitted_into_a_channel_frame_trims_and_extends_keeping_its_other_fit() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[300, 0], [300, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Cross", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    let before = measured(&mut s, "Beam");
+    let ends = s.model.state().member_ends(s.doc.features.last().unwrap().id).to_vec();
+    assert!(ends.iter().any(|e| e.body == "Beam" && e.ends.iter().all(|c| matches!(c, solidcraft_doc::frame_corners::EndCut::Fitted))), "{ends:?}");
+    // Back to y = 300: cut there, its start (fitted at y = 0) untouched.
+    run(&mut s, "frame.trim", json!({"members": ["Beam"], "to": {"plane": {"origin": [0, 300, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let cut = measured(&mut s, "Beam");
+    assert!((cut.3[1] - 300.0).abs() < 1e-6 && near3(cut.2, before.2) && cut.1 < before.1, "{cut:?} from {before:?}");
+    // Out past the frame to y = 500: one solid from its fitted start to the plane.
+    run(&mut s, "frame.trim", json!({"members": ["Beam"], "to": {"plane": {"origin": [0, 500, 0], "normal": [0, 1, 0]}}, "end": "end"}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for mut session in [s, reopened] {
+        let out = measured(&mut session, "Beam");
+        assert!((out.3[1] - 500.0).abs() < 1e-6 && near3(out.2, before.2) && out.1 > before.1, "{out:?} from {before:?}");
     }
 }
 
@@ -9904,7 +10245,7 @@ fn finished_frames_build_but_refuse_nominal_cope_and_export_without_damage() {
 }
 
 #[test]
-fn saved_frame_caches_require_trim_records_only_for_rebuildable_ordinary_members() {
+fn saved_frame_caches_require_trim_records_only_for_members_along_lines() {
     for route in ["plain", "auto", "continuous", "arc"] {
         let mut s = Session::default();
         let created = if route == "arc" {
@@ -9939,13 +10280,13 @@ fn saved_frame_caches_require_trim_records_only_for_rebuildable_ordinary_members
         }
         s.refresh();
         assert!(s.model.result(feature).unwrap().error.is_none(), "{route}");
-        let needs_records = route == "plain";
+        let needs_records = matches!(route, "plain" | "auto");
         assert_eq!(s.model.state().frame_members.iter().any(|m| m.feature == feature), needs_records, "{route}");
         let mut saved = s.model.saved(&s.doc).unwrap();
         let adopted = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
         assert_eq!(adopted.state().bodies.len(), s.model.state().bodies.len(), "{route}");
         assert!(adopted.state().body("Tube").is_some(), "{route}");
-        // Old cache states lack this field. Rebuildable stock must still be evaluated again,
+        // Old cache states lack this field. Members along lines, jointed or not, must still be evaluated again,
         // while a route which never writes Trim records must remain directly adoptable.
         for state in saved.records["states"].as_array_mut().unwrap() {
             state.as_object_mut().unwrap().remove("frame_members");
@@ -10571,4 +10912,191 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
         let o = overlap_all(&mut s);
         assert!(o < 1e-3, "angle {angle}, anchor {anchor:?}: the members overlap by {o} mm³");
     }
+}
+
+/// A V of I-beams (Fit Ends) whose point lies on the bottom channel's line of a 600 x 400 channel
+/// frame, its arms ending on the top channel's. Where the arms meet inside the channel, their
+/// corner builds them on through it and out; with Fit Ends nothing is left outside the frame
+/// (the channel's outer faces at y = -25 and 425), whatever the corner type.
+#[test]
+fn a_corner_inside_an_earlier_channel_leaves_nothing_outside_the_frame() {
+    for corner in ["butt", "mitre", "auto"] {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
+        run(&mut s, "sketch.line", json!({"points": [[150, 400], [300, 0], [450, 400]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+        run(&mut s, "frame.member", json!({"sketch": "V", "profile": beam, "corner": corner, "fit_ends": true, "body_name": "Arm"}));
+        let bs = bodies(&mut s);
+        for b in &bs {
+            assert!(b.2[1] > -25.0 - 1e-6 && b.3[1] < 425.0 + 1e-6, "{corner}: {} sticks out of the frame: {bs:?}", b.0);
+        }
+        assert_eq!(bs.iter().filter(|b| b.0.starts_with("Arm")).count(), 2, "{corner}: {bs:?}");
+    }
+}
+
+/// In a channel frame (600 x 400), I-beams up x = 550 and along (400, 0)-(450, 400); a round tube
+/// (90 mm, Fit Ends, 5 mm gap) along y = 150 from the left channel to the post crosses the diagonal
+/// between its middle and its end, some 100 mm short of it. The diagonal is a crossing, not its end:
+/// the tube is split there, and the piece past it runs on to the post and is fitted to it.
+#[test]
+fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[550, 400], [550, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[400, 0], [450, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 150], [550, 150]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 90, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Tube"}));
+    let bs = bodies(&mut s);
+    let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
+    assert_eq!(tubes.len(), 2, "{bs:?}");
+    // The piece past the diagonal runs on into the post between its flanges, to 5 mm short of its web (x = 547.75).
+    let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((reach - 542.75).abs() < 1e-6, "{reach}: {bs:?}");
+}
+
+/// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
+/// they can't cut through it, so it is notched over them, and ends flush with their far sides (the
+/// left channel's outer face, x = -25, and the post's, x = 575), the gap counting only where it meets them.
+#[test]
+fn a_tube_deeper_than_the_tubes_its_ends_fit_stops_at_their_far_sides() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[550, 400], [550, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 150], [550, 150]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 120, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Tube"}));
+    let bs = bodies(&mut s);
+    let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
+    assert!(!tubes.is_empty(), "{bs:?}");
+    let lo = tubes.iter().map(|t| t.2[0]).fold(f64::INFINITY, f64::min);
+    let hi = tubes.iter().map(|t| t.3[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((lo + 25.0).abs() < 1e-6 && (hi - 575.0).abs() < 1e-6, "not flush with the frame: {bs:?}");
+}
+
+/// A channel leg (Auto, Fit Ends) coming down at a slant from (-300, 0, 1180) onto the corner at the
+/// origin of a 600 x 400 channel frame: it is notched over the corner and ends flush with the
+/// frame's underside (z = -50), nothing of it below.
+#[test]
+fn a_slanted_leg_fitted_onto_a_frame_corner_ends_flush_with_its_underside() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    // On XZ a sketch's y is -Z: (-300, -1180) is x = -300, z = 1180.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Leg"}));
+    run(&mut s, "sketch.line", json!({"points": [[-300, -1180], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Leg", "profile": channel, "corner": "auto", "fit_ends": true, "body_name": "Leg"}));
+    let bs = bodies(&mut s);
+    let leg: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Leg")).collect();
+    assert!(!leg.is_empty(), "{bs:?}");
+    let low = leg.iter().map(|b| b.2[2]).fold(f64::INFINITY, f64::min);
+    assert!((low + 50.0).abs() < 1e-6, "the leg reaches z = {low}: {bs:?}");
+}
+
+/// A 150 mm round tube (Auto, Fit Ends) coming down from (-700, 1300, 1180) onto the frame's corner
+/// at (600, 0), as much from the side as from above: nothing of it is left past the corner's
+/// underside (z = -50) or its outer faces (x = 625, y = -25), whichever it meets first.
+#[test]
+fn a_tube_coming_onto_a_frame_corner_from_the_side_stays_inside_its_outer_faces() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Brace"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[-700, 1300, 1180], [600, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 150, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Brace", "profile": tube, "corner": "auto", "fit_ends": true, "body_name": "Brace"}));
+    let bs = bodies(&mut s);
+    let brace: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Brace")).collect();
+    assert!(!brace.is_empty(), "{bs:?}");
+    for b in &brace {
+        assert!(b.2[2] > -50.0 - 1e-6 && b.3[0] < 625.0 + 1e-6 && b.2[1] > -25.0 - 1e-6, "{} runs out of the frame: {bs:?}", b.0);
+    }
+}
+
+/// A 1000 x 1000 channel frame round the origin, I-beams (Butt) from (500, 500) to (0, -500), up x = 0 and along
+/// the diagonal (-500, -500)-(500, 500), and a 120 mm round tube (Auto, 5 mm gap) along y = -243.54 from the left
+/// channel to the post, deeper than the I-beams: it is notched over the diagonal at its middle. A 40 mm box tube
+/// (Fit Ends, 2 mm gap) up x = -260.78, added after, is split where it crosses the round tube and fitted round it:
+/// the notch at its middle doesn't hide the round tube from the frames after it.
+#[test]
+fn a_tube_notched_at_its_middle_is_still_fitted_to_by_later_frames() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-500, -500], "p1": [500, 500]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[500, 500], [0, -500]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 500], [0, -500]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-500, -500], [500, 500]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[-500, -243.54], [0, -243.54]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 120, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Rail"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post"}));
+    run(&mut s, "sketch.line", json!({"points": [[-260.78, 500], [-260.78, -500]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rect = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    run(&mut s, "frame.member", json!({"sketch": "Post", "profile": rect, "corner": "butt", "fit_ends": true, "gap": 2, "body_name": "Post"}));
+    let bs = bodies(&mut s);
+    let posts: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Post")).collect();
+    // Split by the rail (y -303.54…-183.54; it crosses the diagonal inside that span), each piece 2 mm off it.
+    assert_eq!(posts.len(), 2, "{bs:?}");
+    for p in &posts {
+        assert!(p.3[1] <= -301.0 || p.2[1] >= -186.0, "{} runs through the rail: {bs:?}", p.0);
+    }
+}
+
+#[test]
+fn a_member_trimmed_past_its_middle_is_fitted_to_only_where_it_remains() {
+    // A bar on x = 0…400 trimmed back to x = 250…400 keeps its name and loses its middle: a later member fits to
+    // what is left of it (x = 300), not to the stock the trim took away (x = 100).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bar"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rect = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let bar = made(&run(&mut s, "frame.member", json!({"sketch": "Bar", "profile": rect, "body_name": "Bar"})));
+    run(&mut s, "frame.trim", json!({"members": bar, "to": {"plane": {"origin": [250, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[100, -200], [100, 200]]}));
+    run(&mut s, "sketch.line", json!({"points": [[300, -200], [300, 200]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Cross", "profile": rect, "corner": "butt", "fit_ends": true, "body_name": "Cross"}));
+    let bs = bodies(&mut s);
+    let bar = bs.iter().find(|b| b.0 == "Bar").unwrap();
+    assert!((bar.2[0] - 250.0).abs() < 1e-6, "the bar is trimmed to x = 250: {bs:?}");
+    let crossing = |x: f64| bs.iter().filter(|b| b.0.starts_with("Cross") && (b.4[0] - x).abs() < 30.0).count();
+    assert_eq!(crossing(100.0), 1, "nothing is left of the bar at x = 100 to split it: {bs:?}");
+    assert_eq!(crossing(300.0), 2, "the bar at x = 300 splits it: {bs:?}");
 }

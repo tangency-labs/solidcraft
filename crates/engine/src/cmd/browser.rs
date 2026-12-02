@@ -20,12 +20,12 @@ use crate::params::{bad, bool_, expr, str_};
 use crate::schema::browser::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
-    BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, FindParams,
-    FindResult, FlipAxis, FrameFaceParam, Isolated, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
-    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
-    VisibilityState,
+    BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
+    DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, Isolated,
+    OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams,
+    RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams,
+    ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams, ViewListResult,
+    ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -33,6 +33,7 @@ use crate::{Result, Session};
 
 const REPAIR_CONTRACT: TypedContract<RepairParams> = TypedContract::new();
 const UNITS_CONTRACT: TypedContract<DocumentUnitsParams> = TypedContract::new();
+const CERTIFY_CONTRACT: TypedContract<DocumentCertifyGeometryParams> = TypedContract::new();
 const FIND_CONTRACT: TypedContract<FindParams> = TypedContract::new();
 const RENAME_BODY_CONTRACT: TypedContract<BodyRenameParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<BrowserGroupParams> = TypedContract::new();
@@ -109,6 +110,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
         .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+    CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
+        .icon("settings")
+        .contract(&CERTIFY_CONTRACT)
+        .output(crate::schema::output_schema_for::<DocumentCertifyGeometryResult>)
+        .params("on: bool (the design's blends, corner patches and offset sheets built with their bounds proved; off, the default, samples them, several times faster)"),
     CommandSpec::new("view.save", "New Named View", crate::checked!("view.save", view_save))
         .icon("camera")
         .contract(&VIEW_SAVE_CONTRACT)
@@ -264,9 +270,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FindResult>)
         .params(
         "text?: what the names hold, ignoring case (with * for any text or ? for any one character it must match the whole name: *:1 ends in :1; at most 256 characters); \
-         kinds?: [component|body|sketch|construction|joint|feature] (default every kind; give text, kinds or both) \
+         kinds?: [component|body|sketch|construction|joint|canvas|feature] (default every kind; give text, kinds or both) \
          → {found: [{kind, name, key, path, item?}], total, incomplete}: every placement of a component is its own match, path is the placement it is in, \
-         item is what select.set takes (a joint has none; its key is its id); at most 10000 listed, total counts them all",
+         item is what select.set takes (a joint or canvas has none; its key is its id); at most 10000 listed, total counts them all",
     ),
 ];
 
@@ -647,8 +653,8 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint and feature".into()),
-        Some(_) => Err("`kinds` must list at most 6 of component, body, sketch, construction, joint and feature".into()),
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas and feature".into()),
+        Some(_) => Err(format!("`kinds` must list at most {} of component, body, sketch, construction, joint, canvas and feature", Kind::ALL.len())),
     }
 }
 
@@ -1564,6 +1570,16 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     reply(kept)
 }
 
+fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "document.certify_geometry";
+    let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "`on` must be true or false"))?;
+    if s.doc.certify_geometry != on {
+        s.doc_mut().certify_geometry = on;
+        s.refresh();
+    }
+    serde_json::to_value(DocumentCertifyGeometryResult { on, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
 /// Whether a camera says which frame its angles are in: a `frame` that is there and not null. Null
 /// and a missing key both mean the design's current frame.
 fn has_frame(c: &Value) -> bool {
@@ -2289,6 +2305,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
         return Err(bad(cmd, e));
     }
     d.rename_body_keys(&old, name);
+    d.rename_canvas_body(&old, name, &st);
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(d, &st, &placed, Some((&old, name)));
     s.remember_body_rename(&previous, &old, name);
@@ -5557,5 +5574,71 @@ mod tests {
         assert_eq!(null_view, missing_view);
         assert_eq!(null_view.frame, Some(f));
         assert_eq!(null_view.yaw, 1.0);
+    }
+
+    /// "Certify geometry" is saved with the design when on, and is off for a new design and for
+    /// one saved before the setting (no field); the command is one undo step.
+    #[test]
+    fn certify_geometry_is_saved_with_the_design_and_older_designs_read_off() {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry, "a new design: off");
+        let off = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
+        assert!(!off.contains("certify_geometry"), "off is not written, as a design before the setting");
+        assert!(!reopen(&s).doc.certify_geometry, "a design without the field reads off");
+        assert_eq!(run(&mut s, "document.certify_geometry", json!({"on": true}))["on"], json!(true));
+        assert!(reopen(&s).doc.certify_geometry, "on is saved and read back");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(!s.doc.certify_geometry, "one undo step");
+        assert!(s.execute("document.certify_geometry", &json!({"on": "yes"})).is_err());
+    }
+
+    /// The round of a spline-sided extrusion (no exact class: a blend by its definition). Built
+    /// where the design's setting is followed (as the app does) with the setting off, its faces
+    /// are marked uncertified, the STEP export proves them first and writes the file, and with the
+    /// setting on nothing is marked. Built where nobody asked to follow designs (tests, the kernel
+    /// rig), the design certifies whatever its setting says.
+    #[test]
+    fn certify_geometry_off_marks_the_rounds_and_an_export_proves_them() {
+        let script = [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.line", json!({"points": [[0, 0], [60, 0]]})),
+            ("sketch.line", json!({"points": [[60, 0], [60, 20]]})),
+            ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 30], [30, 20], [15, 10], [0, 20]]})),
+            ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 20, "body_name": "S"})),
+            ("solid.fillet", json!({"edges": [[30, 20, 20]], "radius": 2})),
+        ];
+        let build = |s: &mut Session| {
+            for (c, p) in &script {
+                run(s, c, p.clone());
+            }
+        };
+        let marked = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
+        let mut certified = Session::default();
+        build(&mut certified);
+        assert_eq!(marked(&certified), 0, "nobody asked to follow designs: every proof");
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut off = Session::default();
+            build(&mut off);
+            assert!(marked(&off) > 0, "built off, the round is marked");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rounded.step");
+            let r = run(&mut off, "file.export", json!({"path": path.to_string_lossy()}));
+            assert!(path.is_file(), "{r}");
+            // Checking the bodies on request proves them first, and says what that gave.
+            let checked = run(&mut off, "diagnostics.validation", json!({"prove": true}));
+            let p = &checked["proved"];
+            assert_eq!(p["bodies"], json!(1), "{checked}");
+            let looked = ["proved", "checked", "unchecked"].iter().map(|k| p[k].as_u64().unwrap()).sum::<u64>();
+            assert_eq!(looked as usize, marked(&off), "each unchecked face is proved or reported: {checked}");
+            let mut on = Session::default();
+            run(&mut on, "document.certify_geometry", json!({"on": true}));
+            build(&mut on);
+            assert_eq!(marked(&on), 0, "built on, nothing is marked");
+            let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let (a, b) = (volume(&mut off), volume(&mut on));
+            assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
+        });
     }
 }

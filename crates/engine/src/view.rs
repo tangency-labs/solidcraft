@@ -114,6 +114,20 @@ impl Palette {
         isocurve: colors::ISOCURVE,
         analysis: AnalysisColors::DEFAULT,
     };
+
+    /// Built-in dark theme viewport palette (matching `solidcraft_theme`'s dark viewport tokens).
+    pub const DARK: Palette = Palette {
+        background: (Rgb(46, 52, 64), Rgb(46, 52, 64)),
+        background_middle: None,
+        grid: Rgb(59, 65, 76),
+        grid_major: Rgb(73, 79, 90),
+        edge: Rgb(16, 16, 18),
+        body: Rgb(152, 156, 162),
+        sketch: Rgb(92, 150, 255),
+        sketch_fixed: Rgb(232, 234, 238),
+        sketch_locked: Rgb(96, 204, 116),
+        ..Palette::DEFAULT
+    };
 }
 
 impl Default for Palette {
@@ -750,7 +764,7 @@ fn sketch_lines_in(
         } else if c.centerline {
             p.sketch_centerline
         } else if c.construction {
-            p.sketch_construction
+            if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
             p.sketch_done
         } else if determined.get(i).copied().unwrap_or(false) {
@@ -916,10 +930,11 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
-    scene_with_section(s, cam, &s.section)
+    scene_with_section(s, cam, &s.section_cuts())
 }
 
-/// The scene for a headless render, cut by `section` (its planes) instead of the session's:
+/// The scene for a headless render, cut by `section` (its cuts, a slice as its two walls:
+/// [`crate::section_cuts`]) instead of the session's:
 /// the app passes the cut its viewport shows (an open Section Analysis dialog's preview, a
 /// sketch's Slice), so model renders match the window.
 pub fn scene_with_section(s: &Session, cam: &Camera, section: &[SectionPlane]) -> Result<Scene> {
@@ -966,7 +981,7 @@ pub fn scene_with_guides(s: &Session, cam: &Camera, section: &[SectionPlane], gu
 /// Callers can use the same pixel sampler as a GPU viewport without changing the
 /// body, grid, appearance, section or sketch styling policies of [`scene`].
 pub fn scene_with_sketch_sampler(s: &Session, cam: &Camera, sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>) -> Result<Scene> {
-    scene_with_section_and_sketch_sampler(s, cam, &s.section, sampler)
+    scene_with_section_and_sketch_sampler(s, cam, &s.section_cuts(), sampler)
 }
 
 /// A headless scene with an explicit section and supplied sketch display paths.

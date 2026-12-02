@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, find, find_within};
 use crate::{Sel, Session};
@@ -240,15 +241,15 @@ fn kinds_narrow_a_search_and_alone_list_everything_of_a_kind() {
 #[test]
 fn every_kind_is_counted_whatever_is_listed() {
     let s = assembly();
-    // `bolt`: six placements, six shanks, the Bolt holes sketch, the Bolt line plane, no joint.
+    // `bolt`: six placements, six shanks, the Bolt holes sketch, the Bolt line plane, no joint, no canvas.
     let counts = |search: &crate::browser_find::Search| Kind::ALL.map(|k| search.count(k));
     let all = find(&s, Some(&pattern("bolt")), &[]);
-    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0]);
+    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0, 0]);
     let bodies = find(&s, Some(&pattern("bolt")), &[Kind::Body]);
-    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0]));
-    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0]);
+    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0, 0]));
+    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0, 0]);
     // No text: every kind the design has.
-    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 10]);
+    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 0, 10]);
 }
 
 #[test]
@@ -318,7 +319,7 @@ fn browser_find_checks_its_params() {
         json!({"kinds": "body"}),
         json!({"kinds": ["bodies"]}),
         json!({"kinds": [1]}),
-        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body"]}),
+        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body"]}),
         json!({"text": null, "kinds": null}),
         json!({"text": "bolt", "kinds": [null]}),
     ] {
@@ -398,6 +399,45 @@ fn a_feature_after_the_history_marker_is_not_found() {
     let found = names(&s, "sketch", &[]);
     assert_eq!(found.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>(), ["Early sketch"]);
     assert!(names(&s, "late", &[]).is_empty());
+}
+
+/// Canvases are found by name, counted per kind, listed before folders in browser order, and
+/// filtered with `kinds: ["canvas"]`.
+#[test]
+fn canvases_are_found_counted_and_filtered_by_kind() {
+    let mut s = Session::default();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(40u32.to_be_bytes());
+    png.extend(20u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data = crate::tests::image_file(&png);
+    let front =
+        run(&mut s, "canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"}))["canvas"].as_u64().unwrap();
+    let side = run(&mut s, "canvas.insert", json!({"path": data, "plane": "XZ", "width": 80, "name": "Side blueprint"}))["canvas"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Front housing"}));
+
+    let all_canvases = find(&s, None, &[Kind::Canvas]);
+    assert_eq!(all_canvases.total, 2);
+    assert_eq!(all_canvases.count(Kind::Canvas), 2);
+    assert_eq!(all_canvases.count(Kind::Body), 1);
+    assert_eq!(
+        all_canvases.found.iter().map(|f| (f.kind, f.name.as_str(), f.key.as_str(), f.item.is_none())).collect::<Vec<_>>(),
+        [(Kind::Canvas, "Front blueprint", front.to_string().as_str(), true), (Kind::Canvas, "Side blueprint", side.to_string().as_str(), true),]
+    );
+
+    // Canvases appear before Bodies in browser order.
+    let front_hits = find(&s, Some(&pattern("front")), &[]);
+    assert_eq!(front_hits.total, 2);
+    assert_eq!(front_hits.found[0].kind, Kind::Canvas);
+    assert_eq!(front_hits.found[1].kind, Kind::Body);
+
+    // `browser.find` accepts `"canvas"` in `kinds`.
+    let listed = run(&mut s, "browser.find", json!({"text": "side", "kinds": ["canvas"]}));
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["found"][0]["kind"], "canvas");
+    assert_eq!(listed["found"][0]["name"], "Side blueprint");
+    assert_eq!(listed["found"][0]["key"], side.to_string());
+    assert!(listed["found"][0].get("item").is_none());
 }
 
 #[test]
