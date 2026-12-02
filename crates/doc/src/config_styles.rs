@@ -244,7 +244,10 @@ impl Document {
             // A shell can split one original support into several pieces. All pieces
             // must retain the same canonical frame, not merely lie on a common plane.
             if !shell_plane_family(indices.iter().map(|index| body.body.face_plane(*index))) {
-                return Err(DocError::Unknown("shell planar face certificate is missing or ambiguous".into()));
+                return Err(DocError::Unknown(format!(
+                    "{}: shell planar face certificate is missing or ambiguous",
+                    self.describe_face_target(target),
+                )));
             }
             return Ok(indices);
         }
