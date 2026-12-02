@@ -7136,3 +7136,44 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
         assert!(d < 1e-6, "{p:?} at {d} from the shell's faces");
     }
 }
+
+/// A tetrahedron with corners (0, 0, 0), (60, 0, 0), (0, 40, 0) and (0, 0, 30) as SolidCraft
+/// builds it from Boundary surfaces and a stitch (its record,
+/// `tests/data/issue_24714_tetrahedron_of_lofted_faces.record.json`): each face is lofted
+/// between two of its edges, drawn in different sketches, that end in one corner, so it is a
+/// flat B-spline with a collapsed side there (a pole). The poles at (0, 0, 30) and (0, 40, 0)
+/// are stored as rows computed apart leave them, 3.6e-15 and 7.1e-15 apart (a unit in the
+/// last place of 30 and of 40) in coordinates that are zero there. Read coordinate by
+/// coordinate those sides were no poles, and the shell was refused as folding, with a largest
+/// wall of 9e-16 (solidcraft#24714: the corner faces of a square-to-round body, "not proved
+/// regular").
+///
+/// Shelled 2 inward and open at the face on z = 0: the three walls, their three offsets and
+/// the rim (7 faces, 6 + 6 edges, 4 + 4 vertices). The cavity is cut from x >= 2, y >= 2,
+/// z >= 0 by the oblique face's plane 2x + 3y + 4z = 120 moved 2 inward (to
+/// 120 - 2 sqrt(29)): the tetrahedron of legs K / 2, K / 3 and K / 4 with
+/// K = 120 - 2 (5 + sqrt(29)), of volume K^3 / 144. The body's volume is 60 * 40 * 30 / 6.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_tetrahedron_of_lofted_faces_whose_poles_are_stored_a_rounding_apart_shells() {
+    use solidcore_record::brep::Brep as Record;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let record: Record = serde_json::from_str(include_str!(
+        "../../tests/data/issue_24714_tetrahedron_of_lofted_faces.record.json"
+    ))
+    .unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    assert_eq!(b.counts().unwrap(), [4, 6, 4]);
+    assert!(rel(volume(&b), 12000.0) < 1e-9, "{}", volume(&b));
+    let open = through(&b, &o, [20.0, 10.0, 0.0]);
+    shell(&b, &o, &[open], -2.0).unwrap();
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(b.counts().unwrap(), [7, 12, 8]);
+    let k = 120.0 - 2.0 * (5.0 + 29.0_f64.sqrt());
+    let want = 12000.0 - k * k * k / 144.0;
+    let got = volume(&b);
+    assert!(rel(got, want) < 1e-9, "{got} for {want}");
+}

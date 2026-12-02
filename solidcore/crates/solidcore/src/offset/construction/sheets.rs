@@ -143,6 +143,25 @@ struct Patch {
     p: Bernstein3,
     /// `None` for a non-rational patch (`w = 1`).
     w: Option<Bernstein2>,
+    /// The largest coordinate (`|x|`, `|y|` or `|z|` of a point `P_k / w_k`) of the patches of
+    /// the net this one was cut from: the size the rounding of the net's points follows
+    /// ([`coincidence`]).
+    size: f64,
+}
+
+/// The distance, in one coordinate, within which two points of a net whose largest coordinate
+/// is `size` are one point: `gamma(32)` of twice that size.
+///
+/// A stored point is the rounded result of what computed it, and that rounding follows the
+/// size of the operands, not of the result: a coordinate formed as a sum of products (a point
+/// read through a frame, a net moved, a row of the net computed apart from the next) is off by
+/// `gamma(n)` of the sum of the terms' sizes (Higham, *Accuracy and Stability of Numerical
+/// Algorithms*, 2nd ed., §3.1), however small it comes out. So a coordinate that is zero
+/// carries the same rounding as the net's largest, and two points that are meant to be one
+/// agree only that far. The size is the net's largest coordinate over all three axes, as
+/// `eval::collapse` takes it for a row of a net.
+fn coincidence(size: f64) -> f64 {
+    gamma(32) * 2.0 * size
 }
 
 /// A net's parameter map in one direction: the base's parameter is `a + b t` for the net's `t`
@@ -200,7 +219,9 @@ fn patches(s: &Nurb) -> Result<Patches> {
     if bez.len() + 1 != ub.len() {
         return Err(invalid("Bezier patches do not match the u breakpoints"));
     }
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<Patch>> = Vec::new();
+    // the largest coordinate of the patches' points `P_k / w_k`
+    let mut size = 0.0_f64;
     for (iu, row) in bez.iter().enumerate() {
         if row.len() + 1 != vb.len() {
             return Err(invalid("Bezier patches do not match the v breakpoints"));
@@ -215,6 +236,10 @@ fn patches(s: &Nurb) -> Result<Patches> {
             for i in 0..=pp {
                 for j in 0..=pq {
                     let (v, w) = coordinates(patch.cpt(i, j)?, rational)?;
+                    size = size
+                        .max((v.x / w).abs())
+                        .max((v.y / w).abs())
+                        .max((v.z / w).abs());
                     xs.push(v.x);
                     ys.push(v.y);
                     zs.push(v.z);
@@ -254,9 +279,13 @@ fn patches(s: &Nurb) -> Result<Patches> {
                 } else {
                     None
                 },
+                size: 0.0,
             });
         }
         out.push(prow);
+    }
+    for patch in out.iter_mut().flatten() {
+        patch.size = size;
     }
     Ok((ub, vb, out))
 }
@@ -563,9 +592,16 @@ impl PoleSide {
 }
 
 /// Detects a single collapsed boundary side (pole) of `patch` whose boundary control points
-/// `P_k / w_k` coincide at one point `pole` to floating-point rounding (`gamma(8)` of the
-/// coordinate magnitude, matching `eval::collapse`). Returns `None` if no side collapses or
-/// more than one side collapses.
+/// `P_k / w_k` coincide at one point `pole` to the rounding of the net's points
+/// ([`coincidence`] of [`Patch::size`], the same in every axis). Returns `None` if no side
+/// collapses or more than one side collapses.
+///
+/// The allowance is not each coordinate's own size: a pole on a coordinate plane has a
+/// coordinate at zero, and the two rows that end in it, computed apart, differ there by a unit
+/// in the last place of the net's size (#24714: the corner faces of a square-to-round body
+/// 7000 long, their poles at `(0, -1500, 0)`, stored 9.1e-13 apart in `z`). Read by the size
+/// of the coordinate, such a side is no pole, the reduced normal vanishes along it and no
+/// offset of the face is ever proved regular.
 fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
     let [px, py, pz] = &patch.p;
     let (du, dv) = px.degrees();
@@ -590,6 +626,10 @@ fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
         Some((Vec3::new(x, y, z), w))
     };
 
+    let reach = coincidence(patch.size);
+    if !reach.is_finite() {
+        return None;
+    }
     let check_line = |coords: Vec<(Vec3, f64)>| -> Option<Vec3> {
         // Prefer an unweighted (w == 1) control point as the reference apex to avoid division rounding.
         let (p_ref, w_ref) = coords
@@ -602,8 +642,9 @@ fn detect_pole(patch: &Patch) -> Option<(PoleSide, Vec3)> {
             return None;
         }
         for &(p, w) in &coords {
+            // `|P / w - pole| <= reach`, in homogeneous form
+            let tol = reach * w + f64::MIN_POSITIVE;
             for (pc, cc) in [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)] {
-                let tol = gamma(32) * (pc.abs() + cc.abs() * w) + f64::MIN_POSITIVE;
                 if (-cc).mul_add(w, pc).abs() > tol {
                     return None;
                 }
@@ -708,8 +749,8 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
         match pole_ref {
             None => pole_ref = Some(pole),
             Some(pref) => {
+                let tol = coincidence(patch.size) + f64::MIN_POSITIVE;
                 for (a, b) in [(pole.x, pref.x), (pole.y, pref.y), (pole.z, pref.z)] {
-                    let tol = gamma(32) * (a.abs() + b.abs()) + f64::MIN_POSITIVE;
                     if (a - b).abs() > tol {
                         return Ok(None);
                     }
@@ -1503,6 +1544,7 @@ fn restrict_patch(spatch: &Patch, sub: [f64; 4]) -> Patch {
         range: sub,
         p: restrict3(&spatch.p, s0, s1, t0, t1),
         w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+        size: spatch.size,
     }
 }
 
@@ -2411,6 +2453,7 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
             range: [lo_u, hi_u, lo_v, hi_v],
             p: restrict3(&patch.p, s0, s1, t0, t1),
             w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+            size: patch.size,
         });
     }
     Ok(out)
@@ -3803,6 +3846,146 @@ mod tests {
                     (pi.x, pi.y, pi.z),
                     (p0.x, p0.y, p0.z),
                     "ext={ext_len} i={i}"
+                );
+            }
+        }
+    }
+
+    /// An octant of the sphere of radius 7000 about the origin as a rational biquadratic patch
+    /// (u a quarter turn about z, v from the equator to the pole `(0, 0, 7000)`, the normal
+    /// outward), its pole row `v = 1` computed apart: the three control points differ by one
+    /// unit in the last place of 7000 (9.1e-13) in every coordinate, and `x` and `y` are zero
+    /// at the pole (#24714). The row is still the pole: every patch reads it as one, the offset
+    /// by `d` is regular as the sphere's is (its principal curvatures are `-1 / 7000`, so
+    /// `det(I - d W) = (1 + d / 7000)^2 > 0`), and the certified offset is the sphere of radius
+    /// `7000 + d`, its pole row one point at `(0, 0, 7000 + d)`. A row spread by a
+    /// thousand-millionth of the net's size (7e-6, a side) is no pole.
+    #[test]
+    fn a_pole_row_one_rounding_of_the_nets_size_apart_is_a_pole() {
+        let r = 7000.0_f64;
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let ulp = r.next_up() - r;
+        assert!(ulp > 9.0e-13 && ulp < 9.2e-13, "{ulp}");
+        // the pole row's points off the pole by `e` in x, y and z
+        let octant = |e: f64| {
+            let turn = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+            let rise = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+            let off = [(0.0, 0.0, 0.0), (e, 0.0, e), (0.0, -e, -e)];
+            let net = turn
+                .iter()
+                .zip(off)
+                .map(|(&(cx, cy, wu), (ex, ey, ez))| {
+                    rise.iter()
+                        .enumerate()
+                        .map(|(j, &(rho, z, wv))| {
+                            let w = wu * wv;
+                            let (x, y, z) = if j == 2 {
+                                (ex, ey, r + ez)
+                            } else {
+                                (cx * rho * r, cy * rho * r, z * r)
+                            };
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            Nurb::new(net, 2, 2, knots.clone(), knots).unwrap()
+        };
+        let k = Kernel::default();
+        for e in [0.0, ulp] {
+            let s = octant(e);
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                let (side, pole) = detect_pole(patch).expect("the pole row is a pole");
+                assert_eq!(side, PoleSide::V1, "e={e}");
+                assert!(
+                    (pole - Vec3::new(0.0, 0.0, r)).length() <= 2.0 * ulp,
+                    "{pole:?}"
+                );
+            }
+            for d in [-12.0, 12.0, -1.0, 1.0] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "e={e} d={d}"
+                );
+            }
+            for d in [-12.0, 12.0] {
+                let off = certified_offset(&k, &s, d, 1e-2).unwrap();
+                assert!(off.bound <= 1e-2, "e={e} d={d} bound={}", off.bound);
+                let (nu, nv) = (off.surface.n(), off.surface.m());
+                for i in 0..=nu {
+                    // the pole row, one point on the axis at the offset sphere's radius
+                    let p = off.surface.cpt(i, nv).unwrap();
+                    assert!(
+                        (Vec3::new(p.x, p.y, p.z) - Vec3::new(0.0, 0.0, r + d)).length() < 1e-9,
+                        "e={e} d={d} i={i}: {p:?}"
+                    );
+                }
+                // the net is within its bound of the sphere of radius r + d at fresh points
+                let (gub, gvb, gp) = patches(&off.surface).unwrap();
+                for i in 0..=20 {
+                    for j in 0..=20 {
+                        let (u, v) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+                        let patch = &gp[span_of(&gub, u)][span_of(&gvb, v)];
+                        let (a, b) = local(patch.range, u, v);
+                        let radius = eval3(&patch.p, a, b).length();
+                        assert!(
+                            (radius - (r + d)).abs() <= off.bound + 1e-9,
+                            "e={e} d={d} ({u}, {v}): radius {radius}"
+                        );
+                    }
+                }
+            }
+        }
+        // a side 7e-6 long is a side, not a pole
+        let (_, _, ps) = patches(&octant(1e-9 * r)).unwrap();
+        for patch in ps.iter().flatten() {
+            assert_eq!(detect_pole(patch), None);
+        }
+    }
+
+    /// A flat triangle as the ruled patch between two straight lines that end in one point, the
+    /// corner `(0, -30, 0)` of a square-to-round body's flat side (the lines quadratic in `u`,
+    /// their middle points on them): `u = 1` is its pole, with `x` and `z` zero there. Its
+    /// offset is a plane at any distance (`W = 0`, `det(I - d W) = 1`), also where the second
+    /// line's end is stored one unit in the last place of the net's size (140: 2.8e-14) off
+    /// the first's in every coordinate.
+    #[test]
+    fn a_flat_triangle_whose_pole_is_stored_a_rounding_apart_offsets_as_its_plane() {
+        let big = 140.0_f64;
+        let ulp = big.next_up() - big;
+        assert!(ulp > 2.8e-14 && ulp < 2.9e-14, "{ulp}");
+        let k = Kernel::default();
+        for e in [0.0, ulp] {
+            let net = vec![
+                vec![
+                    CPoint::new(-90.0, -80.0, 140.0, NOW),
+                    CPoint::new(90.0, -80.0, 140.0, NOW),
+                ],
+                vec![
+                    CPoint::new(-45.0, -55.0, 70.0, NOW),
+                    CPoint::new(45.0, -55.0, 70.0, NOW),
+                ],
+                vec![
+                    CPoint::new(0.0, -30.0, 0.0, NOW),
+                    CPoint::new(e, -30.0 - e, e, NOW),
+                ],
+            ];
+            let s = Nurb::new(
+                net,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            for d in [-12.0, 12.0, -1.0, 1.0] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "e={e} d={d}"
                 );
             }
         }
