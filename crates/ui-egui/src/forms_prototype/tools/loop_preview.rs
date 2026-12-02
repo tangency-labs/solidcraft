@@ -116,7 +116,7 @@ pub(super) fn poll(app: &mut SolveApp) {
         match pending.geometry.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(_) => Some(Err(app.tr("forms.prototype.preview_stopped").to_owned())),
+            Err(_) => Some(Err(tr!(app, "forms.prototype.preview_stopped").to_owned())),
         }
     };
     let Some(result) = result else { return };
@@ -145,7 +145,7 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     if state.waiting || state.pending.as_ref().is_some_and(|pending| pending.key == *desired && !pending.finished) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(app.tr("forms.prototype.previewing"));
+            ui.label(tr!(app, "forms.prototype.previewing"));
         });
     }
     if let Some((given, Err(error))) = &state.ready
@@ -236,7 +236,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, key: Key) {
     };
     app.forms_prototype.tools.loop_preview.waiting = false;
     let copy = app.session.scratch();
-    let stopped = app.tr("forms.prototype.preview_stopped").to_owned();
+    let stopped = tr!(app, "forms.prototype.preview_stopped").to_owned();
     let parameters = key.parameters();
     let (geometry_tx, geometry) = std::sync::mpsc::channel();
     let (command_tx, command) = std::sync::mpsc::channel();
@@ -260,7 +260,7 @@ pub(super) fn occupy_worker_for_test(app: &SolveApp) -> Option<finish::WorkerPer
 pub(super) fn commit(app: &mut SolveApp, ctx: &egui::Context, face: usize, axis: usize) -> bool {
     if let Some(reason) = unavailable(app) {
         cancel(app);
-        app.set_status(app.tr(reason).to_owned(), true);
+        app.set_status(app.tr_by_id(reason).to_owned(), true);
         return true;
     }
     let Some(desired) = key(app, face, axis) else { return false };

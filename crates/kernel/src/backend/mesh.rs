@@ -1,9 +1,9 @@
 //! solidcore's mesh rebuilding ([`Meshes`]): the solidcore-ops call this crate's callers made
 //! before the interface existed, its refusal's words kept whole.
 
-use solidcore_ops::mesh;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
+use solidcraft_mesh_fit::ops::mesh;
 
 use super::Solidcore;
 

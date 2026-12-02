@@ -22,7 +22,7 @@ pub(crate) fn option_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::prefs::Timeline2dUnsuppressMode::{RestoreState, UnsuppressAll};
     use crate::ui_kit::Item;
     let p = &app.preferences;
-    let tr = solidcraft_ui_text::tr;
+    let tr = solidcraft_ui_text::tr_by_id;
     let mode = |mode: crate::prefs::Timeline2dUnsuppressMode, key: &str| {
         let item = Item::action("ui.timeline2dUnsuppress", tr(key), "suppress").with(json!({ "mode": mode }));
         if p.timeline_2d_unsuppress_mode == mode { item.key("current") } else { item }
@@ -105,6 +105,34 @@ mod tests {
         assert_eq!(state.focused_joint(), Some(2));
         state.selected_joints.clear();
         assert_eq!(state.focused_joint(), None);
+    }
+
+    /// Group Features asks for the new group's name, as in the 1D timeline.
+    #[test]
+    fn grouping_from_the_2d_timeline_asks_for_the_name() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"name": "Base", "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.box", json!({"name": "Lid", "length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "timeline_2d:Base"}})).unwrap();
+        // Past the double-click time: a double click opens the feature to edit.
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "ctrl": true})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": tr!("ui.timeline_2d_group_selection", count = "2")})).unwrap();
+        h.frames(2);
+        let group = h.app.session.doc.timeline_groups.first().expect("a group is made").id;
+        let rename = h.app.menu.rename.as_ref().expect("the name box opens");
+        assert!(matches!(rename.what, crate::context_menu::RenameWhat::TimelineGroup(g) if g == group));
+        h.step(&json!({"text": "Mounting"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.timeline_groups[0].name, "Mounting");
     }
 
     /// A chip click selects the feature in the session, so Delete and the 3D view act on it, and a
@@ -252,9 +280,9 @@ mod tests {
         assert_eq!(collapsed_strip_title(true, 200.0, width), Some("Modelovací prvky"));
         assert_eq!(collapsed_strip_title(true, 60.0, width), Some("Modelování"));
         assert_eq!(collapsed_strip_title(true, 30.0, width), None);
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_steps_badge", &[("count", "3")]), "Kroky: 3");
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_joints_badge", &[("count", "2")]), "Spoje: 2");
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_active_summary", &[("active", "2"), ("total", "3")]), "Aktivní: 2 / 3");
+        assert_eq!(tr!("ui.timeline_2d_steps_badge", count = "3"), "Kroky: 3");
+        assert_eq!(tr!("ui.timeline_2d_joints_badge", count = "2"), "Spoje: 2");
+        assert_eq!(tr!("ui.timeline_2d_active_summary", active = "2", total = "3"), "Aktivní: 2 / 3");
     }
 
     /// A corridor is checked outward from the feature and stops at the first move that fails,
@@ -458,6 +486,37 @@ mod tests {
         h.frame();
         assert!(crate::scenario::handle_at("timeline_2d:Step 255").is_some());
         assert!(checked() - start < 256, "jumping to the last columns must not analyze the intervening steps");
+    }
+
+    /// A mouse wheel reports lines: one step pans the track by a line's points, not by one point.
+    #[test]
+    fn a_shift_wheel_step_pans_the_long_timeline_by_a_line() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..64 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let before = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(chip.x, chip.y))], shift);
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: shift,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with_modifiers(vec![wheel], shift);
+        let line = h.ctx.options(|o| o.input_options.line_scroll_speed);
+        let after = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        assert!(line > 1.0 && (after - before - line).abs() < 1e-3, "{before} -> {after}, a line is {line}");
     }
 
     #[test]
