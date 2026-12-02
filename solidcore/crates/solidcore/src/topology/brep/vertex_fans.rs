@@ -283,7 +283,13 @@ pub fn join_vertex_fans(b: &mut Brep, survivor: VertexId, other: VertexId) -> Re
 pub fn split_pinched_loops(k: &Kernel, b: &mut Brep, distance: f64) -> Result<Vec<VertexId>> {
     let mut made = Vec::new();
     for f in crate::topology::brep::p1::faces(b, None)? {
-        made.extend(cut_pinches_of_face(k, b, f, &mut |_, _, _| Ok(distance))?);
+        made.extend(cut_pinches_of_face(
+            k,
+            b,
+            f,
+            &mut |_, _, _| Ok(distance),
+            &mut |_, _, _, _| Ok(false),
+        )?);
     }
     Ok(made)
 }
@@ -293,13 +299,26 @@ pub fn split_pinched_loops(k: &Kernel, b: &mut Brep, distance: f64) -> Result<Ve
 /// surface out.
 type MoveAtVertex<'a> = dyn FnMut(&Kernel, &Brep, VertexId) -> Result<f64> + 'a;
 
+/// Whether one point of a moved face's new surface stands for both sides of a touch of its
+/// boundary, as [`split_moved_face_pinches`] reads it: the kernel, the B-rep, the vertex and
+/// the faces across both sides in, whether every one of those faces passes within the
+/// vertex's tolerance of the point of the new surface nearest the vertex out.
+type WallsMeetAtVertex<'a> = dyn FnMut(&Kernel, &Brep, VertexId, &[FaceId]) -> Result<bool> + 'a;
+
+/// [`split_moved_face_pinches`]' `walls_meet`: [`WallsMeetAtVertex`] for the moved face it
+/// names.
+pub type WallsMeetOnFace<'a> =
+    dyn FnMut(&Kernel, &Brep, FaceId, VertexId, &[FaceId]) -> Result<bool> + 'a;
+
 /// [`split_pinched_loops`] on face `f`: each pinch of its loops cut and its vertex split
-/// where the two sectors' offsets by `distance(vertex)` part; the new vertices.
+/// where the two sectors' offsets by `distance(vertex)` part and `walls_meet` does not keep
+/// them at one point; the new vertices.
 fn cut_pinches_of_face(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     distance: &mut MoveAtVertex<'_>,
+    walls_meet: &mut WallsMeetAtVertex<'_>,
 ) -> Result<Vec<VertexId>> {
     let mut made = Vec::new();
     let Some(fu) = b.face(f)?.faceuse else {
@@ -323,7 +342,10 @@ fn cut_pinches_of_face(
         }
         budget -= 1;
         let reach = distance(k, b, pinch.vertex)?;
-        if sectors_offset_apart(k, b, f, &pinch, reach)? && cut_pinched_loop(k, b, f, fu, &pinch)? {
+        if sectors_offset_apart(k, b, f, &pinch, reach)?
+            && !sides_meet(k, b, f, pinch.vertex, &pinch_sides(&pinch)?, walls_meet)?
+            && cut_pinched_loop(k, b, f, fu, &pinch)?
+        {
             b.refresh_cached_topology();
             made.extend(split_vertex_by_fans(b, pinch.vertex)?);
             b.refresh_cached_topology();
@@ -354,6 +376,16 @@ fn cut_pinches_of_face(
 /// over the move ([`split_pinched_loops`]). Walls tangent to each other through the vertex
 /// (a cylinder touching a block's side along a line) keep the one vertex.
 ///
+/// (#24992) Walls that face each other across the touch have opposite normals there, which
+/// part an offset that moves them, but the local operation leaves them where they are: the
+/// moved face slides along them. Two pins standing on the face and touching along their sides
+/// (or overlapping by so little that the boolean made one touch of it, within the vertex's
+/// tolerance) meet along a line across the face, and the new surface meets that line in one
+/// point, on the walls of both sides. `walls_meet` (the moved face, the vertex and the faces across both
+/// sides in) says whether the point of the face's new surface nearest the vertex lies on
+/// every one of those faces within the vertex's tolerance; where it does, the one vertex
+/// stands for both sides and is kept.
+///
 /// # Errors
 ///
 /// As [`split_pinched_loops`]; those of `moves`.
@@ -362,12 +394,17 @@ pub fn split_moved_face_pinches(
     b: &mut Brep,
     faces: &[FaceId],
     moves: &mut dyn FnMut(&Kernel, &Brep, FaceId, VertexId) -> Result<f64>,
+    walls_meet: &mut WallsMeetOnFace<'_>,
 ) -> Result<Vec<VertexId>> {
     let mut made = Vec::new();
     for &f in faces {
-        made.extend(cut_pinches_of_face(k, b, f, &mut |k, b, v| {
-            moves(k, b, f, v)
-        })?);
+        made.extend(cut_pinches_of_face(
+            k,
+            b,
+            f,
+            &mut |k, b, v| moves(k, b, f, v),
+            &mut |k, b, v, walls| walls_meet(k, b, f, v, walls),
+        )?);
         let Some(fu) = b.face(f)?.faceuse else {
             continue;
         };
@@ -420,7 +457,11 @@ pub fn split_moved_face_pinches(
         }
         for (v, [one, other]) in touches {
             let reach = moves(k, b, f, v)?;
-            if sides_offset_apart(k, b, f, v, [&one, &other], reach)? {
+            if sides_offset_apart(k, b, f, v, [&one, &other], reach)?
+                && !sides_meet(k, b, f, v, &[&one, &other], &mut |k, b, v, walls| {
+                    walls_meet(k, b, f, v, walls)
+                })?
+            {
                 made.extend(split_vertex_by_fans(b, v)?);
                 b.refresh_cached_topology();
             }
@@ -565,16 +606,7 @@ fn faces_across(
     edgeuses: &[EdgeuseId],
 ) -> Result<Vec<(Vec3, f64)>> {
     let mut faces: Vec<FaceId> = Vec::new();
-    for eu in [edgeuses.first(), edgeuses.last()].into_iter().flatten() {
-        let e = eu1::edge(b, *eu)?.ok_or_else(|| pinch_defect("an edge use has no edge"))?;
-        for u in crate::topology::edge::edgeuses(b, e, None, None)? {
-            if let Some(g) = eu1::face(b, u)? {
-                if g != f && !faces.contains(&g) {
-                    faces.push(g);
-                }
-            }
-        }
-    }
+    across_ids(b, f, edgeuses, &mut faces)?;
     let mut normals = Vec::new();
     for g in faces {
         // the face use on the body's outside: its normal faces the exterior
@@ -587,6 +619,56 @@ fn faces_across(
     Ok(normals)
 }
 
+/// The faces other than `f` across the first and the last of `edgeuses` (the edge uses of one
+/// side of a touch), added to `faces` where not there yet.
+fn across_ids(b: &Brep, f: FaceId, edgeuses: &[EdgeuseId], faces: &mut Vec<FaceId>) -> Result<()> {
+    for eu in [edgeuses.first(), edgeuses.last()].into_iter().flatten() {
+        let e = eu1::edge(b, *eu)?.ok_or_else(|| pinch_defect("an edge use has no edge"))?;
+        for u in crate::topology::edge::edgeuses(b, e, None, None)? {
+            if let Some(g) = eu1::face(b, u)? {
+                if g != f && !faces.contains(&g) {
+                    faces.push(g);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The two sides of `pinch`: the edge uses from its first pass through the vertex to its
+/// second, and the rest of its loop.
+fn pinch_sides(pinch: &Pinch) -> Result<[Vec<EdgeuseId>; 2]> {
+    let (Some(piece), Some(head), Some(tail)) = (
+        pinch.edgeuses.get(pinch.first..pinch.second),
+        pinch.edgeuses.get(pinch.second..),
+        pinch.edgeuses.get(..pinch.first),
+    ) else {
+        return Err(pinch_defect("a pinch's passes lie outside its loop"));
+    };
+    Ok([piece.to_vec(), head.iter().chain(tail).copied().collect()])
+}
+
+/// (#24992) Whether one point of the moved face `f`'s new surface stands for both sides of a
+/// touch of its boundary at `v` (`sides`, as [`sides_offset_apart`] takes them): `walls_meet`
+/// on the faces across both sides. `false` where no face lies across either side.
+fn sides_meet<S: AsRef<[EdgeuseId]>>(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    v: VertexId,
+    sides: &[S; 2],
+    walls_meet: &mut WallsMeetAtVertex<'_>,
+) -> Result<bool> {
+    let mut walls: Vec<FaceId> = Vec::new();
+    for side in sides {
+        across_ids(b, f, side.as_ref(), &mut walls)?;
+    }
+    if walls.is_empty() {
+        return Ok(false);
+    }
+    walls_meet(k, b, v, &walls)
+}
+
 /// Whether the two sectors of `pinch` on face `f` have their offsets by `distance` meet in
 /// two points: whether a face across the touch on one side has, at the vertex, a normal no
 /// face across it on the other side has (see [`split_pinched_loops`]).
@@ -597,15 +679,8 @@ fn sectors_offset_apart(
     pinch: &Pinch,
     distance: f64,
 ) -> Result<bool> {
-    let (Some(piece), Some(head), Some(tail)) = (
-        pinch.edgeuses.get(pinch.first..pinch.second),
-        pinch.edgeuses.get(pinch.second..),
-        pinch.edgeuses.get(..pinch.first),
-    ) else {
-        return Err(pinch_defect("a pinch's passes lie outside its loop"));
-    };
-    let rest: Vec<EdgeuseId> = head.iter().chain(tail).copied().collect();
-    sides_offset_apart(k, b, f, pinch.vertex, [piece, &rest], distance)
+    let [piece, rest] = pinch_sides(pinch)?;
+    sides_offset_apart(k, b, f, pinch.vertex, [&piece, &rest], distance)
 }
 
 /// Whether the two sides of a touch of face `f`'s boundary at `v`, each given by its edge

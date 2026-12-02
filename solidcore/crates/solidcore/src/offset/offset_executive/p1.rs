@@ -301,6 +301,10 @@ pub struct OffsetExecutive {
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
+    /// Not upstream (#24992): the vertices where a moved face's boundary touches itself that
+    /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
+    /// one point (`split_moved_face_pinches`); each offset edge ends there at the vertex's drop.
+    pub(super) kept_pinches: BTreeSet<VertexId>,
     /// The faces of a local operation and the surfaces replacing theirs, in step (the
     /// part of `SmLocalOperationGeometryCreation` the executive reads: `m_vFaces`,
     /// `m_vSurfaces`).
@@ -373,6 +377,7 @@ impl OffsetExecutive {
             mated_edgeuses: BTreeSet::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
+            kept_pinches: BTreeSet::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),
             crossing_witness_steps: super::p2::CROSSING_WITNESS_STEPS,

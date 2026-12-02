@@ -89,7 +89,14 @@ fn plane_of(b: &Brep, f: FaceId) -> Result<Option<Halfspace>> {
     {
         return Ok(None);
     }
-    if !cell::normal_defines_plane(normal, plane.position().x_axis(), plane.position().y_axis()) {
+    // Not upstream (#25012): the stored normal is the plane's own where it lies along the axes'
+    // normal within the angular tolerance and on the same side. A face whose frame was rounded
+    // (turned by a rotation whose cosines round, or the cap of a cylinder at some sizes) has a
+    // normal that is not exactly square to its axes; the exact test left its branch out of the
+    // certificate at some sizes and places and not at others. The crossing itself is still
+    // decided exactly from the offset sheets ([`cell::Cell::separates`]).
+    let axes = plane.position().x_axis().cross(plane.position().y_axis());
+    if !(normal.is_parallel_to(axes, EFF_ZERO_DEG) && normal.dot(axes) > 0.0) {
         return Ok(None);
     }
     let sign = match eu::faceuse_orientation(b, fu)? {
