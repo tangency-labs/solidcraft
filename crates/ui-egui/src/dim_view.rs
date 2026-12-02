@@ -593,6 +593,15 @@ thread_local! {
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
+    static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The tooltip of the sketch dimension under the pointer this frame: its parameter's name and
+/// expression (#25276).
+#[cfg(test)]
+pub(crate) fn hover_tip() -> Option<String> {
+    HOVER_TIP.with(|t| t.borrow().clone())
 }
 
 /// Where the value of the dimension being placed or typed was drawn this frame.
@@ -1156,6 +1165,7 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
+    HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
@@ -1356,6 +1366,21 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
             drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
         }
+    }
+    // #25276: the hovered dimension names its parameter and expression, so it can be reused
+    // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
+    let tip = hover.as_deref().and_then(|id| {
+        let (rect, param) = drawn.iter().find(|d| d.id == id).and_then(|d| Some((d.text, d.param.as_deref()?)))?;
+        let expr = app.session.doc.param(param)?.expr.as_str();
+        Some((rect, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)))
+    });
+    HOVER_TIP.with(|t| *t.borrow_mut() = tip.as_ref().map(|(_, text)| text.clone()));
+    if let (Some((rect, text)), Some(at)) = (tip, ui.input(|i| i.pointer.hover_pos())) {
+        let g = painter.layout(text, FontId::proportional(tk.font_small), tk.text, crate::sketch_tools::glyph_label_wrap_width(proj.rect));
+        let chip = crate::sketch_tools::glyph_label_rect(at, rect, g.size() + vec2(6.0, 6.0), proj.rect);
+        crate::scenario::publish_rect("sketch:dimension_tip", chip);
+        painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
+        painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + vec2(3.0, 3.0), g, tk.text);
     }
     DRAWN.with(|d| *d.borrow_mut() = drawn);
     window::paint(app, painter, proj);

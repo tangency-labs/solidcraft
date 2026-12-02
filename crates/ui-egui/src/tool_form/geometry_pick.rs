@@ -22,6 +22,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 .backing_on_hover_text(pick.help);
             let chip_rect = chip.rect;
             out.activate = chip.clicked();
+            out.chip_hovered = chip.hovered();
             if pick.clearable {
                 let square = egui::Vec2::splat(t.space_24);
                 let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);

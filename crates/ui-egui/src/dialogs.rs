@@ -4704,8 +4704,10 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let selected_text = text.strip_prefix("↖ ").unwrap_or(&text);
         let prompt = if !filled && inp.label == "Edges" { tr("Select edges") } else { selected_text };
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
+        let input_hint =
+            || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
         let tooltip = if let Some(reference) = stored_reference {
-            reference.to_string()
+            if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{}", input_hint()) } else { reference.to_string() }
         } else if custom_axis {
             if let Some(axis) = stored_revolve_axis(&d.kind) {
                 match axis.get("at") {
@@ -4720,10 +4722,10 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             } else {
                 hint(inp).to_string()
             }
-        } else if let Some(id) = inp.tip {
-            solidcraft_ui_text::tr_by_id(id).to_string()
+        } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
+            format!("{selected_text}\n{}", input_hint())
         } else {
-            format!("{} (click to pick into this input)", hint(inp))
+            input_hint()
         };
         let clearable = !inp.items.is_empty() || stored_reference.is_some();
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
@@ -4758,6 +4760,12 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             ui,
             [crate::tool_form::Field::accessory(&format!("pick_{i}"), crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome))],
         );
+        if outcome.chip_hovered
+            && !inp.multi
+            && let Some(item) = inp.items.first()
+        {
+            hovered = Some((i, item.clone()));
+        }
         if outcome.activate {
             activate = Some(i);
             surrender_keyboard_focus(ui);

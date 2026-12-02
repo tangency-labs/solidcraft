@@ -2881,7 +2881,7 @@ pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
 
 pub(crate) fn alignment_hover_commands(app: &SolveApp, d: &Dialog) -> Option<Vec<(String, Value)>> {
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
-    if !f.preview_alignment_on_hover {
+    if !f.preview_alignment_on_hover || d.list_hover.is_some() {
         return None;
     }
     let side = alignment_side(&d.kind, d.active)?;

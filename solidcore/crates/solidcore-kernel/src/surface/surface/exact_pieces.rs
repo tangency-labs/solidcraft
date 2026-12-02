@@ -208,7 +208,7 @@ const TRIM_SNAP_ROUNDS: usize = 4;
 ///
 /// Those of the trims; a port invariant when the snaps still move it after
 /// [`TRIM_SNAP_ROUNDS`] rounds (two curves pulling an end onto knots of their own).
-pub(crate) fn common_trim_interval(
+pub fn common_trim_interval(
     k: &Kernel,
     curves: &[&Curve],
     ivl: Extent1d,
@@ -247,7 +247,7 @@ pub(crate) fn common_trim_interval(
 ///
 /// Those of the trim and the reparametrisation; a port invariant when the trim snaps `ivl`
 /// farther than that, or the curve is no B-spline.
-pub(crate) fn trim_unsnapped(
+pub fn trim_unsnapped(
     k: &Kernel,
     curve: &mut Curve,
     ivl: Extent1d,
@@ -532,7 +532,7 @@ const fn lift_too_far() -> SolidError {
 }
 
 /// The refusal of a surface whose B-spline net is only an approximation of its definition.
-pub(crate) const APPROXIMATE_NET_REASON: &str =
+pub const APPROXIMATE_NET_REASON: &str =
     "a UV curve on a surface whose NURBS net is an approximation";
 
 const IZ: Ivl = Ivl::new(0.0, 0.0);
@@ -683,7 +683,7 @@ fn ivl_disjoint(x: Ivl, lo: f64, hi: f64) -> bool {
 /// depth 4) evaluates a procedural definition whose B-spline net is only a positional
 /// approximation (`ProceduralBlend`, `ProceduralSweep`), so net-derivative bounds do not
 /// bound the definition's derivatives. Iterative (`stack`): no recursion.
-pub(crate) fn surface_uses_approximate_net(s: &Surface) -> bool {
+pub fn surface_uses_approximate_net(s: &Surface) -> bool {
     let mut stack = vec![(s, 0_usize)];
     while let Some((cur, depth)) = stack.pop() {
         if depth > 4 || cur.procedural_sweep().is_some() {
@@ -1940,7 +1940,7 @@ impl LiftSurface {
 /// part's middle, or a part still above `tol` after [`LIFT_MAX_DEPTH`] halvings or past
 /// [`LIFT_MAX_PARTS`] parts; [`SolidError::PortInvariant`] for an empty or non-finite
 /// `ivl`; those of the enclosures.
-pub(crate) fn certified_lift(
+pub fn certified_lift(
     k: &Kernel,
     surface: &Surface,
     uv: &Curve,

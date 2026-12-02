@@ -284,6 +284,7 @@ pub struct PickList<'a> {
 #[derive(Default)]
 pub struct PickOutcome {
     pub activate: bool,
+    pub chip_hovered: bool,
     pub clear: bool,
     pub toggle: bool,
     pub chain: Option<bool>,
