@@ -36,7 +36,11 @@ struct Token {
 impl Token {
     fn stop(&self) {
         self.cancel.cancel();
-        let linked = self.linked.lock().map(|l| l.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()).unwrap_or_default();
+        let linked = self
+            .linked
+            .lock()
+            .map(|l| l.iter().filter_map(Weak::upgrade).collect::<Vec<_>>())
+            .unwrap_or_default();
         for token in linked {
             token.stop();
         }
@@ -95,7 +99,10 @@ impl Stop {
 /// already, that one stops `f` too. Returns `f`'s answer and whether the limit, rather than that
 /// token, stopped it.
 pub fn within_polls<R>(polls: u64, f: impl FnOnce() -> R) -> (R, bool) {
-    let mine = Stop(Arc::new(Token { cancel: CancelToken::after_polls(polls), ..Token::default() }));
+    let mine = Stop(Arc::new(Token {
+        cancel: CancelToken::after_polls(polls),
+        ..Token::default()
+    }));
     let over = current();
     if let Some(over) = &over {
         over.0.link(&mine.0);

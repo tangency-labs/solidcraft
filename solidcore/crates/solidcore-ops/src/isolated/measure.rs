@@ -2,7 +2,7 @@
 //! surfaces rather than a tessellation; the exact box; how far an edge lies from a face's surface;
 //! where a point lies against a body.
 
-use crate::isolated::{Brep, Result, core};
+use crate::isolated::{core, Brep, Result};
 
 /// The accuracy [`Brep::mass_properties`] and [`Brep::area`] use unless told otherwise: the
 /// finest SMLib allows. Analytic primitives then come out within 2e-7 of their closed forms.
@@ -90,7 +90,13 @@ impl Brep {
     /// order), in mm: no point of the curve there is farther. `floor` is the scale below which a
     /// tighter bound changes nothing. `None` when SMLib does not enclose the gap (a surface
     /// with no NURBS net, a piece it cannot bound) or there is no such face.
-    pub fn curve_face_gap_bound(&self, curve: &solidcore_record::brep::Curve, interval: [f64; 2], face: usize, floor: f64) -> Result<Option<f64>> {
+    pub fn curve_face_gap_bound(
+        &self,
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        face: usize,
+        floor: f64,
+    ) -> Result<Option<f64>> {
         core::curve_face_gap_bound(self.core(), curve, interval, face, floor)
     }
 
@@ -123,7 +129,11 @@ pub(crate) mod closed {
             area: 2.0 * (a * b + b * c + c * a),
             volume: v,
             centroid: [o[0] + a / 2.0, o[1] + b / 2.0, o[2] + c / 2.0],
-            moments: [v * (b * b + c * c) / 12.0, v * (a * a + c * c) / 12.0, v * (a * a + b * b) / 12.0],
+            moments: [
+                v * (b * b + c * c) / 12.0,
+                v * (a * a + c * c) / 12.0,
+                v * (a * a + b * b) / 12.0,
+            ],
             bounds: (o, [o[0] + a, o[1] + b, o[2] + c]),
         }
     }
@@ -149,14 +159,20 @@ pub(crate) mod closed {
             volume: v,
             centroid: o,
             moments: [i; 3],
-            bounds: ([o[0] - r, o[1] - r, o[2] - r], [o[0] + r, o[1] + r, o[2] + r]),
+            bounds: (
+                [o[0] - r, o[1] - r, o[2] - r],
+                [o[0] + r, o[1] + r, o[2] + r],
+            ),
         }
     }
 
     /// A frustum (a cone when `rt` is 0) about +Z on its base centre. Its volume integrals are
     /// polynomials in z of degree at most 4, so three-point Gauss-Legendre gives them exactly.
     pub(crate) fn cone(o: [f64; 3], rb: f64, rt: f64, h: f64) -> Closed {
-        let (x, w) = ([-(0.6f64).sqrt(), 0.0, (0.6f64).sqrt()], [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0]);
+        let (x, w) = (
+            [-(0.6f64).sqrt(), 0.0, (0.6f64).sqrt()],
+            [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0],
+        );
         let (mut v, mut mz, mut zz, mut izz) = (0.0, 0.0, 0.0, 0.0);
         for (xi, wi) in x.iter().zip(w) {
             let (z, wi) = (h / 2.0 * (1.0 + xi), wi * h / 2.0);
@@ -190,7 +206,10 @@ pub(crate) mod closed {
             volume: v,
             centroid: o,
             moments: [ixx, ixx, v * (big * big + 0.75 * r * r)],
-            bounds: ([o[0] - m, o[1] - m, o[2] - r], [o[0] + m, o[1] + m, o[2] + r]),
+            bounds: (
+                [o[0] - m, o[1] - m, o[2] - r],
+                [o[0] + m, o[1] + m, o[2] + r],
+            ),
         }
     }
 }
@@ -200,28 +219,52 @@ mod tests {
     use super::*;
     use crate::isolated::Error;
     fn rel(a: f64, b: f64) -> f64 {
-        if b == 0.0 { a.abs() } else { (a / b - 1.0).abs() }
+        if b == 0.0 {
+            a.abs()
+        } else {
+            (a / b - 1.0).abs()
+        }
     }
 
     /// tests/oracle/01-box: the analytic values its expected.json gives, plus the box's inertia.
     #[test]
     fn the_oracle_box_measures_exactly() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle/01-box/expected.json");
-        let expected: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir).unwrap()).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/oracle/01-box/expected.json");
+        let expected: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir).unwrap()).unwrap();
         assert_eq!(expected["source"], "analytic");
         let max = &expected["bbox"]["max"];
         let size = [0, 1, 2].map(|i| max[i].as_f64().unwrap());
         let b = Brep::make_box([0.0; 3], size).unwrap();
         let m = b.mass_properties(MEASURE_ACCURACY).unwrap();
-        assert!(rel(m.volume, expected["volume_mm3"].as_f64().unwrap()) < 1e-12, "{m:?}");
-        assert!(rel(m.area, expected["area_mm2"].as_f64().unwrap()) < 1e-12, "{m:?}");
-        assert!(rel(b.area(MEASURE_ACCURACY).unwrap(), expected["area_mm2"].as_f64().unwrap()) < 1e-12);
+        assert!(
+            rel(m.volume, expected["volume_mm3"].as_f64().unwrap()) < 1e-12,
+            "{m:?}"
+        );
+        assert!(
+            rel(m.area, expected["area_mm2"].as_f64().unwrap()) < 1e-12,
+            "{m:?}"
+        );
+        assert!(
+            rel(
+                b.area(MEASURE_ACCURACY).unwrap(),
+                expected["area_mm2"].as_f64().unwrap()
+            ) < 1e-12
+        );
         for i in 0..3 {
-            assert!((m.centroid[i] - expected["center_of_mass"][i].as_f64().unwrap()).abs() < 1e-9, "{m:?}");
+            assert!(
+                (m.centroid[i] - expected["center_of_mass"][i].as_f64().unwrap()).abs() < 1e-9,
+                "{m:?}"
+            );
         }
         let [a, bb, c] = size;
         let v = a * bb * c;
-        let want = [v * (bb * bb + c * c) / 12.0, v * (a * a + c * c) / 12.0, v * (a * a + bb * bb) / 12.0];
+        let want = [
+            v * (bb * bb + c * c) / 12.0,
+            v * (a * a + c * c) / 12.0,
+            v * (a * a + bb * bb) / 12.0,
+        ];
         for i in 0..3 {
             assert!(rel(m.moments[i], want[i]) < 1e-12, "{m:?}");
             assert!(m.products[i].abs() < 1e-9 * want[2], "{m:?}");
@@ -235,8 +278,13 @@ mod tests {
         let m = b.mass_properties(MEASURE_ACCURACY).unwrap();
         let v = 75.0;
         assert!(rel(m.volume, v) < 1e-12);
-        assert!(rel(m.centroid[0], 1.0e5 + 1.5) < 1e-14 && rel(m.centroid[1], -2.0e5 + 25.0) < 1e-14);
-        assert!(rel(m.moments[0], v * (2500.0 + 0.25) / 12.0) < 1e-9, "{m:?}");
+        assert!(
+            rel(m.centroid[0], 1.0e5 + 1.5) < 1e-14 && rel(m.centroid[1], -2.0e5 + 25.0) < 1e-14
+        );
+        assert!(
+            rel(m.moments[0], v * (2500.0 + 0.25) / 12.0) < 1e-9,
+            "{m:?}"
+        );
         assert!(rel(m.moments[1], v * (9.0 + 0.25) / 12.0) < 1e-9, "{m:?}");
         assert!(rel(m.moments[2], v * (9.0 + 2500.0) / 12.0) < 1e-9, "{m:?}");
         let t = m.inertia_tensor();
@@ -247,8 +295,12 @@ mod tests {
     /// Reads `tests/oracle/<case>/expected.json`.
     #[allow(clippy::unwrap_used)] // test fixture
     fn oracle(case: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle").join(case).join("expected.json");
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/oracle")
+            .join(case)
+            .join("expected.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(v["source"], "analytic", "{case}");
         v
     }
@@ -267,11 +319,22 @@ mod tests {
 
     #[allow(clippy::unwrap_used)] // test fixture
     fn expected(name: &'static str, body: Result<Brep>, c: Closed) -> Expected {
-        Expected { name, body: body.unwrap(), area: c.area, volume: c.volume, centroid: c.centroid, moments: c.moments }
+        Expected {
+            name,
+            body: body.unwrap(),
+            area: c.area,
+            volume: c.volume,
+            centroid: c.centroid,
+            moments: c.moments,
+        }
     }
 
     fn cylinder(name: &'static str, o: [f64; 3], r: f64, h: f64) -> Expected {
-        expected(name, Brep::make_cylinder(o, r, h), closed::cylinder(o, r, h))
+        expected(
+            name,
+            Brep::make_cylinder(o, r, h),
+            closed::cylinder(o, r, h),
+        )
     }
 
     fn sphere(name: &'static str, o: [f64; 3], r: f64) -> Expected {
@@ -279,7 +342,11 @@ mod tests {
     }
 
     fn cone(name: &'static str, o: [f64; 3], rb: f64, rt: f64, h: f64) -> Expected {
-        expected(name, Brep::make_cone(o, rb, rt, h), closed::cone(o, rb, rt, h))
+        expected(
+            name,
+            Brep::make_cone(o, rb, rt, h),
+            closed::cone(o, rb, rt, h),
+        )
     }
 
     fn torus(name: &'static str, o: [f64; 3], big: f64, r: f64) -> Expected {
@@ -292,11 +359,23 @@ mod tests {
     fn primitives_match_their_closed_forms() {
         for (case, r) in [("02-cylinder", 15.0), ("38-coincident-cylinders", 10.0)] {
             let e = oracle(case);
-            let m = Brep::make_cylinder([0.0; 3], r, 50.0).unwrap().mass_properties(MEASURE_ACCURACY).unwrap();
-            assert!(rel(m.volume, e["volume_mm3"].as_f64().unwrap()) < 1e-6, "{case}: {m:?}");
-            assert!(rel(m.area, e["area_mm2"].as_f64().unwrap()) < 1e-6, "{case}: {m:?}");
+            let m = Brep::make_cylinder([0.0; 3], r, 50.0)
+                .unwrap()
+                .mass_properties(MEASURE_ACCURACY)
+                .unwrap();
+            assert!(
+                rel(m.volume, e["volume_mm3"].as_f64().unwrap()) < 1e-6,
+                "{case}: {m:?}"
+            );
+            assert!(
+                rel(m.area, e["area_mm2"].as_f64().unwrap()) < 1e-6,
+                "{case}: {m:?}"
+            );
             for i in 0..3 {
-                assert!((m.centroid[i] - e["center_of_mass"][i].as_f64().unwrap()).abs() < 1e-6, "{case}: {m:?}");
+                assert!(
+                    (m.centroid[i] - e["center_of_mass"][i].as_f64().unwrap()).abs() < 1e-6,
+                    "{case}: {m:?}"
+                );
             }
         }
         let far = [1.0e5, -2.0e5, 3.0e4];
@@ -317,13 +396,20 @@ mod tests {
             let m = e.body.mass_properties(MEASURE_ACCURACY).unwrap();
             let name = e.name;
             assert!(rel(m.area, e.area) < 1e-6, "{name}: {m:?}");
-            assert!(rel(e.body.area(MEASURE_ACCURACY).unwrap(), e.area) < 1e-6, "{name}");
+            assert!(
+                rel(e.body.area(MEASURE_ACCURACY).unwrap(), e.area) < 1e-6,
+                "{name}"
+            );
             assert!(rel(m.volume, e.volume) < 1e-6, "{name}: {m:?}");
             // The centroid against the body's size: twice its largest radius of gyration.
-            let size = 2.0 * e.moments.iter().fold(0.0f64, |a, &b| a.max(b)).sqrt() / e.volume.sqrt();
+            let size =
+                2.0 * e.moments.iter().fold(0.0f64, |a, &b| a.max(b)).sqrt() / e.volume.sqrt();
             let imax = e.moments.iter().fold(0.0f64, |a, &b| a.max(b));
             for i in 0..3 {
-                assert!((m.centroid[i] - e.centroid[i]).abs() < 1e-6 * size, "{name}: {m:?}");
+                assert!(
+                    (m.centroid[i] - e.centroid[i]).abs() < 1e-6 * size,
+                    "{name}: {m:?}"
+                );
                 assert!(rel(m.moments[i], e.moments[i]) < 1e-6, "{name}: {m:?}");
                 assert!(m.products[i].abs() < 1e-6 * imax, "{name}: {m:?}");
             }
@@ -335,28 +421,92 @@ mod tests {
     #[test]
     fn points_classify_exactly() {
         let b = Brep::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
-        assert_eq!(b.classify_point([5.0, 10.0, 15.0]).unwrap(), PointClass::Inside);
-        assert_eq!(b.classify_point([5.0, 10.0, 30.0 + 1e-4]).unwrap(), PointClass::Outside);
-        assert_eq!(b.classify_point([5.0, 10.0, 30.0 - 1e-4]).unwrap(), PointClass::Inside);
-        assert_eq!(b.classify_point([5.0, 10.0, 30.0]).unwrap(), PointClass::OnBoundary);
-        assert_eq!(b.classify_point([10.0, 10.0, 30.0]).unwrap(), PointClass::OnBoundary);
-        assert_eq!(b.classify_point([10.0, 20.0, 30.0]).unwrap(), PointClass::OnBoundary);
-        assert_eq!(b.classify_point([5.0, 10.0, f64::NAN]).unwrap_err(), Error::Argument);
+        assert_eq!(
+            b.classify_point([5.0, 10.0, 15.0]).unwrap(),
+            PointClass::Inside
+        );
+        assert_eq!(
+            b.classify_point([5.0, 10.0, 30.0 + 1e-4]).unwrap(),
+            PointClass::Outside
+        );
+        assert_eq!(
+            b.classify_point([5.0, 10.0, 30.0 - 1e-4]).unwrap(),
+            PointClass::Inside
+        );
+        assert_eq!(
+            b.classify_point([5.0, 10.0, 30.0]).unwrap(),
+            PointClass::OnBoundary
+        );
+        assert_eq!(
+            b.classify_point([10.0, 10.0, 30.0]).unwrap(),
+            PointClass::OnBoundary
+        );
+        assert_eq!(
+            b.classify_point([10.0, 20.0, 30.0]).unwrap(),
+            PointClass::OnBoundary
+        );
+        assert_eq!(
+            b.classify_point([5.0, 10.0, f64::NAN]).unwrap_err(),
+            Error::Argument
+        );
         let c = Brep::make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
-        let at = |r: f64| [r * std::f64::consts::FRAC_1_SQRT_2, r * std::f64::consts::FRAC_1_SQRT_2, 5.0];
-        assert_eq!(c.classify_point(at(5.0 + 1e-8)).unwrap(), PointClass::OnBoundary);
-        assert_eq!(c.classify_point(at(5.0 - 1e-8)).unwrap(), PointClass::OnBoundary);
-        assert_eq!(c.classify_point(at(5.0 + 1e-4)).unwrap(), PointClass::Outside);
-        assert_eq!(c.classify_point(at(5.0 - 1e-4)).unwrap(), PointClass::Inside);
+        let at = |r: f64| {
+            [
+                r * std::f64::consts::FRAC_1_SQRT_2,
+                r * std::f64::consts::FRAC_1_SQRT_2,
+                5.0,
+            ]
+        };
+        assert_eq!(
+            c.classify_point(at(5.0 + 1e-8)).unwrap(),
+            PointClass::OnBoundary
+        );
+        assert_eq!(
+            c.classify_point(at(5.0 - 1e-8)).unwrap(),
+            PointClass::OnBoundary
+        );
+        assert_eq!(
+            c.classify_point(at(5.0 + 1e-4)).unwrap(),
+            PointClass::Outside
+        );
+        assert_eq!(
+            c.classify_point(at(5.0 - 1e-4)).unwrap(),
+            PointClass::Inside
+        );
         // Many points through one classifier: each as it classifies alone, a bad one its own error.
-        let points = [[5.0, 10.0, 15.0], [5.0, 10.0, 30.0 + 1e-4], [5.0, 10.0, f64::NAN], [5.0, 10.0, 30.0], [10.0, 20.0, 30.0], [-1.0, 10.0, 15.0]];
+        let points = [
+            [5.0, 10.0, 15.0],
+            [5.0, 10.0, 30.0 + 1e-4],
+            [5.0, 10.0, f64::NAN],
+            [5.0, 10.0, 30.0],
+            [10.0, 20.0, 30.0],
+            [-1.0, 10.0, 15.0],
+        ];
         let each: Vec<Result<PointClass>> = points.iter().map(|&p| b.classify_point(p)).collect();
         assert_eq!(b.classify_points(&points).unwrap(), each);
         assert_eq!(b.classify_points(&[]).unwrap(), vec![]);
-        assert_eq!(b.classify_points(&[[f64::INFINITY; 3]]).unwrap(), vec![Err(Error::Argument)]);
-        let ring: Vec<[f64; 3]> = [5.0 + 1e-8, 5.0 - 1e-8, 5.0 + 1e-4, 5.0 - 1e-4].map(at).to_vec();
-        let classes: Vec<PointClass> = c.classify_points(&ring).unwrap().into_iter().map(Result::unwrap).collect();
-        assert_eq!(classes, [PointClass::OnBoundary, PointClass::OnBoundary, PointClass::Outside, PointClass::Inside]);
+        assert_eq!(
+            b.classify_points(&[[f64::INFINITY; 3]]).unwrap(),
+            vec![Err(Error::Argument)]
+        );
+        let ring: Vec<[f64; 3]> = [5.0 + 1e-8, 5.0 - 1e-8, 5.0 + 1e-4, 5.0 - 1e-4]
+            .map(at)
+            .to_vec();
+        let classes: Vec<PointClass> = c
+            .classify_points(&ring)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                PointClass::OnBoundary,
+                PointClass::OnBoundary,
+                PointClass::Outside,
+                PointClass::Inside
+            ]
+        );
     }
 
     #[test]

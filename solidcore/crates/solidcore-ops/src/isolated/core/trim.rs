@@ -11,9 +11,9 @@
 //! plane, a trimmed one its trim), given back its analytic kind, the new face and each of its
 //! sides taking the attributes of the face and side they continue.
 
-use super::Body;
 use super::blend::refused;
 use super::call::{ops_as, ops_on};
+use super::Body;
 use crate::isolated::trim::Continuation;
 use crate::isolated::{Error, Result};
 
@@ -22,7 +22,10 @@ const MAX_HOLE_POINTS: usize = 10_000;
 
 /// The index of the least of `distances` within `tol`, the first of equal ones; an entry that
 /// is `None` or not finite is passed over (`face_at` and the nearest hole, as the capi picked).
-pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, tol: f64) -> Option<usize> {
+pub(super) fn nearest_within(
+    distances: impl IntoIterator<Item = Option<f64>>,
+    tol: f64,
+) -> Option<usize> {
     let (mut best, mut d0) = (None, f64::INFINITY);
     for (i, d) in distances.into_iter().enumerate() {
         if let Some(d) = d.filter(|d| d.is_finite()) {
@@ -44,7 +47,14 @@ pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, t
 /// ([`crate::Body::face_distances_within`]), and per hole point the inner loop of that
 /// face whose nearest edge is nearest it ([`crate::Body::face_loops`],
 /// [`crate::Body::edge_closest_point`]), each within `tol`, the first of equal ones.
-pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<&[[f64; 3]]>, outer: bool, in_place: bool) -> Result<Body> {
+pub(crate) fn untrim_face(
+    body: &Body,
+    point: [f64; 3],
+    tol: f64,
+    holes: Option<&[[f64; 3]]>,
+    outer: bool,
+    in_place: bool,
+) -> Result<Body> {
     let n_holes = holes.map(<[_]>::len);
     if !point.iter().all(|x| x.is_finite())
         || !tol.is_finite()
@@ -56,7 +66,9 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
         return Err(Error::Argument);
     }
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal("smlib_untrim_face: the body was left unfinished by an earlier panic".to_owned()));
+        return Err(Error::Internal(
+            "smlib_untrim_face: the body was left unfinished by an earlier panic".to_owned(),
+        ));
     }
     const CALL: &str = "smlib_untrim_face";
     // A pick that chose nothing is the call's refusal, its body left in the dump folder as a
@@ -67,12 +79,17 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
         e
     };
     let order = body.own_order();
-    let rows = ops_as(CALL, &[("brep", body)], refused, || body.face_distances_within(&order, &[point], tol))?;
-    let face = nearest_within(rows.iter().map(|row| row.first().copied().flatten()), tol).ok_or_else(missed)?;
+    let rows = ops_as(CALL, &[("brep", body)], refused, || {
+        body.face_distances_within(&order, &[point], tol)
+    })?;
+    let face = nearest_within(rows.iter().map(|row| row.first().copied().flatten()), tol)
+        .ok_or_else(missed)?;
     // The holes taken away: all of them, or the one nearest each point, named by an edge of it.
     let mut along: Vec<usize> = Vec::new();
     if let Some(points) = holes {
-        let loops = ops_as(CALL, &[("brep", body)], refused, || body.face_loops(&order, face))?;
+        let loops = ops_as(CALL, &[("brep", body)], refused, || {
+            body.face_loops(&order, face)
+        })?;
         let inner = loops.get(1..).unwrap_or_default();
         let mut taken: Vec<usize> = Vec::new();
         for &p in points {
@@ -80,7 +97,9 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
             for edges in inner {
                 let mut d = f64::INFINITY;
                 for &e in edges {
-                    let hit = ops_as(CALL, &[("brep", body)], refused, || body.edge_closest_point(&order, e, p))?;
+                    let hit = ops_as(CALL, &[("brep", body)], refused, || {
+                        body.edge_closest_point(&order, e, p)
+                    })?;
                     if let Some(hit) = hit.filter(|h| h.distance.is_finite()) {
                         d = d.min(hit.distance);
                     }
@@ -94,8 +113,14 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
             }
         }
     }
-    let which = if holes.is_some() { crate::untrim::Holes::Along(&along) } else { crate::untrim::Holes::All };
-    ops_as(CALL, &[("brep", body)], refused, || crate::untrim::untrim_face(body, &order, face, which, outer, in_place))
+    let which = if holes.is_some() {
+        crate::untrim::Holes::Along(&along)
+    } else {
+        crate::untrim::Holes::All
+    };
+    ops_as(CALL, &[("brep", body)], refused, || {
+        crate::untrim::untrim_face(body, &order, face, which, outer, in_place)
+    })
 }
 
 /// `smlib_extend_sheet`: the sheet `sheet` continued `distance` past the side of its surface's
@@ -109,22 +134,38 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
 /// is ops' rule for its route: a surface continued past its box measures `distance` across the
 /// side to within 1e-9, while a plane whose trim grows moves a line or arc edge out exactly and a
 /// spline edge to within a tenth of the body's tolerance (the kernel's offset gate).
-pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
+pub(crate) fn extend_sheet(
+    sheet: &Body,
+    point: [f64; 3],
+    tol: f64,
+    distance: f64,
+    how: Continuation,
+) -> Result<Body> {
     const CALL: &str = "smlib_extend_sheet";
-    if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
+    if !point.iter().all(|x| x.is_finite())
+        || !tol.is_finite()
+        || !(tol > 0.0)
+        || !distance.is_finite()
+        || !(distance > 0.0)
+    {
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
     // The candidates in the order the capi met them: one face's loops in its loop order, so a
     // pick at a corner keeps the edge it always kept.
     let candidates: Vec<usize> = if order.faces.len() == 1 {
-        ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.face_loops(&order, 0))?.concat()
+        ops_as(CALL, &[("sheet", sheet)], extend_error, || {
+            sheet.face_loops(&order, 0)
+        })?
+        .concat()
     } else {
         (0..order.edges.len()).collect()
     };
     let mut distances = Vec::with_capacity(candidates.len());
     for &e in &candidates {
-        let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, point))?;
+        let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || {
+            sheet.edge_closest_point(&order, e, point)
+        })?;
         distances.push(at.map(|c| c.distance));
     }
     let picked = nearest_within(distances, tol).ok_or(Error::NoMatch { point: 0 })?;
@@ -134,7 +175,9 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
         Continuation::Tangent => crate::extend::Continuation::Tangent,
         Continuation::Curvature => crate::extend::Continuation::Curvature,
     };
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || crate::extend::extend_sheet(sheet, &order, edge, distance, how))
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || {
+        crate::extend::extend_sheet(sheet, &order, edge, distance, how)
+    })
 }
 
 /// solidcore-ops' refusal of an Extend as the capi words it: a sheet it cannot extend is
@@ -154,9 +197,15 @@ fn extend_error(call: &'static str, e: crate::Error, detail: Option<String>) -> 
 /// `SmFace::CalculateAnInternalPoint`, [`Body::face_internal_points`]).
 pub(crate) fn face_points(body: &Body) -> Result<Vec<[f64; 3]>> {
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal("smlib_brep_face_points: the body was left unfinished by an earlier panic".to_owned()));
+        return Err(Error::Internal(
+            "smlib_brep_face_points: the body was left unfinished by an earlier panic".to_owned(),
+        ));
     }
     let order = body.own_order();
     // A query on a body itself is not stopped by a cancelled token (as before with `with_body`).
-    crate::isolated::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.face_internal_points(&order)))
+    crate::isolated::stop::unstoppable(|| {
+        ops_on("smlib_brep_face_points", &[("brep", body)], || {
+            body.face_internal_points(&order)
+        })
+    })
 }

@@ -5,13 +5,13 @@
 //! the kernel's space and is not weighted. Every function is the kernel's routine on plain
 //! numbers, so a caller shares its one implementation.
 
-use solidcore::Vec3;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::crv_deviation::certified_distance;
 use solidcore::nurbs::iges::clamp_curve;
-use solidcore::nurbs::knots::{KnotVector, MAX_DEGREE as KERNEL_MAX_DEGREE, Side};
-use solidcore::nurbs::math::{CPoint, LU_TOL, MatrixType, NOW, RealMatrix};
+use solidcore::nurbs::knots::{KnotVector, Side, MAX_DEGREE as KERNEL_MAX_DEGREE};
+use solidcore::nurbs::math::{CPoint, MatrixType, RealMatrix, LU_TOL, NOW};
 use solidcore::nurbs::nurbs_crv::crv_derivs_into;
+use solidcore::Vec3;
 
 use crate::error::status;
 use crate::Result;
@@ -26,7 +26,11 @@ pub struct Spline {
 }
 
 fn side(from_left: bool) -> Side {
-    if from_left { Side::Left } else { Side::Right }
+    if from_left {
+        Side::Left
+    } else {
+        Side::Right
+    }
 }
 
 fn planar(p: &CPoint) -> [f64; 2] {
@@ -39,8 +43,13 @@ fn planar(p: &CPoint) -> [f64; 2] {
 /// # Errors
 /// The kernel's refusal of the degree, knots or points.
 pub fn spline(degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<Spline> {
-    let pw = control.iter().map(|&[x, y]| CPoint::new(x, y, 0.0, NOW)).collect();
-    NurbCurve::new(pw, degree, knots.to_vec()).map(|curve| Spline { curve }).map_err(status)
+    let pw = control
+        .iter()
+        .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+        .collect();
+    NurbCurve::new(pw, degree, knots.to_vec())
+        .map(|curve| Spline { curve })
+        .map_err(status)
 }
 
 /// The spline's degree.
@@ -67,14 +76,23 @@ pub fn control(spline: &Spline) -> Vec<[f64; 2]> {
 /// # Errors
 /// The kernel's refusal: `u` outside the knot range.
 pub fn point(spline: &Spline, u: f64, from_left: bool) -> Result<[f64; 2]> {
-    spline.curve.eval(u, side(from_left)).map(|p| [p.x, p.y]).map_err(status)
+    spline
+        .curve
+        .eval(u, side(from_left))
+        .map(|p| [p.x, p.y])
+        .map_err(status)
 }
 
 /// The derivatives of the spline at `u`, orders 0 (the point) to `order`.
 ///
 /// # Errors
 /// The kernel's refusal: `u` outside the knot range, or an order past its largest.
-pub fn derivatives(spline: &Spline, u: f64, order: usize, from_left: bool) -> Result<Vec<[f64; 2]>> {
+pub fn derivatives(
+    spline: &Spline,
+    u: f64,
+    order: usize,
+    from_left: bool,
+) -> Result<Vec<[f64; 2]>> {
     let mut out = vec![Vec3::ZERO; order.saturating_add(1)];
     crv_derivs_into(&spline.curve, u, side(from_left), &mut out).map_err(status)?;
     Ok(out.iter().map(|d| [d.x, d.y]).collect())
@@ -85,17 +103,26 @@ pub fn derivatives(spline: &Spline, u: f64, order: usize, from_left: bool) -> Re
 /// or are too few for the degree.
 #[must_use]
 pub fn knot_span(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<usize> {
-    KnotVector::from_slice(knots).and_then(|k| k.find_span(degree, u, side(from_left))).ok()
+    KnotVector::from_slice(knots)
+        .and_then(|k| k.find_span(degree, u, side(from_left)))
+        .ok()
 }
 
 /// The knot span of `u` and the `degree + 1` basis functions that are not zero on it; `None`
 /// where the kernel refuses (knots too few for the degree, two knots of the span too close to
 /// divide by).
 #[must_use]
-pub fn basis_functions(degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<(usize, Vec<f64>)> {
+pub fn basis_functions(
+    degree: usize,
+    knots: &[f64],
+    u: f64,
+    from_left: bool,
+) -> Option<(usize, Vec<f64>)> {
     let vector = KnotVector::from_slice(knots).ok()?;
     let mut values = vec![0.0; degree.checked_add(1)?];
-    let span = vector.basis_eval_into(degree, u, side(from_left), &mut values).ok()?;
+    let span = vector
+        .basis_eval_into(degree, u, side(from_left), &mut values)
+        .ok()?;
     Some((span, values))
 }
 
@@ -141,7 +168,12 @@ pub fn split(spline: &Spline, u: f64) -> Result<(Spline, Spline)> {
 /// refuses or gives no reduced curve.
 #[must_use]
 pub fn degree_reduced(spline: &Spline) -> Option<Spline> {
-    spline.curve.reduce_degree_once(f64::MAX).ok()?.curve.map(|curve| Spline { curve })
+    spline
+        .curve
+        .reduce_degree_once(f64::MAX)
+        .ok()?
+        .curve
+        .map(|curve| Spline { curve })
 }
 
 /// The solution `x` of `A x = right` for a banded `size` by `size` matrix of half-width `band`
@@ -153,9 +185,18 @@ pub fn degree_reduced(spline: &Spline) -> Option<Spline> {
 /// do not agree, the diagonal has no positive number, or the matrix is not positive definite to
 /// within that share.
 #[must_use]
-pub fn solve_banded(size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>> {
+pub fn solve_banded(
+    size: usize,
+    band: usize,
+    rows: &[f64],
+    right: &[f64],
+    least_pivot: f64,
+) -> Option<Vec<f64>> {
     let width = band.checked_mul(2)?.checked_add(1)?;
-    if size.checked_mul(width) != Some(rows.len()) || right.len() != size || rows.iter().chain(right).any(|v| !v.is_finite()) {
+    if size.checked_mul(width) != Some(rows.len())
+        || right.len() != size
+        || rows.iter().chain(right).any(|v| !v.is_finite())
+    {
         return None;
     }
     let last = size.checked_sub(1)?;
@@ -168,7 +209,9 @@ pub fn solve_banded(size: usize, band: usize, rows: &[f64], right: &[f64], least
     let mut lu = RealMatrix::new(last, last, MatrixType::Banded, width).ok()?;
     for i in 0..size {
         for c in 0..width {
-            let Some(j) = (i + c).checked_sub(band) else { continue };
+            let Some(j) = (i + c).checked_sub(band) else {
+                continue;
+            };
             if j > last {
                 continue;
             }
@@ -207,7 +250,10 @@ mod tests {
         assert_eq!(d[0], [2.0, 1.5]);
         assert_eq!(d[1], [4.5, 0.0]);
         assert_eq!(point(&cubic(), 0.5, true).unwrap(), [2.0, 1.5]);
-        assert_eq!((degree(&cubic()), knots(&cubic()), control(&cubic())), (3, &CUBIC_KNOTS[..], CUBIC.to_vec()));
+        assert_eq!(
+            (degree(&cubic()), knots(&cubic()), control(&cubic())),
+            (3, &CUBIC_KNOTS[..], CUBIC.to_vec())
+        );
     }
 
     /// The span of a knot read from the left starts there; from the right it is the one before.
@@ -241,15 +287,24 @@ mod tests {
         let c = spline(2, &knots, &[[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]]).unwrap();
         let pieces = bezier_pieces(&c).unwrap();
         assert_eq!(pieces.len(), 2);
-        assert_eq!(control(&pieces[0]), vec![[0.0, 0.0], [1.0, 2.0], [2.0, 2.0]]);
-        assert_eq!(control(&pieces[1]), vec![[2.0, 2.0], [3.0, 2.0], [4.0, 0.0]]);
+        assert_eq!(
+            control(&pieces[0]),
+            vec![[0.0, 0.0], [1.0, 2.0], [2.0, 2.0]]
+        );
+        assert_eq!(
+            control(&pieces[1]),
+            vec![[2.0, 2.0], [3.0, 2.0], [4.0, 0.0]]
+        );
     }
 
     /// Splitting a cubic at its middle and clamping it to a part keep the curve's points.
     #[test]
     fn a_split_and_a_clamp_keep_the_curve() {
         let (a, b) = split(&cubic(), 0.5).unwrap();
-        assert_eq!(point(&a, 0.25, true).unwrap(), point(&cubic(), 0.25, true).unwrap());
+        assert_eq!(
+            point(&a, 0.25, true).unwrap(),
+            point(&cubic(), 0.25, true).unwrap()
+        );
         assert_eq!(control(&b).first(), control(&a).last());
         let open = spline(3, &[-1.0, -0.5, 0.0, 0.0, 1.0, 1.0, 1.5, 2.0], &CUBIC).unwrap();
         let c = clamped(&open, [0.0, 1.0]).unwrap();
@@ -263,13 +318,43 @@ mod tests {
     /// A degree-elevated parabola reduces back to the parabola, and a line has no lower degree to reach.
     #[test]
     fn the_degree_of_an_elevated_parabola_reduces() {
-        let parabola = spline(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[[0.0, 0.0], [1.0, 2.0], [2.0, 0.0]]).unwrap();
-        let elevated = spline(3, &CUBIC_KNOTS, &[[0.0, 0.0], [2.0 / 3.0, 4.0 / 3.0], [4.0 / 3.0, 4.0 / 3.0], [2.0, 0.0]]).unwrap();
+        let parabola = spline(
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[[0.0, 0.0], [1.0, 2.0], [2.0, 0.0]],
+        )
+        .unwrap();
+        let elevated = spline(
+            3,
+            &CUBIC_KNOTS,
+            &[
+                [0.0, 0.0],
+                [2.0 / 3.0, 4.0 / 3.0],
+                [4.0 / 3.0, 4.0 / 3.0],
+                [2.0, 0.0],
+            ],
+        )
+        .unwrap();
         let back = degree_reduced(&elevated).unwrap();
         assert_eq!(degree(&back), 2);
         assert!(distance_bound(&parabola, &back).unwrap() < 1e-9);
-        assert!(degree_reduced(&spline(1, &[0.0, 0.0, 1.0, 1.0], &[[0.0, 0.0], [1.0, 1.0]]).unwrap()).is_none());
-        assert!(distance_bound(&parabola, &spline(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[[0.0, 1.0], [1.0, 3.0], [2.0, 1.0]]).unwrap()).unwrap() >= 1.0);
+        assert!(degree_reduced(
+            &spline(1, &[0.0, 0.0, 1.0, 1.0], &[[0.0, 0.0], [1.0, 1.0]]).unwrap()
+        )
+        .is_none());
+        assert!(
+            distance_bound(
+                &parabola,
+                &spline(
+                    2,
+                    &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    &[[0.0, 1.0], [1.0, 3.0], [2.0, 1.0]]
+                )
+                .unwrap()
+            )
+            .unwrap()
+                >= 1.0
+        );
     }
 
     /// A tridiagonal system with a known solution is solved; one that is not positive definite is not.
@@ -283,6 +368,9 @@ mod tests {
         }
         let flat = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0];
         assert_eq!(solve_banded(2, 1, &flat, &[1.0, 1.0], 1e-14), None);
-        assert_eq!(solve_banded(3, 1, &rows[..8], &[1.0, 0.0, 1.0], 1e-14), None);
+        assert_eq!(
+            solve_banded(3, 1, &rows[..8], &[1.0, 0.0, 1.0], 1e-14),
+            None
+        );
     }
 }

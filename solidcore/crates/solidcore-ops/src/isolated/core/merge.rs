@@ -9,13 +9,13 @@
 //! `SmBrep::RemoveTopologicalEdgesAndVertices` keeping the edges picked by point or named by
 //! index.
 
-use crate::Contract;
 use crate::pick::Miss;
 use crate::stitch::{KeptEdges, MergeOptions};
+use crate::Contract;
 
-use super::Body;
 use super::blend::{points_ok, tolerance_ok};
 use super::call::ops_as;
+use super::Body;
 use crate::isolated::{Error, Result};
 
 /// `smlib_stitch`: the faces of a copy of `body` sewn along the vertices and edges that coincide
@@ -32,20 +32,34 @@ pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, boo
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> crate::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(
+    body: &Body,
+    tolerance: f64,
+    sew: fn(Body, f64) -> crate::Result<(Body, bool)>,
+) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal("SmBrep::StitchFaces: the body was left unfinished by an earlier panic".into()));
+        return Err(Error::Internal(
+            "SmBrep::StitchFaces: the body was left unfinished by an earlier panic".into(),
+        ));
     }
-    ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || sew(body.copy()?, tolerance))
+    ops_as(
+        "SmBrep::StitchFaces",
+        &[("brep", body)],
+        super::blend::refused,
+        || sew(body.copy()?, tolerance),
+    )
 }
 
 /// The capi's merge contract, as solidcore-ops runs it ([`crate::stitch::merge_faces_with`]):
 /// a solid in gives a closed manifold solid by the topology test, the result's tolerances first
 /// grown to cover marginal gaps (SolidCraft issue #10: fuzzer seeds 178 and others).
-const CAPI_MERGE: MergeOptions = MergeOptions { contract: Contract::Closed, grow_tolerances: true };
+const CAPI_MERGE: MergeOptions = MergeOptions {
+    contract: Contract::Closed,
+    grow_tolerances: true,
+};
 
 /// Shared body of [`merge_faces`] and [`merge_faces_keeping_edges`]: solidcore-ops' merge
 /// (`SmBrep::RemoveTopologicalEdgesAndVertices`) on a copy of `body`, keeping the edges `keep`
@@ -55,9 +69,13 @@ const CAPI_MERGE: MergeOptions = MergeOptions { contract: Contract::Closed, grow
 fn merge_faces_with(body: &Body, keep: KeptEdges<'_>) -> Result<Body> {
     const CALL: &str = "SmBrep::RemoveTopologicalEdgesAndVertices";
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal(format!("{CALL}: the body was left unfinished by an earlier panic")));
+        return Err(Error::Internal(format!(
+            "{CALL}: the body was left unfinished by an earlier panic"
+        )));
     }
-    let merged = ops_as(CALL, &[("brep", body)], super::blend::refused, || crate::stitch::merge_faces_with(body.copy()?, keep, CAPI_MERGE))?;
+    let merged = ops_as(CALL, &[("brep", body)], super::blend::refused, || {
+        crate::stitch::merge_faces_with(body.copy()?, keep, CAPI_MERGE)
+    })?;
     merged.map_err(|m| {
         let e = match m {
             Miss::None(point) => Error::NoMatch { point },
@@ -75,7 +93,13 @@ pub(crate) fn merge_faces(body: &Body, keep: &[[f64; 3]], tolerance: f64) -> Res
     if !points_ok(keep, true) || !tolerance_ok(tolerance) {
         return Err(Error::Argument);
     }
-    merge_faces_with(body, KeptEdges::Nearest { points: keep, tolerance })
+    merge_faces_with(
+        body,
+        KeptEdges::Nearest {
+            points: keep,
+            tolerance,
+        },
+    )
 }
 
 /// `SmBrep::RemoveTopologicalEdgesAndVertices` on a copy of `body`, keeping the edges at

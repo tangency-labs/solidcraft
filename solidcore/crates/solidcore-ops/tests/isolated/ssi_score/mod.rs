@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use geom::{Truth, V3, np_max, py_max, v3, v3_list};
-use polyset::{PolySet, diameter, signature, stride};
+use geom::{np_max, py_max, v3, v3_list, Truth, V3};
+use polyset::{diameter, signature, stride, PolySet};
 
 /// SMLib's `SM_SUCCESS`: the only status score.py treats as success.
 pub const SM_SUCCESS: i64 = 1000;
@@ -32,7 +32,14 @@ pub fn cases_dir() -> PathBuf {
 pub fn case_ids() -> Vec<String> {
     let mut ids: Vec<String> = std::fs::read_dir(cases_dir())
         .map(|rd| {
-            rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json.gz")).map(str::to_string)).collect()
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|n| n.strip_suffix(".json.gz"))
+                        .map(str::to_string)
+                })
+                .collect()
         })
         .unwrap_or_default();
     ids.sort();
@@ -45,7 +52,9 @@ pub fn load_case_json(id: &str) -> Result<Value, String> {
     let path = cases_dir().join(format!("{id}.json.gz"));
     let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut s = String::new();
-    flate2::read::GzDecoder::new(f).read_to_string(&mut s).map_err(|e| format!("{}: {e}", path.display()))?;
+    flate2::read::GzDecoder::new(f)
+        .read_to_string(&mut s)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -89,9 +98,20 @@ fn polylines(v: Option<&Value>, key: &str) -> Result<Vec<Vec<V3>>, String> {
 
 impl Case {
     pub fn from_json(c: &Value) -> Result<Case, String> {
-        let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        let truth = c.get("truth").and_then(Value::as_array).ok_or("truth: not a list")?;
-        let truth: Vec<Truth> = truth.iter().map(Truth::from_json).collect::<Result<_, _>>()?;
+        let s = |k: &str| {
+            c.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let truth = c
+            .get("truth")
+            .and_then(Value::as_array)
+            .ok_or("truth: not a list")?;
+        let truth: Vec<Truth> = truth
+            .iter()
+            .map(Truth::from_json)
+            .collect::<Result<_, _>>()?;
         if truth.len() != 2 {
             return Err("need two truths".into());
         }
@@ -106,7 +126,11 @@ impl Case {
         Ok(Case {
             id: s("id"),
             class: s("class"),
-            surfaces: c.get("surfaces").and_then(Value::as_array).cloned().unwrap_or_default(),
+            surfaces: c
+                .get("surfaces")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
             truth,
             expected,
             cov_tol: opt("cov_tol").unwrap_or(1e-3),
@@ -149,7 +173,13 @@ pub struct EngineResult {
 }
 
 fn uv_list(v: Option<&Value>) -> Vec<[f64; 2]> {
-    v.and_then(Value::as_array).map(|a| a.iter().map(|p| [geom::num(&p[0]), geom::num(&p[1])]).collect()).unwrap_or_default()
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|p| [geom::num(&p[0]), geom::num(&p[1])])
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl EngineResult {
@@ -160,7 +190,11 @@ impl EngineResult {
                 .iter()
                 .map(|c| {
                     Ok(EngineCurve {
-                        curve_type: c.get("type").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        curve_type: c
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                         xyz: v3_list(c.get("xyz"))?,
                         uv1: uv_list(c.get("uv1")),
                         uv2: uv_list(c.get("uv2")),
@@ -172,8 +206,15 @@ impl EngineResult {
             _ => return Err("curves: not a list".into()),
         };
         Ok(EngineResult {
-            status: o.get("status").and_then(Value::as_i64).ok_or("status: not an integer")?,
-            status_name: o.get("status_name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+            status: o
+                .get("status")
+                .and_then(Value::as_i64)
+                .ok_or("status: not an integer")?,
+            status_name: o
+                .get("status_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             time_ms: o.get("time_ms").map(geom::num).unwrap_or(f64::NAN),
             curves,
             points: v3_list(o.get("points"))?,
@@ -239,12 +280,18 @@ pub struct Tolerances {
 impl Tolerances {
     /// A run at approximation tolerance `tol` (score.py: `acc_tol = 10 * tol`, no floor).
     pub fn at(tol: f64) -> Tolerances {
-        Tolerances { acc_tol: Some(10.0 * tol), cov_floor: 0.0 }
+        Tolerances {
+            acc_tol: Some(10.0 * tol),
+            cov_floor: 0.0,
+        }
     }
 
     /// A run at the engine's default tolerance.
     pub fn default_tol() -> Tolerances {
-        Tolerances { acc_tol: None, cov_floor: 5e-3 }
+        Tolerances {
+            acc_tol: None,
+            cov_floor: 5e-3,
+        }
     }
 }
 
@@ -283,7 +330,9 @@ pub fn fmt_e(x: f64, prec: usize) -> String {
         return if x > 0.0 { "inf".into() } else { "-inf".into() };
     }
     let s = format!("{x:.prec$e}");
-    let Some((m, e)) = s.split_once('e') else { return s };
+    let Some((m, e)) = s.split_once('e') else {
+        return s;
+    };
     let (sign, digits) = match e.strip_prefix('-') {
         Some(d) => ('-', d),
         None => ('+', e),
@@ -298,11 +347,20 @@ fn fmt_f0(x: f64) -> String {
 
 /// Python's `str(list_of_str)`.
 fn py_list(v: &[String]) -> String {
-    format!("[{}]", v.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", "))
+    format!(
+        "[{}]",
+        v.iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn finite(p: &[V3]) -> Vec<V3> {
-    p.iter().copied().filter(|q| q.iter().all(|c| c.is_finite())).collect()
+    p.iter()
+        .copied()
+        .filter(|q| q.iter().all(|c| c.is_finite()))
+        .collect()
 }
 
 /// Scores one engine outcome against a case (score.py's `score_case`).
@@ -347,7 +405,10 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
         }
         Outcome::Ran(out) => out,
     };
-    let status_name = out.status_name.clone().unwrap_or_else(|| out.status.to_string());
+    let status_name = out
+        .status_name
+        .clone()
+        .unwrap_or_else(|| out.status.to_string());
     r.status = Some(out.status);
     r.status_name = Some(status_name.clone());
     r.time_ms = Some(out.time_ms);
@@ -363,7 +424,9 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
         }
         if c.curve_type == "TOUCHING" || diameter(&p) <= cov_tol {
             let n = p.len() as f64;
-            let s = p.iter().fold([0.0; 3], |a, q| [a[0] + q[0], a[1] + q[1], a[2] + q[2]]);
+            let s = p
+                .iter()
+                .fold([0.0; 3], |a, q| [a[0] + q[0], a[1] + q[1], a[2] + q[2]]);
             out_points.push([s[0] / n, s[1] / n, s[2] / n]);
         } else {
             out_curves.push(p);
@@ -402,14 +465,21 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
     r.max_dist_3d = acc3d;
     r.max_dist_uv = accuv;
 
-    let truth_polys: Vec<&[V3]> = exp.branches.iter().map(Vec::as_slice).chain(exp.coincident_regions.iter().map(Vec::as_slice)).collect();
+    let truth_polys: Vec<&[V3]> = exp
+        .branches
+        .iter()
+        .map(Vec::as_slice)
+        .chain(exp.coincident_regions.iter().map(Vec::as_slice))
+        .collect();
     let truth_pts = &exp.isolated_points;
     let expected_any = !truth_polys.is_empty() || !truth_pts.is_empty();
 
     let ok_status = out.status == SM_SUCCESS;
     if !ok_status {
         if !expected_any && out.curves.is_empty() && out_points.is_empty() {
-            r.flags.push(format!("status {status_name} with empty output (expected empty)"));
+            r.flags.push(format!(
+                "status {status_name} with empty output (expected empty)"
+            ));
         } else {
             r.flags.push(format!("ERROR status {status_name}"));
         }
@@ -423,17 +493,31 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
         let d = outset.query(&stride(p, p.len() / 1000));
         let frac = d.iter().filter(|&&x| x <= cov_eff).count() as f64 / d.len() as f64;
         let dmax = np_max(&d);
-        r.coverage.push(Coverage::Polyline { max: dmax, covered_frac: frac });
+        r.coverage.push(Coverage::Polyline {
+            max: dmax,
+            covered_frac: frac,
+        });
         if dmax > cov_eff {
-            let kind = if k >= exp.branches.len() { "region boundary".to_string() } else { format!("branch {k}") };
-            missed.push(format!("{kind} covered {}% (max gap {})", fmt_f0(100.0 * frac), fmt_e(dmax, 2)));
+            let kind = if k >= exp.branches.len() {
+                "region boundary".to_string()
+            } else {
+                format!("branch {k}")
+            };
+            missed.push(format!(
+                "{kind} covered {}% (max gap {})",
+                fmt_f0(100.0 * frac),
+                fmt_e(dmax, 2)
+            ));
         }
     }
     for (k, &p) in truth_pts.iter().enumerate() {
         let d = outset.query1(p);
         r.coverage.push(Coverage::Point { point: k, dist: d });
         if d > cov_eff {
-            missed.push(format!("isolated point {k} not found (nearest output {})", fmt_e(d, 2)));
+            missed.push(format!(
+                "isolated point {k} not found (nearest output {})",
+                fmt_e(d, 2)
+            ));
         }
     }
     let mut h = 0.0;
@@ -456,14 +540,21 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
         h_out = py_max(h_out, dmax);
         if dmax > cov_eff {
             let off = d.iter().filter(|&&x| x > cov_eff).count() as f64 / d.len() as f64;
-            spurious.push(format!("output curve {k} off the true intersection by up to {} ({}% of it)", fmt_e(dmax, 2), fmt_f0(100.0 * off)));
+            spurious.push(format!(
+                "output curve {k} off the true intersection by up to {} ({}% of it)",
+                fmt_e(dmax, 2),
+                fmt_f0(100.0 * off)
+            ));
         }
     }
     for (k, &p) in out_points.iter().enumerate() {
         let d = tset.query1(p);
         h_out = py_max(h_out, d);
         if d > cov_eff {
-            spurious.push(format!("output point {k} off the true intersection by {}", fmt_e(d, 2)));
+            spurious.push(format!(
+                "output point {k} off the true intersection by {}",
+                fmt_e(d, 2)
+            ));
         }
     }
     r.hausdorff_out_to_truth = h_out;
@@ -487,31 +578,53 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
             let fj = dj.iter().filter(|&&x| x <= join_tol).count() as f64 / dj.len() as f64;
             let frac = py_max(fi, fj);
             if frac > 0.2 {
-                topo.push(format!("output curves {i} and {j} overlap ({}% of one lies on the other)", fmt_f0(100.0 * frac)));
+                topo.push(format!(
+                    "output curves {i} and {j} overlap ({}% of one lies on the other)",
+                    fmt_f0(100.0 * frac)
+                ));
             }
         }
     }
     if sig_exp != sig_out {
-        topo.push(format!("topology {}, expected {}", py_list(&sig_out), py_list(&sig_exp)));
+        topo.push(format!(
+            "topology {}, expected {}",
+            py_list(&sig_out),
+            py_list(&sig_exp)
+        ));
     }
     for (k, &s) in exp.singular_points.iter().enumerate() {
-        let ends = out_curves.iter().filter_map(|c| c.first()).chain(out_curves.iter().filter_map(|c| c.last())).chain(out_points.iter());
+        let ends = out_curves
+            .iter()
+            .filter_map(|c| c.first())
+            .chain(out_curves.iter().filter_map(|c| c.last()))
+            .chain(out_points.iter());
         let mut d = f64::INFINITY;
         for (n, &e) in ends.enumerate() {
             let x = geom::norm(geom::sub(e, s));
             d = if n == 0 { x } else { geom::py_min(d, x) };
         }
         if d > cov_eff {
-            topo.push(format!("singular point {k} not identified (no curve end/point within {}; nearest {})", fmt_e(cov_eff, 1), fmt_e(d, 2)));
+            topo.push(format!(
+                "singular point {k} not identified (no curve end/point within {}; nearest {})",
+                fmt_e(cov_eff, 1),
+                fmt_e(d, 2)
+            ));
         }
     }
     let mut inacc = Vec::new();
     if let Some(acc) = tol.acc_tol {
         if acc3d > acc {
-            inacc.push(format!("3D output up to {} from a surface (acc_tol {})", fmt_e(acc3d, 2), fmt_e(acc, 0)));
+            inacc.push(format!(
+                "3D output up to {} from a surface (acc_tol {})",
+                fmt_e(acc3d, 2),
+                fmt_e(acc, 0)
+            ));
         }
         if accuv > acc {
-            inacc.push(format!("surface at output UV up to {} from the other surface", fmt_e(accuv, 2)));
+            inacc.push(format!(
+                "surface at output UV up to {} from the other surface",
+                fmt_e(accuv, 2)
+            ));
         }
     }
 
@@ -537,7 +650,14 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
     if tol.cov_floor != 0.0 {
         if let Some(fs) = case.feature_size {
             if fs < tol.cov_floor {
-                r.flags.insert(0, format!("feature size {} below the {} judging floor of default-tolerance runs", fmt_e(fs, 1), fmt_e(tol.cov_floor, 0)));
+                r.flags.insert(
+                    0,
+                    format!(
+                        "feature size {} below the {} judging floor of default-tolerance runs",
+                        fmt_e(fs, 1),
+                        fmt_e(tol.cov_floor, 0)
+                    ),
+                );
                 r.verdict = Verdict::NotApplicable;
             }
         }
@@ -550,14 +670,25 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
 pub fn status_names(sm_messages_h: &str) -> std::collections::HashMap<i64, String> {
     let mut names = std::collections::HashMap::new();
     for line in sm_messages_h.lines() {
-        let Some(rest) = line.strip_prefix("#define") else { continue };
+        let Some(rest) = line.strip_prefix("#define") else {
+            continue;
+        };
         if !rest.starts_with(char::is_whitespace) {
             continue;
         }
         let mut it = rest.split_whitespace();
-        let (Some(name), Some(val)) = (it.next(), it.next()) else { continue };
-        let Some(digits) = val.strip_suffix('L') else { continue };
-        if !name.starts_with("SM_") || !name[3..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.len() == 3 {
+        let (Some(name), Some(val)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let Some(digits) = val.strip_suffix('L') else {
+            continue;
+        };
+        if !name.starts_with("SM_")
+            || !name[3..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || name.len() == 3
+        {
             continue;
         }
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {

@@ -80,7 +80,10 @@ pub fn flat_dir(map: &FlatMap, p: Vec2, v: Vec2) -> Option<Vec2> {
 ///
 /// [`FlatRefusal`]: a cone's region that reaches its apex, or a line the kernel does not follow
 /// within its budget of pieces.
-pub fn flat_region(map: &FlatMap, region: &Region2) -> Result<(Region2, Vec<Vec<usize>>), FlatRefusal> {
+pub fn flat_region(
+    map: &FlatMap,
+    region: &Region2,
+) -> Result<(Region2, Vec<Vec<usize>>), FlatRefusal> {
     kernel_map(map)
         .region(&convert::region2(region))
         .map(|(flat, from)| (convert::record_region2(&flat), from))

@@ -18,18 +18,25 @@
 mod ssi_score;
 
 use serde_json::Value;
-use ssi_score::geom::{Nurbs, V3, linspace, np_max};
-use ssi_score::{Case, Coverage, EngineCurve, EngineResult, Outcome, Score, Tolerances, Verdict, case_ids, fmt_e, load_case, score_case};
+use ssi_score::geom::{linspace, np_max, Nurbs, V3};
+use ssi_score::{
+    case_ids, fmt_e, load_case, score_case, Case, Coverage, EngineCurve, EngineResult, Outcome,
+    Score, Tolerances, Verdict,
+};
 
 fn all_cases() -> Vec<Case> {
     let ids = case_ids();
     assert_eq!(ids.len(), 119, "corpus case count");
-    ids.iter().map(|id| load_case(id).unwrap_or_else(|e| panic!("{id}: {e}"))).collect()
+    ids.iter()
+        .map(|id| load_case(id).unwrap_or_else(|e| panic!("{id}: {e}")))
+        .collect()
 }
 
 /// `f` over `items` on a few threads, results in order.
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let n = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..n)
@@ -45,7 +52,10 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
                 })
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
     });
     out.sort_by_key(|(i, _)| *i);
     out.into_iter().map(|(_, r)| r).collect()
@@ -53,12 +63,22 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 
 /// The expected intersection itself, as an engine answer.
 fn truth_as_output(case: &Case) -> EngineResult {
-    let curve = |p: &Vec<V3>| EngineCurve { curve_type: "CROSSING".into(), xyz: p.clone(), ..EngineCurve::default() };
+    let curve = |p: &Vec<V3>| EngineCurve {
+        curve_type: "CROSSING".into(),
+        xyz: p.clone(),
+        ..EngineCurve::default()
+    };
     EngineResult {
         status: ssi_score::SM_SUCCESS,
         status_name: None,
         time_ms: 0.0,
-        curves: case.expected.branches.iter().chain(&case.expected.coincident_regions).map(curve).collect(),
+        curves: case
+            .expected
+            .branches
+            .iter()
+            .chain(&case.expected.coincident_regions)
+            .map(curve)
+            .collect(),
         points: case.expected.isolated_points.clone(),
     }
 }
@@ -69,8 +89,16 @@ fn every_case_parses_and_cites_its_source() {
     let y23: Vec<&Case> = cases.iter().filter(|c| c.id.starts_with("y23_")).collect();
     assert_eq!(y23.len(), 25);
     for c in &y23 {
-        let src = c.json.get("source").and_then(Value::as_str).unwrap_or_default();
-        assert!(src.contains("Yang, Jia & Yan 2023"), "{}: source {src:?}", c.id);
+        let src = c
+            .json
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            src.contains("Yang, Jia & Yan 2023"),
+            "{}: source {src:?}",
+            c.id
+        );
     }
     for c in &cases {
         assert_eq!(c.surfaces.len(), 2, "{}", c.id);
@@ -110,11 +138,19 @@ fn the_truth_itself_passes() {
     let mut fails = Vec::new();
     let mut unsplit = 0;
     let cases = all_cases();
-    let scores = par_map(&cases, |case| score_case(case, &Outcome::Ran(truth_as_output(case)), Tolerances::at(1e-6)));
+    let scores = par_map(&cases, |case| {
+        score_case(
+            case,
+            &Outcome::Ran(truth_as_output(case)),
+            Tolerances::at(1e-6),
+        )
+    });
     for (case, s) in cases.iter().zip(scores) {
         let only_unsplit = !case.expected.singular_points.is_empty()
             && !s.flags.is_empty()
-            && s.flags.iter().all(|f| f.starts_with("singular point ") && f.contains(" not identified "));
+            && s.flags
+                .iter()
+                .all(|f| f.starts_with("singular point ") && f.contains(" not identified "));
         if s.verdict == Verdict::WrongTopology && only_unsplit {
             unsplit += 1;
         } else if s.verdict != Verdict::Pass {
@@ -122,7 +158,10 @@ fn the_truth_itself_passes() {
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
-    assert_eq!(unsplit, 10, "cases whose expected branches run through a singular point");
+    assert_eq!(
+        unsplit, 10,
+        "cases whose expected branches run through a singular point"
+    );
 }
 
 #[test]
@@ -141,28 +180,47 @@ fn verdicts_follow_severity() {
     assert_eq!(s.verdict, Verdict::Error);
     assert_eq!(s.flags[0], "ERROR status 1001");
 
-    let empty = EngineResult { curves: Vec::new(), ..truth.clone() };
+    let empty = EngineResult {
+        curves: Vec::new(),
+        ..truth.clone()
+    };
     let s = score_case(&case, &Outcome::Ran(empty), tol);
     assert_eq!(s.verdict, Verdict::Incomplete);
-    assert!(s.flags[0].starts_with("branch 0 covered 0% (max gap inf"), "{:?}", s.flags);
+    assert!(
+        s.flags[0].starts_with("branch 0 covered 0% (max gap inf"),
+        "{:?}",
+        s.flags
+    );
 
     // half of the ellipse: covered in part, two free ends
     let mut half = truth.clone();
     let n = half.curves[0].xyz.len();
     half.curves[0].xyz.truncate(n / 2);
-    assert_eq!(score_case(&case, &Outcome::Ran(half), tol).verdict, Verdict::Incomplete);
+    assert_eq!(
+        score_case(&case, &Outcome::Ran(half), tol).verdict,
+        Verdict::Incomplete
+    );
 
     // the ellipse twice: duplicated output
     let mut twice = truth.clone();
     twice.curves.push(twice.curves[0].clone());
     let s = score_case(&case, &Outcome::Ran(twice), tol);
     assert_eq!(s.verdict, Verdict::WrongTopology);
-    assert!(s.flags.iter().any(|f| f == "output curves 0 and 1 overlap (100% of one lies on the other)"), "{:?}", s.flags);
+    assert!(
+        s.flags
+            .iter()
+            .any(|f| f == "output curves 0 and 1 overlap (100% of one lies on the other)"),
+        "{:?}",
+        s.flags
+    );
 
     // a stray point far away
     let mut stray = truth.clone();
     stray.points.push([50.0, 50.0, 50.0]);
-    assert_eq!(score_case(&case, &Outcome::Ran(stray), tol).verdict, Verdict::WrongTopology);
+    assert_eq!(
+        score_case(&case, &Outcome::Ran(stray), tol).verdict,
+        Verdict::WrongTopology
+    );
 
     // the ellipse lifted by 1e-4: still covered (cov_tol 1e-3) but past acc_tol = 1e-5
     let mut lifted = truth.clone();
@@ -171,7 +229,11 @@ fn verdicts_follow_severity() {
     }
     let s = score_case(&case, &Outcome::Ran(lifted), tol);
     assert_eq!(s.verdict, Verdict::Inaccurate, "{:?}", s.flags);
-    assert!(s.max_dist_3d > 5e-5 && s.max_dist_3d < 1e-4 + 1e-12, "{}", s.max_dist_3d);
+    assert!(
+        s.max_dist_3d > 5e-5 && s.max_dist_3d < 1e-4 + 1e-12,
+        "{}",
+        s.max_dist_3d
+    );
 
     // a TOUCHING curve counts as a point
     let mut touching = truth.clone();
@@ -180,7 +242,10 @@ fn verdicts_follow_severity() {
     assert_eq!(s.n_out_points, 1);
     assert_eq!(s.verdict, Verdict::Incomplete);
 
-    assert_eq!(score_case(&case, &Outcome::Ran(truth), tol).verdict, Verdict::Pass);
+    assert_eq!(
+        score_case(&case, &Outcome::Ran(truth), tol).verdict,
+        Verdict::Pass
+    );
 }
 
 #[test]
@@ -203,7 +268,10 @@ fn python_json(s: &str) -> Value {
     let mut rest = s;
     while let Some(c) = rest.chars().next() {
         if !in_str {
-            if let Some(tok) = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| rest.starts_with(t)) {
+            if let Some(tok) = ["-Infinity", "Infinity", "NaN"]
+                .into_iter()
+                .find(|t| rest.starts_with(t))
+            {
                 out.push_str(&format!("\"{tok}\""));
                 rest = &rest[tok.len()..];
                 continue;
@@ -255,14 +323,24 @@ fn compare(rs: &Score, py: &Value) -> Vec<String> {
         num("max_dist_uv", rs.max_dist_uv);
         num("hausdorff_truth_to_out", rs.hausdorff_truth_to_out);
         num("hausdorff_out_to_truth", rs.hausdorff_out_to_truth);
-        let cov = py.get("coverage").and_then(Value::as_array).cloned().unwrap_or_default();
+        let cov = py
+            .get("coverage")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if cov.len() != rs.coverage.len() {
-            bad.push(format!("coverage: {} entries, python {}", rs.coverage.len(), cov.len()));
+            bad.push(format!(
+                "coverage: {} entries, python {}",
+                rs.coverage.len(),
+                cov.len()
+            ));
         }
         for (c, p) in rs.coverage.iter().zip(&cov) {
             let g = |k: &str| pnum(p.get(k));
             let (a, b) = match c {
-                Coverage::Polyline { max, covered_frac } => ((*max, g("max")), (*covered_frac, g("covered_frac"))),
+                Coverage::Polyline { max, covered_frac } => {
+                    ((*max, g("max")), (*covered_frac, g("covered_frac")))
+                }
                 Coverage::Point { dist, .. } => ((*dist, g("dist")), (0.0, 0.0)),
             };
             if !close(a.0, a.1) || !close(b.0, b.1) {
@@ -270,9 +348,18 @@ fn compare(rs: &Score, py: &Value) -> Vec<String> {
             }
         }
         let strs = |k: &str| -> Vec<String> {
-            py.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+            py.get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
-        if strs("expected_topology") != rs.expected_topology || strs("output_topology") != rs.output_topology {
+        if strs("expected_topology") != rs.expected_topology
+            || strs("output_topology") != rs.output_topology
+        {
             bad.push(format!(
                 "topology {:?}/{:?} python {:?}/{:?}",
                 rs.output_topology,
@@ -289,8 +376,15 @@ fn compare(rs: &Score, py: &Value) -> Vec<String> {
             bad.push("curve/point counts".into());
         }
     }
-    let flags: Vec<String> =
-        py.get("flags").and_then(Value::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let flags: Vec<String> = py
+        .get("flags")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     if flags != rs.flags {
         bad.push(format!("flags: rust {:?} python {:?}", rs.flags, flags));
     }
@@ -300,9 +394,13 @@ fn compare(rs: &Score, py: &Value) -> Vec<String> {
 #[test]
 #[ignore = "needs the corpus runner's raw outputs and score.py's scores (SSI_PARITY_RAW, SSI_PARITY_SCORES)"]
 fn parity_with_python_scorer() {
-    let raw = std::env::var("SSI_PARITY_RAW").expect("SSI_PARITY_RAW: the runner's raw output directory");
-    let scores = std::env::var("SSI_PARITY_SCORES").expect("SSI_PARITY_SCORES: score.py's score JSON");
-    let tol: f64 = std::env::var("SSI_PARITY_TOL").map(|s| s.parse().expect("SSI_PARITY_TOL")).unwrap_or(1e-6);
+    let raw =
+        std::env::var("SSI_PARITY_RAW").expect("SSI_PARITY_RAW: the runner's raw output directory");
+    let scores =
+        std::env::var("SSI_PARITY_SCORES").expect("SSI_PARITY_SCORES: score.py's score JSON");
+    let tol: f64 = std::env::var("SSI_PARITY_TOL")
+        .map(|s| s.parse().expect("SSI_PARITY_TOL"))
+        .unwrap_or(1e-6);
     let names = std::env::var("SSI_SM_MESSAGES")
         .ok()
         .map(|p| ssi_score::status_names(&std::fs::read_to_string(p).expect("SSI_SM_MESSAGES")))
@@ -318,7 +416,9 @@ fn parity_with_python_scorer() {
             Outcome::Crashed(p["detail"].as_str().unwrap_or_default().to_string())
         } else {
             let path = std::path::Path::new(&raw).join(format!("{id}.json"));
-            let o: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("raw output")).expect("raw JSON");
+            let o: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("raw output"))
+                    .expect("raw JSON");
             let mut r = EngineResult::from_runner_json(&o).expect("runner JSON");
             if r.status_name.is_none() {
                 r.status_name = names.get(&r.status).cloned();
@@ -332,8 +432,17 @@ fn parity_with_python_scorer() {
 
     let mut same = 0;
     let mut problems = Vec::new();
-    let delta = |a: f64, b: f64| if a == b || (a.is_nan() && b.is_nan()) { 0.0 } else { (a - b).abs() };
-    println!("{:<40} {:<15} {:<15} |rust - python|: max_dist_3d, max_dist_uv, hausdorff both ways", "case", "python", "rust");
+    let delta = |a: f64, b: f64| {
+        if a == b || (a.is_nan() && b.is_nan()) {
+            0.0
+        } else {
+            (a - b).abs()
+        }
+    };
+    println!(
+        "{:<40} {:<15} {:<15} |rust - python|: max_dist_3d, max_dist_uv, hausdorff both ways",
+        "case", "python", "rust"
+    );
     for (p, (rs, ms)) in py.iter().zip(&scored) {
         let id = rs.id.as_str();
         let pv = p["verdict"].as_str().unwrap_or_default();
@@ -488,22 +597,73 @@ const RUNNER_SAMPLES: usize = 4001;
 
 fn surface(s: &Value) -> Result<solidcore_ops::isolated::ssi::Surface, String> {
     use solidcore_ops::isolated::ssi::Surface;
-    let f = |k: &str| s.get(k).map(ssi_score::geom::num).ok_or(format!("{k}: missing"));
+    let f = |k: &str| {
+        s.get(k)
+            .map(ssi_score::geom::num)
+            .ok_or(format!("{k}: missing"))
+    };
     let v3 = |k: &str| -> Result<[f64; 3], String> {
-        let a = s.get(k).and_then(Value::as_array).filter(|a| a.len() == 3).ok_or(format!("{k}: not 3 numbers"))?;
+        let a = s
+            .get(k)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 3)
+            .ok_or(format!("{k}: not 3 numbers"))?;
         Ok([0, 1, 2].map(|i| ssi_score::geom::num(&a[i])))
     };
     let v2 = |k: &str| -> Result<[f64; 2], String> {
-        let a = s.get(k).and_then(Value::as_array).filter(|a| a.len() == 2).ok_or(format!("{k}: not 2 numbers"))?;
+        let a = s
+            .get(k)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or(format!("{k}: not 2 numbers"))?;
         Ok([0, 1].map(|i| ssi_score::geom::num(&a[i])))
     };
-    let list = |k: &str| -> Vec<f64> { s.get(k).and_then(Value::as_array).map(|a| a.iter().map(ssi_score::geom::num).collect()).unwrap_or_default() };
+    let list = |k: &str| -> Vec<f64> {
+        s.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(ssi_score::geom::num).collect())
+            .unwrap_or_default()
+    };
     let r = match s.get("type").and_then(Value::as_str).unwrap_or_default() {
-        "plane" => Surface::plane(v3("origin")?, v3("xaxis")?, v3("yaxis")?, v2("u")?, v2("v")?),
-        "cylinder" => Surface::cylinder(v3("origin")?, v3("xaxis")?, v3("yaxis")?, f("radius")?, v2("angle")?, v2("height")?),
-        "cone" => Surface::cone(v3("apex")?, v3("xaxis")?, v3("yaxis")?, f("half_angle_deg")?, v2("height")?),
-        "sphere" => Surface::sphere(v3("center")?, v3("xaxis")?, v3("yaxis")?, f("radius")?, v2("lon")?, v2("lat")?),
-        "torus" => Surface::torus(v3("center")?, v3("xaxis")?, v3("yaxis")?, f("R")?, f("r")?, v2("major")?, v2("minor")?),
+        "plane" => Surface::plane(
+            v3("origin")?,
+            v3("xaxis")?,
+            v3("yaxis")?,
+            v2("u")?,
+            v2("v")?,
+        ),
+        "cylinder" => Surface::cylinder(
+            v3("origin")?,
+            v3("xaxis")?,
+            v3("yaxis")?,
+            f("radius")?,
+            v2("angle")?,
+            v2("height")?,
+        ),
+        "cone" => Surface::cone(
+            v3("apex")?,
+            v3("xaxis")?,
+            v3("yaxis")?,
+            f("half_angle_deg")?,
+            v2("height")?,
+        ),
+        "sphere" => Surface::sphere(
+            v3("center")?,
+            v3("xaxis")?,
+            v3("yaxis")?,
+            f("radius")?,
+            v2("lon")?,
+            v2("lat")?,
+        ),
+        "torus" => Surface::torus(
+            v3("center")?,
+            v3("xaxis")?,
+            v3("yaxis")?,
+            f("R")?,
+            f("r")?,
+            v2("major")?,
+            v2("minor")?,
+        ),
         "nurbs" => {
             let d = v2("degree")?;
             let points: Vec<[f64; 3]> = s
@@ -540,21 +700,36 @@ fn runner_output(
     b: &solidcore_ops::isolated::ssi::Surface,
     ms: f64,
 ) -> Outcome {
-    use solidcore_record::brep::Curve2;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::isolated::ssi::{CurveType, Surface};
+    use solidcore_record::brep::Curve2;
     let r = match r {
         Ok(r) => r,
         Err(solidcore_ops::isolated::Error::Status(s)) => {
-            return Outcome::Ran(EngineResult { status: i64::from(s), status_name: None, time_ms: ms, curves: Vec::new(), points: Vec::new() });
+            return Outcome::Ran(EngineResult {
+                status: i64::from(s),
+                status_name: None,
+                time_ms: ms,
+                curves: Vec::new(),
+                points: Vec::new(),
+            });
         }
         Err(e) => return Outcome::Crashed(e.to_string()),
     };
-    let params = |[t0, t1]: [f64; 2]| (0..RUNNER_SAMPLES).map(move |i| t0 + (t1 - t0) * (i as f64 / (RUNNER_SAMPLES - 1) as f64));
+    let params = |[t0, t1]: [f64; 2]| {
+        (0..RUNNER_SAMPLES).map(move |i| t0 + (t1 - t0) * (i as f64 / (RUNNER_SAMPLES - 1) as f64))
+    };
     let on = |c: &Option<Curve2>, s: &Surface| -> (Vec<[f64; 2]>, Vec<V3>) {
-        let Some(c) = c else { return (Vec::new(), Vec::new()) };
-        let Some(ivl) = c.interval() else { return (Vec::new(), Vec::new()) };
-        params(ivl).filter_map(|t| solidcore_ops::pcurve::eval(c, t)).filter_map(|q| s.evaluate(q[0], q[1]).ok().map(|p| (q, p))).unzip()
+        let Some(c) = c else {
+            return (Vec::new(), Vec::new());
+        };
+        let Some(ivl) = c.interval() else {
+            return (Vec::new(), Vec::new());
+        };
+        params(ivl)
+            .filter_map(|t| solidcore_ops::pcurve::eval(c, t))
+            .filter_map(|q| s.evaluate(q[0], q[1]).ok().map(|p| (q, p)))
+            .unzip()
     };
     let mut curves = Vec::new();
     for c in r.curves {
@@ -574,23 +749,38 @@ fn runner_output(
         };
         let (uv1, s1_at_uv) = on(&c.uv_a, a);
         let (uv2, s2_at_uv) = on(&c.uv_b, b);
-        curves.push(EngineCurve { curve_type: curve_type.into(), xyz, uv1, uv2, s1_at_uv, s2_at_uv });
+        curves.push(EngineCurve {
+            curve_type: curve_type.into(),
+            xyz,
+            uv1,
+            uv2,
+            s1_at_uv,
+            s2_at_uv,
+        });
     }
-    Outcome::Ran(EngineResult { status: ssi_score::SM_SUCCESS, status_name: None, time_ms: ms, curves, points: Vec::new() })
+    Outcome::Ran(EngineResult {
+        status: ssi_score::SM_SUCCESS,
+        status_name: None,
+        time_ms: ms,
+        curves,
+        points: Vec::new(),
+    })
 }
 
 /// Every case through GlobalSurfaceIntersect at approximation tolerance 1e-6, scored as score.py
 /// scores the corpus runner's `gsi 1e-6` run. Prints each case that does not pass.
 fn global_intersect_scores() -> Vec<Score> {
-    use solidcore_ops::isolated::ssi::{Method, intersect};
+    use solidcore_ops::isolated::ssi::{intersect, Method};
     let t0 = std::time::Instant::now();
     let cases = all_cases();
     // The kernel serialises its calls, so the cases run one after another; only the scoring is parallel.
     let outcomes: Vec<Outcome> = cases
         .iter()
         .map(|case| {
-            let a = surface(&case.surfaces[0]).unwrap_or_else(|e| panic!("{} surface 1: {e}", case.id));
-            let b = surface(&case.surfaces[1]).unwrap_or_else(|e| panic!("{} surface 2: {e}", case.id));
+            let a =
+                surface(&case.surfaces[0]).unwrap_or_else(|e| panic!("{} surface 1: {e}", case.id));
+            let b =
+                surface(&case.surfaces[1]).unwrap_or_else(|e| panic!("{} surface 2: {e}", case.id));
             let t = std::time::Instant::now();
             let r = intersect(&a, &b, Method::Global, 1e-6);
             runner_output(r, &a, &b, t.elapsed().as_secs_f64() * 1e3)
@@ -598,7 +788,9 @@ fn global_intersect_scores() -> Vec<Score> {
         .collect();
     let ran = t0.elapsed();
     let pairs: Vec<(&Case, &Outcome)> = cases.iter().zip(&outcomes).collect();
-    let scores = par_map(&pairs, |(case, out)| score_case(case, out, Tolerances::at(1e-6)));
+    let scores = par_map(&pairs, |(case, out)| {
+        score_case(case, out, Tolerances::at(1e-6))
+    });
 
     let mut by_verdict: std::collections::BTreeMap<Verdict, Vec<&str>> = Default::default();
     for s in &scores {
@@ -614,7 +806,12 @@ fn global_intersect_scores() -> Vec<Score> {
         println!("  {:<15} {:>3}", v.as_str(), ids.len());
     }
     for s in scores.iter().filter(|s| s.verdict != Verdict::Pass) {
-        println!("  {:<40} {:<15} {}", s.id, s.verdict.as_str(), s.flags.join("; "));
+        println!(
+            "  {:<40} {:<15} {}",
+            s.id,
+            s.verdict.as_str(),
+            s.flags.join("; ")
+        );
     }
     scores
 }
@@ -627,11 +824,22 @@ fn global_intersect_scores() -> Vec<Score> {
 #[test]
 fn solidcore_global_intersect_at_1e_6() {
     let scores = global_intersect_scores();
-    let passed: std::collections::BTreeSet<&str> = scores.iter().filter(|s| s.verdict == Verdict::Pass).map(|s| s.id.as_str()).collect();
+    let passed: std::collections::BTreeSet<&str> = scores
+        .iter()
+        .filter(|s| s.verdict == Verdict::Pass)
+        .map(|s| s.id.as_str())
+        .collect();
     let listed: std::collections::BTreeSet<&str> = GSI_1E6_PASS.iter().copied().collect();
-    assert_eq!(listed.len(), GSI_1E6_PASS.len(), "GSI_1E6_PASS lists a case twice");
+    assert_eq!(
+        listed.len(),
+        GSI_1E6_PASS.len(),
+        "GSI_1E6_PASS lists a case twice"
+    );
     let newly: Vec<_> = passed.difference(&listed).collect();
     let lost: Vec<_> = listed.difference(&passed).collect();
-    assert!(newly.is_empty() && lost.is_empty(), "now pass (add to GSI_1E6_PASS): {newly:?}; no longer pass: {lost:?}");
+    assert!(
+        newly.is_empty() && lost.is_empty(),
+        "now pass (add to GSI_1E6_PASS): {newly:?}; no longer pass: {lost:?}"
+    );
     assert_eq!(passed.len(), 111);
 }

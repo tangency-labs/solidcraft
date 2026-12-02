@@ -1,9 +1,9 @@
 //! The operations against analytic volumes and topology counts. `SMLIB_OPS_SHOTS=<dir>` also
 //! writes every result there as a native `.smb`, to render.
 
-use solidcore::math::det;
 use super::*;
 use crate::isolated::CheckLevel;
+use solidcore::math::det;
 
 /// Relative accuracy of SMLib's volume integration in these tests.
 const ACC: f64 = 1e-7;
@@ -17,14 +17,23 @@ fn volume(b: &Brep) -> f64 {
 }
 
 fn assert_close(got: f64, want: f64, rel: f64, what: &str) {
-    assert!((got - want).abs() <= rel * want.abs(), "{what}: {got} vs analytic {want} (rel {:.3e})", (got - want).abs() / want.abs());
+    assert!(
+        (got - want).abs() <= rel * want.abs(),
+        "{what}: {got} vs analytic {want} (rel {:.3e})",
+        (got - want).abs() / want.abs()
+    );
 }
 
 /// SMLib's own check, every test, finds nothing wrong with `b`; then, when `SMLIB_OPS_SHOTS` is
 /// set, `b` is written there as `<name>.smb`.
 fn shot(b: &Brep, name: &str) {
     let report = b.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{name}: {} failed validity tests:\n{}", report.failures, report.text);
+    assert!(
+        report.is_valid(),
+        "{name}: {} failed validity tests:\n{}",
+        report.failures,
+        report.text
+    );
     if let Some(dir) = std::env::var_os("SMLIB_OPS_SHOTS") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -94,12 +103,22 @@ fn intersect_keeps_the_overlap() {
 fn empty_and_split_boolean_results() {
     let a = cube(10.0);
     let far = Brep::make_box([50.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
-    assert!(a.boolean(&far, BooleanOp::Intersect).unwrap().is_none(), "disjoint intersection");
+    assert!(
+        a.boolean(&far, BooleanOp::Intersect).unwrap().is_none(),
+        "disjoint intersection"
+    );
     let big = Brep::make_box([-5.0; 3], [20.0; 3]).unwrap();
-    assert!(a.boolean(&big, BooleanOp::Subtract).unwrap().is_none(), "subtracting an enclosing body");
+    assert!(
+        a.boolean(&big, BooleanOp::Subtract).unwrap().is_none(),
+        "subtracting an enclosing body"
+    );
     let two = a.boolean(&far, BooleanOp::Union).unwrap().unwrap();
     shot(&two, "union_disjoint");
-    assert_eq!(two.solid_count().unwrap(), 2, "a union of disjoint boxes is two solids in one body");
+    assert_eq!(
+        two.solid_count().unwrap(),
+        2,
+        "a union of disjoint boxes is two solids in one body"
+    );
     assert_close(volume(&two), 2000.0, 1e-9, "disjoint union volume");
     // A body through a slot splits in two.
     let bar = cube(20.0);
@@ -121,9 +140,13 @@ fn fillet_every_edge_of_a_cube() {
     // + 8·(π r³/6) (sphere octants at the corners) = 7804.6961… for a = 20, r = 2.
     let b = a - 2.0 * r;
     let pi = std::f64::consts::PI;
-    let want = det::powi(b, 3) + 6.0 * b * b * r + 3.0 * pi * r * r * b + 4.0 / 3.0 * pi * det::powi(r, 3);
+    let want =
+        det::powi(b, 3) + 6.0 * b * b * r + 3.0 * pi * r * r * b + 4.0 / 3.0 * pi * det::powi(r, 3);
     let got = volume(&f);
-    eprintln!("filleted cube: volume {got} (analytic {want}), counts {:?}", f.counts().unwrap());
+    eprintln!(
+        "filleted cube: volume {got} (analytic {want}), counts {:?}",
+        f.counts().unwrap()
+    );
     assert_close(got, want, 1e-6, "rounded cube volume");
     // 6 planar faces, 12 edge rounds, 8 corner patches.
     assert_eq!(f.counts().unwrap()[0], 26);
@@ -149,16 +172,31 @@ fn shell_a_box_open_at_the_top() {
     let inward = c.shell(&top, 0.1, -2.0).unwrap();
     shot(&inward, "shell_inward");
     // The cavity is 16 × 16 × 18 (the floor is 2 thick, the top open).
-    assert_close(volume(&inward), 8000.0 - 16.0 * 16.0 * 18.0, 1e-9, "inward shell volume");
+    assert_close(
+        volume(&inward),
+        8000.0 - 16.0 * 16.0 * 18.0,
+        1e-9,
+        "inward shell volume",
+    );
     // Outside 5, inside 5, the rim 1.
     assert_eq!(inward.counts().unwrap()[0], 11);
     let outward = c.shell(&top, 0.1, 2.0).unwrap();
     shot(&outward, "shell_outward");
     // The outside grows to [−2, 22]² × [−2, 20] around the original box, which becomes the cavity.
-    assert_close(volume(&outward), 24.0 * 24.0 * 22.0 - 8000.0, 1e-9, "outward shell volume");
+    assert_close(
+        volume(&outward),
+        24.0 * 24.0 * 22.0 - 8000.0,
+        1e-9,
+        "outward shell volume",
+    );
     let closed = c.shell(&[], 0.1, -2.0).unwrap();
     shot(&closed, "shell_closed");
-    assert_close(volume(&closed), 8000.0 - det::powi(16.0f64, 3), 1e-9, "closed hollow volume");
+    assert_close(
+        volume(&closed),
+        8000.0 - det::powi(16.0f64, 3),
+        1e-9,
+        "closed hollow volume",
+    );
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
@@ -185,19 +223,48 @@ fn offset_face_beside_a_round_all_round_a_spline_outline_moves_the_round() {
     knots.extend((1..7).map(|i| f64::from(i) / 7.0));
     knots.extend([1.0; 4]);
     // a closed clamped cubic, smooth where it closes (its end tangents both along +y)
-    let outline = crate::isolated::sweeps::Curve::Nurbs { degree: 3, points: pts.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(), knots };
-    let plain = Brep::extrude(&[outline], [0.0, 0.0, 1.0], 25.0, 0.0, crate::isolated::sweeps::DraftCorner::default(), true).unwrap();
+    let outline = crate::isolated::sweeps::Curve::Nurbs {
+        degree: 3,
+        points: pts.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        knots,
+    };
+    let plain = Brep::extrude(
+        &[outline],
+        [0.0, 0.0, 1.0],
+        25.0,
+        0.0,
+        crate::isolated::sweeps::DraftCorner::default(),
+        true,
+    )
+    .unwrap();
     let section = volume(&plain) / 25.0;
     // through the record, as the app hands SMLib a body
-    let rounded = Brep::from_record(&plain.fillet(&[[-28.0, 0.0, 25.0]], 3.0, 1.6).unwrap().to_native().unwrap(), true).unwrap();
+    let rounded = Brep::from_record(
+        &plain
+            .fillet(&[[-28.0, 0.0, 25.0]], 3.0, 1.6)
+            .unwrap()
+            .to_native()
+            .unwrap(),
+        true,
+    )
+    .unwrap();
     let round = volume(&plain) - volume(&rounded);
     // the round's section (1 - pi/4) 1.6^2 along the outline, some 158 mm round
-    assert!((round / ((1.0 - std::f64::consts::FRAC_PI_4) * 1.6 * 1.6) - 158.0).abs() < 10.0, "round {round}");
+    assert!(
+        (round / ((1.0 - std::f64::consts::FRAC_PI_4) * 1.6 * 1.6) - 158.0).abs() < 10.0,
+        "round {round}"
+    );
     for (distance, height) in [(10.0, 35.0), (-2.0, 23.0)] {
-        let moved = rounded.offset_faces(&[[0.0, 0.0, 25.0]], 0.1, distance).unwrap();
+        let moved = rounded
+            .offset_faces(&[[0.0, 0.0, 25.0]], 0.1, distance)
+            .unwrap();
         shot(&moved, &format!("offset_face_spline_round_{distance}"));
         assert_close(volume(&moved), section * height - round, 1e-7, "moved top");
-        assert_eq!(moved.counts().unwrap()[0], rounded.counts().unwrap()[0], "the same faces");
+        assert_eq!(
+            moved.counts().unwrap()[0],
+            rounded.counts().unwrap()[0],
+            "the same faces"
+        );
     }
 }
 
@@ -208,9 +275,16 @@ fn offset_face_beside_a_round_all_round_a_spline_outline_moves_the_round() {
 fn offset_face_of_a_closed_hollow_keeps_the_hollow() {
     let c = cube(20.0);
     let hollow = c.shell(&[], 0.1, -2.0).unwrap();
-    let raised = hollow.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 5.0).unwrap();
+    let raised = hollow
+        .offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 5.0)
+        .unwrap();
     shot(&raised, "offset_face_closed_hollow");
-    assert_close(volume(&raised), 20.0 * 20.0 * 25.0 - det::powi(16.0f64, 3), 1e-9, "raised hollow volume");
+    assert_close(
+        volume(&raised),
+        20.0 * 20.0 * 25.0 - det::powi(16.0f64, 3),
+        1e-9,
+        "raised hollow volume",
+    );
     // The outside's 6 faces and the cavity's 6.
     assert_eq!(raised.counts().unwrap()[0], 12);
 }
@@ -223,17 +297,39 @@ fn fillet_takes_exactly_the_picked_edges() {
     let round = c.fillet(&[[20.0, 20.0, 10.0]], 0.1, 5.0).unwrap();
     shot(&round, "fillet_one_edge");
     let pi = std::f64::consts::PI;
-    assert_close(volume(&round), 8000.0 - (1.0 - pi / 4.0) * 25.0 * 20.0, 1e-6, "one rounded edge");
+    assert_close(
+        volume(&round),
+        8000.0 - (1.0 - pi / 4.0) * 25.0 * 20.0,
+        1e-6,
+        "one rounded edge",
+    );
     // One point on the straight part of the rim rounds that edge only; the chain is rounded when
     // all of its edges are picked.
     let one = round.fillet(&[[7.5, 20.0, 20.0]], 0.1, 1.0).unwrap();
     shot(&one, "fillet_one_of_a_chain");
-    let arc = [15.0 + 5.0 * det::cos(pi / 4.0), 15.0 + 5.0 * det::sin(pi / 4.0), 20.0];
-    let all = round.fillet(&[[7.5, 20.0, 20.0], arc, [20.0, 7.5, 20.0]], 0.1, 1.0).unwrap();
+    let arc = [
+        15.0 + 5.0 * det::cos(pi / 4.0),
+        15.0 + 5.0 * det::sin(pi / 4.0),
+        20.0,
+    ];
+    let all = round
+        .fillet(&[[7.5, 20.0, 20.0], arc, [20.0, 7.5, 20.0]], 0.1, 1.0)
+        .unwrap();
     shot(&all, "fillet_chain_picked");
-    assert_eq!(one.counts().unwrap()[0], round.counts().unwrap()[0] + 1, "one round on the picked edge");
-    assert_eq!(all.counts().unwrap()[0], round.counts().unwrap()[0] + 3, "three rounds on the chain");
-    assert!(volume(&all) < volume(&one), "the chain takes more than its one edge");
+    assert_eq!(
+        one.counts().unwrap()[0],
+        round.counts().unwrap()[0] + 1,
+        "one round on the picked edge"
+    );
+    assert_eq!(
+        all.counts().unwrap()[0],
+        round.counts().unwrap()[0] + 3,
+        "three rounds on the chain"
+    );
+    assert!(
+        volume(&all) < volume(&one),
+        "the chain takes more than its one edge"
+    );
 }
 
 #[test]
@@ -241,23 +337,59 @@ fn hostile_inputs_are_errors() {
     let c = cube(20.0);
     let mid = [[10.0, 20.0, 20.0]];
     for r in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e7] {
-        assert_eq!(c.fillet(&mid, 0.1, r).unwrap_err(), Error::Argument, "radius {r}");
-        assert_eq!(c.chamfer(&mid, 0.1, r).unwrap_err(), Error::Argument, "distance {r}");
+        assert_eq!(
+            c.fillet(&mid, 0.1, r).unwrap_err(),
+            Error::Argument,
+            "radius {r}"
+        );
+        assert_eq!(
+            c.chamfer(&mid, 0.1, r).unwrap_err(),
+            Error::Argument,
+            "distance {r}"
+        );
     }
     for t in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
-        assert_eq!(c.fillet(&mid, t, 1.0).unwrap_err(), Error::Argument, "tolerance {t}");
+        assert_eq!(
+            c.fillet(&mid, t, 1.0).unwrap_err(),
+            Error::Argument,
+            "tolerance {t}"
+        );
     }
-    assert_eq!(c.fillet(&[[f64::NAN, 0.0, 0.0]], 0.1, 1.0).unwrap_err(), Error::Argument);
+    assert_eq!(
+        c.fillet(&[[f64::NAN, 0.0, 0.0]], 0.1, 1.0).unwrap_err(),
+        Error::Argument
+    );
     assert_eq!(c.fillet(&[], 0.1, 1.0).unwrap_err(), Error::Argument);
-    assert_eq!(c.fillet(&vec![[10.0, 20.0, 20.0]; MAX_POINTS + 1], 0.1, 1.0).unwrap_err(), Error::Argument);
+    assert_eq!(
+        c.fillet(&vec![[10.0, 20.0, 20.0]; MAX_POINTS + 1], 0.1, 1.0)
+            .unwrap_err(),
+        Error::Argument
+    );
     // A second point far from every edge.
-    assert_eq!(c.fillet(&[mid[0], [100.0, 100.0, 100.0]], 0.1, 1.0).unwrap_err(), Error::NoMatch { point: 1 });
-    assert_eq!(c.shell(&[[10.0, 10.0, 25.0]], 0.1, -1.0).unwrap_err(), Error::NoMatch { point: 0 });
+    assert_eq!(
+        c.fillet(&[mid[0], [100.0, 100.0, 100.0]], 0.1, 1.0)
+            .unwrap_err(),
+        Error::NoMatch { point: 1 }
+    );
+    assert_eq!(
+        c.shell(&[[10.0, 10.0, 25.0]], 0.1, -1.0).unwrap_err(),
+        Error::NoMatch { point: 0 }
+    );
     // A corner is equally near three edges, an edge equally near two faces.
-    assert_eq!(c.fillet(&[[20.0, 20.0, 20.0]], 0.1, 1.0).unwrap_err(), Error::Ambiguous { point: 0 });
-    assert_eq!(c.shell(&mid, 0.1, -1.0).unwrap_err(), Error::Ambiguous { point: 0 });
+    assert_eq!(
+        c.fillet(&[[20.0, 20.0, 20.0]], 0.1, 1.0).unwrap_err(),
+        Error::Ambiguous { point: 0 }
+    );
+    assert_eq!(
+        c.shell(&mid, 0.1, -1.0).unwrap_err(),
+        Error::Ambiguous { point: 0 }
+    );
     for t in [0.0, f64::NAN, -1e7] {
-        assert_eq!(c.shell(&[[10.0, 10.0, 20.0]], 0.1, t).unwrap_err(), Error::Argument, "thickness {t}");
+        assert_eq!(
+            c.shell(&[[10.0, 10.0, 20.0]], 0.1, t).unwrap_err(),
+            Error::Argument,
+            "thickness {t}"
+        );
     }
     // A round larger than the cube overflows its faces' far edges, convex, so it is cut as if the
     // faces went on: the r50 cylinder about y = z = -30 uses up both faces of the edge and leaves
@@ -266,17 +398,40 @@ fn hostile_inputs_are_errors() {
     let over = c.fillet(&mid, 0.1, 50.0).unwrap();
     let f = |u: f64| 0.5 * (u * (2500.0 - u * u).sqrt() + 2500.0 * det::asin(u / 50.0));
     let want = 20.0 * (f(40.0) - f(30.0) - 300.0);
-    assert!((volume(&over) - want).abs() < 1e-6 * want, "radius larger than the cube: {} vs {want}", volume(&over));
-    assert_eq!(over.counts().unwrap(), [5, 9, 6], "the two ends, the two far faces and the round");
+    assert!(
+        (volume(&over) - want).abs() < 1e-6 * want,
+        "radius larger than the cube: {} vs {want}",
+        volume(&over)
+    );
+    assert_eq!(
+        over.counts().unwrap(),
+        [5, 9, 6],
+        "the two ends, the two far faces and the round"
+    );
     // A chamfer past the faces runs over their far edges, cliffs: it is cut as if the faces went
     // on (the plane y + z = 10 through the setbacks 30 back from the edge y = z = 20), leaving the
     // triangle y + z <= 10 of the cube's section along x: 50 x 20.
     let past = c.chamfer(&mid, 0.1, 30.0).unwrap();
-    assert!((volume(&past) - 1000.0).abs() < 1e-6 * 1000.0, "{}", volume(&past));
+    assert!(
+        (volume(&past) - 1000.0).abs() < 1e-6 * 1000.0,
+        "{}",
+        volume(&past)
+    );
     // A wall with no room inside it never reaches SMLib's offset.
-    assert_eq!(c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err(), Error::NoRoom);
-    assert_eq!(c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, -20.0).unwrap_err(), Error::NoRoom);
-    assert_eq!(c.thicken(1.0, false).unwrap_err(), Error::Argument, "a solid is no sheet");
+    assert_eq!(
+        c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err(),
+        Error::NoRoom
+    );
+    assert_eq!(
+        c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, -20.0)
+            .unwrap_err(),
+        Error::NoRoom
+    );
+    assert_eq!(
+        c.thicken(1.0, false).unwrap_err(),
+        Error::Argument,
+        "a solid is no sheet"
+    );
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
@@ -294,9 +449,27 @@ fn a_shell_of_a_face_whose_outline_touches_itself_builds_its_hollow() {
     let padded = |inset: f64| {
         let cone = Brep::make_cone([0.0; 3], 3.0, 0.5, 10.0).unwrap();
         let (x, h) = (0.5 - inset, 0.12 / 2f64.sqrt());
-        let diamond = [[x, 0.0, 10.0], [x - h, h, 10.0], [x - 2.0 * h, 0.0, 10.0], [x - h, -h, 10.0]];
-        let sides: Vec<crate::isolated::sweeps::Curve> = (0..4).map(|i| crate::isolated::sweeps::Curve::Line { start: diamond[i], end: diamond[(i + 1) % 4] }).collect();
-        let pad = Brep::extrude(&sides, [0.0, 0.0, 1.0], 0.12, 0.0, crate::isolated::sweeps::DraftCorner::default(), true).unwrap();
+        let diamond = [
+            [x, 0.0, 10.0],
+            [x - h, h, 10.0],
+            [x - 2.0 * h, 0.0, 10.0],
+            [x - h, -h, 10.0],
+        ];
+        let sides: Vec<crate::isolated::sweeps::Curve> = (0..4)
+            .map(|i| crate::isolated::sweeps::Curve::Line {
+                start: diamond[i],
+                end: diamond[(i + 1) % 4],
+            })
+            .collect();
+        let pad = Brep::extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            0.12,
+            0.0,
+            crate::isolated::sweeps::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
         cone.boolean(&pad, BooleanOp::Union).unwrap().unwrap()
     };
     let top = [[0.15, -0.25, 10.0]];
@@ -323,11 +496,23 @@ fn a_shell_whose_walls_would_meet_is_refused_as_such() {
     let block = Brep::make_box([0.0; 3], [60.0, 40.0, 10.0]).unwrap();
     let pin = Brep::make_cylinder([22.5, 7.0, -5.0], 3.0, 20.0).unwrap();
     let notch = Brep::make_box([25.0, -5.0, -5.0], [10.0, 10.0, 20.0]).unwrap();
-    let part = block.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap().boolean(&notch, BooleanOp::Subtract).unwrap().unwrap();
+    let part = block
+        .boolean(&pin, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+        .boolean(&notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
     let bottom = [[50.0, 30.0, 0.0]];
-    assert_eq!(part.shell(&bottom, 0.1, -2.0).unwrap_err(), Error::WallsTouch);
+    assert_eq!(
+        part.shell(&bottom, 0.1, -2.0).unwrap_err(),
+        Error::WallsTouch
+    );
     for t in [1.5, 2.5] {
-        shot(&part.shell(&bottom, 0.1, -t).unwrap(), &format!("shell-4711-{t}"));
+        shot(
+            &part.shell(&bottom, 0.1, -t).unwrap(),
+            &format!("shell-4711-{t}"),
+        );
     }
 }
 
@@ -336,7 +521,10 @@ fn boolean_history_through_tagged_operands() {
     // A slot across the top of the cube: the cube's 6 faces give 7 result faces (the top is cut
     // in two), the tool gives the slot's 2 walls and floor; no face is new.
     let a = cube(20.0).tagged(0).unwrap();
-    let tool = Brep::make_box([5.0, -1.0, 10.0], [10.0, 22.0, 15.0]).unwrap().tagged(1).unwrap();
+    let tool = Brep::make_box([5.0, -1.0, 10.0], [10.0, 22.0, 15.0])
+        .unwrap()
+        .tagged(1)
+        .unwrap();
     let s = a.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
     shot(&s, "subtract_slot_tagged");
     let h = s.history().unwrap();
@@ -350,7 +538,11 @@ fn boolean_history_through_tagged_operands() {
     }
     assert_eq!(from, [7, 3], "{h:?}");
     // The 8 edges where the slot's walls and floor meet the top, front and back are new.
-    assert_eq!(h.edges.iter().filter(|e| e.origins.is_empty()).count(), 8, "{h:?}");
+    assert_eq!(
+        h.edges.iter().filter(|e| e.origins.is_empty()).count(),
+        8,
+        "{h:?}"
+    );
 }
 
 /// `blend` gives each picked edge its own size: two parallel top edges of a 20 mm cube rounded at
@@ -366,8 +558,15 @@ fn blends_take_a_size_per_edge() {
     assert_close(volume(&r), 8000.0 - q * 13.0 * 20.0, 1e-6, "rounds 2 and 3");
     let ch = c.blend(Blend::Chamfer, &tops, &[2.0, 3.0], 0.1).unwrap();
     shot(&ch, "blend-chamfer-2-3");
-    assert_close(volume(&ch), 8000.0 - 0.5 * 13.0 * 20.0, 1e-6, "chamfers 2 and 3");
-    let chord = c.blend(Blend::Chord, &tops[..1], &[2.0 * 2f64.sqrt()], 0.1).unwrap();
+    assert_close(
+        volume(&ch),
+        8000.0 - 0.5 * 13.0 * 20.0,
+        1e-6,
+        "chamfers 2 and 3",
+    );
+    let chord = c
+        .blend(Blend::Chord, &tops[..1], &[2.0 * 2f64.sqrt()], 0.1)
+        .unwrap();
     assert_close(volume(&chord), 8000.0 - q * 4.0 * 20.0, 2e-6, "chord");
     assert!(c.blend(Blend::Round, &tops, &[2.0], 0.1).is_err());
 }
@@ -379,21 +578,40 @@ fn a_variable_round_along_a_chain_of_one_edge_is_the_edge_round() {
     let c = cube(20.0);
     let knots = [0.0, 0.0, 1.0, 1.0];
     for start in [[0.0, 20.0, 20.0], [20.0, 20.0, 20.0]] {
-        let one = c.fillet_variable([10.0, 20.0, 20.0], 0.1, start, 1, &knots, &[3.0, 1.0]).unwrap();
-        let chain = c.fillet_variable_chain(&[[10.0, 20.0, 20.0]], 0.1, start, 1, &knots, &[3.0, 1.0]).unwrap();
+        let one = c
+            .fillet_variable([10.0, 20.0, 20.0], 0.1, start, 1, &knots, &[3.0, 1.0])
+            .unwrap();
+        let chain = c
+            .fillet_variable_chain(&[[10.0, 20.0, 20.0]], 0.1, start, 1, &knots, &[3.0, 1.0])
+            .unwrap();
         assert_close(volume(&chain), volume(&one), 1e-9, "a chain of one edge");
         // At 0.5 mm inward from both faces, R3 removes the point and R1
         // retains it: (R - 0.5) sqrt(2) exceeds R only for R > 1.707.
         // Sample well away from the ends; the law still clearly separates them.
         for x in [2.0, 18.0] {
-            let expected = if (x - start[0]).abs() < 10.0 { crate::isolated::PointClass::Outside } else { crate::isolated::PointClass::Inside };
+            let expected = if (x - start[0]).abs() < 10.0 {
+                crate::isolated::PointClass::Outside
+            } else {
+                crate::isolated::PointClass::Inside
+            };
             let point = [x, 19.5, 19.5];
             assert_eq!(one.classify_point(point).unwrap(), expected);
             assert_eq!(chain.classify_point(point).unwrap(), expected);
         }
     }
-    let apart = c.fillet_variable_chain(&[[10.0, 20.0, 20.0], [10.0, 0.0, 20.0]], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]);
-    assert!(matches!(apart, Err(Error::Unported(_))), "{:?}", apart.err());
+    let apart = c.fillet_variable_chain(
+        &[[10.0, 20.0, 20.0], [10.0, 0.0, 20.0]],
+        0.1,
+        [0.0, 20.0, 20.0],
+        1,
+        &knots,
+        &[3.0, 1.0],
+    );
+    assert!(
+        matches!(apart, Err(Error::Unported(_))),
+        "{:?}",
+        apart.err()
+    );
 }
 
 /// A variable round is the union of its balls: in each plane square to the edge, the corner cut off
@@ -405,26 +623,88 @@ fn a_variable_round_along_a_chain_of_one_edge_is_the_edge_round() {
 fn a_variable_round_follows_its_law() {
     let c = cube(20.0);
     let knots = [0.0, 0.0, 1.0, 1.0];
-    let r = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    let r = c
+        .fillet_variable(
+            [10.0, 20.0, 20.0],
+            0.1,
+            [0.0, 20.0, 20.0],
+            1,
+            &knots,
+            &[3.0, 1.0],
+        )
+        .unwrap();
     shot(&r, "variable-3-1");
     assert_close(volume(&r), 8000.0 - 18.5377834, 1e-5, "linear law");
-    let back = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [20.0, 20.0, 20.0], 1, &knots, &[1.0, 3.0]).unwrap();
+    let back = c
+        .fillet_variable(
+            [10.0, 20.0, 20.0],
+            0.1,
+            [20.0, 20.0, 20.0],
+            1,
+            &knots,
+            &[1.0, 3.0],
+        )
+        .unwrap();
     assert_close(volume(&back), volume(&r), 1e-7, "reversed");
-    assert!(c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.5, 1.0, 1.0], &[3.0, 1.0]).is_err());
-    assert!(matches!(c.fillet_variable([90.0, 90.0, 90.0], 0.1, [0.0; 3], 1, &knots, &[3.0, 1.0]), Err(Error::NoMatch { .. })));
+    assert!(c
+        .fillet_variable(
+            [10.0, 20.0, 20.0],
+            0.1,
+            [0.0, 20.0, 20.0],
+            1,
+            &[0.0, 0.5, 1.0, 1.0],
+            &[3.0, 1.0]
+        )
+        .is_err());
+    assert!(matches!(
+        c.fillet_variable([90.0, 90.0, 90.0], 0.1, [0.0; 3], 1, &knots, &[3.0, 1.0]),
+        Err(Error::NoMatch { .. })
+    ));
     // A quadratic law with control radii 4, 1, 4, r(t) = 4(1 − t)² + 2t(1 − t) + 4t²: 39.019820.
-    let quad = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[4.0, 1.0, 4.0]).unwrap();
+    let quad = c
+        .fillet_variable(
+            [10.0, 20.0, 20.0],
+            0.1,
+            [0.0, 20.0, 20.0],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[4.0, 1.0, 4.0],
+        )
+        .unwrap();
     shot(&quad, "variable-quadratic");
     assert_close(volume(&quad), 8000.0 - 39.019820, 1e-5, "quadratic law");
     // Down to zero at the far end: the round closes to the edge's end point, 22.594877.
-    let zero = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[4.0, 0.0]).unwrap();
+    let zero = c
+        .fillet_variable(
+            [10.0, 20.0, 20.0],
+            0.1,
+            [0.0, 20.0, 20.0],
+            1,
+            &knots,
+            &[4.0, 0.0],
+        )
+        .unwrap();
     shot(&zero, "variable-to-zero");
     assert_close(volume(&zero), 8000.0 - 22.594877, 1e-5, "down to zero");
     // A law down to zero inside the edge would pinch the round to a point: refused.
-    let pinch = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[4.0, 0.0, 4.0]);
+    let pinch = c.fillet_variable(
+        [10.0, 20.0, 20.0],
+        0.1,
+        [0.0, 20.0, 20.0],
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[4.0, 0.0, 4.0],
+    );
     assert!(pinch.is_err(), "a law pinching to zero inside the edge");
     let smooth_knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
-    let smooth = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 3, &smooth_knots, &[4.0, 10.0 / 3.0, 2.0, 2.0, 2.0, 10.0 / 3.0, 4.0]);
+    let smooth = c.fillet_variable(
+        [10.0, 20.0, 20.0],
+        0.1,
+        [0.0, 20.0, 20.0],
+        3,
+        &smooth_knots,
+        &[4.0, 10.0 / 3.0, 2.0, 2.0, 2.0, 10.0 / 3.0, 4.0],
+    );
     shot(&smooth.unwrap(), "variable-smooth-4-2-4");
 }
 
@@ -434,7 +714,16 @@ fn a_variable_round_follows_its_law() {
 #[test]
 fn a_variable_round_with_a_corner_in_its_law_is_its_balls_union() {
     let c = cube(20.0);
-    let corner = c.fillet_variable([10.0, 20.0, 20.0], 0.1, [0.0, 20.0, 20.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[4.0, 2.0, 4.0]).unwrap();
+    let corner = c
+        .fillet_variable(
+            [10.0, 20.0, 20.0],
+            0.1,
+            [0.0, 20.0, 20.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[4.0, 2.0, 4.0],
+        )
+        .unwrap();
     shot(&corner, "variable-corner-4-2-4");
     assert_close(volume(&corner), 8000.0 - 39.542073, 1e-5, "corner law");
 }
@@ -446,25 +735,84 @@ fn a_variable_round_with_a_corner_in_its_law_is_its_balls_union() {
 fn chamfers_with_two_setbacks() {
     let c = cube(20.0);
     let top = [[10.0, 20.0, 20.0]];
-    let up = c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    let up = c
+        .chamfer_sides(
+            &top,
+            0.1,
+            5.0,
+            ChamferSecond::Distance(2.0),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap();
     shot(&up, "chamfer-5-2");
     assert_close(volume(&up), 8000.0 - 5.0 * 20.0, 1e-9, "5 and 2");
-    let flipped = c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, -1.0]).unwrap();
+    let flipped = c
+        .chamfer_sides(
+            &top,
+            0.1,
+            5.0,
+            ChamferSecond::Distance(2.0),
+            [0.0, 0.0, -1.0],
+        )
+        .unwrap();
     assert_close(volume(&flipped), volume(&up), 1e-9, "flipped");
     // Which face took the 5: the removed prism's centroid lies a third of each setback in from
     // the edge, so the result's centroid moves away from it.
     let centroid = |b: &Brep| b.mass_properties(ACC).unwrap().centroid;
-    let left = |dy: f64, dz: f64| [10.0, (8000.0 * 10.0 - 100.0 * (20.0 - dy / 3.0)) / 7900.0, (8000.0 * 10.0 - 100.0 * (20.0 - dz / 3.0)) / 7900.0];
-    for (b, want, what) in [(&up, left(5.0, 2.0), "5 along the top"), (&flipped, left(2.0, 5.0), "5 down the side")] {
+    let left = |dy: f64, dz: f64| {
+        [
+            10.0,
+            (8000.0 * 10.0 - 100.0 * (20.0 - dy / 3.0)) / 7900.0,
+            (8000.0 * 10.0 - 100.0 * (20.0 - dz / 3.0)) / 7900.0,
+        ]
+    };
+    for (b, want, what) in [
+        (&up, left(5.0, 2.0), "5 along the top"),
+        (&flipped, left(2.0, 5.0), "5 down the side"),
+    ] {
         let got = centroid(b);
-        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-6), "{what}: centroid {got:?}, want {want:?}");
+        assert!(
+            (0..3).all(|i| (got[i] - want[i]).abs() < 1e-6),
+            "{what}: centroid {got:?}, want {want:?}"
+        );
     }
-    let angle = c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(30f64.to_radians()), [0.0, 0.0, 1.0]).unwrap();
+    let angle = c
+        .chamfer_sides(
+            &top,
+            0.1,
+            5.0,
+            ChamferSecond::Angle(30f64.to_radians()),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap();
     shot(&angle, "chamfer-5-at-30");
-    assert_close(volume(&angle), 8000.0 - 5.0 * 5.0 * det::tan(30f64.to_radians()) / 2.0 * 20.0, 1e-9, "5 at 30 degrees");
-    assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(4.0), [0.0, 0.0, 1.0]).unwrap_err(), Error::Argument);
-    assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0; 3]).unwrap_err(), Error::Argument);
-    assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(-2.0), [0.0, 0.0, 1.0]).unwrap_err(), Error::Argument);
+    assert_close(
+        volume(&angle),
+        8000.0 - 5.0 * 5.0 * det::tan(30f64.to_radians()) / 2.0 * 20.0,
+        1e-9,
+        "5 at 30 degrees",
+    );
+    assert_eq!(
+        c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(4.0), [0.0, 0.0, 1.0])
+            .unwrap_err(),
+        Error::Argument
+    );
+    assert_eq!(
+        c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0; 3])
+            .unwrap_err(),
+        Error::Argument
+    );
+    assert_eq!(
+        c.chamfer_sides(
+            &top,
+            0.1,
+            5.0,
+            ChamferSecond::Distance(-2.0),
+            [0.0, 0.0, 1.0]
+        )
+        .unwrap_err(),
+        Error::Argument
+    );
 }
 
 /// A hollow cylinder (Ø3 × 4, walls 0.18) with a Ø0.36 notch centred on its rim, whose wall
@@ -475,20 +823,43 @@ fn chamfers_with_two_setbacks() {
 /// has (the void with the outside, through the line).
 #[test]
 fn chamfer_of_a_hollow_whose_notch_touches_the_void_keeps_the_void() {
-    let hollow = Brep::make_cylinder([0.0; 3], 1.5, 4.0).unwrap().shell(&[], 0.01, -0.18).unwrap();
-    let notch = Brep::make_cylinder([1.4892009792507173, 0.1796675913978502, 2.5], 0.18, 1.5).unwrap();
-    let before = hollow.boolean(&notch, BooleanOp::Subtract).unwrap().unwrap();
-    let rim = [[0.0, -1.5, 4.0], [1.3104968617406312, 0.1581074804301082, 4.0]];
-    let touching = before.chamfer_sides(&rim, 0.01, 0.3, ChamferSecond::Distance(0.15), [0.0, 0.0, 1.0]).unwrap();
+    let hollow = Brep::make_cylinder([0.0; 3], 1.5, 4.0)
+        .unwrap()
+        .shell(&[], 0.01, -0.18)
+        .unwrap();
+    let notch =
+        Brep::make_cylinder([1.4892009792507173, 0.1796675913978502, 2.5], 0.18, 1.5).unwrap();
+    let before = hollow
+        .boolean(&notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = [
+        [0.0, -1.5, 4.0],
+        [1.3104968617406312, 0.1581074804301082, 4.0],
+    ];
+    let touching = before
+        .chamfer_sides(
+            &rim,
+            0.01,
+            0.3,
+            ChamferSecond::Distance(0.15),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap();
     shot(&touching, "chamfer_hollow_notch_touching_void");
     let record = touching.to_native().unwrap();
     crate::record_check::validate(&record).unwrap();
     let record_before = before.to_native().unwrap();
-    assert_eq!((record.regions.len(), record.shells.len()), (record_before.regions.len(), record_before.shells.len()));
+    assert_eq!(
+        (record.regions.len(), record.shells.len()),
+        (record_before.regions.len(), record_before.shells.len())
+    );
     // The notched body: the hollow less the notch's lens (Ø0.36 about a point on the Ø3 rim)
     // over its 1.5 mm.
     let (big, small, d) = (1.5f64, 0.18f64, 1.5f64);
-    let kite = ((-d + small + big) * (d + small - big) * (d - small + big) * (d + small + big)).sqrt() / 2.0;
+    let kite = ((-d + small + big) * (d + small - big) * (d - small + big) * (d + small + big))
+        .sqrt()
+        / 2.0;
     let lens = small * small * det::acos((d * d + small * small - big * big) / (2.0 * d * small))
         + big * big * det::acos((d * d + big * big - small * small) / (2.0 * d * big))
         - kite;
@@ -499,7 +870,10 @@ fn chamfer_of_a_hollow_whose_notch_touches_the_void_keeps_the_void() {
     // for its own longer arc, within a few percent of that.
     let ring = 2.0 * std::f64::consts::PI * 1.4 * 0.3 * 0.15 / 2.0;
     let taken = volume(&before) - volume(&touching);
-    assert!((taken - ring).abs() < 0.05 * ring, "the chamfer took {taken}, a plain rim's {ring}");
+    assert!(
+        (taken - ring).abs() < 0.05 * ring,
+        "the chamfer took {taken}, a plain rim's {ring}"
+    );
 }
 
 #[test]
@@ -528,10 +902,22 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     let out = c.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((out.volume(ACC).unwrap() - (8000.0 + wedge)).abs() < 1e-6);
     // The top isn't parallel to the pull.
-    let across = Error::Refused(crate::Error::Unsupported("a drafted plane is not parallel to the pull"));
-    assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), across);
-    assert_eq!(c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(), Error::Argument);
-    assert_eq!(c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
+    let across = Error::Refused(crate::Error::Unsupported(
+        "a drafted plane is not parallel to the pull",
+    ));
+    assert_eq!(
+        c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg)
+            .unwrap_err(),
+        across
+    );
+    assert_eq!(
+        c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(),
+        Error::Argument
+    );
+    assert_eq!(
+        c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(),
+        Error::Argument
+    );
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
@@ -545,23 +931,58 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
 fn a_setback_corner_left_open_returns_its_hole() {
     let b = Brep::make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
     let edges = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
-    let (open, holes) = b.blend_setback_open(Blend::Round, &edges, &[5.0; 3], &[[60.0, 40.0, 20.0]], &[8.0], 0.1).unwrap();
+    let (open, holes) = b
+        .blend_setback_open(
+            Blend::Round,
+            &edges,
+            &[5.0; 3],
+            &[[60.0, 40.0, 20.0]],
+            &[8.0],
+            0.1,
+        )
+        .unwrap();
     shot(&open, "setback_open");
     assert_eq!(open.counts().unwrap(), [9, 27, 19]);
     assert!(!open.is_manifold_solid().unwrap());
-    let [hole] = holes.as_slice() else { panic!("one corner: {holes:?}") };
+    let [hole] = holes.as_slice() else {
+        panic!("one corner: {holes:?}")
+    };
     assert_eq!(hole.edges.len(), 9);
     let arrays = open.arrays().unwrap();
     let ends = &arrays.ints[&crate::isolated::flat::EDGE_VERTICES];
     let end = |h: &HoleEdge, last: bool| ends[2 * h.edge + usize::from(h.forward == last)];
     for (k, h) in hole.edges.iter().enumerate() {
         let next = &hole.edges[(k + 1) % 9];
-        assert_eq!(end(h, true), end(next, false), "edge {k} ends where the next starts");
+        assert_eq!(
+            end(h, true),
+            end(next, false),
+            "edge {k} ends where the next starts"
+        );
         assert!(h.face < 9);
     }
     // A corner where an edge is not rounded builds no setback, and the refusal names it.
-    let refused = b.blend_setback_open(Blend::Round, &edges[..2], &[5.0; 2], &[[60.0, 40.0, 20.0]], &[8.0], 0.1);
-    assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
-    let refused = b.blend_setback(Blend::Round, &edges[..2], &[5.0; 2], &[[60.0, 40.0, 20.0]], &[8.0], 0.1);
-    assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
+    let refused = b.blend_setback_open(
+        Blend::Round,
+        &edges[..2],
+        &[5.0; 2],
+        &[[60.0, 40.0, 20.0]],
+        &[8.0],
+        0.1,
+    );
+    assert!(
+        matches!(refused, Err(Error::CornerRefused { corner: 0 })),
+        "{refused:?}"
+    );
+    let refused = b.blend_setback(
+        Blend::Round,
+        &edges[..2],
+        &[5.0; 2],
+        &[[60.0, 40.0, 20.0]],
+        &[8.0],
+        0.1,
+    );
+    assert!(
+        matches!(refused, Err(Error::CornerRefused { corner: 0 })),
+        "{refused:?}"
+    );
 }

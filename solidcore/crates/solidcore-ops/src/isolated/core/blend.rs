@@ -15,12 +15,12 @@
 //! The statuses below ([`status`]) are what the operation families still on the kernel crate
 //! share (tangency-labs/solidcore#3304).
 
-use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
 use solidcore::error::nurbs::NurbsFailure;
+use solidcore::SolidError;
 
 use super::Body;
-use crate::isolated::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
+use crate::isolated::{Blend, ChamferSecond, Error, Hole, HoleEdge, Result, Turn, MAX_POINTS};
 
 /// Why solidcore refuses the 3x2 mixed-convexity corner whose rails cross
 /// ([`MIXED_CORNER_RAILS_CROSS`]): it builds no corner for it yet.
@@ -37,9 +37,13 @@ pub(super) fn status(e: SolidError) -> Error {
     }
     match e {
         SolidError::Upstream { code, .. } => Error::Status(code),
-        e if stands_for_status(&e) => Error::Status(e.sm_status().unwrap_or(solidcore::error::SM_ERR)),
+        e if stands_for_status(&e) => {
+            Error::Status(e.sm_status().unwrap_or(solidcore::error::SM_ERR))
+        }
         SolidError::InvalidInput { operation, reason } => Error::Rejected { operation, reason },
-        SolidError::Unsupported { reason, .. } if reason == MIXED_CORNER_RAILS_CROSS => Error::Unported(MIXED_CORNER_UNSUPPORTED),
+        SolidError::Unsupported { reason, .. } if reason == MIXED_CORNER_RAILS_CROSS => {
+            Error::Unported(MIXED_CORNER_UNSUPPORTED)
+        }
         e if is_boolean_failure(&e) => boolean_status(e),
         e if e.is_unported() => Error::Unsupported,
         e => match crate::offset::refusal(&e) {
@@ -64,12 +68,15 @@ fn stands_for_status(e: &SolidError) -> bool {
         || e.mass_failure().is_some()
         || e.heal_failure().is_some()
         || e.geom_failure().is_some()
-        || e.sweep_failure().is_some_and(|w| w.replaces_upstream_status())
+        || e.sweep_failure()
+            .is_some_and(|w| w.replaces_upstream_status())
         || e.query_failure().is_some()
         || e.topology_failure().is_some()
-        || e.curve_failure().is_some_and(|c| c.replaces_upstream_status())
+        || e.curve_failure()
+            .is_some_and(|c| c.replaces_upstream_status())
         || e.surface_failure().is_some()
-        || e.offset_failure().is_some_and(|o| o.replaces_upstream_status())
+        || e.offset_failure()
+            .is_some_and(|o| o.replaces_upstream_status())
 }
 
 /// A failure of the Boolean engine (which slice, sweep and the other users of the merge engine
@@ -103,7 +110,9 @@ pub(super) fn tolerance_ok(t: f64) -> bool {
 
 /// `points_ok`.
 pub(super) fn points_ok(points: &[[f64; 3]], allow_none: bool) -> bool {
-    points.len() <= MAX_POINTS && (allow_none || !points.is_empty()) && points.iter().flatten().all(|x| x.is_finite())
+    points.len() <= MAX_POINTS
+        && (allow_none || !points.is_empty())
+        && points.iter().flatten().all(|x| x.is_finite())
 }
 
 /// Why a pick failed: `SMLIB_ERR_PICK_NONE` or `SMLIB_ERR_PICK_AMBIGUOUS`, and the point.
@@ -172,14 +181,30 @@ pub(super) fn refused(call: &'static str, e: crate::Error, detail: Option<String
         // the kernel's refusal of its input (`SM_ERR_INVALID_INPUT`), with its reason
         Ops::Refused { operation, reason } => Error::Rejected { operation, reason },
         Ops::NoRoom | Ops::SetbackTooLong { .. } => Error::NoRoom,
-        Ops::TooLarge { size, kind, at, face, why } => Error::TooLarge { size, kind, at, face, why },
-        Ops::SetbackTooShort { least, at, builds, .. } => Error::SetbackTooShort { least, at, builds },
+        Ops::TooLarge {
+            size,
+            kind,
+            at,
+            face,
+            why,
+        } => Error::TooLarge {
+            size,
+            kind,
+            at,
+            face,
+            why,
+        },
+        Ops::SetbackTooShort {
+            least, at, builds, ..
+        } => Error::SetbackTooShort { least, at, builds },
         Ops::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
         Ops::FaceClosesToPoint { at } => Error::FaceClosesToPoint { at },
         Ops::CornerRefused { corner } => Error::CornerRefused { corner },
         Ops::TurnRefused { room, why, at, .. } => Error::TurnRefused { room, why, at },
         Ops::NoEffect => Error::NoEffect,
-        Ops::Unsupported(why) if why == MIXED_CORNER_RAILS_CROSS => Error::Unported(MIXED_CORNER_UNSUPPORTED),
+        Ops::Unsupported(why) if why == MIXED_CORNER_RAILS_CROSS => {
+            Error::Unported(MIXED_CORNER_UNSUPPORTED)
+        }
         Ops::Unsupported(_) | Ops::Unported(_) => Error::Unsupported,
         e @ (Ops::BlendFailed { .. }
         | Ops::BlendNotCertified { .. }
@@ -202,7 +227,11 @@ struct Picks {
 
 /// The entities `each` point picked (their indices in the body's list), each once.
 fn each_once(each: &[usize]) -> Picks {
-    let mut picks = Picks { entities: Vec::new(), first: Vec::new(), place: Vec::with_capacity(each.len()) };
+    let mut picks = Picks {
+        entities: Vec::new(),
+        first: Vec::new(),
+        place: Vec::with_capacity(each.len()),
+    };
     for (i, &x) in each.iter().enumerate() {
         let at = match picks.entities.iter().position(|&e| e == x) {
             Some(at) => at,
@@ -227,7 +256,12 @@ fn miss(m: crate::pick::Miss) -> Miss {
 
 /// `pick_edges` on solidcore-ops: the edges of `body` nearest `points`, by their indices in its
 /// edge list.
-fn picked_edges(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance: f64) -> Result<Picks> {
+fn picked_edges(
+    call: &'static str,
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+) -> Result<Picks> {
     match ops(call, body, || crate::pick::edges(body, points, tolerance))? {
         Ok(each) => Ok(each_once(&each)),
         Err(m) => Err(failed(call, body, edge_miss(miss(m)))),
@@ -261,14 +295,35 @@ pub(crate) fn blend(
     setbacks: &[f64],
     open: Corners,
 ) -> Result<Body> {
-    blend_holes(body, kind, points, sizes, tolerance, corners, setbacks, open).map(|(b, _)| b)
+    blend_holes(
+        body, kind, points, sizes, tolerance, corners, setbacks, open,
+    )
+    .map(|(b, _)| b)
 }
 
 /// `smlib_blend_dropping`: [`blend`] with one size per point, no corners, and per point whether it
 /// picked an edge that a larger round, overflowing its faces, removed whole.
-pub(crate) fn blend_dropping(body: &Body, kind: Blend, turn: Turn, points: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Body, Vec<bool>)> {
+pub(crate) fn blend_dropping(
+    body: &Body,
+    kind: Blend,
+    turn: Turn,
+    points: &[[f64; 3]],
+    sizes: &[f64],
+    tolerance: f64,
+) -> Result<(Body, Vec<bool>)> {
     let mut dropped = vec![false; points.len()];
-    let (b, _) = blend_call(body, kind, turn, points, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped)?;
+    let (b, _) = blend_call(
+        body,
+        kind,
+        turn,
+        points,
+        sizes,
+        tolerance,
+        &[],
+        &[],
+        Corners::Filled,
+        &mut dropped,
+    )?;
     Ok((b, dropped))
 }
 
@@ -287,7 +342,18 @@ pub(crate) fn blend_holes(
     setbacks: &[f64],
     open: Corners,
 ) -> Result<(Body, Vec<Hole>)> {
-    blend_call(body, kind, Turn::Mitre, points, sizes, tolerance, corners, setbacks, open, &mut vec![false; points.len()])
+    blend_call(
+        body,
+        kind,
+        Turn::Mitre,
+        points,
+        sizes,
+        tolerance,
+        corners,
+        setbacks,
+        open,
+        &mut vec![false; points.len()],
+    )
 }
 
 /// `blend_call`: [`blend_holes`], with per point in `dropped` whether it picked an edge an
@@ -331,7 +397,16 @@ fn blend_call(
     const CALL: &str = "blend_call";
     let w = copy(CALL, body)?;
     let picked = picked_edges(CALL, &w, points, tolerance)?;
-    let each: Vec<f64> = picked.first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
+    let each: Vec<f64> = picked
+        .first
+        .iter()
+        .map(|&i| {
+            sizes
+                .get(if one_size { 0 } else { i })
+                .copied()
+                .unwrap_or(0.0)
+        })
+        .collect();
     // Each corner point picks a vertex; a vertex picked twice takes the first point's setback.
     let at = match ops(CALL, &w, || crate::pick::vertices(&w, corners, tolerance))? {
         Ok(each) => each_once(&each),
@@ -341,7 +416,10 @@ fn blend_call(
         .entities
         .iter()
         .zip(&at.first)
-        .map(|(&vertex, &j)| crate::SetBack { vertex, distance: setbacks.get(j).copied().unwrap_or(0.0) })
+        .map(|(&vertex, &j)| crate::SetBack {
+            vertex,
+            distance: setbacks.get(j).copied().unwrap_or(0.0),
+        })
         .collect();
     let kind = match kind {
         Blend::Round => crate::Blend::Round,
@@ -361,12 +439,27 @@ fn blend_call(
         Corners::Filled => crate::Corners::Filled,
         Corners::Open => crate::Corners::Open,
     };
-    let blended =
-        ops(CALL, &w, || crate::blend_with(&w, kind, &picked.entities, &each, &back, corners_made, options)).map_err(|e| match e {
-            // A corner SMLib does not set back: the first of the caller's points that picked it.
-            Error::CornerRefused { corner } => at.first.get(corner).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }),
-            e => e,
-        })?;
+    let blended = ops(CALL, &w, || {
+        crate::blend_with(
+            &w,
+            kind,
+            &picked.entities,
+            &each,
+            &back,
+            corners_made,
+            options,
+        )
+    })
+    .map_err(|e| match e {
+        // A corner SMLib does not set back: the first of the caller's points that picked it.
+        Error::CornerRefused { corner } => at
+            .first
+            .get(corner)
+            .map_or(Error::Unsupported, |&corner| Error::CornerRefused {
+                corner,
+            }),
+        e => e,
+    })?;
     // Every point that picked an edge an overflowing round removed whole.
     for (flag, &place) in dropped.iter_mut().zip(&picked.place) {
         *flag = blended.dropped.get(place).copied().unwrap_or(false);
@@ -376,8 +469,20 @@ fn blend_call(
     let mut holes = Vec::new();
     if open == Corners::Open {
         for &place in &at.place {
-            let Some(hole) = blended.holes.get(place) else { return Err(Error::Argument) };
-            holes.push(Hole { edges: hole.edges.iter().map(|h| HoleEdge { edge: h.edge, face: h.face, forward: h.forward }).collect() });
+            let Some(hole) = blended.holes.get(place) else {
+                return Err(Error::Argument);
+            };
+            holes.push(Hole {
+                edges: hole
+                    .edges
+                    .iter()
+                    .map(|h| HoleEdge {
+                        edge: h.edge,
+                        face: h.face,
+                        forward: h.forward,
+                    })
+                    .collect(),
+            });
         }
     }
     Ok((w, holes))
@@ -386,12 +491,24 @@ fn blend_call(
 /// `smlib_chamfer_sides`: the edges nearest `points` chamfered `distance` back along the face
 /// whose outward normal leans most along `first`, and by `second` on the other, with bevelled
 /// corners ([`crate::chamfer_sides_facing`], on a copy of the body).
-pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
+pub(crate) fn chamfer_sides(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distance: f64,
+    second: ChamferSecond,
+    first: [f64; 3],
+) -> Result<Body> {
     let second_ok = match second {
         ChamferSecond::Angle(a) => a.is_finite() && a > 1e-6 && a < std::f64::consts::PI - 1e-6,
         ChamferSecond::Distance(d) => size_ok(d),
     };
-    if !points_ok(points, false) || !tolerance_ok(tolerance) || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
+    if !points_ok(points, false)
+        || !tolerance_ok(tolerance)
+        || !size_ok(distance)
+        || !second_ok
+        || !first.iter().all(|x| x.is_finite())
+    {
         return Err(Error::Argument);
     }
     if first.iter().all(|&x| x == 0.0) {
@@ -404,7 +521,9 @@ pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, di
         ChamferSecond::Distance(d) => crate::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => crate::ChamferSecond::Angle(a),
     };
-    ops(CALL, &w, || crate::chamfer_sides_facing(&w, &picked.entities, distance, second, first))?;
+    ops(CALL, &w, || {
+        crate::chamfer_sides_facing(&w, &picked.entities, distance, second, first)
+    })?;
     Ok(w)
 }
 
@@ -412,7 +531,11 @@ pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, di
 /// finite, at least 0 and at most 1e6.
 fn law_ok(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     let n = radii.len();
-    if !(1..=3).contains(&degree) || !(2..=100).contains(&n) || n <= degree || knots.len() != n + degree + 1 {
+    if !(1..=3).contains(&degree)
+        || !(2..=100).contains(&n)
+        || n <= degree
+        || knots.len() != n + degree + 1
+    {
         return false;
     }
     if !knots.iter().chain(radii).all(|x| x.is_finite()) {
@@ -420,7 +543,10 @@ fn law_ok(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     }
     for (i, &k) in knots.iter().enumerate() {
         let (low_end, high_end) = (i <= degree, i >= n);
-        if (low_end && k != 0.0) || (high_end && k != 1.0) || (i > 0 && knots.get(i - 1).is_some_and(|&p| k < p)) {
+        if (low_end && k != 0.0)
+            || (high_end && k != 1.0)
+            || (i > 0 && knots.get(i - 1).is_some_and(|&p| k < p))
+        {
             return false;
         }
     }
@@ -477,7 +603,11 @@ pub(crate) fn fillet_variable(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    if !points_ok(&[point], false) || !start.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) || !law_ok(degree, knots, radii) {
+    if !points_ok(&[point], false)
+        || !start.iter().all(|x| x.is_finite())
+        || !tolerance_ok(tolerance)
+        || !law_ok(degree, knots, radii)
+    {
         return Err(Error::Argument);
     }
     if law_pinches(degree, knots, radii) {
@@ -486,11 +616,15 @@ pub(crate) fn fillet_variable(
     const CALL: &str = "smlib_fillet_variable";
     let w = copy(CALL, body)?;
     let picked = picked_edges(CALL, &w, &[point], tolerance)?;
-    let [e] = picked.entities[..] else { return Err(Error::NoMatch { point: 0 }) };
+    let [e] = picked.entities[..] else {
+        return Err(Error::NoMatch { point: 0 });
+    };
     // The round is the union of its balls (smlib#78, solidcore#2262): each ball touches it along
     // the circle shifted -r r'/|c'| from its great circle. A law whose balls fold over one
     // another is refused, [`Error::NoRoom`].
-    ops(CALL, &w, || crate::fillet_variable_from(&w, e, start, degree, knots, radii))?;
+    ops(CALL, &w, || {
+        crate::fillet_variable_from(&w, e, start, degree, knots, radii)
+    })?;
     Ok(w)
 }
 
@@ -506,7 +640,11 @@ pub(crate) fn fillet_variable_chain(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    if !points_ok(points, false) || !start.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) || !law_ok(degree, knots, radii) {
+    if !points_ok(points, false)
+        || !start.iter().all(|x| x.is_finite())
+        || !tolerance_ok(tolerance)
+        || !law_ok(degree, knots, radii)
+    {
         return Err(Error::Argument);
     }
     if law_pinches(degree, knots, radii) {
@@ -515,7 +653,9 @@ pub(crate) fn fillet_variable_chain(
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
     let picked = picked_edges(CALL, &w, points, tolerance)?;
-    ops(CALL, &w, || crate::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    ops(CALL, &w, || {
+        crate::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii)
+    })?;
     Ok(w)
 }
 
@@ -527,28 +667,56 @@ mod tests {
     /// replaced did; a cancellation or unported call a B-spline method passes through is not one.
     #[test]
     fn b_spline_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::nurbs::BSplineFailure;
+        use solidcore::error::Failure;
         let op = "nurbs::b_spline_surface::p2::BSplineSurface::split_at";
         let failed = |b| Failure::new(op, NurbsFailure::BSpline(b)).into_error();
-        assert!(matches!(status(failed(BSplineFailure::NoNurbsForm)), Error::Status(1001)));
-        assert!(matches!(status(failed(BSplineFailure::RoutineFailed)), Error::Status(1001)));
-        assert!(matches!(status(failed(BSplineFailure::Missing("the NURBS form"))), Error::Status(1006)));
-        assert!(matches!(status(failed(BSplineFailure::ZeroAxis)), Error::Status(1007)));
-        assert!(matches!(status(SolidError::unported("SmX", "x")), Error::Unsupported));
+        assert!(matches!(
+            status(failed(BSplineFailure::NoNurbsForm)),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(failed(BSplineFailure::RoutineFailed)),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(failed(BSplineFailure::Missing("the NURBS form"))),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(failed(BSplineFailure::ZeroAxis)),
+            Error::Status(1007)
+        ));
+        assert!(matches!(
+            status(SolidError::unported("SmX", "x")),
+            Error::Unsupported
+        ));
     }
 
     /// A sweep routine's failure passes on as the status it replaced, as the `Upstream` it replaced
     /// did; a railed loft's refusal, which replaced no status, keeps passing on as solidcore's text.
     #[test]
     fn sweep_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::sweep::SweepFailure;
+        use solidcore::error::Failure;
         let sweep = |w| Failure::new("sweep::topology_sweep", w).into_error();
-        assert!(matches!(status(sweep(SweepFailure::FaceAlreadySwept)), Error::Status(1001)));
-        assert!(matches!(status(sweep(SweepFailure::NullTarget)), Error::Status(1006)));
-        assert!(matches!(status(SolidError::sm_err("CopyFaces")), Error::Status(1001)));
-        let cap = SweepFailure::RailPastStationCap { asked: 1e-6, reached: 1e-3, wires: 64 };
+        assert!(matches!(
+            status(sweep(SweepFailure::FaceAlreadySwept)),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(sweep(SweepFailure::NullTarget)),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(SolidError::sm_err("CopyFaces")),
+            Error::Status(1001)
+        ));
+        let cap = SweepFailure::RailPastStationCap {
+            asked: 1e-6,
+            reached: 1e-3,
+            wires: 64,
+        };
         assert!(matches!(status(sweep(cap)), Error::Solidcore(_)));
     }
 
@@ -557,15 +725,37 @@ mod tests {
     /// text.
     #[test]
     fn curve_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::curve::CurveFailure;
-        let curve = |c| Failure::new("curve::curve::p2::Curve::create_by_split_curve", c).into_error();
-        assert!(matches!(status(curve(CurveFailure::Failed("the split parameter is at the curve's end"))), Error::Status(1001)));
-        assert!(matches!(status(curve(CurveFailure::Missing("the curve's cache"))), Error::Status(1006)));
-        assert!(matches!(status(curve(CurveFailure::ZeroDirection("the auxiliary direction"))), Error::Status(1007)));
-        let floor = CurveFailure::LengthBelowFloor { asked: 1e-12, floor: 1e-10, pieces: 8 };
+        use solidcore::error::Failure;
+        let curve =
+            |c| Failure::new("curve::curve::p2::Curve::create_by_split_curve", c).into_error();
+        assert!(matches!(
+            status(curve(CurveFailure::Failed(
+                "the split parameter is at the curve's end"
+            ))),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(curve(CurveFailure::Missing("the curve's cache"))),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(curve(CurveFailure::ZeroDirection(
+                "the auxiliary direction"
+            ))),
+            Error::Status(1007)
+        ));
+        let floor = CurveFailure::LengthBelowFloor {
+            asked: 1e-12,
+            floor: 1e-10,
+            pieces: 8,
+        };
         assert!(matches!(status(curve(floor)), Error::Solidcore(_)));
-        let cap = CurveFailure::LengthPastPieceCap { asked: 1e-9, reached: 1e-6, pieces: 4096 };
+        let cap = CurveFailure::LengthPastPieceCap {
+            asked: 1e-9,
+            reached: 1e-6,
+            pieces: 4096,
+        };
         assert!(matches!(status(curve(cap)), Error::Solidcore(_)));
     }
 
@@ -583,28 +773,56 @@ mod tests {
     /// A query's failure passes on as the status it replaced, as the `Upstream` it replaced did.
     #[test]
     fn query_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::query::QueryFailure;
+        use solidcore::error::Failure;
         let query = |q| Failure::new("query::edge", q).into_error();
-        assert!(matches!(status(query(QueryFailure::Failed("the region has no shells"))), Error::Status(1001)));
-        assert!(matches!(status(query(QueryFailure::Missing("the face's surface"))), Error::Status(1006)));
-        assert!(matches!(status(query(QueryFailure::InvalidValue("a vector of zero length has no direction"))), Error::Status(1007)));
+        assert!(matches!(
+            status(query(QueryFailure::Failed("the region has no shells"))),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(query(QueryFailure::Missing("the face's surface"))),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(query(QueryFailure::InvalidValue(
+                "a vector of zero length has no direction"
+            ))),
+            Error::Status(1007)
+        ));
     }
 
     /// A topology routine's failure passes on as the status it replaced, as the `Upstream` it
     /// replaced did, whether or not it names an entity.
     #[test]
     fn topology_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::topology::TopologyFailure;
+        use solidcore::error::Failure;
         let topology = |t| Failure::new("topology::edge", t).into_error();
-        assert!(matches!(status(topology(TopologyFailure::Failed("the loop does not close"))), Error::Status(1001)));
-        assert!(matches!(status(topology(TopologyFailure::Missing("the edge's curve"))), Error::Status(1006)));
-        assert!(matches!(status(topology(TopologyFailure::InvalidValue("a zero normal"))), Error::Status(1007)));
-        assert!(matches!(status(topology(TopologyFailure::Inconsistent("two outer loops"))), Error::Status(1005)));
-        assert!(matches!(status(topology(TopologyFailure::DropFailed { status: 1010 })), Error::Status(1010)));
+        assert!(matches!(
+            status(topology(TopologyFailure::Failed("the loop does not close"))),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(topology(TopologyFailure::Missing("the edge's curve"))),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(topology(TopologyFailure::InvalidValue("a zero normal"))),
+            Error::Status(1007)
+        ));
+        assert!(matches!(
+            status(topology(TopologyFailure::Inconsistent("two outer loops"))),
+            Error::Status(1005)
+        ));
+        assert!(matches!(
+            status(topology(TopologyFailure::DropFailed { status: 1010 })),
+            Error::Status(1010)
+        ));
         let at = Failure::new("topology::vertexuse", TopologyFailure::Failed("x"))
-            .at(solidcore::EntityRef::Vertex(solidcore::topology::VertexId::from_index(2)))
+            .at(solidcore::EntityRef::Vertex(
+                solidcore::topology::VertexId::from_index(2),
+            ))
             .into_error();
         assert!(matches!(status(at), Error::Status(1001)));
     }
@@ -613,14 +831,38 @@ mod tests {
     /// replaced did.
     #[test]
     fn surface_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::surface::SurfaceFailure;
-        let surface = |s| Failure::new("surface::surface::p2::Surface::step_inversion", s).into_error();
-        assert!(matches!(status(surface(SurfaceFailure::Failed("the point is not on the generator"))), Error::Status(1001)));
-        assert!(matches!(status(surface(SurfaceFailure::Missing("the surface's cache"))), Error::Status(1006)));
-        assert!(matches!(status(surface(SurfaceFailure::InvalidValue("the line direction is the zero vector"))), Error::Status(1007)));
-        assert!(matches!(status(surface(SurfaceFailure::OutsideDomain("the point is outside the sweep"))), Error::Status(1020)));
-        assert!(matches!(status(surface(SurfaceFailure::OffSurface("the point is off the surface"))), Error::Status(1021)));
+        use solidcore::error::Failure;
+        let surface =
+            |s| Failure::new("surface::surface::p2::Surface::step_inversion", s).into_error();
+        assert!(matches!(
+            status(surface(SurfaceFailure::Failed(
+                "the point is not on the generator"
+            ))),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(surface(SurfaceFailure::Missing("the surface's cache"))),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(surface(SurfaceFailure::InvalidValue(
+                "the line direction is the zero vector"
+            ))),
+            Error::Status(1007)
+        ));
+        assert!(matches!(
+            status(surface(SurfaceFailure::OutsideDomain(
+                "the point is outside the sweep"
+            ))),
+            Error::Status(1020)
+        ));
+        assert!(matches!(
+            status(surface(SurfaceFailure::OffSurface(
+                "the point is off the surface"
+            ))),
+            Error::Status(1021)
+        ));
     }
 
     /// SMLib's rejection of its input reaches SolidCraft with solidcore's reason, not as the bare
@@ -628,11 +870,30 @@ mod tests {
     /// shell whose input had a loop gap), and so does solidcore-ops' typed refusal of its input.
     #[test]
     fn rejected_input_says_why() {
-        let e = status(SolidError::invalid_input("mass::enclosure", "a face whose sides are not one material region and one void"));
-        assert_eq!(e, Error::Rejected { operation: "mass::enclosure", reason: "a face whose sides are not one material region and one void" });
+        let e = status(SolidError::invalid_input(
+            "mass::enclosure",
+            "a face whose sides are not one material region and one void",
+        ));
+        assert_eq!(
+            e,
+            Error::Rejected {
+                operation: "mass::enclosure",
+                reason: "a face whose sides are not one material region and one void"
+            }
+        );
         assert_eq!(e.to_string(), "SMLib rejected the input: a face whose sides are not one material region and one void (mass::enclosure)");
-        let ops = refused("shell", crate::Error::Refused { operation: "topology::brep::p7", reason: "loop gap larger than tolerance" }, None);
-        assert_eq!(ops.to_string(), "SMLib rejected the input: loop gap larger than tolerance (topology::brep::p7)");
+        let ops = refused(
+            "shell",
+            crate::Error::Refused {
+                operation: "topology::brep::p7",
+                reason: "loop gap larger than tolerance",
+            },
+            None,
+        );
+        assert_eq!(
+            ops.to_string(),
+            "SMLib rejected the input: loop gap larger than tolerance (topology::brep::p7)"
+        );
     }
 
     /// An offset routine's failure passes on as the status it replaced, as the `Upstream` it
@@ -640,18 +901,39 @@ mod tests {
     /// status.
     #[test]
     fn offset_failures_pass_on_as_their_status() {
-        use solidcore::error::Failure;
         use solidcore::error::offset::OffsetFailure;
+        use solidcore::error::Failure;
         let offset = |o| Failure::new("offset::offset_executive::crossing_loops", o).into_error();
-        assert!(matches!(status(offset(OffsetFailure::Failed("x"))), Error::Status(1001)));
-        assert!(matches!(status(offset(OffsetFailure::Missing("the face's surface"))), Error::Status(1006)));
-        assert!(matches!(status(offset(OffsetFailure::InvalidValue("x"))), Error::Status(1007)));
-        assert!(matches!(status(offset(OffsetFailure::Inconsistent("x"))), Error::Status(1005)));
-        let at = Failure::new("offset::draft", OffsetFailure::InvalidValue("the face has no surface or no outer face use"))
-            .at(solidcore::EntityRef::Face(solidcore::topology::FaceId::from_index(2)))
-            .into_error();
+        assert!(matches!(
+            status(offset(OffsetFailure::Failed("x"))),
+            Error::Status(1001)
+        ));
+        assert!(matches!(
+            status(offset(OffsetFailure::Missing("the face's surface"))),
+            Error::Status(1006)
+        ));
+        assert!(matches!(
+            status(offset(OffsetFailure::InvalidValue("x"))),
+            Error::Status(1007)
+        ));
+        assert!(matches!(
+            status(offset(OffsetFailure::Inconsistent("x"))),
+            Error::Status(1005)
+        ));
+        let at = Failure::new(
+            "offset::draft",
+            OffsetFailure::InvalidValue("the face has no surface or no outer face use"),
+        )
+        .at(solidcore::EntityRef::Face(
+            solidcore::topology::FaceId::from_index(2),
+        ))
+        .into_error();
         assert!(matches!(status(at), Error::Status(1007)));
-        let folds = offset(OffsetFailure::Folds { face: solidcore::topology::FaceId::from_index(1), distance: 2.0, largest: 1.0 });
+        let folds = offset(OffsetFailure::Folds {
+            face: solidcore::topology::FaceId::from_index(1),
+            distance: 2.0,
+            largest: 1.0,
+        });
         assert!(!matches!(status(folds), Error::Status(_)));
     }
 
@@ -660,27 +942,53 @@ mod tests {
     /// refusals with kinds of their own keep their errors.
     #[test]
     fn offset_refusals_pass_on_as_ops_refusals() {
-        use solidcore::error::Failure;
-        use solidcore::error::offset::{LoopCrossing, OffsetFailure};
         use crate::{Error as Ops, OffsetRefusal};
+        use solidcore::error::offset::{LoopCrossing, OffsetFailure};
+        use solidcore::error::Failure;
         let face = solidcore::topology::FaceId::from_index(3);
         let offset = |o| Failure::new("offset::offset_executive::crossing_loops", o).into_error();
         let refused = |why| Error::Refused(Ops::OffsetRefused { face: None, why });
         assert_eq!(
-            status(offset(OffsetFailure::Collapses { face, distance: -2.0, radius: 1.5 })),
-            refused(OffsetRefusal::Collapses { distance: -2.0, radius: 1.5 })
+            status(offset(OffsetFailure::Collapses {
+                face,
+                distance: -2.0,
+                radius: 1.5
+            })),
+            refused(OffsetRefusal::Collapses {
+                distance: -2.0,
+                radius: 1.5
+            })
         );
-        assert_eq!(status(offset(OffsetFailure::NotCertified { face, distance: -1.0 })), refused(OffsetRefusal::NotCertified { distance: -1.0 }));
+        assert_eq!(
+            status(offset(OffsetFailure::NotCertified {
+                face,
+                distance: -1.0
+            })),
+            refused(OffsetRefusal::NotCertified { distance: -1.0 })
+        );
         let crossing = LoopCrossing::ThreeAtOnePoint;
-        let e = status(offset(OffsetFailure::LoopsCross { face: Some(face), crossing }));
+        let e = status(offset(OffsetFailure::LoopsCross {
+            face: Some(face),
+            crossing,
+        }));
         assert_eq!(e, refused(OffsetRefusal::LoopsCross { crossing }));
         assert_eq!(
             e.to_string(),
             "the offset is refused: its offset's loops cross in a way the offset cannot resolve: three loops cross at one point"
         );
-        assert_eq!(status(offset(OffsetFailure::SeamOpened { face })), refused(OffsetRefusal::SeamOpened));
+        assert_eq!(
+            status(offset(OffsetFailure::SeamOpened { face })),
+            refused(OffsetRefusal::SeamOpened)
+        );
         // A fold is the offset module's own error (`Error::WallFolds`), never ops' general refusal.
-        assert!(!matches!(status(offset(OffsetFailure::Folds { face, distance: 2.0, largest: 1.0 })), Error::Refused(_) | Error::Status(_)));
+        assert!(!matches!(
+            status(offset(OffsetFailure::Folds {
+                face,
+                distance: 2.0,
+                largest: 1.0
+            })),
+            Error::Refused(_) | Error::Status(_)
+        ));
     }
 
     /// A blend routine's failure passes on as the status it replaced, as the `Upstream` it
@@ -688,34 +996,61 @@ mod tests {
     /// ([`Error::BlendFailed`]): a bare status names no cause the user or a report can act on.
     #[test]
     fn blend_failures_pass_on_as_their_status_with_their_reason() {
-        use solidcore::error::Failure;
         use solidcore::error::blend::BlendFailure;
+        use solidcore::error::Failure;
         let blend = |b| Failure::new("blend::feature_executive", b).into_error();
         // the status and the reason the failure carries, and its class (the kernel's own)
         let carried = |e: Error| match e {
-            Error::Refused(crate::Error::BlendFailed { class, status, phrase }) => (status, phrase, class),
+            Error::Refused(crate::Error::BlendFailed {
+                class,
+                status,
+                phrase,
+            }) => (status, phrase, class),
             e => panic!("not a typed blend failure: {e:?}"),
         };
         let x = |status: i32, phrase: &str| (status, phrase.to_owned());
         let cases = [
             (BlendFailure::Failed("x"), x(1001, "x")),
-            (BlendFailure::Missing("the edge use's edge"), x(1006, "the edge use's edge is missing")),
+            (
+                BlendFailure::Missing("the edge use's edge"),
+                x(1006, "the edge use's edge is missing"),
+            ),
             (BlendFailure::InvalidValue("x"), x(1007, "x")),
-            (BlendFailure::Inconsistent("x"), x(1005, "a consistency check failed: x")),
+            (
+                BlendFailure::Inconsistent("x"),
+                x(1005, "a consistency check failed: x"),
+            ),
             (BlendFailure::BadIntersections("x"), x(1027, "x")),
             (BlendFailure::NotConverged("x"), x(1022, "x")),
-            (BlendFailure::PassedOn { what: "x", status: 1020 }, x(1020, "x")),
+            (
+                BlendFailure::PassedOn {
+                    what: "x",
+                    status: 1020,
+                },
+                x(1020, "x"),
+            ),
         ];
         for (failure, (want_status, want_phrase)) in cases {
             let (status, phrase, class) = carried(status(blend(failure)));
-            assert_eq!((status, phrase.as_str(), class), (want_status, want_phrase.as_str(), failure.class()), "{failure:?}");
+            assert_eq!(
+                (status, phrase.as_str(), class),
+                (want_status, want_phrase.as_str(), failure.class()),
+                "{failure:?}"
+            );
         }
         let at = Failure::new("blend::fillet_executive::p3", BlendFailure::Failed("x"))
-            .at(solidcore::EntityRef::Edge(solidcore::topology::EdgeId::from_index(2)))
+            .at(solidcore::EntityRef::Edge(
+                solidcore::topology::EdgeId::from_index(2),
+            ))
             .into_error();
         assert_eq!(carried(status(at)).0, 1001);
         // the trim of a blend whose faces leak past its rails, as the message says it
-        let leak = blend(BlendFailure::Failed("the faces the rails enclose reach past the rails"));
-        assert_eq!(status(leak).to_string(), "the blend failed (status 1001): the faces the rails enclose reach past the rails");
+        let leak = blend(BlendFailure::Failed(
+            "the faces the rails enclose reach past the rails",
+        ));
+        assert_eq!(
+            status(leak).to_string(),
+            "the blend failed (status 1001): the faces the rails enclose reach past the rails"
+        );
     }
 }

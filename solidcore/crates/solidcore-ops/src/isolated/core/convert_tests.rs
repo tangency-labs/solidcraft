@@ -8,10 +8,13 @@ use std::f64::consts::PI;
 use solidcore_record::brep as b;
 
 use super::boolean::boolean;
-use super::{Body, counts, from_arrays, make_box, make_cone, make_cylinder, make_sphere, make_torus, to_arrays, volume};
-use crate::isolated::BooleanOp;
+use super::{
+    counts, from_arrays, make_box, make_cone, make_cylinder, make_sphere, make_torus, to_arrays,
+    volume, Body,
+};
 use crate::isolated::export::native;
 use crate::isolated::import::{self, Arrays};
+use crate::isolated::BooleanOp;
 
 /// A primitive: solidcore's body and its analytic volume.
 struct Case {
@@ -24,12 +27,24 @@ fn case(name: &str) -> Case {
         "box" => (make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]), 6000.0),
         "cylinder" => (make_cylinder([1.0, 2.0, -3.0], 5.0, 12.0), PI * 25.0 * 12.0),
         "sphere" => (make_sphere([1.0, 2.0, 3.0], 7.0), 4.0 / 3.0 * PI * 343.0),
-        "cone" => (make_cone([0.0, 1.0, 2.0], 6.0, 0.0, 9.0), PI * 36.0 * 9.0 / 3.0),
-        "frustum" => (make_cone([0.0, 1.0, 2.0], 6.0, 2.0, 9.0), PI * 9.0 / 3.0 * (36.0 + 12.0 + 4.0)),
-        "torus" => (make_torus([1.0, -1.0, 0.5], 10.0, 3.0), 2.0 * PI * PI * 10.0 * 9.0),
+        "cone" => (
+            make_cone([0.0, 1.0, 2.0], 6.0, 0.0, 9.0),
+            PI * 36.0 * 9.0 / 3.0,
+        ),
+        "frustum" => (
+            make_cone([0.0, 1.0, 2.0], 6.0, 2.0, 9.0),
+            PI * 9.0 / 3.0 * (36.0 + 12.0 + 4.0),
+        ),
+        "torus" => (
+            make_torus([1.0, -1.0, 0.5], 10.0, 3.0),
+            2.0 * PI * PI * 10.0 * 9.0,
+        ),
         _ => panic!("{name}"),
     };
-    Case { body: body.unwrap(), volume }
+    Case {
+        body: body.unwrap(),
+        volume,
+    }
 }
 
 fn rel(a: f64, b: f64) -> f64 {
@@ -59,7 +74,11 @@ fn close(a: &serde_json::Value, b: &serde_json::Value, tol: f64, at: &str) {
             }
         }
         (V::Object(x), V::Object(y)) => {
-            assert_eq!(x.keys().collect::<Vec<_>>(), y.keys().collect::<Vec<_>>(), "{at}: keys");
+            assert_eq!(
+                x.keys().collect::<Vec<_>>(),
+                y.keys().collect::<Vec<_>>(),
+                "{at}: keys"
+            );
             for (k, x) in x {
                 close(x, &y[k], tol, &format!("{at}.{k}"));
             }
@@ -77,7 +96,11 @@ fn exports(name: &str) {
 fn measures(name: &str) {
     let c = case(name);
     let v = volume(&c.body, 1e-8).unwrap();
-    assert!(rel(v, c.volume) < 1e-9, "{name}: solidcore volume {v} vs {}", c.volume);
+    assert!(
+        rel(v, c.volume) < 1e-9,
+        "{name}: solidcore volume {v} vs {}",
+        c.volume
+    );
 }
 
 /// record -> arrays -> from_arrays -> to_arrays -> record is the record, the volume exact.
@@ -86,7 +109,12 @@ fn round_trips(name: &str) {
     let rec = record(&to_arrays(&c.body).unwrap());
     let back = from_arrays(&import::arrays(&rec, true).unwrap()).unwrap();
     let again = record(&to_arrays(&back).unwrap());
-    close(&serde_json::to_value(&rec).unwrap(), &serde_json::to_value(&again).unwrap(), 1e-12, name);
+    close(
+        &serde_json::to_value(&rec).unwrap(),
+        &serde_json::to_value(&again).unwrap(),
+        1e-12,
+        name,
+    );
     let v = volume(&back, 1e-8).unwrap();
     assert!(rel(v, c.volume) < 1e-9, "{name}: {v} vs {}", c.volume);
 }
@@ -156,13 +184,23 @@ fn a_parabola_gives_its_nurb_or_says_it_cannot() {
     use solidcore::geom::vector3d::{Point3, Vec3};
     let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
     let part = |lo: f64, hi: f64| -> crate::isolated::Result<bool> {
-        let c = Curve::from(Parabola::new(Point3::new(0.0, 0.0, 0.0), x, y, Extent1d::from_min_max(lo, hi), 1.0, 3));
+        let c = Curve::from(Parabola::new(
+            Point3::new(0.0, 0.0, 0.0),
+            x,
+            y,
+            Extent1d::from_min_max(lo, hi),
+            1.0,
+            3,
+        ));
         let k = solidcore::kernel::Kernel::default();
         Ok(super::convert::bspline_curve_part(&k, &c)?.is_some_and(|b| b.gw_nurb().is_some()))
     };
     assert_eq!(part(-1.0, 1.0), Ok(true));
     let none = part(0.5, 0.5);
-    assert!(matches!(&none, Err(e) if e.to_string().contains("MakeNurb")), "{none:?}");
+    assert!(
+        matches!(&none, Err(e) if e.to_string().contains("MakeNurb")),
+        "{none:?}"
+    );
 }
 
 /// Each edge's and vertex's tolerance crosses the kernels as it is. One box edge given eight times
@@ -175,7 +213,13 @@ fn tolerances_cross_the_arrays_per_entity() {
     use crate::isolated::flat::{EDGE_TOLERANCE, TOLERANCE, VERTEX_TOLERANCE};
     let mut a = to_arrays(&case("box").body).unwrap();
     let base = a.reals[&TOLERANCE][0];
-    assert!(a.reals[&EDGE_TOLERANCE].iter().chain(&a.reals[&VERTEX_TOLERANCE]).all(|&t| t == base), "{a:?}");
+    assert!(
+        a.reals[&EDGE_TOLERANCE]
+            .iter()
+            .chain(&a.reals[&VERTEX_TOLERANCE])
+            .all(|&t| t == base),
+        "{a:?}"
+    );
     a.reals.get_mut(&EDGE_TOLERANCE).unwrap()[0] = 8.0 * base;
     a.reals.get_mut(&TOLERANCE).unwrap()[0] = 8.0 * base;
     for round in 0..3 {
@@ -185,13 +229,25 @@ fn tolerances_cross_the_arrays_per_entity() {
         assert_eq!(a.reals[&TOLERANCE], [base], "round {round}");
         let edges = &a.reals[&EDGE_TOLERANCE];
         assert_eq!(edges[0], 8.0 * base, "round {round}");
-        assert!(edges[1..].iter().chain(&a.reals[&VERTEX_TOLERANCE]).all(|&t| t == base), "round {round}: {a:?}");
+        assert!(
+            edges[1..]
+                .iter()
+                .chain(&a.reals[&VERTEX_TOLERANCE])
+                .all(|&t| t == base),
+            "round {round}: {a:?}"
+        );
     }
 }
 
 /// A 20 mm box minus a centred 10 mm box: a sealed void, so its solid region has two shells.
 fn sealed_void() -> Body {
-    boolean(&make_box([-10.0; 3], [20.0; 3]).unwrap(), &make_box([-5.0; 3], [10.0; 3]).unwrap(), BooleanOp::Subtract).unwrap().unwrap()
+    boolean(
+        &make_box([-10.0; 3], [20.0; 3]).unwrap(),
+        &make_box([-5.0; 3], [10.0; 3]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap()
 }
 
 /// 20³ − 10³.
@@ -201,21 +257,32 @@ const SEALED_VOID_VOLUME: f64 = 8000.0 - 1000.0;
 /// (10 for the 20 mm box, 5 for the 10 mm one).
 fn reaches(rec: &b::Brep) -> Vec<Vec<f64>> {
     let reach = |s: u32| {
-        let Some(b::Shell::Faces { faces, .. }) = rec.shells.get(s as usize) else { panic!("shell {s}") };
+        let Some(b::Shell::Faces { faces, .. }) = rec.shells.get(s as usize) else {
+            panic!("shell {s}")
+        };
         let mut r = 0.0f64;
         for f in faces {
             for l in &rec.faces[f.face as usize].loops {
-                let b::Loop::Edges { edges } = l else { continue };
+                let b::Loop::Edges { edges } = l else {
+                    continue;
+                };
                 for e in edges {
                     for &v in &rec.edges[e.edge as usize].vertices {
-                        r = rec.vertices[v as usize].point.iter().fold(r, |r, c| r.max(c.abs()));
+                        r = rec.vertices[v as usize]
+                            .point
+                            .iter()
+                            .fold(r, |r, c| r.max(c.abs()));
                     }
                 }
             }
         }
         r
     };
-    rec.regions.iter().skip(1).map(|r| r.shells.iter().map(|&s| reach(s)).collect()).collect()
+    rec.regions
+        .iter()
+        .skip(1)
+        .map(|r| r.shells.iter().map(|&s| reach(s)).collect())
+        .collect()
 }
 
 /// The sealed void's record: the solid region lists the outer box first, then the void's box;
@@ -229,9 +296,18 @@ fn outer_first(a: &Arrays, at: &str) {
 /// The arrays with every region's shells listed in reverse: each shell's block (its counts and
 /// its face uses) moved, nothing else touched.
 fn shells_reversed(a: &Arrays) -> Arrays {
-    use crate::isolated::flat::{FACEUSE_FACE, FACEUSE_ORIENTATION, REGION_SHELL_COUNT, SHELL_FACEUSE_COUNT, SHELL_POINT_TYPE, SHELL_WIRE_EDGE_COUNT};
+    use crate::isolated::flat::{
+        FACEUSE_FACE, FACEUSE_ORIENTATION, REGION_SHELL_COUNT, SHELL_FACEUSE_COUNT,
+        SHELL_POINT_TYPE, SHELL_WIRE_EDGE_COUNT,
+    };
     let mut p = a.clone();
-    let blocks = [SHELL_FACEUSE_COUNT, SHELL_WIRE_EDGE_COUNT, SHELL_POINT_TYPE, FACEUSE_FACE, FACEUSE_ORIENTATION];
+    let blocks = [
+        SHELL_FACEUSE_COUNT,
+        SHELL_WIRE_EDGE_COUNT,
+        SHELL_POINT_TYPE,
+        FACEUSE_FACE,
+        FACEUSE_ORIENTATION,
+    ];
     for id in blocks {
         p.ints.get_mut(&id).unwrap().clear();
     }
@@ -250,7 +326,10 @@ fn shells_reversed(a: &Arrays) -> Arrays {
                 p.ints.get_mut(&id).unwrap().push(v);
             }
             for id in [FACEUSE_FACE, FACEUSE_ORIENTATION] {
-                p.ints.get_mut(&id).unwrap().extend_from_slice(&a.ints[&id][uses.clone()]);
+                p.ints
+                    .get_mut(&id)
+                    .unwrap()
+                    .extend_from_slice(&a.ints[&id][uses.clone()]);
             }
         }
     }
@@ -280,7 +359,10 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     let (record, _, prepared, _) = imported.to_native_prepared().unwrap();
     let prepared = prepared.expect("the exact containment test established the outer shell");
     let rebuilt = crate::isolated::Brep::from_record(&record, true).unwrap();
-    assert_eq!(prepared.to_native_ordered().unwrap().0, rebuilt.to_native_ordered().unwrap().0);
+    assert_eq!(
+        prepared.to_native_ordered().unwrap().0,
+        rebuilt.to_native_ordered().unwrap().0
+    );
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
 
@@ -386,15 +468,27 @@ fn nurbs_weights_far_from_the_origin_compare_within_their_rounding() {
         std::f64::consts::FRAC_1_SQRT_2,
         1.0,
     ];
-    let (uk, vk) = ([2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
-    let make = |w: &[f64]| super::convert::bspline_surface_from_arrays(&pts, w, &uk, &vk, 2, 2).unwrap();
+    let (uk, vk) = (
+        [2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    let make =
+        |w: &[f64]| super::convert::bspline_surface_from_arrays(&pts, w, &uk, &vk, 2, 2).unwrap();
     let s = make(&w);
 
     // weights 4e-12 apart at coordinates of 200 are the same NURBS; 1e-9 apart are not
     w[1] += 4e-12;
-    assert!(super::convert::same_nurbs(s.gw_nurb().unwrap(), make(&w).gw_nurb().unwrap(), 0.01));
+    assert!(super::convert::same_nurbs(
+        s.gw_nurb().unwrap(),
+        make(&w).gw_nurb().unwrap(),
+        0.01
+    ));
     w[1] += 1e-9;
-    assert!(!super::convert::same_nurbs(s.gw_nurb().unwrap(), make(&w).gw_nurb().unwrap(), 0.01));
+    assert!(!super::convert::same_nurbs(
+        s.gw_nurb().unwrap(),
+        make(&w).gw_nurb().unwrap(),
+        0.01
+    ));
 }
 
 /// A Ø1 × 1000 cylinder 1600 below the origin drafted 0.02° in about its base: its top circle (r
@@ -406,7 +500,16 @@ fn a_drafted_circle_far_from_the_origin_comes_back_as_written() {
     let (big, h, angle) = (0.5, 1000.0, 0.02f64.to_radians());
     let small = big - h * det::tan(angle);
     let cyl = make_cylinder([0.0, 0.0, -1600.0], big, h).unwrap();
-    let drafted = super::offset::draft(&cyl, &[[big, 0.0, -1100.0]], 1e-5, [0.0, 0.0, -1600.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], angle).unwrap();
+    let drafted = super::offset::draft(
+        &cyl,
+        &[[big, 0.0, -1100.0]],
+        1e-5,
+        [0.0, 0.0, -1600.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        angle,
+    )
+    .unwrap();
     let back = from_arrays(&to_arrays(&drafted).unwrap()).unwrap();
     let want = PI * h * (big * big + big * small + small * small) / 3.0;
     let v = volume(&back, 1e-9).unwrap();
@@ -424,13 +527,21 @@ fn a_hole_cut_a_hair_across_a_torus_seam_comes_back() {
     use crate::isolated::flat::{CURVE_CIRCLE, EDGE_CIRCLE_RADIUS, EDGE_CURVE_TYPE};
     let torus = make_torus([0.0; 3], 1500.0, 400.0).unwrap();
     let hole = make_cylinder([1899.3937162045017, 47.9949043425656, -200.0], 48.0, 200.0).unwrap();
-    let cut = boolean(&torus, &hole, BooleanOp::Subtract).unwrap().unwrap();
+    let cut = boolean(&torus, &hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
     let want = volume(&cut, 1e-9).unwrap();
     let arrays = to_arrays(&cut).unwrap();
-    let circles = arrays.ints[&EDGE_CURVE_TYPE].iter().filter(|&&t| t == i64::from(CURVE_CIRCLE)).count();
+    let circles = arrays.ints[&EDGE_CURVE_TYPE]
+        .iter()
+        .filter(|&&t| t == i64::from(CURVE_CIRCLE))
+        .count();
     let radii = &arrays.reals[&EDGE_CIRCLE_RADIUS];
     assert_eq!(radii.len(), circles);
-    assert!(radii.iter().any(|r| (r - 1900.0).abs() <= 1e-9 * 1900.0), "no circle of radius 1900 among {radii:?}");
+    assert!(
+        radii.iter().any(|r| (r - 1900.0).abs() <= 1e-9 * 1900.0),
+        "no circle of radius 1900 among {radii:?}"
+    );
     let back = from_arrays(&arrays).unwrap();
     assert_eq!(counts(&back).unwrap(), counts(&cut).unwrap());
     let v = volume(&back, 1e-9).unwrap();
@@ -472,7 +583,14 @@ fn run_out_tool(arc_deg: f64, cutter_radius: f64) -> Body {
         line(high_before, high_after),
         line(high_after, after),
     ];
-    super::sweep::revolve(&profile, [0.0, root + cutter_radius, z], [1.0, 0.0, 0.0], FRAC_PI_2, true).unwrap()
+    super::sweep::revolve(
+        &profile,
+        [0.0, root + cutter_radius, z],
+        [1.0, 0.0, 0.0],
+        FRAC_PI_2,
+        true,
+    )
+    .unwrap()
 }
 
 /// What [`a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body`] says of the floor that
@@ -500,7 +618,10 @@ enum Floor {
 #[test]
 fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
     use crate::isolated::check::CheckLevel;
-    use crate::isolated::flat::{FACE_TORUS_AXIS, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS, FACE_TORUS_ORIGIN, FACE_TORUS_REF_DIRECTION};
+    use crate::isolated::flat::{
+        FACE_TORUS_AXIS, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS, FACE_TORUS_ORIGIN,
+        FACE_TORUS_REF_DIRECTION,
+    };
     let cases = [
         (5.0, 25.0, Floor::Any),
         (2.0, 25.0, Floor::Any),
@@ -517,25 +638,49 @@ fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
         let arrays = to_arrays(&tool).unwrap();
         let made = &arrays.reals[&FACE_TORUS_MAJOR_RADIUS];
         assert_eq!(made.len(), 1, "{at}: the floor is one torus");
-        assert!(rel(made[0], 13.725 + cutter_radius) < 1e-12, "{at}: major radius {}", made[0]);
+        assert!(
+            rel(made[0], 13.725 + cutter_radius) < 1e-12,
+            "{at}: major radius {}",
+            made[0]
+        );
         let back = from_arrays(&arrays).unwrap();
         let again = to_arrays(&back).unwrap();
         // how many tori the arrays that come back name: the floor, or none where it is its form
-        let named = again.reals.get(&FACE_TORUS_MAJOR_RADIUS).map_or(0, Vec::len);
+        let named = again
+            .reals
+            .get(&FACE_TORUS_MAJOR_RADIUS)
+            .map_or(0, Vec::len);
         if floor == Floor::ItsOwnTorus || (floor == Floor::ItsFormOrItsOwnTorus && named > 0) {
-            for id in [FACE_TORUS_ORIGIN, FACE_TORUS_AXIS, FACE_TORUS_REF_DIRECTION, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS] {
+            for id in [
+                FACE_TORUS_ORIGIN,
+                FACE_TORUS_AXIS,
+                FACE_TORUS_REF_DIRECTION,
+                FACE_TORUS_MAJOR_RADIUS,
+                FACE_TORUS_MINOR_RADIUS,
+            ] {
                 let (was, is) = (&arrays.reals[&id], &again.reals[&id]);
                 assert_eq!(was.len(), is.len(), "{at}: array {id}");
                 for (a, b) in was.iter().zip(is) {
-                    assert!((a - b).abs() <= 8.0 * f64::EPSILON * (1.0 + a.abs()), "{at}: array {id}: {a} came back {b}");
+                    assert!(
+                        (a - b).abs() <= 8.0 * f64::EPSILON * (1.0 + a.abs()),
+                        "{at}: array {id}: {a} came back {b}"
+                    );
                 }
             }
         }
-        assert!(super::check(&back, CheckLevel::All).unwrap().is_valid(), "{at}: the tool");
+        assert!(
+            super::check(&back, CheckLevel::All).unwrap().is_valid(),
+            "{at}: the tool"
+        );
         let shaft = make_cylinder([0.0; 3], 15.75, 60.0).unwrap();
-        let cut = boolean(&shaft, &back, BooleanOp::Subtract).unwrap().unwrap();
+        let cut = boolean(&shaft, &back, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
         let cut = from_arrays(&to_arrays(&cut).unwrap()).unwrap();
-        assert!(super::check(&cut, CheckLevel::All).unwrap().is_valid(), "{at}: the shaft cut with it");
+        assert!(
+            super::check(&cut, CheckLevel::All).unwrap().is_valid(),
+            "{at}: the shaft cut with it"
+        );
     }
 }
 
@@ -550,7 +695,10 @@ fn a_torus_named_off_its_form_is_not_put_on_the_form() {
     }
     let again = to_arrays(&from_arrays(&arrays).unwrap()).unwrap();
     let radii = &again.reals[&FACE_TORUS_MAJOR_RADIUS];
-    assert!(!radii.is_empty() && radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
+    assert!(
+        !radii.is_empty() && radii.iter().all(|r| (r - 10.0).abs() < 1e-9),
+        "{radii:?}"
+    );
 }
 
 /// What the record of `body` writes for each face on an implicit offset surface, which it cannot
@@ -589,14 +737,21 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
         let mut out = Vec::new();
         for (i, &f) in b.face_list().iter().enumerate() {
             let face = b.face(f)?;
-            let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
-            let Some((net, bound)) = crate::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else {
+                continue;
+            };
+            let Some((net, bound)) = crate::offset::certified_offset_net(k, s, t / 2.0)? else {
+                continue;
+            };
             let d = face.uv_domain;
             let mut grid = Vec::new();
             for a in 0..=60 {
                 for c in 0..=60 {
                     let at = |lo: f64, hi: f64, n: i32| lo + (hi - lo) * f64::from(n) / 60.0;
-                    let uv = solidcore::Point2::new(at(d.u_min(), d.u_max(), a), at(d.v_min(), d.v_max(), c));
+                    let uv = solidcore::Point2::new(
+                        at(d.u_min(), d.u_max(), a),
+                        at(d.v_min(), d.v_max(), c),
+                    );
                     grid.push((uv, s.evaluate_point(k, uv)?));
                 }
             }
@@ -614,9 +769,19 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
             for (uv, p) in grid {
                 sampled = sampled.max((written.evaluate_point(k, *uv)? - *p).length());
             }
-            let nurb = |s| super::convert::bspline_surface_part(k, s).unwrap().and_then(|p| p.gw_nurb().cloned()).unwrap();
+            let nurb = |s| {
+                super::convert::bspline_surface_part(k, s)
+                    .unwrap()
+                    .and_then(|p| p.gw_nurb().cloned())
+                    .unwrap()
+            };
             let same = super::convert::same_nurbs(&nurb(&written), &nurb(net), 0.0);
-            out.push(StandIn { face: *i, stated: stated[*i], sampled, certified: same.then_some(*bound) });
+            out.push(StandIn {
+                face: *i,
+                stated: stated[*i],
+                sampled,
+                certified: same.then_some(*bound),
+            });
         }
         Ok(Some(out))
     })
@@ -626,7 +791,9 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
 
 /// The largest edge tolerance `body`'s record writes (EDGE_TOLERANCE is twice the tolerance).
 fn largest_edge_tolerance(body: &Body) -> f64 {
-    to_arrays(body).unwrap().reals[&crate::isolated::flat::EDGE_TOLERANCE].iter().fold(0.0, |m: f64, &t| m.max(t / 2.0))
+    to_arrays(body).unwrap().reals[&crate::isolated::flat::EDGE_TOLERANCE]
+        .iter()
+        .fold(0.0, |m: f64, &t| m.max(t / 2.0))
 }
 
 /// #21926: the fin of `examples/regressions/fins_joined_into_their_hub.json` without its trim, a
@@ -644,8 +811,14 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     let line = |start: [f64; 3], end: [f64; 3]| vec![Curve::Line { start, end }];
     let sheet = super::sweep::loft(
         &[
-            line([-9.641814145318946, 0.0, -16.68578720333266], [9.641814145300943, 0.0, 6.29554609021679]),
-            line([-12.990381056768296, 30.0, -12.5], [12.9903810567683, 30.0, 2.5]),
+            line(
+                [-9.641814145318946, 0.0, -16.68578720333266],
+                [9.641814145300943, 0.0, 6.29554609021679],
+            ),
+            line(
+                [-12.990381056768296, 30.0, -12.5],
+                [12.9903810567683, 30.0, 2.5],
+            ),
         ],
         1,
         false,
@@ -657,28 +830,49 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     let shelled = Body::from_kernel(
         super::run("shell_brep", |k| {
             use solidcore::offset::offset_executive::p2::{OffsetOptions, ShellOptions};
-            let offset = OffsetOptions { distance: -0.2, extend_convex_edges: true, merge_results: true };
-            let options = ShellOptions { offset, create_offset_solid: true, merge_sheet_side_walls: true };
+            let offset = OffsetOptions {
+                distance: -0.2,
+                extend_convex_edges: true,
+                merge_results: true,
+            };
+            let options = ShellOptions {
+                offset,
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
             solidcore::offset::thin_features::shell_brep(k, &fin.kernel(), options, &[])
         })
         .unwrap(),
     );
     let mut written = Vec::new();
-    for (name, body, faces) in [("thickened", &fin, [6, 12, 8]), ("shelled", &shelled, [12, 24, 16])] {
+    for (name, body, faces) in [
+        ("thickened", &fin, [6, 12, 8]),
+        ("shelled", &shelled, [12, 24, 16]),
+    ] {
         assert_eq!(counts(body).unwrap(), faces, "{name}");
         let stand_ins = offset_stand_ins(body);
-        let [s] = stand_ins.as_slice() else { panic!("{name}: one offset face, not {stand_ins:?}") };
+        let [s] = stand_ins.as_slice() else {
+            panic!("{name}: one offset face, not {stand_ins:?}")
+        };
         assert_eq!((s.face, s.stated), (5, 1e-5), "{name}: {s:?}");
-        assert!(s.sampled <= s.stated, "{name}: the spline is outside the face's tolerance: {s:?}");
+        assert!(
+            s.sampled <= s.stated,
+            "{name}: the spline is outside the face's tolerance: {s:?}"
+        );
         written.extend(stand_ins.into_iter().map(|s| (name, s)));
     }
     for (name, s) in written {
-        let bound = s.certified.unwrap_or_else(|| panic!("{name}: the written spline is not the certified net: {s:?}"));
+        let bound = s.certified.unwrap_or_else(|| {
+            panic!("{name}: the written spline is not the certified net: {s:?}")
+        });
         assert!(bound <= s.stated / 2.0, "{name}: {s:?}");
     }
     // the shell raised edge tolerances past twice the face's: half the largest is past the face's
     let largest = largest_edge_tolerance(&shelled);
-    assert!(largest > 2.0 * 1e-5 && largest_edge_tolerance(&fin) == 1e-5, "{largest}");
+    assert!(
+        largest > 2.0 * 1e-5 && largest_edge_tolerance(&fin) == 1e-5,
+        "{largest}"
+    );
 }
 
 /// A rotated cuboid keeps its geometry when each plane origin moves within its plane.
@@ -687,11 +881,26 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
 fn a_planar_body_record_stabilizes_after_one_import() {
     use crate::isolated::Brep;
     let (s, c) = det::sin_cos(0.37_f64);
-    let matrix = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
-    let body = Brep::make_box([1., -2., 3.], [10., 20., 30.]).unwrap().transformed(&matrix).unwrap();
+    let matrix = [
+        [c, s, 0., 0.],
+        [-s, c, 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 0., 1.],
+    ];
+    let body = Brep::make_box([1., -2., 3.], [10., 20., 30.])
+        .unwrap()
+        .transformed(&matrix)
+        .unwrap();
     let mut rec = body.to_native().unwrap();
     for f in &mut rec.faces {
-        let b::Surface::Plane { origin, u_axis, v_axis } = &mut f.surface else { panic!("expected a plane") };
+        let b::Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = &mut f.surface
+        else {
+            panic!("expected a plane")
+        };
         // O' = O + 2U - 3V, (u',v') = (u-2,v+3): exactly the same affine surface.
         for i in 0..3 {
             origin[i] += 2.0 * u_axis[i] - 3.0 * v_axis[i];
@@ -699,7 +908,9 @@ fn a_planar_body_record_stabilizes_after_one_import() {
         f.domain[0] = f.domain[0].map(|t| t - 2.0);
         f.domain[1] = f.domain[1].map(|t| t + 3.0);
         for l in &mut f.loops {
-            let b::Loop::Edges { edges } = l else { panic!("expected edges") };
+            let b::Loop::Edges { edges } = l else {
+                panic!("expected edges")
+            };
             for e in edges {
                 match &mut e.pcurve {
                     b::Curve2::Spline { points, .. } => {
@@ -724,13 +935,20 @@ fn a_planar_body_record_stabilizes_after_one_import() {
     for round in 1..=8 {
         let back = Brep::from_record(&rec, true).unwrap();
         let next = back.to_native().unwrap();
-        assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "round {round}: record changed");
+        assert!(
+            serde_json::to_vec(&next).unwrap() == first_bytes,
+            "round {round}: record changed"
+        );
         assert_eq!(back.counts().unwrap(), [6, 12, 8]);
         let m = back.mass_properties(1e-8).unwrap();
         assert!(rel(m.volume, 6000.0) < 1e-9);
         assert!(rel(m.area, 2200.0) < 1e-9);
         let centroid = [6.0 * c - 8.0 * s, 6.0 * s + 8.0 * c, 18.0];
-        let moments = [650000.0 * c * c + 500000.0 * s * s, 650000.0 * s * s + 500000.0 * c * c, 250000.0];
+        let moments = [
+            650000.0 * c * c + 500000.0 * s * s,
+            650000.0 * s * s + 500000.0 * c * c,
+            250000.0,
+        ];
         let products = [0.0, 0.0, -150000.0 * c * s];
         for i in 0..3 {
             assert!((m.centroid[i] - centroid[i]).abs() < 1e-7);
@@ -760,7 +978,10 @@ fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
     use crate::isolated::Brep;
     let (r, big, h) = (3.15, 6.5, 3.35);
     let body = Brep::make_cone([3620.0, 30.0, 5.65], r, big, h).unwrap();
-    let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+    let first = Brep::from_record(&body.to_native().unwrap(), true)
+        .unwrap()
+        .to_native()
+        .unwrap();
     let first_bytes = serde_json::to_vec(&first).unwrap();
     let counts = Brep::from_record(&first, true).unwrap().counts().unwrap();
     let want = PI * h / 3.0 * (r * r + r * big + big * big);
@@ -768,7 +989,10 @@ fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
     for round in 1..=6 {
         let back = Brep::from_record(&rec, true).unwrap();
         let next = back.to_native().unwrap();
-        assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "round {round}: record changed");
+        assert!(
+            serde_json::to_vec(&next).unwrap() == first_bytes,
+            "round {round}: record changed"
+        );
         assert_eq!(back.counts().unwrap(), counts);
         let v = back.volume(1e-9).unwrap();
         assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");

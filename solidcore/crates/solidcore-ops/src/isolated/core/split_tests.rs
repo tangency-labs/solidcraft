@@ -6,11 +6,11 @@
 //! [`crate::isolated::ssi::Surface`] describes them.
 
 use super::split::{split_body, split_body_by_sheet, split_faces};
-use super::{Body, area, counts, make_box, to_arrays, volume};
-use crate::isolated::Error;
+use super::{area, counts, make_box, to_arrays, volume, Body};
 use crate::isolated::export::native;
 use crate::isolated::ssi::Spec;
-use crate::sweep::{Curve, SweepFrame, sweep_placed};
+use crate::isolated::Error;
+use crate::sweep::{sweep_placed, Curve, SweepFrame};
 use solidcore_record::brep::{Face, Surface};
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -23,12 +23,25 @@ fn cube() -> Body {
 
 /// The plane x = `at` over u (along y) and v (along z) in `[-1, 11]`: it reaches over the cube.
 fn plane_x(at: f64) -> Spec {
-    Spec::Plane { origin: [at, 0.0, 0.0], xaxis: Y, yaxis: Z, u: [-1.0, 11.0], v: [-1.0, 11.0] }
+    Spec::Plane {
+        origin: [at, 0.0, 0.0],
+        xaxis: Y,
+        yaxis: Z,
+        u: [-1.0, 11.0],
+        v: [-1.0, 11.0],
+    }
 }
 
 /// The cylinder of radius 3 about the vertical line through (5, 5), from z = -1 to 11.
 fn cylinder() -> Spec {
-    Spec::Cylinder { origin: [5.0, 5.0, 0.0], xaxis: X, yaxis: Y, radius: 3.0, angle_deg: [0.0, 360.0], height: [-1.0, 11.0] }
+    Spec::Cylinder {
+        origin: [5.0, 5.0, 0.0],
+        xaxis: X,
+        yaxis: Y,
+        radius: 3.0,
+        angle_deg: [0.0, 360.0],
+        height: [-1.0, 11.0],
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,23 +64,45 @@ fn case(name: &str) -> (Op, Expect) {
     let all: Vec<usize> = (0..6).collect();
     match name {
         // Four faces cross x = 5, each cut in two; the four edges along x are cut at it.
-        "split_faces_by_a_plane" => (Op::Faces(all, vec![plane_x(5.0)]), Expect::Split(1000.0, [10, 20, 12], 4)),
+        "split_faces_by_a_plane" => (
+            Op::Faces(all, vec![plane_x(5.0)]),
+            Expect::Split(1000.0, [10, 20, 12], 4),
+        ),
         // The cylinder meets the top and the bottom in a circle each: a disc and a holed face.
-        "split_faces_by_a_cylinder" => (Op::Faces(all, vec![cylinder()]), Expect::Split(1000.0, [8, 14, 10], 2)),
+        "split_faces_by_a_cylinder" => (
+            Op::Faces(all, vec![cylinder()]),
+            Expect::Split(1000.0, [8, 14, 10], 2),
+        ),
         // Two planes in turn, the second cutting the first's pieces.
-        "split_faces_by_two_planes" => (Op::Faces(all, vec![plane_x(3.0), plane_x(7.0)]), Expect::Split(1000.0, [14, 28, 16], 8)),
+        "split_faces_by_two_planes" => (
+            Op::Faces(all, vec![plane_x(3.0), plane_x(7.0)]),
+            Expect::Split(1000.0, [14, 28, 16], 8),
+        ),
         "split_faces_missed_by_the_tool" => (Op::Faces(all, vec![plane_x(20.0)]), Expect::NoCut),
-        "split_body_by_a_plane" => (Op::Body(plane_x(3.0)), Expect::Halves(300.0, [6, 12, 8], 700.0, [6, 12, 8])),
+        "split_body_by_a_plane" => (
+            Op::Body(plane_x(3.0)),
+            Expect::Halves(300.0, [6, 12, 8], 700.0, [6, 12, 8]),
+        ),
         // A tool that misses leaves both parts the whole body.
-        "split_body_missed_by_the_tool" => (Op::Body(plane_x(20.0)), Expect::Halves(1000.0, [6, 12, 8], 1000.0, [6, 12, 8])),
+        "split_body_missed_by_the_tool" => (
+            Op::Body(plane_x(20.0)),
+            Expect::Halves(1000.0, [6, 12, 8], 1000.0, [6, 12, 8]),
+        ),
         _ => panic!("no case {name}"),
     }
 }
 
 #[derive(Debug, PartialEq)]
 enum Measured {
-    Split { volume: f64, counts: [usize; 3], made: Vec<usize> },
-    Halves { volumes: [f64; 2], counts: [[usize; 3]; 2] },
+    Split {
+        volume: f64,
+        counts: [usize; 3],
+        made: Vec<usize>,
+    },
+    Halves {
+        volumes: [f64; 2],
+        counts: [[usize; 3]; 2],
+    },
     NoCut,
 }
 
@@ -78,7 +113,8 @@ fn rel(a: f64, b: f64) -> f64 {
 }
 
 fn valid(name: &str, b: &Body) {
-    let (rec, _) = native(&to_arrays(b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
+    let (rec, _) =
+        native(&to_arrays(b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
     crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
 }
 
@@ -87,13 +123,30 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
     match (&expect, &got) {
         (_, Err(g)) => panic!("{name}: {who} failed: {g}"),
         (Expect::NoCut, Ok(m)) => assert_eq!(*m, Measured::NoCut, "{name}: {who}"),
-        (Expect::Split(v, n, total), Ok(Measured::Split { volume, counts, made })) => {
-            assert!(rel(*volume, *v) < 1e-9, "{name}: {who} volume {volume} vs analytic {v}");
+        (
+            Expect::Split(v, n, total),
+            Ok(Measured::Split {
+                volume,
+                counts,
+                made,
+            }),
+        ) => {
+            assert!(
+                rel(*volume, *v) < 1e-9,
+                "{name}: {who} volume {volume} vs analytic {v}"
+            );
             assert_eq!(counts, n, "{name}: {who} counts");
-            assert_eq!(made.iter().sum::<usize>(), *total, "{name}: {who} faces made {made:?}");
+            assert_eq!(
+                made.iter().sum::<usize>(),
+                *total,
+                "{name}: {who} faces made {made:?}"
+            );
         }
         (Expect::Halves(v0, n0, v1, n1), Ok(Measured::Halves { volumes, counts })) => {
-            assert!(rel(volumes[0], *v0) < 1e-9 && rel(volumes[1], *v1) < 1e-9, "{name}: {who} volumes {volumes:?} vs {v0} {v1}");
+            assert!(
+                rel(volumes[0], *v0) < 1e-9 && rel(volumes[1], *v1) < 1e-9,
+                "{name}: {who} volumes {volumes:?} vs {v0} {v1}"
+            );
             assert_eq!(counts, &[*n0, *n1], "{name}: {who} counts");
         }
         (e, Ok(m)) => panic!("{name}: {who} gave {m:?}, expected {e:?}"),
@@ -110,7 +163,11 @@ fn solidcore_case(name: &str) -> Got {
                 None => Measured::NoCut,
                 Some((b, made)) => {
                     valid(name, &b);
-                    Measured::Split { volume: volume(&b, 1e-8).unwrap(), counts: counts(&b).unwrap(), made }
+                    Measured::Split {
+                        volume: volume(&b, 1e-8).unwrap(),
+                        counts: counts(&b).unwrap(),
+                        made,
+                    }
                 }
             })
         }
@@ -155,21 +212,59 @@ cases!(
 fn hostile_arguments_are_refused() {
     let b = cube();
     let p = plane_x(5.0);
-    assert_eq!(split_faces(&b, &[], &[&p]).err(), Some(Error::Argument), "no face");
-    assert_eq!(split_faces(&b, &[0], &[]).err(), Some(Error::Argument), "no tool");
-    assert_eq!(split_faces(&b, &[0, 0], &[&p]).err(), Some(Error::Argument), "a face twice");
-    assert_eq!(split_faces(&b, &[6], &[&p]).err(), Some(Error::Argument), "no face 6");
-    assert_eq!(split_faces(&b, &[usize::MAX], &[&p]).err(), Some(Error::Argument), "no face usize::MAX");
+    assert_eq!(
+        split_faces(&b, &[], &[&p]).err(),
+        Some(Error::Argument),
+        "no face"
+    );
+    assert_eq!(
+        split_faces(&b, &[0], &[]).err(),
+        Some(Error::Argument),
+        "no tool"
+    );
+    assert_eq!(
+        split_faces(&b, &[0, 0], &[&p]).err(),
+        Some(Error::Argument),
+        "a face twice"
+    );
+    assert_eq!(
+        split_faces(&b, &[6], &[&p]).err(),
+        Some(Error::Argument),
+        "no face 6"
+    );
+    assert_eq!(
+        split_faces(&b, &[usize::MAX], &[&p]).err(),
+        Some(Error::Argument),
+        "no face usize::MAX"
+    );
     let many = vec![&p; super::split::MAX_TOOLS + 1];
-    assert_eq!(split_faces(&b, &[0], &many).err(), Some(Error::Argument), "too many tools");
+    assert_eq!(
+        split_faces(&b, &[0], &many).err(),
+        Some(Error::Argument),
+        "too many tools"
+    );
     let faces: Vec<usize> = (0..=super::split::MAX_FACES).collect();
-    assert_eq!(split_faces(&b, &faces, &[&p]).err(), Some(Error::Argument), "too many faces");
+    assert_eq!(
+        split_faces(&b, &faces, &[&p]).err(),
+        Some(Error::Argument),
+        "too many faces"
+    );
 }
 
 /// The one-face sheet [0, 10]^2 on z = 0: the line along x from the origin swept 10 along y.
 fn square_sheet() -> Body {
-    let line = |end: [f64; 3]| Curve::Line { start: [0.0; 3], end };
-    sweep_placed(&[line([10.0, 0.0, 0.0])], &[line([0.0, 10.0, 0.0])], SweepFrame::Follow, false).unwrap().0
+    let line = |end: [f64; 3]| Curve::Line {
+        start: [0.0; 3],
+        end,
+    };
+    sweep_placed(
+        &[line([10.0, 0.0, 0.0])],
+        &[line([0.0, 10.0, 0.0])],
+        SweepFrame::Follow,
+        false,
+    )
+    .unwrap()
+    .0
 }
 
 /// A sheet is no solid to split in two (`SMLIB_ERR_NOT_SOLID`).
@@ -177,7 +272,10 @@ fn square_sheet() -> Body {
 fn a_sheet_is_not_split_into_two_bodies() {
     let sheet = square_sheet();
     assert!(rel(area(&sheet, 1e-8).unwrap(), 100.0) < 1e-9);
-    assert_eq!(split_body(&sheet, &plane_x(5.0)).err(), Some(Error::NotSolid));
+    assert_eq!(
+        split_body(&sheet, &plane_x(5.0)).err(),
+        Some(Error::NotSolid)
+    );
 }
 
 /// A tool that runs into a face and ends inside it leaves a crack in it, which cuts nothing off:
@@ -187,12 +285,28 @@ fn a_sheet_is_not_split_into_two_bodies() {
 #[test]
 fn a_tool_that_ends_inside_the_face_stops_short() {
     let sheet = square_sheet();
-    let strip = |at: f64, to: f64| Spec::Plane { origin: [at, 0.0, 0.0], xaxis: Y, yaxis: Z, u: [-1.0, to], v: [-1.0, 1.0] };
-    assert_eq!(split_faces(&sheet, &[0], &[&strip(5.0, 5.0)]).err(), Some(Error::ToolStopsShort));
-    let (cut, made) = split_faces(&sheet, &[0], &[&strip(5.0, 11.0)]).unwrap().expect("the strip crosses the sheet");
+    let strip = |at: f64, to: f64| Spec::Plane {
+        origin: [at, 0.0, 0.0],
+        xaxis: Y,
+        yaxis: Z,
+        u: [-1.0, to],
+        v: [-1.0, 1.0],
+    };
+    assert_eq!(
+        split_faces(&sheet, &[0], &[&strip(5.0, 5.0)]).err(),
+        Some(Error::ToolStopsShort)
+    );
+    let (cut, made) = split_faces(&sheet, &[0], &[&strip(5.0, 11.0)])
+        .unwrap()
+        .expect("the strip crosses the sheet");
     valid("crossed sheet", &cut);
     assert_eq!(made, [1]);
-    assert!(split_faces(&sheet, &[0], &[&strip(20.0, 11.0)]).unwrap().is_none(), "a strip that misses the sheet");
+    assert!(
+        split_faces(&sheet, &[0], &[&strip(20.0, 11.0)])
+            .unwrap()
+            .is_none(),
+        "a strip that misses the sheet"
+    );
 }
 
 /// A sheet is no solid to split by a closed tool either: the whole sphere's split (the body's
@@ -200,7 +314,14 @@ fn a_tool_that_ends_inside_the_face_stops_short() {
 #[test]
 fn a_sheet_is_not_split_by_a_whole_sphere() {
     let sheet = square_sheet();
-    let ball = Spec::Sphere { center: [5.0, 5.0, 0.0], xaxis: X, yaxis: Y, radius: 3.0, lon_deg: [0.0, 360.0], lat_deg: [-90.0, 90.0] };
+    let ball = Spec::Sphere {
+        center: [5.0, 5.0, 0.0],
+        xaxis: X,
+        yaxis: Y,
+        radius: 3.0,
+        lon_deg: [0.0, 360.0],
+        lat_deg: [-90.0, 90.0],
+    };
     assert_eq!(split_body(&sheet, &ball).err(), Some(Error::NotSolid));
 }
 
@@ -211,7 +332,9 @@ fn lid(side: bool) -> Body {
     let (rec, order) = slab.to_record().unwrap();
     // the plane face lying in `axis` = 5
     let at_5 = |f: &Face, axis: usize| matches!(&f.surface, Surface::Plane { origin, u_axis, v_axis } if origin[axis] == 5.0 && u_axis[axis] == 0.0 && v_axis[axis] == 0.0);
-    let gone: Vec<usize> = (0..rec.faces.len()).filter(|&i| !(at_5(&rec.faces[i], 2) || (side && at_5(&rec.faces[i], 0)))).collect();
+    let gone: Vec<usize> = (0..rec.faces.len())
+        .filter(|&i| !(at_5(&rec.faces[i], 2) || (side && at_5(&rec.faces[i], 0))))
+        .collect();
     assert_eq!(gone.len(), if side { 4 } else { 5 });
     crate::trim::remove_faces(&slab, &order, &gone).unwrap()
 }
@@ -223,11 +346,16 @@ fn lid(side: bool) -> Body {
 fn split_body_by_an_l_sheet() {
     let (c, sheet) = (cube(), lid(true));
     for face in 0..2 {
-        let (b, f) = split_body_by_sheet(&c, &sheet, face).unwrap().expect("the sheet divides the cube");
+        let (b, f) = split_body_by_sheet(&c, &sheet, face)
+            .unwrap()
+            .expect("the sheet divides the cube");
         valid("L sheet", &b);
         valid("L sheet", &f);
         let (vb, vf) = (volume(&b, 1e-8).unwrap(), volume(&f, 1e-8).unwrap());
-        assert!(rel(vb.min(vf), 250.0) < 1e-9 && rel(vb.max(vf), 750.0) < 1e-9, "face {face}: {vb} + {vf}");
+        assert!(
+            rel(vb.min(vf), 250.0) < 1e-9 && rel(vb.max(vf), 750.0) < 1e-9,
+            "face {face}: {vb} + {vf}"
+        );
     }
 }
 
@@ -236,11 +364,20 @@ fn split_body_by_an_l_sheet() {
 #[test]
 fn split_by_a_sheet_refuses() {
     let (c, sheet) = (cube(), lid(true));
-    assert_eq!(split_body_by_sheet(&c, &make_box([-20.0; 3], [25.0, 40.0, 25.0]).unwrap(), 0).err(), Some(Error::Argument));
-    assert_eq!(split_body_by_sheet(&c, &sheet, 2).err(), Some(Error::Argument));
+    assert_eq!(
+        split_body_by_sheet(&c, &make_box([-20.0; 3], [25.0, 40.0, 25.0]).unwrap(), 0).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        split_body_by_sheet(&c, &sheet, 2).err(),
+        Some(Error::Argument)
+    );
     assert_eq!(split_body_by_sheet(&c, &c, 0).err(), Some(Error::Argument));
     assert!(split_body_by_sheet(&c, &lid(false), 0).unwrap().is_none());
-    assert_eq!(split_body_by_sheet(&sheet, &lid(false), 0).err(), Some(Error::NotSolid));
+    assert_eq!(
+        split_body_by_sheet(&sheet, &lid(false), 0).err(),
+        Some(Error::NotSolid)
+    );
 }
 
 /// The body split is never changed.
@@ -270,7 +407,13 @@ fn a_spline_sheet_is_cut_by_strips_inside_it() {
     assert_eq!(counts(&sheet).unwrap(), [1, 4, 4]);
     let whole = area(&sheet, 1e-8).unwrap();
     // The strip standing on the line from `o` along `d` (16 long), reaching past the sheet in z.
-    let strip = |o: [f64; 3], d: [f64; 3]| Spec::Plane { origin: o, xaxis: Z, yaxis: d, u: [-60.0, 60.0], v: [0.0, 16.0] };
+    let strip = |o: [f64; 3], d: [f64; 3]| Spec::Plane {
+        origin: o,
+        xaxis: Z,
+        yaxis: d,
+        u: [-60.0, 60.0],
+        v: [0.0, 16.0],
+    };
     let tools = [
         strip([12.0, 12.0, 0.0], X),
         strip([28.0, 12.0, 0.0], Y),
@@ -278,7 +421,9 @@ fn a_spline_sheet_is_cut_by_strips_inside_it() {
         strip([12.0, 28.0, 0.0], [0.0, -1.0, 0.0]),
     ];
     let tools: Vec<&Spec> = tools.iter().collect();
-    let (cut, made) = split_faces(&sheet, &[0], &tools).unwrap().expect("the strips cut the sheet");
+    let (cut, made) = split_faces(&sheet, &[0], &tools)
+        .unwrap()
+        .expect("the strips cut the sheet");
     valid("spline sheet", &cut);
     // The square's face and the holed sheet: four edges and vertices round each.
     assert_eq!(counts(&cut).unwrap(), [2, 8, 8]);

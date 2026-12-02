@@ -228,7 +228,9 @@ pub(crate) fn trace_local(
     let dir = crate::patches::taylor::normal(a, 0.5, 0.5);
     let start = [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
         .iter()
-        .find_map(|&(u, v)| crate::patches::taylor::separation(a, b, dir, (0.5, 0.5), (u, v, 0.0)))?;
+        .find_map(|&(u, v)| {
+            crate::patches::taylor::separation(a, b, dir, (0.5, 0.5), (u, v, 0.0))
+        })?;
     let grown = (-GROW, 1.0 + GROW, -GROW, 1.0 + GROW);
     let local = crate::patches::taylor::local_field(a, b, dir, grown, start, LOCAL_ORDER)?;
     let (lo, hi) = (GROW / (1.0 + 2.0 * GROW), (1.0 + GROW) / (1.0 + 2.0 * GROW));

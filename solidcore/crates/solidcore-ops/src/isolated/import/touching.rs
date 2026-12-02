@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 
 use solidcore_record::brep as b;
 
-use super::{R, Unsupported};
+use super::{Unsupported, R};
 
 /// A record whose touching solids share their edges and vertices again, with the pairs of shells
 /// that now touch: on their empty side they are one runtime shell in SMLib.
@@ -49,7 +49,11 @@ fn idx(i: usize) -> R<u32> {
 /// Whether two vertices of `brep` lie at the very same point: the cheap test that comes before
 /// [`shared`], which a record with no copies fails.
 pub(super) fn may_share(brep: &b::Brep) -> bool {
-    let mut points: Vec<[u64; 3]> = brep.vertices.iter().map(|v| v.point.map(f64::to_bits)).collect();
+    let mut points: Vec<[u64; 3]> = brep
+        .vertices
+        .iter()
+        .map(|v| v.point.map(f64::to_bits))
+        .collect();
     points.sort_unstable();
     points.windows(2).any(|w| matches!(w, [p, q] if p == q))
 }
@@ -61,7 +65,9 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     // material there.
     let mut face_shell: Vec<Option<(u32, bool)>> = vec![None; brep.faces.len()];
     for (s, shell) in brep.shells.iter().enumerate() {
-        let b::Shell::Faces { faces, .. } = shell else { continue };
+        let b::Shell::Faces { faces, .. } = shell else {
+            continue;
+        };
         let s = idx(s)?;
         for f in faces {
             if let Some(slot) = face_shell.get_mut(f.face as usize) {
@@ -90,12 +96,20 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     let closed = |s: u32| space.get(s as usize).copied().flatten().is_some();
 
     // The one closed shell of material each edge is in: two uses, both on faces of that shell.
-    let shell_of_face = |f: u32| face_shell.get(f as usize).copied().flatten().map(|(s, _)| s);
+    let shell_of_face = |f: u32| {
+        face_shell
+            .get(f as usize)
+            .copied()
+            .flatten()
+            .map(|(s, _)| s)
+    };
     let edge_shell: Vec<Option<u32>> = brep
         .edges
         .iter()
         .map(|e| match e.uses.as_slice() {
-            [p, q] => shell_of_face(p.face).filter(|&s| shell_of_face(q.face) == Some(s) && closed(s)),
+            [p, q] => {
+                shell_of_face(p.face).filter(|&s| shell_of_face(q.face) == Some(s) && closed(s))
+            }
             _ => None,
         })
         .collect();
@@ -131,7 +145,10 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     let mut by_point: BTreeMap<[u64; 3], Vec<u32>> = BTreeMap::new();
     for (v, vertex) in brep.vertices.iter().enumerate() {
         if let Some(Some(Some(_))) = vertex_shell.get(v) {
-            by_point.entry(vertex.point.map(f64::to_bits)).or_default().push(idx(v)?);
+            by_point
+                .entry(vertex.point.map(f64::to_bits))
+                .or_default()
+                .push(idx(v)?);
         }
     }
     let vertex_in = |v: u32| vertex_shell.get(v as usize).copied().flatten().flatten();
@@ -144,10 +161,14 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
         distinct.dedup();
         let around = |s: u32| space.get(s as usize).copied().flatten();
         let first = shells.first().copied();
-        if distinct.len() != group.len() || !shells.iter().all(|&s| around(s) == first.and_then(around)) {
+        if distinct.len() != group.len()
+            || !shells.iter().all(|&s| around(s) == first.and_then(around))
+        {
             continue;
         }
-        let (Some(&rep), Some(rep_shell)) = (group.first(), first) else { continue };
+        let (Some(&rep), Some(rep_shell)) = (group.first(), first) else {
+            continue;
+        };
         for (&v, &s) in group.iter().zip(&shells).skip(1) {
             if let Some(slot) = vertex_rep.get_mut(v as usize) {
                 *slot = rep;
@@ -160,7 +181,12 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     if joined.is_empty() {
         return Ok(None);
     }
-    let glued_vertex = |v: u32| vertex_rep.get(v as usize).copied().ok_or(Unsupported::Invalid("edge vertex"));
+    let glued_vertex = |v: u32| {
+        vertex_rep
+            .get(v as usize)
+            .copied()
+            .ok_or(Unsupported::Invalid("edge vertex"))
+    };
 
     // Edges of different shells between the same glued vertices, on the same curve and interval:
     // one edge.
@@ -179,11 +205,20 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     for (e, edge) in brep.edges.iter().enumerate() {
         let [p, q] = edge.vertices;
         if edge_shell.get(e).copied().flatten().is_some() && glued_end(p) && glued_end(q) {
-            between.entry([glued_vertex(p)?, glued_vertex(q)?]).or_default().push(idx(e)?);
+            between
+                .entry([glued_vertex(p)?, glued_vertex(q)?])
+                .or_default()
+                .push(idx(e)?);
         }
     }
-    let edge_at = |e: u32| brep.edges.get(e as usize).ok_or(Unsupported::Invalid("edge"));
-    let same_copy = |x: &b::Edge, y: &b::Edge| x.curve == y.curve && x.nurbs == y.nurbs && x.interval == y.interval;
+    let edge_at = |e: u32| {
+        brep.edges
+            .get(e as usize)
+            .ok_or(Unsupported::Invalid("edge"))
+    };
+    let same_copy = |x: &b::Edge, y: &b::Edge| {
+        x.curve == y.curve && x.nurbs == y.nurbs && x.interval == y.interval
+    };
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     for edges in between.values() {
         let mut classes: Vec<Vec<u32>> = Vec::new();
@@ -206,7 +241,9 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
         for class in classes {
             match class.as_slice() {
                 [_] => {}
-                [p, q] if edge_shell.get(*p as usize) != edge_shell.get(*q as usize) => pairs.push((*p, *q)),
+                [p, q] if edge_shell.get(*p as usize) != edge_shell.get(*q as usize) => {
+                    pairs.push((*p, *q))
+                }
                 // three or more solids round one edge, or two copies in one shell
                 _ => return Ok(None),
             }
@@ -220,11 +257,17 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
 
     // Each copy's uses ordered [into the material, out of it] (see the module's notes).
     let after = |u: &b::EdgeUseRef| -> R<bool> {
-        let (_, forward) = face_shell.get(u.face as usize).copied().flatten().ok_or(Unsupported::Invalid("edge use"))?;
+        let (_, forward) = face_shell
+            .get(u.face as usize)
+            .copied()
+            .flatten()
+            .ok_or(Unsupported::Invalid("edge use"))?;
         Ok(forward == u.upper)
     };
     let wedge = |e: u32| -> R<Option<[b::EdgeUseRef; 2]>> {
-        let [p, q] = edge_at(e)?.uses.as_slice() else { return Ok(None) };
+        let [p, q] = edge_at(e)?.uses.as_slice() else {
+            return Ok(None);
+        };
         Ok(match (after(p)?, after(q)?) {
             (true, false) => Some([*p, *q]),
             (false, true) => Some([*q, *p]),
@@ -234,7 +277,9 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     let mut edge_rep: Vec<u32> = (0..brep.edges.len()).map(idx).collect::<R<_>>()?;
     let mut merged_uses: BTreeMap<u32, Vec<b::EdgeUseRef>> = BTreeMap::new();
     for &(p, q) in &pairs {
-        let (Some(wp), Some(wq)) = (wedge(p)?, wedge(q)?) else { return Ok(None) };
+        let (Some(wp), Some(wq)) = (wedge(p)?, wedge(q)?) else {
+            return Ok(None);
+        };
         merged_uses.insert(p, wp.into_iter().chain(wq).collect());
         if let Some(slot) = edge_rep.get_mut(q as usize) {
             *slot = p;
@@ -260,9 +305,18 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     };
     let vertex_new = renumber(&vertex_rep)?;
     let edge_new = renumber(&edge_rep)?;
-    let new_vertex =
-        |v: u32| vertex_rep.get(v as usize).and_then(|&r| vertex_new.get(r as usize).copied().flatten()).ok_or(Unsupported::Invalid("vertex"));
-    let new_edge = |e: u32| edge_rep.get(e as usize).and_then(|&r| edge_new.get(r as usize).copied().flatten()).ok_or(Unsupported::Invalid("edge"));
+    let new_vertex = |v: u32| {
+        vertex_rep
+            .get(v as usize)
+            .and_then(|&r| vertex_new.get(r as usize).copied().flatten())
+            .ok_or(Unsupported::Invalid("vertex"))
+    };
+    let new_edge = |e: u32| {
+        edge_rep
+            .get(e as usize)
+            .and_then(|&r| edge_new.get(r as usize).copied().flatten())
+            .ok_or(Unsupported::Invalid("edge"))
+    };
 
     let mut vertices: Vec<b::Vertex> = Vec::new();
     for (v, vertex) in brep.vertices.iter().enumerate() {
@@ -310,5 +364,8 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
         edges,
         vertices,
     };
-    Ok(Some(Glued { brep: glued, joined }))
+    Ok(Some(Glued {
+        brep: glued,
+        joined,
+    }))
 }

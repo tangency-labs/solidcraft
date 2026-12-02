@@ -8,11 +8,11 @@
 //! ([`crate::Body`]). [`check`] fails with "not supported yet" while a test it reaches is
 //! unported in solidcore.
 
-use crate::PointLocation;
 use crate::check::ValidityScope;
+use crate::PointLocation;
 
-use super::Body;
 use super::call::{ops_as, ops_on};
+use super::Body;
 use crate::isolated::check::{CheckLevel, CheckReport};
 use crate::isolated::measure::{MassProperties, PointClass};
 use crate::isolated::{Error, Result};
@@ -37,14 +37,24 @@ fn finite(v: &[f64]) -> bool {
 /// ([`Body::mass_properties`]) at the C API's accuracy, finite and clamped to [1e-8, 1e-1].
 pub(crate) fn mass_properties(body: &Body, relative_accuracy: f64) -> Result<MassProperties> {
     let accuracy = accuracy(relative_accuracy)?;
-    let m = ops_as("mass_properties", &[("brep", body)], measure_error, || body.mass_properties(accuracy))?;
-    Ok(MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products })
+    let m = ops_as("mass_properties", &[("brep", body)], measure_error, || {
+        body.mass_properties(accuracy)
+    })?;
+    Ok(MassProperties {
+        area: m.area,
+        volume: m.volume,
+        centroid: m.centroid,
+        moments: m.moments,
+        products: m.products,
+    })
 }
 
 /// `smlib_brep_area`: every face counted once ([`Body::area`]).
 pub(crate) fn area(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let accuracy = accuracy(relative_accuracy)?;
-    ops_as("area", &[("brep", body)], measure_error, || body.area(accuracy))
+    ops_as("area", &[("brep", body)], measure_error, || {
+        body.area(accuracy)
+    })
 }
 
 /// solidcore-ops' refusal of a measure as the C API's: a body it cannot measure (no mass, no
@@ -64,7 +74,10 @@ pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
         "bounds",
         &[("brep", body)],
         |call, e, detail| match e {
-            crate::Error::Status(crate::error::INVALID_INPUT) => Error::Rejected { operation: OP, reason: "no box" },
+            crate::Error::Status(crate::error::INVALID_INPUT) => Error::Rejected {
+                operation: OP,
+                reason: "no box",
+            },
             e => super::call::error(call, e, detail),
         },
         || body.bounds(),
@@ -77,10 +90,15 @@ pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
 pub(crate) fn edge_face_distance(body: &Body, edge: usize, face: usize) -> Result<f64> {
     // a refusal in words (no curve or surface, an empty interval, a gap not finite) is the
     // capi's rejected input with its reason ([`super::blend::refused`])
-    ops_as("edge_face_distance", &[("brep", body)], super::blend::refused, || {
-        let order = body.own_order();
-        body.edge_face_largest_gap(&order, edge, face)
-    })
+    ops_as(
+        "edge_face_distance",
+        &[("brep", body)],
+        super::blend::refused,
+        || {
+            let order = body.own_order();
+            body.edge_face_largest_gap(&order, edge, face)
+        },
+    )
 }
 
 /// A proved upper bound on the distance from the record curve `curve` (a spline, rational
@@ -95,24 +113,39 @@ pub(crate) fn curve_face_gap_bound(
     floor: f64,
 ) -> Result<Option<f64>> {
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal("curve_face_gap_bound: the body was left unfinished by an earlier panic".to_owned()));
+        return Err(Error::Internal(
+            "curve_face_gap_bound: the body was left unfinished by an earlier panic".to_owned(),
+        ));
     }
-    if !(interval[0].is_finite() && interval[1].is_finite() && interval[0] < interval[1] && floor.is_finite() && floor >= 0.0) {
+    if !(interval[0].is_finite()
+        && interval[1].is_finite()
+        && interval[0] < interval[1]
+        && floor.is_finite()
+        && floor >= 0.0)
+    {
         return Err(Error::Argument);
     }
     // a circle or ellipse is the kernel's exact rational spline, over its interval there
-    let (curve, interval) =
-        match crate::isolated::stop::unstoppable(|| ops_on("curve_face_gap_bound", &[], || crate::curve_gap::GapCurve::of_conic(curve, interval)))? {
-            Some(found) => found,
-            None => (crate::curve_gap::GapCurve::new(curve).ok_or(Error::Argument)?, interval),
-        };
+    let (curve, interval) = match crate::isolated::stop::unstoppable(|| {
+        ops_on("curve_face_gap_bound", &[], || {
+            crate::curve_gap::GapCurve::of_conic(curve, interval)
+        })
+    })? {
+        Some(found) => found,
+        None => (
+            crate::curve_gap::GapCurve::new(curve).ok_or(Error::Argument)?,
+            interval,
+        ),
+    };
     let order = body.own_order();
     if face >= order.faces.len() {
         return Ok(None);
     }
     // A read on a body itself is not stopped by a cancelled token (as before with `with_body`).
     crate::isolated::stop::unstoppable(|| {
-        ops_on("curve_face_gap_bound", &[("brep", body)], || body.curve_face_gap_bound(&order, face, &curve, interval, floor))
+        ops_on("curve_face_gap_bound", &[("brep", body)], || {
+            body.curve_face_gap_bound(&order, face, &curve, interval, floor)
+        })
     })
 }
 
@@ -127,7 +160,9 @@ pub(crate) fn classify_point(body: &Body, p: [f64; 3]) -> Result<PointClass> {
     if !finite(&p) {
         return Err(Error::Argument);
     }
-    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Status(SM_ERR)))
+    classify_points(body, &[p])?
+        .pop()
+        .unwrap_or(Err(Error::Status(SM_ERR)))
 }
 
 /// [`classify_point`] for each of `points`, through one classification of the body
@@ -138,8 +173,13 @@ pub(crate) fn classify_points(body: &Body, points: &[[f64; 3]]) -> Result<Vec<Re
     if points.iter().all(|p| !finite(p)) {
         return Ok(points.iter().map(|_| Err(Error::Argument)).collect());
     }
-    let located = ops_on("classify_points", &[("brep", body)], || body.locate_points(points))?;
-    Ok(located.into_iter().map(|l| point_class(l.map_err(|e| super::blend::refused("classify_point", e, None)))).collect())
+    let located = ops_on("classify_points", &[("brep", body)], || {
+        body.locate_points(points)
+    })?;
+    Ok(located
+        .into_iter()
+        .map(|l| point_class(l.map_err(|e| super::blend::refused("classify_point", e, None))))
+        .collect())
 }
 
 /// [`classify_point`]'s class of a point the modelling layer placed. A region the kernel is unsure
@@ -158,7 +198,9 @@ const SM_ERR: i32 = 1001;
 
 /// `smlib_brep_is_manifold_solid`: `SmApiBrepIsManifoldSolid`.
 pub(crate) fn is_manifold_solid(body: &Body) -> Result<bool> {
-    ops_on("is_manifold_solid", &[("brep", body)], || body.is_manifold_solid())
+    ops_on("is_manifold_solid", &[("brep", body)], || {
+        body.is_manifold_solid()
+    })
 }
 
 /// `smlib_brep_solid_count`: the solids of `SmApiBrepMaterialCensus` (its voids are dropped).
@@ -193,38 +235,70 @@ pub(crate) fn check_with(body: &Body, level: CheckLevel, stoppable: bool) -> Res
 
 /// [`check_with`] holding the tolerance pass to `scope`: [`ValidityScope::Stitched`] for a body a
 /// stitch produced.
-pub(crate) fn check_scoped(body: &Body, level: CheckLevel, stoppable: bool, scope: ValidityScope) -> Result<CheckReport> {
+pub(crate) fn check_scoped(
+    body: &Body,
+    level: CheckLevel,
+    stoppable: bool,
+    scope: ValidityScope,
+) -> Result<CheckReport> {
     let lv = match level {
         CheckLevel::Basic => crate::check::CheckLevel::Basic,
         CheckLevel::Geometry => crate::check::CheckLevel::Geometry,
         CheckLevel::All => crate::check::CheckLevel::All,
     };
-    let checked = || ops_as("check", &[("brep", body)], refused, || body.check_scoped(lv, scope));
+    let checked = || {
+        ops_as("check", &[("brep", body)], refused, || {
+            body.check_scoped(lv, scope)
+        })
+    };
     // a body others read too is checked whatever the token says (solidcore#3247)
-    let c = if stoppable { checked()? } else { crate::isolated::stop::unstoppable(checked)? };
-    Ok(CheckReport { failures: c.failures, text: c.text })
+    let c = if stoppable {
+        checked()?
+    } else {
+        crate::isolated::stop::unstoppable(checked)?
+    };
+    Ok(CheckReport {
+        failures: c.failures,
+        text: c.text,
+    })
 }
 
 /// [`check`]'s tests of faces `faces` with their loops and edges `edges` with their vertices
 /// (indices in the body's face and edge orders), and no other: not the pointer check, the
 /// tolerance pass or the body's, regions' and shells' own tests ([`Body::check_local`]). A body
 /// others read: never stopped part way, as [`check`].
-pub(crate) fn check_local(body: &Body, faces: &[usize], edges: &[usize], level: CheckLevel) -> Result<CheckReport> {
+pub(crate) fn check_local(
+    body: &Body,
+    faces: &[usize],
+    edges: &[usize],
+    level: CheckLevel,
+) -> Result<CheckReport> {
     let lv = match level {
         CheckLevel::Basic => crate::check::CheckLevel::Basic,
         CheckLevel::Geometry => crate::check::CheckLevel::Geometry,
         CheckLevel::All => crate::check::CheckLevel::All,
     };
     let order = body.own_order();
-    let c = crate::isolated::stop::unstoppable(|| ops_as("check local", &[("brep", body)], refused, || body.check_local(&order, faces, edges, lv)))?;
-    Ok(CheckReport { failures: c.failures, text: c.text })
+    let c = crate::isolated::stop::unstoppable(|| {
+        ops_as("check local", &[("brep", body)], refused, || {
+            body.check_local(&order, faces, edges, lv)
+        })
+    })?;
+    Ok(CheckReport {
+        failures: c.failures,
+        text: c.text,
+    })
 }
 
 /// The flat corners of face `face`'s surface (the body's face order), as points:
 /// [`Body::face_flat_corners`]. A body others read: a read is never stopped part way.
 pub(crate) fn face_flat_corners(body: &Body, face: usize) -> Result<Vec<[f64; 3]>> {
     let order = body.own_order();
-    crate::isolated::stop::unstoppable(|| ops_on("face_flat_corners", &[("brep", body)], || body.face_flat_corners(&order, face)))
+    crate::isolated::stop::unstoppable(|| {
+        ops_on("face_flat_corners", &[("brep", body)], || {
+            body.face_flat_corners(&order, face)
+        })
+    })
 }
 
 /// The check's refusal as the capi words it: a test solidcore has not ported, or a body whose

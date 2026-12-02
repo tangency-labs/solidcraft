@@ -35,7 +35,11 @@ pub(crate) fn ops<T>(call: &'static str, f: impl FnOnce() -> crate::Result<T>) -
 
 /// [`ops`] for a call that reads the bodies `inputs`: should it fail while a dump folder is set,
 /// they are left there. They are the caller's bodies, not the copies a consuming call is handed.
-pub(crate) fn ops_on<T>(call: &'static str, inputs: super::dump::Inputs<'_>, f: impl FnOnce() -> crate::Result<T>) -> Result<T> {
+pub(crate) fn ops_on<T>(
+    call: &'static str,
+    inputs: super::dump::Inputs<'_>,
+    f: impl FnOnce() -> crate::Result<T>,
+) -> Result<T> {
     ops_as(call, inputs, error, f)
 }
 
@@ -49,7 +53,10 @@ pub(crate) fn ops_as<T>(
 ) -> Result<T> {
     configured();
     let stop = crate::isolated::stop::token();
-    if stop.as_ref().is_some_and(crate::cancel::CancelToken::is_cancelled) {
+    if stop
+        .as_ref()
+        .is_some_and(crate::cancel::CancelToken::is_cancelled)
+    {
         return Err(Error::Cancelled(call));
     }
     let _scope = crate::isolated::call_scope(call);
@@ -65,7 +72,8 @@ pub(crate) fn ops_as<T>(
     r.map_err(|ops| {
         // the session's code for the call that failed; for an error solidcore-ops gave before
         // any kernel call, ops' own code of it on this crate's call
-        let code = crate::session::take_failure_code().unwrap_or_else(|| crate::FailureCode::of_ops(call, &ops));
+        let code = crate::session::take_failure_code()
+            .unwrap_or_else(|| crate::FailureCode::of_ops(call, &ops));
         let e = kind(call, ops, crate::session::take_failure_detail());
         // Stopped, it is no failure to look into.
         if !matches!(e, Error::Cancelled(_)) {

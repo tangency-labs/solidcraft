@@ -14,13 +14,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::Order;
 use crate::measure::Adjacency;
-use crate::provenance::{Carrier, FIRST_ID, Provenance};
+use crate::provenance::{Carrier, Provenance, FIRST_ID};
+use crate::Order;
 use solidcore_record::brep::history::Change;
 
-use super::Body;
 use super::call::{ops, ops_on};
+use super::Body;
 use crate::isolated::history::{Raw, RawEdge, RawFace};
 use crate::isolated::{Error, Result};
 
@@ -96,12 +96,22 @@ fn near(p: [f64; 3], q: [f64; 3], tol: f64) -> bool {
 /// itself, whose end some piece still ends on), and every point it ran through must lie on one of
 /// them (within `tol`). One piece is the edge still whole; more, the edge cut by vertices. Pieces
 /// with no record of where the edge lay have not moved.
-pub(super) fn moved(body: &Body, order: &Order, adjacency: &Adjacency, pieces: &[(usize, &[[f64; 3]])], tol: f64) -> bool {
-    let Some(at) = pieces.iter().map(|(_, at)| *at).find(|at| at.len() >= 2) else { return false };
+pub(super) fn moved(
+    body: &Body,
+    order: &Order,
+    adjacency: &Adjacency,
+    pieces: &[(usize, &[[f64; 3]])],
+    tol: f64,
+) -> bool {
+    let Some(at) = pieces.iter().map(|(_, at)| *at).find(|at| at.len() >= 2) else {
+        return false;
+    };
     let [a, z, ..] = at else { return false };
     let mut ends: BTreeMap<usize, usize> = BTreeMap::new();
     for (e, _) in pieces {
-        let Some(Some([s, f])) = adjacency.edge_vertices.get(*e) else { return true };
+        let Some(Some([s, f])) = adjacency.edge_vertices.get(*e) else {
+            return true;
+        };
         *ends.entry(*s).or_default() += 1;
         *ends.entry(*f).or_default() += 1;
     }
@@ -114,8 +124,15 @@ pub(super) fn moved(body: &Body, order: &Order, adjacency: &Adjacency, pieces: &
         }
     }
     let span = match open.as_slice() {
-        [p, q] => (near(*p, *a, tol) && near(*q, *z, tol)) || (near(*p, *z, tol) && near(*q, *a, tol)),
-        [] => near(*a, *z, tol) && ends.keys().any(|v| point(*v).is_some_and(|p| near(p, *a, tol))),
+        [p, q] => {
+            (near(*p, *a, tol) && near(*q, *z, tol)) || (near(*p, *z, tol) && near(*q, *a, tol))
+        }
+        [] => {
+            near(*a, *z, tol)
+                && ends
+                    .keys()
+                    .any(|v| point(*v).is_some_and(|p| near(p, *a, tol)))
+        }
         _ => false,
     };
     if !span {
@@ -124,7 +141,10 @@ pub(super) fn moved(body: &Body, order: &Order, adjacency: &Adjacency, pieces: &
     for q in at.iter().skip(2) {
         // `SmApiEdgeClosestPoint` failing, however it fails, counts as off a piece, as a distance
         // above `tol` does: the face is then Modified, and the operation stands.
-        if !pieces.iter().any(|(e, _)| body.edge_closest_point(order, *e, *q).is_ok_and(|c| c.is_some_and(|c| c.distance <= tol))) {
+        if !pieces.iter().any(|(e, _)| {
+            body.edge_closest_point(order, *e, *q)
+                .is_ok_and(|c| c.is_some_and(|c| c.distance <= tol))
+        }) {
             return true;
         }
     }
@@ -167,11 +187,28 @@ fn tagged(r: Body, operand: usize, inputs: super::dump::Inputs<'_>) -> Result<Bo
     let samples = ops_on(CALL, inputs, || r.edge_samples(&order, &SAMPLES))?;
     let mut data = Vec::with_capacity(order.faces.len() + order.edges.len());
     for (i, edges) in adjacency.face_edges.iter().enumerate() {
-        let own: BTreeSet<i64> = edges.iter().filter_map(|j| i64::try_from(*j).ok()).collect();
-        data.push((Carrier::Face(i), Tag { origins: BTreeSet::from([(operand, i)]), edges: own, at: Vec::new() }));
+        let own: BTreeSet<i64> = edges
+            .iter()
+            .filter_map(|j| i64::try_from(*j).ok())
+            .collect();
+        data.push((
+            Carrier::Face(i),
+            Tag {
+                origins: BTreeSet::from([(operand, i)]),
+                edges: own,
+                at: Vec::new(),
+            },
+        ));
     }
     for (i, at) in samples.into_iter().enumerate() {
-        data.push((Carrier::Edge(i), Tag { origins: BTreeSet::from([(operand, i)]), edges: BTreeSet::new(), at }));
+        data.push((
+            Carrier::Edge(i),
+            Tag {
+                origins: BTreeSet::from([(operand, i)]),
+                edges: BTreeSet::new(),
+                at,
+            },
+        ));
     }
     ops_on(CALL, inputs, || r.attach(&order, data))?;
     Ok(r)
@@ -199,7 +236,11 @@ pub(crate) fn read(result: &Body) -> Result<Raw> {
         for x in &o {
             *face_uses.entry(*x).or_default() += 1;
         }
-        fe.push(e.into_iter().filter_map(|x| usize::try_from(x).ok()).collect());
+        fe.push(
+            e.into_iter()
+                .filter_map(|x| usize::try_from(x).ok())
+                .collect(),
+        );
         fo.push(o);
     }
     for t in tags.edges {
@@ -213,7 +254,9 @@ pub(crate) fn read(result: &Body) -> Result<Raw> {
 
     let mut out_faces = Vec::with_capacity(fo.len());
     for (i, edges) in adjacency.face_edges.iter().enumerate() {
-        let (Some(o), Some(own)) = (fo.get(i), fe.get(i)) else { continue };
+        let (Some(o), Some(own)) = (fo.get(i), fe.get(i)) else {
+            continue;
+        };
         let change = match o.iter().next() {
             None => Change::Generated,
             Some(_) if o.len() > 1 => Change::Merged,
@@ -251,20 +294,38 @@ pub(crate) fn read(result: &Body) -> Result<Raw> {
                 }
                 let mut now = BTreeSet::new();
                 for (edge, p) in &pieces {
-                    whole = whole && p.len() == edge_uses.get(&(first.0, *edge)).copied().unwrap_or(0) && !moved(result, &order, &adjacency, p, tol);
+                    whole = whole
+                        && p.len() == edge_uses.get(&(first.0, *edge)).copied().unwrap_or(0)
+                        && !moved(result, &order, &adjacency, p, tol);
                     now.insert(*edge);
                 }
-                if whole && now == *own { Change::Kept } else { Change::Modified }
+                if whole && now == *own {
+                    Change::Kept
+                } else {
+                    Change::Modified
+                }
             }
         };
-        out_faces.push(RawFace { change, origins: o.iter().copied().collect() });
+        out_faces.push(RawFace {
+            change,
+            origins: o.iter().copied().collect(),
+        });
     }
 
     let mut out_edges = Vec::with_capacity(eo.len());
     for (i, faces) in adjacency.edge_faces.iter().enumerate() {
         let bounds: BTreeSet<usize> = faces.iter().copied().collect();
-        let origins = eo.get(i).map(|o| o.iter().copied().collect()).unwrap_or_default();
-        out_edges.push(RawEdge { faces: bounds.into_iter().collect(), origins });
+        let origins = eo
+            .get(i)
+            .map(|o| o.iter().copied().collect())
+            .unwrap_or_default();
+        out_edges.push(RawEdge {
+            faces: bounds.into_iter().collect(),
+            origins,
+        });
     }
-    Ok(Raw { faces: out_faces, edges: out_edges })
+    Ok(Raw {
+        faces: out_faces,
+        edges: out_edges,
+    })
 }

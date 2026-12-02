@@ -26,7 +26,11 @@ impl Vec3Geom for Vec3 {
     }
     fn cross(self, o: impl Into<Vec3>) -> Vec3 {
         let o = o.into();
-        Vec3::new(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
+        Vec3::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
     }
     fn len(self) -> f64 {
         self.len2().sqrt()

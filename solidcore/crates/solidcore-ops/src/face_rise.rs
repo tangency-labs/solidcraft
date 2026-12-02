@@ -32,7 +32,18 @@ pub fn face_rise_in_cylinder(
     let rec = record.faces.get(face).ok_or(Error::Argument)?;
     let net = match solidcore_convert::surface(&rec.surface) {
         Ok(surface) => with_body("face_rise_in_cylinder", body, |k, b| {
-            Ok(solidcore::query::face_rise::spline_face_rise(k, b, f, &surface, rec.domain, foot, face_normal, axis, radius, tolerance))
+            Ok(solidcore::query::face_rise::spline_face_rise(
+                k,
+                b,
+                f,
+                &surface,
+                rec.domain,
+                foot,
+                face_normal,
+                axis,
+                radius,
+                tolerance,
+            ))
         })
         .ok()
         .flatten(),
@@ -42,7 +53,9 @@ pub fn face_rise_in_cylinder(
         return Ok(net);
     }
     let ray = with_body("face_rise_in_cylinder", body, |k, b| {
-        Ok(solidcore::query::face_rise::ray_face_rise(k, b, f, foot, axis, radius))
+        Ok(solidcore::query::face_rise::ray_face_rise(
+            k, b, f, foot, axis, radius,
+        ))
     })?;
     Ok((ray > 0.0).then_some(ray))
 }
@@ -53,8 +66,17 @@ pub fn face_rise_in_cylinder(
 ///
 /// # Errors
 /// Kernel query errors from ray intersection or point classification.
-pub fn material_reentry_along(body: &Body, origin: [f64; 3], direction: [f64; 3], reach: f64, top: f64, slack: f64) -> Result<Option<f64>> {
+pub fn material_reentry_along(
+    body: &Body,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    reach: f64,
+    top: f64,
+    slack: f64,
+) -> Result<Option<f64>> {
     with_body("material_reentry_along", body, |k, b| {
-        solidcore::query::face_rise::material_reentry_along(k, b, origin, direction, reach, top, slack)
+        solidcore::query::face_rise::material_reentry_along(
+            k, b, origin, direction, reach, top, slack,
+        )
     })
 }
