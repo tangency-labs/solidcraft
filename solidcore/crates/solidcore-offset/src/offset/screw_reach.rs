@@ -20,6 +20,13 @@ use std::{
     f64::consts::TAU,
 };
 
+const ORDER_LOST: &str = "offset::screw_reach::section_order";
+
+/// Preserve a proved loss of flank ordering and errors that stop computation.
+pub(super) fn refuses_move(error: &SolidError) -> bool {
+    error.is_unported_or_cancelled() || error.operation() == ORDER_LOST
+}
+
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input("offset::screw_reach", reason)
 }
@@ -72,15 +79,16 @@ impl ThreadReach {
     }
 }
 
-/// A prepared exact offset on an entire pair of straight flanks.
-/// A partial selection remains on the existing path until its kept flank's joins can be rebuilt.
+/// A prepared exact offset of screw flanks. Rebuild the companion flank's
+/// support on its original section so both sides of a shared land have
+/// compatible edge geometry through the operation.
 pub(crate) fn prepare_offset(
     k: &Kernel,
     body: &Brep,
     selected: &[FaceId],
     distance: f64,
-) -> Result<Option<Vec<Surface>>> {
-    if selected.len() < 2 {
+) -> Result<Option<Vec<(FaceId, Surface)>>> {
+    if selected.is_empty() {
         return Ok(None);
     }
     let all = crate::topology::brep::p1::faces(body, None)?;
@@ -89,16 +97,15 @@ pub(crate) fn prepare_offset(
         let Some(surface) = body.face(id)?.surface.as_ref() else {
             return Ok(None);
         };
-        if !selected.contains(&id) && surface.kept_sweep().is_some() {
-            return Ok(None);
-        }
-        if !selected.contains(&id) {
+        let moves = selected.contains(&id);
+        if !moves && surface.kept_sweep().is_none() {
             continue;
         }
         let Some(definition) = crate::sweep::screw::verified_screw_definition(k, surface)? else {
             return Ok(None);
         };
-        if definition.affine_screw_source()?.is_none() {
+        let (a, b, _) = definition.definition_map();
+        if definition.affine_screw_source()?.is_none() || a != [0.0, 0.0] || b != [1.0, 1.0] {
             return Ok(None);
         }
         let Some(fu) = crate::topology::face::p2::outer_faceuse(body, id)? else {
@@ -111,7 +118,17 @@ pub(crate) fn prepare_offset(
         } else {
             distance
         };
-        sources.push((id, definition, signed));
+        sources.push((id, definition, if moves { signed } else { 0.0 }));
+    }
+    let Some((_, common, _)) = sources.iter().find(|(id, _, _)| selected.contains(id)) else {
+        return Ok(None);
+    };
+    if sources.len() < 2
+        || sources
+            .iter()
+            .any(|(_, definition, _)| definition.screw() != common.screw())
+    {
+        return Ok(None);
     }
     let replacements = sources
         .into_iter()
@@ -141,17 +158,7 @@ pub(crate) fn prepare_offset(
     if thread_extension_reach(k, body, &all, &all_surfaces)?.is_none() {
         return Ok(None);
     }
-    selected
-        .iter()
-        .map(|id| {
-            replacements
-                .iter()
-                .find(|(f, _)| f == id)
-                .map(|(_, s)| s.clone())
-                .ok_or_else(|| bad("a selected screw target is missing"))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+    Ok(Some(replacements))
 }
 
 /// A common periodic thread operation supplies its geometric reach, rather than
@@ -468,7 +475,8 @@ pub fn thread_extension_reach(
         }
     }
     if band.first_event(1.0)?.is_some() {
-        return Err(bad(
+        return Err(SolidError::invalid_input(
+            ORDER_LOST,
             "the screw offset would lose the ordering of its neighboring flanks",
         ));
     }

@@ -647,19 +647,14 @@ pub fn offset_screw_support(
         [domain.min(), domain.max()],
         tolerance * 0.25,
     )?;
-    let offset = ProceduralSweep::create_normal_offset(
+    let mut offset = ProceduralSweep::create_normal_offset(
         &profile,
         motion.clone(),
         definition.stations(),
         definition.half_angles(),
         source,
     )?;
-    if offset.bound() > tolerance {
-        return Err(bad(
-            "the original screw chart exceeds the offset net tolerance",
-        ));
-    }
-    screw_wall_on_chart(k, &offset, definition.definition_map(), true)
+    refined_screw_wall(k, &mut offset, definition.definition_map(), tolerance, None)
 }
 
 /// Try a normal support on a retained wall. Labels read from a file can supply
@@ -697,7 +692,32 @@ pub fn verified_screw_definition<'a>(
         return Ok(None);
     };
     if definition.is_label() {
-        let rebuilt = screw_wall_on_chart(k, definition, definition.definition_map(), false)?;
+        let rebuilt = if definition.normal_offset_source().is_some() {
+            let SurfaceKind::BSpline(net) = surface.kind() else {
+                return Ok(None);
+            };
+            let canonical = net.canonical()?;
+            let angular = if definition.definition_map().2 {
+                &canonical.u_knots
+            } else {
+                &canonical.v_knots
+            };
+            let originals = definition.half_angles().len();
+            let turns = angular.len().saturating_sub(1);
+            if originals == 0 || turns == 0 || turns % originals != 0 {
+                return Ok(None);
+            }
+            let mut rebuilt = definition.clone();
+            refined_screw_wall(
+                k,
+                &mut rebuilt,
+                definition.definition_map(),
+                f64::MAX,
+                Some(turns / originals),
+            )?
+        } else {
+            screw_wall_on_chart(k, definition, definition.definition_map())?
+        };
         let (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) = (surface.kind(), rebuilt.kind())
         else {
             return Ok(None);
@@ -789,25 +809,53 @@ pub fn continue_screw_support(
         .collect();
     let (profile, _) =
         section.approximate_profile(source.parameters, [w0, w1], tolerance * 0.25)?;
-    let continued = ProceduralSweep::create_normal_offset(
+    let mut continued = ProceduralSweep::create_normal_offset(
         &profile,
         motion.clone(),
         &stations,
         &halves,
         source,
     )?;
-    if continued.bound() > tolerance {
-        return Err(bad("the continued screw support exceeds its tolerance"));
-    }
-    screw_wall_on_chart(k, &continued, definition.definition_map(), true)
+    refined_screw_wall(
+        k,
+        &mut continued,
+        definition.definition_map(),
+        tolerance,
+        None,
+    )
 }
 
-/// Construct one screw wall over the station knots and original map, with an optional live definition.
+fn refined_screw_wall(
+    k: &Kernel,
+    definition: &mut ProceduralSweep,
+    chart: ([f64; 2], [f64; 2], bool),
+    tolerance: f64,
+    divisions: Option<usize>,
+) -> Result<Surface> {
+    let (a, b, _) = chart;
+    if a != [0.0, 0.0] || b != [1.0, 1.0] {
+        return Err(bad("refined screw support needs the original chart"));
+    }
+    let net = definition.refined_normal_support(
+        k,
+        divisions,
+        tolerance,
+        MAX_STATIONS as usize,
+        MAX_NET_POINTS,
+    )?;
+    let mut surface = Surface::from(net);
+    surface.set_sweep_definition(definition.clone());
+    if chart.2 {
+        surface.swap_uv(k)?;
+    }
+    Ok(surface)
+}
+
+/// Reconstruct the ordinary screw wall over its original stations and face map.
 fn screw_wall_on_chart(
     k: &Kernel,
     definition: &ProceduralSweep,
     chart: ([f64; 2], [f64; 2], bool),
-    live: bool,
 ) -> Result<Surface> {
     let motion = definition
         .screw()
@@ -858,9 +906,6 @@ fn screw_wall_on_chart(
     k.check_cancelled(OP)?;
     let net = screw_wall(&ordinary, &nurbs, &pieces)?;
     let mut made = Surface::from(net);
-    if live {
-        made.set_sweep_definition(definition.clone());
-    }
     let [ua, ub] = [(domain.min() - a) / b, (domain.max() - a) / b];
     let [va, vb] = [(start - c) / d, (end - c) / d];
     if ![ua, ub, va, vb].into_iter().all(f64::is_finite) || ua == ub || va == vb {

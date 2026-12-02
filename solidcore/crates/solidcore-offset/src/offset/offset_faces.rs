@@ -1540,10 +1540,35 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
-        if let Some(surfaces) = super::screw_reach::prepare_offset(k, b, &moved, distance)? {
-            let targets = surfaces.clone();
-            local_operation_simple(k, b, &moved, surfaces)?;
-            return self.join_across_closed_walls(k, b, &targets, tol);
+        let exact = super::screw_reach::prepare_offset(k, b, &moved, distance);
+        match exact {
+            Ok(Some(replacements)) => {
+                let targets = replacements
+                    .iter()
+                    .filter(|(id, _)| moved.contains(id))
+                    .map(|(_, surface)| surface.clone())
+                    .collect::<Vec<_>>();
+                let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
+                let refusal = self.refusal;
+                let reason = self.reason.clone();
+                let result = b.with_rollback(
+                    |body| {
+                        local_operation_simple(k, body, &faces, surfaces)?;
+                        self.join_across_closed_walls(k, body, &targets, tol)
+                    },
+                    Result::is_ok,
+                );
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+                    Err(_) => {
+                        self.refusal = refusal;
+                        self.reason = reason;
+                    }
+                }
+            }
+            Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+            Ok(None) | Err(_) => {}
         }
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
         let mut faces = Vec::new();

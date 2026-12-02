@@ -81,6 +81,7 @@ use crate::surface::procedural_blend::{BlendRef, NetScope};
 pub(crate) mod cylinder_section;
 pub mod path;
 pub mod record;
+mod refined_net;
 pub mod screw_offset;
 pub mod section_order;
 
@@ -711,6 +712,43 @@ impl ProceduralSweep {
         }));
         sweep.bound = sweep.certify()?;
         Ok(sweep)
+    }
+
+    /// Build an invariant normal-offset wall's refined support in definition
+    /// coordinates. A requested subdivision reconstructs a saved representation;
+    /// otherwise the fit budget determines the subdivision count.
+    ///
+    /// # Errors
+    /// Invalid source data, a net exceeding its proof budget, or cancellation.
+    pub fn refined_normal_support(
+        &mut self,
+        k: &Kernel,
+        divisions: Option<usize>,
+        tolerance: f64,
+        station_limit: usize,
+        point_limit: usize,
+    ) -> Result<BSplineSurface> {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "invalid screw refinement tolerance",
+            ));
+        }
+        let station_limit = station_limit.min(12_000);
+        let point_limit = point_limit.min(4_000_000);
+        let divisions = match divisions {
+            Some(n) => n,
+            None => refined_net::subdivisions(self, station_limit, tolerance * 0.5)?,
+        };
+        let (net, bound) = refined_net::build(k, self, divisions, station_limit, point_limit)?;
+        if bound > tolerance {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "the retained screw chart cannot meet the net tolerance",
+            ));
+        }
+        self.bound = bound;
+        Ok(net)
     }
 
     /// The original source for a normal-offset wall.

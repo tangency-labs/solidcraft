@@ -917,6 +917,10 @@ impl OffsetExecutive {
         self.thread_reach = Some(reach);
     }
 
+    pub(super) fn has_thread_reach(&self) -> bool {
+        self.thread_reach.is_some()
+    }
+
     /// Not upstream (solidcraft#13704): for an inset shell with open faces, finds the edges
     /// where a wall runs smoothly into an open face and the wall's offset, a plane, cone or
     /// cylinder run straight on across the edge, crosses the open face's surface on that
