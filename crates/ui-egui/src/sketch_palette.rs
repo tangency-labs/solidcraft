@@ -436,7 +436,16 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 /// alert.
 fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
     let t = Tokens::get();
-    ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning_note))
+    ui.label(egui::RichText::new(text).size(t.font_small).color(count_ink(&t)))
+}
+
+/// The loose end counts' ink: the theme's `warning_note` where it reads on the panel at 4.5:1. A
+/// theme's own ink on a tab's opaque panel can fall short, and neither may change there (a tab
+/// changes surfaces only, an authored colour stays), so the count then takes the ink
+/// [`Tokens::derived_warning_note`] gives on that panel, still a warning colour.
+fn count_ink(t: &Tokens) -> egui::Color32 {
+    let panel = t.panel.to_opaque();
+    if solidcraft_theme::contrast_ratio(t.warning_note.to_opaque(), panel) >= 4.5 { t.warning_note } else { t.derived_warning_note() }
 }
 
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
@@ -1356,6 +1365,27 @@ mod tests {
         assert!(h.widget("Open 2").is_some(), "open ends have nothing to tie to");
         let r = h.app.run("sketch.loose_ends", json!({})).unwrap();
         assert!(r["untied"].as_array().is_some_and(Vec::is_empty), "{r}");
+    }
+
+    /// A theme's own `warning_note` that does not read on a tab's opaque panel (white text, a grey
+    /// count, the panel lightened from #202020 to #444444) leaves the count readable: it takes the
+    /// ink derived on that panel. Where the theme's ink reads, the count keeps it.
+    #[test]
+    fn the_count_reads_on_a_tab_panel_a_themes_own_ink_does_not() {
+        use egui::Color32;
+        use solidcraft_theme::contrast_ratio;
+        let mut t = Tokens::dark();
+        t.text = Color32::WHITE;
+        t.warning_note = Color32::from_rgb(0x92, 0x96, 0xA0);
+        t.panel = Color32::from_rgb(0x20, 0x20, 0x20);
+        assert_eq!(count_ink(&t), t.warning_note, "it reads on the base panel");
+        t.panel = Color32::from_rgb(0x44, 0x44, 0x44);
+        assert!(contrast_ratio(t.warning_note, t.panel) < 4.5);
+        let ink = count_ink(&t);
+        assert!(contrast_ratio(ink, t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(ink, t.panel));
+        assert_ne!(ink, t.text, "still a warning colour, not plain text");
+        assert_eq!(count_ink(&Tokens::dark()), Tokens::dark().warning_note);
+        assert_eq!(count_ink(&Tokens::light()), Tokens::light().warning_note);
     }
 
     /// The loose end counts and the Tie button fit the panel in every language: each ends within

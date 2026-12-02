@@ -57,7 +57,9 @@ fn tab_panels_keep_the_loose_end_counts_readable() {
     let mut checked = 0;
     for file in &files {
         for tab in file.tabs.iter().filter(|(_, s)| s.contains_key("panel")).map(|(tab, _)| tab) {
-            let t = resolve_for_tab(file, &BTreeMap::new(), Some(tab.as_str()));
+            // Tab colours on: built-in themes leave them off by default, which would test the base panel.
+            let saved = BTreeMap::from([("tab_colours".into(), OptionValue::Bool(true))]);
+            let t = resolve_for_tab(file, &saved, Some(tab.as_str()));
             if [t.text, t.text_dim, t.form_ink, t.dialog_label].iter().all(|ink| reads(*ink, t.panel)) {
                 assert!(reads(t.warning_note, t.panel), "{} {tab}: {:?} on {:?}", file.id, t.warning_note, t.panel);
                 checked += 1;
