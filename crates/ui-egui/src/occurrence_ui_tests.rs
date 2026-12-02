@@ -1485,3 +1485,44 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     assert!(!items.iter().any(|i| i.id == "ui.isolateOccurrence" || i.id == "ui.isolate"));
     assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled));
 }
+
+/// Left and Right in the Browser go out of and into a placement, as in a file tree: on the open
+/// part Left first closes it, then selects the assembly holding it; Left again closes the assembly,
+/// Right opens it and Right again goes back inside, where Left comes out to the assembly once more.
+#[test]
+fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    let outer = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    let assembly = vec![Sel::Occurrence { path: vec![outer] }];
+    click(&mut h, &[outer, inner], "row");
+    let part = vec![Sel::Occurrence { path: vec![outer, inner] }];
+    assert_eq!(h.app.session.selection, part);
+    assert!(!h.app.tree.collapsed.contains(&super::occurrence_key(&[outer, inner])), "the part starts open");
+    key(&mut h, "ArrowLeft");
+    assert!(h.app.tree.collapsed.contains(&super::occurrence_key(&[outer, inner])), "Left closes the open part first");
+    assert_eq!(h.app.session.selection, part);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, assembly, "then goes out to the assembly");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_none(), "Left closes it: the part's row is hidden");
+    assert_eq!(h.app.session.selection, assembly, "closing keeps the selection");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, assembly, "nothing holds the assembly");
+    key(&mut h, "ArrowRight");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_some(), "Right opens it");
+    key(&mut h, "ArrowRight");
+    assert_ne!(h.app.session.selection, assembly, "Right goes in");
+    assert!(!h.app.session.selection.is_empty());
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, assembly, "and Left comes out again");
+}

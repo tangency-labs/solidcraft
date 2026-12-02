@@ -10,6 +10,8 @@ use std::cell::{Cell, RefCell};
 const BODIES: [(NodeId, &str); 3] = [(2, "A"), (3, "B"), (4, "C")];
 const GROUP: NodeId = 5;
 const SETTINGS: NodeId = 6;
+/// The item inside G, when the host has it (`in_g`).
+const D: NodeId = 7;
 
 fn group_menu() -> Vec<Item> {
     vec![Item::action("ui.rename", "Rename", "rename"), Item::sep(), Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 }))]
@@ -30,6 +32,8 @@ struct Host {
     g_takes: Option<Zone>,
     /// B is laid out by the host itself, out of view: passed, not drawn.
     pass_b: bool,
+    /// G holds an item D.
+    in_g: bool,
     /// Each row's response this frame.
     outs: RefCell<Vec<(NodeId, RowOut)>>,
 }
@@ -45,6 +49,7 @@ impl Default for Host {
             hidden_in_drag: None,
             g_takes: None,
             pass_b: false,
+            in_g: false,
             outs: RefCell::new(Vec::new()),
         }
     }
@@ -84,7 +89,7 @@ impl Host {
             bodies.extend(extra.iter().map(|(id, label)| (*id, label.as_str())));
             for (id, label) in bodies {
                 if id == 3 && self.pass_b {
-                    rows.pass(id, Selectable::Yes(0));
+                    rows.pass(id, 1, Selectable::Yes(0));
                     continue;
                 }
                 self.emit(
@@ -126,6 +131,18 @@ impl Host {
                 ..Default::default()
             },
         );
+        if self.in_g && self.folds.is_open("g", true) {
+            self.emit(
+                rows,
+                Node {
+                    id: D,
+                    key: "D",
+                    row: Row { depth: 1, icon: "body", label: "D", selected: self.selected.contains(&D), ..Default::default() },
+                    select: Selectable::Yes(0),
+                    ..Default::default()
+                },
+            );
+        }
         self.emit(
             rows,
             Node {
@@ -536,6 +553,102 @@ fn with_the_keyboard_on_arrows_move_the_selection_and_enter_opens() {
     // A press outside the panel takes the keys back.
     rig.click(pos2(390.0, 590.0));
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), Vec::new());
+}
+
+/// Left and Right go out of and into a row as in a file tree: Right on an open row steps to its
+/// first item, Left on an item steps out to the row holding it, and on an open row they fold.
+#[test]
+fn with_the_keyboard_on_left_and_right_go_out_of_and_into_a_row() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().in_g = true;
+    rig.frame(Vec::new());
+    assert_eq!(rig.click(rig.at("row:G")), vec![Event::Select { id: GROUP, how: How::Only }]);
+    assert_eq!(rig.key(egui::Key::ArrowRight, Modifiers::NONE), vec![Event::Select { id: D, how: How::Only }], "into G");
+    assert_eq!(rig.key(egui::Key::ArrowRight, Modifiers::NONE), Vec::new(), "D holds nothing");
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }], "out to G");
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: false }], "an open G folds first");
+    // The host draws the fold it applied after the frame.
+    rig.frame(Vec::new());
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), Vec::new(), "nothing holds G");
+    assert_eq!(rig.key(egui::Key::ArrowRight, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: true }], "a closed G opens first");
+    rig.frame(Vec::new());
+    // Going out moves the keyboard and a Shift range's anchor to G, as a click on G does.
+    assert_eq!(rig.key(egui::Key::ArrowRight, Modifiers::NONE), vec![Event::Select { id: D, how: How::Only }]);
+    assert_eq!((rig.state.borrow().cursor, rig.state.borrow().anchor), (Some(D), Some(D)));
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }]);
+    assert_eq!((rig.state.borrow().cursor, rig.state.borrow().anchor), (Some(GROUP), Some(GROUP)));
+    assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "Up goes on from G");
+}
+
+/// Rows not drawn are still rows to the keyboard: Down steps onto a row the host passes over out of
+/// view (#17931 skipped it and jumped past), and Right into a branch finds an item passed over.
+#[test]
+fn the_keyboard_moves_over_rows_passed_over_out_of_view() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().pass_b = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:A"));
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }], "onto B, passed over");
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
+    let row = |id: NodeId, depth: usize| KeyRow { id, depth, select: Selectable::Yes(0), fold: None, rename: Rename::Never, name: String::new() };
+    // What `pass` and `skip` leave for the keyboard: the branch's first item, not yet drawn.
+    assert_eq!(first_item_inside(&[row(1, 0), row(2, 1), row(3, 1)], 0), Some(2));
+}
+
+/// While searching, the keyboard moves over the rows the search shows only, and Up from the first
+/// shown item stays on it.
+#[test]
+fn while_searching_the_keyboard_skips_the_rows_the_search_hides() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.search.set(true);
+    rig.frame(Vec::new());
+    rig.state.borrow_mut().set_query("c");
+    rig.frame(Vec::new());
+    rig.frame(Vec::new());
+    assert_eq!(rig.labels(), ["Bodies", "C"]);
+    assert_eq!(rig.click(rig.at("row:C")), vec![Event::Select { id: 4, how: How::Only }]);
+    assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "A and B are hidden");
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), Vec::new(), "Bodies is no item");
+}
+
+/// A row in a folder that is no item, with nothing selectable above: Left and Right do nothing
+/// (they never select the folder, nor a row outside it).
+#[test]
+fn left_with_no_item_above_and_right_on_a_leaf_do_nothing() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.click(rig.at("row:B"));
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), Vec::new(), "Bodies is no item");
+    assert_eq!(rig.key(egui::Key::ArrowRight, Modifiers::NONE), Vec::new(), "B holds nothing");
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "the keyboard stayed on B");
+}
+
+/// Going out passes over rows that are no item (a part in its assembly's folder goes out to the
+/// assembly), and going in finds the first item however deep it sits; neither leaves the row.
+#[test]
+fn going_out_and_in_pass_over_rows_that_are_no_item() {
+    let row = |id: NodeId, depth: usize, item: bool| KeyRow {
+        id,
+        depth,
+        select: if item { Selectable::Yes(0) } else { Selectable::No },
+        fold: None,
+        rename: Rename::Never,
+        name: String::new(),
+    };
+    // Assembly 1 > folder 2 > part 3, part 4; assembly 5 > folder 6 (empty); part 7 at the top.
+    let keys = [row(1, 0, true), row(2, 1, false), row(3, 2, true), row(4, 2, true), row(5, 0, true), row(6, 1, false), row(7, 0, true)];
+    assert_eq!(parent_item(&keys, 3), Some(1), "out of part 4, past its folder");
+    assert_eq!(parent_item(&keys, 1), Some(1));
+    assert_eq!(parent_item(&keys, 0), None, "nothing holds the assembly");
+    assert_eq!(parent_item(&keys, 6), None, "part 7 is at the top");
+    assert_eq!(first_item_inside(&keys, 0), Some(3), "into assembly 1, past its folder");
+    assert_eq!(first_item_inside(&keys, 4), None, "assembly 5 holds no item: not part 7 below it");
+    assert_eq!(first_item_inside(&keys, 6), None, "the last row");
+    assert_eq!(parent_item(&keys, 99), None, "a row that is gone");
+    assert_eq!(first_item_inside(&keys, 99), None);
 }
 
 #[test]

@@ -4163,7 +4163,7 @@ fn entry_row(
     .then(|| format!("{}/features", e.row_key));
     let built_open = built_key.as_deref().is_some_and(|key| is_open(app, key, false));
     if !rows.next_visible() && !patterns_open && !revealed && !built_open {
-        rows.skip(node_id(&e.row_key), Selectable::Yes(0));
+        rows.skip(node_id(&e.row_key), depth, Selectable::Yes(0));
         return;
     }
     let built: Vec<u64> = match &built_key {

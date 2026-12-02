@@ -326,6 +326,7 @@ impl Editor {
 #[derive(Clone, Debug)]
 struct KeyRow {
     id: NodeId,
+    depth: usize,
     select: Selectable,
     fold: Option<bool>,
     rename: Rename,
@@ -558,8 +559,8 @@ impl<'s> Browser<'s> {
         self
     }
 
-    /// Arrow keys move the selection, Left and Right fold, Enter opens and F2 renames, while the
-    /// panel has the keyboard.
+    /// Arrow keys move the selection, Left and Right fold or go out of and into a row, Enter opens
+    /// and F2 renames, while the panel has the keyboard.
     pub fn keyboard(mut self, on: bool) -> Self {
         self.keyboard = on;
         self
@@ -770,14 +771,16 @@ impl Rows<'_> {
         self.ui.is_rect_visible(tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() }))
     }
 
-    /// Take an off-screen row's place without drawing it. Ignored while searching.
-    pub fn skip(&mut self, id: NodeId, select: Selectable) {
+    /// Take an off-screen row's place without drawing it, `depth` levels in; the keyboard still
+    /// moves over it. Ignored while searching.
+    pub fn skip(&mut self, id: NodeId, depth: usize, select: Selectable) {
         if self.query.is_some() {
             return;
         }
         if let Selectable::Yes(class) = select {
             self.state.order.push((id, class));
         }
+        self.key_row_out_of_view(id, depth, select);
         let rect = tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() });
         self.ui.allocate_space(rect.size());
         self.scroll_requests(id, rect);
@@ -793,12 +796,23 @@ impl Rows<'_> {
     }
 
     /// A row the host lays out itself out of view (it takes the row's place): kept in the rows'
-    /// order, so a Shift range across it is whole. Ignored while searching.
-    pub fn pass(&mut self, id: NodeId, select: Selectable) {
-        if self.query.is_none()
-            && let Selectable::Yes(class) = select
-        {
+    /// order, so a Shift range across it is whole, and the keyboard moves over it, `depth` levels
+    /// in. Ignored while searching.
+    pub fn pass(&mut self, id: NodeId, depth: usize, select: Selectable) {
+        if self.query.is_some() {
+            return;
+        }
+        if let Selectable::Yes(class) = select {
             self.state.order.push((id, class));
+        }
+        self.key_row_out_of_view(id, depth, select);
+    }
+
+    /// An undrawn row for the keyboard: where it sits in the tree and whether it is an item. Its
+    /// fold and name are read once a key brings it into view and it is drawn.
+    fn key_row_out_of_view(&mut self, id: NodeId, depth: usize, select: Selectable) {
+        if self.keyboard {
+            self.done.keys.push(KeyRow { id, depth, select, fold: None, rename: Rename::Never, name: String::new() });
         }
     }
 
@@ -821,9 +835,6 @@ impl Rows<'_> {
         if selected {
             self.done.selected.push((id, drag));
         }
-        if self.keyboard {
-            self.done.keys.push(KeyRow { id, select, fold, rename, name: name.to_owned() });
-        }
         if let Some(query) = self.query.as_deref() {
             let matches = label.to_lowercase().contains(query) || secondary.to_lowercase().contains(query);
             self.done.matches.push((id, depth, matches));
@@ -833,6 +844,11 @@ impl Rows<'_> {
         }
         // While searching every branch with a match is shown open.
         let open = if self.query.is_some() { fold.map(|_| true) } else { fold };
+        // The keyboard moves over the rows as shown: not over rows the search hides, and a branch
+        // the search opens is open.
+        if self.keyboard {
+            self.done.keys.push(KeyRow { id, depth, select, fold: open, rename, name: name.to_owned() });
+        }
         let widget = self.base.with(id);
         let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
         let visible = out.resp.is_some();
@@ -1207,13 +1223,25 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
             out.push(Event::Select { id, how });
         }
     }
-    let cursor = state.cursor.and_then(|c| state.keys.iter().find(|r| r.id == c)).cloned();
-    if let Some(row) = cursor {
-        if take(ui, Key::ArrowLeft) && row.fold == Some(true) {
-            out.push(Event::Fold { id: row.id, open: false });
+    let at = state.cursor.and_then(|c| state.keys.iter().position(|r| r.id == c));
+    if let Some(at) = at
+        && let Some(row) = state.keys.get(at).cloned()
+    {
+        // As in a file tree: Left closes an open row, else goes out to the row it sits in; Right
+        // opens a closed row, else goes in to its first row.
+        if take(ui, Key::ArrowLeft) {
+            if row.fold == Some(true) {
+                out.push(Event::Fold { id: row.id, open: false });
+            } else if let Some(id) = parent_item(&state.keys, at) {
+                out.push(step_to(state, id));
+            }
         }
-        if take(ui, Key::ArrowRight) && row.fold == Some(false) {
-            out.push(Event::Fold { id: row.id, open: true });
+        if take(ui, Key::ArrowRight) {
+            if row.fold == Some(false) {
+                out.push(Event::Fold { id: row.id, open: true });
+            } else if let Some(id) = first_item_inside(&state.keys, at) {
+                out.push(step_to(state, id));
+            }
         }
         if take(ui, Key::Enter) {
             out.push(Event::Open(row.id));
@@ -1227,6 +1255,36 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
         }
     }
     out
+}
+
+/// The nearest selectable row that row `at` sits in, going up past rows that are no item (a folder
+/// between a part and its assembly).
+fn parent_item(keys: &[KeyRow], at: usize) -> Option<NodeId> {
+    let mut depth = keys.get(at)?.depth;
+    for row in keys.get(..at)?.iter().rev() {
+        if row.depth < depth {
+            if matches!(row.select, Selectable::Yes(_)) {
+                return Some(row.id);
+            }
+            depth = row.depth;
+        }
+    }
+    None
+}
+
+/// The first selectable row inside row `at`, at any depth (its first items may sit in a folder).
+fn first_item_inside(keys: &[KeyRow], at: usize) -> Option<NodeId> {
+    let depth = keys.get(at)?.depth;
+    keys.get(at + 1..)?.iter().take_while(|r| r.depth > depth).find(|r| matches!(r.select, Selectable::Yes(_))).map(|r| r.id)
+}
+
+/// Move the keyboard to row `id` and select it alone, as a plain click does; the row is scrolled
+/// into view.
+fn step_to(state: &mut BrowserState, id: NodeId) -> Event {
+    state.anchor = Some(id);
+    state.cursor = Some(id);
+    state.scroll_to = Some(id);
+    Event::Select { id, how: How::Only }
 }
 
 /// The title band: the title, the count, the fold chevron (the band folds the card) and the
