@@ -1,3 +1,4 @@
+use solidcore::math::det;
 use super::*;
 
 mod native_tests {
@@ -88,7 +89,7 @@ mod native_tests {
         let check = back.check(CheckLevel::All).unwrap();
         assert!(check.is_valid(), "{check}");
         let b = a - 2.0 * r;
-        let want = b.powi(3) + 6.0 * b * b * r + 3.0 * PI * r * r * b + 4.0 / 3.0 * PI * r.powi(3);
+        let want = det::powi(b, 3) + 6.0 * b * b * r + 3.0 * PI * r * r * b + 4.0 / 3.0 * PI * det::powi(r, 3);
         for (name, body) in [("as built", &f), ("through the record", &back)] {
             let got = body.mass_properties(MEASURE_ACCURACY).unwrap().volume;
             assert!((got - want).abs() < 1e-6 * want, "{name}: volume {got} vs {want}");
@@ -124,7 +125,7 @@ mod native_tests {
         let side = cyl.faces.iter().find(|f| matches!(f.surface, b::Surface::Cylinder { .. })).unwrap();
         // The side is on SMLib's NURBS form of the cylinder (its domain is the form's): the whole
         // turn, so its domain's two u ends meet, from the base to the top.
-        let form = solidcraft_geom::brep::eval::SurfaceEval::new(side.parameters()).unwrap();
+        let form = crate::isolated::eval::SurfaceEval::new(side.parameters()).unwrap();
         let [[u0, u1], [v0, v1]] = side.domain;
         for v in [v0, v1] {
             let (a, z) = (form.point([u0, v]).unwrap(), form.point([u1, v]).unwrap());
@@ -134,7 +135,7 @@ mod native_tests {
         assert!(heights.iter().any(|h| h.abs() < 1e-9) && heights.iter().any(|h| (h - 10.0).abs() < 1e-9), "{heights:?}");
         for e in &cyl.edges {
             // Evaluated on the curve its interval is on (a circle's NURBS form).
-            let eval = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+            let eval = crate::isolated::eval::CurveEval::new(e.parameters()).unwrap();
             let [a, z] = e.interval;
             // Ends on the edge's vertices.
             for (t, v) in [(a, e.vertices[0]), (z, e.vertices[1])] {
@@ -150,7 +151,7 @@ mod native_tests {
         // The narrowing cone keeps SMLib's negative half angle.
         let cone = Brep::make_cone([0.0; 3], 5.0, 0.0, 10.0).unwrap().to_native().unwrap();
         let half = cone.faces.iter().find_map(|f| if let b::Surface::Cone { half_angle, .. } = f.surface { Some(half_angle) } else { None });
-        assert!((half.unwrap() + 0.5f64.atan()).abs() < 1e-12);
+        assert!((half.unwrap() + det::atan(0.5f64)).abs() < 1e-12);
     }
 
     /// A cone whose half angle is within rounding of zero (a52's thread bosses: 1e-13) is exported as
@@ -188,7 +189,7 @@ mod native_tests {
         };
         // On the curve the interval is on (a circle's NURBS form).
         let middle =
-            |e: &b::Edge| solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap().point(0.5 * (e.interval[0] + e.interval[1])).unwrap();
+            |e: &b::Edge| crate::isolated::eval::CurveEval::new(e.parameters()).unwrap().point(0.5 * (e.interval[0] + e.interval[1])).unwrap();
         let copies: Vec<&b::Edge> = record.edges.iter().filter(|e| on_line(e)).collect();
         assert_eq!(copies.len(), 2);
         for copy in copies {
@@ -272,7 +273,7 @@ mod native_tests {
         let r = block.boolean(&tool, crate::isolated::BooleanOp::Subtract).unwrap().unwrap();
         assert!(r.check(CheckLevel::All).unwrap().is_valid());
         let arrays = r.arrays().unwrap();
-        let types = arrays.ints.get(&crate::isolated::flat::REGION_TYPE).cloned().unwrap_or_default();
+        let types = arrays.ints.get(&REGION_TYPE).cloned().unwrap_or_default();
         assert_eq!(types.iter().skip(1).filter(|t| **t != 0).count(), 1, "SMLib keeps the pocket as a void: {types:?}");
         let record = r.to_native().unwrap();
         assert_eq!(record.shells.len(), 2);
@@ -605,7 +606,7 @@ mod mapped_tests {
         assert!((k0 + edge[1]) - edge[1] < k0, "the rounding this case is about");
         let edge_eval = crate::pcurve::EdgePointEval::new(&curve).unwrap();
         let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
-            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
+            (Some(p), Some(q)) => (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt() <= 2.5e-3,
             _ => false,
         };
         // SMLib's trim, along the use (against the edge): from the edge's end to the curve's knot.
@@ -653,11 +654,11 @@ mod mapped_tests {
         let edge_eval = crate::pcurve::EdgePointEval::new(&circle).unwrap();
         let (p, q) = (edge_eval.point(1.0).unwrap(), edge_eval.point(end).unwrap());
         assert!(((p[0] - 0.0).abs() + (p[1] - r).abs()) < 1e-9, "{p:?}");
-        let gap = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
+        let gap = (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt();
         assert!(gap > 1e-9 && gap < 1e-4, "{gap}");
         let tolerance = 1e-3;
         let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
-            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= tolerance,
+            (Some(p), Some(q)) => (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt() <= tolerance,
             _ => false,
         };
         // SMLib's trim of the quarter arc in the face's (u, v), on [0, 1].
@@ -786,7 +787,7 @@ mod spline_point_tests {
         for p in [1usize, 2, 3, 16, 17] {
             let n = p + 6;
             let k = knots(n, p);
-            let p3: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, (i as f64).sin(), (i as f64 * 0.7).cos()]).collect();
+            let p3: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, det::sin(i as f64), det::cos(i as f64 * 0.7)]).collect();
             let h4: Vec<[f64; 4]> = p3
                 .iter()
                 .enumerate()

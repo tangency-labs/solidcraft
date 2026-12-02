@@ -113,10 +113,10 @@ impl<K> Pool<K> {
     /// A call ended, handing back its kernel if it is fit to use again.
     pub(crate) fn put(&mut self, kernel: Option<K>) {
         self.running = self.running.saturating_sub(1);
-        if let Some(kernel) = kernel
-            && self.idle.len() < self.most_idle
-        {
-            self.idle.push(kernel);
+        if let Some(kernel) = kernel {
+            if self.idle.len() < self.most_idle {
+                self.idle.push(kernel);
+            }
         }
     }
 }
@@ -167,7 +167,7 @@ fn put_kernel(k: Option<Kernel>) {
 /// Every pooled kernel's profile (solidcore's `profile` feature), written as JSON Lines: the
 /// scopes and counted work of its calls so far. A kernel mid-call is not in the pool; calls one
 /// after another share one kernel, so sequential use is one tree.
-#[cfg(feature = "solidcore-profile")]
+#[cfg(feature = "profile")]
 pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Result<()> {
     for k in &POOL.lock().unwrap_or_else(PoisonError::into_inner).idle {
         k.take_profile().write_jsonl(w)?;
@@ -247,8 +247,8 @@ fn call_on<T: dump::Answer>(
     k.cancel = stop.clone();
     // "Certify geometry" as this thread's work names it (`crate::isolated::certifying`)
     k.certify_geometry = crate::session::certifies();
-    // A profiler span per call: where the kernel's time goes.
-    let _span = solidcraft_profile::span("solidcore", call);
+    // The caller's scope per call: where the kernel's time goes.
+    let _scope = crate::isolated::call_scope(call);
     let in_flight = dump::in_flight(call);
     struct Depth;
     impl Drop for Depth {

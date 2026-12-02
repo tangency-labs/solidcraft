@@ -148,7 +148,7 @@ struct Measured {
     kinds: BTreeMap<String, usize>,
 }
 
-type Got = std::result::Result<Measured, Error>;
+type Got = Result<Measured, Error>;
 
 fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();

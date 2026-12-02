@@ -194,10 +194,10 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
                 set.extend(gone.iter().copied());
             }
             for g in &e.faces {
-                if let (Some(set), Some(p)) = (next_to.get_mut(*f), h.faces.get(*g))
-                    && f != g
-                {
-                    set.extend(p.origins.iter().copied());
+                if let (Some(set), Some(p)) = (next_to.get_mut(*f), h.faces.get(*g)) {
+                    if f != g {
+                        set.extend(p.origins.iter().copied());
+                    }
                 }
             }
         }
@@ -205,12 +205,12 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
     // Pairs of operand faces whose result faces still meet along an edge.
     let mut meeting: BTreeSet<(FaceOrigin, FaceOrigin)> = BTreeSet::new();
     for e in &h.edges {
-        if let [a, b] = e.faces.as_slice()
-            && let (Some(a), Some(b)) = (h.faces.get(*a), h.faces.get(*b))
-        {
-            for x in &a.origins {
-                for y in &b.origins {
-                    meeting.insert((*x.min(y), *x.max(y)));
+        if let [a, b] = e.faces.as_slice() {
+            if let (Some(a), Some(b)) = (h.faces.get(*a), h.faces.get(*b)) {
+                for x in &a.origins {
+                    for y in &b.origins {
+                        meeting.insert((*x.min(y), *x.max(y)));
+                    }
                 }
             }
         }

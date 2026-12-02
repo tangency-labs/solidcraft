@@ -22,6 +22,7 @@
 //! span by span, lines parallel to the axis as exact cylinder pieces, the B-spline walls joined
 //! across the cylinders' half turns when asked (a thread's continuous flanks).
 
+use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
 use solidcore::curve::arc::ArcDefinition;
@@ -455,7 +456,7 @@ fn bspline(c: &Curve) -> solidcore::Result<Option<BSplineCurve>> {
 
 /// `turned`: `v` turned `angle` right-handed about the unit `k` (Rodrigues).
 fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
-    v * angle.cos() + k.cross(v) * angle.sin() + k * (k.dot(v) * (1.0 - angle.cos()))
+    v * det::cos(angle) + k.cross(v) * det::sin(angle) + k * (k.dot(v) * (1.0 - det::cos(angle)))
 }
 
 /// `put_motion`: a placement as its columns and translation.
@@ -666,39 +667,39 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
             }
             return Ok(finish(r, cap)?.map(Some));
         }
-        if frame == SweepFrame::Follow
-            && let Some((centre, axis, angle)) = circular(k, path, &along)?
-        {
-            let degrees = (angle * 180.0 / PI).min(360.0);
-            let r = match create_rotational_sweep(k, &refs, centre, axis, degrees, cap) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(status(e))),
-            };
-            let len = axis.length();
-            if !(len > 0.0) {
-                return Ok(Err(Error::Argument));
+        if frame == SweepFrame::Follow {
+            if let Some((centre, axis, angle)) = circular(k, path, &along)? {
+                let degrees = (angle * 180.0 / PI).min(360.0);
+                let r = match create_rotational_sweep(k, &refs, centre, axis, degrees, cap) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Err(status(e))),
+                };
+                let len = axis.length();
+                if !(len > 0.0) {
+                    return Ok(Err(Error::Argument));
+                }
+                let kv = axis * (1.0 / len);
+                let turn = degrees * PI / 180.0;
+                for (j, m) in placed.iter_mut().enumerate() {
+                    let a = turn * 0.5 * j as f64;
+                    let t = centre - turned(centre, kv, a);
+                    let [x, y, z] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].map(|e| turned(e, kv, a));
+                    *m = motion(x, y, z, t);
+                }
+                return Ok(finish(r, cap)?.map(Some));
             }
-            let kv = axis * (1.0 / len);
-            let turn = degrees * PI / 180.0;
-            for (j, m) in placed.iter_mut().enumerate() {
-                let a = turn * 0.5 * j as f64;
-                let t = centre - turned(centre, kv, a);
-                let [x, y, z] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].map(|e| turned(e, kv, a));
-                *m = motion(x, y, z, t);
-            }
-            return Ok(finish(r, cap)?.map(Some));
         }
         // Along lines and arcs, turning with the path, the sweep is exact piece by piece.
-        if frame == SweepFrame::Follow
-            && let Some(segs) = segmented(k, path, &along)?
-        {
-            return Ok(match piecewise(k, &curves, &segs, cap)? {
-                Ok((b, motions)) => {
-                    placed = motions;
-                    finish(b, cap)?.map(Some)
-                }
-                Err(e) => Err(e),
-            });
+        if frame == SweepFrame::Follow {
+            if let Some(segs) = segmented(k, path, &along)? {
+                return Ok(match piecewise(k, &curves, &segs, cap)? {
+                    Ok((b, motions)) => {
+                        placed = motions;
+                        finish(b, cap)?.map(Some)
+                    }
+                    Err(e) => Err(e),
+                });
+            }
         }
         Ok(Ok(None))
     })??;

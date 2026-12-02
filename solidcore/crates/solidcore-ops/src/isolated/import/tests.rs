@@ -1,8 +1,9 @@
+use solidcore::math::det;
 use super::*;
 use solidcore_record::brep::{
     Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
 };
-use solidcraft_geom::prelude::*;
+use crate::isolated::vec::Vec3Geom as _;
 
 /// A closed polyhedron record from its corner points and its faces, each a cycle of corner
 /// indices counter-clockwise seen from outside: planar faces, straight edges, canonical order.
@@ -179,7 +180,7 @@ fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
 
 #[test]
 fn revolutions_become_the_same_surface_as_a_rational_spline() {
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use crate::isolated::eval::SurfaceEval;
     // A quarter-circle profile (rational) away from the axis, so the surface is a torus piece.
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let profile = Curve::RationalSpline {
@@ -244,7 +245,9 @@ fn arcs_past_a_turn_come_a_turn_back() {
 fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     let ring = |major: f64| {
         let frame = solidcore_record::brep::Frame { origin: [major, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
-        let (profile, _) = solidcraft_geom::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [-1.0, 1.0]).unwrap();
+        let circle = solidcore_convert::curve(&Curve::Circle { frame, radius: 1.0 }).unwrap();
+        let (profile, _) = solidcore::eval::form::curve(&circle, [-1.0, 1.0]).unwrap();
+        let profile = solidcore_convert::record_curve(profile).unwrap();
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let surface =
             Surface::PlacedRevolution { profile: Box::new(profile), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix: identity, forward: false };
@@ -314,7 +317,7 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
     let [[a0, a1], [v0, v1]] = f.domain;
     assert!(a0 == 0.0 && (a1 - 2.0 * half).abs() <= 1e-12, "{:?}", f.domain);
     assert!(v0.abs() <= 1e-12 && (v1 - h).abs() <= 1e-12, "{:?}", f.domain);
-    let start = (-half).sin_cos();
+    let start = det::sin_cos(-half);
     assert!((frame.x_axis[0] - start.1).abs() <= 1e-12 && (frame.x_axis[1] - start.0).abs() <= 1e-12, "x {:?}", frame.x_axis);
 }
 
@@ -356,8 +359,8 @@ fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
 #[test]
 fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
     let (r, tilt, half) = (12.5_f64, 3e-4_f64, 0.19_f64);
-    let short = r * tilt.sin();
-    let profile = [([0.0, short], 1.0), ([r * half.tan(), short], half.cos()), ([r * (2.0 * half).sin(), short * (2.0 * half).cos()], 1.0)];
+    let short = r * det::sin(tilt);
+    let profile = [([0.0, short], 1.0), ([r * det::tan(half), short], det::cos(half)), ([r * det::sin(2.0 * half), short * det::cos(2.0 * half)], 1.0)];
     let record = extruded_arc(profile, 50.0);
     let made = analytic::analytic(&record).unwrap();
     assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
@@ -369,7 +372,7 @@ fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
 fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     let (r, half, speed) = (7.0_f64, 50.0_f64.to_radians(), 1.7_f64);
     let profile =
-        [([r * half.cos(), -r * half.sin()], 1.0), ([r / half.cos(), 0.0], speed * half.cos()), ([r * half.cos(), r * half.sin()], speed * speed)];
+        [([r * det::cos(half), -r * det::sin(half)], 1.0), ([r / det::cos(half), 0.0], speed * det::cos(half)), ([r * det::cos(half), r * det::sin(half)], speed * speed)];
     let record = extruded_arc(profile, 3.0);
     let made = analytic::analytic(&record).unwrap();
     let Surface::Cylinder { frame, radius } = &made.faces[0].surface else { panic!("{:?}", made.faces[0].surface) };
@@ -381,7 +384,7 @@ fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
 /// the same rounded axes instead grows the box on each record import.
 #[test]
 fn a_plane_import_with_identical_axes_keeps_its_domain() {
-    let (s, c) = 0.37_f64.sin_cos();
+    let (s, c) = det::sin_cos(0.37_f64);
     for sign_u in [-1.0, 1.0] {
         for sign_v in [-1.0, 1.0] {
             let u = scale([c, s, 0.0], sign_u);
