@@ -11,7 +11,7 @@ names the file it was checked in; paths are relative to `crates/`.
 
 The boolean today is the port: SMLib's `SmMerge` and `SmTopologyIntersector` carried over unit by
 unit (`solidcore/src/boolean/`), with the fork's fixes and solidcore's own behind `Kernel::fixes`
-flags, all off by default. Its units are checked against their goldens (`plan/units/boolean.*.toml`).
+flags, all off by default. Its units are checked against their goldens (`crates/goldens/expected/boolean.*.jsonl`).
 What the boolean takes from surface/surface intersection is in [ssi.md](ssi.md); this page starts
 where its §4.6 stops.
 
@@ -1154,7 +1154,7 @@ A reviewer can check each of these on a change to the boolean.
 **Built.**
 - The port of `SmMerge` and `SmTopologyIntersector`: units `boolean.api_brep`, `boolean.merge_p1` to
   `_p5`, `boolean.topology_intersector_p1` to `_p3`, `query.brep` and `intersect.point_class`, each
-  checked against its golden (`plan/units/`).
+  checked against its golden.
 - Point solves on S with ε-grown cache boxes (§4.3).
 - Definitions carried through face splits and copies (§7), tested on a round.
 - The ops entry points with the result contract (`solidcore-ops/src/boolean.rs`).

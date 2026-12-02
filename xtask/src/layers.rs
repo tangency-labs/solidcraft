@@ -61,6 +61,19 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sketch", Class::Layer(1)),
     // sheet development: solidcore's (solidcore-ops' develop and query) with SolidCraft's wording of its refusals
     ("develop", Class::Layer(1)),
+    // feature maths that left solidcore, one crate a feature area: below the kernel adapter, whose interface families call them
+    ("features-cam", Class::Layer(1)),
+    ("features-cell-grid", Class::Layer(1)),
+    ("features-drawing", Class::Layer(1)),
+    ("features-fabrication", Class::Layer(1)),
+    ("features-frames", Class::Layer(1)),
+    ("features-holes", Class::Layer(1)),
+    ("features-shaft-spline", Class::Layer(1)),
+    ("mesh-fit", Class::Layer(1)),
+    // emboss, lip and dome: built through the kernel adapter, so above it in the same layer
+    ("features-plastic", Class::Layer(1)),
+    // weld beads and weld symbol marks: geom draws the mark, so the crate sits with it
+    ("features-weld", Class::Layer(0)),
     // print bridges: the one-layer floors a hole needs, found on a record through the kernel interface
     ("print-bridges", Class::Layer(1)),
     // the B-rep kernel, solidcore (the Rust port of NVIDIA's SMLib, ADR 0002); only the kernel uses it
@@ -140,7 +153,10 @@ pub const TABLE: &[(&str, Class)] = &[
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
 /// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
 /// exchange snapshot reads designs and meshes bodies through io. io reads the CAD formats cadmpeg
-/// decodes through `crates/cadmpeg` (RFC 0021).
+/// decodes through `crates/cadmpeg` (RFC 0021). The feature crates: geom draws the weld symbol mark;
+/// the kernel adapter's interface families call the feature crates below it; emboss, lip and dome
+/// build through the adapter and sheet development; machinability reads hole stacks and the
+/// round-face seat a frame's conversions.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -152,6 +168,18 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "print-bridges"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
+    &["features-weld", "geom"],
+    &["features-cell-grid", "kernel"],
+    &["features-drawing", "kernel"],
+    &["features-fabrication", "kernel"],
+    &["features-frames", "kernel"],
+    &["features-holes", "kernel"],
+    &["features-shaft-spline", "kernel"],
+    &["mesh-fit", "kernel"],
+    &["features-holes", "features-fabrication"],
+    &["features-frames", "features-shaft-spline"],
+    &["kernel", "features-plastic"],
+    &["develop", "features-plastic"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
