@@ -506,6 +506,41 @@ fn a_keyway_that_cuts_the_wall_in_two_pieces_is_one_bore_when_they_reach_over_ha
 }
 
 #[test]
+fn a_split_keyway_wall_with_a_piece_of_about_half_a_turn_is_one_bore() {
+    // Pieces of 0 to 3.2 rad and 3.2 to 5.2 rad on the Ø6 wall: together 3.2 + 2.0 = 5.2 rad,
+    // over π + 0.1 = 3.2416. The 3.2 rad piece alone looks like a slot's end (its sides are
+    // 3.2 apart, within 0.6 of π, and it covers no more than π + 0.1) but has no partner, so it
+    // joins the 2.0 rad piece: one bore, faces [0, 1], arcs 2, 3 and 6, 7.
+    let b = bores(&joined(
+        partial_wall(0.0, 3.2, false),
+        partial_wall(3.2, 5.2, false),
+    ))
+    .unwrap_or_default();
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].faces, vec![0, 1]);
+    assert_eq!(b[0].rims, vec![2, 3, 6, 7]);
+    // Split at exactly π: the first piece covers π (a slot's end shape), the second π to 5.2
+    // is 5.2 - π = 2.0584 rad. In all 5.2 rad, over π + 0.1: one bore with both faces.
+    let pi = std::f64::consts::PI;
+    let b = bores(&joined(
+        partial_wall(0.0, pi, false),
+        partial_wall(pi, 5.2, false),
+    ))
+    .unwrap_or_default();
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].faces, vec![0, 1]);
+    assert_eq!(b[0].rims, vec![2, 3, 6, 7]);
+    // A slot-end shape piece of 3.2 rad with a 0.04 rad piece beside it is 3.24 rad, still
+    // under π + 0.1 = 3.2416: no bore.
+    let few = bores(&joined(
+        partial_wall(0.0, 3.2, false),
+        partial_wall(3.2, 3.24, false),
+    ))
+    .unwrap_or_default();
+    assert!(few.is_empty(), "{few:?}");
+}
+
+#[test]
 fn a_wall_of_half_a_turn_or_a_little_over_is_no_bore() {
     // A single wall of exactly π, and one of π + 0.05 (under π + 0.1), have no other half to
     // make a slot with: neither is a bore.

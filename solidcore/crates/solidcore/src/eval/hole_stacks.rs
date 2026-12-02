@@ -388,14 +388,17 @@ pub fn bores(record: &Record) -> Result<Vec<Bore>, SolidError> {
         }
     }
     // The pieces of a hole a keyway or notch interrupts: coaxial partial walls of one radius
-    // and extent, which together reach more than half a turn and [`KEYWAY_OVER`] more.
+    // and extent, which together reach more than half a turn and [`KEYWAY_OVER`] more. A slot-end
+    // candidate the slot pass could not pair is one more piece: a split wall's piece of about
+    // half a turn looks like a slot's end.
+    let loose = |w: &Wall| w.piece || w.opening.is_some();
     for (i, a) in walls.iter().enumerate() {
-        if !a.piece || used.get(i).copied().unwrap_or(true) {
+        if !loose(a) || used.get(i).copied().unwrap_or(true) {
             continue;
         }
         let mut members = vec![i];
         for (j, b) in walls.iter().enumerate().skip(i + 1) {
-            if b.piece && !used.get(j).copied().unwrap_or(true) && one_cylinder(a, b) {
+            if loose(b) && !used.get(j).copied().unwrap_or(true) && one_cylinder(a, b) {
                 members.push(j);
             }
         }
