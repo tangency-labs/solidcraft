@@ -1714,7 +1714,10 @@ fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     assert_eq!(kept["ok"], true, "{kept}");
     let kept = &kept["result"];
     assert_eq!((kept["format"].as_str(), kept["dirty"].as_bool()), (Some("json"), Some(true)));
-    assert_eq!(kept["revision"], h.call("document.revision", json!({}))["result"]["revision"], "the revision that follows the design");
+    let now = h.call("document.revision", json!({}))["result"].clone();
+    assert_eq!(kept["revision"], now["revision"], "the revision that follows the design");
+    // Which design was read (#25218): the id `document.revision` gives for it.
+    assert!(kept["document_id"].is_string() && kept["document_id"] == now["document_id"], "{} {now}", kept["document_id"]);
     let text = kept["text"].as_str().unwrap().to_string();
     let timeline = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     let before = timeline(&h);
