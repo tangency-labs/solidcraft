@@ -5,11 +5,11 @@
 //! are the kernel's own forms ([`Develop::Fold`], [`Develop::Bent`], [`Develop::Smooth`]), held
 //! by the router; the refusals are mirrored here.
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::Curve;
 use solidcore_record::develop::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
 
