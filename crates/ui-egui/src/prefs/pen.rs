@@ -67,8 +67,9 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// What the pen and the fingers report, as the platform reports it: a diagnostic for testers, with
-/// no interpretation beyond naming the source and splitting the button bits.
+/// What the pen and the fingers report, as the app reads them (a platform's own button numbering
+/// may already be renamed by its reader): a diagnostic for testers, with no interpretation beyond
+/// naming the source and splitting the button bits.
 fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
     use crate::input_sources::{Phase, Source};
     let reading = app.pointers.pen_reading();
