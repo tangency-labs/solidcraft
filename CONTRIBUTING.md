@@ -34,9 +34,12 @@ go in it. The test: **would any CAD app need this operation, or is it one SolidC
   the fitting and evaluation of sketch splines: they stay in solidcore.
 - **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
   symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
-  It lives in a SolidCraft crate named for the feature (sheet metal in `crates/feature-sheet-metal`, for
-  example) and calls the kernel through `kernel-api`, so another kernel behind that interface never
-  has to implement it. Neither solidcore nor `kernel-api` grows a feature's own operation.
+  It lives in a SolidCraft crate named for the feature, `crates/feature-<name>` (sheet metal in
+  `crates/feature-sheet-metal`, for example). A feature crate takes its plain values from
+  `cad-values`, its maths from the shared `crates/math` (it keeps no maths module of its own), and
+  reaches the kernel only through `kernel-api`, which `solidcore-ops` implements. It depends on no
+  `solidcore*` crate, so another kernel behind that interface never has to implement a feature or
+  bring our maths. Neither solidcore nor `kernel-api` grows a feature's own operation.
 
 The split:
 
@@ -45,8 +48,9 @@ The split:
   offers through `kernel-api`.
 - **solidcore** holds the kernel: evaluators, intersections, booleans, blends, shells, sweeps,
   tessellation and the rest of the general geometry. If a feature needs an operation any CAD app
-  would need and solidcore does not have it yet, add it in `solidcore/` first, then use it from the
-  feature.
+  would need and solidcore does not have it yet, add it in `solidcore/` first, with its entry in
+  `kernel-api` and its implementation in `solidcore-ops`, then use it from the feature. Tell a
+  maintainer before adding an entry to the interface.
 
 Feature math that landed in `solidcore/` before this rule moves out with `git mv`, one area per
 pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
@@ -174,7 +178,8 @@ Whether a change belongs in SolidCraft or in SolidCore is decided by
 [`solidcore/docs/layers.md`](solidcore/docs/layers.md). Its tests: the **kernel** (`solidcore`)
 computes geometry any client could use; **ops** (`solidcore-ops`) is a recipe of kernel calls for a
 workflow any CAD app has, with no geometric quantity of its own; a **feature crate** (SolidCraft)
-holds one feature's math and calls the kernel through `kernel-api`; the **app** (SolidCraft's
+holds one feature's math on plain values, uses `crates/math`, and calls the kernel through
+`kernel-api` only; the **app** (SolidCraft's
 document, engine and UI) holds state and maps input to commands, with no geometry math.
 
 ## Rules that aren't negotiable
