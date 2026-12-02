@@ -1064,7 +1064,7 @@ mod menu_order_tests {
         let mut h = crate::scenario::Harness::new();
         move_in_menu(&mut h.app, "MODEL", "MODIFY", "solid.fillet", Some("solid.shell"));
         let ids = menu(&h.app, "MODEL", "MODIFY");
-        assert_eq!(ids.get(..2), Some(&["solid.chamfer", "solid.fillet"][..]), "{ids:?}");
+        assert_eq!(ids.get(..3), Some(&["solid.chamfer", "solid.vertex_chamfer", "solid.fillet"][..]), "{ids:?}");
         move_in_menu(&mut h.app, "MODEL", "MODIFY", "solid.scale", Some("solid.chamfer"));
         let ids = menu(&h.app, "MODEL", "MODIFY");
         let shell = ids.iter().position(|id| *id == "solid.shell").unwrap();

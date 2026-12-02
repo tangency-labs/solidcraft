@@ -186,7 +186,7 @@ pub use owning_topology::{destroy_topology, OwningRecords, OwningTopology};
 pub use proto::{
     DeclaredContact, EdgeDefId, EdgeDefinition, ProtoEdge, ProtoEdgeId, ProtoFace, ProtoFaceId,
     ProtoGeometry, ProtoTopology, ProtoTopologyManager, ProtoVertex, ProtoVertexId, SeamMark,
-    VertexDefId, VertexDefinition,
+    SeamStraddle, VertexDefId, VertexDefinition,
 };
 
 #[cfg(test)]

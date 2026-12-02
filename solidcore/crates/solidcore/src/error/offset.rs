@@ -35,6 +35,7 @@
 //! | [`OffsetFailure::PeriodicBranchAmbiguous`] | `SM_ERR` (solidcore-native)            |
 //! | [`OffsetFailure::ReachUncertified`]    | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SeamOpened`]          | `SM_ERR` (solidcore-native)               |
+//! | [`OffsetFailure::SideMissesFace`]      | `SM_ERR` (#18252, solidcore-native)       |
 //! | [`OffsetFailure::SplitAtEdgeEnd`]      | `SM_ERR`                                  |
 //! | [`OffsetFailure::StageFailed`]         | the site's (`SM_ERR`, or `SM_ERR_NULL_POINTER` for an `NER`) |
 //! | [`OffsetFailure::TangentBranchUncertified`] | `SM_ERR` (solidcore-native)            |
@@ -77,7 +78,7 @@ use super::{
     SM_ERR_OFFSET_WALLS_TOUCH,
 };
 use crate::offset::offset_faces::OffsetFacesRefusal;
-use crate::topology::{EdgeId, EdgeuseId, FaceId, FaceuseId, ShellId};
+use crate::topology::{EdgeId, EdgeuseId, FaceId, FaceuseId, ShellId, VertexId};
 
 /// Why an offset, shell, thicken or local operation is refused.
 ///
@@ -594,6 +595,28 @@ pub enum OffsetFailure {
         /// The smallest wall the shell resolves.
         smallest: f64,
     },
+    /// In a local operation, the new surface of the moved `face` and the surface of `side`,
+    /// which stays beside it across an edge ending at `vertex`, have no common point within
+    /// `clear` of the vertex: their meeting turns back short of the edge's end, so no
+    /// extension of `side` meets the moved face there, and the edge has nowhere to go. The
+    /// right body cuts `side` back to a new boundary (a notch passed by a drafted side), a
+    /// change of topology the local operation does not make (solidcraft#18252). Proved for a
+    /// cone or cylinder beside a cone or cylinder, their axes parallel up to rounding, by their
+    /// sections square to the axes, and for a plane beside a cone or cylinder at a corner of
+    /// three faces whose two planes' line misses the quadric, by the plane's function over the
+    /// quadric's points near the vertex
+    /// ([`crate::offset::offset_executive::reach::local_extension_reach`]).
+    /// Refused before anything changes.
+    SideMissesFace {
+        /// The moved face, of the operation's input.
+        face: FaceId,
+        /// The face beside it that stays, of the operation's input.
+        side: FaceId,
+        /// The end of their edge it has no meeting near, of the operation's input.
+        vertex: VertexId,
+        /// How far from the vertex their surfaces are proved to have no common point.
+        clear: f64,
+    },
     /// An offset edge that a loop gap's bridge or a step corner must split is not split at
     /// the point: the edge split takes the point for one of the edge's ends (within an end
     /// vertex's tolerance along the edge, or at an end of its parameter interval), though the
@@ -844,6 +867,7 @@ impl OffsetFailure {
             | Self::SeamOpened { face }
             | Self::FacesApart { face }
             | Self::PastSide { face, .. }
+            | Self::SideMissesFace { face, .. }
             | Self::FaceCloses { face, .. }
             | Self::DraftClosesWall { face, .. }
             | Self::ReachUncertified { face }
@@ -1072,6 +1096,7 @@ impl OffsetFailure {
             | Self::NotCertified { .. }
             | Self::OffsetBaseKindUnsupported { .. }
             | Self::PastSide { .. }
+            | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
@@ -1170,6 +1195,7 @@ impl OffsetFailure {
             | Self::NotCertified { .. }
             | Self::OffsetBaseKindUnsupported { .. }
             | Self::PastSide { .. }
+            | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
@@ -1261,6 +1287,7 @@ impl OffsetFailure {
             | Self::NotCertified { .. }
             | Self::OffsetBaseKindUnsupported { .. }
             | Self::PastSide { .. }
+            | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
@@ -1321,6 +1348,7 @@ impl OffsetFailure {
             | Self::ExtendedCurveOffDomain { .. }
             | Self::OffsetBaseKindUnsupported { .. }
             | Self::PastSide { .. }
+            | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
@@ -1365,6 +1393,7 @@ impl OffsetFailure {
             | Self::FaceuseHasNoShell { .. }
             | Self::FaceuseNotGiven
             | Self::FollowedBlendIncomplete
+            | Self::InvalidValue(_)
             | Self::LocalFaceNotListed
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellHasNoRegion { .. }
@@ -1374,18 +1403,19 @@ impl OffsetFailure {
             | Self::VertexNotGiven => ErrorKind::InvalidInput,
             Self::EdgeVanishes { .. } => ErrorKind::OffsetEdgeVanishes,
             // neither a defect nor a refusal: the failure keeps the error of the step that
-            // failed, which decides (`SolidError::is_defect`, `is_refusal`)
+            // failed, which decides (`SolidError::is_defect`, `is_refusal`); the phrase causes
+            // `Failed` and `Inconsistent` are neither either
             Self::FaceDomainUnresolved
+            | Self::Failed(_)
             | Self::GapCornerBlendNotMade { .. }
+            | Self::Inconsistent(_)
             | Self::VertexArcsNotOneSphere => ErrorKind::Failed,
-            Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
-                ErrorKind::of_status(self.comparison_status())
-            }
             Self::Folds { .. }
             | Self::NotCertified { .. }
             | Self::TubeFolds { .. }
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
         }
     }
@@ -1662,6 +1692,21 @@ impl core::fmt::Display for OffsetFailure {
                 face.index(),
                 wall.index(),
                 largest.to_degrees()
+            ),
+            Self::SideMissesFace {
+                face,
+                side,
+                vertex,
+                clear,
+            } => write!(
+                f,
+                "the new surface of face {} and face {} beside it meet nowhere within {clear} of \
+                 vertex {}, where their edge ends: no extension of face {} reaches the moved \
+                 face there, and it would have to be cut back",
+                face.index(),
+                side.index(),
+                vertex.index(),
+                side.index()
             ),
             Self::ReachUncertified { face } => write!(
                 f,
@@ -2001,6 +2046,18 @@ impl crate::SolidError {
 mod tests {
     use super::*;
     use crate::SolidError;
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn offset_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (OffsetFailure::Failed("x"), ErrorKind::Failed),
+            (OffsetFailure::Inconsistent("x"), ErrorKind::Failed),
+            (OffsetFailure::InvalidValue("x"), ErrorKind::InvalidInput),
+            (OffsetFailure::Missing("x"), ErrorKind::Missing),
+        ]);
+    }
 
     /// The offset failures that replaced a bare status or a stage failure keep its status and
     /// operation, and answer as the status did; their class is their own (a defect's is
@@ -2692,6 +2749,18 @@ mod tests {
                 true,
             ),
             (
+                O::SideMissesFace {
+                    face,
+                    side: face,
+                    vertex: VertexId::from_index(4),
+                    clear: 4.5,
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::SplitAtEdgeEnd {
                     face: None,
                     vertex_tolerance: 1e-3,
@@ -2904,6 +2973,7 @@ mod tests {
                 O::ShellTangentUvUnmatched => "ShellTangentUvUnmatched",
                 O::ShellTangentVertexMoveTooFar { .. } => "ShellTangentVertexMoveTooFar",
                 O::ShellWallUnresolved { .. } => "ShellWallUnresolved",
+                O::SideMissesFace { .. } => "SideMissesFace",
                 O::SplitAtEdgeEnd { .. } => "SplitAtEdgeEnd",
                 O::StageFailed => "StageFailed",
                 O::TangentBranchUncertified => "TangentBranchUncertified",

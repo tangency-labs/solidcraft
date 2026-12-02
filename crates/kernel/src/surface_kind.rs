@@ -151,6 +151,41 @@ fn label_kind(surface: &Surface) -> FaceSurfaceKind {
     }
 }
 
+/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
+/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
+/// no surface is recognised in another (a flat spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceLabel {
+    /// A plane whose outward side the kernel reads.
+    Plane,
+    /// A B-spline or NURBS surface.
+    Spline,
+    /// Any other surface, a face of a mesh body, or an index past the body's faces.
+    Other,
+}
+
+/// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
+/// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
+/// answers; a body solidcore holds reads its record's label (a plane given by a frame or by
+/// three points).
+pub fn face_label(b: &Body, face: usize) -> FaceLabel {
+    if b.is_mesh() {
+        return FaceLabel::Other;
+    }
+    if let Some(held) = b.held_face_surface(face) {
+        return match held {
+            HeldSurface::Plane { .. } => FaceLabel::Plane,
+            HeldSurface::Spline => FaceLabel::Spline,
+            _ => FaceLabel::Other,
+        };
+    }
+    match b.record().faces.get(face).map(|f| &f.surface) {
+        Some(Surface::Plane { .. } | Surface::PlaneThrough { .. }) => FaceLabel::Plane,
+        Some(Surface::Spline { .. } | Surface::RationalSpline { .. }) => FaceLabel::Spline,
+        _ => FaceLabel::Other,
+    }
+}
+
 /// Whether every number of `s` is finite and in its range: a radius more than 0, a cone's
 /// half-angle more than 0 and less than a right angle. A record is not checked for these, and a
 /// number that is not finite would be written as `null` where a reply promises a number.
@@ -208,9 +243,20 @@ pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcr
 /// surfaces. For `Surface::Blend` and `Surface::Sweep` faces, falls back to comparing their certified
 /// `nurbs` nets.
 pub fn same_face_record_surface(a: &Face, b: &Face, tol: f64) -> bool {
-    same_record_surface(&a.surface, &b.surface, tol)
-        || (matches!((&a.surface, &b.surface), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
-            && matches!((&a.nurbs, &b.nurbs), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
+    same_face_surface((&a.surface, a.nurbs.as_ref()), (&b.surface, b.nurbs.as_ref()), tol)
+}
+
+/// [`same_face_record_surface`] on two faces' exact surfaces ([`crate::Body::face_exact`]), of
+/// bodies any kernel holds.
+pub fn same_exact_surface(a: &solidcraft_kernel_api::FaceExact, b: &solidcraft_kernel_api::FaceExact, tol: f64) -> bool {
+    same_face_surface((&a.surface, a.form.as_ref()), (&b.surface, b.form.as_ref()), tol)
+}
+
+/// A face's surface and its NURBS form, compared as [`same_face_record_surface`] says.
+fn same_face_surface(a: (&Surface, Option<&Surface>), b: (&Surface, Option<&Surface>), tol: f64) -> bool {
+    same_record_surface(a.0, b.0, tol)
+        || (matches!((a.0, b.0), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
+            && matches!((a.1, b.1), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
 }
 
 /// Whether two record surfaces `a` and `b` are bit-for-bit identical or represent the same
@@ -644,6 +690,75 @@ pub fn meeting_levels_on_axis(surface: &FaceSurface, on: Vec3, dir: Vec3) -> Opt
     Some(meeting_levels(surface, &plane, &[on]))
 }
 
+pub use solidcore_ops::axial_section::AxisSpread;
+
+/// Points sampled on each bounding edge by [`faces_about_axis`], ends included.
+const SPREAD_EDGE_POINTS: usize = 96;
+/// The lattice of surface parameters [`faces_about_axis`] samples, a side.
+const SPREAD_GRID: usize = 12;
+
+/// How faces `faces` of `b` lie about the line through `on` along `dir`: solidcore's
+/// [`solidcore_ops::axial_section::spread_about_axis`] (their least and greatest distance from it,
+/// the widest turn about it they leave empty, and the most their normal leans along it) over
+/// points of their exact bounding edges and of their exact surfaces at a lattice of parameters,
+/// with the surfaces' normals there, those on the trimmed faces. Sampled, so a face that reaches
+/// nearer or farther between samples is not seen.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body, a face that is not there, an edge or surface that
+/// does not evaluate, and an axis that is not finite or of no length.
+pub fn faces_about_axis(b: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread> {
+    let fail = |why: &str| KernelError::Failed(format!("faces about an axis: {why}"));
+    if b.is_mesh() {
+        return Err(fail("a mesh body"));
+    }
+    let tol = b.record().tolerance;
+    let (mut points, mut normals) = (Vec::new(), Vec::new());
+    for &face in faces {
+        if face >= b.record().faces.len() {
+            return Err(fail("no such face"));
+        }
+        for edge in face_edge_indices(b, face) {
+            let curve = b.edge_curve(edge).ok_or_else(|| fail("an edge with no curve"))?;
+            let [t0, t1] = curve.interval();
+            for i in 0..=SPREAD_EDGE_POINTS {
+                let t = t0 + (t1 - t0) * i as f64 / SPREAD_EDGE_POINTS as f64;
+                points.push(arr(curve.point(t).ok_or_else(|| fail("an edge that does not evaluate"))?));
+            }
+        }
+        let surface = ExactSurface::of(b.record(), face).map_err(|e| fail(&e.to_string()))?;
+        let [[u0, u1], [v0, v1]] = surface.domain();
+        if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let at = |lo: f64, hi: f64, i: usize| lo + (hi - lo) * i as f64 / SPREAD_GRID as f64;
+        for i in 0..=SPREAD_GRID {
+            for j in 0..=SPREAD_GRID {
+                let uv = [at(u0, u1, i), at(v0, v1, j)];
+                let [x, y, z] = surface.point(uv).map_err(|e| fail(&e.to_string()))?;
+                if let Some(p) = b.point_lies_on_face(face, Vec3::new(x, y, z), tol)? {
+                    points.push(arr(p));
+                    if let Ok(n) = surface.normal(uv) {
+                        normals.push(n);
+                    }
+                }
+            }
+        }
+    }
+    solidcore_ops::axial_section::spread_about_axis(arr(on), arr(dir), &points, &normals).ok_or_else(|| fail("an axis or point that is not usable"))
+}
+
+/// `count` points `radius` from the line through `on` along `dir`, at `level` along it from
+/// `on`, evenly round it (solidcore's [`solidcore_ops::axial_section::points_round_axis`]): where
+/// to probe the material round a hole. `None` for a number that is not finite or a `dir` of no
+/// length.
+#[must_use]
+pub fn points_round_axis(on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>> {
+    let points = solidcore_ops::axial_section::points_round_axis(arr(on), arr(dir), level, radius, count)?;
+    Some(points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())
+}
+
 fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3], exact: bool) -> Vec<f64> {
     use solidcore_ops::extended_levels::{Carried, extended_levels};
     let arr = |v: Vec3| [v.x, v.y, v.z];
@@ -688,6 +803,26 @@ mod tests {
         let cone = FaceSurface::Cone { apex: Vec3::ZERO, axis: UnitVec3::Z, half_angle: std::f64::consts::FRAC_PI_4 };
         assert!(cone.nearest(Vec3::new(2.0, 0.0, 0.0)).is_some_and(|q| q.dist(Vec3::new(1.0, 0.0, 1.0)) < 1e-12));
         assert!(plane.nearest(Vec3::new(f64::NAN, 0.0, 0.0)).is_none());
+    }
+
+    /// A cylinder's side lies at its radius from its axis and right round it; its end cap reaches
+    /// in to the axis.
+    #[test]
+    fn a_cylinders_faces_about_its_axis() {
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let kinds: Vec<_> = (0..cyl.face_count()).map(|i| face_surface(&cyl, i)).collect();
+        let side = kinds.iter().position(|k| matches!(k, Some(FaceSurface::Cylinder { .. }))).unwrap();
+        let cap = kinds.iter().position(|k| matches!(k, Some(FaceSurface::Plane { .. }))).unwrap();
+        let s = faces_about_axis(&cyl, &[side], Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 2.0)).unwrap();
+        assert!((s.near - 5.0).abs() < 1e-9 && (s.far - 5.0).abs() < 1e-9 && s.gap < 0.2, "{s:?}");
+        let s = faces_about_axis(&cyl, &[cap], Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        assert!(s.near < 1.0 && (s.far - 5.0).abs() < 1e-9, "{s:?}");
+        // The side's normal is square to the axis: it does not lean along it.
+        assert!(faces_about_axis(&cyl, &[side], Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap().lean < 1e-9);
+        // About a line 10 off the axis, the side is seen from one side only (to within the
+        // samples' spacing: its nearest and farthest points fall between them).
+        let s = faces_about_axis(&cyl, &[side], Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        assert!((s.near - 5.0).abs() < 0.02 && (s.far - 15.0).abs() < 0.02 && s.gap > 4.0, "{s:?}");
     }
 
     /// #11876: A constant-radius fillet (held as a rational spline from SMLib) is recognized as a

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper;
@@ -73,7 +74,17 @@ fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
     let mut add = |d: &mut Drawing, kind: ViewKind, place: ViewPlace, settings: ViewOverrides| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -1431,6 +1442,7 @@ fn two_assembled_one_apart() -> (Session, u64, [u64; 3], u64) {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })]);
         id
     };
@@ -2036,6 +2048,7 @@ fn each_dimension_on_a_sheet_takes_its_own_views_answer() {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })]);
     }
     d.validate().unwrap();
@@ -2160,6 +2173,7 @@ fn a_held_deferred_drawing_exports_the_same_from_a_scratch_copy() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -6420,6 +6434,38 @@ fn a_views_sketch_is_drawn_through_its_view_and_goes_with_it_without_solving_aga
     assert_eq!(s.drawing_scenes.sketch_solves, solves, "a move or a new scale solves nothing again");
 }
 
+/// A view turned on its sheet (#13044) turns its sketch with it, about the view's plane origin as its
+/// lines turn, so the sketch keeps to the model it was drawn over: 50 mm along the plane's x at 1:2
+/// runs 25 mm up the sheet at 90°, and at 30° along 30°. Turned back, the sketch is drawn as it was.
+#[test]
+fn a_turned_views_sketch_turns_with_it() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let id = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[50,0]],"infer":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch_of = |s: &mut Session| serde_json::to_string(cached_sketch_group(&settled(s, sheet).scene, id)).unwrap();
+    let unturned = sketch_of(&mut s);
+    for degrees in [90.0_f64, 30.0] {
+        run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"rotation":degrees}}));
+        let shown = settled(&mut s, sheet);
+        assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+        let d = s.drawing("test").unwrap().clone();
+        let centre = views_on(&s, &d, sheet).unwrap().into_iter().find(|(view, ..)| *view == front).unwrap().2;
+        let frame = s.drawing_scenes.views[&front].drawn.frame.unwrap();
+        let resolved = d.resolve_view(front).unwrap();
+        // The model point at the plane's (50, 0), on its unturned axes, where the turned view draws it.
+        let at = |u: f64| frame.to_paper(resolved.basis.origin + resolved.basis.x * u) + centre;
+        let (path, _, _) = stroke_path(&cached_sketch_group(&shown.scene, id).items[0]);
+        let (start, end) = (path[0].start(), path[0].end());
+        assert!(start.dist(at(0.0)) < 1e-9 && end.dist(at(50.0)) < 1e-9, "{degrees}: over the model: {start:?} {end:?}");
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        assert!((end - start).dist(Vec2::new(cos, sin) * 25.0) < 1e-9, "{degrees}: {:?}", end - start);
+    }
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"rotation":0}}));
+    assert_eq!(sketch_of(&mut s), unturned, "turned back, as it was");
+}
+
 /// A view's sketch whose view isn't drawn on the sheet says so; the sheet's own sketch still draws.
 #[test]
 fn a_views_sketch_whose_view_isnt_drawn_says_so_and_the_sheets_own_still_draws() {
@@ -7945,8 +7991,17 @@ fn an_uncut_section_view_draws_no_picture() {
     let ends = vec![solidcore_record::Vec2::new(-60.0, 0.0), solidcore_record::Vec2::new(60.0, 0.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
-    let view =
-        View { id: cut, sheet, kind, place, settings: ViewOverrides::default(), reference_shown_percent: 0.0, label: None, centre_marks: None };
+    let view = View {
+        id: cut,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        label: None,
+        centre_marks: None,
+        rotation: 0.0,
+    };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

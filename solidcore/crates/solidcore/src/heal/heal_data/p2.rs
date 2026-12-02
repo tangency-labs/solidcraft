@@ -3071,6 +3071,26 @@ impl<O: LoopObject> HealData<O> {
             }
         }
         set_brep_tolerance(k, b, this_est_zone_tol_3d)?;
+        // the size class's limit: a vertex below it needs no clearance proof, whatever limit a
+        // raise below gives the check (validity-and-tolerances.md §8)
+        let class_limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+
+        // Not upstream (#21097): the body's tolerance holds the edges' enclosed gaps under
+        // the pointer check's limit, where the size class alone would leave one past it
+        // ([`HealData::gap_holding_body_tolerance`]).
+        if let Some(raised) = self.gap_holding_body_tolerance(k, b)? {
+            set_brep_tolerance(k, b, raised)?;
+        }
+        // Not upstream (#21097): every local tolerance at least the body's
+        // (validity-and-tolerances.md §5.1, invariant 5). An entity the body's new tolerance
+        // passed is re-measured below as one whose tolerance is too small, so the formula
+        // floors it at the body's.
+        self.mark_below_body(
+            b,
+            &mut bad_tol_face_props,
+            &mut bad_tol_edge_props,
+            &mut bad_tol_vertex_props,
+        )?;
 
         // for every problem Face - Calc and Store a new ZoneTol3d
         for &id in &bad_tol_face_props {
@@ -3100,6 +3120,9 @@ impl<O: LoopObject> HealData<O> {
             p.bad_large_zone_tol_3d = Tri::False;
         }
 
+        // the edges the certified branch below sets, with their tolerances: their end vertices
+        // are re-measured after the edges (validity-and-tolerances.md §9 invariant 5)
+        let mut certified_edges = Vec::new();
         // Edge: for every problem edge - Calc and Store a new ZoneTol3d
         for &id in &bad_tol_edge_props {
             let p = self.edge_props.props(id)?.clone();
@@ -3160,6 +3183,7 @@ impl<O: LoopObject> HealData<O> {
                                 .max(b.tolerance()),
                         );
                         if covered < limit {
+                            certified_edges.push((bad_tol_edge, covered));
                             covered
                         } else {
                             zone_tol_3d
@@ -3182,6 +3206,12 @@ impl<O: LoopObject> HealData<O> {
             p.bad_small_zone_tol_3d = Tri::False;
             p.bad_large_zone_tol_3d = Tri::False;
         }
+        // Not upstream (#21097): an end vertex of an edge the certified branch set is
+        // re-measured where its tolerance is now below the edge's, so the formula floors it at
+        // the edge's (§9 invariant 5). The vertex flags are set by equality to the gap formula,
+        // so one is left unflagged only where its read tolerance equals that formula; this
+        // makes the order of the steps, not that equality, keep the invariant.
+        self.mark_ends_below(b, &certified_edges, &mut bad_tol_vertex_props)?;
 
         // for every problem Vertex - Calc and Store a new ZoneTol3d
         for &id in &bad_tol_vertex_props {
@@ -3224,12 +3254,14 @@ impl<O: LoopObject> HealData<O> {
             // From the limit up, Test #82 also refuses a ball that reaches topology the vertex
             // does not bound (validity-and-tolerances.md §8: a tolerance grows only while it
             // stays clear), so the cover is taken there only where the check proves it clear.
+            // The proof is asked from the size class's limit, not a raised one: the check
+            // proves nothing below the raised limit, and §8 holds whatever the check asks.
             let twice_gap = 2.0 * max_vertex_edge_gap_3d_length.max(max_vertex_face_gap_3d_length);
             let covered = zone_tol3d(k, gap_gain(k) * twice_gap);
             let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
             let zone_tol_3d = if twice_gap > zone_tol_3d
                 && covered < GROWTH_PAST_RATIO * limit
-                && (covered < limit || ball_clears(k, b, bad_tol_vertex, covered)?)
+                && (covered < class_limit || ball_clears(k, b, bad_tol_vertex, covered)?)
             {
                 covered
             } else {
@@ -3247,6 +3279,226 @@ impl<O: LoopObject> HealData<O> {
             // remember the tol has been fixed on this Vertex
             p.bad_small_zone_tol_3d = Tri::False;
             p.bad_large_zone_tol_3d = Tri::False;
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#21097): the tolerance the body takes so that every target edge whose
+    /// tolerance reaches the pointer check's limit (`LARGE_SMALL_SIZE_RATIO` times the body's,
+    /// `SmBrep` Test #59) holds its enclosed gap under it; `None` to keep the size class's.
+    ///
+    /// The edges counted are those this step re-measures (a bad tolerance), each with the
+    /// tolerance the edge branch below gives it: the formula of validity-and-tolerances.md
+    /// §5.2, floored at its faces' tolerances as the face branch leaves them. Where that
+    /// reaches the limit, the edge needs the certified bound of its edge/face gap
+    /// ([`certified_edge_face_gap`]) with the formula's other terms, as the edge branch below
+    /// takes it. The body's tolerance is the largest need over 990 (the check's own 1% margin
+    /// under the limit), when:
+    /// - every edge at the limit has a certified bound (a sampled gap justifies no growth,
+    ///   §8: "a bound must be a bound");
+    /// - it is above the size class's, which it only raises;
+    /// - it is within the clamp the read puts on a stored zone tolerance (§7.1: 1e-4 of the
+    ///   vertices' size, `topology::brep::p10::zone_tolerance`);
+    /// - every end vertex of an edge at the limit, which the vertex branch floors at its edges'
+    ///   tolerances, is proved clear ([`ball_clears`]) at the largest of those edges' tolerances
+    ///   where that reaches the limit (§8: "A tube must stay clear of what it does not bound").
+    ///   The check proves no clearance below the limit the raise gives it, so the proof is
+    ///   asked here, where the growth is decided.
+    ///
+    /// Otherwise the body keeps the size class's tolerance and the check refuses the edges
+    /// past the limit, as before.
+    ///
+    /// # Errors
+    ///
+    /// Those of the props lookups and the topology and gap queries. A props record whose
+    /// entity is gone is passed over, as the edge branch never reaches one.
+    fn gap_holding_body_tolerance(&self, k: &Kernel, b: &mut Brep) -> Result<Option<f64>> {
+        let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        // the end vertices of the edges at the limit, each with the largest tolerance one of
+        // those edges takes
+        let mut pulled = std::collections::BTreeMap::<VertexId, f64>::new();
+        // the faces this step resets to the body's tolerance before the edges (a bad
+        // tolerance, or one below the body's): an edge is floored at the faces' tolerances
+        // as the face branch leaves them, not as they were read
+        let mut reset = std::collections::BTreeSet::new();
+        for &id in &self.tgt_face_props {
+            let p = &self.face_props.props(id)?.props;
+            let Some(f) = p.face.filter(|&f| b.face(f).is_ok()) else {
+                continue;
+            };
+            if p.bad_small_zone_tol_3d != Tri::False
+                || p.bad_large_zone_tol_3d != Tri::False
+                || face_p2::tolerance(b, f)? < b.tolerance()
+            {
+                reset.insert(f);
+            }
+        }
+        let face_reset = brep_calc_face_zone_tol_3d(k, b);
+        let mut need = 0.0_f64;
+        for &id in &self.tgt_edge_props {
+            let p = self.edge_props.props(id)?;
+            // only an edge this step re-measures: one it keeps holds the tolerance it was read
+            // with, which a later step of the heal may still change
+            if p.bad_small_zone_tol_3d == Tri::False && p.bad_large_zone_tol_3d == Tri::False {
+                continue;
+            }
+            let Some(e) = p.edge.filter(|&e| b.edge(e).is_ok()) else {
+                continue;
+            };
+            let mut max_face_tol = zone_tol3d(k, 0.0);
+            for f in edge::faces(b, e, None)? {
+                let t = if reset.contains(&f) {
+                    face_reset
+                } else {
+                    face_p2::tolerance(b, f)?
+                };
+                max_face_tol = max_face_tol.max(t);
+            }
+            let edge_edge = p.max_edge_edge_gap_length(b)?;
+            let edge_face = p.max_edge_face_gap_length(b)?;
+            let formula =
+                brep_calc_edge_zone_tol_3d(k, edge_edge, edge_face, b, Some(max_face_tol));
+            let tolerance = if edge_face > formula {
+                zone_tol3d(k, gap_gain(k) * edge_face)
+            } else {
+                formula
+            };
+            if tolerance < limit {
+                continue;
+            }
+            let Some(bound) = certified_edge_face_gap(k, b, e, limit / 100.0)? else {
+                return Ok(None);
+            };
+            let planned = zone_tol3d(
+                k,
+                bound
+                    .max(edge_face)
+                    .max(gap_gain(k) * edge_edge / 2.0)
+                    .max(max_face_tol),
+            );
+            need = need.max(planned);
+            for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+                let t = pulled.entry(v).or_insert(planned);
+                *t = t.max(planned);
+            }
+        }
+        let raised = need / (LARGE_SMALL_SIZE_RATIO * 0.99);
+        let mut corners = Extent3d::new();
+        for &v in b.vertex_list() {
+            corners.add_point(b.vertex(v)?.point);
+        }
+        let size = corners
+            .min()
+            .max_dimension()
+            .max(corners.max().max_dimension());
+        let clamp = size * 1.0e-4;
+        if !(raised.is_finite() && raised > b.tolerance() && raised <= clamp) {
+            return Ok(None);
+        }
+        // §8: "A tube must stay clear of what it does not bound". The vertex branch floors an
+        // end vertex at its edges' tolerances, so a raised edge pulls its ends to at least its
+        // own; past the size class's limit each such ball must be proved clear, as the vertex
+        // branch proves its gap cover, or the body keeps its size class
+        for (v, t) in pulled {
+            if t >= limit && !ball_clears(k, b, v, t)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(raised))
+    }
+
+    /// Not upstream (#21097): adds to the bad vertex list, marked as too small, every target
+    /// vertex that ends one of `edges` (each with the tolerance `Fix_TolSizes` set) and whose
+    /// tolerance is below that edge's, so the vertex branch re-measures it and the formula floors
+    /// it at the edge's (validity-and-tolerances.md §9 invariant 5).
+    ///
+    /// # Errors
+    ///
+    /// Those of the props lookups and the topology queries. A props record whose vertex is gone
+    /// is passed over.
+    fn mark_ends_below(
+        &mut self,
+        b: &Brep,
+        edges: &[(EdgeId, f64)],
+        vertices: &mut Vec<VertexPropsId>,
+    ) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let mut floor = std::collections::BTreeMap::new();
+        for &(e, t) in edges {
+            for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+                let f = floor.entry(v).or_insert(t);
+                *f = f64::max(*f, t);
+            }
+        }
+        for &id in &self.tgt_vertex_props.clone() {
+            let p = self.vertex_props.props_mut(id)?;
+            let Some(v) = p.vertex.filter(|&v| b.vertex(v).is_ok()) else {
+                continue;
+            };
+            let Some(&t) = floor.get(&v) else {
+                continue;
+            };
+            if p.bad_small_zone_tol_3d == Tri::False
+                && p.bad_large_zone_tol_3d == Tri::False
+                && vertex::tolerance(b, v)? < t
+            {
+                p.bad_small_zone_tol_3d = Tri::True;
+                vertices.push(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#21097): adds to the bad lists every target face, edge and vertex whose
+    /// tolerance is below the body's, marked as too small, so `Fix_TolSizes` re-measures it
+    /// and floors it at the body's (validity-and-tolerances.md §5.1, invariant 5). The body's
+    /// tolerance is set from its size class (§7.2 step 2) after the entities' were judged
+    /// against the one the body was read with, so an entity right for that one can be below
+    /// the new one, and the pointer check refuses it (`SmBrep` Tests #6, #60, #83).
+    ///
+    /// # Errors
+    ///
+    /// Those of the props lookups and the topology queries. A props record whose entity is
+    /// gone is passed over.
+    fn mark_below_body(
+        &mut self,
+        b: &Brep,
+        faces: &mut Vec<FacePropsId>,
+        edges: &mut Vec<EdgePropsId>,
+        vertices: &mut Vec<VertexPropsId>,
+    ) -> Result<()> {
+        let body = b.tolerance();
+        for &id in &self.tgt_face_props.clone() {
+            let p = &mut self.face_props.props_mut(id)?.props;
+            let Some(f) = p.face.filter(|&f| b.face(f).is_ok()) else {
+                continue;
+            };
+            if face_p2::tolerance(b, f)? < body {
+                p.bad_small_zone_tol_3d = Tri::True;
+                faces.push(id);
+            }
+        }
+        for &id in &self.tgt_edge_props.clone() {
+            let p = self.edge_props.props_mut(id)?;
+            let Some(e) = p.edge.filter(|&e| b.edge(e).is_ok()) else {
+                continue;
+            };
+            if edge::tolerance(b, e)? < body {
+                p.bad_small_zone_tol_3d = Tri::True;
+                edges.push(id);
+            }
+        }
+        for &id in &self.tgt_vertex_props.clone() {
+            let p = self.vertex_props.props_mut(id)?;
+            let Some(v) = p.vertex.filter(|&v| b.vertex(v).is_ok()) else {
+                continue;
+            };
+            if vertex::tolerance(b, v)? < body {
+                p.bad_small_zone_tol_3d = Tri::True;
+                vertices.push(id);
+            }
         }
         Ok(())
     }

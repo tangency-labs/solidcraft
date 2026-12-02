@@ -79,7 +79,9 @@ pub struct StepState {
 /// What the user chose on the bar this frame, in the order it happened.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// The marker dropped in a slot. `before` distinguishes either side of its current slot.
+    /// The marker moved to a slot: each new slot it is dragged over, so the model follows the
+    /// pointer as the 2D timeline's does (#24323), and where it is dropped unless that slot was
+    /// the last one sent. `before` distinguishes either side of its current slot.
     Seek { slot: usize, before: bool },
     /// A click on a step, with the modifiers held.
     Select { step: u64, modifiers: egui::Modifiers },
@@ -179,7 +181,8 @@ pub struct Strip<'u, 'b> {
 }
 
 /// Draws the steps in `rect`, scrolled sideways (`scroll` keeps its own scroll offset), the bar's
-/// rect being `bar_rect`; the drop of a dragged chip or marker is returned when it is released.
+/// rect being `bar_rect`; the drop of a dragged chip is returned when it is released, a dragged
+/// marker's slot each time it changes and on release.
 pub fn strip(
     ui: &mut egui::Ui,
     bar: &Bar,
@@ -202,6 +205,10 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     let t = Tokens::get();
     let drag_id = ui.scope_id().with("tl_drag");
     let drag: Option<Drag> = ui.data(|d| d.get_temp(drag_id));
+    // The slot this marker drag last sent, so a slow rebuild (the marker not there yet) is not
+    // asked for again every frame, nor again on release.
+    let sought_id = ui.scope_id().with("tl_sought");
+    let mut sought: Option<usize> = drag.as_ref().and_then(|_| ui.data(|d| d.get_temp(sought_id)));
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let x = ui.max_rect().left();
     let origin = x;
@@ -283,6 +290,11 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
             false,
             if matches!(dg, Drag::Marker) { bar.accent.color } else { bar.drag_accent.color },
         );
+        // The model follows the dragged marker, one roll per slot it crosses (#24323).
+        if matches!(dg, Drag::Marker) && sought != Some(local) && !ui.input(|i| i.pointer.any_released()) {
+            actions.push(Action::Seek { slot: local, before: before_marker(local, pp.x) });
+            sought = Some(local);
+        }
     }
     let released = ui.input(|i| i.pointer.any_released());
     // (Taking the drag ends it even when the pointer has left the window.)
@@ -292,16 +304,26 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     {
         let (slot, _) = slot_at(&xs, &folded, &heads, &tails, drop_end, pp.x);
         let before = before_marker(slot, pp.x);
-        actions.push(match dg {
-            Drag::Marker => Action::Seek { slot, before },
-            Drag::Step(step) => Action::Reorder { step, slot, before },
-        });
+        match dg {
+            Drag::Marker if sought == Some(slot) => {}
+            Drag::Marker => actions.push(Action::Seek { slot, before }),
+            Drag::Step(step) => actions.push(Action::Reorder { step, slot, before }),
+        }
     }
     ui.data_mut(|d| match drag {
         Some(dg) => {
             d.insert_temp(drag_id, dg);
+            match sought {
+                Some(slot) => {
+                    d.insert_temp(sought_id, slot);
+                }
+                None => d.remove::<usize>(sought_id),
+            }
         }
-        None => d.remove::<Drag>(drag_id),
+        None => {
+            d.remove::<Drag>(drag_id);
+            d.remove::<usize>(sought_id);
+        }
     });
     actions.extend(edit.map(Action::Edit));
     StripOut { actions, hovered }

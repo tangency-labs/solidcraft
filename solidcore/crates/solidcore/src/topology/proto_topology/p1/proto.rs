@@ -2736,6 +2736,10 @@ pub struct ProtoTopologyManager<O> {
     /// across the curve and the distance the seam stands for the curve within. Noted from
     /// the lookups, which read the manager only.
     kept_beside_seam: core::cell::Cell<Option<(f64, f64)>>,
+    /// Not upstream: the points a listed proto vertex took in on one face of a B-rep across
+    /// that face's seam from a definition of its own on the same objects
+    /// ([`ProtoTopologyManager::note_seam_straddle`]).
+    seam_straddles: Vec<SeamStraddle>,
     /// Not upstream (#15718): pairs (B-rep 1's edge, B-rep 2's edge) of line edges whose
     /// two ends lie within their intersection tolerance of each other, end for end: one
     /// coincident interval, so a point where the two cross is no event and gets no vertex
@@ -2787,6 +2791,21 @@ pub enum SeamMark<O> {
         /// How far across itself it is known.
         reach: SourceReach,
     },
+}
+
+/// Not upstream: a point a proto vertex took in on one face of a B-rep across that face's
+/// seam from a definition of its own on the same objects
+/// ([`ProtoTopologyManager::note_seam_straddle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamStraddle {
+    /// The proto vertex.
+    pub pv: ProtoVertexId,
+    /// Its definition on the same objects, on the other side of the seam.
+    pub vd: VertexDefId,
+    /// The B-rep (1 or 2) whose face the two points lie on.
+    pub side: i32,
+    /// The point taken in.
+    pub point: Point3,
 }
 
 /// Not upstream: a contact point that a rule of the intersector proves one point although
@@ -3007,6 +3026,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             regions: Vec::new(),
             seam_marks: Vec::new(),
             kept_beside_seam: core::cell::Cell::new(None),
+            seam_straddles: Vec::new(),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
         })
@@ -3160,10 +3180,26 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.declared_contacts.clear();
         self.regions.clear();
         self.seam_marks.clear();
+        self.seam_straddles.clear();
         self.pvs.clear();
         self.pes.clear();
         self.pfs.clear();
         self.skipped_speck_vertices.clear();
+    }
+
+    /// Not upstream: notes that the proto vertex `straddle.pv` took in a point on one face of
+    /// B-rep `straddle.side` across that face's seam from its definition `straddle.vd` on
+    /// the same objects, which stands for both (the topology intersector's
+    /// `seam_straddle` gives such a proto vertex a definition on the seam).
+    pub fn note_seam_straddle(&mut self, straddle: SeamStraddle) {
+        self.seam_straddles.push(straddle);
+    }
+
+    /// Not upstream: the points noted by [`ProtoTopologyManager::note_seam_straddle`],
+    /// each at the proto vertex that holds it now.
+    #[must_use]
+    pub fn seam_straddles(&self) -> &[SeamStraddle] {
+        &self.seam_straddles
     }
 
     /// Not upstream: notes `region`, the uncertainty region of a point `pv` was made of or
@@ -4111,6 +4147,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         for (of, _) in &mut self.seam_marks {
             if *of == other {
                 *of = pv;
+            }
+        }
+        for straddle in &mut self.seam_straddles {
+            if straddle.pv == other {
+                straddle.pv = pv;
             }
         }
         Ok(())
