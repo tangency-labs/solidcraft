@@ -2952,6 +2952,74 @@ fn dragging_a_detail_view_leaves_its_callout_in_place() {
     assert_eq!(callout(&mut h), before, "the callout stays where it was");
 }
 
+/// Detail `detail`'s outline box on its parent, as the sheet's object for it gives it.
+fn outline_box(h: &mut Harness, detail: u64) -> Aabb2 {
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let outline = objects.iter().find(|o| o.object == detail && o.kind == ObjectKind::ViewLabel && o.boundary_mm.is_some());
+    outline.and_then(|o| o.boundary_mm).expect("the outline's object")
+}
+
+/// Detail view of the plate's front made with `boundary_mm`, selected and settled.
+fn selected_detail(h: &mut Harness, front: &str, boundary_mm: Value) -> u64 {
+    use solidcraft_engine::Sel;
+    let made = h.app.run("drawing.view.detail", json!({"parent": front, "boundary_mm": boundary_mm, "place": {"at": [300, 100]}})).unwrap();
+    let detail = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    settle(h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: detail }];
+    h.frames(2);
+    detail
+}
+
+fn near_box(a: Aabb2, min: (f64, f64), max: (f64, f64)) -> bool {
+    (a.min - Vec2::new(min.0, min.1)).len() < 0.2 && (a.max - Vec2::new(max.0, max.1)).len() < 0.2
+}
+
+/// A selected detail's region reshapes on its parent (#25423): the handle on its circle's edge sets
+/// the radius, and a drag inside the outline moves the region, not the parent round it. Each drag is
+/// one undo step.
+#[test]
+fn a_detail_regions_handle_and_inside_reshape_it_in_one_undo_step_each() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    assert!(near_box(outline_box(&mut h, detail), (130.0, 170.0), (150.0, 190.0)));
+    let parent = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let parent_at = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view_centre(parent).unwrap();
+    let before = parent_at(&h);
+    h.step(&json!({"drag": [on_screen(150.0, 180.0), on_screen(155.0, 180.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let grown = outline_box(&mut h, detail);
+    assert!(near_box(grown, (125.0, 165.0), (155.0, 195.0)), "the radius handle: {grown:?}");
+    h.step(&json!({"drag": [on_screen(140.0, 180.0), on_screen(150.0, 170.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let moved = outline_box(&mut h, detail);
+    assert!(near_box(moved, (135.0, 155.0), (165.0, 185.0)), "a drag inside: {moved:?}");
+    assert_eq!(parent_at(&h), before, "the parent stays");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert!(near_box(outline_box(&mut h, detail), (125.0, 165.0), (155.0, 195.0)), "one step back: the move");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert!(near_box(outline_box(&mut h, detail), (130.0, 170.0), (150.0, 190.0)), "and the radius");
+}
+
+/// A rectangular detail's corner handle moves that corner, and an edge's middle only that edge
+/// (#25423); the opposite sides stay.
+#[test]
+fn a_rectangular_detail_regions_corner_and_edge_handles_resize_it() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"rectangle": {"min": [130, 170], "max": [150, 190]}}));
+    h.step(&json!({"drag": [on_screen(150.0, 190.0), on_screen(160.0, 200.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let corner = outline_box(&mut h, detail);
+    assert!(near_box(corner, (130.0, 170.0), (160.0, 200.0)), "the corner: {corner:?}");
+    h.step(&json!({"drag": [on_screen(130.0, 185.0), on_screen(125.0, 185.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let edge = outline_box(&mut h, detail);
+    assert!(near_box(edge, (125.0, 170.0), (160.0, 200.0)), "the left edge's middle: {edge:?}");
+}
+
 /// One part with two bodies (#22107), as woodwork makes a cabinet's boards: Carcass, 100 x 50 x 20 mm
 /// from the origin, and Door, a 20 mm cube from (200, 0, 0). The front view at 1:1 is centred at
 /// (200, 150) on the A3 sheet: on paper the carcass spans x 90 to 190 and the door x 290 to 310, both

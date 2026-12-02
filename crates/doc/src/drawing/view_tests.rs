@@ -1688,3 +1688,14 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
         assert!(got.contains(why), "{bodies}: {got}");
     }
 }
+
+/// Switching a detail's shape keeps its centre and size, and a square switches back exactly (#25423).
+#[test]
+fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
+    let circle = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let square = DetailBoundary::Rectangle { min: [1.0, -2.0], max: [9.0, 6.0] };
+    assert_eq!(circle.switched(), square);
+    assert_eq!(square.switched(), circle);
+    let wide = DetailBoundary::Rectangle { min: [0.0, 0.0], max: [10.0, 4.0] };
+    assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
+}
