@@ -88,6 +88,14 @@
 //!   curve a hair inside a tangent edge turns its secant past 2° at a step of a tolerance
 //!   while still within tolerance of the edge, and upstream reads it inside a face it only
 //!   touches.
+//! - **A containment reading within tolerance.** `SectorClassifyCurveOn`'s loop-containment
+//!   retry trusts the side of a stepped-off point only when the point is more than the
+//!   intersection tolerance off both of the sector's edges, as the secants above, and steps on
+//!   otherwise; a curve that never parts from them so far keeps its farthest reading and its
+//!   possible problem. Upstream passes `ContainsUVPoint` that tolerance, which ignores it and
+//!   reads a point on an edge only within the edge's own: a curve that leaves the vertex along
+//!   an edge to a high order, and that lies on its surfaces only to its own larger tolerance (a
+//!   curvature round's end rib), was classified by the side its fit's error took (#21178).
 //! - **`SmCrvOnSurf`** preserves a face surface's concrete dispatch.
 //! - **`FindElementInMaskedArray` (`WR-167`).** Each element is searched only when
 //!   its own mask bit is set; indices beyond the mask width have no bit. This corrects
@@ -3642,6 +3650,26 @@ fn into_loop_period(
     ))
 }
 
+/// Whether `point` lies within `tol` of `curve` over `interval`. A failing drop is no drop.
+fn lies_on(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    point: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let drop = curve.drop_point(
+        k,
+        interval,
+        point,
+        None,
+        tol,
+        None,
+        SolverOperation::Intersect,
+    );
+    Ok(ignored(drop)?.is_some_and(|d| d.success))
+}
+
 /// `SmFace::SectorClassifyCurveOn`: classifies the interval of a curve on face `f`
 /// that crosses the face boundary at an edge (both edge uses the same) or a vertex
 /// (two neighbouring edge uses of a loop) as inside or outside the face sector the
@@ -4289,6 +4317,7 @@ pub fn sector_classify_curve_on(
             cont = PointContainment::Outside;
         }
 
+        let mut reading = None;
         if cont == PointContainment::Inside && c.orientation == OrientType::Same {
             let own = step_uv.distance(sector_uv);
             let nearest_other = others
@@ -4298,10 +4327,7 @@ pub fn sector_classify_curve_on(
             if nearest_other == own {
                 return Ok(own_reading);
             }
-            res.inside = own < nearest_other;
-            res.possible_problem = false;
-            res.problem = ClassifyProblem::None;
-            return Ok(res);
+            reading = Some(own < nearest_other);
         } else if cont == PointContainment::Outside {
             // The face lies on the left of its loops, so a point that a hole (an inner
             // loop measured clockwise) does not wind around is in the face, provided
@@ -4310,8 +4336,9 @@ pub fn sector_classify_curve_on(
             // orientation, and upstream takes it for outside the face, so a curve
             // leaving a vertex of a hole into the face was classified out of it. Every
             // other reading keeps upstream's: outside. (`compute_loop_orientation` runs
-            // at most once per call: both branches return.)
+            // once per such reading.)
             // (A loop whose place in the face cannot be read is taken for the outer.)
+            let mut held = false;
             let inner = matches!(loopuse::is_outer_loop(b, loop1), Ok(false));
             if c.orientation != OrientType::Opposite && inner {
                 let loop_orientation = match crate::topology::face::p3::compute_loop_orientation(
@@ -4321,23 +4348,27 @@ pub fn sector_classify_curve_on(
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => OrientType::Unknown,
                 };
-                let held = loop_orientation == OrientType::Opposite
+                held = loop_orientation == OrientType::Opposite
                     && match holds_point_beside_hole(k, b, f, loop1, step_uv, xsect_tol) {
                         Ok(h) => h,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => false,
                     };
-                if held {
-                    res.inside = true;
-                    res.possible_problem = false;
-                    res.problem = ClassifyProblem::None;
-                    return Ok(res);
-                }
             }
-            res.inside = false;
-            res.possible_problem = false;
-            res.problem = ClassifyProblem::None;
-            return Ok(res);
+            reading = Some(held);
+        }
+
+        // Not upstream (#21178): `ContainsUVPoint` resolves an edge only to its own tolerance,
+        // so a side read within the curve's intersection tolerance of an edge proves nothing.
+        if let Some(inside) = reading {
+            res.inside = inside;
+            if !lies_on(k, &eu1_curve, &ivl_eu1, crv_pt, xsect_tol)?
+                && !lies_on(k, &eu2_curve, &ivl_eu2, crv_pt, xsect_tol)?
+            {
+                res.possible_problem = false;
+                res.problem = ClassifyProblem::None;
+                return Ok(res);
+            }
         }
 
         // Otherwise, try again with a bigger stepoff.
