@@ -9861,6 +9861,137 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
         assert!(model.evaluate_shared(&doc), "pattern replaying a foreign component's feature must fall back");
         assert_world_bit_exact(&doc, &model, "cross-component feature pattern");
     }
+
+    // 9. Thread whose target body belongs to another component.
+    {
+        let mut doc = Document::new("cross-component thread target");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        let mut kind = marking(Vec3::new(3.0, 0.0, 3.0));
+        if let FeatureKind::Thread { target_bodies, .. } = &mut kind {
+            *target_bodies = vec!["ShaftA".into()];
+        }
+        let thread = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert_eq!(model.state().threads.len(), 1, "the thread marks the shaft");
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "thread on a foreign target body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component thread target");
+    }
+
+    // 10. Thread without target bodies (an older design's) that finds its face only on another
+    // component's body.
+    {
+        let mut doc = Document::new("cross-component legacy thread");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        let thread = doc.add_feature(marking(Vec3::new(3.0, 0.0, 3.0)), None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        assert_eq!(model.state().threads.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["ShaftA"]);
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "thread found on a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component legacy thread");
+    }
+
+    // 11. Pattern of an own thread without target bodies whose copy finds its face only on another
+    // component's body: the own shaft is 20 mm away from where the copy lands, the foreign one is there.
+    {
+        let mut doc = Document::new("cross-component thread pattern");
+        let comp_a = doc.add_component(Some("A"), 0).unwrap();
+        let comp_b = doc.add_component(Some("B"), 0).unwrap();
+        shaft(&mut doc, "ShaftA", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_a;
+        shaft(&mut doc, "ShaftB", Vec3::ZERO, 3.0, 20.0);
+        doc.features.last_mut().unwrap().component = comp_b;
+        let thread = doc.add_feature(marking(Vec3::new(3.0, 0.0, 3.0)), None).unwrap();
+        doc.feature_mut(thread).unwrap().component = comp_b;
+        let pattern = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(thread)],
+                    pattern: serde_json::from_value(serde_json::json!({
+                        "type": "rectangular",
+                        "dir1": [1.0, 0.0, 0.0],
+                        "count1": "2",
+                        "spacing1": "20"
+                    }))
+                    .unwrap(),
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    join: false,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(pattern).unwrap().component = comp_b;
+
+        let mut doc = Arc::new(doc);
+        let mut model = Model::new();
+        assert!(model.evaluate_shared(&doc));
+        let state = model.state();
+        let copies: Vec<_> = state.threads.iter().filter(|t| t.feature == pattern).map(|t| t.body.as_str()).collect();
+        assert_eq!(copies, ["ShaftA"], "the copy marks the other component's shaft");
+        place(Arc::make_mut(&mut doc), comp_b, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(model.evaluate_shared(&doc), "a thread copy found on a foreign body must fall back");
+        assert_world_bit_exact(&doc, &model, "cross-component thread pattern");
+    }
+}
+
+/// A cosmetic thread on a shaft of its own component keeps the placement-only reuse when only an
+/// occurrence moves (#25323): one picked on its target body, as a new thread is, running up to a
+/// fixed plane, and one picked by position alone, as an older design's is. The other component
+/// has a shaft at the same point of its own coordinates, which the older thread does not read.
+#[test]
+fn shared_evaluation_reuses_component_local_threads() {
+    let mut doc = Document::new("component-local threads");
+    let screw = doc.add_component(Some("Screw"), 0).unwrap();
+    let pin = doc.add_component(Some("Pin"), 0).unwrap();
+    shaft(&mut doc, "Shank", Vec3::ZERO, 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = screw;
+    shaft(&mut doc, "Stud", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = screw;
+    shaft(&mut doc, "PinBody", Vec3::new(20.0, 0.0, 0.0), 3.0, 20.0);
+    doc.features.last_mut().unwrap().component = pin;
+
+    let mut picked = marking(Vec3::new(3.0, 0.0, 3.0));
+    if let FeatureKind::Thread { target_bodies, up_to, .. } = &mut picked {
+        *target_bodies = vec!["Shank".into()];
+        *up_to = Some(ThreadLimit::Plane(PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "12".into() }));
+    }
+    let picked = doc.add_feature(picked, None).unwrap();
+    doc.feature_mut(picked).unwrap().component = screw;
+    let older = doc.add_feature(marking(Vec3::new(23.0, 0.0, 3.0)), None).unwrap();
+    doc.feature_mut(older).unwrap().component = screw;
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(model.state().threads.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["Shank", "Stud"]);
+    let proven = model.state();
+
+    for (comp, at) in [(screw, Vec3::new(10.0, -4.0, 2.0)), (pin, Vec3::new(-6.0, 8.0, 0.0))] {
+        place(Arc::make_mut(&mut doc), comp, rigid(at, Vec3::ZERO, Vec3::Z, 0.3));
+        assert!(!model.evaluate_shared(&doc), "moving an occurrence must reuse the model with its threads");
+        assert!(Arc::ptr_eq(&proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, "thread after occurrence move");
+    }
 }
 
 /// Timing benchmark comparing cold/full re-evaluation and warm ordinary `Model::evaluate`

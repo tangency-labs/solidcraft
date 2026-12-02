@@ -76,7 +76,7 @@ pub fn leaving_derivative(k: &Kernel, b: &Brep, e: EdgeId, at_start: bool) -> Re
 
 /// What [`leaving_derivative`]'s evaluation found, for a caller that names each case in its
 /// own refusals (the mixed corner's typed errors).
-pub(crate) enum Leaving {
+pub enum Leaving {
     /// The edge has no curve.
     NoCurve,
     /// The curve's evaluation came back without its first derivative.
@@ -90,7 +90,7 @@ pub(crate) enum Leaving {
 /// # Errors
 ///
 /// Those of the evaluation.
-pub(crate) fn leaving_tangent(k: &Kernel, b: &Brep, e: EdgeId, at_start: bool) -> Result<Leaving> {
+pub fn leaving_tangent(k: &Kernel, b: &Brep, e: EdgeId, at_start: bool) -> Result<Leaving> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(Leaving::NoCurve);
     };
