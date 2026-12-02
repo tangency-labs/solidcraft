@@ -253,7 +253,9 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
 /// error why.
 fn held_check(body: &Body) -> Option<Result<DecodedCheck>> {
     let held = body.held_body()?;
-    let given = crate::guard("held body check", || held.check().transpose().map_err(KernelError::from)).transpose()?;
+    // (the whole body, at the rigor the work runs at: the same check solidcore runs on its own)
+    let rigor = crate::rigor::rigor();
+    let given = crate::guard("held body check", || held.check(None, rigor).transpose().map_err(KernelError::from)).transpose()?;
     Some(given.map(|v| match v {
         solidcraft_kernel_api::Validity::Valid => DecodedCheck::Valid,
         solidcraft_kernel_api::Validity::Invalid(why) => DecodedCheck::Refused(why),
@@ -339,7 +341,7 @@ pub(crate) fn inherited(detail: &str, operands: &[solidcraft_smlib::Result<solid
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
 /// every input operand passed SMLib's check (the operation itself succeeded).
 pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
-    matches!(err, KernelError::Failed(msg) if msg.contains("SMLib's check refuses the result:"))
+    err.failed_words().is_some_and(|msg| msg.contains("SMLib's check refuses the result:"))
 }
 
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to

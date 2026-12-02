@@ -1150,6 +1150,8 @@ struct Modelled {
     sharp: (Vec3, Vec3),
     /// The cylinder's inside radius, as modelled.
     inside: f64,
+    /// A point of the cylinder's axis.
+    center: Vec3,
 }
 
 impl Modelled {
@@ -1253,7 +1255,7 @@ fn read_surfaces(
     if b.is_mesh() {
         return err("a mesh body has no faces to convert: make it a solid first");
     }
-    let q = Query::new(b.record());
+    let q = Query::of(b);
     let size = b.size();
     if !(size.is_finite() && size > 0.0) {
         return err("the body has no size");
@@ -2114,7 +2116,7 @@ fn read_surfaces(
         let (s0, s1) = (at(lo), at(hi));
         // The planes in order, so that the pieces of one bend line up.
         let sides = if a <= bb { [(a, vec![ea], sa), (bb, vec![eb], sb)] } else { [(bb, vec![eb], sb), (a, vec![ea], sa)] };
-        let piece = Modelled { rolls: vec![f], sides, sharp: (s0, s1), inside };
+        let piece = Modelled { rolls: vec![f], sides, sharp: (s0, s1), inside, center: origin };
         // Another piece of a bend already found (cut-outs across it parted them) joins it.
         let same = |m: &&mut Modelled| {
             m.rolls.first().is_some_and(|g| one_bend(*g, f)) && m.sides[0].0 == piece.sides[0].0 && m.sides[1].0 == piece.sides[1].0
@@ -2559,19 +2561,18 @@ fn read_surfaces(
         }
         let (a0, a1, b0, b1) = (pa.to_local(s0), pa.to_local(s1), pb.to_local(s0), pb.to_local(s1));
         let (Some(da), Some(db)) = ((a1 - a0).normalized(), (b1 - b0).normalized()) else { continue };
-        // The bend turns toward the material where `b` rises behind `a`'s face.
-        let lift = panels.get(ib).map_or(0.0, |p| {
-            // The height off `a`'s face rises along one way in `b`'s plane: the outline's points
-            // furthest that way and against it (see [`crate::sheet_surface_cuts::extremes`]).
-            let way = Vec2::new(pb.x.dot(*na), pb.y.dot(*na));
-            let pts = p.region.outer.segs.iter().flat_map(|s| crate::sheet_surface_cuts::extremes(s, &[way]));
-            pts.map(|q| (pb.to_world(q) - s0).dot(*na)).fold(0.0, |m: f64, h| if h.abs() > m.abs() { h } else { m })
-        });
+        // The bend turns toward the material where its axis lies behind the faces (they are its
+        // outside, the axis its thickness and inside radius behind them), and away where it lies
+        // in front of them (they are its inside). Read from the bend, it is the same whichever
+        // panel is `a`: how far `b` reaches off `a`'s face is not, where `b` is a plate round an
+        // opening and `a` the tongue bent up from its edge, the plate running on past the tongue's
+        // face on both sides (#11903).
+        let toward_material = (m.center - s0).dot(*na) < 0.0;
         let len = s0.dist(s1);
         let bend = Bend {
             angle: na.dot(*nb).clamp(-1.0, 1.0).acos(),
             radius: rule.bend_radius,
-            toward_material: lift < 0.0,
+            toward_material,
             datum: Datum::Sharp,
             length: len,
             ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
@@ -3293,7 +3294,7 @@ pub fn bend_edge_names(st: &crate::ModelState, body: &str, pts: &[Vec3]) -> Vec<
     if b.body.is_mesh() {
         return vec![String::new(); pts.len()];
     }
-    let q = Query::new(b.body.record());
+    let q = Query::of(&b.body);
     let size = b.body.size();
     let (near, sag) = ((size * 2e-3).max(1e-3), (size * 1e-4).max(1e-4));
     let edges = q.record().edges.len();
