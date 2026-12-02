@@ -2001,14 +2001,16 @@ impl SolidError {
                 ErrorKind::Unsupported
             }
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
-            Self::Upstream { code, .. } => ErrorKind::of_status(*code),
+            // an error that carries only a status, and a blend refusal, whose status varies
+            // with the site for one refusal (#21871)
+            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => {
+                ErrorKind::of_status(*code)
+            }
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::OutOfFuel { .. } => ErrorKind::OutOfFuel,
             Self::FilletRefused { .. } => ErrorKind::FilletTooLarge,
-            // a blend refusal's status varies with the site for one refusal (#21871)
-            Self::BlendRefused { code, .. } => ErrorKind::of_status(*code),
             // built only by `round_room::refused`, with `SM_ERR`
             Self::RoundRefused { .. } => ErrorKind::Failed,
             Self::Failed(f) => f.kind(),
