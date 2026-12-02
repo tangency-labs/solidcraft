@@ -655,7 +655,7 @@ fn is_weight_not_proved(e: &SolidError) -> bool {
 
 /// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight refusal into
 /// `Ok(None)` so the caller subdivides the span; all other errors (`PortInvariant`,
-/// `Unsupported`, `Cancelled`, `Unported`) propagate untouched.
+/// `Unsupported`, `SpanOutsideNet`, `Cancelled`, `Unported`) propagate untouched.
 fn partials_or_subdivide(r: Result<Partials<Ivl>>) -> Result<Option<Partials<Ivl>>> {
     match r {
         Ok(p) => Ok(Some(p)),
@@ -3049,5 +3049,28 @@ mod tests {
         assert!(matches!(partials_or_subdivide(Err(weight)), Ok(None)));
         let defect = crate::blend::fillet_section::certificate::no_part_of_the_box(op);
         assert!(partials_or_subdivide(Err(defect)).is_err());
+    }
+
+    /// `Nurbs::of`'s refusals of a net are its causes: no NURB, a degree below one or a
+    /// weight not positive, knots and a net that do not agree. A knot vector it cannot
+    /// read (an invalid input) is not one.
+    #[test]
+    fn a_refused_net_is_one_of_nurbs_ofs_causes() {
+        use crate::error::blend::SectionLimit;
+        let op = "blend::fillet_section::station";
+        for refused in [
+            SolidError::b_spline(op, BSplineFailure::NoNurbsForm),
+            SolidError::blend(
+                op,
+                BlendFailure::SectionUnsupported(SectionLimit::DegreeBelowOne),
+            ),
+            SolidError::blend(op, BlendFailure::Defect { why: "a net" }),
+        ] {
+            assert!(is_net_refused(&refused), "{refused:?}");
+        }
+        assert!(!is_net_refused(&SolidError::InvalidInput {
+            operation: op,
+            reason: "a knot vector too short",
+        }));
     }
 }

@@ -2523,4 +2523,18 @@ mod tests {
         ];
         assert!(refused(&twice, none, TOL));
     }
+
+    /// The inversion's off-surface answer is its cause, a point off the surface; a miss of
+    /// the B-spline inversion (no foot within the tolerance) is not that answer.
+    #[test]
+    fn off_surface_is_the_inversions_answer() {
+        use crate::error::nurbs::BSplineFailure;
+        let off = SolidError::surface("surface::x", SurfaceFailure::PointOffSurface);
+        assert!(is_off_surface(&off));
+        let miss = SolidError::b_spline(
+            "surface::x",
+            BSplineFailure::NoFootWithinTolerance { tolerance: 1e-6 },
+        );
+        assert!(!is_off_surface(&miss));
+    }
 }

@@ -2167,8 +2167,8 @@ fn cone_inversion(
 ) -> Result<(LocationType, Point2)> {
     match cone.step_inversion(k, point, tol, None) {
         Ok(inv) => Ok((inv.location, inv.uv)),
-        // rotated point not on the generator: upstream sets SM_LT_EXTERIOR
-        // (by its status, so also a typed failure that replaced the `Upstream`, #13790)
+        // rotated point not on the generator (its cause, `PointNotOnGenerator`): upstream
+        // sets SM_LT_EXTERIOR
         Err(e)
             if !e.is_unported_or_cancelled()
                 && crate::surface::surf_of_revolution::p2::is_off_generator(&e) =>
