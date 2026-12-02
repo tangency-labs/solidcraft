@@ -21,7 +21,7 @@
 //! **Guards.** Generated cases avoid inputs upstream does not handle safely. A plane fit
 //! whose loop tessellation has zero area (curves far from the origin relative to their
 //! size) makes upstream
-//! `FindOuterLoops` read past its arrays (`plan/upstream-issues.md` UB-119); the port
+//! `FindOuterLoops` read past its arrays (UB-119); the port
 //! refuses it (`InvalidInput` from `topology::trimming_tools`) and the case defers as
 //! `cpp-guard:ub-119`.
 //!
@@ -292,7 +292,7 @@ fn status<T>(r: &Result<T, SolidError>) -> Result<f64, Fail> {
     match r {
         Ok(_) => Ok(0.0),
         // the port's refusal of FindOuterLoops' zero-area loop: upstream reads past its
-        // arrays there (plan/upstream-issues.md UB-119) and goes on with garbage counts,
+        // arrays there (UB-119) and goes on with garbage counts,
         // so the case is not comparable (the shim cannot tell it beforehand)
         Err(SolidError::InvalidInput {
             operation: "topology::trimming_tools",

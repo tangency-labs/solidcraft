@@ -664,3 +664,101 @@ fn a_pad_standing_on_the_rim_round_follows_the_top_up() {
     let got = volume(&k, &mut b);
     assert!(near(got, want, 1e-9), "volume {got}, want {want}");
 }
+
+/// Two pins of radius 0.07 and length 0.14 hanging from the bottom of a 4 x 4 x 1 block
+/// (corner at (-2, -2, 0)), their axes at x 1.5 and y -`y` and +`y`, so they overlap in a
+/// lens when `y` < 0.07.
+fn block_with_two_pins(k: &mut Kernel, y: f64) -> Brep {
+    let block = create_box(k, Point3::new(-2.0, -2.0, 0.0), 4.0, 4.0, 1.0).unwrap();
+    let pin = create_cylinder(k, Point3::new(1.5, -y, -0.14), 0.07, 0.14).unwrap();
+    let other = create_cylinder(k, Point3::new(1.5, y, -0.14), 0.07, 0.14).unwrap();
+    let b = boolean_union(k, block, pin).unwrap();
+    boolean_union(k, b, other).unwrap()
+}
+
+/// The area two circles of radius `r` with centres `2 y` apart have in common (a lens of
+/// half-width `sqrt(r^2 - y^2)`): two circular segments of half-angle `acos(y / r)`,
+/// 2 r^2 acos(y / r) - 2 y sqrt(r^2 - y^2); none for circles apart (`y` >= `r`).
+fn lens(r: f64, y: f64) -> f64 {
+    if y >= r {
+        return 0.0;
+    }
+    2.0 * r * r * det::acos(y / r) - 2.0 * y * (r * r - y * y).sqrt()
+}
+
+/// tangency-labs/solidcraft#24992: the block's bottom (z 0) moved `d` along its outward
+/// normal (down for `d` > 0), the pins staying as they are. The bottom then lies at
+/// z -`d`: the block is 4 x 4 x (1 + `d`) and the pins stand 0.14 - `d` below it, their
+/// section the two disks less the lens they share:
+/// 16 (1 + d) + (0.14 - d) (2 pi r^2 - lens).
+fn bottom_moved_past_two_pins(y: f64, d: f64) {
+    let r = 0.07;
+    let section = 2.0 * PI * r * r - lens(r, y);
+    // the kernel SolidCraft runs (every fix on)
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut b = block_with_two_pins(&mut k, y);
+    let before = volume(&k, &mut b);
+    let built = 16.0 + 0.14 * section;
+    // the body built is the closed form (the check of the check)
+    assert!(
+        near(before, built, 1e-9),
+        "y {y}: built {before}, want {built}"
+    );
+    let bottom: Vec<FaceId> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| is_plane(&b, f) && face_points(&b, f).iter().all(|p| p.z.abs() < 1e-9))
+        .collect();
+    assert_eq!(bottom.len(), 1, "y {y}: the block's bottom");
+    let mut ex = OffsetFacesExecutive::new();
+    let moved = ex.offset_faces(&mut k, &mut b, &bottom, d);
+    assert!(
+        moved.is_ok(),
+        "y {y}, d {d}: {moved:?}: {:?} {}",
+        ex.refusal(),
+        ex.reason()
+    );
+    assert!(brep_is_manifold_solid(&b).unwrap(), "y {y}, d {d}");
+    let want = 16.0 * (1.0 + d) + (0.14 - d) * section;
+    let got = volume(&k, &mut b);
+    assert!(
+        near(got, want, 1e-9),
+        "y {y}, d {d}: volume {got}, want {want}"
+    );
+}
+
+/// #24992's script: the pins overlap by 0.00001 (y 0.069995) and by 0.000002 (y 0.069999),
+/// the bottom moved out 0.07: 17.12 + 0.07 (2 pi 0.07^2 - lens) = 17.122155. The boolean
+/// takes pins this close for touching: the bottom's outline round them passes one vertex
+/// twice, between the pins, within its tolerance of both. The move split that vertex in two,
+/// one per pin, as if the pins' sides moved apart, and the two outlines on the moved bottom
+/// then ran along each other: refused as walls that would meet along a line. The sides stay
+/// where they are and still touch at the moved bottom, so the vertex stays one.
+#[test]
+fn a_bottom_moves_out_past_two_pins_overlapping_by_a_hair() {
+    let want = 17.12 + 0.07 * (2.0 * PI * 0.0049 - lens(0.07, 0.069995));
+    assert!((want - 17.122155).abs() < 1e-6, "the closed form {want}");
+    for y in [0.069995, 0.069999] {
+        bottom_moved_past_two_pins(y, 0.07);
+    }
+}
+
+/// The same pins overlapping by 0.00001, the bottom moved in 0.05: the block 4 x 4 x 0.95
+/// and the pins 0.19 long.
+#[test]
+fn a_bottom_moves_in_past_two_pins_overlapping_by_a_hair() {
+    bottom_moved_past_two_pins(0.069995, -0.05);
+}
+
+/// Beside them, the overlaps and the gap the move already built (0.00002 and 0.0002
+/// overlap, 0.00002 apart), which must keep building.
+#[test]
+fn a_bottom_moves_out_past_two_pins_overlapping_or_apart() {
+    for y in [0.06999, 0.0699, 0.07001] {
+        bottom_moved_past_two_pins(y, 0.07);
+    }
+}

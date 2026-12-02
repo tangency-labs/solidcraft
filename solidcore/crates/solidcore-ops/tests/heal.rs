@@ -1311,15 +1311,20 @@ fn a_squeeze_whose_neighbour_misses_a_vertex_is_refused() {
 /// top face's straight pcurve is the curve's foot at every parameter, and the front face's
 /// pcurve is the same quadratic in that plane's parameters.
 fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
+    slab_with_a_bowed_top_edge(bow, 10.0, tols)
+}
+
+/// [`box_with_a_bowed_top_edge`] with the box `depth` deep (its back face at y = `depth`).
+fn slab_with_a_bowed_top_edge(bow: f64, depth: f64, tols: Tols) -> Record {
     let corners = [
         [0.0, 0.0, 0.0],
         [10.0, 0.0, 0.0],
-        [10.0, 10.0, 0.0],
-        [0.0, 10.0, 0.0],
+        [10.0, depth, 0.0],
+        [0.0, depth, 0.0],
         [0.0, 0.0, 10.0],
         [10.0, 0.0, 10.0],
-        [10.0, 10.0, 10.0],
-        [0.0, 10.0, 10.0],
+        [10.0, depth, 10.0],
+        [0.0, depth, 10.0],
     ];
     let cycles: [&[usize]; 6] = [
         &[0, 3, 2, 1],
@@ -1397,8 +1402,9 @@ fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
 /// the pointer check holds an edge to (1000 times the body's 1e-5, `SmBrep` test 59), but over
 /// 0.91 of it, was given a tolerance the check refuses, and its end vertices with it (test 82).
 /// Its tolerance is now the certified bound of the gap, which is the bow: covered, and under the
-/// limit. Where the formula stays under the limit nothing changes, and a gap past the limit is
-/// still refused.
+/// limit. Where the formula stays under the limit nothing changes, the body's tolerance with it.
+/// A gap past the limit is
+/// [`an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it`].
 #[test]
 fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let limit = 1000.0 * 1e-5;
@@ -1417,6 +1423,7 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 0.95 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     let zone = zone_of(&body, bow);
     assert!(bow <= zone && zone < limit, "zone {zone}");
     // the bound's own scale is a hundredth of the limit
@@ -1426,16 +1433,144 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 0.5 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     let zone = zone_of(&body, bow);
     let formula = 1.1 * bow - 1e-5;
     assert!(
         (zone - formula).abs() <= 1e-3 * formula,
         "zone {zone}, formula {formula}"
     );
+}
 
-    // 1.05 of the limit: the gap itself is past it, and the check still refuses the edge
-    let bow = 1.05 * limit;
-    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
+/// #21097: a 1 m box read with every tolerance 2e-5 (a zone of 1e-5, as a file stating 2e-5
+/// gives) and no gap. The heal sets the body's tolerance to its size class's, 1e-4 for a longest
+/// edge between 500 and 50 000 (validity-and-tolerances.md §7.2 step 2), but judged its faces,
+/// edges and vertices against the 1e-5 it was read with: none was re-measured, so all stayed
+/// under 0.99 of the body's and the pointer check refused them (`SmBrep` tests 6, 60 and 83).
+/// Every local tolerance is now at least the body's (§5.1, invariant 5): the formula floors each
+/// at 1e-4, a gapless box needs no more, and the check passes.
+#[test]
+fn a_large_box_read_at_a_tolerance_under_its_size_class_heals_to_one_band() {
+    let s = 1000.0;
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [s, 0.0, 0.0],
+        [s, s, 0.0],
+        [0.0, s, 0.0],
+        [0.0, 0.0, s],
+        [s, 0.0, s],
+        [s, s, s],
+        [0.0, s, s],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[1, 2, 6, 5],
+        &[2, 3, 7, 6],
+        &[3, 0, 4, 7],
+    ];
+    let tols = Tols {
+        body: 2e-5,
+        edge: 2e-5,
+        vertex: 2e-5,
+    };
+    let (body, _) = Body::from_record(&polyhedron(&corners, &cycles, tols), false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-4);
+    let (healed, _) = body.to_record().unwrap();
+    for t in healed
+        .edges
+        .iter()
+        .map(|e| e.tolerance)
+        .chain(healed.vertices.iter().map(|v| v.tolerance))
+    {
+        assert!(t / 2.0 >= 1e-4, "{t}");
+    }
+}
+
+/// #21097: an imported edge whose enclosed gap is past the limit the pointer check holds an edge
+/// to (1000 times the body's tolerance, `SmBrep` test 59). The heal gave the body its size class's
+/// tolerance, 1e-5 for this 10 mm box, whatever the edge needed, and the check refused the edge
+/// and its end vertices (test 82). The body's tolerance now holds the edge: the certified bound
+/// of the edge's gap over 990 (the check's 1% margin under the limit), so the edge's tolerance is
+/// the bound and under the limit.
+///
+/// The bowed edge's gap to the top face is the bow (`box_with_a_bowed_top_edge`), and its
+/// certified bound is within the bound's own scale (a hundredth of the size class's limit, 1e-4)
+/// above it. So for a bow `g` the body's tolerance is between `g / 990` and `(g + 1e-4) / 990`,
+/// the edge's zone between `g` and `g + 1e-4`, and the check passes. 1.05 of the limit and #21097's
+/// 0.0125 both. Every other entity is at least the body's tolerance (invariant 5).
+#[test]
+fn an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it() {
+    for bow in [1.05 * 1e-2, 0.0125] {
+        let rec = box_with_a_bowed_top_edge(bow, TOLS);
+        let (body, _) = Body::from_record(&rec, false).unwrap();
+        assert_eq!(failed(&body), Vec::<u32>::new(), "bow {bow}");
+        let body_tol = body.tolerance().unwrap();
+        assert!(
+            bow / 990.0 <= body_tol && body_tol <= (bow + 1e-4) / 990.0,
+            "bow {bow}: body {body_tol}"
+        );
+        let (healed, _) = body.to_record().unwrap();
+        let zone = healed
+            .edges
+            .iter()
+            .find(|e| matches!(&e.curve, Curve::Spline { points, .. } if points.len() == 3))
+            .unwrap()
+            .tolerance
+            / 2.0;
+        assert!(
+            bow <= zone && zone <= bow + 1e-4 && zone < 1000.0 * body_tol,
+            "bow {bow}: zone {zone}, body {body_tol}"
+        );
+        for t in healed
+            .edges
+            .iter()
+            .map(|e| e.tolerance)
+            .chain(healed.vertices.iter().map(|v| v.tolerance))
+        {
+            assert!(
+                t / 2.0 >= body_tol,
+                "bow {bow}: {t} under the body's {body_tol}"
+            );
+        }
+    }
+}
+
+/// #21097 review: a raised body tolerance lifts the check's limit, and the check proves no vertex
+/// ball clear below it, but the bowed edge's end vertices take the edge's tolerance, past the size
+/// class's limit (1e-2). In a slab 0.01 deep, the back face, which those vertices do not bound,
+/// lies 0.01 from each, inside the 0.0125 ball #21097's bow gives them. The heal raised the body
+/// and the check passed a ball that reaches the back face (validity-and-tolerances.md §8: "A tube
+/// must stay clear of what it does not bound"). The raise now needs every such ball proved clear:
+/// this body keeps its size class's 1e-5 and the check refuses the edge, as before the raise. A
+/// slab 0.1 deep leaves the back face outside the ball, and the body is raised as in
+/// [`an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it`].
+#[test]
+fn a_raise_whose_end_vertex_balls_would_reach_a_face_they_do_not_bound_is_not_taken() {
+    let bow = 0.0125;
+    let (body, _) = Body::from_record(&slab_with_a_bowed_top_edge(bow, 0.01, TOLS), false).unwrap();
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
+    assert!(failed(&body).contains(&59), "{:?}", failed(&body));
+
+    let (body, _) = Body::from_record(&slab_with_a_bowed_top_edge(bow, 0.1, TOLS), false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    let body_tol = body.tolerance().unwrap();
+    assert!(
+        bow / 990.0 <= body_tol && body_tol <= (bow + 1e-4) / 990.0,
+        "body {body_tol}"
+    );
+}
+
+/// #21097: past the clamp the read puts on a stored zone tolerance (1e-4 of the vertices' size,
+/// validity-and-tolerances.md §7.1; 1e-3 for this box, whose farthest coordinate is 10) the
+/// body's tolerance is not raised: a bow of 1 needs `1 / 990 = 1.01e-3`. The body keeps its size
+/// class's 1e-5 and the check refuses the edge, as before.
+#[test]
+fn an_edge_whose_gap_needs_a_body_tolerance_past_the_read_clamp_is_left_to_the_check() {
+    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(1.0, TOLS), false).unwrap();
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     assert!(failed(&body).contains(&59), "{:?}", failed(&body));
 }
 
