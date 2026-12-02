@@ -80,8 +80,8 @@ use crate::surface::surface::{
     Surface,
 };
 use crate::sweep::skin_ends::{
-    end_tangents_of, leaves_of, skinned_surface_leaving, skinned_surface_with_end_tangents,
-    SkinEnd,
+    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
+    skinned_surface_with_end_tangents, SkinEnd,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -144,17 +144,20 @@ fn linear_section_centroid(
 }
 
 /// Carry the winding through a turn before joining the section's constituent curves.
-/// Reorder the edge provenance with the curves, so skin history follows the new seam.
+/// Reorder the edge provenance with the curves, so skin history follows the new seam. With
+/// `search` false (sections matched before the skin) only the winding is carried: the loop
+/// keeps its start, and its pieces are not cut at a single curve's knots.
 fn align_section_loop(
     k: &crate::kernel::Kernel,
     composite: &mut CompositeCurve,
     edges: &mut Vec<crate::topology::EdgeId>,
     previous: &BSplineCurve,
     reverse: bool,
+    search: bool,
 ) -> Result<()> {
     // A closed B-spline can hold an entire loop in one edge. Its knot parameters
     // are seam candidates too; every piece retains that edge's source.
-    if composite.num_segments() == 1 {
+    if search && composite.num_segments() == 1 {
         let joined = composite.make_composite_nurb()?;
         let domain = joined.natural_interval();
         let (knots, _) = joined.knots(None)?;
@@ -213,6 +216,13 @@ fn align_section_loop(
         }
         Ok::<_, SolidError>(candidate)
     };
+    if !search {
+        if reverse {
+            let wound = make(&segments)?;
+            *composite = wound;
+        }
+        return Ok(());
+    }
     let mut best = make(&segments)?;
     let mut best_score = f64::INFINITY;
     let mut best_shift = 0;
@@ -563,6 +573,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
+            false,
             new_faces,
             None,
         )
@@ -577,6 +588,12 @@ impl PrimitiveCreation {
     /// upstream). With both [`SkinEnd::Free`] the skin is `create_skin_from_faces`'s; a
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
+    ///
+    /// `matched` says the sections come matched and started alike (not upstream:
+    /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
+    /// from the one before is then only wound the way the one before winds, its start kept,
+    /// where otherwise its start moves to the cyclic shift nearest the section before it
+    /// (`align_section_loop`), which would undo the match's pairing.
     ///
     /// # Errors
     ///
@@ -594,6 +611,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
+        matched: bool,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -678,6 +696,7 @@ impl PrimitiveCreation {
                             &mut edges,
                             previous,
                             reverse,
+                            !matched,
                         )?;
                     }
                 }
@@ -827,6 +846,8 @@ impl PrimitiveCreation {
                     made_at.as_deref(),
                     want_maps,
                 )?;
+                // Not upstream: a conditioned wall that folds is refused in every mode.
+                leave_regular(a.kernel(brep)?, surface, leaves)?;
             }
         }
         // Not upstream: a skin whose net turns back across the sections is refined there

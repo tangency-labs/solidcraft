@@ -1987,7 +1987,7 @@ pub fn unify_loft_curves(columns: &[Vec<LoftCurve>]) -> Result<Vec<Vec<LoftCurve
 /// [`Error::Argument`] for a section or number refused; the kernel's status; [`Error::Empty`],
 /// [`Error::NotSolid`].
 pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
-    loft_leaving(sections, degree, cap, [LoftLeave::default(); 2])
+    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], false)
 }
 
 /// How a loft leaves its first section and arrives at its last, against the loft with no
@@ -2041,6 +2041,18 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         F::LoftEndTurnedFlat { .. } => {
             "the last section's angle turns the loft into the section's plane"
         }
+        F::LoftEndFolds {
+            first: true,
+            last: true,
+        } => {
+            "the loft's walls may fold with the angle and strength at both ends: lower the strength or the angle"
+        }
+        F::LoftEndFolds { first: true, .. } => {
+            "the loft's walls may fold with the angle and strength at the first section: lower the strength or the angle"
+        }
+        F::LoftEndFolds { .. } => {
+            "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
+        }
         _ => return None,
     };
     Some(Error::Refused {
@@ -2049,20 +2061,36 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
     })
 }
 
-/// [`loft`] leaving its first section and arriving at its last as `leaves` say: with either
-/// not the default, both ends are conditioned against the loft without them (as built, its
-/// parameters across the sections included) and the skin is cubic across the sections; with
-/// both the default it is [`loft`]'s.
+/// [`loft`] through sections matched and started alike
+/// ([`match_loft_section_runs`]), leaving its first section and arriving at its last as
+/// `leaves` say: with either not the default, both ends are conditioned against the loft
+/// without them (as built, its parameters across the sections included) and the skin is cubic
+/// across the sections; with both the default it is [`loft`]'s, except that a section whose
+/// plane turns from the one before keeps its start (the match's pairing) where [`loft`] moves
+/// it to the start nearest the section before. A conditioned loft whose walls are not proved
+/// regular is refused, in every mode.
 ///
 /// # Errors
 /// As [`loft`]; [`Error::Refused`] for a leave the kernel refuses (a strength or an angle out
 /// of range, an angle at a section that does not lie in a plane or whose sections have holes,
-/// an angle that turns the loft into the section's plane), naming the end.
+/// an angle that turns the loft into the section's plane, walls not proved free of folds),
+/// naming the end.
 pub fn loft_leaving(
     sections: &[Vec<Curve>],
     degree: u32,
     cap: bool,
     leaves: [LoftLeave; 2],
+) -> Result<Body> {
+    skinned_loft(sections, degree, cap, leaves, true)
+}
+
+/// The skin of [`loft`] and [`loft_leaving`]: `matched` keeps the sections' starts.
+fn skinned_loft(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    leaves: [LoftLeave; 2],
+    matched: bool,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
@@ -2083,8 +2111,17 @@ pub fn loft_leaving(
                 return Ok(planar);
             }
         }
-        match create_skin_primitive_with_ends(k, &counts, &made.refs(), degree as usize, cap, ends)
-        {
+        let curves = made.refs();
+        let skin = create_skin_primitive_with_ends(
+            k,
+            &counts,
+            &curves,
+            degree as usize,
+            cap,
+            ends,
+            matched,
+        );
+        match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
@@ -2257,12 +2294,13 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// degree outside 1 to 3, more than [`MAX_CURVES`] curves in all or a curve refused; the
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    loft_sheet_leaving(sections, degree, [LoftLeave::default(); 2])
+    skinned_sheet(sections, degree, [LoftLeave::default(); 2], false)
 }
 
-/// [`loft_sheet`] leaving its first section and arriving at its last as `leaves` say, as
-/// [`loft_leaving`] takes them (an angle needs an end section that lies in a plane: a straight
-/// open section has none).
+/// [`loft_sheet`] through sections matched and started alike, leaving its first section and
+/// arriving at its last as `leaves` say, as [`loft_leaving`] takes them (an angle needs an end
+/// section that lies in a plane: a straight open section has none; a section whose plane turns
+/// keeps its start).
 ///
 /// # Errors
 /// As [`loft_sheet`]; [`Error::Refused`] for a leave the kernel refuses, as [`loft_leaving`].
@@ -2270,6 +2308,17 @@ pub fn loft_sheet_leaving(
     sections: &[Vec<Curve>],
     degree: u32,
     leaves: [LoftLeave; 2],
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    skinned_sheet(sections, degree, leaves, true)
+}
+
+/// The skin of [`loft_sheet`] and [`loft_sheet_leaving`]: `matched` keeps the sections'
+/// starts.
+fn skinned_sheet(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    leaves: [LoftLeave; 2],
+    matched: bool,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let ends = leave_ends(leaves);
     let n = sections.first().map_or(0, Vec::len);
@@ -2299,6 +2348,7 @@ pub fn loft_sheet_leaving(
                 degree as usize,
                 false,
                 ends,
+                matched,
             ) {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
@@ -2590,7 +2640,8 @@ pub fn skin_with_ends(
             *to = SkinEnd::Square { weight };
         }
     }
-    create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends).map(|r| Ok(r.brep))
+    create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, false)
+        .map(|r| Ok(r.brep))
 }
 
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the

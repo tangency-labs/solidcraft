@@ -28,8 +28,10 @@
 //! Every end condition is a field: one homogeneous derivative across the end section per
 //! control point of the compatible section (`skin_through_fields`, the one strip builder). The
 //! fields go to the interpolation of each column of control points with its end derivatives
-//! (`knot_vector_end_derivs`, `derivs_matrix`, as `N_CreateSkinSrfBoundaryContinuity` does for
-//! `NL_C1` data), at the skinning parameters the lengths were measured with.
+//! (the knot vector and the column solve `N_CreateSkinSrfBoundaryContinuity` takes for `NL_C1`
+//! data, shared with it: `p5::skin_knots`, `p5::skin_column`), at the skinning parameters the
+//! lengths were measured with. P5 itself takes derivative strips, not derivative curves, so the
+//! fields go to those two steps directly rather than through a strip.
 //!
 //! A [`Leave`] measures an end against the skin with no condition there: its derivative across
 //! the section, turned about the section's tangent and scaled ([`skin_leaving`]). Both ends are
@@ -58,14 +60,13 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
 use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve, Planarity};
-use crate::nurbs::crv_fit::p1::{
-    derivs_matrix, knot_vector_deriv, knot_vector_end_derivs, DataDir, DerivEnd, ParamMethod,
-};
-use crate::nurbs::crv_fit::p2::{calc_matrix, deriv_matrix, MatrixEnds};
+use crate::nurbs::crv_fit::p1::{DataDir, ParamMethod};
+use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
 use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
 use crate::nurbs::geom::dist_pt_pt;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, MODEL_TOL, NOW};
+use crate::nurbs::srf_adv::p5::{matrix_ends, skin_column, skin_knots};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
@@ -390,23 +391,20 @@ fn skin_through_fields(
     {
         return Err(bad("one end derivative for each control point of the section"));
     }
-    let (ends, count) = match (&start, &end) {
-        (Some(_), Some(_)) => (MatrixEnds::Both, 2),
-        (Some(_), None) => (MatrixEnds::Start, 1),
-        (None, Some(_)) => (MatrixEnds::End, 1),
-        (None, None) => return Err(bad("no end condition")),
-    };
+    let (d_start, d_end) = (start.is_some(), end.is_some());
+    if !(d_start || d_end) {
+        return Err(bad("no end condition"));
+    }
+    let count = usize::from(d_start) + usize::from(d_end);
     // One condition per section and per end: no more degree than they carry.
     let ps = deg.min(k + count);
     let ns = k + count;
     if ns < ps {
         return Err(bad("too few sections for the degree"));
     }
-    let knots = match ends {
-        MatrixEnds::Start => knot_vector_deriv(ts, ps, DerivEnd::Start)?,
-        MatrixEnds::End => knot_vector_deriv(ts, ps, DerivEnd::End)?,
-        _ => knot_vector_end_derivs(ts, ps)?,
-    };
+    // The knots and the columns as the skin without these fields chooses them (P5's).
+    let knots = skin_knots(ts, ps, d_start, d_end)?;
+    let ends = matrix_ends(d_start, d_end);
     let net = fields_net(cur, [&start, &end], ps, ns, ts, ends, &knots)?;
     let mut s = Surface::new(net, ps, pc, knots, uc)?;
     if es > 0.0 {
@@ -443,12 +441,11 @@ fn fields_net(
             .map(|c| c.cpts().get(j).copied())
             .collect::<Option<_>>()
             .ok_or_else(|| bad("the sections are not compatible"))?;
-        let column = match (at(start, j), at(end, j)) {
-            (Some(ds), Some(de)) => derivs_matrix(&qw, ps, &kv, ds, de, &cm)?,
-            (Some(ds), None) => deriv_matrix(&qw, ps, &kv, ds, DerivEnd::Start, &cm)?,
-            (None, Some(de)) => deriv_matrix(&qw, ps, &kv, de, DerivEnd::End, &cm)?,
-            (None, None) => return Err(bad("one end derivative for each control point")),
-        };
+        let (ds, de) = (at(start, j), at(end, j));
+        if ds.is_none() && de.is_none() {
+            return Err(bad("one end derivative for each control point"));
+        }
+        let column = skin_column(&qw, ps, &kv, ds, de, &cm)?;
         if column.len() != ns + 1 {
             return Err(bad("the interpolation gave another number of control points"));
         }
@@ -672,6 +669,37 @@ pub(crate) fn skin_leaving(
         }
     }
     skin_through_fields(cur, fields, 3, es, Direction::U, &ts)
+}
+
+/// The conditioned skin `skin` ([`skin_leaving`]) proved regular: its reduced normal does not
+/// vanish on any of its Bezier patches, so it neither folds to a cusp nor turns over
+/// (`offset::construction::sheets::certify_regular` at distance 0, whose forms are then the
+/// squared normal; a bounded number of patches, the kernel's cancel polled). Today's skin is
+/// never checked: only a skin a non-default leave made.
+///
+/// # Errors
+///
+/// [`SweepFailure::LoftEndFolds`] naming the ends whose leave is not the default where
+/// regularity is not proved; `PortInvariant` for a skin with no NURB; those of the proof.
+pub(crate) fn leave_regular(
+    k: &Kernel,
+    skin: &BSplineSurface,
+    leaves: [Leave; 2],
+) -> Result<()> {
+    let nurb = skin.gw_nurb().ok_or(SolidError::PortInvariant {
+        operation: OP_LEAVE,
+        reason: "a skin made from its NURB has one",
+    })?;
+    match crate::offset::construction::sheets::certify_regular(k, nurb, 0.0, None)? {
+        crate::offset::construction::sheets::Regularity::Regular => Ok(()),
+        _ => {
+            let [first, last] = leaves.map(|l| !l.is_default());
+            Err(SolidError::sweep(
+                OP_LEAVE,
+                SweepFailure::LoftEndFolds { first, last },
+            ))
+        }
+    }
 }
 
 /// The unit tangent of `c` at `u`, from the span `side` says.
@@ -934,12 +962,15 @@ pub fn loft_end_frames(
         let end = tail.evaluate_point(k, tail.natural_interval().max())?;
         given.push((foot, (start - end).length() <= MODEL_TOL.max(1e-9 * start.length())));
     }
-    let skin = crate::sweep::api_surfaces::create_skin_primitive(
+    // The skin of matched sections, as a leave conditions it: starts kept.
+    let skin = crate::sweep::api_surfaces::create_skin_primitive_with_ends(
         k,
         curves_in_each_profile,
         curves,
         degree,
         cap_ends,
+        [SkinEnd::Free; 2],
+        true,
     )?;
     let kernel: &Kernel = k;
     // The side faces' domains, and the skin's range across the sections.

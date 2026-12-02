@@ -33,8 +33,8 @@ use solidcore_ops::sweep::{
     SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_end_frames, loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd,
-    LoftEndAt, ScrewSweepOptions, ScrewWalls,
+    loft_end_frames, loft_leaving, loft_with_ends, screw_sweep_faces_with, screw_sweep_with,
+    LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -3751,4 +3751,60 @@ fn loft_end_frames_read_the_free_skin_at_its_ends() {
     assert!(near(top.leaving, [-up[0], 0.0, -up[2]]), "{top:?}");
     assert_eq!(top.normal.map(|n| near(n, [0.0, 0.0, -1.0])), Some(true), "{top:?}");
     assert_eq!(top.outward.map(|n| near(n, [1.0, 0.0, 0.0])), Some(true), "{top:?}");
+}
+
+/// A short loft of two circles of radius 0.8, 2 apart, with both ends turned 80 degrees inward
+/// at strength 2.9: the walls bulge in by well over 1 half way (a cubic leaving at 2.9 times the
+/// chord, turned 80 degrees, bulges by a quarter of that), past the axis, so the circles of the
+/// loft between shrink through a point and turn over. Its walls are not proved regular and the
+/// loft is refused, naming both ends; at 20 degrees and strength 1.2 the bulge is about 0.2 and
+/// the loft builds.
+#[test]
+fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
+    let ring = |z: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], 0.8)];
+    let sections = [ring(0.0), ring(2.0)];
+    let leave = |deg: f64, strength: f64| LoftLeave {
+        angle: -deg.to_radians(),
+        strength,
+    };
+    let folded = loft_leaving(&sections, 1, true, [leave(80.0, 2.9); 2]);
+    let reason = match folded {
+        Err(Error::Refused { reason, .. }) => reason,
+        other => panic!("{:?}", other.err()),
+    };
+    assert!(reason.contains("fold") && reason.contains("both"), "{reason}");
+    let mild = loft_leaving(&sections, 1, true, [leave(20.0, 1.2); 2]).unwrap();
+    assert!(mild.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// Matched sections keep their pairing through the skin where their planes turn: a square on
+/// z = 0 from its corner (10, -10, 0) and a square on a plane tilted 30 degrees about x, given
+/// from the corner a quarter turn on (the match's connector there). The skin of matched
+/// sections joins the two given starts by an edge; it does not move the second start to the
+/// corner nearest the first, as the skin of unmatched sections does.
+#[test]
+fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let tilted = |x: f64, y: f64| [x, y * c, 20.0 + y * s];
+    let bottom = polygon(&[
+        [10.0, -10.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [-10.0, 10.0, 0.0],
+        [-10.0, -10.0, 0.0],
+    ]);
+    let top = polygon(&[
+        tilted(8.0, 8.0),
+        tilted(-8.0, 8.0),
+        tilted(-8.0, -8.0),
+        tilted(8.0, -8.0),
+    ]);
+    let b = loft_leaving(&[bottom, top], 1, true, [LoftLeave::default(); 2]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-6);
+    let (from, to) = ([10.0, -10.0, 0.0], tilted(8.0, 8.0));
+    let joined = record.edges.iter().any(|e| {
+        let [a, b] = e.vertices.map(|j| record.vertices[j as usize].point);
+        (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
+    });
+    assert!(joined, "no edge joins the given starts");
 }

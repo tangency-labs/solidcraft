@@ -185,6 +185,7 @@ pub fn create_skin_primitive(
         degree,
         cap_ends,
         [SkinEnd::Free; 2],
+        false,
         None,
     )
 }
@@ -200,6 +201,12 @@ pub fn create_skin_primitive(
 /// Those of [`create_skin_primitive`]; for a square end, `InvalidInput` for profiles that
 /// are not closed planar loops, a weight that is not a number above 0, and an end whose
 /// neighbouring profile's centre lies in its plane (no side to leave to).
+///
+/// `matched` says the profiles come matched and started alike
+/// ([`crate::sweep::loft_sections::match_loft_section_runs`]): the skin then keeps each closed
+/// profile's start as given where its plane turns from the one before (it only winds it the way
+/// the one before winds), where it otherwise moves the start to the one nearest the profile
+/// before it. With `matched` false and both ends free the skin is `create_skin_primitive`'s.
 pub fn create_skin_primitive_with_ends(
     k: &mut Kernel,
     curves_in_each_profile: &[usize],
@@ -207,6 +214,7 @@ pub fn create_skin_primitive_with_ends(
     degree: usize,
     cap_ends: bool,
     ends: [SkinEnd; 2],
+    matched: bool,
 ) -> Result<SkinPrimitive> {
     skin_primitive(
         k,
@@ -215,6 +223,7 @@ pub fn create_skin_primitive_with_ends(
         degree,
         cap_ends,
         ends,
+        matched,
         None,
     )
 }
@@ -253,13 +262,15 @@ pub fn create_skin_primitive_with_sources(
         degree,
         cap_ends,
         [SkinEnd::Free; 2],
+        false,
     )
 }
 
 /// [`create_skin_primitive_with_sources`] with how the skin leaves its first profile and
 /// arrives at its last, as [`create_skin_primitive_with_ends`] takes them (not upstream). With
 /// both ends [`SkinEnd::Free`] the skin and its sources are
-/// [`create_skin_primitive_with_sources`]'s.
+/// [`create_skin_primitive_with_sources`]'s; `matched` as [`create_skin_primitive_with_ends`]
+/// takes it.
 ///
 /// # Errors
 ///
@@ -271,6 +282,7 @@ pub fn create_skin_primitive_with_sources_and_ends(
     degree: usize,
     cap_ends: bool,
     ends: [SkinEnd; 2],
+    matched: bool,
 ) -> Result<(SkinPrimitive, SkinSources)> {
     let mut trace = SkinTrace::default();
     let skin = skin_primitive(
@@ -280,6 +292,7 @@ pub fn create_skin_primitive_with_sources_and_ends(
         degree,
         cap_ends,
         ends,
+        matched,
         Some(&mut trace),
     )?;
     Ok((skin, trace.into_sources()))
@@ -293,6 +306,7 @@ fn skin_primitive(
     degree: usize,
     cap_ends: bool,
     ends: [SkinEnd; 2],
+    matched: bool,
     trace: Option<&mut SkinTrace>,
 ) -> Result<SkinPrimitive> {
     validate_skin_primitive_inputs(curves_in_each_profile, curves_3d, degree)?;
@@ -306,7 +320,7 @@ fn skin_primitive(
         |pc, model| {
             let (mut start, mut side, mut end) = (Vec::new(), Vec::new(), Vec::new());
             let mut transferred = Vec::new();
-            let free = ends == [SkinEnd::Free; 2];
+            let free = ends == [SkinEnd::Free; 2] && !matched;
             let status = match trace {
                 trace if !free => pc.create_skin_primitive_with_ends(
                     model,
@@ -319,6 +333,7 @@ fn skin_primitive(
                     [&mut start, &mut side, &mut end],
                     &mut transferred,
                     ends,
+                    matched,
                     trace,
                 ),
                 None => pc.create_skin_primitive(

@@ -297,6 +297,15 @@ pub enum SweepFailure {
         /// 0 for the first section, 1 for the last.
         end: usize,
     },
+    /// A loft whose ends' angle and strength make a wall that is not proved regular: it may
+    /// fold or turn over ([`crate::sweep::skin_ends`]). Lowering the strength or the angle at
+    /// the ends named helps. [`ErrorKind::InvalidInput`].
+    LoftEndFolds {
+        /// Whether the first section's leave is not the default.
+        first: bool,
+        /// Whether the last section's leave is not the default.
+        last: bool,
+    },
     /// Loft sections whose match ([`crate::sweep::loft_sections`]) would give a section
     /// `segments` segments, more than the caller's bound `most`.
     LoftMatchTooLarge {
@@ -473,6 +482,7 @@ impl SweepFailure {
             | Self::LoftEndAngle { .. }
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
+            | Self::LoftEndFolds { .. }
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
             | Self::MergeOfTwoSweptEntities { .. }
@@ -537,6 +547,7 @@ impl SweepFailure {
             | Self::LoftEndAngle { .. }
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
+            | Self::LoftEndFolds { .. }
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
             Self::BaseGeometryBuildsNothing
@@ -583,6 +594,7 @@ impl SweepFailure {
                 | Self::LoftEndAngle { .. }
                 | Self::LoftEndAngleOffPlane { .. }
                 | Self::LoftEndTurnedFlat { .. }
+                | Self::LoftEndFolds { .. }
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
                 | Self::FaceSweptIntoBody { .. }
@@ -856,6 +868,17 @@ impl core::fmt::Display for SweepFailure {
                 f,
                 "loft end {end}: the turned leaving direction lies in the section's plane or behind it"
             ),
+            Self::LoftEndFolds { first, last } => {
+                let ends = match (first, last) {
+                    (true, true) => "both end sections",
+                    (true, false) => "the first section",
+                    (false, _) => "the last section",
+                };
+                write!(
+                    f,
+                    "the loft's walls are not proved free of folds with the angle and strength at {ends}: lower the strength or the angle"
+                )
+            }
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,
                 "matching loft sections would give a section {segments} segments, more than the {most} allowed"
