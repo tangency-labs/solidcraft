@@ -6766,3 +6766,128 @@ fn circular_pattern_of_rectangular_feature_pattern_duplicates_patterned_cuts() {
     let hole_vol = PI * 4.0 * 10.0;
     assert!(rel(volume(&mut s), 100_000.0 - 8.0 * hole_vol) < 1e-5);
 }
+
+/// Mirroring a sheet-metal Fold copies the bend onto the mirrored bend line, flipping the side
+/// that stays so both ends fold symmetrically in the same direction, tracks parameter edits, and
+/// unfolds cleanly in a flat pattern (#25429).
+#[test]
+fn mirror_sheet_fold_makes_symmetric_bends_and_unfolds() {
+    for (flip, expect_down) in [(false, false), (true, true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "a", "expression": "90 deg"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+        run(
+            &mut s,
+            "sheet.fold",
+            json!({"points": [[30, -30, 0], [30, 30, 0]], "angle": "a", "position": "centerline", "flip": flip, "fixed": [0, 0, 0], "name": "Fold1"}),
+        );
+        let one_bend = run(&mut s, "inspect.measure", json!({}));
+        let z_min_1 = one_bend["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+        let z_max_1 = one_bend["bodies"][0]["bbox"]["max"][2].as_f64().unwrap();
+
+        let mir = run(&mut s, "solid.mirror", json!({"features": ["Fold1"], "plane": "YZ"}));
+        assert!(mir["warning"].is_null(), "flip={flip}: {mir}");
+
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "mirror stays one sheet body: {m}");
+        let bb = &m["bodies"][0]["bbox"];
+        let (x_min, x_max) = (bb["min"][0].as_f64().unwrap(), bb["max"][0].as_f64().unwrap());
+        let (z_min, z_max) = (bb["min"][2].as_f64().unwrap(), bb["max"][2].as_f64().unwrap());
+        assert!((x_min + x_max).abs() < 1e-4, "flip={flip}: mirrored bends must be symmetric in X: [{x_min}, {x_max}]");
+        assert!((z_min - z_min_1).abs() < 1e-4 && (z_max - z_max_1).abs() < 1e-4, "flip={flip}: z [{z_min}, {z_max}] vs [{z_min_1}, {z_max_1}]");
+        if expect_down {
+            assert!(z_min < -10.0, "flip=true bends downward: {z_min}");
+        } else {
+            assert!(z_max > 10.0, "flip=false bends upward: {z_max}");
+        }
+
+        // Parametric edit to Fold1 updates both the original and mirrored bends symmetrically.
+        run(&mut s, "parameters.change", json!({"changes": {"a": "60 deg"}}));
+        let m60 = run(&mut s, "inspect.measure", json!({}));
+        let bb60 = &m60["bodies"][0]["bbox"];
+        let (x60_min, x60_max) = (bb60["min"][0].as_f64().unwrap(), bb60["max"][0].as_f64().unwrap());
+        assert!((x60_min + x60_max).abs() < 1e-4, "flip={flip}: edited angle stays symmetric: [{x60_min}, {x60_max}]");
+        assert!(x60_max > x_max + 2.0, "60 deg fold spans wider than 90 deg: {x60_max} vs {x_max}");
+
+        // Flat pattern unfolds both bends and recovers the 100 x 60 blank.
+        let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+        assert_eq!(flat["bends"].as_array().unwrap().len(), 2, "two bends in flat pattern: {flat}");
+        assert!((flat["blank_size_mm"][0].as_f64().unwrap() - 100.0).abs() < 1e-2, "{flat}");
+        assert!((flat["blank_size_mm"][1].as_f64().unwrap() - 60.0).abs() < 1e-2, "{flat}");
+    }
+}
+
+/// Circularly patterning a sheet-metal Fold folds every petal along its rotated bend line,
+/// assigns distinct persistent panel names to every copy, and unfolds all bends (#25429).
+#[test]
+fn circular_pattern_sheet_fold_folds_every_petal_and_keeps_distinct_panel_names() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [
+                [15, -10], [40, -10], [40, 10], [15, 10],
+                [10, 15], [10, 40], [-10, 40], [-10, 15],
+                [-15, 10], [-40, 10], [-40, -10], [-15, -10],
+                [-10, -15], [-10, -40], [10, -40], [10, -15],
+                [15, -10]
+            ],
+            "infer": false
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Cross"}));
+    run(&mut s, "sheet.fold", json!({"points": [[20, -10, 0], [20, 10, 0]], "angle": "90 deg", "fixed": [0, 0, 0], "name": "Fold1"}));
+    let one = run(&mut s, "inspect.measure", json!({}));
+    let z_max_1 = one["bodies"][0]["bbox"]["max"][2].as_f64().unwrap();
+
+    let pat = run(&mut s, "solid.pattern.circular", json!({"features": ["Fold1"], "axis": "Z", "count": 4, "angle": "360 deg"}));
+    assert!(pat["warning"].is_null(), "{pat}");
+
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let bb = &m["bodies"][0]["bbox"];
+    let (x_min, x_max) = (bb["min"][0].as_f64().unwrap(), bb["max"][0].as_f64().unwrap());
+    let (y_min, y_max) = (bb["min"][1].as_f64().unwrap(), bb["max"][1].as_f64().unwrap());
+    let z_max = bb["max"][2].as_f64().unwrap();
+    assert!((x_min + x_max).abs() < 1e-4 && (y_min + y_max).abs() < 1e-4, "4-petal folds symmetric: x=[{x_min},{x_max}] y=[{y_min},{y_max}]");
+    assert!((x_max - y_max).abs() < 1e-4, "4-petal folds equal in X and Y: {x_max} vs {y_max}");
+    assert!(x_max < 25.0 && (z_max - z_max_1).abs() < 1e-4, "all 4 petals bent up: x_max={x_max}, z_max={z_max} vs {z_max_1}");
+
+    let st = s.model.state();
+    let names: std::collections::BTreeSet<&str> = st.surface_sheets[0].sheet.panels.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names.len(), 5, "hub + 4 folded petals have distinct panel names: {names:?}");
+
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    assert_eq!(flat["bends"].as_array().unwrap().len(), 4, "four bends in flat pattern: {flat}");
+}
+
+/// Rectangularly patterning a sheet-metal Fold replays copies in pattern order against the sheet
+/// left by earlier folds, and a copy whose bend line lands off the sheet reports a clean geometric
+/// error rather than refusing the feature type (#25429).
+#[test]
+fn rectangular_pattern_sheet_fold_applies_copies_in_order() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+    run(&mut s, "sheet.fold", json!({"points": [[35, 0, 0], [35, 60, 0]], "angle": "90 deg", "fixed": [70, 30, 0], "name": "Fold1"}));
+    let pat = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fold1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": "20 mm"}));
+    assert!(pat["warning"].is_null(), "{pat}");
+
+    let st = s.model.state();
+    assert_eq!(st.surface_sheets[0].sheet.panels.len(), 3, "two sequential folds produce 3 panels");
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    assert_eq!(flat["bends"].as_array().unwrap().len(), 2, "two sequential bends unfold: {flat}");
+
+    // Mirroring across YZ on a blank in x=[0, 100] puts the copy at x=-35 (off the sheet):
+    // fails cleanly on geometry, not "cannot be patterned or mirrored yet".
+    let err = s.execute("solid.mirror", &json!({"features": ["Fold1"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(err.contains("flat face of the sheet"), "expected geometric refusal, got: {err}");
+}

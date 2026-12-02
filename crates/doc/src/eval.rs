@@ -1485,6 +1485,20 @@ pub struct ModelState {
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
     cut_extents: BTreeMap<u64, (Plane, (f64, f64))>,
+    /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
+    /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
+    /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
+    pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+}
+
+/// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
+/// frame, for Pattern and Mirror replay (#25429).
+#[derive(Clone, Debug)]
+pub(crate) struct FoldRun {
+    pub(crate) body: String,
+    pub(crate) a: Vec3,
+    pub(crate) b: Vec3,
+    pub(crate) markers: [Vec3; 3],
 }
 
 /// The model as it was before each feature ran (by feature id), for the features a pattern
@@ -1567,6 +1581,7 @@ impl ModelState {
             member_ends,
             legacy_picks,
             cut_extents,
+            fold_runs,
             dogbones,
             tab_slots,
         } = self;
@@ -1592,6 +1607,7 @@ impl ModelState {
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
             cut_extents: cut_extents.clone(),
+            fold_runs: fold_runs.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
         }
@@ -20865,6 +20881,16 @@ fn replay_planned(
             }
             continue;
         }
+        // A sheet-metal Fold repeats on the copy of its bend line against the sheet, keeping its
+        // angle, radius, bend position, flip, and the side that stays (mirrored under a mirror,
+        // unchanged under a translation or rotation), in pattern order (#25429).
+        if matches!(src.kind, FeatureKind::SheetFold { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            more::replay_sheet_fold(doc, vals, f, src, own, mats, st, sources)?;
+            continue;
+        }
         // A component pattern places assembly occurrences rather than solid geometry.
         if doc.validate_component_pattern(src.id)? {
             return Err(DocError::Invalid(format!(
@@ -21192,6 +21218,10 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
             Some(position.0),
         ),
         FeatureKind::Thread { face, target_bodies, .. } => (target_bodies.first().map(|n| &**n), Some(face.0)),
+        FeatureKind::SheetFold { body, a, b, .. } => {
+            let run = st.fold_runs.get(&src.id);
+            (run.map(|r| r.body.as_str()).or(body.as_deref()), Some(run.map_or((a.0 + b.0) * 0.5, |r| (r.a + r.b) * 0.5)))
+        }
         _ => return None,
     };
     if let Some(n) = named {
