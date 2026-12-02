@@ -5,7 +5,7 @@
 
 #[cfg(doc)]
 use super::BlendFailure;
-use crate::blend::fillet_exact::BlendSpine;
+use crate::blend::fillet_exact::class::BlendSpine;
 use crate::error::{ErrorKind, SM_ERR, SM_ERR_NULL_POINTER};
 
 /// Why a fillet removal (`crate::blend::fillet_removal`, its ring removal included) refuses

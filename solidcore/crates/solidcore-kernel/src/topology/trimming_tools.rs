@@ -464,38 +464,49 @@ pub struct TrimInput {
 
 /// Model-space trim data, with the original surface retained separately.
 #[derive(Debug)]
-pub(crate) struct TrimCurvesInput {
-    pub(crate) loop_counts: Vec<usize>,
-    pub(crate) curves: Vec<Curve>,
-    pub(crate) orientations: Vec<OrientType>,
-    pub(crate) loop_points: Vec<Point3>,
-    pub(crate) uv_domain: Extent2d,
-    pub(crate) surface_orientation: OrientType,
+pub struct TrimCurvesInput {
+    /// The number of curves in each loop.
+    pub loop_counts: Vec<usize>,
+    /// The trim curves, loop after loop.
+    pub curves: Vec<Curve>,
+    /// Each curve's orientation.
+    pub orientations: Vec<OrientType>,
+    /// A point of each loop.
+    pub loop_points: Vec<Point3>,
+    /// The surface's parameter domain.
+    pub uv_domain: Extent2d,
+    /// The surface's orientation.
+    pub surface_orientation: OrientType,
 }
 
 /// Original surface location after a consuming trim attempt, including errors.
 #[derive(Debug)]
-pub(crate) enum TrimSurfaceLocation {
+pub enum TrimSurfaceLocation {
+    /// The caller still owns the surface.
     Owned(Box<Surface>),
+    /// The surface is installed on this face.
     Installed(FaceId),
+    /// The trim tool destroyed the surface.
     Destroyed,
 }
 
 /// The native trim tool destroys inputs on early errors, but hands ownership to
 /// the face builder after continuity validation. No surface copy is made here.
 #[derive(Debug)]
-pub(crate) struct TrimSurfaceTransfer {
+pub struct TrimSurfaceTransfer {
     transfer: Option<crate::topology::brep::p6::FaceSurfaceTransfer>,
 }
 
 impl TrimSurfaceTransfer {
-    pub(crate) const fn new(surface: Surface) -> Self {
+    /// A transfer that owns `surface`.
+    pub const fn new(surface: Surface) -> Self {
         Self {
             transfer: Some(crate::topology::brep::p6::FaceSurfaceTransfer::new(surface)),
         }
     }
 
-    pub(crate) fn into_location(self) -> Result<TrimSurfaceLocation> {
+    /// Where the surface is now.
+    pub fn into_location(self) -> Result<TrimSurfaceLocation> {
         use crate::topology::brep::p6::FaceSurfaceLocation;
         match self.transfer {
             None => Ok(TrimSurfaceLocation::Destroyed),
@@ -542,7 +553,7 @@ impl TrimSurfaceBackend<'_> {
 /// Uses the native cliff flags: first loop outer, loops not pre-oriented, no seam split.
 /// Non-G1 inputs therefore fail the native early check and are destroyed.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-pub(crate) fn trim_surface_with_model_space_curves_transfer(
+pub fn trim_surface_with_model_space_curves_transfer(
     k: &mut Kernel,
     b: &mut Brep,
     region: Option<RegionId>,

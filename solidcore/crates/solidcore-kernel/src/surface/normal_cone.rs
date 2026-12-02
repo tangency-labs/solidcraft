@@ -260,12 +260,12 @@ fn crossing_over_ball(s1: &Surface, s2: &Surface, centre: Vec3, ball: f64) -> Op
 
 /// Where the intersection of two surfaces runs over a ball ([`crossing_line_in_ball`]).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CrossingLine {
+pub struct CrossingLine {
     /// A unit direction: the cross product of the two cones' axes.
-    pub(crate) line: Vec3,
+    pub line: Vec3,
     /// An upper bound, below one, of the sine of the angle between `line` and the tangent
     /// line of the intersection at every point of it in the ball, rounding included.
-    pub(crate) spread: f64,
+    pub spread: f64,
 }
 
 /// Not upstream: where `s1` and `s2` are proved to cross, never tangent, at every point of
@@ -287,7 +287,7 @@ pub(crate) struct CrossingLine {
 /// centre or apex height, or the crossing is not proved with a bound below one (the surfaces
 /// tangent or nearly so in the ball).
 #[must_use]
-pub(crate) fn crossing_line_in_ball(
+pub fn crossing_line_in_ball(
     s1: &Surface,
     s2: &Surface,
     centre: Vec3,
