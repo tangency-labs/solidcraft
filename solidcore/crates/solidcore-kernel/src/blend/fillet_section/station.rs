@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use super::interval::Ivl;
 use super::series::{inv_sqrt_scalar, GnScalar, InvSqrtSeries, Ser, Trunc, VSer, MAX_K, MAX_S, V3};
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
@@ -89,7 +90,7 @@ impl<T: GnScalar> Mat<T> {
 /// `crU[i]` of a knot vector by a signed index (NaN outside it: never, for the fork's
 /// indices, and a NaN shows in the result if it did).
 #[inline]
-pub(crate) fn knot(u: &[f64], i: isize) -> f64 {
+pub fn knot(u: &[f64], i: isize) -> f64 {
     usize::try_from(i)
         .ok()
         .and_then(|i| u.get(i))
@@ -2431,6 +2432,9 @@ pub struct StationOptions<'a> {
     pub top: usize,
     /// `pSides`.
     pub sides: Option<[i32; 4]>,
+    /// Where `sides` name the pieces, on a knot line (the seed when none): a foot's piece
+    /// named on a line its seed is off.
+    pub pin: Option<[f64; 4]>,
     /// `bBefore`.
     pub before: bool,
 }
@@ -2608,6 +2612,7 @@ fn solve_station_body(
     let law = opts.law;
     let equal_setback = opts.equal_setback;
     let sides = opts.sides.unwrap_or([0, 0, 0, 0]);
+    let pin = opts.pin.unwrap_or(seed);
     if tr.s() > MAX_S {
         return Err(SolidError::blend(
             OP,
@@ -2627,7 +2632,7 @@ fn solve_station_body(
                 k,
                 f0,
                 Point2::new(x[0], x[1]),
-                Point2::new(seed[0], seed[1]),
+                Point2::new(pin[0], pin[1]),
                 order,
                 [sides[0], sides[1]],
             )?,
@@ -2635,7 +2640,7 @@ fn solve_station_body(
                 k,
                 f1,
                 Point2::new(x[2], x[3]),
-                Point2::new(seed[2], seed[3]),
+                Point2::new(pin[2], pin[3]),
                 order,
                 [sides[2], sides[3]],
             )?,
@@ -2854,6 +2859,200 @@ pub fn feet_on_knots(
     Ok((sides, other))
 }
 
+/// The piece of a B-spline support a foot coordinate lies in, between two knot lines, and
+/// whether the support is only C0 across each of them: a line of multiplicity at least the
+/// degree, inside the domain, where the face may turn, so that a foot near it is
+/// two-valued, one on each piece.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootPiece {
+    /// The line the piece starts on.
+    pub lo: f64,
+    /// The line it ends on.
+    pub hi: f64,
+    /// Whether the face is only C0 across `lo`.
+    pub lo_kink: bool,
+    /// Whether the face is only C0 across `hi`.
+    pub hi_kink: bool,
+}
+
+/// Whether `face` may turn across a knot line of its net: only a stored B-spline surface.
+/// Every other kind is smooth by its type, though its net's knots may be full (a rational
+/// circle's quarter knots are G1 lines of multiplicity 2 on a degree-2 net), and a support
+/// that is a definition is solved on S, not its net, whose knot lines are the stations
+/// ([`surface_partials_pinned`] takes no pin there).
+#[must_use]
+pub fn may_kink(face: &Surface) -> bool {
+    matches!(face.kind(), SurfaceKind::BSpline(_))
+}
+
+/// Whether the net `n` turns across its knot line `kn` of direction `c` (0 a line of
+/// constant u) on the line's span holding `at`, the other parameter. A knot of
+/// multiplicity the degree puts the line on a control row i (the row before the knot's
+/// first place in the knot vector), and the face is G1 across it exactly where
+/// `det[R_{i-1}, R_i, R_{i+1}, R_i']` vanishes along the line, R the rows as homogeneous
+/// curves in the other parameter and ' along it (rational nets too): on each of the line's
+/// spans a polynomial of degree under `4 q`, which `4 q` points decide. The line turns on
+/// that span where the determinant, enclosed in interval arithmetic from the stored net,
+/// holds no 0 at one of them; a knot past the degree's multiplicity parts the face, and a
+/// row the net lacks is taken as turning. A knot under the degree's multiplicity does not
+/// turn.
+#[must_use]
+pub fn knot_line_turns(n: &Nurbs, c: usize, kn: f64, at: f64) -> bool {
+    let (kv, p, count, ov, q, ocount) = if c == 0 {
+        (&n.u, n.p, n.nu, &n.v, n.q, n.nv)
+    } else {
+        (&n.v, n.q, n.nv, &n.u, n.p, n.nu)
+    };
+    let m = kv.iter().filter(|&&x| x == kn).count();
+    if m < p {
+        return false;
+    }
+    if m > p {
+        return true;
+    }
+    let Some(i) = kv
+        .iter()
+        .position(|&x| x == kn)
+        .and_then(|f| f.checked_sub(1))
+    else {
+        return true;
+    };
+    if i == 0 || i + 1 >= count {
+        return true;
+    }
+    let cp = |row: usize, j: usize, d: usize| -> Ivl {
+        let at = if c == 0 {
+            row * n.nv + j
+        } else {
+            j * n.nv + row
+        };
+        Ivl::from(n.pw.get(4 * at + d).copied().unwrap_or(f64::NAN))
+    };
+    let samples = 4 * q.max(1);
+    {
+        let kk = span(ov, q, ocount, at);
+        let (a, b) = (knot(ov, kk as isize), knot(ov, kk as isize + 1));
+        if a >= b {
+            return false;
+        }
+        for l in 0..samples {
+            let t = a + (b - a) * (l as f64 + 0.5) / samples as f64;
+            let ders = ders_basis::<Ivl>(ov, kk, q, Ivl::from(t), 1);
+            let zero = Ivl::from(0.0);
+            let mut rows = [[zero; 4]; 4];
+            for (jj, (&nb, &nd)) in ders
+                .first()
+                .into_iter()
+                .flatten()
+                .zip(ders.get(1).into_iter().flatten())
+                .enumerate()
+            {
+                let j = kk + jj - q;
+                for d in 0..4 {
+                    for (slot, row) in [(0, i - 1), (1, i), (2, i + 1)] {
+                        if let Some(x) = rows.get_mut(slot).and_then(|r| r.get_mut(d)) {
+                            *x = *x + nb * cp(row, j, d);
+                        }
+                    }
+                    if let Some(x) = rows.get_mut(3).and_then(|r| r.get_mut(d)) {
+                        *x = *x + nd * cp(i, j, d);
+                    }
+                }
+            }
+            // det[R_{i-1}, R_i, R_{i+1}, R_i'] = det[R_i, R_i - R_{i-1}, R_{i+1} - R_i, R_i']
+            let [before, on, after, along] = rows;
+            let cols = [on, sub4(on, before), sub4(after, on), along];
+            let det = det4(&cols);
+            if !det.is_finite() || det.mig() > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `a - b`, by components.
+fn sub4(a: [Ivl; 4], b: [Ivl; 4]) -> [Ivl; 4] {
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a, b);
+    [a0 - b0, a1 - b1, a2 - b2, a3 - b3]
+}
+
+/// The determinant of the 4 x 4 matrix of columns `m`, by cofactors along the first.
+fn det4(m: &[[Ivl; 4]; 4]) -> Ivl {
+    let [[a0, a1, a2, a3], b, c, d] = *m;
+    // the 3 x 3 minor of columns b, c, d without row r
+    let minor = |r: usize| -> Ivl {
+        let keep = |v: [Ivl; 4]| -> [Ivl; 3] {
+            let [v0, v1, v2, v3] = v;
+            match r {
+                0 => [v1, v2, v3],
+                1 => [v0, v2, v3],
+                2 => [v0, v1, v3],
+                _ => [v0, v1, v2],
+            }
+        };
+        let ([b0, b1, b2], [c0, c1, c2], [d0, d1, d2]) = (keep(b), keep(c), keep(d));
+        b0 * (c1 * d2 - c2 * d1) - b1 * (c0 * d2 - c2 * d0) + b2 * (c0 * d1 - c1 * d0)
+    };
+    a0 * minor(0) - a1 * minor(1) + a2 * minor(2) - a3 * minor(3)
+}
+
+/// The pieces [`FootPiece`] the feet `x` lie in on their supports: none for a support that
+/// [`may_kink`] says cannot turn at its knots, nor for a foot on a knot line (within the
+/// margin a crossing station is placed by, [`feet_on_knots`]'s), which names no piece.
+///
+/// # Errors
+///
+/// Those of a face's NURB.
+pub fn foot_pieces(
+    k: &Kernel,
+    faces: [&Surface; 2],
+    x: [f64; 4],
+) -> Result<[Option<FootPiece>; 4]> {
+    let mut pieces = [None; 4];
+    for (f, face) in faces.into_iter().enumerate() {
+        if !may_kink(face) {
+            continue;
+        }
+        let Some(bs) = as_b_spline(k, face)? else {
+            continue;
+        };
+        let n = NurbsMemo::of(k, &bs)?;
+        for c in 0..2 {
+            let (kv, p, count) = if c == 0 {
+                (&n.u, n.p, n.nu)
+            } else {
+                (&n.v, n.q, n.nv)
+            };
+            let q = 2 * f + c;
+            let xq = x.get(q).copied().unwrap_or(f64::NAN);
+            let j = span(kv, p, count, xq);
+            let (lo, hi) = (knot(kv, j as isize), knot(kv, j as isize + 1));
+            let on = |kn: f64| (xq - kn).abs() <= 1.0e-9 * (1.0 + kn.abs());
+            if on(lo) || on(hi) {
+                continue;
+            }
+            // inside the domain (knots p and count bound it), of multiplicity at least p
+            let (first, last) = (knot(kv, p as isize), knot(kv, count as isize));
+            let kink = |kn: f64| {
+                kn > first
+                    && kn < last
+                    && kv.iter().filter(|&&kj| kj == kn).count() >= p
+                    && knot_line_turns(&n, c, kn, x.get(2 * f + 1 - c).copied().unwrap_or(f64::NAN))
+            };
+            if let Some(slot) = pieces.get_mut(q) {
+                *slot = Some(FootPiece {
+                    lo,
+                    hi,
+                    lo_kink: kink(lo),
+                    hi_kink: kink(hi),
+                });
+            }
+        }
+    }
+    Ok(pieces)
+}
+
 /// A unit vector check helper for tests and callers: `Vec3` of a `V3<f64>`.
 #[must_use]
 pub fn vec3(v: V3<f64>) -> Vec3 {
@@ -2879,6 +3078,95 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
         ))
+    }
+
+    /// [`knot_line_turns`]: a rational cylinder's quarter knot (multiplicity 2 on degree 2,
+    /// G1) does not turn, at any v; a roof whose two planes meet at the knot turns, down to a
+    /// ridge 1e-9 high (a turn of 4e-9, the order of a drafted wall fit's, #21547); a flat
+    /// roof does not; a knot under the degree's multiplicity never does.
+    #[test]
+    fn a_knot_line_turns_only_where_the_face_does() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let col = |x: f64, y: f64, wt: f64| {
+            vec![
+                CPoint::new(x * wt, y * wt, 0.0, wt),
+                CPoint::new(x * wt, y * wt, wt, wt),
+            ]
+        };
+        let cylinder = NlSurface::new(
+            vec![
+                col(1.0, 0.0, 1.0),
+                col(1.0, 1.0, w),
+                col(0.0, 1.0, 1.0),
+                col(-1.0, 1.0, w),
+                col(-1.0, 0.0, 1.0),
+            ],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let cylinder = Nurbs::of(&BSplineSurface::from_nurb(cylinder, false)).unwrap();
+        for v in [0.0, 0.3, 1.0] {
+            assert!(!knot_line_turns(&cylinder, 0, 0.5, v), "{v}");
+        }
+        let roof = |h: f64, degree: usize| {
+            let row =
+                |x: f64, z: f64| vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 1.0, z, NOW)];
+            let (rows, knots) = if degree == 1 {
+                (
+                    vec![row(0.0, 0.0), row(0.5, h), row(1.0, 0.0)],
+                    vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                )
+            } else {
+                (
+                    vec![
+                        row(0.0, 0.0),
+                        row(0.25, 0.5 * h),
+                        row(0.5, h),
+                        row(0.75, 0.5 * h),
+                        row(1.0, 0.0),
+                    ],
+                    vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+                )
+            };
+            let nl = NlSurface::new(rows, degree, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            Nurbs::of(&BSplineSurface::from_nurb(nl, false)).unwrap()
+        };
+        for degree in [1, 2] {
+            assert!(knot_line_turns(&roof(0.5, degree), 0, 0.5, 0.5), "{degree}");
+            assert!(
+                knot_line_turns(&roof(1.0e-9, degree), 0, 0.5, 0.5),
+                "{degree}"
+            );
+            assert!(
+                !knot_line_turns(&roof(0.0, degree), 0, 0.5, 0.5),
+                "{degree}"
+            );
+        }
+        // a simple knot of a degree-2 net is C1 there
+        let smooth = NlSurface::new(
+            [0.0, 0.3, 0.7, 1.0]
+                .iter()
+                .map(|&x| {
+                    vec![
+                        CPoint::new(x, 0.0, x * x, NOW),
+                        CPoint::new(x, 1.0, x * x, NOW),
+                    ]
+                })
+                .collect(),
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let smooth = Nurbs::of(&BSplineSurface::from_nurb(smooth, false)).unwrap();
+        assert!(!knot_line_turns(&smooth, 0, 0.5, 0.5));
     }
 
     #[test]

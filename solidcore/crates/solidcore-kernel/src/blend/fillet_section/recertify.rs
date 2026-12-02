@@ -598,7 +598,7 @@ pub fn recertify_with_thumbweight(
 /// Those of [`recertify`] other than a net not proved within its bound (a net that is not
 /// one of its definition's stations, the station solves, the certificate); `InvalidInput`
 /// for a bound that is not finite.
-pub(crate) fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
+pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
     let centre = frame_centre(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
     let Some((achieved, _)) = recertify_in_frame(k, &local, ceiling, frame_rounding(pb.net())?)?

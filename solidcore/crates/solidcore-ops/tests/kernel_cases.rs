@@ -5465,3 +5465,14 @@ fn tangent_cliff_chamfers_keep_the_walls_and_upper_rail() {
         }
     }
 }
+
+/// #24852's stored body preserves its original geometry, picks and tolerances.
+/// All three formerly refused walls must build; the 1.5 mm result is graded
+/// against the independently derived plate-minus-cavity volume in the entry.
+#[test]
+fn a_round_ended_plate_record_shells_with_an_edge_tube() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("shell/24852-shell-round-ended-plate-open-past-its-arc.json");
+    let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    run_case(&entry, &e).unwrap();
+}

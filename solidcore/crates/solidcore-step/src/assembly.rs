@@ -118,6 +118,11 @@ pub struct Solid {
     /// The record faces turned over because their outer loop runs clockwise about the side the
     /// reader gave them, in increasing order.
     pub turned: Vec<u32>,
+    /// A solid with voids whose outer shell was certified to face out and every void into its
+    /// cavity: its region lists the enclosing shell first, as the file declares it. A kernel
+    /// importing it may keep that order rather than prove it again; whether each void lies inside
+    /// the outer shell is still the modelling check's to say.
+    pub enclosing_shell_first: bool,
 }
 
 /// What a body's shells make ([`Assembly::finish`]).
@@ -1354,6 +1359,7 @@ impl<'t> Assembly<'t> {
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
         let mut flipped_shells = false;
+        let mut signs_certified = false;
         if reoriented {
             // Parity fixes relative sides only. Certify every shell's absolute side,
             // including cavities: the traversal's starting face may itself be reversed.
@@ -1368,6 +1374,7 @@ impl<'t> Assembly<'t> {
                     flipped_shells = true;
                 }
             }
+            signs_certified = true;
         } else if matches!(kind, Kind::Solid | Kind::Voids) {
             // The outer shell faces out (encloses positive volume) even where the file writes it
             // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
@@ -1379,9 +1386,11 @@ impl<'t> Assembly<'t> {
             // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
             // sign cannot be certified is left as read, and with it the body where the outer
             // shell's is not.
+            signs_certified = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                    signs_certified = false;
                     if cavity {
                         continue;
                     }
@@ -1441,7 +1450,8 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
-        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces })
+        let enclosing_shell_first = kind == Kind::Voids && signs_certified && brep.shells.len() > 1;
+        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
 
     /// Leaves out the voids of a solid with voids that enclose no volume: a shell after the first

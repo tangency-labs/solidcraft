@@ -38,10 +38,10 @@ use crate::intersect::api_intersectors::intersect_surfaces_within;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO_RAD;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::geom::MinMaxBox;
 use crate::surface::surface::Surface;
-use crate::sweep::api_surfaces::create_extrude;
 
 const OP: &str = "intersect::views::curves_from_views";
 
@@ -133,13 +133,13 @@ fn union(a: &MinMaxBox, b: &MinMaxBox) -> MinMaxBox {
 }
 
 /// `curve` extruded along the unit vector `unit` from `-reach` to `reach`: a copy moved back by
-/// `reach`, swept forward by twice it ([`create_extrude`]: linear in u, the curve's parameter
-/// in v).
+/// `reach`, swept forward by twice it ([`BSplineSurface::create_linear_sweep`]: linear in u, the
+/// curve's parameter in v).
 fn both_ways(curve: &NurbCurve, unit: Vec3, reach: f64) -> Result<Surface> {
     let mut start = curve.clone();
     start.translate(unit * -reach);
     let mut start = BSplineCurve::from_nurb(start, 3, false);
-    Ok(Surface::from(create_extrude(
+    Ok(Surface::from(BSplineSurface::create_linear_sweep(
         &mut start,
         unit * (2.0 * reach),
     )?))

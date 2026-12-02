@@ -2723,7 +2723,7 @@ fn check_edge_geometry(
 /// # Errors
 ///
 /// As [`check_edge_geometry`].
-pub(crate) fn validate_geometry(
+pub fn validate_geometry(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
