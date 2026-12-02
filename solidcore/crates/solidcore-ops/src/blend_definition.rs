@@ -5,10 +5,10 @@
 
 use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::convert::{
-    adopt_definitions, adopt_unchecked_definitions, face_definition,
+    adopt_definitions, adopt_unchecked_definitions, face_definition, offset_record_bound,
 };
 use solidcore::{Brep, SolidError};
-use solidcore_record::brep::blend::BlendDefinition;
+use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
 
 use crate::error::{status, Error, Result};
 
@@ -55,6 +55,33 @@ pub fn adopt(k: &Kernel, b: &mut Brep, faces: &[(usize, &BlendDefinition)]) -> R
         )?;
     }
     Ok(())
+}
+
+impl crate::session::Answer for f64 {}
+
+/// The bound a record stores for an offset face whose definition is `definition` and whose net
+/// (its NURBS form, the face's `nurbs`) is `net`: the distance the record's reader proves on these
+/// very numbers (`offset_record_bound`), so a record moved outside the kernel, its numbers moved
+/// by the mover's own rounding, reads as the kernel's writer would have written it. The proof is
+/// kept in the memos the session shares, where the reader finds it.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a net that is no spline; the kernel's refusals of the definition and
+/// of the proof, as the operation's (a cancel included).
+pub fn offset_bound(
+    definition: &OffsetDefinitionRecord,
+    net: &solidcore_record::brep::Surface,
+) -> Result<f64> {
+    let net = solidcore_convert::blend::net(net).ok_or(Error::Argument)?;
+    let solidcore::surface::procedural_blend::record::FaceDefinition::Offset(definition) =
+        solidcore_convert::blend::blend(&BlendDefinition::Offset(Box::new(definition.clone())))
+    else {
+        return Err(Error::Argument);
+    };
+    crate::session::run("offset_bound", |k| {
+        offset_record_bound(k, &definition, &net)
+    })
 }
 
 /// [`adopt`] for faces built with "Certify geometry" off: a procedural blend is given its

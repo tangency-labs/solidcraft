@@ -255,8 +255,15 @@ impl Rigid {
         }
         Some(match d {
             BlendDefinition::Procedural(r) => BlendDefinition::Procedural(Box::new(self.procedural(r)?)),
+            // An offset's base moves with its net; the distance along the base's normal and the
+            // map of parameters stay. Its bound is proved again for the moved numbers ([`moved`]).
+            BlendDefinition::Offset(o) => {
+                let mut o = o.clone();
+                o.base = self.nurbs_surface(&o.base)?;
+                BlendDefinition::Offset(o)
+            }
             // A definition the record does not move: the body is moved by the kernel instead.
-            BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_) => return None,
+            BlendDefinition::BlendOffset(_) => return None,
             BlendDefinition::ExactRound(r) => {
                 let mut r = r.clone();
                 r.supports = [self.support(&r.supports[0])?, self.support(&r.supports[1])?];
@@ -409,7 +416,45 @@ fn compose(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
 /// A blend by its definition moves as the kernel moves it ([`Rigid::blend`]); `None` when the
 /// rotation is only near orthonormal, for an edge whose curve is on a blend, and for a definition
 /// of a form not known to move.
+///
+/// An offset face's bound is the distance its record's reader proves for the numbers it reads
+/// ([`solidcore_ops::blend_definition::offset_bound`]), proved here for the moved numbers, as the
+/// kernel's writer proves it for the numbers it writes: a bound carried over the motion would
+/// hold, but the reader's proof on the moved numbers could come out above it and refuse the
+/// face. A proof that fails (a cancel) leaves the face its net alone, without its definition,
+/// rather than a bound its reader might refuse (logged).
 pub fn moved(brep: &Brep, motion: &Rigid) -> Option<Brep> {
+    let mut out = moved_record(brep, motion)?;
+    for (i, f) in out.faces.iter_mut().enumerate() {
+        let proved = match (&f.surface, &f.nurbs) {
+            (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
+                BlendDefinition::Offset(o) => solidcore_ops::blend_definition::offset_bound(o, net),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        match proved {
+            Ok(bound) => {
+                if let Surface::Blend { definition } = &mut f.surface
+                    && let BlendDefinition::Offset(o) = definition.as_mut()
+                {
+                    o.bound = bound;
+                }
+            }
+            Err(e) => {
+                log::warn!("face {i} of a moved record keeps its net alone: its offset's bound was not proved again ({e})");
+                if let Some(net) = f.nurbs.take() {
+                    f.surface = net;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// [`moved`] with each offset face's bound as it was, not proved for the moved numbers: whether
+/// and how the record moves, for what reads no bound.
+pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
     let mut out = brep.clone();
     for f in &mut out.faces {
         f.surface = motion.surface(&f.surface)?;
