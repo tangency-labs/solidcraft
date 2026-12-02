@@ -551,6 +551,11 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             let browser_label = tr!(app, "prefs.layout_page.browser_tree");
             let browser_help = tr!(app, "prefs.layout_page.browser_tree_note");
             browser_tree_check(ui, app, browser_label, browser_help);
+            // The History timeline bar can be closed from its own host menu too; keep a control
+            // here to bring it back (#25216).
+            let timeline_label = tr!(app, "prefs.layout_page.timeline");
+            let timeline_help = tr!(app, "prefs.layout_page.timeline_note");
+            timeline_check(ui, app, timeline_label, timeline_help);
             ui_kit::settings_form(ui, t.form_label_width + t.space_24 * 3.0, |ui| {
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.history_sketches"), tr!(app, "prefs.history_sketches_note"), |ui| {
                     let mut selected = usize::from(app.preferences.history_sketches == HistorySketches::UnderFeature);
@@ -856,8 +861,17 @@ pub(super) fn windows_smooth_window_drag_row(app: &mut SolveApp, ui: &mut egui::
 /// Keep the Browser tree panel reachable from Layout settings. The panel closes from its own host
 /// menu, and the window has no other way back (#16058).
 fn browser_tree_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str) {
+    panel_visibility_check(ui, app, label, help, crate::browser::panel_open(app), "prefs:browser_tree", "view.browser");
+}
+
+/// Keep the History timeline bar reachable from Layout settings. The panel closes from its own
+/// host menu too (#25216).
+fn timeline_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str) {
+    panel_visibility_check(ui, app, label, help, crate::timeline::panel_open(app), "prefs:timeline", "view.timeline");
+}
+
+fn panel_visibility_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str, mut visible: bool, target: &str, cmd: &str) {
     let t = Tokens::get();
-    let mut visible = crate::browser::panel_open(app);
     let width = (ui_kit::ContentWidth::label(ui, label) + t.space_14 + t.space_6 * 2.0 + t.space_16).min(ui.max_rect().width());
     ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui_kit::settings_form(ui, 0.0, |ui| {
@@ -866,10 +880,10 @@ fn browser_tree_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: 
                 let check_width = (ui.available_width() - t.space_16 - t.space_6).max(0.0);
                 let response =
                     ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, &mut visible).backing_on_hover_text(help));
-                crate::scenario::publish_target("prefs:browser_tree", response.rect);
+                crate::scenario::publish_target(target, response.rect);
                 ui_kit::help_icon(ui, help);
                 if response.changed() {
-                    let _ = app.run("view.browser", json!({"visible": visible}));
+                    let _ = app.run(cmd, json!({"visible": visible}));
                 }
             })
         });

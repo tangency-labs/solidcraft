@@ -305,7 +305,7 @@ impl Menu {
                         // Headings as the rows write them, centred over their group's icons.
                         for (at, w, heading) in &layout.headings {
                             let clip = ui.clip_rect().intersect(Rect::from_min_size(origin + at.to_vec2(), vec2(*w, GRID_HEADING)));
-                            let galley = Menu::heading_galley(ui.painter(), heading);
+                            let galley = ui.painter().layout_job(Menu::heading_job(heading));
                             let centre = origin + at.to_vec2() + vec2(w / 2.0, GRID_HEADING / 2.0);
                             ui.painter().with_clip_rect(clip).galley(centre - galley.size() / 2.0, galley, t.form_dim);
                         }

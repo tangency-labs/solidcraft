@@ -483,21 +483,6 @@ impl Menu {
         pos2(x, y)
     }
 
-    /// A group heading's text as every presentation of a menu writes it: translated, in
-    /// capitals, tracked.
-    pub(super) fn heading_galley(painter: &egui::Painter, label: &str) -> Arc<egui::Galley> {
-        let t = Tokens::get();
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            solidcraft_ui_text::tr_label(label).to_uppercase(),
-            crate::type_face::semibold(t.font_small),
-            t.form_dim,
-        );
-        for section in &mut job.sections {
-            section.format.extra_letter_spacing = t.font_small * t.font_section_tracking;
-        }
-        painter.layout_job(job)
-    }
-
     pub fn frame() -> egui::Frame {
         super::Container::menu_frame()
     }
@@ -528,8 +513,28 @@ impl Menu {
     pub fn heading(ui: &mut Ui, label: &str) {
         let t = Tokens::get();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_24), Sense::hover());
-        let galley = Self::heading_galley(ui.painter(), label);
+        let galley = ui.painter().layout_job(Self::heading_job(label));
         ui.painter().galley(pos2(r.left() + t.space_8, r.center().y - galley.size().y / 2.0), galley, t.form_dim);
+    }
+
+    /// The width a [`Menu::heading`] of `label` takes, with its inset on both sides. A list under
+    /// such headings is made at least this wide, so that no heading runs past the list's edge.
+    pub fn heading_width(ui: &Ui, label: &str) -> f32 {
+        ui.painter().layout_job(Self::heading_job(label)).size().x + 2.0 * Tokens::get().space_8
+    }
+
+    /// A [`Menu::heading`]'s text: translated, in capitals, tracked as a section's.
+    pub(super) fn heading_job(label: &str) -> egui::text::LayoutJob {
+        let t = Tokens::get();
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            solidcraft_ui_text::tr_label(label).to_uppercase(),
+            crate::type_face::semibold(t.font_small),
+            t.form_dim,
+        );
+        for section in &mut job.sections {
+            section.format.extra_letter_spacing = t.font_small * t.font_section_tracking;
+        }
+        job
     }
 
     /// Bounded keyboard navigation skips disabled entries and structural rows.
