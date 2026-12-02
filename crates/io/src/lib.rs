@@ -3252,6 +3252,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![solidcraft_doc::Position(Vec3::new(0.0, 0.0, 5.0))],
                 radius: "4".into(),
                 body: None,
@@ -3561,6 +3562,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![solidcraft_doc::Position(Vec3::new(0.1, -0.3, 5.0 + 1.0 / 3.0))],
                 radius: "4".into(),
                 body: None,

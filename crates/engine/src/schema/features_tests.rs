@@ -182,6 +182,7 @@ fn schemas_and_the_key_check_agree() {
             "corner",
             "edge_radii",
             "edges",
+            "faces",
             "fit",
             "knots",
             "mid",

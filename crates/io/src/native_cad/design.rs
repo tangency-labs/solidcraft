@@ -698,6 +698,7 @@ impl Builder {
                     return Err(format!("{name}: a variable radius fillet is not rebuilt yet"));
                 }
                 FeatureKind::Fillet {
+                    faces: Vec::new(),
                     edge_radii: Vec::new(),
                     edges,
                     radius: mm(f(r, "radius").ok_or_else(|| format!("{name}: no radius"))?),

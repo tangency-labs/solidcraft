@@ -4322,3 +4322,54 @@ fn each_action_computes_only_the_features_it_changes() {
     let hole = json!({"position": [60, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H6"});
     assert_eq!(step(&mut reopened, "solid.hole", hole), 1, "a feature added after opening is the only one computed");
 }
+
+/// A face selection follows its boundary when a later hole moves before the round (#25469).
+#[test]
+fn face_fillet_re_resolves_hole_edges_after_timeline_move() {
+    fn design(face: bool, reorder: bool) -> (usize, f64, String) {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "body_name": "Block"}));
+        let fillet = if face {
+            json!({"faces": [[5, 5, 20]], "body": "Block", "radius": 1, "name": "Round"})
+        } else {
+            json!({"edges": [[20, 0, 20], [40, 15, 20], [20, 30, 20], [0, 15, 20]],
+                   "body": "Block", "radius": 1, "name": "Round"})
+        };
+        if reorder {
+            run(&mut s, "solid.fillet", fillet.clone());
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 20]}, "name": "Hole Outline"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Hole Outline", "distance": -20, "operation": "cut", "name": "Bore"}));
+        if reorder {
+            let last = s.doc.features.len() - 1;
+            run(&mut s, "timeline.reorder", json!({"feature": "Round", "position": last}));
+        } else {
+            run(&mut s, "solid.fillet", fillet);
+        }
+        let feature = s.doc.find_feature("Round").unwrap();
+        assert!(s.model.result(feature.id).unwrap().error.is_none());
+        if face {
+            assert!(!feature.face_names.is_empty(), "the face intent has a persistent name");
+        }
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        (body.record().faces.len(), body.volume_at(1e-3).unwrap(), s.doc.to_json())
+    }
+    let moved = design(true, true);
+    let direct = design(true, false);
+    let explicit = design(false, true);
+    // The bore rim gains its own toroidal blend; the same feature made after the hole
+    // must have identical topology and volume. Explicit outer edges leave that rim sharp.
+    assert_eq!(moved.0, direct.0);
+    assert!((moved.1 - direct.1).abs() < 1e-6);
+    assert!(moved.0 > explicit.0);
+    assert!(moved.1 < explicit.1);
+    let reopened = solidcraft_doc::Document::from_json(&moved.2).unwrap();
+    assert!(!reopened.find_feature("Round").unwrap().kind.face_points().is_empty());
+    assert!(solidcraft_doc::Document::from_json(&explicit.2).unwrap().find_feature("Round").unwrap().kind.face_points().is_empty());
+}
