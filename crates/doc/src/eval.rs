@@ -13753,7 +13753,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
     let column_box = more::exact_box(&column);
     let (o, n, x) = (plane.origin, plane.normal(), plane.x);
     // Into the hole's frame: x and y across the axis, z the height above the face.
-    let frame = kernel::entry_rise::hole_frame(o, n, x);
+    let frame = solidcraft_feature_holes::entry_rise_body::hole_frame(o, n, x);
     let mut lowest = f64::INFINITY;
     let mut cap_top = f64::INFINITY;
     let mut near = Vec::new();
@@ -13766,7 +13766,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
             continue;
         }
         if let Some(bb) = bb
-            && kernel::entry_rise::box_all_corners_below(bb.min, bb.max, o, n, 2.0 * slack)
+            && solidcraft_feature_holes::entry_rise_body::box_all_corners_below(bb.min, bb.max, o, n, 2.0 * slack)
         {
             continue;
         }
@@ -13798,7 +13798,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
             let mut pieces = Vec::new();
             let touches_entry = piece.classify_point(o)? != kernel::PointClass::Outside && {
                 let probe = (b.body.size() * 1e-5).max(10.0 * slack);
-                b.body.classify_point(kernel::entry_rise::offset_point(o, n, -probe))? == kernel::PointClass::Inside
+                b.body.classify_point(solidcraft_feature_holes::entry_rise_body::offset_point(o, n, -probe))? == kernel::PointClass::Inside
             };
             if touches_entry {
                 let mut entry_lumps = Vec::new();
@@ -13816,7 +13816,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
                     entry_lumps.push(piece);
                 }
                 for lump in entry_lumps {
-                    let reentry = kernel::entry_rise::entry_lump_reentry(&lump, o, n, reach, top, slack);
+                    let reentry = solidcraft_feature_holes::entry_rise_body::entry_lump_reentry(&lump, o, n, reach, top, slack);
                     if reentry.is_none() {
                         continue;
                     }
@@ -14137,7 +14137,7 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
     let n = plane.normal();
     let mut best = 0.0_f64;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        best = best.max(kernel::entry_rise::body_entry_rise(&b.body, *position, n, reach, b.display_tol()));
+        best = best.max(solidcraft_feature_holes::entry_rise_body::body_entry_rise(&b.body, *position, n, reach, b.display_tol()));
     }
     best
 }
@@ -14327,7 +14327,7 @@ fn leave_out_above(
                 // The face lies `(position - base) · axis` along the cylinder from its base, and what
                 // was left out lies in the run-on's column, at or above it.
                 if let Some(more::PrimitivePrism::Cylinder { base, axis, height, .. }) = &mut prism {
-                    *height = kernel::entry_rise::prism_min_height(*height, position, *base, *axis, *low);
+                    *height = solidcraft_feature_holes::entry_rise_body::prism_min_height(*height, position, *base, *axis, *low);
                 }
             } else if *low > rise {
                 // Masking failed on material strictly above `rise` (e.g. within `RUN_ON_CLEAR`):
@@ -14340,7 +14340,7 @@ fn leave_out_above(
                 {
                     tool = Traced::step(capped, &[&tool]);
                     if let Some(more::PrimitivePrism::Cylinder { base, axis, height, .. }) = &mut prism {
-                        *height = kernel::entry_rise::prism_min_height(*height, position, *base, *axis, cap);
+                        *height = solidcraft_feature_holes::entry_rise_body::prism_min_height(*height, position, *base, *axis, cap);
                     }
                 }
             }
@@ -22879,18 +22879,18 @@ fn chamfer_with(
 }
 
 #[cfg(test)]
-type FingerJointInterval = solidcraft_kernel::services::finger_joint::Interval;
+type FingerJointInterval = solidcraft_feature_fabrication::ops::finger_joint::Interval;
 
 /// Generate logical intervals without constructing geometry or applying allowances.
 #[cfg(test)]
 fn finger_joint_pattern(span: (f64, f64), count: usize) -> Result<Vec<FingerJointInterval>> {
-    solidcraft_kernel::services::finger_joint::pattern([span.0, span.1], count).map_err(|error| DocError::Invalid(error.to_string()))
+    solidcraft_feature_fabrication::ops::finger_joint::pattern([span.0, span.1], count).map_err(|error| DocError::Invalid(error.to_string()))
 }
 
 /// Apply edge offsets and validate clearance without changing the interval sequence.
 #[cfg(test)]
 fn finger_joint_allowances(pattern: &mut [FingerJointInterval], span: (f64, f64), edge_offset: f64, clearance: f64) -> Result<()> {
-    solidcraft_kernel::services::finger_joint::allowances(pattern, [span.0, span.1], edge_offset, clearance)
+    solidcraft_feature_fabrication::ops::finger_joint::allowances(pattern, [span.0, span.1], edge_offset, clearance)
         .map_err(|error| DocError::Invalid(error.to_string()))
 }
 
@@ -22938,7 +22938,7 @@ fn eval_finger_joint_pair(
     if !clearance.is_finite() || clearance < 0.0 {
         return Err(DocError::Invalid("clearance must be a non-negative length".into()));
     }
-    let Some((first_tool, second_tool)) = kernel::finger_joint::pair_tools(
+    let Some((first_tool, second_tool)) = solidcraft_feature_fabrication::finger_joint_body::pair_tools(
         &first.body,
         &second.body,
         first_world,
@@ -22962,7 +22962,7 @@ fn eval_finger_joint_pair(
     }
     let first_result = st.body(first_name).ok_or_else(|| DocError::Unknown(format!("body `{first_name}`")))?;
     let second_result = st.body(second_name).ok_or_else(|| DocError::Unknown(format!("body `{second_name}`")))?;
-    if kernel::finger_joint::pair_intersects(&first_result.body, &second_result.body, first_world, second_world, feature_world)? {
+    if solidcraft_feature_fabrication::finger_joint_body::pair_intersects(&first_result.body, &second_result.body, first_world, second_world, feature_world)? {
         return Err(DocError::Invalid("the finger joint leaves an intersection between its bodies".into()));
     }
     Ok(())
@@ -23049,11 +23049,11 @@ fn eval_finger_joint(
 
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
-fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<(Body, kernel::mesh::ReconstructionKind)> {
+fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<(Body, solidcraft_feature_mesh_fit::route::ReconstructionKind)> {
     use solidcore_record::brep::envelope;
     use solidcore_record::native::{self, Runtime, Saved};
 
-    let result = kernel::mesh::reconstruct_mesh(positions, triangles, tolerance).map_err(|error| DocError::Invalid(error.to_string()))?;
+    let result = solidcraft_feature_mesh_fit::route::reconstruct_mesh(positions, triangles, tolerance).map_err(|error| DocError::Invalid(error.to_string()))?;
     let metadata = envelope::Metadata {
         version: envelope::VERSION,
         color: None,

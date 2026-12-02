@@ -178,7 +178,7 @@ mod tests {
     }
 
     fn volume(b: &Body) -> f64 {
-        solidcraft_kernel::measure::measure_mass(b).unwrap().volume
+        solidcraft_kernel::measure_mass(b).unwrap().volume
     }
 
     fn one_lump_checked(b: &Body) {

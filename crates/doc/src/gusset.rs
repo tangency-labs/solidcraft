@@ -6,7 +6,8 @@ use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef
 use serde::{Deserialize, Serialize};
 use solidcore_record::Plane;
 use solidcraft_feature_frames::frame_data::{self as geometry, SupportData};
-use solidcraft_kernel::{GussetFailure, KernelError};
+use solidcraft_feature_frames::frames_api::GussetFailure;
+use solidcraft_kernel::KernelError;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +76,7 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
     for index in indices {
         let face_plane = body.body.planar_face(index).ok_or_else(|| invalid("gusset support face must be planar"))?;
         let face_plane =
-            solidcraft_kernel::gusset_support_plane(source.as_ref(), &face_plane, body.body.size(), tolerance).map_err(geometry_error)?;
+            solidcraft_feature_frames::frames_route::gusset_support_plane(source.as_ref(), &face_plane, body.body.size(), tolerance).map_err(geometry_error)?;
         source = Some(face_plane);
         let face = record.faces.get(index).ok_or_else(|| invalid("gusset support face disappeared"))?;
         if face.loops.len() > MAX_LOOPS {
@@ -104,7 +105,7 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
         faces.push(loops);
     }
     let source = source.ok_or_else(|| invalid("gusset support has no material"))?;
-    solidcraft_kernel::gusset_support(&geometry::SupportFrames { plane, source, to_source, to_author, tolerance }, &faces).map_err(geometry_error)
+    solidcraft_feature_frames::frames_route::gusset_support(&geometry::SupportFrames { plane, source, to_source, to_author, tolerance }, &faces).map_err(geometry_error)
 }
 
 /// Bound geometry inputs; signed offsets share the size limit but need no positive minimum.
@@ -139,7 +140,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         Placement::Positive => geometry::Placement::Positive,
         Placement::Negative => geometry::Placement::Negative,
     };
-    let prepared = solidcraft_kernel::gusset_prepare([&a, &b], dimensions, placement).map_err(geometry_error)?;
+    let prepared = solidcraft_feature_frames::frames_route::gusset_prepare([&a, &b], dimensions, placement).map_err(geometry_error)?;
     let mut bodies = solidcraft_kernel::extrude(&prepared.plane, &[prepared.profile], prepared.start, prepared.end)?;
     let body = bodies.pop().filter(|_| bodies.is_empty()).ok_or_else(|| invalid("gusset must be one solid"))?;
     let name = gusset_name(st, f);
