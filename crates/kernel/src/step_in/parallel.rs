@@ -89,7 +89,18 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                 let closed = body.is_closed_mesh();
                 (Arc::new(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 }), Some(Vec::new()))
             } else {
-                let (part, read) = smlib_part(ex, *item, *units).or_else(|refused| surface_part(ex, *item, *units, refused))?;
+                let read = || {
+                    smlib_part(ex, *item, *units).or_else(|refused| {
+                        if solidcore_ops::cancel::is_cancelled() {
+                            return Err(refused);
+                        }
+                        surface_part(ex, *item, *units, refused)
+                    })
+                };
+                let (part, read) = match solidcraft_smlib::stop::token() {
+                    Some(token) => solidcore_ops::cancel::within(&token, read),
+                    None => read(),
+                }?;
                 (Arc::new(part), Some(read))
             }
         }
