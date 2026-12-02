@@ -4751,7 +4751,9 @@ pub fn keep_in_place_params(
     }
 
     let mut check = Joint { flip, offset_xy, offset, angle, values, ..j.clone() };
-    clamp(&check, &mut check.values);
+    let mut clamped = check.values.clone();
+    clamp(&check, &mut clamped);
+    check.values = clamped;
     let fa = check.offset_frame_a(fa0);
     let got_tb = through(&check, &(fa, fb), &check.values, true, &ta).ok_or_else(|| format!("{}: its frames are singular", j.name))?;
     let (dt, da) = mismatch(&got_tb, &tb);
