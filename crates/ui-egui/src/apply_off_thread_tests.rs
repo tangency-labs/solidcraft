@@ -615,7 +615,7 @@ fn a_section_stack_is_computed_beside_the_window() {
 /// An imported 10 × 20 × 30 box mesh, selected, with the Convert Mesh dialog open on it.
 fn imported_mesh_for_conversion() -> Harness {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
-    let body = solidcraft_engine::kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap();
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
     let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
     let mut doc = Document::default();
     doc.add_feature(
