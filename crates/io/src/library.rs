@@ -960,8 +960,10 @@ fn built_in() -> Library {
         Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())) },
     }));
     // After the tables, so every id above keeps its place.
-    let curated: Vec<Listed> =
-        curated::CURATED.iter().map(|(file, json)| curated_entry(file, json, &entries, from(&format!("crates/io/inputs/assets/materials/curated/{file}")))).collect();
+    let curated: Vec<Listed> = curated::CURATED
+        .iter()
+        .map(|(file, json)| curated_entry(file, json, &entries, from(&format!("crates/io/inputs/assets/materials/curated/{file}"))))
+        .collect();
     entries.extend(curated);
     refuse_duplicate_entries(&mut entries);
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
