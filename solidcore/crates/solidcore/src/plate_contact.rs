@@ -639,6 +639,28 @@ pub fn footprint_across(
         |a: crate::math::Point2, b: crate::math::Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
     let start = |r: &[Seg2]| r.first().map(|s| s.point_at(0.0));
     let end = |r: &[Seg2]| r.last().map(|s| s.point_at(1.0));
+    // P touching a curved face of T along a line (P through a fillet's tangent seam, #25109)
+    // gives that line twice: from the flat face it bounds and from the curved face it touches.
+    // The copy adds no area and would leave its loop open; one copy is kept.
+    let same_run = |a: &[Seg2], b: &[Seg2]| {
+        let (Some(sa), Some(ea), Some(sb), Some(eb)) = (start(a), end(a), start(b), end(b)) else {
+            return false;
+        };
+        ((near(sa, sb) && near(ea, eb)) || (near(sa, eb) && near(ea, sb)))
+            && a
+                .iter()
+                .all(|s| b.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
+            && b
+                .iter()
+                .all(|s| a.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
+    };
+    let mut kept: Vec<Vec<Seg2>> = Vec::new();
+    for r in runs {
+        if !kept.iter().any(|k| same_run(k, &r)) {
+            kept.push(r);
+        }
+    }
+    let mut runs = kept;
     // join the curves end to end into closed loops
     let mut loops: Vec<Loop2> = Vec::new();
     while let Some(first) = runs.pop() {

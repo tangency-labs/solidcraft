@@ -364,7 +364,6 @@ fn a_tab_plate_as_tall_as_its_slot_plate_gets_its_tab() {
 /// #25109: a tool caddy whose divider (with a rounded-over hand-hole) is tabbed into ends that
 /// already carry tip-chamfered tabs. The issue's script, step for step.
 #[test]
-#[ignore = "#25109: invalid input: tab and slot: a section that does not close"]
 fn a_divider_with_a_rounded_hole_tabs_into_chamfer_tabbed_ends() {
     let mut s = Session::default();
     for (name, corner, size) in [
