@@ -80,6 +80,9 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
 }
 
 fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
+    if let Some(made) = held_make_each(OpKind::Extrude, |k| k.extrude(plane, regions, start, end, sides)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
         &crate::backend::Occt,
@@ -107,6 +110,9 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
 /// The material of `regions` on `plane` (overlapping ones merged) extruded from `start` to `end`
 /// along its normal, as one body.
 pub fn extrude_planar_regions(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<Body> {
+    if let Some(made) = held_make(OpKind::Extrude, |k| k.extrude_material(plane, regions, start, end)) {
+        return made;
+    }
     match which(OpKind::Extrude) {
         Which::Solidcore => Solidcore.extrude_material(plane, regions, start, end),
     }
@@ -132,6 +138,9 @@ pub fn extrude_tapered_between(
     corner: DraftCorner,
 ) -> Result<Body> {
     let taper = Taper { from, to, foot, dir_sign, angle: taper, corner };
+    if let Some(made) = held_make(OpKind::Extrude, |k| k.extrude_tapered(plane, region, &taper)) {
+        return made;
+    }
     match which(OpKind::Extrude) {
         Which::Solidcore => Solidcore.extrude_tapered(plane, region, &taper),
     }
@@ -167,6 +176,9 @@ pub fn revolve_whole_sides(
 }
 
 fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: f64, whole: bool, sides: RevolveSides<'_>) -> Result<Vec<Body>> {
+    if let Some(made) = held_make_each(OpKind::Revolve, |k| k.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
         &crate::backend::Occt,
@@ -227,13 +239,30 @@ fn held_make(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    let made = super::held_kernel::run(op.name(), ask)?;
+    super::held_kernel::run(op.name(), ask).map(made_from_nothing)
+}
+
+/// A body the registered kernel made from no operands, held, with its history renumbered and
+/// checked over none.
+fn made_from_nothing(made: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>) -> Result<Body> {
     let result = Body::held(made);
-    Some(match result.kernel_history(Some(&[])) {
+    match result.kernel_history(Some(&[])) {
         Some(Ok(history)) => result.with_history(history, &[]),
         Some(Err(e)) => Err(e),
         None => Ok(result),
-    })
+    }
+}
+
+/// [`held_make`] for an operation that makes several bodies (an extrusion of regions that stay
+/// apart): each held by the registered kernel, with its history renumbered and checked over no
+/// operands.
+fn held_make_each(
+    op: OpKind,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+    ) -> Option<std::result::Result<Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Vec<Body>>> {
+    super::held_kernel::run(op.name(), ask).map(|made| made.into_iter().map(made_from_nothing).collect())
 }
 
 /// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and

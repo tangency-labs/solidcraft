@@ -102,13 +102,13 @@ impl LoopbackKernel {
     /// the loopback already holds (with `SOLIDCRAFT_KERNEL=loopback` every body solidcore makes
     /// is) is its own form again.
     fn held(made: crate::Result<Body>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Some(match made {
-            Ok(body) => {
-                let body = own(&body).cloned().unwrap_or(body);
-                Ok(Arc::new(Loopback { body }) as Arc<dyn HeldBody>)
-            }
-            Err(e) => Err(BackendError::from(e)),
-        })
+        Some(made.map(Self::hold_made).map_err(BackendError::from))
+    }
+
+    /// One body solidcore made on the loopback's own forms, held by the loopback.
+    fn hold_made(body: Body) -> Arc<dyn HeldBody> {
+        let body = own(&body).cloned().unwrap_or(body);
+        Arc::new(Loopback { body })
     }
 }
 
@@ -183,6 +183,62 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         Self::held(crate::backend::Solidcore.sweep(plane, region, path, options))
+    }
+
+    fn extrude(
+        &self,
+        plane: &solidcore_record::Plane,
+        regions: &[solidcore_record::Region2],
+        start: f64,
+        end: f64,
+        sides: solidcraft_kernel_api::ExtrudeSides<'_>,
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Some(
+            crate::backend::Solidcore
+                .extrude(plane, regions, start, end, sides)
+                .map(|bodies| bodies.into_iter().map(Self::hold_made).collect())
+                .map_err(BackendError::from),
+        )
+    }
+
+    fn extrude_material(
+        &self,
+        plane: &solidcore_record::Plane,
+        regions: &[solidcore_record::Region2],
+        start: f64,
+        end: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.extrude_material(plane, regions, start, end))
+    }
+
+    fn extrude_tapered(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        taper: &solidcraft_kernel_api::Taper,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.extrude_tapered(plane, region, taper))
+    }
+
+    fn revolve(
+        &self,
+        plane: &solidcore_record::Plane,
+        regions: &[solidcore_record::Region2],
+        axis: solidcraft_kernel_api::Axis2,
+        angle: f64,
+        whole: bool,
+        sides: solidcraft_kernel_api::RevolveSides<'_>,
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Some(
+            crate::backend::Solidcore
+                .revolve(plane, regions, axis, angle, whole, sides)
+                .map(|bodies| bodies.into_iter().map(Self::hold_made).collect())
+                .map_err(BackendError::from),
+        )
     }
 
     fn loft(
@@ -694,6 +750,71 @@ mod tests {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+    }
+
+    /// With the loopback registered, an extrusion of two regions apart (two bodies), the merged
+    /// material of two overlapping ones and a tapered extrusion are made by it and held by it,
+    /// with the faces and the history solidcore gives the same operation.
+    #[test]
+    fn a_registered_kernel_extrudes() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_geom::prelude::*;
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let square = |x: f64, y: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + 4.0, y), Vec2::new(x + 4.0, y + 4.0), Vec2::new(x, y + 4.0)]),
+            holes: Vec::new(),
+        };
+        let apart = [square(0.0, 0.0), square(10.0, 0.0)];
+        let overlapping = [square(0.0, 0.0), square(2.0, 2.0)];
+        let make = || {
+            (
+                crate::extrude(&plane, &apart, 0.0, 5.0).unwrap(),
+                crate::extrude_planar_regions(&plane, &overlapping, 0.0, 5.0).unwrap(),
+                crate::extrude_tapered(&plane, &apart[0], 5.0, 1.0, 0.1, solidcraft_kernel_api::DraftCorner::default()).unwrap(),
+            )
+        };
+        let (want_apart, want_material, want_tapered) = make();
+        let (got_apart, got_material, got_tapered) = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        assert_eq!((got_apart.len(), want_apart.len()), (2, 2), "one body per region apart");
+        let pairs = got_apart.iter().zip(&want_apart).map(|(g, w)| ("extrude", g, w));
+        for (what, got, want) in pairs.chain([("extrude_material", &got_material, &want_material), ("extrude_tapered", &got_tapered, &want_tapered)])
+        {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.exact_bounds().unwrap(), want.exact_bounds().unwrap(), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+    }
+
+    /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and
+    /// with arcs joined) is made by it and held by it, with the faces and the history solidcore
+    /// gives the same operation.
+    #[test]
+    fn a_registered_kernel_revolves() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let plane = Plane::XZ;
+        let profile = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(2.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 3.0), Vec2::new(2.0, 3.0)]),
+            holes: Vec::new(),
+        };
+        let (o, d) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0));
+        let make = || {
+            vec![
+                ("quarter", crate::revolve(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::FRAC_PI_2).unwrap()),
+                ("whole", crate::revolve_whole(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::TAU).unwrap()),
+                ("joining arcs", crate::revolve_joining_arcs(&plane, std::slice::from_ref(&profile), o, d, 1.0).unwrap()),
+            ]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+                assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+                assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+            }
         }
     }
 

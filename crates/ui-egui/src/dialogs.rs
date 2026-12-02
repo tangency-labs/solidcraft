@@ -414,13 +414,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The last automatic size; a different value is a manual override. Keep automatic
                 /// features automatic when applying, even though their resolved size is visible.
                 suggested: Option<String>,
-                /// The last size filled in for a cylinder past the coarse table (`M150x4`). It is
-                /// kept out of `suggested`, which tells command construction to leave the size out;
-                /// like `suggested`, a different designation is a manual override.
-                filled: Option<String>,
                 /// The picks used for the suggestion, so an unchanged dialog does no geometry work.
                 of: Vec<Sel>,
                 options: crate::dialogs_thread::Options,
+                /// The side of the face picked (a shaft's or a hole's): the Class row offers its
+                /// classes, and a hole lists the sizes a hole takes.
+                side: crate::dialogs_thread::Side,
             },
             /// A rib (one wall along open curves) or a web (a wall per curve).
             Rib {
@@ -690,7 +689,11 @@ pub struct HoleOpts {
     pub tip_angle: String,
     /// Tap type: tapped (a cosmetic thread) instead of simple.
     pub tapped: bool,
+    /// The tapped thread's designation, as the thread service reads it (the command's `thread`).
     pub thread: String,
+    /// The tapped thread's series in the Series row: the designation's, and the one chosen last
+    /// while a designation is being typed.
+    pub thread_series: solidcraft_engine::doc::thread_forms::ThreadItem,
     /// Tap type: a clearance hole for a bolt (the command's `clearance` and `fit`, ISO 273).
     pub clearance: bool,
     /// The bolt size a clearance hole is for, as `clearance` takes it (`M4`).
@@ -708,6 +711,10 @@ pub struct HoleOpts {
     pub head_filled: Option<(usize, String)>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<crate::dialogs_thread::HoleThreadDraft>,
+    /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
+    /// which make its designation; none for another series. Boxed, so that the Hole dialog's
+    /// [`Kind`] variant stays near its other variants' size.
+    pub custom_rows: Option<Box<crate::dialogs_thread::CustomRows>>,
     /// The Single hole's reference edge distances (`hole_refs`, #37).
     pub refs: Box<crate::hole_refs::Refs>,
     /// Use the full useful cylindrical wall, independently of the drill extents.
@@ -719,9 +726,12 @@ pub struct HoleOpts {
     pub modeled: bool,
     /// A modelled tapped thread's inner end, towards the bottom: square or a fade.
     pub ease_out: crate::dialogs_thread::Ease,
-    /// A tapped hole's drill when it is not the tap maker's for the size (the command's
-    /// `diameter`); none: the tap maker's.
+    /// A tapped hole's drill when it is not the thread service's for the size (the command's
+    /// `diameter`); none: the service's.
     pub drill: Option<String>,
+    /// The tapped thread's tolerance class (the command's `thread_class`), from its Class row: one
+    /// of the internal classes the thread service gives the size.
+    pub thread_class: Option<String>,
     /// Counterbore: the thickness of each 3D-printing bridge layer below its floor; empty for none.
     pub bridge: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
@@ -747,6 +757,7 @@ impl Default for HoleOpts {
             tip_angle: "118 deg".into(),
             tapped: false,
             thread: "M5".into(),
+            thread_series: solidcraft_engine::doc::thread_forms::default_series(),
             clearance: false,
             clearance_size: "M4".into(),
             clearance_fit: crate::dialogs_hole::NORMAL_FIT,
@@ -754,6 +765,7 @@ impl Default for HoleOpts {
             head: 0,
             head_filled: None,
             custom_thread: None,
+            custom_rows: None,
             refs: Default::default(),
             thread_full_depth: true,
             thread_depth: "10 mm".into(),
@@ -761,6 +773,7 @@ impl Default for HoleOpts {
             modeled: false,
             ease_out: crate::dialogs_thread::Ease::default(),
             drill: None,
+            thread_class: None,
             bridge: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
@@ -1407,9 +1420,9 @@ impl Dialog {
                     designation: String::new(),
                     length: String::new(),
                     suggested: None,
-                    filled: None,
                     of: Vec::new(),
                     options: Default::default(),
+                    side: Default::default(),
                 },
                 crate::dialogs_thread::inputs(),
             ),
@@ -1820,19 +1833,21 @@ impl Dialog {
     /// Resolve a newly selected face without replacing an authored size or changing the
     /// document. Clearing the face also clears a suggestion that no longer applies.
     fn sync_thread(&mut self, s: &Session) {
-        let Kind::Thread { designation, suggested, filled, of, options, .. } = &mut self.kind else { return };
-        let automatic = suggested.as_deref() == Some(designation.as_str()) || filled.as_deref() == Some(designation.as_str());
+        let Kind::Thread { designation, suggested, of, options, side, .. } = &mut self.kind else { return };
+        let picks = self.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+        // The side of the face picked, for the Class row, an authored size or not: worked out
+        // again only when the picks change.
+        side.sync(s, picks);
+        let automatic = suggested.as_deref() == Some(designation.as_str());
         if !designation.trim().is_empty() && !automatic {
             return;
         }
-        let picks = self.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
         if picks == of.as_slice() {
             return;
         }
         *of = picks.to_vec();
         *suggested = crate::dialogs_thread::suggested(s, picks, options);
-        *filled = if suggested.is_some() { None } else { crate::dialogs_thread::large_size(s, picks, options) };
-        *designation = suggested.clone().or_else(|| filled.clone()).unwrap_or_default();
+        *designation = suggested.clone().unwrap_or_default();
     }
 
     pub fn rename(feature: u64, name: &str) -> Dialog {
@@ -6432,18 +6447,15 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
-        (
-            Kind::Thread { designation, suggested, filled, of, .. },
-            Kind::Thread { suggested: fresh_suggested, filled: fresh_filled, of: fresh_of, .. },
-        ) => {
-            // A remembered auto-suggestion belonged to the old face: the new face gets its own.
-            // An authored designation stays.
-            if suggested.as_deref() == Some(designation.as_str()) || filled.as_deref() == Some(designation.as_str()) {
-                *designation = fresh_suggested.clone().or_else(|| fresh_filled.clone()).unwrap_or_default();
+        (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
+            // A remembered auto-suggestion belonged to the old face: the new face gets its own,
+            // and its side, whose classes the Class row offers. An authored designation stays.
+            if suggested.as_deref() == Some(designation.as_str()) {
+                *designation = fresh_suggested.clone().unwrap_or_default();
             }
             *suggested = fresh_suggested.clone();
-            *filled = fresh_filled.clone();
             *of = fresh_of.clone();
+            *side = fresh_side.clone();
         }
         (Kind::BoundaryFill { cells, of, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, .. }) => {
             *cells = fresh_cells.clone();
@@ -8786,6 +8798,10 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         }
         Kind::Thread { designation, length, suggested, options, .. } => {
             need(0, "a cylindrical face")?;
+            // A custom thread's row that is no length or angle makes no designation to apply.
+            if let Some(error) = options.custom_error() {
+                return Err(error.to_string());
+            }
             let mut common = Value::Object(d.extra.clone());
             if let Some(params) = common.as_object_mut() {
                 params.remove("face");
@@ -8975,11 +8991,17 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     params["tip_angle"] = json!(opts.tip_angle);
                 }
                 if opts.tapped {
-                    if let Some(error) = opts.custom_thread.as_ref().and_then(|draft| draft.error.as_ref()) {
-                        return Err(error.clone());
+                    // A row of a custom size or of the Custom series that makes no designation.
+                    if let Some(error) = crate::dialogs_thread::hole_thread_error(opts) {
+                        return Err(error.to_string());
                     }
+                    // A thread the thread service reads, of a hole's side (a text parameter or
+                    // expression by the size it comes to now); the refusal is the document's.
                     crate::dialogs_thread::tapped_size(&s.doc, &opts.thread)?;
                     params["thread"] = json!(opts.thread.trim());
+                    if let Some(class) = crate::dialogs_thread::hole_class_param(&s.doc, &opts.thread, opts.thread_class.as_deref()) {
+                        params["thread_class"] = class;
+                    }
                     if !opts.thread_full_depth {
                         params["thread_depth"] = json!(opts.thread_depth.trim());
                     }
@@ -10718,11 +10740,17 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             ease_out,
             to,
             references,
-            // Not in the Hole window yet: an edit keeps it (`timeline.redefine`).
-            thread_class: _,
+            // The Class row's; a size without one keeps it through an edit (`timeline.redefine`).
+            thread_class,
+            // Not a dialog option, and dropped by the edit: the edited hole's modelled thread is
+            // made at the thread's size.
+            face_as_drawn: _,
             old_surface_start: _,
             measure_from: _,
             auto_thread_diameter,
+            // An older design's drill, shown as the hole's own while its thread comes to the size
+            // it was saved for, so OK keeps it (`timeline.redefine`).
+            saved_drill_for,
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,
             far,
@@ -10750,12 +10778,18 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 if let Some(th) = thread {
                     opts.tapped = true;
                     opts.thread = th.clone();
+                    opts.thread_class.clone_from(thread_class);
                     opts.hand = *hand;
                     opts.modeled = *modeled;
                     opts.ease_out = crate::dialogs_thread::Ease::of(ease_out);
-                    // Automatic drills follow the evaluated size on rebuild. Explicit drills
-                    // stay explicit, even when they equal the table's current value.
-                    if !auto_thread_diameter {
+                    // A drill left to a thread given as a text parameter or expression follows the
+                    // size it comes to on rebuild; any other saved drill is the hole's own, even one
+                    // equal to the thread service's drill for the size (an older design's d - P
+                    // metric drill among them). So is an older design's drill while the thread
+                    // comes to the size it was saved for (`saved_drill_for`): the field shows it and
+                    // OK sends it, which the edit keeps; a new size takes its own drill.
+                    let size_now = crate::dialogs_thread::tapped_size(&s.doc, th).ok().map(|t| t.designation);
+                    if !auto_thread_diameter || (saved_drill_for.is_some() && *saved_drill_for == size_now) {
                         opts.drill = Some(diameter.to_string());
                     }
                 }
