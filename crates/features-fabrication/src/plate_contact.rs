@@ -573,10 +573,8 @@ pub fn footprint_across(
             return false;
         };
         ((near(sa, sb) && near(ea, eb)) || (near(sa, eb) && near(ea, sb)))
-            && a.iter()
-                .all(|s| b.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
-            && b.iter()
-                .all(|s| a.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
+            && a.iter().all(|s| b.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
+            && b.iter().all(|s| a.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
     };
     let mut kept: Vec<Vec<Seg2>> = Vec::new();
     for r in runs {
@@ -1524,18 +1522,10 @@ fn leads(v: Vec3) -> bool {
 /// [`footprint_across`]'s refusal of a section whose loop stays open at `at` (in `frame`'s
 /// plane): [`OPEN_SECTION`], sited at `at` in model space, caused by the `Unsupported` it was.
 fn open_section(frame: &solidcore::eval::Frame, at: solidcore::math::Point2) -> SolidError {
-    solidcore::error::Failure::new(
-        "plate_contact::footprint_across",
-        solidcore::error::Reason::Failed(OPEN_SECTION),
-    )
-    .or_at(solidcore::error::Site::point(solidcore::prism::profile::to_world(
-        frame, at, 0.0,
-    )))
-    .caused_by(SolidError::Unsupported {
-        operation: OP,
-        reason: OPEN_SECTION,
-    })
-    .into_error()
+    solidcore::error::Failure::new("plate_contact::footprint_across", solidcore::error::Reason::Failed(OPEN_SECTION))
+        .or_at(solidcore::error::Site::point(solidcore::prism::profile::to_world(frame, at, 0.0)))
+        .caused_by(SolidError::Unsupported { operation: OP, reason: OPEN_SECTION })
+        .into_error()
 }
 
 fn invalid(reason: &'static str) -> SolidError {

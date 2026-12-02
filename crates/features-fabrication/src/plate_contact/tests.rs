@@ -784,20 +784,14 @@ fn box_planes(lo: [f64; 3], hi: [f64; 3]) -> [Plane; 6] {
 /// and it only meets Base's end face (y ∈ [0, 40], z ∈ [0, 4]) along the edge z = 4.
 #[test]
 fn a_wall_flush_with_the_slot_plates_edge_is_read() {
-    let mut k = crate::kernel::Kernel::default();
+    let mut k = solidcore::kernel::Kernel::default();
     let (base_lo, base_hi) = ([0.0, 0.0, 0.0], [80.0, 40.0, 4.0]);
     let base = box_solid(&mut k, base_lo, base_hi);
     for (x0, x1) in [(0.0, 70.0), (10.0, 80.0), (0.0, 80.0), (10.0, 70.0)] {
         let wall = box_solid(&mut k, [x0, 18.0, 4.0], [x1, 22.0, 34.0]);
-        let got = pair_at(
-            &mut k,
-            &wall,
-            &base,
-            plane(0.0, 0.0, 4.0, 0.0, 0.0, 1.0),
-            TOL,
-        )
-        .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"))
-        .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"));
+        let got = pair_at(&mut k, &wall, &base, plane(0.0, 0.0, 4.0, 0.0, 0.0, 1.0), TOL)
+            .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"))
+            .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"));
         assert_eq!(got.contact, Contact::Touch { delta: 0.0 });
         assert!((got.faces.thickness - 4.0).abs() < 1e-9, "{got:?}");
         for p in box_planes(base_lo, base_hi) {
@@ -807,8 +801,7 @@ fn a_wall_flush_with_the_slot_plates_edge_is_read() {
         }
         for x in [0.0, 80.0] {
             let end = frame_at([x, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
-            let got = footprint_across(&k, &wall, &end, TOL)
-                .unwrap_or_else(|e| panic!("{x0}..{x1} across x = {x}: {e:?}"));
+            let got = footprint_across(&k, &wall, &end, TOL).unwrap_or_else(|e| panic!("{x0}..{x1} across x = {x}: {e:?}"));
             let a = areas(&got);
             if x == x0 || x == x1 {
                 assert!(a.len() == 1 && (a[0] - 120.0).abs() < 1e-9, "{a:?}");
@@ -825,7 +818,7 @@ fn a_wall_flush_with_the_slot_plates_edge_is_read() {
 /// face lying in z = 30 is its section there, 4 × 36 = 144.
 #[test]
 fn a_panel_as_tall_as_its_slot_plate_is_read() {
-    let mut k = crate::kernel::Kernel::default();
+    let mut k = solidcore::kernel::Kernel::default();
     let (lo, hi) = ([0.0, 0.0, 0.0], [100.0, 4.0, 30.0]);
     let side = box_solid(&mut k, lo, hi);
     let end = box_solid(&mut k, [10.0, 4.0, 0.0], [14.0, 40.0, 30.0]);
@@ -837,9 +830,6 @@ fn a_panel_as_tall_as_its_slot_plate_is_read() {
     for z in [0.0, 30.0] {
         let at = frame_at([0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         let a = areas(&footprint_across(&k, &end, &at, TOL).expect("across"));
-        assert!(
-            a.len() == 1 && (a[0] - 144.0).abs() < 1e-9,
-            "z = {z}: {a:?}"
-        );
+        assert!(a.len() == 1 && (a[0] - 144.0).abs() < 1e-9, "z = {z}: {a:?}");
     }
 }

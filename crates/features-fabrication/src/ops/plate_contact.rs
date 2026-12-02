@@ -594,9 +594,7 @@ fn plan_joints(
             }
         };
         let m = joint.faces.b.normal;
-        let (_, plan) = tab
-            .tab_slot_plan_for(slot, p, &joint, spec, tol)
-            .map_err(|e| in_joint(e, j))?;
+        let (_, plan) = tab.tab_slot_plan_for(slot, p, &joint, spec, tol).map_err(|e| in_joint(e, j))?;
         let mut other_direction = None;
         for (plate, dir) in [(s, p.normal), (t, m)] {
             if let Some(Some((had, by))) = dirs.get(plate)
@@ -767,24 +765,10 @@ mod tests {
     fn a_section_left_open_names_where_and_its_joint() {
         use solidcore::error::{Failure, Reason, Site};
         let at = Point3::new(111.0, 171.826, 137.0);
-        let e = Failure::new(
-            "plate_contact::footprint_across",
-            Reason::Failed(pc::OPEN_SECTION),
-        )
-        .or_at(Site::point(at))
-        .into_error();
+        let e = Failure::new("plate_contact::footprint_across", Reason::Failed(pc::OPEN_SECTION)).or_at(Site::point(at)).into_error();
         let got = in_joint(status(e), 1);
-        assert_eq!(
-            got,
-            Error::SectionOpen {
-                at: [111.0, 171.826, 137.0],
-                joint: Some(1)
-            }
-        );
-        assert_eq!(
-            got.to_string(),
-            "not supported yet: a section that does not close near (111.00, 171.83, 137.00)"
-        );
+        assert_eq!(got, Error::SectionOpen { at: [111.0, 171.826, 137.0], joint: Some(1) });
+        assert_eq!(got.to_string(), "not supported yet: a section that does not close near (111.00, 171.83, 137.00)");
         assert_eq!(in_joint(Error::Argument, 1), Error::Argument);
     }
 
