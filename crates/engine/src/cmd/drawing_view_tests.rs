@@ -207,7 +207,7 @@ fn an_edit_is_one_undo_step_and_names_its_followers() {
 /// back in. An edit that changes no size or place lists nothing.
 /// Standard views: the main view, its top view above and its right view to the right of it in third
 /// angle (below and to the left in first), lined up with it, and an isometric view in the corner
-/// between, at the largest preset at which all of them fit with room for dimensions between them; one
+/// between, at the largest preset at which all of them fit with room for a row of dimensions round them; one
 /// undo step. A scale too large lists the views that leave the sheet; a bad gap is refused.
 #[test]
 fn standard_views_are_laid_out_together_in_the_drawings_projection() {
@@ -224,8 +224,8 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     let (main, top, right, iso) = (view(&mut s, "view"), view(&mut s, "top"), view(&mut s, "right"), view(&mut s, "iso"));
     let min = |v: &Value| point(&v["boundary_mm"]["min"]);
     let max = |v: &Value| point(&v["boundary_mm"]["max"]);
-    assert!(min(&top).y - max(&main).y >= 2.0 * BAND_MM - 1e-6, "top view two bands above: {top}");
-    assert!(min(&right).x - max(&main).x >= 2.0 * BAND_MM - 1e-6, "right view two bands to the right: {right}");
+    assert!(min(&top).y - max(&main).y >= 2.0 * ROW_MM - 1e-6, "top view two rows above: {top}");
+    assert!(min(&right).x - max(&main).x >= 2.0 * ROW_MM - 1e-6, "right view two rows to the right: {right}");
     assert!((boundary(&top).1.x - boundary(&main).1.x).abs() < 1e-6 && (boundary(&right).1.y - boundary(&main).1.y).abs() < 1e-6, "lined up");
     assert!(min(&iso).x > max(&main).x && min(&iso).y > max(&main).y, "the iso view in the corner between: {iso}");
     assert_eq!((top["kind"].clone(), top["side"].clone(), right["side"].clone()), (json!("projected"), json!("above"), json!("right")));
@@ -272,7 +272,7 @@ fn to_edges(b: &Aabb2, space: &Aabb2) -> f64 {
     (b.min.x - space.min.x).min(space.max.x - b.max.x).min(b.min.y - space.min.y).min(space.max.y - b.max.y)
 }
 
-/// Standard views keep the room two rows of dimensions take ([`BAND_MM`]) to the border and the title
+/// Standard views keep the room one row of dimensions takes ([`ROW_MM`]) to the border and the title
 /// block, and twice that between them, where two views' dimensions meet. Where the room is tight the gap
 /// between is exactly twice the edge gap. The same in first angle, and with a `gap_mm` of its own.
 #[test]
@@ -286,7 +286,7 @@ fn standard_views_keep_twice_the_edge_gap_between_them() {
         }
         let reply = run(&mut s, STANDARD, p);
         let (b, room) = standard_boxes(&mut s, &reply);
-        let (floor, block) = (gap.unwrap_or(BAND_MM), room.block.unwrap());
+        let (floor, block) = (gap.unwrap_or(ROW_MM), room.block.unwrap());
         let edge = b.iter().map(|v| to_edges(v, &room.space).min(apart(v, &block))).fold(f64::INFINITY, f64::min);
         let (main_top, main_right) = (apart(&b[0], &b[1]), apart(&b[0], &b[2]));
         let case = format!("{projection} {gap:?}: edge {edge}, main-top {main_top}, main-right {main_right}");
@@ -301,36 +301,92 @@ fn standard_views_keep_twice_the_edge_gap_between_them() {
     }
 }
 
-/// The scale is picked after the room between the views: a part whose views fit the next larger preset
-/// only without that room drops to the preset that keeps it.
+/// The main view takes at most a third of the sheet's width when the views pick their own scale: the
+/// 320 mm bar's front view on A3 (420 mm wide) is 160 mm at 1:2, so it goes 1:3, though 1:2 keeps a row
+/// of room round the views. A given scale has no such cap.
 #[test]
-fn standard_views_drop_a_scale_only_when_the_gaps_cannot_fit() {
+fn standard_views_keep_the_main_view_to_a_third_of_the_sheets_width() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 320, "width": 150, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 320, "width": 20, "height": 20, "body_name": "Bar"}));
     run(&mut s, "drawing.create", json!({}));
     let reply = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
-    let at = PRESETS.iter().position(|p| p.to_string() == reply["scale"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["scale"]["text"], "1:3", "{reply}");
     let (b, room) = standard_boxes(&mut s, &reply);
-    let now = PRESETS[at].factor();
-    let grid = |factor: f64| Grid { size: std::array::from_fn(|i| b[i].size() * (factor / now)), side_left: false, side_below: false };
-    assert!(spread(&grid(now), room, BAND_MM).is_some(), "the chosen preset keeps the gaps");
-    let larger = PRESETS[at - 1].factor();
-    assert!(spread(&grid(larger), room, BAND_MM).is_none(), "the next larger preset can't keep them");
-    assert!(spread(&grid(larger), room, 0.0).is_some(), "but it fits with no room between: the gaps chose the scale");
+    assert!(b[0].size().x <= 420.0 * MAX_VIEW_SHARE + 1e-6, "{:?}", b[0]);
+    let grid = |factor: f64| Grid { size: std::array::from_fn(|i| b[i].size() * (factor * 3.0)), side_left: false, side_below: false };
+    assert!(grid(0.5).size[0].x > 420.0 * MAX_VIEW_SHARE, "1:2 is over the cap");
+    assert!(spread(&grid(0.5), room, ROW_MM).is_some(), "but would keep a row of room: the cap chose the scale");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 320, "width": 20, "height": 20, "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let given = run(&mut s, STANDARD, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    assert!(given.get("outside").is_none(), "a given scale is kept: {given}");
 }
 
-/// On A5 the default title block is as wide as the drawing space, and no preset keeps two rows of dimensions
-/// round the views. They are still placed, with room for one row; a caller's own `gap_mm` is refused instead.
+/// Four views 100 x 30, 100 x 30, 30 x 30 and 30 x 30 at 1:1, in a room with no title block and a sheet too wide
+/// for the cap to matter.
+fn small_four() -> impl Fn(f64) -> Grid {
+    |factor: f64| grid([(100.0, 30.0), (100.0, 30.0), (30.0, 30.0), (30.0, 30.0)].map(|(x, y)| (x * factor, y * factor)))
+}
+
+/// Where the views go at each scale: always, unless they leave the room.
+fn anywhere(room: Room, at: impl Fn(f64) -> Grid) -> impl FnMut(Scale, [Vec2; 4]) -> Result<Option<[Vec2; 4]>> {
+    move |scale, middles| Ok(at(scale.factor()).boxes(middles).iter().all(|b| room.holds(b)).then_some(middles))
+}
+
+/// A row of room round the views is kept down to two thirds of the scale at which they fit packed 20 mm apart.
+/// In 400 x 150 they fit packed at 2:1 (rows 60 + 20 <= 150 / 2); a row of room needs 150 - 60k >= 4 x 14.5, so
+/// k <= 1.53: 1.5:1 keeps it, and is over 2/3 x 2. In 200 x 100 they fit packed at 1:1 ((100 - 20) / 60 = 1.33);
+/// a row of room needs k <= 0.7, under 2/3, so they go packed, centred, 20 mm apart.
 #[test]
-fn standard_views_on_a_sheet_too_small_for_the_band_keep_one_row() {
+fn standard_views_keep_a_row_of_room_down_to_two_thirds_of_the_packed_scale() {
+    let at = small_four();
+    let shrunk = room((400.0, 150.0), None);
+    let (scale, middles) = self_scaled(&at, shrunk, 1000.0, anywhere(shrunk, small_four())).unwrap().unwrap();
+    assert_eq!(scale.to_string(), "1.5:1");
+    assert_eq!(Some(middles), spread(&at(1.5), shrunk, ROW_MM).map(|(m, _)| m), "a row of room round them");
+    let tight = room((200.0, 100.0), None);
+    let (scale, middles) = self_scaled(&at, tight, 1000.0, anywhere(tight, small_four())).unwrap().unwrap();
+    assert_eq!(scale.to_string(), "1:1");
+    assert!(spread(&at(1.0), tight, ROW_MM).is_none());
+    assert_eq!(Some(middles), packed(&at(1.0), tight, DEFAULT_GAP_MM), "packed, as before they kept room");
+    let b = at(1.0).boxes(middles);
+    assert!((apart(&b[0], &b[1]) - DEFAULT_GAP_MM).abs() < 1e-9 && (apart(&b[0], &b[2]) - DEFAULT_GAP_MM).abs() < 1e-9, "{b:?}");
+    // The cap: on a sheet 300 mm wide the 100 mm main view may be 100 mm at most, so 1:1, not 2:1.
+    let wide = room((400.0, 150.0), None);
+    let (scale, _) = self_scaled(&at, wide, 300.0, anywhere(wide, small_four())).unwrap().unwrap();
+    assert_eq!(scale.to_string(), "1:1");
+}
+
+/// Packed views go above or below a title block, else beside it, centred in that room; none when neither holds
+/// them. A room that holds nothing gives no scale, and a refusal from `place` is passed on.
+#[test]
+fn packed_views_go_beside_the_title_block_and_nothing_fits_nowhere() {
+    let g = grid([(100.0, 30.0), (100.0, 30.0), (30.0, 30.0), (30.0, 30.0)]);
+    // A block across the bottom 40 mm: the group (150 x 80) centred in the 400 x 160 above it.
+    let low = room((400.0, 200.0), Some(((0.0, 0.0), (400.0, 40.0))));
+    let b = g.boxes(packed(&g, low, 20.0).unwrap());
+    assert!((b[0].min.x - 125.0).abs() < 1e-9 && (b[0].min.y - 80.0).abs() < 1e-9, "{b:?}");
+    // A block up the right 300 mm and full height: the group in the 100 x 200 left of it is too wide; none.
+    let tall = room((400.0, 200.0), Some(((100.0, 0.0), (400.0, 200.0))));
+    assert_eq!(packed(&g, tall, 20.0), None);
+    let none = room((0.0, 0.0), None);
+    assert!(self_scaled(&small_four(), none, 1000.0, anywhere(none, small_four())).unwrap().is_none());
+    let refused = self_scaled(&small_four(), room((400.0, 150.0), None), 1000.0, |_, _| -> Result<Option<()>> { Err(bad(STANDARD, "no")) });
+    assert!(refused.is_err());
+}
+
+/// On A5 the default title block is as wide as the drawing space. The views still go on it, inside the room,
+/// with the main view at most a third of the sheet's width; a caller's own `gap_mm` is refused instead.
+#[test]
+fn standard_views_on_a5_go_inside_the_room() {
     let a5 = json!({"first_sheet_paper": {"size": {"standard": "a5"}, "orientation": "landscape"}});
     let mut s = block();
     run(&mut s, "drawing.create", a5.clone());
     let reply = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
     let (b, room) = standard_boxes(&mut s, &reply);
-    let edge = b.iter().map(|v| to_edges(v, &room.space).min(apart(v, &room.block.unwrap()))).fold(f64::INFINITY, f64::min);
-    assert!((ROW_MM - 1e-6..BAND_MM).contains(&edge), "one row, not two: edge {edge}, scale {}", reply["scale"]["text"]);
     assert!(b.iter().all(|v| room.holds(v)), "{b:?}");
+    assert!(b[0].size().x <= 210.0 * MAX_VIEW_SHARE + 1e-6, "{:?} at {}", b[0], reply["scale"]["text"]);
     let mut s = block();
     run(&mut s, "drawing.create", a5);
     assert!(s.execute(STANDARD, &json!({"sheet": "Sheet 1", "gap_mm": BAND_MM})).is_err(), "a given gap_mm is kept or refused");
