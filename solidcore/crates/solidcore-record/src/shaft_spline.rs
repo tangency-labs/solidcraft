@@ -1,5 +1,5 @@
 //! A spline on a shaft and in its hub as data: the numbers it is planned from, the outlines the
-//! kernel makes of them (`solidcraft_features_shaft_spline`), and the numbers the outlines come to. Plain data:
+//! kernel makes of them (`solidcraft_feature_shaft_spline`), and the numbers the outlines come to. Plain data:
 //! the meaning of each number, every check and every outline are the kernel's.
 use serde::{Deserialize, Serialize};
 

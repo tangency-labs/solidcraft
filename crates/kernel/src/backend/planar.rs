@@ -3,8 +3,8 @@
 
 use solidcore_ops::{constraint, footprint, joint_turn, section_corners, sketch_arc};
 use solidcore_record::{Loop2, Plane, Vec2, Vec3};
-use solidcraft_features_drawing::ops::{paper_gaps, stroke_runs};
-use solidcraft_features_holes::ops::board_drill;
+use solidcraft_feature_drawing::ops::{paper_gaps, stroke_runs};
+use solidcraft_feature_holes::ops::board_drill;
 use solidcraft_kernel_api::planar::{Planar, PlanarRefused, StrokeRun};
 
 use super::Solidcore;

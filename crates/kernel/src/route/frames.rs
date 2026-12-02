@@ -169,7 +169,7 @@ pub fn gusset_support_pick(plane: &Plane, at: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_features_frames::ops::{frame_member as stock, frame_trim as trim};
+    use solidcraft_feature_frames::ops::{frame_member as stock, frame_trim as trim};
     use solidcraft_kernel_api::PathRefusal;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {

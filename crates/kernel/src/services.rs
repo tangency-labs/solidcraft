@@ -30,8 +30,8 @@ pub use solidcore_ops::mid_joint;
 pub use solidcore_ops::mid_sheet;
 pub use solidcore_ops::morph;
 pub use solidcore_record::step::p21;
-pub use solidcraft_features_fabrication::ops::finger_joint;
-pub use solidcraft_mesh_fit::ops::scan_align;
+pub use solidcraft_feature_fabrication::ops::finger_joint;
+pub use solidcraft_feature_mesh_fit::ops::scan_align;
 
 pub use solidcraft_kernel_services::form_cage;
 pub use solidcraft_kernel_services::form_curves;

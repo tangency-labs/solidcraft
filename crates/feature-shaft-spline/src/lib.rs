@@ -63,7 +63,7 @@
 //! whose operation names the function.
 //!
 //! ```
-//! use solidcraft_features_shaft_spline::involute::{External, Fit, hub_for, spline_pair};
+//! use solidcraft_feature_shaft_spline::involute::{External, Fit, hub_for, spline_pair};
 //!
 //! // A splined shaft: 20 teeth of module 1.5 with 30 degree flanks, cut by a round-tipped rack.
 //! let shaft = External {

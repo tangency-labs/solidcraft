@@ -35,7 +35,7 @@ on:
       - "crates/io/src/**"
       - "crates/doc/src/**"
       - "crates/develop/**"
-      - "crates/features-plastic/**"
+      - "crates/feature-plastic/**"
       - "crates/engine/src/**"
       - "tests/kernel-cases/**"
       # The vendored kernel: a change here runs every area (tests/kernel-cases/PATHS-ALL).

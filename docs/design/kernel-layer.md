@@ -436,7 +436,7 @@ Each conversion is counted per call site, so the rig shows what each stage still
 - **A feature's maths is the app's.** Maths on plain values one feature owns (a cell grid's layout
   in a sketch region, hole spacing, frame member lines, a tube cope's template, a shaft spline's
   teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/features-*`,
-  `crates/develop`, `crates/mesh-fit`). It is not a kernel job and not a `kernel-api` family, so
+  `crates/develop`, `crates/feature-mesh-fit`). It is not a kernel job and not a `kernel-api` family, so
   no second kernel re-implements it; it hands the kernel bodies, curves or surfaces only to build
   or cut.
 - **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
