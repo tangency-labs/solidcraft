@@ -69,6 +69,10 @@ macro_rules! unpaged_preferences {
             /// Model Parameters are listed under the component each feature belongs to (#20648); off keeps
             /// the flat list in listing order. Its check box is in the Parameters window, next to the list.
             params_group_by_component: bool = false;
+            /// The first-pen offer of Pencil mode (`pen_offer`) was answered, by its button or its close (×).
+            /// A pen has no identity to remember, so it is offered once. Kept when settings are reset, like
+            /// `space_mouse_offered`.
+            pen_offered: bool = false;
             /// Personal Sheet Metal Rules, offered by the rule manager of every design in this profile
             /// (#9346). No page reset discards this user-authored library.
             personal_sheet_rules: crate::personal_sheet_rules::Library = crate::personal_sheet_rules::Library::default();
