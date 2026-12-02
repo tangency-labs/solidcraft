@@ -32,7 +32,7 @@ use solidcore::mass::integrator::properties::{PropertyAttributes, brep_volume};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_arc, create_line_segment};
-use solidcore::primitive::api_primitives::create_cylinder;
+use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::BlendRef;
 use solidcore::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan, equal_legs_for_throat};
@@ -992,7 +992,6 @@ fn a_bead_body_runs_round_a_tube_joint() {
 /// the rod's axis: `L^2 / 2 * 2 pi (15 + L / 3)` (Pappus), to the fit.
 #[test]
 fn a_bead_round_a_rod_on_a_plate_is_sound() {
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
@@ -1020,7 +1019,6 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
 /// volume the block's triangle along its 20 plus the rod's ring. The part does not change.
 #[test]
 fn a_planar_and_a_curved_bead_in_one_call_are_each_built_as_alone() {
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
