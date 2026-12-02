@@ -3926,7 +3926,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("participants").or_insert_with(|| json!(old.participants));
     }
-    let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. }) && cid == "sheet.flange" {
+    let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
+        && cid == "sheet.flange"
+        && params.get("type").and_then(Value::as_str).map_or_else(|| params.get("edges").is_some(), |t| t.eq_ignore_ascii_case("edge"))
+    {
         let corners = super::sheet::flange_corners(s, &params, cmd)?;
         if let Some(parameters) = params.as_object_mut() {
             parameters.remove("corners");
@@ -4136,7 +4139,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A boundary surface's loop of sketch curves and its curve network are one command's two
     // forms: an edit may turn one into the other.
     let boundary = |k: &FeatureKind| matches!(k, FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. });
-    if std::mem::discriminant(&new.kind) != std::mem::discriminant(&old.kind) && !(boundary(&new.kind) && boundary(&old.kind)) {
+    // `sheet.flange` is one command and one dialog with three forms (base, contour and edge):
+    // an edit may turn one into another (#25340).
+    let sheet_flange =
+        |k: &FeatureKind| matches!(k, FeatureKind::SheetBase { .. } | FeatureKind::SheetContour { .. } | FeatureKind::SheetFlange { .. });
+    if std::mem::discriminant(&new.kind) != std::mem::discriminant(&old.kind)
+        && !(boundary(&new.kind) && boundary(&old.kind))
+        && !(sheet_flange(&new.kind) && sheet_flange(&old.kind))
+    {
         return Err(bad(cmd, format!("{} is not a {} feature", old.name, cid)));
     }
     keeps_source(&old.kind, &new.kind, cmd)?;

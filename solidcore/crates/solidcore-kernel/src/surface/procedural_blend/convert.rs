@@ -30,7 +30,7 @@ use super::record::{
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
 use crate::blend::blend_setback::{Face, FaceKind, Round};
-use crate::blend::fillet_exact::{classify_supports, BlendSpine, ClassInputs};
+use crate::blend::fillet_exact::class::{classify_supports, BlendSpine, ClassInputs};
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
@@ -1121,7 +1121,7 @@ fn recertify_remembered(
 /// written. A sheet whose record cannot be written keeps nothing (its writer then says why).
 ///
 /// [`sheet_bound`]: crate::surface::offset_definition::sheet_bound
-pub(crate) fn remember_offset_sheet_proof(
+pub fn remember_offset_sheet_proof(
     k: &Kernel,
     definition: &OffsetDefinition,
     net: &BSplineSurface,
@@ -1586,7 +1586,7 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             return Ok(net);
         }
         CornerRecord::TightCorner(r) => {
-            use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+            use crate::blend::blend_corner::tight_spec::TightCornerSpec;
             let base = corner_surface_of(k, &r.base)?;
             let cylinder = corner_surface_of(k, &r.cylinder)?;
             let w0 = corner_surface_of(k, &r.walls[0])?;
@@ -1759,21 +1759,22 @@ pub fn draft_from_record(k: &Kernel, rec: &DraftRecord) -> Result<Surface> {
         )
     })?;
     let p = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
-    let draft = crate::offset::draft::Draft::from_parts(
+    let draft = crate::offset::draft::definition::Draft::from_parts(
         p(rec.neutral_origin),
         p(rec.neutral_normal),
         p(rec.pull),
         rec.angle,
     )?;
     let source = corner_surface_of(k, &rec.source)?;
-    let definition = crate::offset::draft::DraftDefinition::create(k, &source, rec.outward, draft)?;
+    let definition =
+        crate::offset::draft::definition::DraftDefinition::create(k, &source, rec.outward, draft)?;
     let mut net = corner_surface_of(k, &rec.net)?;
     net.set_draft_definition(definition);
     Ok(net)
 }
 
 /// [`draft_from_record`] and the net re-certified against the definition
-/// ([`crate::offset::draft::DraftDefinition::recertify`]), refused unless it is.
+/// ([`crate::offset::draft::definition::DraftDefinition::recertify`]), refused unless it is.
 ///
 /// # Errors
 ///
