@@ -1413,36 +1413,50 @@ mod tests {
         assert_eq!(count_ink(&Tokens::light()), Tokens::light().warning_note);
     }
 
-    /// On an ordinary panel made translucent by the panel opacity option, from 40% to 99%, on both
-    /// bases, with a theme's own count ink that cannot read there (forcing the fallback), the
-    /// count's final ink reads under both of the renderer's blends wherever any of the panel's
-    /// text does, and where none does it reads at least as well as the panel's text.
+    /// On an ordinary panel made translucent by the panel opacity option, at every whole percent
+    /// it allows (40% to 100%), on both bases, with a theme's own count ink that cannot read there
+    /// (forcing the fallback), the count's final ink reads at 4.5:1 or more under both of the
+    /// renderer's blends, over a black and a white view.
     #[test]
     fn the_counts_final_ink_reads_on_a_translucent_panel_under_both_blends() {
         use egui::Color32;
-        use solidcraft_theme::{ink_reads_on, ink_worst_contrast};
+        use solidcraft_theme::ink_reads_on;
         let mut forced = 0;
         for base in [Tokens::light(), Tokens::dark()] {
-            for percent in [40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 99.0] {
+            for percent in 40..=100 {
                 let mut t = base;
                 // Mid grey: unreadable on either base's panel, so the count must fall back.
                 t.warning_note = Color32::from_rgb(128, 128, 128);
-                t.apply_panel_opacity(percent);
+                t.apply_panel_opacity(percent as f32);
                 assert!(!ink_reads_on(t.warning_note, t.panel), "{percent}%");
                 let ink = count_ink(&t);
                 assert_ne!(ink, t.warning_note, "{percent}%: falls back");
+                assert!(ink_reads_on(ink, t.panel), "{percent}%: {ink:?} on {:?}", t.panel);
                 forced += 1;
-                let best = [t.text, t.text_dim].into_iter().map(|i| ink_worst_contrast(i, t.panel)).fold(0.0, f64::max);
-                assert!(
-                    ink_reads_on(ink, t.panel) || ink_worst_contrast(ink, t.panel) >= best - 1e-9,
-                    "{percent}%: {ink:?} reads worse than the text"
-                );
-                if [t.text, t.text_dim].into_iter().any(|i| ink_reads_on(i, t.panel)) {
-                    assert!(ink_reads_on(ink, t.panel), "{percent}%: {ink:?} on {:?}", t.panel);
-                }
             }
         }
-        assert_eq!(forced, 14);
+        assert_eq!(forced, 122);
+    }
+
+    /// Where no ink at all reads on the panel (a theme whose text and dim text sit at the panel's
+    /// own lightness, with a count ink like them), the count takes the ink with the best
+    /// worst-case contrast, the last fallback; nothing on such a panel can reach 4.5:1.
+    #[test]
+    fn where_no_ink_reads_the_count_takes_the_one_that_reads_best() {
+        use egui::Color32;
+        use solidcraft_theme::{ink_reads_on, ink_worst_contrast};
+        let mut t = Tokens::dark();
+        t.panel = Color32::from_rgb(120, 120, 120);
+        t.text = Color32::from_rgb(170, 170, 170);
+        t.text_dim = Color32::from_rgb(140, 140, 140);
+        t.warning_note = Color32::from_rgb(125, 120, 110);
+        t.warning = Color32::from_rgb(130, 125, 115);
+        let candidates = [t.warning_note, t.derived_warning_note(), t.text_dim, t.text];
+        assert!(candidates.iter().all(|ink| !ink_reads_on(*ink, t.panel)), "no ink reads here");
+        let ink = count_ink(&t);
+        let best = candidates.iter().map(|i| ink_worst_contrast(*i, t.panel)).fold(0.0, f64::max);
+        assert_eq!(ink_worst_contrast(ink, t.panel), best, "{ink:?}");
+        assert_eq!(ink, t.text, "here the text reads best");
     }
 
     /// The loose end counts and the Tie button fit the panel in every language: each ends within
