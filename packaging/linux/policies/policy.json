@@ -2,5 +2,6 @@
   "CheckForUpdates": 0,
   "UsageStatistics": 0,
   "UpdateCheckInterval": 24,
-  "OrganizationName": "Example Corp"
+  "OrganizationName": "Example Corp",
+  "UpdateFeedUrl": "https://updates.example.org/solidcraft/latest.json"
 }
