@@ -377,7 +377,7 @@ nice -n 10 cargo run -p goldens -- --solidcraft-cases '3526-*'        # ids (<fi
   With no matching cases, the report still contains an empty case list and zero
   verdict counts, replacing any earlier report at that path. `--no-report` writes nothing.
 * `cargo test -p goldens --lib solidcraft` checks that every case file loads, every
-  case runs to a verdict, and every deferral names a plan unit.
+  case runs to a verdict, and every deferral names a registered unit.
 * **Adding cases:** add a new `fixtures/solidcraft/<issue>-<slug>.json`. Files load in
   sorted order and nothing counts them, so no Rust file changes unless the case needs
   a new step kind.

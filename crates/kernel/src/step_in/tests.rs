@@ -8518,6 +8518,241 @@ fn an_inside_out_closed_solid_is_imported_facing_out() {
     }
 }
 
+/// #8270: a DEGENERATE_TOROIDAL_SURFACE (a spindle torus, minor radius above the major) was
+/// unsupported, so its face was dropped and the body came in open. Here the outer ("apple") part
+/// of the spindle torus of major radius 2 and minor 3 about Z, between z = -1 and z = 1, closed
+/// by two flat caps; each face is bounded by circles of radius 2 + √8 (the band at z = ±1). One
+/// closed body of three faces:
+/// - volume π∫₋₁¹ (2 + √(9 - z²))² dz = π (2 (13 - 1/3) + 4 (√8 + 9 asin(1/3))) ≈ 153.56 mm³;
+/// - area: the band 2π∫ (2 + 3 cos v) 3 dv over |v| ≤ asin(1/3), 6π (4 asin(1/3) + 2), plus
+///   the two caps π (2 + √8)² each.
+#[test]
+fn a_degenerate_toroidal_band_imports_as_a_closed_body() {
+    use std::f64::consts::PI;
+    let a = (1.0f64 / 3.0).asin();
+    let rim = 2.0 + 8f64.sqrt();
+    let volume = PI * (2.0 * (13.0 - 1.0 / 3.0) + 4.0 * (8f64.sqrt() + 9.0 * a));
+    let area = 6.0 * PI * (4.0 * a + 2.0) + 2.0 * PI * rim * rim;
+    let mut t = String::from(HEAD);
+    t += "#1=DIRECTION('',(0.,0.,1.));\n#2=DIRECTION('',(1.,0.,0.));\n#3=DIRECTION('',(0.,0.,-1.));\n";
+    t += "#4=CARTESIAN_POINT('',(0.,0.,0.));\n#5=AXIS2_PLACEMENT_3D('',#4,#1,#2);\n#6=DEGENERATE_TOROIDAL_SURFACE('',#5,2.,3.,.T.);\n";
+    // The rims, each a circle about Z with one vertex at x = rim, and the caps' planes.
+    for (n, z, normal) in [(10, 1.0, 1), (20, -1.0, 3)] {
+        t += &format!("#{n}=CARTESIAN_POINT('',(0.,0.,{z:.1}));\n#{}=AXIS2_PLACEMENT_3D('',#{n},#1,#2);\n", n + 1);
+        t += &format!("#{}=CIRCLE('',#{},{rim:.16});\n#{}=CARTESIAN_POINT('',({rim:.16},0.,{z:.1}));\n", n + 2, n + 1, n + 3);
+        t += &format!("#{}=VERTEX_POINT('',#{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 4, n + 3, n + 5, n + 4, n + 4, n + 2);
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{n},#{normal},#2);\n#{}=PLANE('',#{});\n", n + 6, n + 7, n + 6);
+    }
+    // The band: its upper rim against the circle's sense, its lower rim with it. Each cap: its rim
+    // in the sense that runs counterclockwise seen from outside.
+    t += "#30=ORIENTED_EDGE('',*,*,#15,.F.);\n#31=EDGE_LOOP('',(#30));\n#32=FACE_OUTER_BOUND('',#31,.T.);\n";
+    t += "#33=ORIENTED_EDGE('',*,*,#25,.T.);\n#34=EDGE_LOOP('',(#33));\n#35=FACE_BOUND('',#34,.T.);\n#36=ADVANCED_FACE('',(#32,#35),#6,.T.);\n";
+    t += "#40=ORIENTED_EDGE('',*,*,#15,.T.);\n#41=EDGE_LOOP('',(#40));\n#42=FACE_OUTER_BOUND('',#41,.T.);\n#43=ADVANCED_FACE('',(#42),#17,.T.);\n";
+    t += "#44=ORIENTED_EDGE('',*,*,#25,.F.);\n#45=EDGE_LOOP('',(#44));\n#46=FACE_OUTER_BOUND('',#45,.T.);\n#47=ADVANCED_FACE('',(#46),#27,.T.);\n";
+    t += "#50=CLOSED_SHELL('',(#36,#43,#47));\n#51=MANIFOLD_SOLID_BREP('Band',#50);\n#52=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#51),#70);\n";
+    t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("unsupported") || w.contains("open")), "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface(), "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 3);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, volume) < 1e-4, "volume {} vs {volume}", m.volume);
+    assert!(rel(m.area, area) < 1e-4, "area {} vs {area}", m.area);
+}
+
+/// #14406: a B-spline face whose side shrinks to a point was left out, "face boundary is not a
+/// closed loop". The face is ruled (degree 2 x 1) between two quadratic curves that start at the
+/// origin: its first row of control points is the origin twice. Its loop has three edges, the
+/// side of no length not written, and starts and ends on two different vertex entities at the
+/// origin. It comes in as one open surface body of one face, with the face's area: the surface
+/// S(u, v) = (1 - v) A(u) + v C(u) integrated, |S_u x S_v| over [0, 1]², by Gauss-Legendre
+/// quadrature (the integrand is smooth; 2 x 16 x 16 points are far within the tolerance).
+#[test]
+fn a_ruled_spline_face_whose_side_shrinks_to_a_point_imports() {
+    let (a, c) = ([[0.0, 0.0, 0.0], [40.0, 35.0, 5.0], [100.0, 40.0, 10.0]], [[0.0, 0.0, 0.0], [50.0, -10.0, -20.0], [100.0, -20.0, -20.0]]);
+    let mut t = String::from(HEAD);
+    let point = |n: u64, p: [f64; 3]| format!("#{n}=CARTESIAN_POINT('',({:.6},{:.6},{:.6}));\n", p[0], p[1], p[2]);
+    // Vertices: the origin twice (#3 and #4), A's end and C's end.
+    t += &(point(1, a[0]) + &point(2, a[2]) + &point(5, c[2]) + &point(6, c[0]));
+    t += "#3=VERTEX_POINT('',#1);\n#4=VERTEX_POINT('',#6);\n#7=VERTEX_POINT('',#2);\n#8=VERTEX_POINT('',#5);\n";
+    // A from #3 to #7, the straight side from #7 to #8, C from #4 to #8 (used backwards).
+    t += &(point(10, a[0]) + &point(11, a[1]) + &point(12, a[2]));
+    t += "#13=B_SPLINE_CURVE_WITH_KNOTS('',2,(#10,#11,#12),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);\n";
+    t += &(point(14, a[2]) + &point(15, c[2]));
+    t += "#16=B_SPLINE_CURVE_WITH_KNOTS('',1,(#14,#15),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);\n";
+    t += &(point(17, c[0]) + &point(18, c[1]) + &point(19, c[2]));
+    t += "#20=B_SPLINE_CURVE_WITH_KNOTS('',2,(#17,#18,#19),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);\n";
+    t += "#21=EDGE_CURVE('',#3,#7,#13,.T.);\n#22=EDGE_CURVE('',#7,#8,#16,.T.);\n#23=EDGE_CURVE('',#4,#8,#20,.T.);\n";
+    t += "#24=ORIENTED_EDGE('',*,*,#21,.T.);\n#25=ORIENTED_EDGE('',*,*,#22,.T.);\n#26=ORIENTED_EDGE('',*,*,#23,.F.);\n";
+    t += "#27=EDGE_LOOP('',(#24,#25,#26));\n#28=FACE_BOUND('',#27,.T.);\n";
+    // The surface: rows along u (A's and C's control points side by side), v from A to C.
+    for (i, (p, q)) in a.iter().zip(&c).enumerate() {
+        t += &(point(30 + 2 * i as u64, *p) + &point(31 + 2 * i as u64, *q));
+    }
+    t += "#40=B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#30,#31),(#32,#33),(#34,#35)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);\n";
+    t += "#41=ADVANCED_FACE('',(#28),#40,.T.);\n#42=OPEN_SHELL('',(#41));\n#43=SHELL_BASED_SURFACE_MODEL('Panel',(#42));\n";
+    t += "#44=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#43),#70);\n";
+    t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(!body.closed && body.body.is_surface() && body.body.face_count() == 1, "{:?}", imp.warnings);
+
+    // The area of the ruled surface, by Gauss-Legendre over [0, 1]² in two halves of u.
+    let bez = |p: &[[f64; 3]; 3], u: f64, k: usize| (1.0 - u) * (1.0 - u) * p[0][k] + 2.0 * u * (1.0 - u) * p[1][k] + u * u * p[2][k];
+    let dbez = |p: &[[f64; 3]; 3], u: f64, k: usize| 2.0 * (1.0 - u) * (p[1][k] - p[0][k]) + 2.0 * u * (p[2][k] - p[1][k]);
+    let (nodes, weights) = gauss_legendre_16();
+    let mut expected = 0.0;
+    for half in [0.0, 0.5] {
+        for (&xu, &wu) in nodes.iter().zip(&weights) {
+            let u = half + 0.25 * (xu + 1.0);
+            for (&xv, &wv) in nodes.iter().zip(&weights) {
+                let v = 0.5 * (xv + 1.0);
+                let su: [f64; 3] = std::array::from_fn(|k| (1.0 - v) * dbez(&a, u, k) + v * dbez(&c, u, k));
+                let sv: [f64; 3] = std::array::from_fn(|k| bez(&c, u, k) - bez(&a, u, k));
+                let n = [su[1] * sv[2] - su[2] * sv[1], su[2] * sv[0] - su[0] * sv[2], su[0] * sv[1] - su[1] * sv[0]];
+                expected += 0.25 * 0.5 * wu * wv * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            }
+        }
+    }
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.area, expected) < 1e-4, "area {} vs {expected}", m.area);
+}
+
+/// The 16-point Gauss-Legendre nodes and weights on [-1, 1].
+fn gauss_legendre_16() -> ([f64; 16], [f64; 16]) {
+    let half = [
+        (0.0950125098376374, 0.1894506104550685),
+        (0.2816035507792589, 0.1826034150449236),
+        (0.4580167776572274, 0.1691565193950025),
+        (0.6178762444026438, 0.1495959888165767),
+        (0.755404408355003, 0.1246289712555339),
+        (0.8656312023878318, 0.0951585116824928),
+        (0.9445750230732326, 0.0622535239386479),
+        (0.9894009349916499, 0.0271524594117541),
+    ];
+    let mut nodes = [0.0; 16];
+    let mut weights = [0.0; 16];
+    for (i, (x, w)) in half.into_iter().enumerate() {
+        (nodes[2 * i], weights[2 * i]) = (x, w);
+        (nodes[2 * i + 1], weights[2 * i + 1]) = (-x, w);
+    }
+    (nodes, weights)
+}
+
+/// #20528 (its file a): a tube whose side is one closed cubic B-spline surface (four Bezier
+/// quarter arcs of radius 10 round Z, handle 0.5522847498 x 10, seam at (10, 0); linear in z),
+/// bounded by a closed spline edge at z = 0, a seam line, and a closed spline edge on the tilted
+/// top plane z = 20 + 0.05 x; the two caps are planes. The top vertex is written 0.0001 mm off the
+/// seam, at (10, 0.0001, 20.5), in a file of precision 1e-5 mm. The side face was left out, "a
+/// loop across a closed spline surface's seam without a seam edge", and the body came in open.
+/// It is one closed body of three faces. With A the section's area and L its length (both from
+/// the Bezier arcs: Green's theorem and the arc length, by Gauss-Legendre quadrature), and the
+/// section's centroid on the axis (so the tilted top averages to height 20):
+/// volume 20 A; area A (bottom) + A √(1 + 0.05²) (top) + 20 L (side).
+#[test]
+fn a_spline_tube_whose_top_vertex_is_a_hair_off_its_seam_imports_closed() {
+    let k = 0.5522847498 * 10.0;
+    let section: [[f64; 2]; 13] = [
+        [10.0, 0.0],
+        [10.0, k],
+        [k, 10.0],
+        [0.0, 10.0],
+        [-k, 10.0],
+        [-10.0, k],
+        [-10.0, 0.0],
+        [-10.0, -k],
+        [-k, -10.0],
+        [0.0, -10.0],
+        [k, -10.0],
+        [10.0, -k],
+        [10.0, 0.0],
+    ];
+    let point = |n: usize, x: f64, y: f64, z: f64| format!("#{n}=CARTESIAN_POINT('',({x:.12},{y:.12},{z:.12}));\n");
+    let list = |from: usize, count: usize, step: usize| (0..count).map(|i| format!("#{}", from + i * step)).collect::<Vec<_>>().join(",");
+    let mut t = String::from(HEAD);
+    // The surface: rows of the section at z = 0 and z = 25 (#100.. in pairs).
+    for (i, [x, y]) in section.iter().enumerate() {
+        t += &(point(100 + 2 * i, *x, *y, 0.0) + &point(101 + 2 * i, *x, *y, 25.0));
+    }
+    let rows = (0..13).map(|i| format!("(#{},#{})", 100 + 2 * i, 101 + 2 * i)).collect::<Vec<_>>().join(",");
+    t += &format!(
+        "#130=B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({rows}),.UNSPECIFIED.,.T.,.F.,.F.,(4,3,3,3,4),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.);\n"
+    );
+    // The bottom curve (#200..) and the top curve on z = 20 + 0.05 x (#220..).
+    for (i, [x, y]) in section.iter().enumerate() {
+        t += &(point(200 + i, *x, *y, 0.0) + &point(220 + i, *x, *y, 20.0 + 0.05 * x));
+    }
+    for (curve, from) in [(240, 200), (241, 220)] {
+        t += &format!(
+            "#{curve}=B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,3,3,4),(0.,1.,2.,3.,4.),.UNSPECIFIED.);\n",
+            list(from, 13, 1)
+        );
+    }
+    // Vertices: the bottom one on the seam, the top one 0.0001 mm off it.
+    t += &(point(250, 10.0, 0.0, 0.0) + &point(251, 10.0, 0.0001, 20.5));
+    t += "#252=VERTEX_POINT('',#250);\n#253=VERTEX_POINT('',#251);\n";
+    t += "#254=DIRECTION('',(0.,0.,1.));\n#255=VECTOR('',#254,1.);\n#256=LINE('',#250,#255);\n";
+    t += "#260=EDGE_CURVE('',#252,#252,#240,.T.);\n#261=EDGE_CURVE('',#253,#253,#241,.T.);\n#262=EDGE_CURVE('',#252,#253,#256,.T.);\n";
+    // The side: the bottom along u, up the seam, the top back, down the seam.
+    t += "#270=ORIENTED_EDGE('',*,*,#260,.T.);\n#271=ORIENTED_EDGE('',*,*,#262,.T.);\n#272=ORIENTED_EDGE('',*,*,#261,.F.);\n#273=ORIENTED_EDGE('',*,*,#262,.F.);\n";
+    t += "#274=EDGE_LOOP('',(#270,#271,#272,#273));\n#275=FACE_OUTER_BOUND('',#274,.T.);\n#276=ADVANCED_FACE('',(#275),#130,.T.);\n";
+    // The bottom cap (its plane facing +z, used against it) and the tilted top.
+    t += "#280=CARTESIAN_POINT('',(0.,0.,0.));\n#281=DIRECTION('',(1.,0.,0.));\n#282=AXIS2_PLACEMENT_3D('',#280,#254,#281);\n#283=PLANE('',#282);\n";
+    t += "#284=ORIENTED_EDGE('',*,*,#260,.F.);\n#285=EDGE_LOOP('',(#284));\n#286=FACE_OUTER_BOUND('',#285,.T.);\n#287=ADVANCED_FACE('',(#286),#283,.F.);\n";
+    let n = 1.0 / (1.0f64 + 0.0025).sqrt();
+    t += &format!(
+        "#290=CARTESIAN_POINT('',(0.,0.,20.));\n#291=DIRECTION('',({:.15},0.,{:.15}));\n#292=DIRECTION('',({:.15},0.,{:.15}));\n",
+        -0.05 * n,
+        n,
+        n,
+        0.05 * n
+    );
+    t += "#293=AXIS2_PLACEMENT_3D('',#290,#291,#292);\n#294=PLANE('',#293);\n";
+    t += "#295=ORIENTED_EDGE('',*,*,#261,.T.);\n#296=EDGE_LOOP('',(#295));\n#297=FACE_OUTER_BOUND('',#296,.T.);\n#298=ADVANCED_FACE('',(#297),#294,.T.);\n";
+    t += "#300=CLOSED_SHELL('',(#276,#287,#298));\n#301=MANIFOLD_SOLID_BREP('seam-tube',#300);\n#302=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#301),#70);\n";
+    t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)");
+    t += TAIL;
+
+    // The section's area (½∮ x dy - y dx) and length, arc by arc.
+    let (nodes, weights) = gauss_legendre_16();
+    let (mut area, mut length) = (0.0, 0.0);
+    for arc in section[..13].windows(4).step_by(3) {
+        let at = |u: f64, k: usize| {
+            let b = [(1.0 - u).powi(3), 3.0 * u * (1.0 - u).powi(2), 3.0 * u * u * (1.0 - u), u.powi(3)];
+            (0..4).map(|i| b[i] * arc[i][k]).sum::<f64>()
+        };
+        let d = |u: f64, k: usize| {
+            let b = [-3.0 * (1.0 - u).powi(2), 3.0 * (1.0 - u) * (1.0 - 3.0 * u), 3.0 * u * (2.0 - 3.0 * u), 3.0 * u * u];
+            (0..4).map(|i| b[i] * arc[i][k]).sum::<f64>()
+        };
+        for (&x, &w) in nodes.iter().zip(&weights) {
+            let u = 0.5 * (x + 1.0);
+            area += 0.5 * w * 0.5 * (at(u, 0) * d(u, 1) - at(u, 1) * d(u, 0));
+            length += 0.5 * w * d(u, 0).hypot(d(u, 1));
+        }
+    }
+    assert!((area - 314.2472).abs() < 1e-3 && (length - 62.8407).abs() < 1e-3, "{area} {length}");
+    let (volume, surface) = (20.0 * area, area + area * (1.0f64 + 0.0025).sqrt() + 20.0 * length);
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    // The vertex's gap is kept as its tolerance (a warning says so); nothing is left out.
+    assert!(
+        !imp.warnings.iter().any(|w| w.contains("left out") || w.contains("imported as surfaces") || w.contains("not supported")),
+        "{:?}",
+        imp.warnings
+    );
+    let body = &imp.bodies[0];
+    assert!(body.closed && body.body.face_count() == 3, "{:?}", imp.warnings);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, volume) < 1e-5, "volume {} vs {volume}", m.volume);
+    assert!(rel(m.area, surface) < 1e-5, "area {} vs {surface}", m.area);
+}
+
 // The CAx-IF geometric validation properties a file states for its parts (volume, surface area,
 // centre), checked against the bodies our reader built. Expected figures come from the parts'
 // own dimensions: the washer of `tests/step-conformance` is a ring 20 mm out, 5 mm in and 3 mm

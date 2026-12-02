@@ -20,8 +20,7 @@
 //! (`SmCurve::Length`), the ray point solves and property solves that reach
 //! `SmCurve::LocalPropertyAnalysis`, and every curve/curve solve and intersection
 //! (`SmFindCCNormalENFO::Evaluate`, `SmCCIntersectENFO::Evaluate`). `CrvsFixGaps`
-//! cases that delete a duplicate curve (a use after free upstream, see
-//! `plan/findings.md`) are generated and record the port's result.
+//! cases that delete a duplicate curve (a use after free upstream) are generated and record the port's result.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

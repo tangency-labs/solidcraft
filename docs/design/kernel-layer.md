@@ -433,8 +433,15 @@ Each conversion is counted per call site, so the rig shows what each stage still
   normals, triangles, `tri_face`, edge polylines), and the per-feature data. They are defined once,
   in a crate that belongs to no kernel, and both the app and solidcore depend on it. They are not
   copied into a SolidCraft version, which would be a second implementation of one job.
-- **The rule for new code:** if it needs a body's insides, it goes in the kernel. If it is maths on
-  plain values, it goes in the neutral crate.
+- **A feature's maths is the app's.** Maths on plain values one feature owns (a cell grid's layout
+  in a sketch region, hole spacing, frame member lines, a tube cope's template, a shaft spline's
+  teeth, a flat pattern) lives in that feature's SolidCraft crate (`crates/features-*`,
+  `crates/develop`, `crates/mesh-fit`). It is not a kernel job and not a `kernel-api` family, so
+  no second kernel re-implements it; it hands the kernel bodies, curves or surfaces only to build
+  or cut.
+- **The rule for new code:** if it computes on a body, its curves or its surfaces, it goes in the
+  kernel. If it is one feature's maths on plain values, it goes in that feature's crate. If it is
+  plain-value maths the kernel needs too, it goes in the neutral crate.
 
 #### The neutral crate: `cad-values` (amendment, 2026-12-01)
 

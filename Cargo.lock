@@ -6084,9 +6084,7 @@ dependencies = [
 name = "solidcore"
 version = "1.0.1"
 dependencies = [
- "serde",
- "spade",
- "thiserror 2.0.21",
+ "solidcore-kernel",
 ]
 
 [[package]]
@@ -6106,6 +6104,15 @@ version = "0.1.0"
 dependencies = [
  "solidcore",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-kernel"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "spade",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6286,7 +6293,12 @@ dependencies = [
 name = "solidcraft-develop"
 version = "0.54.0"
 dependencies = [
+ "cad-values",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-record",
  "solidcraft-kernel",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 
@@ -6306,6 +6318,8 @@ dependencies = [
  "solidcraft-color",
  "solidcraft-derive",
  "solidcraft-develop",
+ "solidcraft-features-drawing",
+ "solidcraft-features-plastic",
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -6357,10 +6371,14 @@ dependencies = [
  "solidcraft-develop",
  "solidcraft-doc",
  "solidcraft-dynamics",
+ "solidcraft-features-cam",
+ "solidcraft-features-drawing",
+ "solidcraft-features-plastic",
  "solidcraft-geom",
  "solidcraft-icon-svg",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-mesh-fit",
  "solidcraft-panel-layout",
  "solidcraft-profile",
  "solidcraft-render",
@@ -6393,6 +6411,101 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-features-cam"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-features-cell-grid"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-record",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-features-drawing"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-geom",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-features-fabrication"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-features-holes",
+]
+
+[[package]]
+name = "solidcraft-features-frames"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcraft-features-holes"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcraft-features-plastic"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-develop",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+]
+
+[[package]]
+name = "solidcraft-features-shaft-spline"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-features-frames",
+]
+
+[[package]]
+name = "solidcraft-features-weld"
+version = "0.54.0"
+dependencies = [
+ "serde_json",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcore-tess",
+]
+
+[[package]]
 name = "solidcraft-format"
 version = "0.54.0"
 dependencies = [
@@ -6410,6 +6523,7 @@ dependencies = [
  "serde_json",
  "solidcore-record",
  "solidcore-tess",
+ "solidcraft-features-weld",
  "solidcraft-kernel-services",
  "thiserror 2.0.21",
  "unicode-general-category",
@@ -6513,10 +6627,17 @@ dependencies = [
  "solidcore-record",
  "solidcore-step",
  "solidcore-tess",
+ "solidcraft-features-cell-grid",
+ "solidcraft-features-drawing",
+ "solidcraft-features-fabrication",
+ "solidcraft-features-frames",
+ "solidcraft-features-holes",
+ "solidcraft-features-shaft-spline",
  "solidcraft-geom",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
+ "solidcraft-mesh-fit",
  "solidcraft-profile",
  "solidcraft-smlib",
  "spade",
@@ -6584,6 +6705,17 @@ name = "solidcraft-mcp-server"
 version = "0.54.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "solidcraft-mesh-fit"
+version = "0.54.0"
+dependencies = [
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "spade",
 ]
 
 [[package]]
