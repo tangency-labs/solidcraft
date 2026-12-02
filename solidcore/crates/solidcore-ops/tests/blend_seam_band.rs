@@ -348,3 +348,106 @@ fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
         "Status(1006)",
     );
 }
+
+/// Rotating the cut around the stock's axis changes its position relative to the seam,
+/// while leaving the volume of the cut and rounded part invariant (#24782).
+#[test]
+fn a_swept_cut_rounds_at_the_cylinder_seam() {
+    use solidcore_ops::sweep::{extrude, sweep_placed, Curve, DraftCorner, SweepFrame};
+    use solidcore_ops::tangent_chain;
+    use std::f64::consts::PI;
+
+    all_fixes();
+    for (seam, angle) in [
+        (0.0_f64, 10.0_f64),
+        (0.0, 0.0),
+        (0.0, 5.0),
+        (90.0, 0.0),
+        (90.0, 90.0),
+        (90.0, 95.0),
+    ] {
+        let (seam_sin, seam_cos) = seam.to_radians().sin_cos();
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let rotate = |[x, y, z]: [f64; 3]| [cos * x - sin * y, sin * x + cos * y, z];
+        let line = |start, end| Curve::Line {
+            start: rotate(start),
+            end: rotate(end),
+        };
+        let stock = extrude(
+            &[Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [seam_cos, seam_sin, 0.0],
+                radius: 10.0,
+                start: 0.0,
+                end: 2.0 * PI,
+            }],
+            [0.0, 0.0, -1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let [a, b, c, d, e] = [
+            [0.0, 1.25, -10.5],
+            [0.0, -1.25, -10.5],
+            [0.0, -1.25, -6.25],
+            [0.0, 0.0, -5.0],
+            [0.0, 1.25, -6.25],
+        ];
+        let profile = [line(a, b), line(b, c), line(c, d), line(d, e), line(e, a)];
+        let path = [
+            line([0.0, 0.0, -12.0], [7.25, 0.0, -12.0]),
+            Curve::Arc {
+                center: rotate([7.25, -1.5, -12.0]),
+                axis: [0.0, 0.0, -1.0],
+                reference: rotate([0.0, 1.0, 0.0]),
+                radius: 1.5,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([8.75, -1.5, -12.0], [8.75, -9.5, -12.0]),
+        ];
+        let (cut, _, _) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
+        let part = boolean(stock, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let cut_volume = part.volume(1e-8).unwrap();
+        assert!(
+            (cut_volume - 6_128.769_529_474).abs() < 1e-5,
+            "cut at {angle}°: {cut_volume}"
+        );
+        let pick = edge_at(&part, rotate([9.951_362_435, -0.985_081_565, -8.0]));
+        let edges = tangent_chain(&part, None, &[pick], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        let made = blend(&part, Blend::Round, &edges, &[0.25], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("fillet at {angle}° with seam at {seam}°: {err:?}"));
+        assert!(made.dropped.iter().all(|&dropped| !dropped));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let fillet_volume = part.volume(1e-8).unwrap();
+        assert!(
+            (fillet_volume - 6_128.069_499_031).abs() < 1e-5,
+            "fillet at {angle}° with seam at {seam}°: {fillet_volume}"
+        );
+
+        let (k, mut body) = kernel_copy(&part);
+        let mut stock_seams = 0;
+        for edge_id in body.edge_list().to_vec() {
+            if !edge::is_seam(&k, &mut body, edge_id).unwrap() {
+                continue;
+            }
+            let on = edge::interval(&body, edge_id).unwrap();
+            let middle = edge::curve(&body, edge_id)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, on.evaluate(0.5))
+                .unwrap();
+            if (middle.x.hypot(middle.y) - 10.0).abs() < 1e-7 {
+                assert!((middle.x - 10.0 * seam_cos).abs() < 1e-7);
+                assert!((middle.y - 10.0 * seam_sin).abs() < 1e-7);
+                stock_seams += 1;
+            }
+        }
+        assert!(stock_seams > 0, "stock seam at {seam}°");
+    }
+}
