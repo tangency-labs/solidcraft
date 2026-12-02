@@ -158,8 +158,7 @@ pub fn offset_closed_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bo
 /// lie on one, else a clamped cubic spline through every one of them.
 #[must_use]
 pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
-    let points: Vec<solidcore::math::Vec2> = points.iter().copied().map(|x| x.clone()).collect();
-    (&k::curve_through(&points)).to_vec()
+    k::curve_through(points)
 }
 
 /// Where the flat is cut at one end of a bend's zone that a tear bend relief parts
@@ -170,8 +169,7 @@ pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
 /// by `place`. `None` when the zone's end has no way or no corner reaches past `from`.
 #[must_use]
 pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
-    k::tear_slit(from.clone(), to.clone(), depth, &ends.clone(), at, &solidcore_convert::loop2(outline), &place.clone())
-        .map(|s| s.map(|x| x.clone()))
+    k::tear_slit(from, to, depth, ends, at, outline, place)
 }
 
 /// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
@@ -242,7 +240,7 @@ pub fn cut_holes(
     let holes: Vec<(k::Circle, u64, bool)> = holes.iter().map(|&((c, r), field, cut)| ((c.clone(), r), field, cut)).collect();
     let keep_out: Vec<_> = keep_out.iter().map(|x| x.clone()).collect();
     let cut = k::cut_holes(&panels, &material, &bends, &holes, &keep_out)?;
-    Ok(cut.into_iter().map(|h| h.map(|(i, outline)| (i, solidcore_convert::record_loop2(&outline)))).collect())
+    Ok(cut.into_iter().map(|h| h.map(|(i, outline)| (i, outline))).collect())
 }
 
 /// A sheet's panels, their material and its bends' zones in the kernel's own types, for its
@@ -251,7 +249,7 @@ fn hole_sheet(
     panels: &[HolePanel],
     material: &[(usize, Region2)],
     bends: &[HoleBend],
-) -> (Vec<k::HolePanel>, Vec<(usize, solidcore::prism::profile::Region2)>, Vec<k::HoleBend>) {
+) -> (Vec<k::HolePanel>, Vec<(usize, Region2)>, Vec<k::HoleBend>) {
     let panels = panels.iter().map(|x| x.clone()).collect();
     let material = material.iter().map(|(i, g)| (*i, g.clone())).collect();
     let bends = bends
@@ -271,7 +269,7 @@ pub fn zone_middle(zone: &Zone) -> Vec2 {
 /// ([`solidcore::prism::profile::Region2::extent_along`]).
 #[must_use]
 pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
-    region.clone().extent_along(direction.clone(), eps)
+    solidcraft_kernel::affine::region_extent_along(region, direction, eps)
 }
 
 /// Whether the lines of two bends in the flat cross ([`crate::flat::zones_cross`]).
@@ -466,7 +464,7 @@ impl Rigid2Ops for Rigid2 {
         (&self.clone().seg(&s.clone())).clone()
     }
     fn loop2(&self, l: &Loop2) -> Loop2 {
-        solidcore_convert::record_loop2(&self.clone().loop2(&solidcore_convert::loop2(l)))
+        self.clone().loop2(l)
     }
     fn region(&self, r: &Region2) -> Region2 {
         (&self.clone().region(&r.clone())).clone()
@@ -688,8 +686,7 @@ pub fn bead_footprint(b: &Bead, t: f64) -> Result<[Vec2; 4], BeadRefusal> {
 /// # Errors
 /// The kernel's [`BeadRefusal`]: a section that does not fit, or an outline it cannot place.
 pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgainst, BeadRefusal> {
-    let l = solidcore::prism::profile::Loop2 { segs: l.segs.iter().map(|x| x.clone()).collect() };
-    k::bead_against(&b.clone(), t, &l, near)
+    k::bead_against(b, t, l, near)
 }
 
 /// Whether the segment from `a` to `b` lies wholly in `region`

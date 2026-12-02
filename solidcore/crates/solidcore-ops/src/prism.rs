@@ -827,6 +827,14 @@ pub fn region_reach_lower_projected(
     let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
     let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
     reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
+
+/// How far `region` reaches along the unit `d`, as its least and greatest coordinates along
+/// it, each within `eps` ([`kp::Region2::extent_along`]). `None` for a `d` that is not finite
+/// and of unit length, an `eps` that is not finite and positive, an empty or malformed loop,
+/// or a span that will not tighten.
+#[must_use]
+pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    convert::region2(region).extent_along(convert::vec2(d), eps)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).

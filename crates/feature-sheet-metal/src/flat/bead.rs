@@ -29,7 +29,7 @@ use super::layout::crossings;
 use solidcraft_math::prelude::*;
 use solidcraft_math::Rigid3;
 use cad_values::{Vec2, Vec3};
-use solidcore::prism::placement::LoopPlacement;
+use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement};
 use cad_values::{Loop2, Region2, Seg2};
 
 /// The narrowest a bead's crown, and the shortest its crown line, may be (mm).
@@ -615,7 +615,7 @@ pub fn bead_form(fold: &Fold, b: &Bead, t: f64) -> Result<BeadForm, BeadRefusal>
         let x = if b.far { p.x } else { -p.x };
         let q = b.a + g.ex * x + g.ey * p.y;
         let depth = if b.far { t + p.z } else { -p.z };
-        fold.surface_point(b.panel, q, depth).filter(|v| VecExt::is_finite(*v)).ok_or(BeadRefusal::Unplaced)
+        fold.surface_point(b.panel, q, depth).filter(|v| v.is_finite()).ok_or(BeadRefusal::Unplaced)
     };
     // Which side of the centreline −ξ is on, seen from the sheet's surface: −ξ is the chart's
     // `ex` side unless the bead stands out of the far face (see `w`), and `ex` is the
@@ -703,7 +703,7 @@ pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgains
     };
     let footprint = g.footprint_loop(b, 0.0);
     let tol = near.max(CONTACT_TOL);
-    if let (Some(fp), Some(lp)) = (footprint.placement(l, tol), l.placement(&footprint, tol)) {
+    if let (Some(fp), Some(lp)) = (loop_placement(&footprint, l, tol), loop_placement(l, &footprint, tol)) {
         return Ok(match (fp, lp) {
             (LoopPlacement::Crossing | LoopPlacement::Coincident, _) | (_, LoopPlacement::Crossing | LoopPlacement::Coincident) => BeadAgainst::Meets,
             (LoopPlacement::Inside, _) => BeadAgainst::Inside,
@@ -716,7 +716,7 @@ pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgains
         return Ok(BeadAgainst::Meets);
     }
     let first = |lp: &Loop2| lp.segs.first().map(Seg2::start);
-    let held = |by: &Loop2, p: Option<Vec2>| p.and_then(|p| by.holds(p)).ok_or(BeadRefusal::Undecided);
+    let held = |by: &Loop2, p: Option<Vec2>| p.and_then(|p| loop_holds(by, p)).ok_or(BeadRefusal::Undecided);
     if held(l, first(&grown))? {
         Ok(BeadAgainst::Inside)
     } else if held(&grown, first(l))? {
@@ -731,9 +731,9 @@ pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgains
 #[must_use]
 pub fn segment_in_region(region: &Region2, a: Vec2, b: Vec2) -> Option<bool> {
     let held = |p: Vec2| -> Option<bool> {
-        let mut inside = region.outer.holds(p)?;
+        let mut inside = loop_holds(&region.outer, p)?;
         for h in &region.holes {
-            inside = inside && !h.holds(p)?;
+            inside = inside && !loop_holds(h, p)?;
         }
         Some(inside)
     };

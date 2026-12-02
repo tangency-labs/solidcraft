@@ -2,8 +2,8 @@
 //! made before the interface existed, its refusal's words kept whole.
 
 use solidcore_ops::{affine as ops, prism};
-use solidcore_record::{Loop2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad};
 
 use super::Solidcore;
 
@@ -179,6 +179,19 @@ impl Affine for Solidcore {
 
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool> {
         prism::loop_holds(lp, p)
+    }
+
+    fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
+        Some(match prism::loop_placement(a, b, tol)? {
+            prism::LoopPlacement::Inside => LoopPlacement::Inside,
+            prism::LoopPlacement::Outside => LoopPlacement::Outside,
+            prism::LoopPlacement::Coincident => LoopPlacement::Coincident,
+            prism::LoopPlacement::Crossing => LoopPlacement::Crossing,
+        })
+    }
+
+    fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+        prism::region_extent_along(region, d, eps)
     }
 
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {
