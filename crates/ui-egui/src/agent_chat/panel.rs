@@ -1726,12 +1726,16 @@ fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[R
     let above = anchor.y - size.y - 8.0;
     let y = if above >= bounds.top() { above } else { (anchor.y + 8.0).clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())) };
     let pos = pos2(x, y);
-    let area = egui::Area::new(Id::unique("sc_agent_chat_quote_popup")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-        ui_kit::scope(ui, |ui| {
-            ui.spacing_mut().button_padding = vec2(14.0, 7.0);
-            ui_kit::button(ui, RichText::new(format!("“ {}", tr!("ui.agent_chat_quote"))).size(t.font_heading).semibold(), ui_kit::Button::Normal)
-        })
-    });
+    let area = ui_kit::Container::new(ctx, Surface::Viewport)
+        .area(Id::unique("sc_agent_chat_quote_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui_kit::scope(ui, |ui| {
+                ui.spacing_mut().button_padding = vec2(14.0, 7.0);
+                ui_kit::button(ui, RichText::new(format!("“ {}", tr!("ui.agent_chat_quote"))).size(t.font_heading).semibold(), ui_kit::Button::Normal)
+            })
+        });
     let resp = area.inner;
     chat.quote_anchor.button_rect = Some(resp.rect);
     chat.quote_anchor.button_size = Some(resp.rect.size());
@@ -3435,7 +3439,7 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
         if let Some(pill) = over_pick.and_then(|s| chat.pills.iter().find(|p| p.id == s.id)) {
             chat.hovered = Some(Hovered::Pill(pill.id));
             let tip = pill.context.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join("\n");
-            return out.response.response.on_hover_text(tip);
+            return out.response.response.backing_on_hover_text(tip);
         }
         let over_quote = pills::quote_spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
         if let Some(quote) = over_quote.and_then(|s| chat.quotes.iter().find(|q| q.id == s.id)) {
@@ -3988,7 +3992,9 @@ mod tests {
             // The conversation is drawn in the room it has before it scrolls (#17355).
             let mut output = ctx.run_ui(input, |ui| {
                 let room = ui.available_height();
-                ui_kit::scope(ui, |ui| conversation(&mut app.agent_chat, &view, ui, room))
+                ui_kit::scope(ui, |ui| {
+                    conversation(&mut app.agent_chat, &view, ui, room);
+                })
             });
             output.textures_delta.clear();
         };
