@@ -4,27 +4,28 @@
 //! Deviations: no upstream counterpart. No recursion.
 
 use super::topology::{self, Face, Region, Side};
-use solidcore::boolean::api_brep::{Boolean2dOutcome, boolean, boolean_2d};
-use solidcore::curve::curve::Curve;
-use solidcore::curve::line::Line;
-use solidcore::error::mass::MassFailure;
-use solidcore::error::topology::TopologyFailure;
-use solidcore::eval::Frame;
-use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::axis2_placement::Axis2Placement;
-use solidcore::geom::extent2d::Extent2d;
-use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::{brep_volume_default, no_unsure_region};
-use solidcore::math::{Vec2, Vec3};
-use solidcore::primitive::api_trim_ops::create_planar_faces;
-use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::profile::{Region2, Seg2, axes, check_regions, curve_on_frame, to_local, to_world};
-use solidcore::prism::sheet::sheet_regions;
-use solidcore::surface::cone::Cone;
-use solidcore::surface::plane::Plane;
-use solidcore::surface::surface::Surface;
-use solidcore::topology::brep::is_outward_solid;
-use solidcore::{Brep, Result, SolidError};
+use crate::boolean::api_brep::{Boolean2dOutcome, boolean, boolean_2d};
+use crate::curve::curve::Curve;
+use crate::curve::line::Line;
+use crate::error::mass::MassFailure;
+use crate::error::topology::TopologyFailure;
+use crate::eval::Frame;
+use crate::geom::a_object::BooleanOperation;
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
+use crate::kernel::Kernel;
+use crate::mass::integrator::properties::{brep_volume_default, no_unsure_region};
+use crate::math::det;
+use crate::math::{Vec2, Vec3};
+use crate::primitive::api_trim_ops::create_planar_faces;
+use crate::primitive::primitive_creation::Boolean2d;
+use crate::prism::profile::{Region2, Seg2, axes, check_regions, curve_on_frame, to_local, to_world};
+use crate::prism::sheet::sheet_regions;
+use crate::surface::cone::Cone;
+use crate::surface::plane::Plane;
+use crate::surface::surface::Surface;
+use crate::topology::brep::is_outward_solid;
+use crate::{Brep, Result, SolidError};
 
 const PROFILE_TOLERANCE: f64 = 1e-7;
 const VOLUME_ACCURACY: f64 = 1e-8;
@@ -117,7 +118,7 @@ fn extrude_one(k: &mut Kernel, frame: &Frame, region: &Region2, height: f64) -> 
             Seg2::Arc { center, radius, start, sweep } => {
                 // The analytic support and its form share the first increasing-angle meridian.
                 let first = start + sweep.min(0.);
-                let radial = x * first.cos() + y * first.sin();
+                let radial = x * det::cos(first) + y * det::sin(first);
                 let mut placement = Axis2Placement::IDENTITY;
                 placement.set_step_canonical(to_world(frame, center, 0.), normal, radial)?;
                 let mut cylinder = Cone::new_cylinder_bounded(
@@ -159,7 +160,7 @@ pub(super) fn intersection_area(k: &mut Kernel, a: &Region2, b: &Region2, tolera
             Err(error)
                 if matches!(
                     error.topology_failure(),
-                    Some(TopologyFailure::NoPlaneThroughCurves { class: solidcore::error::ErrorKind::InvalidInput })
+                    Some(TopologyFailure::NoPlaneThroughCurves { class: crate::error::ErrorKind::InvalidInput })
                 ) && error
                     .cause()
                     .is_some_and(|cause| matches!(cause.topology_failure(), Some(TopologyFailure::LoopWithoutNormal)) && cause.cause().is_none()) =>

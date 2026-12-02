@@ -20,10 +20,10 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore::kernel::Kernel;
-use solidcore::math::{Vec2, Vec3};
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
-use solidcore::{Brep, Result, SolidError};
+use crate::kernel::Kernel;
+use crate::math::{Vec2, Vec3, det};
+use crate::prism::profile::{Loop2, Region2, Seg2};
+use crate::{Brep, Result, SolidError};
 
 use super::curves::certified;
 use super::geometry::{MeshPlane, PlanarVector, distance_to_segment};
@@ -50,13 +50,13 @@ pub(super) fn reconstruct(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Res
 
 /// The answer of [`reconstruct`] from the candidate's. An error that may stand for a kernel
 /// failure status is [`Refused::Failed`]; one that no status stands for (a stop the caller asked
-/// for, an unported call, a port invariant), which [`solidcore::error::native_failure`] passes on,
+/// for, an unported call, a port invariant), which [`crate::error::native_failure`] passes on,
 /// stays an error.
 pub(super) fn refusal(candidate: Result<Option<Brep>>) -> Result<std::result::Result<Brep, Refused>> {
     match candidate {
         Ok(Some(body)) => Ok(Ok(body)),
         Ok(None) => Ok(Err(Refused::NotAnIntersection)),
-        Err(error) => match solidcore::error::native_failure::<()>(Err(error.clone())) {
+        Err(error) => match crate::error::native_failure::<()>(Err(error.clone())) {
             Ok(_) => Ok(Err(Refused::Failed(error))),
             Err(_) => Err(error),
         },
@@ -150,10 +150,10 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
             // the Boolean builds; where one fails, [`Refused::Failed`] keeps the facets.
             let mut outer = hole.reversed();
             for seg in &mut outer.segs {
-                if let Seg2::Arc { start, sweep, .. } = seg
-                    && sweep.abs() >= TAU
-                {
-                    *start += FRAC_PI_2;
+                if let Seg2::Arc { start, sweep, .. } = seg {
+                    if sweep.abs() >= TAU {
+                        *start += FRAC_PI_2;
+                    }
                 }
             }
             let tool = Region2 { outer, holes: Vec::new() };
@@ -179,7 +179,7 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     let Some(volume) = native::volume(k, &mut body)? else {
         return Ok(None);
     };
-    if !original.is_finite() || original <= 0. || (volume - original).abs() > area * tolerance + epsilon * size.powi(2) {
+    if !original.is_finite() || original <= 0. || (volume - original).abs() > area * tolerance + epsilon * det::powi(size, 2) {
         return Ok(None);
     }
     Ok(Some(body))
@@ -218,7 +218,7 @@ pub(super) fn circle(hole: &Loop2) -> Option<(Vec2, f64)> {
 /// it holds. A turn back on itself (half a turn at a corner) or a second time round is not.
 pub(super) fn convex(outline: &Loop2, straight: f64) -> bool {
     // A segment's direction where it starts and ends, and which way it turns between.
-    let tangent = |angle: f64, sweep: f64| Vec2::new(-angle.sin(), angle.cos()) * sweep.signum();
+    let tangent = |angle: f64, sweep: f64| Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum();
     let mut ends = Vec::new();
     for seg in &outline.segs {
         match *seg {
@@ -236,7 +236,7 @@ pub(super) fn convex(outline: &Loop2, straight: f64) -> bool {
     }
     let mut turns = ends.iter().map(|end| end.2).collect::<Vec<_>>();
     for (before, after) in ends.iter().zip(ends.iter().cycle().skip(1)) {
-        let turn = before.1.cross(after.0).atan2(before.1.dot(after.0));
+        let turn = det::atan2(before.1.cross(after.0), before.1.dot(after.0));
         if turn.abs() >= PI - straight {
             return false;
         }

@@ -1,16 +1,15 @@
 //! The mesh reconstruction operation at the record boundary. The kernel fits and certifies
 //! the geometry. This call converts positions on the way in and the resulting solid on the way out.
 
-pub use crate::mesh_reconstruction::{FACE_ORDER_VERSION, ReconstructionKind};
-use crate::mesh_reconstruction::{MAX_TRIANGLES, reconstruct};
+pub use solidcore::mesh_reconstruction::{FACE_ORDER_VERSION, ReconstructionKind};
+use solidcore::mesh_reconstruction::{MAX_TRIANGLES, reconstruct};
 use solidcore_convert::vec3;
-use cad_values::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::{Vec3, brep::Brep};
 
+use crate::body::Body;
+use crate::session::run;
+use crate::{Error, Result};
 use solidcore::SolidError;
-use solidcore_ops::body::Body;
-use solidcore_ops::session::run;
-use solidcore_ops::{Error, Result};
 
 /// A converted source mesh at the record boundary.
 #[derive(Clone, Debug)]
@@ -72,7 +71,7 @@ mod tests {
         assert_eq!(faceted.kind, ReconstructionKind::Faceted);
         assert_eq!(faceted.body.faces.len(), 8);
         faceted.body.validate_built().unwrap();
-        assert!((solidcore_ops::faceted::faceted_volume(&faceted.body).unwrap().unwrap() - 4. / 3.).abs() < 1e-10);
+        assert!((crate::faceted::faceted_volume(&faceted.body).unwrap().unwrap() - 4. / 3.).abs() < 1e-10);
         let (body, _) = Body::from_record(&faceted.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 4. / 3.).abs() < 1e-7);
     }

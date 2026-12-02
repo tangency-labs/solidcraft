@@ -356,9 +356,3 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     }
     Ok(Plan { plane, profile: Region2 { outer, holes: Vec::new() }, start, end, contacts })
 }
-
-#[cfg(test)]
-pub(crate) fn conic_share(w: f64) -> Result<f64> {
-    // The kernel's own closed form, tested here since it left the kernel's prism tests.
-    solidcore::prism::profile::conic_factor(w).map(|(value, _)| value).ok_or_else(|| invalid("gusset support edge has a conic weight that isn't positive"))
-}

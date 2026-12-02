@@ -28,6 +28,14 @@ pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option
     }
 }
 
+/// The least-squares plane through `points` within `tolerance`: a point on it and its unit
+/// normal, `None` for a set that is a point or a line.
+pub fn best_fit_plane(points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.best_fit_plane(points, tolerance),
+    }
+}
+
 /// The finite point where the line meets a plane.
 pub fn line_plane_point(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec3> {
     match which(OpKind::Points) {

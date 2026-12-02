@@ -2,13 +2,13 @@
 //! interface existed.
 
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
-use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, TrimKeep};
+use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, FootBlendEdge, Modelling, Primitive, RevolveSides, Taper, TrimKeep};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
 use crate::SplitTool;
 
 use super::Solidcore;
-use crate::Result;
+use crate::{KernelError, Result};
 use crate::body::Body;
 
 impl Modelling for Solidcore {
@@ -64,6 +64,19 @@ impl Modelling for Solidcore {
 
     fn fillet_setback(&self, body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
         crate::blend::fillet_setback(body, edges, radius, setbacks)
+    }
+
+    fn foot_blend_bodies(&self, bodies: &[&Body], edges: &[FootBlendEdge], sagitta: f64) -> Result<Vec<Body>> {
+        let forms = bodies.iter().map(|b| b.ops_body_result("a blend set by its legs", || KernelError::Invalid("a mesh body has no edges".into()))).collect::<Result<Vec<_>>>()?;
+        let ops: Vec<&solidcore_ops::Body> = forms.iter().map(|f| &f.0).collect();
+        let joints: Vec<_> = edges.iter().map(|e| solidcore_ops::bead::Joint::Edge { body: e.body, edge: e.edge, legs: e.legs, faces: e.faces }).collect();
+        let made = solidcore_ops::bead::beads(&ops, &joints, sagitta).map_err(ops_failure)?;
+        made.iter().map(|b| Body::from_record(b.to_record().map_err(ops_failure)?.0)).collect()
+    }
+
+    fn foot_blend_span_lengths(&self, body: &Body, edge: usize, spans: &[(f64, f64)]) -> Result<Vec<f64>> {
+        let form = body.ops_body_result("a blend set by its legs", || KernelError::Invalid("a mesh body has no edges".into()))?;
+        solidcore_ops::bead::span_lengths(&form.0, edge, spans).map_err(ops_failure)
     }
 
     fn chamfer(&self, body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
@@ -151,5 +164,15 @@ impl Modelling for Solidcore {
 
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Body> {
         crate::helix::loft_to_point_tangent(plane, section, apex)
+    }
+}
+
+/// A refusal of solidcore-ops' blend as the kernel's.
+fn ops_failure(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Argument => KernelError::Invalid(e.to_string()),
+        solidcore_ops::Error::TooLarge { .. } => KernelError::TooLarge(e.to_string()),
+        solidcore_ops::Error::Internal(message) => KernelError::Internal(message),
+        e => KernelError::Failed(e.to_string()),
     }
 }

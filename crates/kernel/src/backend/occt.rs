@@ -29,7 +29,7 @@ use solidcore_ops::sweep::Curve;
 use solidcore_record::brep::Brep;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, Backend, BackendError, BackendId, BoolOp, ChamferSide, Exported, ExtrudeSides, FilletTurn, Modelling, OpKind, Primitive, RevolveSides,
+    Axis2, Backend, BackendError, BackendId, BoolOp, ChamferSide, Exported, ExtrudeSides, FilletTurn, FootBlendEdge, Modelling, OpKind, Primitive, RevolveSides,
     SplitTool, Support, Taper, TrimKeep,
 };
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
@@ -331,6 +331,14 @@ impl Modelling for Occt {
         // The equal chamfer: where a concave chamfer runs off the flat face it rolls on, OCCT
         // fails, and solidcore runs it and carries that face on.
         self.chamfer(body, edges, distance)
+    }
+
+    fn foot_blend_bodies(&self, _bodies: &[&Shape], _edges: &[FootBlendEdge], _sagitta: f64) -> Result<Vec<Shape>, BackendError> {
+        unsupported("a blend set by its legs")
+    }
+
+    fn foot_blend_span_lengths(&self, _body: &Shape, _edge: usize, _spans: &[(f64, f64)]) -> Result<Vec<f64>, BackendError> {
+        unsupported("a blend set by its legs")
     }
 
     fn chamfer_sides_carrying_face(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Shape, BackendError> {
