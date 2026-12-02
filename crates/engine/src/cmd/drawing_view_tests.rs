@@ -5207,6 +5207,22 @@ fn a_section_views_letter_is_given() {
     assert_eq!(letters, ["A", "B"]);
 }
 
+/// A section view is named as ISO 128-44 names one: SECTION and its letter twice, `SECTION A-A`, its
+/// scale under it only when it isn't the sheet's (a section takes its parent's). Words of its own are
+/// kept, and the letter still prints twice.
+#[test]
+fn a_section_view_is_labelled_section_a_a() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let line = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+    let (_, id) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    assert_eq!(s.drawing("test").unwrap().label_text(id).as_deref(), Some("SECTION A-A"));
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = d.views.iter_mut().find(|v| v.id == id).unwrap();
+    Arc::make_mut(view).label.as_mut().unwrap().words = "CUT".into();
+    assert_eq!(d.label_text(id).as_deref(), Some("CUT A-A"));
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
