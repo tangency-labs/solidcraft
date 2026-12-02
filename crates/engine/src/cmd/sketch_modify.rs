@@ -134,7 +134,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "curve: id, at: [x,y] (split at the nearest crossing or constrained point on each side, keeping all pieces. ",
             "At a shared end, the selected curve gets its own end there.) ",
             "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged). ",
-            "A circle needs two distinct boundaries or projected points",
+            "A circle needs two distinct boundaries or projected points. ",
+            "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
+            "the new pieces are in created.wires",
             created_doc!()
         )),
     CommandSpec::new("sketch.scale", "Sketch Scale", crate::checked!("sketch.scale", scale))
@@ -1168,10 +1170,19 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break";
     let points = if p.get("points").is_some() { Some(vec2_list(cmd, p, "points", MAX_BREAK_POINTS)?) } else { None };
     let model_edit = !s.sheet_sketching();
+    // A drawn 3D curve splits at the places picked over it (#23110).
+    if model_edit
+        && let Some(wire) = str_(p, "curve")
+        && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
+    {
+        let at = match points {
+            Some(list) => list,
+            None => vec![req_vec2(cmd, p, "at")?],
+        };
+        let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
+        return reply(cmd, BreakResult { curves: out, sketch: info, created: None, param_warnings: Vec::new() });
+    }
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
-        if let Some(id) = str_(p, "curve").filter(|id| sk.wire_index(id).is_some()) {
-            return Err(bad(cmd, format!("Break supports curves in the sketch plane; `{id}` is a 3D curve")));
-        }
         let ci = curve_arg(sk, p, cmd)?;
         if points.is_none()
             && let Some(end) = break_shared_end(sk, ci, req_vec2(cmd, p, "at")?)
