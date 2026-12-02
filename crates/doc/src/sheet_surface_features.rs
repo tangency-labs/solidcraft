@@ -525,9 +525,23 @@ impl SurfaceSheet {
         }
     }
 
+    /// Whether joint `joint` is a bend whose flange a feature made: an edge flange's
+    /// ([`Self::bend_feature`]), or a face Convert to Sheet Metal turned into a panel (#25526).
+    fn bend_made_by_feature(&self, joint: usize) -> bool {
+        if self.bend_feature(joint).is_some() {
+            return true;
+        }
+        let Some(Joint { b, kind: JointKind::Bend(_), .. }) = self.sheet.joints.get(joint) else { return false };
+        let Some(panel) = self.sheet.panels.get(b.panel) else { return false };
+        matches!(
+            self.recipes.iter().find(|(key, _)| key == &panel.name).map(|(_, made)| made),
+            Some(crate::sheet_surface_convert::PanelMade::Converted { .. })
+        )
+    }
+
     /// The centrally named cap/bend boundary of a flange in the current body.
     pub fn bend_source_edge(&self, joint: usize, body: &crate::ModelBody) -> Result<SheetEdgeName> {
-        if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.body.face_count() || self.bend_feature(joint).is_none() {
+        if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.body.face_count() || !self.bend_made_by_feature(joint) {
             return Err(DocError::reselect("flange source"));
         }
         let names = crate::naming::edge_names(body);
@@ -562,11 +576,7 @@ impl SurfaceSheet {
         if first == second {
             return err("the corner join needs two different bend joints");
         }
-        let flange = |joint| match self.sheet.joints.get(joint) {
-            Some(Joint { b, kind: JointKind::Bend(_), .. }) => Some(b.panel),
-            _ => None,
-        };
-        let (Some(first_panel), Some(second_panel)) = (flange(first), flange(second)) else {
+        let Some([first_panel, second_panel]) = self.corner_panels(first, second) else {
             return err("the corner join needs two existing bend joints");
         };
         let covering_panel = if covering_joint == first {
@@ -631,9 +641,11 @@ impl SurfaceSheet {
                 continue;
             }
             let bend_joint = if panel == first_panel { first } else { second };
-            let Some(Joint { b: anchor, kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(bend_joint) else {
+            let Some(Joint { a: start_side, b: end_side, kind: JointKind::Bend(bend) }) = self.sheet.joints.get(bend_joint) else {
                 return err("the corner's bend is no longer present");
             };
+            // The bend's line on this panel: both anchors are the same line on the sheet.
+            let anchor = if end_side.panel == panel { end_side } else { start_side };
             let (Some(&start), Some(&end)) = (edge.first(), edge.last()) else {
                 return err("the corner has no edge");
             };
@@ -3250,6 +3262,14 @@ impl SurfaceSheet {
     }
 
     fn bend_joint_for_part(&self, part: &SheetPart) -> Option<usize> {
+        let panel = self.panel_for_part(part)?;
+        let mut bends = self.sheet.joints.iter().enumerate().filter(|(_, joint)| joint.b.panel == panel && matches!(joint.kind, JointKind::Bend(_)));
+        let (joint, _) = bends.next()?;
+        bends.next().is_none().then_some(joint)
+    }
+
+    /// The one panel a face of the body belongs to.
+    fn panel_for_part(&self, part: &SheetPart) -> Option<usize> {
         let panel = match part {
             SheetPart::Cap { panel, .. }
             | SheetPart::Rim { panel, .. }
@@ -3260,12 +3280,46 @@ impl SurfaceSheet {
         };
         let mut panels = self.sheet.panels.iter().enumerate().filter(|(_, candidate)| &candidate.name == panel);
         let (panel, _) = panels.next()?;
-        if panels.next().is_some() {
-            return None;
-        }
-        let mut bends = self.sheet.joints.iter().enumerate().filter(|(_, joint)| joint.b.panel == panel && matches!(joint.kind, JointKind::Bend(_)));
+        panels.next().is_none().then_some(panel)
+    }
+
+    /// The bend at a corner on `wall`, a panel bent from no other: the one bend from `wall` to the
+    /// panel the corner's other bend `other` starts from. Convert to Sheet Metal hangs its sheet
+    /// from one of the faces, which may be a wall: that wall's bend to the floor starts from the
+    /// wall, where a flange's bend ends on it (#25526).
+    fn bend_from_wall(&self, wall: usize, other: usize) -> Option<usize> {
+        let Some(Joint { a: base, kind: JointKind::Bend(_), .. }) = self.sheet.joints.get(other) else { return None };
+        let mut bends = self.sheet.joints.iter().enumerate().filter(|(_, joint)| {
+            joint.a.panel == wall && joint.b.panel == base.panel && matches!(joint.kind, JointKind::Bend(_))
+        });
         let (joint, _) = bends.next()?;
         bends.next().is_none().then_some(joint)
+    }
+
+    /// The panels at the corner of bend joints `first` and `second`, in that order: the panel each
+    /// bends to (`b`), as for flanges. Where no rip parts those two, and one bend ends on the
+    /// panel the other starts from, that one counts from the panel it starts from: a wall a
+    /// converted sheet hangs from (see [`Self::bend_from_wall`]).
+    fn corner_panels(&self, first: usize, second: usize) -> Option<[usize; 2]> {
+        let bend = |joint| match self.sheet.joints.get(joint) {
+            Some(Joint { a, b, kind: JointKind::Bend(_) }) => Some((a.panel, b.panel)),
+            _ => None,
+        };
+        let ((first_from, first_to), (second_from, second_to)) = (bend(first)?, bend(second)?);
+        let ripped = |p: usize, q: usize| {
+            self.sheet.joints.iter().any(|joint| {
+                matches!(joint.kind, JointKind::Rip(_)) && ((joint.a.panel == p && joint.b.panel == q) || (joint.a.panel == q && joint.b.panel == p))
+            })
+        };
+        if !ripped(first_to, second_to) {
+            if first_to == second_from && ripped(first_from, second_to) {
+                return Some([first_from, second_to]);
+            }
+            if second_to == first_from && ripped(first_to, second_from) {
+                return Some([first_to, second_from]);
+            }
+        }
+        Some([first_to, second_to])
     }
 
     /// Current body-face indices belonging to the flange made from a named source rim.
@@ -3333,10 +3387,15 @@ impl SurfaceSheet {
             return err("pick corner joins on an exact sheet body");
         }
         let mut joints = [None, None];
-        for (saved, point) in joints.iter_mut().zip(picks) {
+        // The panel of each pick, where it is one, for a wall bent from no other.
+        let mut walls = [None, None];
+        for ((saved, wall), point) in joints.iter_mut().zip(walls.iter_mut()).zip(picks) {
             let faces = body.faces_within(point, tol).map_err(|error| DocError::Invalid(format!("could not query the selected sheet: {error}")))?;
+            let mut panels = Vec::new();
             for (face, _) in faces {
-                let Some(joint) = self.parts.get(face).and_then(Option::as_ref).and_then(|part| self.bend_joint_for_part(&part.part)) else {
+                let Some(part) = self.parts.get(face).and_then(Option::as_ref) else { continue };
+                panels.extend(self.panel_for_part(&part.part));
+                let Some(joint) = self.bend_joint_for_part(&part.part) else {
                     continue;
                 };
                 if saved.is_some_and(|before| before != joint) {
@@ -3344,8 +3403,16 @@ impl SurfaceSheet {
                 }
                 *saved = Some(joint);
             }
+            *wall = panels.first().copied().filter(|first| panels.iter().all(|panel| panel == first));
         }
-        let [Some(first), Some(second)] = joints else {
+        let [first_wall, second_wall] = walls;
+        let found = match joints {
+            [Some(first), Some(second)] => Some((first, second)),
+            [None, Some(second)] => first_wall.and_then(|wall| self.bend_from_wall(wall, second)).map(|first| (first, second)),
+            [Some(first), None] => second_wall.and_then(|wall| self.bend_from_wall(wall, first)).map(|second| (first, second)),
+            [None, None] => None,
+        };
+        let Some((first, second)) = found else {
             return err("the picked face has no unique flange bend");
         };
         if first == second {
