@@ -4873,6 +4873,41 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }))
     }
 
+    fn creation_end_short_of_its_face(
+        &mut self,
+        k: &Kernel,
+        corner: FilletObject,
+        executive: &FilletExecutive<FilletObject>,
+    ) -> Result<Option<(f64, FilletObject)>> {
+        let FilletObject::Corner(id) = corner else {
+            return Err(invalid("object is not a corner"));
+        };
+        let SessionObjects {
+            target,
+            pseudo,
+            solvers,
+            corners,
+            ..
+        } = self;
+        let corner = corners
+            .get(id.0 as usize)
+            .ok_or_else(|| invalid("corner is not live"))?;
+        let lookup = SweptSessionSolvers {
+            solvers: solvers.as_slice(),
+            executive: Some(executive),
+        };
+        Ok(
+            fit_size::end_short_of_its_face(k, target, pseudo, corner, &lookup)?.map(
+                |(fit, edge)| {
+                    (
+                        fit,
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)),
+                    )
+                },
+            ),
+        )
+    }
+
     fn creation_solver_fit(
         &self,
         solver: FilletObject,

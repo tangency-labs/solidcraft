@@ -2163,6 +2163,24 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         Ok(None)
     }
 
+    /// Not the fork's (tangency-labs/solidcraft#3462):
+    /// `session::fit_size::end_short_of_its_face` on `corner` (`executive`'s): at an End left
+    /// to the global merge, the size past which its rail stops short of its face, where the end
+    /// face runs on smoothly into a face rising over the rail's line; with the blended edge.
+    /// `None` by default, and where that does not apply. Only a live session has corners to
+    /// judge.
+    ///
+    /// # Errors
+    /// The judging's own errors.
+    fn creation_end_short_of_its_face(
+        &mut self,
+        _k: &Kernel,
+        _corner: O,
+        _executive: &FilletExecutive<O>,
+    ) -> Result<Option<(f64, O)>> {
+        Ok(None)
+    }
+
     /// The fork's `sm_BlendAddsMaterial` then `SmFilletSolver::BandCutsThePart`
     /// (tangency-labs/smlib#79 862971f, e568e45, aac4288) on this solver: `None` for a
     /// concave blend (one that adds material) or one that keeps the part whole; otherwise
@@ -3751,6 +3769,57 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(None)
     }
 
+    /// Not the fork's (tangency-labs/solidcraft#3462): with the global merge to cut an End,
+    /// an End whose rail stops short of its face
+    /// ([`BrepCreationAccess::creation_end_short_of_its_face`]) leaves that face uncut, and the
+    /// merge's trim leaks. An end across the end face and the face it runs on into is not built
+    /// yet: the least such bound is open (at it the rail ends at the side edge's far end), and
+    /// the blend is refused as larger than its faces ([`NoRoomReason::RailLeavesFace`]), naming
+    /// it less the fit margin.
+    ///
+    /// # Errors
+    /// The refusal; those of the sizing.
+    fn refuse_end_short_of_its_face(
+        &mut self,
+        k: &Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+    ) -> Result<()> {
+        if !self.options.global_merge {
+            return Ok(());
+        }
+        let mut least: Option<(f64, O)> = None;
+        let mut c = 0;
+        while let Some(corner) = self.corners.get(c).copied() {
+            c += 1;
+            if let Some((bound, edge)) = access.creation_end_short_of_its_face(k, corner, self)? {
+                if least.is_none_or(|(l, _)| bound < l) {
+                    least = Some((bound, edge));
+                }
+            }
+        }
+        let Some((bound, edge)) = least else {
+            return Ok(());
+        };
+        let mut index = 0;
+        while let Some(solver) = self.solvers.get(index).copied() {
+            index += 1;
+            if access.geometry_edge(solver)? != edge {
+                continue;
+            }
+            self.note_open_fit(access, true, bound, FitKind::Radius, solver)?;
+            if self.fit_radius < 0.0 {
+                return Ok(());
+            }
+            let refused = self.record_no_room(
+                NoRoomReason::RailLeavesFace,
+                "Fillet Error: the round's contact line runs past the end of its end face's edge, where the end face runs on smoothly into a face that rises over it, and an end across both faces is not built yet (the blend is larger than the faces allow)",
+            );
+            self.error.edge = Some(edge);
+            return refused;
+        }
+        Ok(())
+    }
+
     /// Not the fork's (#15767): a constant round whose rail rolled over a smooth edge of its
     /// face partway along and could not be rolled (the rollover recovery failed, `failed`) is
     /// refused as larger than its faces where it is: where its radius exceeds the largest at
@@ -4914,6 +4983,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.refuse_overlapping_bands(k, access)?;
             self.ease_set_back_sections(k, access)?;
             self.calculate_corner_edges(k, access)?;
+            self.refuse_end_short_of_its_face(k, access)?;
             if let Err(failed) = self.trim_solver_rails(k, access) {
                 return self.refuse_corner_past_its_face(k, access, failed);
             }
