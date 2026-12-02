@@ -673,3 +673,18 @@ there are several). **Restore** opens the design with its changes, still unsaved
 version** opens its file as last saved, and **Discard** drops the copy. A copy older than the
 design's last save isn't offered. Closing a design inside SolidCraft (its tab's ×, **File → Close**
 or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its copy.
+
+## Canvas to Sketch: independent region tolerances
+
+Open **Trace Region** from a canvas context menu. Click a shape, then Ctrl-click
+additional shapes. A plain click starts a new selection, as before.
+
+Each selected region has its own tolerance. Select a region row to make it active,
+then adjust the tolerance slider. Values for the other regions stay unchanged. Additional Ctrl-clicked regions start
+at the standard 20% tolerance.
+**Remove** removes that region from the pending trace. **Trace** creates one sketch
+from the union of the selected regions. Cancel closes the card without tracing.
+
+This step uses the existing 512-pixel working grid. It does not add coloured pixel
+previews, resolution selection or mouse-wheel tolerance adjustment. Regions are
+transient tool options; created sketch geometry is saved normally.
