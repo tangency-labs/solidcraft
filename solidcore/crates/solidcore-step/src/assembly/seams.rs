@@ -2407,7 +2407,10 @@ impl Assembly<'_> {
     /// so on to `lb`. Each crossed loop is split where the ruling meets it, and each stretch of the
     /// ruling inside the face is a seam edge joining the loops at its ends, out and back, as
     /// [`Self::join_by_seam`] joins two. Cut so, the band with its holes is one disc on the
-    /// surface's parameters: each stretch joins two of its boundaries into one.
+    /// surface's parameters: each stretch joins two of its boundaries into one (a cut graph whose
+    /// paths join the boundaries, J. Erickson and S. Har-Peled, "Optimally cutting a surface into
+    /// a disk", Discrete Comput. Geom. 31 (2004) 37–59; a path from a boundary back to itself
+    /// would cut a piece off, so no window is crossed twice).
     ///
     /// A ruling is taken where the face's loops meet it only at points it decides: every piece of
     /// every loop meets it once or not at all by [`meets`] (one that may meet it anywhere over its
