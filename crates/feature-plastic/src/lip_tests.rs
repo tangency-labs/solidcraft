@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_geom::prelude::*;
+use solidcraft_math::prelude::*;
 use solidcraft_kernel::*;
 
 use crate::lip::{raise_band, rim_band};
