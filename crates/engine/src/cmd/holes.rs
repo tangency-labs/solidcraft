@@ -20,11 +20,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::persistent_name::FaceName;
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::hole_stacks::Options;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 
 use super::CommandSpec;

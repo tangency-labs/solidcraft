@@ -10,7 +10,7 @@
 //!
 //! The entry `kernel_cases/sweeps/2540-extrude-near-straight-spline-recognised-as-a-huge-cylinder.json`
 //! carries the same case as data, and
-//! `plan/findings/sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder.md`
+//! finding `sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder`
 //! records what was measured.
 
 #![allow(
