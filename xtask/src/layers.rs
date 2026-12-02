@@ -645,6 +645,17 @@ pub const ADAPTER_LIST: &str = "xtask/kernel-adapter.txt";
 /// `solidcore-record`.
 pub const ADAPTER_CRATES: &[&str] = &["crates/kernel", "crates/smlib"];
 
+/// The cadmpeg boundary (RFC 0021 §3.2): `crates/cadmpeg` is the one caller of `solidcore-cadir`,
+/// which reads CADIR into B-rep records and writes records into CADIR. That use is the boundary's
+/// and not an app crate's coupling to a kernel, so the adapter rule and the kernel-coupling ratchet
+/// pass it; any other solidcore use in `crates/cadmpeg` is judged as in any app crate.
+pub const CADIR_BOUNDARY: (&str, &str) = ("crates/cadmpeg", "solidcore-cadir");
+
+/// Whether `crate_path` using solidcore crate `dep` is the cadmpeg boundary's use ([`CADIR_BOUNDARY`]).
+pub fn is_cadir_boundary(crate_path: &str, dep: &str) -> bool {
+    (crate_path, dep) == CADIR_BOUNDARY
+}
+
 /// The solidcore crate every SolidCraft crate may use: the record's data types, the body format.
 const RECORD: &str = "solidcore-record";
 
@@ -686,7 +697,7 @@ pub fn adapter_check(crates: &[Crate], allow: &str) -> Vec<String> {
             if d.name == "solidcraft-kernel-services" && c.path != "crates/geom" {
                 errors.push(format!("{} must use solidcraft_kernel::services", c.path));
             }
-            if !(is_solidcore_name(&d.name) || d.from_solidcore) || d.name == RECORD {
+            if !(is_solidcore_name(&d.name) || d.from_solidcore) || d.name == RECORD || is_cadir_boundary(&c.path, &d.name) {
                 continue;
             }
             let key = (c.path.clone(), d.name.clone());
@@ -1194,6 +1205,14 @@ mod tests {
             assert!(adapter_check(&[app_crate(path, "solidcore-ops", Normal)], "").is_empty(), "{path}");
         }
         assert!(adapter_check(&[app_crate("solidcore/crates/solidcore-ops", "solidcore", Normal)], "").is_empty());
+    }
+
+    #[test]
+    fn adapter_cadir_boundary_passes_only_for_crates_cadmpeg_and_solidcore_cadir() {
+        assert!(adapter_check(&[app_crate("crates/cadmpeg", "solidcore-cadir", Normal)], "").is_empty());
+        assert_eq!(adapter_check(&[app_crate("crates/cadmpeg", "solidcore-ops", Normal)], "").len(), 1);
+        assert_eq!(adapter_check(&[app_crate("crates/cadmpeg", "solidcore-step", Normal)], "").len(), 1);
+        assert_eq!(adapter_check(&[app_crate("crates/io", "solidcore-cadir", Normal)], "").len(), 1);
     }
 
     #[test]
