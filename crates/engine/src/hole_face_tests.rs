@@ -1422,7 +1422,7 @@ fn a_hole_on_a_face_another_part_touches_drills_the_part_it_names() {
 
 /// #12066: a design saved with that hole's direction pointing into the Block (as older builds
 /// saved it) drills the Plate when it is opened: the direction is mirrored into the Plate's face,
-/// as format 18 does for one taken from a thin plate's far side.
+/// as a design saved before an explicit direction was kept does for one taken from a thin plate's far side.
 #[test]
 fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened() {
     let mut s = Session::default();
@@ -1431,7 +1431,7 @@ fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened()
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let hole = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "H").unwrap();
     hole["direction"] = json!([1.0, 0.0, 0.0]);
-    let mut opened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut opened = saved_as(&saved, OLD_FORMAT);
     assert!((hole_direction(&opened, "H").x - 1.0).abs() < 1e-9, "the design keeps the direction it was saved with");
     assert_eq!(said(&opened, "H"), "");
     plate_drilled_through(&mut opened);
@@ -1463,7 +1463,7 @@ fn a_hole_placed_on_another_parts_face_drills_its_own_part_behind_it() {
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let hole = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "H").unwrap();
     hole["direction"] = json!([0.0, 0.0, 1.0]);
-    let mut opened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut opened = saved_as(&saved, OLD_FORMAT);
     assert!(hole_direction(&opened, "H").z > 0.999);
     drilled_base_only(&mut opened);
 }
@@ -2980,6 +2980,8 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
                 "name": "Hole",
             }),
         );
+        // The outward direction is mirrored only in a design saved before this change.
+        let mut s = saved_before_this_change(&s);
         let vol = volume(&mut s);
         let msg = said(&s, "Hole");
         if (vol - remaining).abs() >= 1e-3 || msg.contains("the hole removes no material") {
@@ -2987,13 +2989,6 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
         }
     }
     assert!(bad.is_empty(), "{bad}");
-}
-
-/// What a hole refused or cut: `Err` when the command refused, else each body's volume loss.
-fn hole_cut(s: &mut Session, bodies: &[&str], hole: Value) -> Result<Vec<f64>, String> {
-    let before: Vec<f64> = bodies.iter().map(|b| body_volume(s, b)).collect();
-    s.execute("solid.hole", &hole).map_err(|e| e.to_string())?;
-    Ok(bodies.iter().zip(before).map(|(b, v)| v - body_volume(s, b)).collect())
 }
 
 /// A hole at a cone's apex, where the cone has no normal, with a block whose side face holds the
@@ -3021,7 +3016,11 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
         if let Some(d) = dir {
             hole["direction"] = json!(d);
         }
-        let cut = hole_cut(&mut s, &["Cone", "Under"], hole).unwrap_or_else(|e| panic!("direction {dir:?} refused: {e}"));
+        let before = [body_volume(&mut s, "Cone"), body_volume(&mut s, "Under")];
+        run(&mut s, "solid.hole", hole);
+        // An outward direction is mirrored only in a design saved before this change.
+        let mut s = saved_before_this_change(&s);
+        let cut = [before[0] - body_volume(&mut s, "Cone"), before[1] - body_volume(&mut s, "Under")];
         if dir == Some([0.0, 0.0, 1.0]) {
             assert!(cut[0].abs() < 1e-6, "+Z leaves the cone alone: {cut:?}");
             assert!((cut[1] - std::f64::consts::PI * 0.125).abs() < 1e-3, "+Z cut {cut:?}");
@@ -3031,6 +3030,282 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
             assert!((volume(&mut s) - 300.2).abs() < 0.01, "301.80 - 1.60, direction {dir:?}");
         }
     }
+}
+
+// An explicit direction that points away from the face is kept in a design made now: the hole
+// drills where it says, and one that removes nothing says so. A design saved before this change
+// (any format, up to the last folded one, without `format_pending` naming it) still mirrors such
+// a direction into the face, so it keeps the result it had.
+//
+// The part is a 20 x 20 x 10 box (volume 4000 mm³, top at z = 10). The hole is diameter 4
+// (radius 2), depth 5, at (10, 10, 10.01).
+
+const BOX_VOLUME: f64 = 4000.0;
+
+/// The last folded format when this change was written (the newest `v<N>` folder of the design
+/// formats then): a design saved before the change has this number or a lower one. It stays true
+/// after a release folds the change, which lands in a later number.
+const LAST_FORMAT_WITHOUT_THE_CHANGE: u32 = 76;
+
+/// An old design's format: well before that one.
+const OLD_FORMAT: u32 = 17;
+
+fn box_with_hole_going(direction: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 4, "depth": 5, "name": "Hole"}));
+    s
+}
+
+/// The file as a build that had not made this change saved it: tagged `format`, and without the
+/// `format_pending` list a build with pending changes writes (a file keeping it would tell the
+/// reader which changes it already has).
+fn saved_as(file: &Value, format: u32) -> Session {
+    let mut file = file.clone();
+    file["format"] = json!(solidcraft_doc::format::format_string(format));
+    file.as_object_mut().unwrap().remove("format_pending");
+    Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
+}
+
+fn saved_before_this_change(s: &Session) -> Session {
+    saved_as(&serde_json::from_str(&s.doc.to_json()).unwrap(), LAST_FORMAT_WITHOUT_THE_CHANGE)
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// What the drill removes when the away-pointing direction is mirrored into the face: the hole
+/// is a cylinder of radius 2 and depth 5 whose start is 0.01 above the top face. The kernel
+/// treats that 0.01 as lying in the face's plane (within its tolerance), so the bore starts on
+/// the face and cuts the full 5 mm into the part: pi * 2^2 * 5 = 62.83 mm³.
+fn bore() -> f64 {
+    pi() * 2.0 * 2.0 * 5.0
+}
+
+#[test]
+fn an_explicit_direction_away_from_the_face_drills_nothing_and_says_so() {
+    let mut s = box_with_hole_going([0.0, 0.0, 1.0]);
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "the hole drilled into the part: {}", volume(&mut s));
+    assert!(said(&s, "Hole").contains("no material"), "{}", said(&s, "Hole"));
+    let mut back = reopened(&s);
+    assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "reopened: {}", volume(&mut back));
+    assert!(said(&back, "Hole").contains("no material"), "reopened: {}", said(&back, "Hole"));
+    // A design made now marks no hole.
+    let file = s.doc.to_json();
+    assert!(!file.contains("mirror_outward"), "{file}");
+}
+
+/// A tilted direction away from the face is kept too. The bore starts on the face as a disc square
+/// to its axis, tilted 16.7 deg (tan = 0.3) from the face, so it dips under the face in a wedge:
+/// 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³ is all it removes, not the 62.83 of the mirrored bore.
+#[test]
+fn a_tilted_direction_away_from_the_face_removes_only_the_wedge_under_its_start() {
+    let mut s = box_with_hole_going([0.3, 0.0, 1.0]);
+    let wedge = 2.0 / 3.0 * 8.0 * 0.3;
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - wedge).abs() < 0.02, "removed {cut}, expected {wedge}");
+    let mut back = reopened(&s);
+    assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
+}
+
+/// A design saved before this change, whatever its format, still mirrors the direction into the
+/// face, and keeps doing so when saved and opened again.
+#[test]
+fn a_design_saved_before_this_change_still_mirrors_an_away_pointing_direction_into_the_face() {
+    for format in [LAST_FORMAT_WITHOUT_THE_CHANGE, OLD_FORMAT] {
+        for dir in [[0.0, 0.0, 1.0], [0.3, 0.0, 1.0]] {
+            let made_now: Value = serde_json::from_str(&box_with_hole_going(dir).doc.to_json()).unwrap();
+            let mut old = saved_as(&made_now, format);
+            let cut = BOX_VOLUME - volume(&mut old);
+            if dir[0] == 0.0 {
+                assert!((cut - bore()).abs() < 0.05, "format {format}, direction {dir:?}: removed {cut}, expected {}", bore());
+            } else {
+                assert!(cut > 0.0, "format {format}, direction {dir:?}: removed {cut}");
+            }
+            assert_eq!(said(&old, "Hole"), "", "format {format}, direction {dir:?}");
+            // Saved in this build and opened again, it keeps that result.
+            let mut back = reopened(&old);
+            assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6, "format {format}, direction {dir:?} reopened");
+            let mut twice = reopened(&back);
+            assert!((BOX_VOLUME - volume(&mut twice) - cut).abs() < 1e-6, "format {format}, direction {dir:?} reopened twice");
+            assert_eq!(said(&twice, "Hole"), "", "format {format}, direction {dir:?} reopened twice");
+        }
+    }
+}
+
+/// A hole that carries the flag keeps it through Edit Hole.
+#[test]
+fn editing_a_hole_saved_before_this_change_keeps_its_mirroring() {
+    let made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+    let mut old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
+    run(&mut old, "timeline.edit", json!({"feature": "Hole", "set": {"diameter": 6}}));
+    let cut = BOX_VOLUME - volume(&mut old);
+    let expected = pi() * 3.0 * 3.0 * 5.0;
+    assert!((cut - expected).abs() < 0.05, "removed {cut}, expected {expected}");
+    assert!(old.doc.to_json().contains("mirror_outward"));
+}
+
+#[test]
+fn a_direction_into_the_part_drills_the_same_in_every_design() {
+    let mut s = box_with_hole_going([0.0, 0.0, -1.0]);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - bore()).abs() < 0.05, "removed {cut}, expected {}", bore());
+    assert_eq!(said(&s, "Hole"), "");
+    let mut old = saved_before_this_change(&s);
+    assert!((BOX_VOLUME - volume(&mut old) - cut).abs() < 1e-6);
+    let mut back = reopened(&s);
+    assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
+}
+
+/// A tapped hole of the box's top face: M6 with its 5 mm drill, 5 mm deep, from 0.01 above the face.
+fn tapped_hole_going(direction: [f64; 3], modeled: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 5, "depth": 5, "thread": "M6", "modeled": modeled, "name": "Hole"}),
+    );
+    s
+}
+
+/// A tapped hole sent away from the part removes nothing and says so, as the same hole without a
+/// thread does: no wall exists to thread, and that is not an error. Its control pointing into the
+/// part drills the 5 mm drill, pi * 2.5^2 * 5 = 98.175 mm³, and threads it, cosmetically or modelled.
+#[test]
+fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_one() {
+    for modeled in [false, true] {
+        let mut s = tapped_hole_going([0.0, 0.0, 1.0], modeled);
+        let said = said(&s, "Hole");
+        assert!(said.contains("the hole removes no material") && !said.contains("cylindrical"), "modelled {modeled}: {said}");
+        assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "modelled {modeled}: {}", volume(&mut s));
+        let mut back = reopened(&s);
+        assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "modelled {modeled} reopened");
+        assert!(!self::said(&back, "Hole").contains("cylindrical"), "modelled {modeled} reopened: {}", self::said(&back, "Hole"));
+        let mut into = tapped_hole_going([0.0, 0.0, -1.0], modeled);
+        let cut = BOX_VOLUME - volume(&mut into);
+        let expected = pi() * 2.5 * 2.5 * 5.0;
+        assert!(self::said(&into, "Hole").is_empty() && cut > 0.0, "modelled {modeled}: {}", self::said(&into, "Hole"));
+        if !modeled {
+            assert!((cut - expected).abs() < 0.05, "removed {cut}, expected {expected}");
+        }
+    }
+}
+
+/// Where material is removed, a thread that cannot be placed still fails the hole: 50 mm of thread
+/// in a 5 mm hole is refused, never skipped.
+#[test]
+fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    let refused = s
+        .execute(
+            "solid.hole",
+            &json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("thread depth"), "{refused}");
+}
+
+/// The copies of a tapped hole pointing away remove nothing either, and the row says no error; a
+/// redefine of it into the part drills 98.175 mm³, and back away removes nothing again.
+#[test]
+fn a_pattern_and_a_redefine_of_a_tapped_away_hole_behave_as_the_hole_does() {
+    let mut s = tapped_hole_going([0.0, 0.0, 1.0], false);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6, "name": "Row"}));
+    assert!(!said(&s, "Row").contains("cylindrical") && !said(&s, "Hole").contains("cylindrical"), "{} {}", said(&s, "Row"), said(&s, "Hole"));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "{}", volume(&mut s));
+    let mut s = tapped_hole_going([0.0, 0.0, 1.0], false);
+    let hole = |direction: [f64; 3]| {
+        json!({"feature": "Hole", "command": "solid.hole", "params": {
+            "position": [10, 10, 10.01], "direction": direction, "diameter": 5, "depth": 5, "thread": "M6", "name": "Hole"}})
+    };
+    run(&mut s, "timeline.redefine", hole([0.0, 0.0, -1.0]));
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - pi() * 2.5 * 2.5 * 5.0).abs() < 0.05, "into: removed {cut}");
+    assert!(!said(&s, "Hole").contains("cylindrical"), "{}", said(&s, "Hole"));
+    run(&mut s, "timeline.redefine", hole([0.0, 0.0, 1.0]));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "away again: {}", volume(&mut s));
+    assert!(said(&s, "Hole").contains("no material") && !said(&s, "Hole").contains("cylindrical"), "{}", said(&s, "Hole"));
+}
+
+fn saved_away_hole() -> Session {
+    let made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+    saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE)
+}
+
+fn redefined_with(s: &mut Session, direction: [f64; 3], diameter: f64) {
+    let params = json!({"position": [10, 10, 10.01], "direction": direction, "diameter": diameter, "depth": 5, "name": "Hole"});
+    run(s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params}));
+}
+
+/// A hole saved before this change, redefined with the direction it stores, stays as drilled: the
+/// +Z bore mirrored into the part, now r = 3: pi * 3^2 * 5 = 141.372 mm³, flag kept.
+#[test]
+fn redefining_a_saved_hole_with_its_own_direction_keeps_it_as_drilled() {
+    let mut s = saved_away_hole();
+    redefined_with(&mut s, [0.0, 0.0, 1.0], 6.0);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - pi() * 9.0 * 5.0).abs() < 0.05, "removed {cut}");
+    assert!(s.doc.to_json().contains("mirror_outward"));
+    // The Hole window sends no direction of its own change: an edit that names none keeps it too.
+    let params = json!({"position": [10, 10, 10.01], "diameter": 6, "depth": 5, "name": "Hole"});
+    run(&mut s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params}));
+    assert!(s.doc.to_json().contains("mirror_outward"));
+}
+
+/// The same hole redefined with a different direction takes the user's direction as given: tilted
+/// 0.3 away from the face it removes only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3
+/// = 1.6 mm³ (r = 2), not the mirrored bore, and no flag is saved.
+#[test]
+fn redefining_a_saved_hole_with_another_direction_uses_that_direction() {
+    let mut s = saved_away_hole();
+    redefined_with(&mut s, [0.3, 0.0, 1.0], 4.0);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
+    assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// `timeline.edit` follows the same rule: a saved hole given another direction takes it (the 1.6 mm³
+/// wedge of the tilted bore, 2/3 r^3 tan = 2/3 * 8 * 0.3, no flag); given its own direction it stays
+/// as drilled (pi * 2^2 * 5 = 62.83 mm³, flag kept).
+#[test]
+fn editing_a_saved_hole_with_another_direction_uses_it_and_with_its_own_keeps_it() {
+    let mut s = saved_away_hole();
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0, 0, 1]}}));
+    assert!((BOX_VOLUME - volume(&mut s) - bore()).abs() < 0.05);
+    assert!(s.doc.to_json().contains("mirror_outward"));
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0.3, 0, 1]}}));
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
+    assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// An away hole with no scope cuts a body found along its direction, as at the base: a second
+/// body 10x10x5 at z 12..17 above the plate is drilled by a +Z hole from z 10.01, r = 2: it takes
+/// pi * 4 * 3 = 37.70 mm³ (z 12..15); a hole naming the plate in `targets` cuts neither body.
+#[test]
+fn an_away_hole_cuts_another_body_only_when_it_is_not_scoped_to_the_plate() {
+    let build = |targets: Option<&str>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
+        let mut p = json!({"position": [10, 10, 10.01], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"});
+        if let Some(t) = targets {
+            p["targets"] = json!([t]);
+        }
+        run(&mut s, "solid.hole", p);
+        s
+    };
+    let mut free = build(None);
+    let mut scoped = build(Some("Part"));
+    let whole = 4000.0 + 500.0;
+    let taken = whole - volume(&mut free);
+    assert!((taken - pi() * 4.0 * 3.0).abs() < 0.05, "unscoped removed {taken}");
+    assert!((whole - volume(&mut scoped)).abs() < 1e-6, "scoped removed {}", whole - volume(&mut scoped));
 }
 
 /// An oblique counterbore or countersink entering a convex cylindrical face opens the entire

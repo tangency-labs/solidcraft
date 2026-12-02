@@ -135,6 +135,28 @@ fn the_same_constraint_twice_adds_nothing() {
     assert_eq!(sk.constraints.len(), n);
 }
 
+/// Tangent between the same line and circle, picked three times, leaves one Tangent constraint
+/// (#1174: each pick added another). The second and third picks create nothing and hand back
+/// the first as redundant, and the degrees of freedom stay where the first tangent left them.
+#[test]
+fn the_same_tangent_three_times_keeps_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 10], [20, 12]]}));
+    let first = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+    assert_eq!(ids(&first["created"]["constraints"]).len(), 1, "{first}");
+    let dof = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof;
+    for _ in 0..2 {
+        let again = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+        assert_eq!(again["redundant"], true, "{again}");
+        assert_eq!(again["constraint"], first["constraint"], "the one already there: {again}");
+        assert!(ids(&again["created"]["constraints"]).is_empty(), "{again}");
+        assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof, dof);
+    }
+    let tangents = sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).count();
+    assert_eq!(tangents, 1);
+}
+
 /// `measured` is the dimension on the solved sketch: a trough drawn 99.84 long and dimensioned
 /// 100 reports 100, not the length it had before solving.
 #[test]

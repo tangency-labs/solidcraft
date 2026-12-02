@@ -1864,6 +1864,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
+    // A saved hole that is given another direction takes it as given, as `timeline.redefine` does.
+    if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &f.kind
+        && set.get("mirror_outward").is_none()
+        && super::features::hole_direction_changed(s, stored, set.get("direction"))
+        && let Some(object) = v.as_object_mut()
+    {
+        object.remove("mirror_outward");
+    }
     resolve_feature_names(&mut v, &s.doc, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
@@ -2284,8 +2292,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let worked = super::working_features(s);
+    let old_pattern_occurrences = match &f.kind {
+        FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
+        _ => Vec::new(),
+    };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+    }
+    if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
+        s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
+        if let Some(FeatureKind::Pattern { occurrences, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+            occurrences.clear();
+        }
     }
     if capture_edited {
         for jid in cleanup_capture_position_bases(s.doc_mut(), &capture_removed_joints) {
@@ -3773,6 +3791,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("from_position").or_insert_with(|| json!(true));
     }
+    // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
+    // A redefine that gives a different direction is the user's explicit direction: it is kept as
+    // given, so the flag is not carried over. The same direction (the Hole window sends the
+    // stored one back whatever else it changes), or none, keeps the hole as drilled.
+    if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &old.kind
+        && cid == "solid.hole"
+        && !super::features::hole_direction_changed(s, stored, params.get("direction"))
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("mirror_outward").or_insert_with(|| json!(true));
+    }
     // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
     // its position (#21556).
     if let FeatureKind::Hole { measure_from: solidcraft_doc::HoleMeasure::Position, .. } = &old.kind
@@ -3965,8 +3994,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {
+        let made_is_comp_pattern = trial.doc.is_component_pattern(made);
         let removed = match &mut new.kind {
-            FeatureKind::Pattern { components: after, occurrences: copies, .. } if after == components => {
+            FeatureKind::Pattern { components: after, occurrences: copies, .. } if made_is_comp_pattern && after == components => {
                 // The constructor built a temporary pattern. Rebuild the edited feature with
                 // its original placements so a spacing or count edit keeps its surviving ids.
                 std::mem::replace(copies, occurrences.clone())

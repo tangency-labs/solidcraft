@@ -1,9 +1,9 @@
 //! Derived exact logical routes, independent of display samples and triangle IDs.
 use super::*;
 use crate::kernel;
-use solidcore_record::Vec3;
 use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::subdivision::fitting::{EdgeChart, PatchChart};
+use solidcraft_kernel::api::record::Vec3;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

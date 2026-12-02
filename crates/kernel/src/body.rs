@@ -973,7 +973,7 @@ impl Body {
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the
     /// record says.
-    pub(crate) fn from_record(record: Brep) -> Result<Body> {
+    pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
@@ -1060,6 +1060,15 @@ impl Body {
             Some(numbering) => numbering.faces.get(&u64::try_from(id).ok()?).map(|&i| i as usize),
             None => Some(id),
         }
+    }
+
+    /// The ids its kernel gives faces `faces` (canonical indices) by, when another kernel holds
+    /// the body and gives a topology to find them by; `None` otherwise, or for a face past the
+    /// body's faces.
+    pub(crate) fn held_face_ids(&self, faces: &[usize]) -> Option<Vec<u64>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        faces.iter().map(|&f| numbering.face_id(f)).collect()
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
@@ -1605,6 +1614,7 @@ impl Body {
 
     /// The very same shape (shared record or mesh), whatever its colour, paint or face splits.
     pub fn same_shape(&self, other: &Body) -> bool {
+        let _span = solidcraft_profile::span("kernel", "same_shape");
         self.record.same(&other.record)
             && match (&self.mesh, &other.mesh) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -1841,7 +1851,7 @@ impl Body {
     /// query tries again: a call from inside a kernel call or from solidcore-ops' failure
     /// callback ([`solidcore_ops::Error::Reentered`]), a cancelled one, or one that ran out of
     /// the fuel its caller gave it. None for a mesh body.
-    pub(crate) fn ops_body(&self) -> Option<OpsForm> {
+    pub fn ops_body(&self) -> Option<OpsForm> {
         self.ops_body_result("", || KernelError::Invalid(String::new())).ok()
     }
 
@@ -2248,7 +2258,7 @@ impl Body {
 
     /// Error for operations that need a B-rep.
     #[track_caller]
-    pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+    pub fn require_brep(&self, what: &str) -> Result<()> {
         if let Some(own) = self.own() {
             return own.require_brep(what);
         }
@@ -2609,6 +2619,7 @@ impl Body {
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
     pub fn exact_bounds(&self) -> Result<Aabb3> {
+        let _span = solidcraft_profile::span("kernel", "exact_bounds");
         // Another kernel's box, when it gives one: a tight box, as this is.
         if let Some(held) = self.held_bounds() {
             return Ok(held);
@@ -3326,6 +3337,7 @@ impl Body {
     /// within the record's tolerance of a triangle, else inside when rays from the point cross
     /// it an odd number of times.
     pub fn classify_point(&self, p: Vec3) -> Result<PointClass> {
+        let _span = solidcraft_profile::span("kernel", "classify_point");
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
         }
@@ -4126,6 +4138,7 @@ impl Body {
     /// several carry their history over `[self]` (their faces and edges are its own), so
     /// whoever names them can follow it.
     pub fn lumps(&self) -> Result<Vec<Body>> {
+        let _span = solidcraft_profile::span("kernel", "lumps");
         // A body in one piece is itself, with no record read when its topology says so.
         if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);
