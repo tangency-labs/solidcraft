@@ -123,21 +123,14 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     // The circle from the arc's widest span, not from the face's range: three points on a
     // face a small part of a turn round (6 mm of a 3000 mm radius) put the centre off the
     // circle's plane and the radius off by 1e-8 mm, which SMLib does not take back as a cylinder.
-    let [single, wide] = fit_spans(arc_knots, first.len(), arc_range)?;
-    let mut fit = circle(&arc, single, arc_range);
-    // Keep the original circle when it already fits to numeric zero at its scale.
-    if wide != single
-        && fit.as_ref().is_none_or(|c| c.relative_error > 1e-12)
-        && let Some(better) = circle(&arc, wide, arc_range)
-        && fit.as_ref().is_none_or(|c| better.relative_error < c.relative_error)
-    {
-        fit = Some(better);
-    }
-    let CircleFit { center, radius, normal, .. } = fit?;
+    let single = widest_span(arc_knots, first.len())?;
+    let fit = circle(&arc, single, arc_range);
     let z = d.normalized()?;
-    if normal.cross(z).len() > 1e-9 {
-        return None;
-    }
+    let aligned = |(_, _, normal): &(Vec3, f64, Vec3)| normal.cross(z).len() <= 1e-9;
+    let (center, radius, _) = solidcore_ops::curve_fit::refine_circle(arc_knots, first, single, arc_range, fit.map(|(c, r, n)| (arr(c), r, arr(n))))
+        .map(|(c, r, n)| (Vec3::new(c[0], c[1], c[2]), r, Vec3::new(n[0], n[1], n[2])))
+        .filter(aligned)
+        .or_else(|| fit.filter(aligned))?;
     let x = (arc.point(arc_range[0])? - center).normalized()?;
     let y = z.cross(x);
     // The arc's angles from x, unwrapped along its range one knot span at a time: a span of a
@@ -483,7 +476,7 @@ impl Revolution {
             return Ok((cone, [angle, v]));
         }
         // A circular profile.
-        let CircleFit { center, radius, normal, .. } = circle(&self.profile, t, t).ok_or(NOT_ANALYTIC)?;
+        let (center, radius, normal) = circle(&self.profile, t, t).ok_or(NOT_ANALYTIC)?;
         let slack = 1e-9 * radius.max(1.0);
         if normal.dot(self.z).abs() > 1e-9 || normal.dot(x).abs() > 1e-9 || (center - self.o).dot(y).abs() > slack {
             return Err(NOT_ANALYTIC);
@@ -592,45 +585,17 @@ fn agree((record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b:
     Ok(d < 0.0)
 }
 
-/// The widest single knot span and the widest interval on which to refine its circle. Inserting simple knots in a circular rational
-/// quadratic arc leaves the arc unchanged but shortens the span available for fitting its
-/// centre from three points. A double knot can start another arc. Only use a
-/// longer interval wholly on the face: if the spline continues onto a different circle beyond
-/// a trim, that continuation cannot determine this face's radius.
-fn fit_spans(knots: &[f64], points: usize, trim: [f64; 2]) -> Option<[[f64; 2]; 2]> {
+/// The widest knot span of a B-spline with `points` control points on `knots`.
+fn widest_span(knots: &[f64], points: usize) -> Option<[f64; 2]> {
     let degree = knots.len().checked_sub(points + 1)?;
-    let domain = knots.get(degree..=points)?;
-    let single = domain.windows(2).map(|w| [w[0], w[1]]).max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))?;
-    let mut widest = single;
-    if degree == 2 {
-        let (lo, hi) = (trim[0].min(trim[1]), trim[0].max(trim[1]));
-        let mut start = *domain.first()?;
-        for (i, &end) in domain.iter().enumerate().skip(1) {
-            if domain.get(i + 1).is_some_and(|&next| next != end) {
-                continue;
-            }
-            if start >= lo && end <= hi && end - start > widest[1] - widest[0] {
-                widest = [start, end];
-            }
-            start = end;
-        }
-    }
-    Some([single, widest])
-}
-
-struct CircleFit {
-    center: Vec3,
-    radius: f64,
-    normal: Vec3,
-    // Largest radial or planar error over the face, relative to the radius (at least 1 mm).
-    relative_error: f64,
+    knots.get(degree..=points)?.windows(2).map(|w| [w[0], w[1]]).max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
 }
 
 /// The circle a curve runs along over `t`, through its points at `fit` (a range of it on that
 /// circle a good part of a turn round, where three points fix the circle to rounding): centre,
 /// radius and unit normal (its turning sense over `fit`), checked at 65 points over `t` within
 /// 10⁻⁹ of the radius (at least 1 mm).
-fn circle(c: &CurveEval, fit: [f64; 2], t: [f64; 2]) -> Option<CircleFit> {
+fn circle(c: &CurveEval, fit: [f64; 2], t: [f64; 2]) -> Option<(Vec3, f64, Vec3)> {
     let on = |s: f64| c.point(fit[0] + (fit[1] - fit[0]) * s);
     let at = |s: f64| c.point(t[0] + (t[1] - t[0]) * s);
     let (p, q, r) = (on(0.0)?, on(1.0 / 3.0)?, on(2.0 / 3.0)?);
@@ -644,15 +609,13 @@ fn circle(c: &CurveEval, fit: [f64; 2], t: [f64; 2]) -> Option<CircleFit> {
     let radius = (p - center).len();
     let k = normal.normalized()?;
     let slack = 1e-9 * radius.max(1.0);
-    let mut error: f64 = 0.0;
     for i in 0..=64 {
         let s = at(f64::from(i) / 64.0)?;
-        error = error.max(((s - center).len() - radius).abs()).max((s - center).dot(k).abs());
-        if error > slack {
+        if ((s - center).len() - radius).abs() > slack || (s - center).dot(k).abs() > slack {
             return None;
         }
     }
-    Some(CircleFit { center, radius, normal: k, relative_error: error / radius.max(1.0) })
+    Some((center, radius, k))
 }
 
 /// Face `face` turned over: its loops run the other way, each use of it in a shell flips, and
@@ -689,4 +652,28 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
+        let a = 0.0005_f64;
+        let tilt = 1.5e-9_f64;
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        // The trim lies on a short, tilted circle, split once by a simple knot. Its
+        // continuation is a quarter circle in the plane normal to the extrusion.
+        let on = |t: f64, w| [100.0 * t.sin() * tilt.cos(), 100.0 * t.cos(), 100.0 * t.sin() * tilt.sin(), w];
+        let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| 0.5 * (a[i] + b[i]));
+        let p0 = on(a, 1.0);
+        let p1 = on(a / 2.0, (a / 2.0).cos());
+        let p2 = [0.0, 100.0, 0.0, 1.0];
+        let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.75, 1.75, 1.75];
+        let row = [p0, mid(p0, p1), mid(p1, p2), p2, [-100.0 * h, 100.0 * h, 0.0, h], [-100.0, 0.0, 0.0, 1.0]];
+        let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + w, w]]).collect();
+        let (surface, _) = extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-7).unwrap();
+        assert!(matches!(surface, b::Surface::Cylinder { radius, .. } if (radius - 100.0).abs() < 1e-10));
+    }
 }
