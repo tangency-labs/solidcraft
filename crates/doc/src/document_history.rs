@@ -734,7 +734,7 @@ mod tests {
             data: bytes.into(),
             pixels: [1, 1],
             plane: crate::PlaneRef::Origin { name: "XY".into() },
-            center: solidcore_record::Vec2::new(0.0, 0.0),
+            center: Default::default(),
             width: 10.0,
             angle: 0.0,
             opacity: 0.5,
