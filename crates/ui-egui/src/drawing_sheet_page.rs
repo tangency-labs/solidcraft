@@ -755,6 +755,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
     }
+    let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
+    if placing_tag && let Some(point) = on_paper {
+        // One tag for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::revision_tag::on_sheet(app, &placement_painter, at, point, sheet, clicked);
+    }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -763,7 +769,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || placing_balloon || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing || placing_note || placing_dimension || placing_balloon || placing_tag || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -807,6 +813,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::Note => Some("note"),
             ObjectKind::Balloon => Some("balloon"),
             ObjectKind::PartsList => Some("parts_list"),
+            ObjectKind::RevisionTag => Some("revision_tag"),
             _ => None,
         };
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.

@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.drawing_panel.revision_tag": "Revision Tag",
+    "ui.drawing_revision_tag.place": "Click the sheet to place a tag for revision {revision}.",
+    "ui.drawing_revision_tag.no_revision": "This drawing has no revision yet. Add one in the revision table first.",
+    "ui.drawing_revision_tag.shows": "Shows revision {revision}",
+    "ui.drawing_revision_tag.text_hint": "Leave empty to show the revision.",
+    "ui.drawing_revision_tag.lost": "Its revision row was deleted. It keeps showing {revision}."
+  },
+  "de": {
+    "ui.drawing_panel.revision_tag": "Revisionszeichen",
+    "ui.drawing_revision_tag.place": "Klicken Sie auf das Blatt, um ein Zeichen für Revision {revision} zu setzen.",
+    "ui.drawing_revision_tag.no_revision": "Diese Zeichnung hat noch keine Revision. Fügen Sie zuerst eine in der Änderungstabelle hinzu.",
+    "ui.drawing_revision_tag.shows": "Zeigt Revision {revision}",
+    "ui.drawing_revision_tag.text_hint": "Leer lassen, um die Revision anzuzeigen.",
+    "ui.drawing_revision_tag.lost": "Ihre Revisionszeile wurde gelöscht. Es zeigt weiter {revision}."
+  },
+  "ja": {
+    "ui.drawing_panel.revision_tag": "改訂記号",
+    "ui.drawing_revision_tag.place": "シートをクリックして、改訂 {revision} の記号を配置します。",
+    "ui.drawing_revision_tag.no_revision": "この図面にはまだ改訂がありません。先に改訂表で追加してください。",
+    "ui.drawing_revision_tag.shows": "改訂 {revision} を表示",
+    "ui.drawing_revision_tag.text_hint": "空欄にすると改訂を表示します。",
+    "ui.drawing_revision_tag.lost": "改訂行は削除されました。{revision} を表示し続けます。"
+  },
+  "zh": {
+    "ui.drawing_panel.revision_tag": "修订标记",
+    "ui.drawing_revision_tag.place": "点击图纸以放置修订 {revision} 的标记。",
+    "ui.drawing_revision_tag.no_revision": "此工程图还没有修订。请先在修订表中添加。",
+    "ui.drawing_revision_tag.shows": "显示修订 {revision}",
+    "ui.drawing_revision_tag.text_hint": "留空则显示修订。",
+    "ui.drawing_revision_tag.lost": "其修订行已删除。它仍显示 {revision}。"
+  },
+  "ko": {
+    "ui.drawing_panel.revision_tag": "개정 기호",
+    "ui.drawing_revision_tag.place": "시트를 클릭하여 개정 {revision}의 기호를 배치하세요.",
+    "ui.drawing_revision_tag.no_revision": "이 도면에는 아직 개정이 없습니다. 먼저 개정 표에서 추가하세요.",
+    "ui.drawing_revision_tag.shows": "개정 {revision} 표시",
+    "ui.drawing_revision_tag.text_hint": "비워 두면 개정이 표시됩니다.",
+    "ui.drawing_revision_tag.lost": "개정 행이 삭제되었습니다. 계속 {revision}을(를) 표시합니다."
+  },
+  "vi": {
+    "ui.drawing_panel.revision_tag": "Nhãn sửa đổi",
+    "ui.drawing_revision_tag.place": "Bấm vào tờ bản vẽ để đặt nhãn cho lần sửa đổi {revision}.",
+    "ui.drawing_revision_tag.no_revision": "Bản vẽ này chưa có lần sửa đổi nào. Hãy thêm một lần trong bảng sửa đổi trước.",
+    "ui.drawing_revision_tag.shows": "Hiển thị lần sửa đổi {revision}",
+    "ui.drawing_revision_tag.text_hint": "Để trống để hiển thị lần sửa đổi.",
+    "ui.drawing_revision_tag.lost": "Hàng sửa đổi của nó đã bị xóa. Nó vẫn hiển thị {revision}."
+  },
+  "ar": {
+    "ui.drawing_panel.revision_tag": "علامة المراجعة",
+    "ui.drawing_revision_tag.place": "انقر على الورقة لوضع علامة للمراجعة {revision}.",
+    "ui.drawing_revision_tag.no_revision": "لا توجد مراجعة لهذا الرسم بعد. أضف واحدة في جدول المراجعات أولًا.",
+    "ui.drawing_revision_tag.shows": "يعرض المراجعة {revision}",
+    "ui.drawing_revision_tag.text_hint": "اتركه فارغًا لعرض المراجعة.",
+    "ui.drawing_revision_tag.lost": "حُذف صف المراجعة الخاص بها. تظل تعرض {revision}."
+  },
+  "he": {
+    "ui.drawing_panel.revision_tag": "תג גרסה",
+    "ui.drawing_revision_tag.place": "לחצו על הגיליון כדי למקם תג לגרסה {revision}.",
+    "ui.drawing_revision_tag.no_revision": "לשרטוט זה אין עדיין גרסה. הוסיפו אחת בטבלת המהדורות תחילה.",
+    "ui.drawing_revision_tag.shows": "מציג גרסה {revision}",
+    "ui.drawing_revision_tag.text_hint": "השאירו ריק כדי להציג את הגרסה.",
+    "ui.drawing_revision_tag.lost": "שורת הגרסה שלו נמחקה. הוא ממשיך להציג {revision}."
+  }
+}

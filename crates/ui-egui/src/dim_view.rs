@@ -1015,6 +1015,9 @@ pub(crate) enum Dragged {
     View(u64),
     /// A drawing's balloon, by its id: `drawing.balloon.edit` with `at`, as the balloon keeps it.
     Balloon(u64),
+    /// A drawing's revision tag, by its id: `drawing.revision.tag.edit` with `at`, its centre on
+    /// its sheet.
+    RevisionTag(u64),
     /// A drawing's table, by its id: `drawing.table.edit` with `place: {at}`, its top left.
     Table(u64),
 }
@@ -1080,6 +1083,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
             Dragged::Note(id) => ("drawing.note.edit", json!({"note": encode(*id), "set": {"at": [at.x, at.y]}})),
             Dragged::View(id) => ("drawing.view.move", json!({"view": encode(*id), "to_mm": [at.x, at.y]})),
             Dragged::Balloon(id) => ("drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"at": [at.x, at.y]}})),
+            Dragged::RevisionTag(id) => ("drawing.revision.tag.edit", json!({"tag": encode(*id), "set": {"at": [at.x, at.y]}})),
             Dragged::Table(id) => ("drawing.table.edit", json!({"table": encode(*id), "set": {"place": {"at": [at.x, at.y]}}})),
         };
         // One that can't go there stays where it is; the rest still move.

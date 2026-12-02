@@ -895,6 +895,22 @@ dependents that were suppressed separately there in the same session.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
 
+### revision tag
+
+A small triangle on a drawing sheet, placed at or near a change, that shows the revision the change
+belongs to.
+
+A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
+text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
+showing the revision it had.
+
+- **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
+  `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the
+  drawing's `revisions.tags` records.
+- **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
+- **Elsewhere:** revision triangle, revision balloon.
+- **For translators:** not a version of the design and not a label in the Browser.
+
 ### rigid occurrence
 
 An occurrence of a linked subassembly that moves as one body and shows the saved pose.

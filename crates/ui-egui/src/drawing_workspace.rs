@@ -21,6 +21,7 @@ pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;
 pub(crate) mod print;
+pub(crate) mod revision_tag;
 mod view_bodies;
 
 use panels::Tool;
@@ -34,6 +35,7 @@ pub struct State {
     options: Option<Tool>,
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
+    revision_tag: Option<revision_tag::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
     export: Option<export::ExportForm>,
@@ -103,6 +105,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.options = None;
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
+        app.drawing_workspace.revision_tag = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.dimension = None;
@@ -324,6 +327,10 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::RevisionTag(None))
+}
+
 pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Balloon(None))
 }
@@ -413,6 +420,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.options = None;
     app.drawing_workspace.placement = None;
     app.drawing_workspace.note = None;
+    app.drawing_workspace.revision_tag = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
     app.drawing_workspace.export = None;
@@ -439,7 +447,7 @@ pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     close_panel(app)
 }
 
-/// The one view, dimension, note or balloon selected shows its options in the right panel, where a tool
+/// The one view, dimension, note, balloon or revision tag selected shows its options in the right panel, where a tool
 /// shows its own, and they go when it is no longer the selection. A tool in hand, the sheet's
 /// settings or a panel opened another way stays as it is; the panel closed by hand stays closed
 /// until the selection changes.
@@ -526,6 +534,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.note" => "drawing.note.add",
         "drawing.parts_list" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
+        "drawing.revision.tag.add.planned" => "drawing.revision.tag.add",
         command => command,
     };
     if !prepare_editor(app, command) {
@@ -685,6 +694,8 @@ fn editable_kind(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64
         Some("balloon")
     } else if drawing.tables.by_id(object).is_some() {
         Some("parts_list")
+    } else if drawing.revision_tag(object).is_some() {
+        Some("revision_tag")
     } else {
         None
     }
@@ -697,6 +708,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "note" => ("drawing.note.edit", "note"),
         "balloon" => ("drawing.balloon.edit", "balloon"),
         "parts_list" => ("drawing.table.edit", "table"),
+        "revision_tag" => ("drawing.revision.tag.edit", "tag"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
@@ -715,6 +727,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
         "balloon" => Tool::Balloon(Some(object)),
+        "revision_tag" => Tool::RevisionTag(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
         _ => return,
     };
@@ -1428,6 +1441,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
+    } else if let Some(Tool::RevisionTag(selected)) = app.drawing_workspace.options {
+        revision_tag::panel(app, ui, selected);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
         if panels::view_editor(app, ui, view) {
             close_panel(app);
@@ -2010,6 +2025,7 @@ mod tests {
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
+            ("DRAWING REVIEW", "drawing.revision.tag.add.planned", Tool::RevisionTag(None)),
             ("DRAWING REVIEW", "drawing.export", Tool::Export),
         ] {
             close_panel(&mut h.app);

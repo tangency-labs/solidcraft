@@ -52,6 +52,7 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
         && !drawing_workspace::placing_view(app)
         && !drawing_workspace::placing_note(app)
         && !drawing_workspace::placing_balloon(app)
+        && !drawing_workspace::placing_revision_tag(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
@@ -87,16 +88,16 @@ fn selected_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, obje
     chosen.then_some((hit.object, pointer))
 }
 
-/// The dimension or note a drag starts on, and where on paper: a press on a dimension's text or
-/// lines, or on a note.
+/// The dimension, note or revision tag a drag starts on, and where on paper: a press on a
+/// dimension's text or lines, on a note, or on a tag.
 fn dimension_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> Option<(u64, Vec2)> {
     let screen = response.ctx.input(|input| input.pointer.press_origin())?;
     if crate::shell::covered(app, screen) {
         return None;
     }
     let pointer = at.paper(screen);
-    let hit =
-        drawing_scene::hit(objects, pointer, HOVER_BAND / at.scale).filter(|hit| matches!(hit.kind, ObjectKind::Dimension | ObjectKind::Note))?;
+    let hit = drawing_scene::hit(objects, pointer, HOVER_BAND / at.scale)
+        .filter(|hit| matches!(hit.kind, ObjectKind::Dimension | ObjectKind::Note | ObjectKind::RevisionTag))?;
     Some((hit.object, pointer))
 }
 
@@ -263,16 +264,22 @@ impl Canvas<'_> {
             && self.response.drag_started_by(PointerButton::Primary)
             && let Some((dimension, pointer)) = dimension_origin(app, self.response, self.at, self.objects)
             // With the tool in hand only its text is the dimension's: the rest is the tool's to pick.
-            && (!tool || self.drawing.notes.by_id(dimension).is_some() || over_text(app, dimension, pointer, HOVER_BAND / self.at.scale))
+            // A revision tag is the tool's too.
+            && (!tool
+                || self.drawing.notes.by_id(dimension).is_some()
+                || (self.drawing.dimension(dimension).is_some() && over_text(app, dimension, pointer, HOVER_BAND / self.at.scale)))
         {
-            // A drag from a dimension moves its text, and one from a note the note, by the drag that
-            // moves a sketch dimension's text.
+            // A drag from a dimension moves its text, and one from a note or a revision tag the
+            // whole of it, by the drag that moves a sketch dimension's text.
             if !selected(app, self.drawing.id).contains(&dimension) {
                 crate::viewport::select(app, Some(pick(self.drawing.id, dimension)), false, false);
             }
             if let Some(note) = self.drawing.notes.by_id(dimension) {
                 // A note keeps where it sits: the drag moves that, by the same drag.
                 crate::dim_view::begin_drag(app, crate::dim_view::Dragged::Note(dimension), Vec2::new(note.at[0], note.at[1]), pointer);
+            } else if let Some(tag) = self.drawing.revision_tag(dimension) {
+                // A tag keeps where its centre is, on its sheet.
+                crate::dim_view::begin_drag(app, crate::dim_view::Dragged::RevisionTag(dimension), Vec2::from(tag.at), pointer);
             } else if let Some(text) = text_centre(app, dimension) {
                 crate::dim_view::begin_drag(app, crate::dim_view::Dragged::Drawing(dimension), text, pointer);
             }
@@ -330,7 +337,7 @@ impl Canvas<'_> {
     }
 
     /// The selection as the shared drag moves it: each selected view, dimension text, note,
-    /// balloon and table from where it is now. A dimension, note or balloon on a selected view
+    /// balloon, revision tag and table from where it is now. A dimension, note or balloon on a selected view
     /// is left to the view, which takes it along.
     fn group(&self, app: &mut SolveApp) -> Vec<(crate::dim_view::Dragged, Vec2)> {
         use crate::dim_view::Dragged;
@@ -356,6 +363,9 @@ impl Canvas<'_> {
                 if !on_chosen(Some(balloon.view)) {
                     items.push((Dragged::Balloon(id), Vec2::new(balloon.at[0], balloon.at[1])));
                 }
+            } else if let Some(tag) = self.drawing.revision_tag(id) {
+                // A tag sits on its sheet, never in a view: it always moves itself.
+                items.push((Dragged::RevisionTag(id), Vec2::from(tag.at)));
             } else if let Some(table) = self.drawing.tables.by_id(id) {
                 // A table is placed by its outline's top left: where it says, or, anchored to a
                 // corner, where the sheet draws it.

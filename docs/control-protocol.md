@@ -1527,7 +1527,7 @@ Entering Render requires finishing the current modelling operation; returning re
 the Design camera. See [the integrated Render workspace](render-workspace.md).
 Drawing currently exposes the native UI scaffold with a blank canvas. Planned
 operations refuse engine execution; `ui.start` can inspect the agreed Base View,
-Projected View, Dimension and Note option layouts. `ui.prefs` accepts
+Projected View, Dimension, Note and Revision Tag option layouts. `ui.prefs` accepts
 `drawing_sheet_dock` (`top`, `bottom`, `under_browser`), `drawing_panel_side`
 (`left`, `right`) and `drawing_panel_width` (240–560). These preferences do not
 edit the source design.

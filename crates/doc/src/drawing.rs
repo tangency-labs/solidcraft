@@ -62,7 +62,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
 use solidcraft_geom::paper::line::LineGroup;
-use solidcraft_geom::revision::RevisionRecord;
+use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
 use crate::format::{CheckNumbers as _, DRAWING};
@@ -756,6 +756,12 @@ impl Drawing {
             || self.centre_line(id).is_some()
             || self.notes.by_id(id).is_some()
             || self.sheet_images.by_id(id).is_some()
+            || self.revision_tag(id).is_some()
+    }
+
+    /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.
+    pub fn revision_tag(&self, id: u64) -> Option<&Tag> {
+        self.revisions.tags().iter().find(|tag| tag.id == id)
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.

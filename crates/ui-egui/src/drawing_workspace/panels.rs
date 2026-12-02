@@ -34,6 +34,7 @@ pub(super) enum Tool {
     Note(Option<u64>),
     PartsList(Option<u64>),
     Balloon(Option<u64>),
+    RevisionTag(Option<u64>),
     Export,
     Detail,
 }
@@ -43,7 +44,7 @@ impl Tool {
     pub(super) fn object(self) -> Option<u64> {
         match self {
             Self::Base | Self::Projected | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) | Self::Balloon(object) => object,
+            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) | Self::Balloon(object) | Self::RevisionTag(object) => object,
         }
     }
 
@@ -57,6 +58,7 @@ impl Tool {
             "drawing.note" => Some(Self::Note(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.balloon" => Some(Self::Balloon(None)),
+            "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
             _ => None,
@@ -72,6 +74,7 @@ impl Tool {
             Self::Note(_) => tr!("ui.drawing_panel.note"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
+            Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
         }
@@ -141,7 +144,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Balloon(_) | Tool::Export | Tool::Detail => {}
+        Tool::Note(_) | Tool::Balloon(_) | Tool::RevisionTag(_) | Tool::Export | Tool::Detail => {}
         Tool::PartsList(table) => parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
 }
