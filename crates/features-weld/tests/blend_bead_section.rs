@@ -2847,15 +2847,14 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 }
 
 /// A leg is named only where that side's feet are proved at it, by the proof the build runs
-/// on the same segments. Round the tee (a branch of diameter 20 on a main tube of 40) a leg
-/// of 45 has no toe on one of the joint's faces and is refused as `NoToeAtLeg`, naming that
-/// face and a leg below 45. A bead at the leg named builds: it is not refused for that side
-/// again. (The largest leg that finds its toes there, 17.314, is not one the feet are proved
-/// at; while that leg was named, the bead at it was refused.) Along the joint's other face
-/// the foot's solve does not converge and the bead is refused as `StationDidNotConverge`
-/// with no size: the defect of #23874, recorded here as it is today. When #23874 is fixed
-/// that face is to be refused as `NoToeAtLeg` with a proved leg too, and this test is to be
-/// rewritten. The tubes' file is unchanged.
+/// on the same segments, and "no toe at the leg" only where the face's section is proved not
+/// to reach the leg (#23874). Round the tee (a branch of diameter 20 on a main tube of 40) no
+/// point of either face in some station's plane is 45 from the root (the main tube's section
+/// across the joint's side is a circle whose far side is 40 from it; the branch ends 40 from
+/// the root on top), so a leg of 45 is refused as `NoToeAtLeg` along each face, naming that
+/// face and a leg below 45, and a bead at the leg named builds. (Before #23874 one face's
+/// foot solve did not converge and the bead was refused as `StationDidNotConverge` with no
+/// size.) The tubes' file is unchanged.
 #[test]
 fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
     use solidcore::blend::fillet_executive::NoRoomReason;
@@ -2868,12 +2867,7 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
         let along = [Some(pair_first(&part, joint, face))];
         let size = ChamferSize::Distances([45.0, 4.0]);
         let err = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &along, &[], SQUARE).err().unwrap();
-        if !matches!(err.blend_failure(), Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))) {
-            assert!(matches!(err.blend_failure(), Some(BlendFailure::StationDidNotConverge { .. })), "{err:?}");
-            assert!(err.fit().is_none(), "{err:?}");
-            println!("a leg of 45 along {face:?}: {err}");
-            continue;
-        }
+        assert!(matches!(err.blend_failure(), Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))), "along {face:?}: {err:?}");
         refused += 1;
         assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
         let named = err.site().and_then(|s| s.face).map(solidcore::error::TargetFace::id);
@@ -2887,7 +2881,29 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
             panic!("the bead at the leg named, {}: {e:?}", fit.size);
         }
     }
-    assert_eq!(refused, 1, "one face of the tee has no toe at a leg of 45");
+    assert_eq!(refused, 2, "neither face of the tee has a toe at a leg of 45");
+    assert!(smb(&k, &part) == before, "the tubes changed");
+}
+
+/// A leg the face reaches is never refused for having no toe (#23874): round the tee every
+/// station's section of each face reaches at least 40 from the root, so a leg of 22 has a
+/// toe on both faces all along the joint. Whatever refuses it (the feet's proof, today), it
+/// is not `NoToeAtLeg`. The tubes' file is unchanged.
+#[test]
+fn a_leg_both_faces_of_a_tee_reach_is_not_refused_for_no_toe() {
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    let joint = joints[0];
+    let before = smb(&k, &part);
+    for face in edge::faces(&part, joint, None).unwrap() {
+        let along = [Some(pair_first(&part, joint, face))];
+        let size = ChamferSize::Distances([22.0, 4.0]);
+        let got = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &along, &[], SQUARE);
+        println!("a leg of 22 along {face:?}: {:?}", got.as_ref().err().map(|e| e.blend_failure()));
+        if let Err(e) = got {
+            assert!(!format!("{:?}", e.blend_failure()).contains("NoToeAtLeg"), "along {face:?}: {e:?}");
+        }
+    }
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
 
