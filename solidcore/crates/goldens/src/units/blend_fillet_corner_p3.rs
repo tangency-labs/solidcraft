@@ -1990,7 +1990,7 @@ mod tests {
         }
     }
 
-    /// gen0276 dispatches CalcGeom to CreateCornerPatch, whose old Nx1 branch
+    /// gen0276 dispatches `CalcGeom` to `CreateCornerPatch`, whose old Nx1 branch
     /// returned success without calling a patch builder. Its
     /// six boundary references repeat three edges, ext=false, and the output
     /// B-rep starts empty: there is no complete valid cap to preserve.
