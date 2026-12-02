@@ -143,7 +143,7 @@ const MAX_VIEW_SHARE: f64 = 1.0 / 3.0;
 const ALLOWED_SHRINK: f64 = 2.0 / 3.0;
 /// The gap between the standard views on one axis is at most this many times the gap on the other, so neither
 /// looks much emptier; the room that frees goes to the outside gaps. Chosen by eye from pictures of every sheet size.
-const MAX_GAP_RATIO: f64 = 2.5;
+const MAX_GAP_RATIO: f64 = 2.0;
 
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
 /// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
