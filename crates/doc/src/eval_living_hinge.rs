@@ -6,11 +6,15 @@ use super::*;
 use solidcraft_kernel::living_hinge::{LivingHingePlan, LivingHingeSpec, Loop2, SlotKind};
 
 /// The most slots one living hinge cuts into a body. The kernel's boolean and its check take time
-/// that grows with the square of the faces they meet, as for a cell grid's cells.
-pub const MAX_CUT_SLOTS: usize = 250;
+/// that grows faster than the slot count, as for a cell grid's cells. Release, 3 mm plate, the
+/// dialog's defaults: 100 slots 1.6 s, 167 slots 3.3 s, 211 slots 4.8 s (about N^1.5), so 500 slots
+/// is about 17 s, and still under 35 s if the curve steepens to a cell grid's N^1.9
+/// (`living_hinge_slot_count_speed`).
+pub const MAX_CUT_SLOTS: usize = 500;
 
-/// Past this many slots the cut takes noticeable time, and the feature says so.
-pub const SLOW_CUT_SLOTS: usize = 100;
+/// Past this many slots the cut takes noticeable time (about 4 s by the timings above), and the
+/// feature says so.
+pub const SLOW_CUT_SLOTS: usize = 200;
 
 /// What a living hinge made: the counts and the sizes of its plan (design 8.1).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
