@@ -627,12 +627,12 @@ fn moved(rec: &SupportRecord, by: f64) -> SupportRecord {
             }
         }
         if let Some(r) = revolution {
-            for x in r.origin.iter_mut() {
+            for x in &mut r.origin {
                 *x += by;
             }
         }
         if let Some(p) = plane {
-            for x in p.origin.iter_mut() {
+            for x in &mut p.origin {
                 *x += by;
             }
         }
