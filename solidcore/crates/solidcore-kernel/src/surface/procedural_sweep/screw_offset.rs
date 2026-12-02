@@ -590,6 +590,108 @@ impl ScrewOffsetSection {
         Ok(speed)
     }
 
+    /// Encloses `tan(-phase/2)` and its Taylor coefficients on an entire
+    /// source interval. The positive radial half-plane selects one meridian;
+    /// `-y/(sqrt(x*x+y*y)+x)` avoids an angular inversion and its branch cut.
+    /// The coefficients enclose derivatives divided by their factorials.
+    pub(crate) fn meridian_half_angle_jet(
+        &self,
+        parameter: Ivl,
+        radial: Vec3,
+    ) -> Result<crate::blend::fillet_section::tay::Tay<Ivl>> {
+        use crate::blend::fillet_section::tay::{tay_sqrt, Tay};
+        if !parameter.lo.is_finite() || !parameter.hi.is_finite() || parameter.lo > parameter.hi {
+            return Err(bad("invalid meridian Taylor interval"));
+        }
+        let constant = |v| Tay::of_terms(v, Ivl::from(0.0));
+        let variable = Tay::of_terms(parameter, Ivl::from(1.0));
+        let (e, f, _) = self.meridian_frame(radial)?;
+        let v = self
+            .normal_start_box
+            .into_iter()
+            .zip(self.normal_rate_box)
+            .map(|(a, b)| constant(a) + constant(b) * variable)
+            .collect::<Vec<_>>();
+        let squared = v
+            .iter()
+            .fold(constant(Ivl::from(0.0)), |sum, &x| sum + x * x);
+        if squared.at(0).lo <= 0.0 {
+            return Err(bad("meridian Taylor normal is not proved regular"));
+        }
+        let length = tay_sqrt(&squared);
+        let mut x = constant(Ivl::from(0.0));
+        let mut y = constant(Ivl::from(0.0));
+        for (((((start, rate), normal), origin), ex), fy) in self
+            .start_box
+            .into_iter()
+            .zip(self.tangent_box)
+            .zip(v)
+            .zip(boxed(self.origin))
+            .zip(e)
+            .zip(f)
+        {
+            let component = constant(start - origin)
+                + constant(rate) * variable
+                + constant(Ivl::from(self.distance)) * normal / length;
+            x = x + constant(ex) * component;
+            y = y + constant(fy) * component;
+        }
+        if x.at(0).lo <= 0.0 {
+            return Err(bad("meridian Taylor interval leaves its radial half-plane"));
+        }
+        let radius = tay_sqrt(&(x * x + y * y));
+        let denominator = radius + x;
+        if denominator.at(0).lo <= 0.0 {
+            return Err(bad("meridian half-angle has no positive denominator"));
+        }
+        let q = (constant(Ivl::from(0.0)) - y) / denominator;
+        if q.c.iter().any(|v| !v.lo.is_finite() || !v.hi.is_finite()) {
+            return Err(bad("meridian Taylor coefficients overflowed"));
+        }
+        Ok(q)
+    }
+
+    /// Upper speeds in source parameter and physical angle, over all turns.
+    /// Triangle bounds for Rodrigues and its derivative remain valid for the
+    /// rounded stored axis. These bounds convert pcurve coordinate certificates
+    /// to model units; singular or unbounded source intervals are refused.
+    /// At distance exactly zero the section's tangent is the source tangent and
+    /// the normal is not needed, so a vanishing normal is not refused.
+    pub(crate) fn speed_upper_bounds(&self, parameter: Ivl) -> Result<[f64; 2]> {
+        let tangent = if self.distance == 0.0 {
+            self.tangent_box
+        } else {
+            let v = self.normal_box(parameter);
+            let length = norm_squared(v).sqrt();
+            if !length.lo.is_finite() || length.lo <= 0.0 {
+                return Err(bad("pcurve range has no regular normal enclosure"));
+            }
+            let inverse = Ivl::from(1.0) / length;
+            let normal = scale(v, inverse);
+            let dn = scale(
+                sub(
+                    self.normal_rate_box,
+                    scale(normal, dot(normal, self.normal_rate_box)),
+                ),
+                inverse,
+            );
+            add(self.tangent_box, scale(dn, Ivl::from(self.distance)))
+        };
+        let k = boxed(self.axis);
+        let q = norm_squared(k);
+        let rotation = Ivl::from(1.0) + q.sqrt() + Ivl::from(2.0) * q;
+        let profile = (rotation * norm_squared(tangent).sqrt()).hi;
+        let r = sub(self.point_box(parameter), boxed(self.origin));
+        let turn = (norm_squared(cross(k, r)).sqrt()
+            + norm_squared(sub(scale(k, dot(k, r)), r)).sqrt()
+            + Ivl::from(self.rise_box.mag()) * q.sqrt())
+        .hi;
+        if !profile.is_finite() || !turn.is_finite() {
+            return Err(bad("pcurve derivative enclosure is not finite"));
+        }
+        Ok([profile, turn])
+    }
+
     /// Proves that the offset has not passed a focal singularity on this support.
     /// An affine generator makes a ruled surface with nonpositive Gaussian
     /// curvature. Its oriented parallel-area factor is a concave quadratic in the

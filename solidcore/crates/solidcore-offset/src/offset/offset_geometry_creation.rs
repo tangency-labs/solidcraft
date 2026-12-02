@@ -240,6 +240,8 @@
 //! existing meaning.
 //!
 
+mod thread_separator;
+
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_standard_solver::p1::CircularCrossSectionFsg;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -6210,36 +6212,67 @@ impl OffsetGeometryCreation {
         let a = surface_of(brep, *a)?;
         let b = surface_of(brep, *b)?;
         let c = surface_of(brep, third.0)?;
-        if ![a, b, c].into_iter().any(|surface| {
+        let Some(wall) = [a, b, c].into_iter().find_map(|surface| {
             surface
-                .procedural_sweep()
-                .is_some_and(|s| s.definition().normal_offset_source().is_some())
-        }) {
+                .kept_sweep()
+                .filter(|sweep| sweep.normal_offset_source().is_some())
+        }) else {
             return Ok(None);
-        }
+        };
         let guess = curve_of(brep, curve)?.evaluate_point(k, parameter)?;
-        let at = {
+        let cylinder = [a, b, c]
+            .into_iter()
+            .find_map(|surface| match surface.kind() {
+                SurfaceKind::Cone(cone) if cone.is_cylinder() => Some(cone),
+                _ => None,
+            });
+        let cap = [a, b, c]
+            .into_iter()
+            .find_map(|surface| match surface.kind() {
+                SurfaceKind::Plane(plane) => Some(plane.position()),
+                _ => None,
+            });
+        let section_corner = if let (Some(cylinder), Some(cap)) = (cylinder, cap) {
+            ignore_soft(
+                crate::surface::procedural_sweep::section_order::thread_cap_corner(
+                    k,
+                    wall,
+                    cylinder,
+                    cap,
+                    tolerance / 64.0,
+                ),
+            )?
+            .flatten()
+        } else {
+            None
+        };
+        let solve_corner = |seed| -> Result<Option<Point3>> {
             let _exact = NetScope::exact(k);
             let (found, solved) = a.local_surface_surface_intersect_xyz::<NoObject>(
-                k, da, b, db, c, &third.1, guess, None,
+                k, da, b, db, c, &third.1, seed, None,
             )?;
             if !found {
                 return Ok(None);
             }
             let mut points = [Vec3::ZERO; 3];
-            for (i, (surface, point)) in [a, b, c].into_iter().zip(&mut points).enumerate() {
+            for (i, ((surface, domain), point)) in [a, b, c]
+                .into_iter()
+                .zip([da, db, &third.1])
+                .zip(&mut points)
+                .enumerate()
+            {
                 let uv = Point2::new(solved.start.param(2 * i)?, solved.start.param(2 * i + 1)?);
+                if !domain.contains_point(uv, 0.0) {
+                    return Ok(None);
+                }
                 *point = surface.evaluate_point(k, uv)?;
             }
             let [a, b, c] = points;
             let gap = tolerance / 64.0;
-            if !(distance(a, b) <= gap
+            Ok((distance(a, b) <= gap
                 && distance(a, c) <= gap
                 && distance(a, guess) <= 10.0 * tolerance)
-            {
-                return Ok(None);
-            }
-            a
+                .then_some(a))
         };
         let curve = curve_of(brep, curve)?;
         let domain = curve.natural_interval();
@@ -6260,39 +6293,50 @@ impl OffsetGeometryCreation {
         if !(bracket.min() < parameter && parameter < bracket.max()) {
             return Ok(None);
         }
-        let feet: SolutionArray<O> = curve.global_point_solve(
-            k,
-            &bracket,
-            SolverOperation::Minimize,
-            at,
-            tolerance,
-            SolutionRequested::All,
-            &GlobalPointSolveOptions::default(),
-        )?;
-        let parameter_tol = 64.0 * f64::EPSILON * (1.0 + parameter.abs());
-        let mut best: Option<(f64, f64)> = None;
-        for solution in feet.as_slice() {
-            let t = solution.start.param(0)?;
-            if solution.solution_type == SolutionType::RangeOfValues {
-                return Ok(None);
-            }
-            if !(bracket.min() < t && t < bracket.max()) {
-                continue;
-            }
-            let point = curve.evaluate_point(k, t)?;
-            let gap = distance(point, at);
-            if gap <= tolerance / 4.0 {
-                if let Some((prior, _)) = best {
-                    if (t - prior).abs() > parameter_tol {
-                        return Ok(None);
+        let project = |at| -> Result<Option<f64>> {
+            let feet: SolutionArray<O> = curve.global_point_solve(
+                k,
+                &bracket,
+                SolverOperation::Minimize,
+                at,
+                tolerance,
+                SolutionRequested::All,
+                &GlobalPointSolveOptions::default(),
+            )?;
+            let parameter_tol = 64.0 * f64::EPSILON * (1.0 + parameter.abs());
+            let mut best: Option<(f64, f64)> = None;
+            for solution in feet.as_slice() {
+                let t = solution.start.param(0)?;
+                if solution.solution_type == SolutionType::RangeOfValues {
+                    return Ok(None);
+                }
+                if !(bracket.min() < t && t < bracket.max()) {
+                    continue;
+                }
+                let point = curve.evaluate_point(k, t)?;
+                let gap = distance(point, at);
+                if gap <= tolerance / 4.0 {
+                    if let Some((prior, _)) = best {
+                        if (t - prior).abs() > parameter_tol {
+                            return Ok(None);
+                        }
+                    }
+                    if best.is_none_or(|(_, prior_gap)| gap < prior_gap) {
+                        best = Some((t, gap));
                     }
                 }
-                if best.is_none_or(|(_, prior_gap)| gap < prior_gap) {
-                    best = Some((t, gap));
-                }
+            }
+            Ok(best.map(|(t, _)| t))
+        };
+        if let Some(seed) =
+            section_corner.filter(|corner| distance(*corner, guess) <= 10.0 * tolerance)
+        {
+            let candidate = solve_corner(seed).and_then(|at| at.map_or(Ok(None), project));
+            if let Some(Some(t)) = ignore_soft(candidate)? {
+                return Ok(Some(t));
             }
         }
-        Ok(best.map(|(t, _)| t))
+        solve_corner(guess)?.map_or(Ok(None), project)
     }
 
     /// Not upstream: whether `vertex` is smooth and every face at it moves by the one
@@ -8105,6 +8149,19 @@ impl OffsetGeometryCreation {
             }
 
             if tan_sec || lamina {
+                if let (Some(other), Some(off), Some(other_off)) =
+                    (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
+                {
+                    if Self::extend_thread_separator(
+                        k,
+                        brep,
+                        executive,
+                        [original_edgeuse, other],
+                        [off, other_off],
+                    )? {
+                        return Ok(out);
+                    }
+                }
                 // Extend or Trim Lamina or Tangent Edges (a problem is only reported)
                 let extended = self.extend_trim_edges(
                     k,

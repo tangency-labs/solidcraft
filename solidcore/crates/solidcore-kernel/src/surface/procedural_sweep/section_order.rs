@@ -853,6 +853,112 @@ pub fn cap_slab(
     Ok((c + Ivl::new(-amplitude.hi, amplitude.hi)) / axial)
 }
 
+/// The exact common point of a normal-offset flank, a coaxial cylinder and a
+/// cap perpendicular to the screw axis. In the screw section the cylinder
+/// fixes the radius and the cap fixes the unwrapped turn through the pitch.
+///
+/// # Errors
+/// Invalid geometry or an inverse whose radial root cannot be isolated.
+pub fn thread_cap_corner(
+    k: &crate::kernel::Kernel,
+    wall: &super::ProceduralSweep,
+    cylinder: &crate::surface::cone::Cone,
+    cap: &crate::geom::axis2_placement::Axis2Placement,
+    tolerance: f64,
+) -> Result<Option<Vec3>> {
+    use crate::blend::fillet_section::interval::sin_cos_certified;
+    let (Some(source), Some(motion)) = (wall.normal_offset_source(), wall.screw()) else {
+        return Ok(None);
+    };
+    let axis = motion.axis();
+    let origin = motion.origin();
+    let Some(radius) = coaxial_cylinder_radius(cylinder, origin, axis)? else {
+        return Ok(None);
+    };
+    if cap.x_axis().dot(axis) != 0.0 || cap.y_axis().dot(axis) != 0.0 {
+        return Ok(None);
+    }
+    let [start, end] = source.points;
+    let Some(radial) = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+        .into_iter()
+        .find(|&e| {
+            let f = axis.cross(e);
+            axis.dot(e) == 0.0
+                && [start, end].into_iter().all(|p| {
+                    let relative = subtract(boxed(p), boxed(origin));
+                    dot(relative, boxed(e)).lo > 0.0
+                        && [p.x, p.y, p.z]
+                            .into_iter()
+                            .zip([origin.x, origin.y, origin.z])
+                            .zip([f.x, f.y, f.z])
+                            .all(|((p, o), f)| f == 0.0 || p == o)
+                })
+        })
+    else {
+        return Ok(None);
+    };
+    let lead =
+        Ivl::from(motion.pitch()) / Ivl::checked(std::f64::consts::TAU, std::f64::consts::TAU);
+    if lead.mig() <= 0.0 {
+        return Ok(None);
+    }
+    let [w0, w1] = source.parameters.map(Ivl::from);
+    let native = wall.profile().natural_interval();
+    let domain = Ivl::new(
+        ((Ivl::from(native.min()) - w0) / (w1 - w0)).hi,
+        ((Ivl::from(native.max()) - w0) / (w1 - w0)).lo,
+    );
+    let fixed = |origin| Affine {
+        origin,
+        rate: Ivl::from(0.0),
+    };
+    let flank = Flank {
+        section: source.section(motion)?,
+        radius: Affine {
+            origin: dot(subtract(boxed(start), boxed(origin)), boxed(radial)),
+            rate: dot(subtract(boxed(end), boxed(start)), boxed(radial)),
+        },
+        distance: fixed(Ivl::from(source.distance)),
+        radial,
+        cancel: k.cancel.clone(),
+    };
+    let root = flank.inverse(domain, fixed(radius), Ivl::from(0.0))?;
+    let height = dot(subtract(boxed(cap.origin()), boxed(origin)), boxed(axis));
+    let angle = (height - root.height) / lead;
+    let profile = root.parameter();
+    let phase = flank
+        .section
+        .meridian_bounds(profile.lo, profile.hi, radial)?
+        .phase;
+    let turn = angle - phase;
+    let (Some(&first), Some(&last)) = (wall.stations().first(), wall.stations().last()) else {
+        return Ok(None);
+    };
+    if !(first <= turn.lo && turn.hi <= last) {
+        return Ok(None);
+    }
+    let (sin, cos) = sin_cos_certified(angle);
+    let mut bounds = boxed(origin);
+    for (((coordinate, k), e), f) in bounds
+        .iter_mut()
+        .zip(boxed(axis))
+        .zip(boxed(radial))
+        .zip(boxed(axis.cross(radial)))
+    {
+        *coordinate = *coordinate + k * height + radius * (e * cos + f * sin);
+    }
+    let point = bounds.map(Ivl::mid);
+    let enclosure = bounds
+        .into_iter()
+        .zip(point)
+        .fold(Ivl::from(0.0), |sum, (x, p)| {
+            sum + Ivl::from((x - Ivl::from(p)).mag())
+        })
+        .hi;
+    let [x, y, z] = point;
+    Ok((enclosure.is_finite() && enclosure <= tolerance).then_some(Vec3::new(x, y, z)))
+}
+
 /// Prove that an unchanged non-neighbouring plane misses the whole thread band.
 pub fn plane_clears_thread(
     p: &crate::geom::axis2_placement::Axis2Placement,

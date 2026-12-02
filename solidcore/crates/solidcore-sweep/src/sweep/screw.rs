@@ -1910,6 +1910,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn neighboring_offset_flanks_keep_their_shared_physical_meridian() {
+        use crate::math::Point2;
+        use solidcore_kernel::surface::procedural_sweep::meridian_separator::build_meridian_separator;
+
+        let origin = Vec3::new(-1.0, -64.0, 0.0);
+        let points = [
+            origin + Vec3::new(8.5, 0.0, -2.8),
+            origin + Vec3::new(10.2, 0.0, -3.7),
+        ];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let k = Kernel::default();
+        let motion = ScrewMotion::new(origin, Vec3::Z, 2.5, None).unwrap();
+        let station = 0.125;
+        let radial = Vec3::new(det::cos(station), det::sin(station), 0.0);
+        let normal = Vec3::Z.cross(radial);
+        for distance in [0.1, -0.1] {
+            let continued = |stations: [f64; 2]| {
+                let half = (stations[1] - stations[0]) * 0.5;
+                let source =
+                    ProceduralSweep::create(&profile, motion.clone(), &stations, &[half]).unwrap();
+                let offset = offset_screw_support(&k, &source, distance, 1e-5).unwrap();
+                continue_screw_support(&k, offset.kept_sweep().unwrap(), 0.2, 0.02, 1e-5).unwrap()
+            };
+            let [a, b] = [continued([0.0, station]), continued([station, 0.25])];
+            let [rail, trim_a, trim_b] = build_meridian_separator(
+                &k,
+                [a.kept_sweep().unwrap(), b.kept_sweep().unwrap()],
+                Vec3::X,
+                station,
+                [Ivl::from(8.7), Ivl::from(9.9)],
+                1e-5,
+            )
+            .unwrap()
+            .unwrap();
+            let interval = rail.natural_interval();
+            assert_eq!(trim_a.natural_interval(), interval);
+            assert_eq!(trim_b.natural_interval(), interval);
+            for index in 0..=32 {
+                let t = interval.evaluate(f64::from(index) / 32.0);
+                let p = rail.evaluate_point(&k, t).unwrap();
+                assert!((p - origin).dot(normal).abs() <= 1e-12, "{p:?}");
+                for (wall, trim) in [(&a, &trim_a), (&b, &trim_b)] {
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let q = wall.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    assert!(q.distance(p) <= 1e-5, "{p:?} {q:?}");
+                }
+            }
+            for (parameter, radius) in [(interval.min(), 8.7), (interval.max(), 9.9)] {
+                let p = rail.evaluate_point(&k, parameter).unwrap() - origin;
+                assert!((p.dot(radial) - radius).abs() < 1e-10, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_screw_support_keeps_the_exact_normal_and_original_source_after_two_moves() {
         let points = [Vec3::new(4.0, 0.0, -0.3), Vec3::new(5.0, 0.0, 0.25)];
         let profile = BSplineCurve::create_canonical(&CanonicalData {

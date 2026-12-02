@@ -79,6 +79,7 @@ use crate::nurbs::srf_adv::p6::SweepTrace;
 use crate::surface::procedural_blend::{BlendRef, NetScope};
 
 pub(crate) mod cylinder_section;
+pub mod meridian_separator;
 pub mod path;
 pub mod record;
 mod refined_net;
