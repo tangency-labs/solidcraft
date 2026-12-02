@@ -20,7 +20,7 @@ const RELATIVE: f64 = 1e-3;
 /// occurrence that placed it (the identity outside an assembly), so a centre the file states in its
 /// part's coordinates is compared there.
 #[derive(Clone)]
-pub(super) struct Origin {
+pub(crate) struct Origin {
     pub body: String,
     pub world: [[f64; 4]; 4],
 }
@@ -38,7 +38,7 @@ struct Measured {
 /// A warning for each validation property `ir` states that the bodies of `imp` (built from
 /// `records`, whose bodies came from `origins`) do not match, and one for those that cannot be
 /// checked because a body they cover was not imported.
-pub(super) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp: &StepImport) -> Vec<String> {
+pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp: &StepImport) -> Vec<String> {
     let stated: Vec<_> = ir.model.declared_measures.iter().filter(|m| m.provenance == DeclaredMeasureProvenance::ValidationProperty).collect();
     if stated.is_empty() {
         return Vec::new();

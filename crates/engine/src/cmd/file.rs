@@ -234,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly) → {path, bytes, format}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; for an assembly, list the placed bodies for flat export → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -2292,12 +2292,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let read_only = bool_(p, "read_only").unwrap_or(false);
     let verify = bool_(p, "verify").unwrap_or(false);
-    // Stamped before it is read: a write while it is being read is a change too.
-    let disk = solidcraft_io::design_lock::stamp(path);
     // One reading of the file gives the document, the model (none for a signed file: it is
     // evaluated from its timeline, never from a cache the signature does not cover), the
     // provenance records and the signature check.
     let file = read_design(s, path, verify)?;
+    let disk = file.disk;
     let mut doc = file.doc;
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
@@ -2724,9 +2723,7 @@ fn write(
             return Err(EngineError::Other(format!("{path}: the design was opened read-only; save it to another file with file.save_as")));
         }
         if !overwrite && s.disk_changed() {
-            return Err(EngineError::Other(format!(
-                "{path}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it"
-            )));
+            return Err(EngineError::FileChangedOnDisk(path.to_owned()));
         }
     }
     if s.path.as_deref() != Some(path) && !s.doc.links.is_empty() {
@@ -2938,19 +2935,21 @@ fn write_bytes(
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
     let host_save = HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid));
-    if !host_save {
-        solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, true).map_err(|e| {
+    let disk = if host_save {
+        None
+    } else {
+        solidcraft_io::safe_write::write_design_atomic(std::path::Path::new(path), &bytes).map_err(|e| {
             // A refused write already names the file.
             if solidcraft_io::safe_write::is_write_denied(&e) {
                 EngineError::Other(e.to_string())
             } else {
                 EngineError::Other(format!("{path}: {e}"))
             }
-        })?;
-    }
+        })?
+    };
     super::component_link::forget_file_digests();
     s.path = Some(path.to_string());
-    s.disk = solidcraft_io::design_lock::stamp(path);
+    s.disk = disk;
     s.read_only = false;
     // Inspect the directory once. A save over the opening limit keeps its history for the next save.
     let reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
@@ -3840,6 +3839,9 @@ fn export_to(
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
+    // An exact file states its faces as proved: the blends built with Certify Geometry off are
+    // proved first, and those the proof cannot hold are written as built, with a warning.
+    let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
         if !bodies.is_empty() {
@@ -3866,11 +3868,41 @@ fn export_to(
         )?;
         bytes
     };
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_reply(path, format, &bytes, warnings, proof_notes)
+}
+
+/// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
+/// ([`prove_for_export`]), reported after what the exporter skipped.
+fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
+    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let skipped = skipped_from_warnings(&warnings);
+    warnings.extend(proof_notes);
     let reply =
         ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), skipped, warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Proves the blend faces of the bodies an exact export writes (`bodies`, or every body) that were
+/// built with Certify Geometry off ([`solidcraft_kernel::Body::prove`]): one warning
+/// for each body with faces the proof could not hold, written as they were built. Nothing is
+/// refused: the geometry is what was built either way.
+fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
+    let state = s.model.state();
+    let mut notes = Vec::new();
+    for b in state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {
+        if b.body.unchecked_faces().is_empty() {
+            continue;
+        }
+        let proof = b.body.prove(None).map_err(|e| EngineError::Other(format!("{}: {e}", b.name)))?;
+        let unchecked = proof.count(solidcraft_kernel::rigor::Certainty::Unchecked);
+        if unchecked > 0 {
+            notes.push(format!(
+                "{}: {unchecked} of its blend faces built with Certify Geometry off could not be proved within their bounds; they are written as built",
+                b.name
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
@@ -4120,7 +4152,20 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let path = path_arg(p, cmd)?;
-    export_to(s, cmd, path, Format::Step, &string_list(cmd, p, "bodies")?, &[], solidcraft_io::MeshQuality::default(), true)
+    let bodies = string_list(cmd, p, "bodies")?;
+    if let Some(value) = p.get("face_names").filter(|value| !value.is_null()) {
+        let names: solidcraft_io::StepFaceNames = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?;
+        if !names.is_empty() {
+            if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+                return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
+            }
+            let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+            let proof_notes = prove_for_export(s, &bodies)?;
+            let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
+            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes);
+        }
+    }
+    export_to(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5306,6 +5351,26 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(other.doc.name, "Other");
     }
 
+    #[test]
+    fn step_exports_shared_face_labels_and_refuses_missing_references_before_writing() {
+        let path = std::env::temp_dir().join(format!("solidcraft-named-faces-{}.step", std::process::id()));
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Air"})).unwrap();
+        let faces = s.execute("model.faces", &json!({"body": "Air"})).unwrap();
+        let first = faces["faces"][0]["name"].as_str().unwrap();
+        let second = faces["faces"][1]["name"].as_str().unwrap();
+        s.execute("file.export_step", &json!({"path":path, "face_names":{"Air":{(first):"outer",(second):"outer"}}})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), 2);
+        assert_eq!(text.matches("ADVANCED_FACE('',").count(), 4);
+        for (reference, label, expected) in [("missing", "wall", "missing"), (first, "wall\n", "invalid name")] {
+            let error = s.execute("file.export_step", &json!({"path":path,"face_names":{"Air":{(reference):label}}})).unwrap_err();
+            assert!(error.to_string().contains(expected));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// `solids: face` writes one named ASCII STL solid per B-rep face, named by the face's
     /// persistent name, from the triangles the plain export writes; the default is unchanged.
     #[test]
@@ -6266,6 +6331,37 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!ro.read_only);
         ro.execute("file.save", &json!({})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sync service can change the timestamp alone. Only different bytes should need an overwrite.
+    #[test]
+    fn saving_a_synced_design_checks_a_same_length_edit_after_a_timestamp_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Synced.sc");
+        let mut saved = Session::default();
+        saved.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        // Two seconds also changes the timestamp on filesystems with coarse precision.
+        let modified = path.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        let retime = || std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        retime();
+        assert!(!saved.disk_changed(), "the bytes are the ones just saved");
+        assert!(!opened.disk_changed(), "the bytes are the ones just opened");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        retime();
+        for session in [&mut saved, &mut opened] {
+            let error = session.execute("file.save", &json!({})).unwrap_err();
+            assert!(error.to_string().contains("overwrite"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "the external edit survives");
+        }
+
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        retime();
+        opened.execute("file.save", &json!({})).expect("the original bytes are back");
     }
 
     /// A Save into a folder that refuses the write says "can't write <file>" once, keeps the
