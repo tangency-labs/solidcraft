@@ -4,7 +4,7 @@
 //! kernel's own form ([`Queries::Query`]), held by the router; so is a face's exact surface
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_record::brep::Brep;
 
 use crate::Backend;

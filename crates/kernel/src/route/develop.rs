@@ -189,6 +189,12 @@ pub fn zone_middle(zone: &Zone) -> Vec2 {
     kernel().zone_middle(zone)
 }
 
+/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`.
+#[must_use]
+pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
+    kernel().region_extent_along(region, direction, eps)
+}
+
 /// Whether the lines of two bends in the flat cross: both have a length and they are not
 /// parallel.
 #[must_use]

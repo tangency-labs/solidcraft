@@ -1338,11 +1338,33 @@ impl SurfaceSheet {
         // corner of the hole), and its bend reliefs lie there, inside the hole beside it: cut
         // beside a bend as long as the edge, they would step the hole's sides out. Under the bend,
         // below the hole's edge, they notch the panel to their depth, as any bend relief does. An
-        // end set back stands where its set-back puts it instead (see below).
-        let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
+        // end set back stands where its set-back puts it instead (see below). Where the hole's
+        // side beside the edge heads away into the panel (a slit or a slot run out from the hole's
+        // corner, #11903), that side parts the bend's end from the panel already: the flange gives
+        // up nothing there, and its bend's end follows that side, as beside a slanted edge of an
+        // outline. A square relief there would leave a sliver of the zone between the two.
+        let hole = self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b));
+        let width = match hole {
             Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
             _ => 0.0,
         };
+        // At each end, whether the hole's side there heads away into the panel (`out` is away
+        // from its material), read where the side leaves the corner.
+        let parted = match hole.map(|l| &l.segs) {
+            Some(segs) if width > 0.0 => {
+                let n = segs.len();
+                let k = segs.iter().position(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
+                let into_panel = |s: Option<&Seg2>, corner: Vec2, from_end: bool| {
+                    s.and_then(|s| (s.point_at(if from_end { 1.0 - 1e-3 } else { 1e-3 }) - corner).normalized()).is_some_and(|w| w.dot(out) < -0.1)
+                };
+                match k {
+                    Some(k) => (into_panel(segs.get((k + n - 1) % n), a, true), into_panel(segs.get((k + 1) % n), b, false)),
+                    None => (false, false),
+                }
+            }
+            _ => (false, false),
+        };
+        let inset = (if parted.0 { 0.0 } else { width }, if parted.1 { 0.0 } else { width });
         // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
         // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
         let bent_back = |p: Vec2| {
@@ -1414,9 +1436,9 @@ impl SurfaceSheet {
             // An end at a junction or set back ends square across the edge there; any other end
             // on a hole's edge gives up the relief width at the hole's corner (`inset`).
             let cut = (junction.0 || set.0, junction.1 || set.1);
-            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset }, if cut.1 { x1 + out * by } else { q - d * inset });
+            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset.0 }, if cut.1 { x1 + out * by } else { q - d * inset.1 });
             let mut strip =
-                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset) });
+                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset.0) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset.1) });
             let mut square_end = junction;
             // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
             // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
@@ -1526,9 +1548,9 @@ impl SurfaceSheet {
             }
             plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
         }
-        if inset > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
+        if inset.0.max(inset.1) > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
             return err(format!(
-                "a flange on a hole's edge gives up the bend relief's width, {inset:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                "a flange on a hole's edge gives up the bend relief's width, {width:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
                 a.dist(b)
             ));
         }

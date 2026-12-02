@@ -1,8 +1,8 @@
 //! A fillet between two parts that do not quite touch: an 8 mm plate standing on a 5 mm base, legs
 //! 6 along its 40 mm side. Touching, a gap within the silent band, a gap past it (legs grown by
 //! the whole gap), a gap past the standard's limit (ISO 5817 level D; AWS's 5 mm), an overlap,
-//! a leg off its face; volumes against (legs² / 2) × 40; the parts unchanged; the weld moving
-//! and turning with the parts (T216).
+//! a leg off its face, a notch under a leg; volumes against (legs² / 2) × 40; the parts
+//! unchanged; the weld moving and turning with the parts (T216).
 
 use std::f64::consts::SQRT_2;
 
@@ -106,6 +106,15 @@ fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
 }
 
 #[test]
+fn the_standard_s_limit_holds_past_the_user_s_own_silent_band() {
+    // the user's silent band (6) past AWS's 5 mm: a 5.5 mm gap is still refused
+    let mut settings = aws();
+    settings.tolerances.insert(Deviation::Gap.key().into(), 6.0);
+    let p = parts(5.5, 40.0);
+    assert!(matches!(weld(&p, &joint(&p, 6.0), &settings), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
+}
+
+#[test]
 fn an_overlap_builds_on_the_outer_faces_with_a_notice() {
     let p = parts(-0.3, 40.0);
     let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
@@ -118,6 +127,16 @@ fn a_leg_off_its_face_is_refused() {
     // a plate 4 mm high: the leg up it (6) runs off its face
     let p = parts(0.0, 4.0);
     assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 1, .. })));
+}
+
+#[test]
+fn a_notch_under_a_leg_between_the_joint_s_ends_is_refused() {
+    // a slot across the base from x 9 to its edge, y 6..8: under the leg on the base (x 4..10),
+    // away from the joint's ends and middle
+    let [base, plate] = parts(0.0, 40.0);
+    let base = boolean(&base, &cuboid([9.0, 6.0, -1.0], [31.0, 8.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+    let p = [base, plate];
+    assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 0, .. })));
 }
 
 #[test]
