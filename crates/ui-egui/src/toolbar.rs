@@ -2117,16 +2117,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             row.groups.push(finish);
         }
         let mut out = {
-            let overflow_room = ui.ctx().content_rect().height() - Tokens::get().space_8;
             let mut more_items = |group: usize| {
                 let original = crate::plugin_slots::original_group_index(group, builtin_groups, plugin_groups.len(), panels.exit);
                 let (panel, cmds, shown) = panels.panel_index(original).and_then(|index| lists.get(index))?;
-                let items = command_menu_items(app, &tab, panel, &menu_commands(cmds, shown));
-                Some(if tab == "MODEL" && *panel == "CREATE" && compact_model_create(&items, overflow_room) {
-                    compact_model_create_items(items)
-                } else {
-                    items
-                })
+                // Width overflow already adds a navigation step. Keep its command rows
+                // directly accessible, especially the buttons that no longer fit the ribbon.
+                Some(command_menu_items(app, &tab, panel, &menu_commands(cmds, shown)))
             };
             ribbon::show(ui, &row, Rect::from_min_max(pos2(ribbon_left, top), r.max), &mut more_items)
         };
@@ -2305,8 +2301,11 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 let cmds = if app.preferences.ribbon_menus_skip_pinned { skip_on_ribbon(cmds, &on_ribbon) } else { cmds };
                 let items = command_menu_items(app, &tab, panel, &cmds);
                 let room = model_create_menu_room(ui.ctx().content_rect(), lr);
-                let compact = tab == "MODEL" && *panel == "CREATE" && compact_model_create(&items, room);
-                let items = if compact { compact_model_create_items(items) } else { items };
+                // A trimmed or collapsed panel serves as a replacement for its missing
+                // ribbon buttons and retains the original flat command list.
+                let pinned: Vec<_> = shown.iter().map(|c| c.id).collect();
+                let compact = tab == "MODEL" && *panel == "CREATE" && !collapsed && !trimmed && compact_model_create(&items, room, &pinned);
+                let items = if compact { compact_model_create_items(items, &pinned) } else { items };
                 if let Some(revealed) = reveal.as_ref().filter(|revealed| revealed.preview) {
                     ui_kit::Menu::reveal(ui.ctx(), popup_id, &items, revealed.id);
                 }
@@ -2583,22 +2582,25 @@ fn model_create_menu_room(screen: Rect, anchor: Rect) -> f32 {
     below.max(above)
 }
 
-fn compact_model_create(items: &[ui_kit::Item], room: f32) -> bool {
+fn compact_model_create(items: &[ui_kit::Item], room: f32, pinned: &[&str]) -> bool {
     ui_kit::Menu::height(items) > room
-        && MODEL_CREATE_FAMILIES.iter().any(|&(_, _, ids)| items.iter().filter(|item| ids.contains(&item.id.as_str())).take(2).count() == 2)
+        && MODEL_CREATE_FAMILIES.iter().any(|&(_, _, ids)| {
+            items.iter().filter(|item| ids.contains(&item.id.as_str()) && !pinned.contains(&item.id.as_str())).take(2).count() == 2
+        })
 }
 
-fn compact_model_create_items(mut items: Vec<ui_kit::Item>) -> Vec<ui_kit::Item> {
-    // Preserve the flat menu's customized order, within each family and at
-    // each family's first row. All commands retain their shared actions.
+fn compact_model_create_items(mut items: Vec<ui_kit::Item>, pinned: &[&str]) -> Vec<ui_kit::Item> {
+    // Preserve pinned rows and the saved order within each family. The shared
+    // command items (including their drag actions) are retained in each flyout.
     for &(label, message, ids) in MODEL_CREATE_FAMILIES {
-        let variants: Vec<_> = items.iter().filter(|item| ids.contains(&item.id.as_str())).cloned().collect();
+        let belongs = |item: &ui_kit::Item| ids.contains(&item.id.as_str()) && !pinned.contains(&item.id.as_str());
+        let variants: Vec<_> = items.iter().filter(|item| belongs(item)).cloned().collect();
         if variants.len() < 2 {
             continue;
         }
-        let Some(first) = items.iter().position(|item| ids.contains(&item.id.as_str())) else { continue };
+        let Some(first) = items.iter().position(belongs) else { continue };
         let Some(icon) = variants.first().map(|item| item.icon.clone()) else { continue };
-        items.retain(|item| !ids.contains(&item.id.as_str()));
+        items.retain(|item| !belongs(item));
         let mut family = ui_kit::Item::submenu(label, solidcraft_ui_text::tr_by_id(message), &icon, variants);
         family.aliases.push(format!("model_create_family:{label}"));
         items.insert(first, family);
@@ -5393,9 +5395,9 @@ mod dropdown_tests {
             .collect();
         let flat = command_menu_items(&h.app, "MODEL", "CREATE", &commands);
         let height = ui_kit::Menu::height(&flat);
-        assert!(!compact_model_create(&flat, height));
-        assert!(compact_model_create(&flat, height - 1.0));
-        let compact = compact_model_create_items(flat.clone());
+        assert!(!compact_model_create(&flat, height, &[]));
+        assert!(compact_model_create(&flat, height - 1.0, &[]));
+        let compact = compact_model_create_items(flat.clone(), &[]);
         assert_eq!(compact.len(), 3);
         assert_eq!(compact[0].children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["solid.box", "solid.sphere"]);
         assert_eq!(compact[1].children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["solid.pipe", "solid.sweep"]);
@@ -5405,9 +5407,17 @@ mod dropdown_tests {
         // menu reorderable, even when the available height is very small.
         let singletons: Vec<_> =
             flat.iter().filter(|item| matches!(item.id.as_str(), "solid.box" | "solid.pipe" | "solid.extrude")).cloned().collect();
-        assert!(!compact_model_create(&singletons, 1.0));
-        assert_eq!(compact_model_create_items(singletons.clone()), singletons);
-        assert!(!compact_model_create(&[], 0.0));
+        assert!(!compact_model_create(&singletons, 1.0, &[]));
+        assert_eq!(compact_model_create_items(singletons.clone(), &[]), singletons);
+        assert!(!compact_model_create(&[], 0.0, &[]));
+        let pinned = ["solid.box"];
+        let with_pin = compact_model_create_items(flat.clone(), &pinned);
+        assert_eq!(with_pin[0], flat[0], "a pinned command remains a direct, draggable row");
+        assert_eq!(with_pin[1], flat[1], "a singleton family stays a direct row");
+        assert_eq!(with_pin[2].children, flat[2..4], "the other family retains its command actions");
+        assert!(compact_model_create(&flat, 1.0, &pinned));
+        assert!(!compact_model_create(&flat, 1.0, &["solid.box", "solid.pipe"]));
+        assert_eq!(compact_model_create_items(flat.clone(), &["solid.box", "solid.pipe"]), flat);
         let mut ids = std::collections::BTreeSet::new();
         for &(_, _, commands) in MODEL_CREATE_FAMILIES {
             for &id in commands {
@@ -5417,6 +5427,26 @@ mod dropdown_tests {
         }
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         assert!(model_create_menu_room(screen, Rect::from_min_max(pos2(0.0, 100.0), pos2(100.0, 120.0))) > 500.0);
+    }
+
+    #[test]
+    fn model_create_family_drag_pins_without_starting_the_command() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":600}));
+        h.app.preferences.ribbon_icon_grid = false;
+        h.app.preferences.ribbon_menus_skip_pinned = true;
+        h.frames(4);
+        let to = crate::scenario::handle_at("button:solid.revolve").unwrap();
+        h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"model_create_family:Primitives"}})).unwrap();
+        h.frames(4);
+        let from = crate::scenario::handle_at("dropdown:solid.box").unwrap();
+        h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 60, "hold_end": 60}));
+        h.frames(4);
+        assert_eq!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box"), Some("CREATE"));
+        assert!(h.app.session.doc.features.is_empty(), "dragging out of a family must not start its command");
     }
 
     #[test]
