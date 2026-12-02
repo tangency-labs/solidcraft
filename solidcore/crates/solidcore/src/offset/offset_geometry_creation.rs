@@ -789,6 +789,13 @@ pub trait OffsetExecutive<O> {
         let _ = face;
         false
     }
+    /// Not upstream (#24992): whether original vertex `vertex` is one where a moved face's
+    /// boundary touches itself and the local operation keeps it whole, the walls of both
+    /// sides meeting the face's new surface at one point; `false` unless the adapter says so.
+    fn is_kept_pinch(&self, vertex: O) -> bool {
+        let _ = vertex;
+        false
+    }
     /// Not upstream (WR-346): whether any inset face's offset collapsed (a convex round
     /// thinner than the wall).
     fn has_collapsed_faces(&self) -> bool {
@@ -5034,6 +5041,21 @@ impl OffsetGeometryCreation {
                     }
                 }
             } // end 2nd iteration branch
+
+            // (not upstream, #24992) at a vertex where a moved face's boundary touches itself
+            // and the walls of both sides meet the face's new surface at one point (two pins
+            // touching along their sides, or overlapping by so little that the boolean made
+            // one touch of it, within the vertex's tolerance; `split_moved_face_pinches` keeps
+            // the vertex whole), the neighbours across the touch are the other side's walls.
+            // They cut the curve where the two sides cross beyond the touch (the corners of
+            // the pins' lens, 8.4e-4 either side of the vertex for an overlap of 1e-5), not
+            // at the vertex, which stands for both sides at that one point: the end is the
+            // vertex's drop onto the curve, as for an end no neighbour cuts.
+            if executive.is_kept_pinch(base_vertex) {
+                tan_eus.clear();
+                tan_uvs.clear();
+                off_adj_eus.clear();
+            }
 
             let genuine_pair = match other_base_edgeuse {
                 Some(other) => brep.edgeuse_face(base_edgeuse)? != brep.edgeuse_face(other)?,
