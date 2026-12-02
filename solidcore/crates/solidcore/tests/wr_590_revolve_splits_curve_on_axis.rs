@@ -112,21 +112,14 @@ fn full_revolution_refuses_crossing_profiles_but_keeps_axis_contacts() {
             let curves: Vec<Curve> = (0..4)
                 .map(|i| {
                     Curve::from(
-                        Line::create_line_segment(3, points[i], points[(i + 1) % 4], None)
-                            .unwrap(),
+                        Line::create_line_segment(3, points[i], points[(i + 1) % 4], None).unwrap(),
                     )
                 })
                 .collect();
             let refs: Vec<_> = curves.iter().map(Some).collect();
             for angle in [359.999999, 360.0] {
-                let result = create_rotational_sweep(
-                    &mut k,
-                    &refs,
-                    Point3::ZERO,
-                    Vec3::Z,
-                    angle,
-                    cap,
-                );
+                let result =
+                    create_rotational_sweep(&mut k, &refs, Point3::ZERO, Vec3::Z, angle, cap);
                 if inner < 0.0 {
                     let error = result.err().expect("overlapping full turn must be refused");
                     assert!(
