@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use cad_values::{Region2, Seg2, Vec2, Vec3};
 
+pub use solidcraft_math::{Rigid2, Rigid3};
+
 /// A sheet metal part's surfaces: the panels and the joints between them. The material lies on
 /// the side of the sheet that a chart's `u × v` points to, `thickness` deep.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -250,44 +252,6 @@ pub enum Tail {
     Keep,
     /// Nothing: past the zone's ends the panel starts where the bend would.
     Trim,
-}
-
-/// A rigid motion of the plane: a turn about the origin (its cosine and sine), then a shift. It
-/// never reflects, so a panel keeps its handedness and an arc its sense of turning.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rigid2 {
-    pub cos: f64,
-    pub sin: f64,
-    pub shift: Vec2,
-}
-
-impl Rigid2 {
-    /// The motion that moves nothing.
-    pub const IDENTITY: Rigid2 = Rigid2 {
-        cos: 1.0,
-        sin: 0.0,
-        shift: Vec2::ZERO,
-    };
-}
-
-/// A rigid motion of space: a turn that puts the axes on `x`, `y` and `z` (unit vectors, square
-/// to each other and right-handed), then a shift. It never reflects.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Rigid3 {
-    pub x: Vec3,
-    pub y: Vec3,
-    pub z: Vec3,
-    pub shift: Vec3,
-}
-
-impl Rigid3 {
-    /// The motion that moves nothing.
-    pub const IDENTITY: Rigid3 = Rigid3 {
-        x: Vec3::X,
-        y: Vec3::Y,
-        z: Vec3::Z,
-        shift: Vec3::ZERO,
-    };
 }
 
 /// A sheet laid out flat.

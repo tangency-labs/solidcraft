@@ -26,6 +26,7 @@
 //! Deviations: none (no upstream counterpart). No recursion. Each hole takes a fixed number of
 //! evaluations.
 
+use crate::data::{HoleMass, HolePanel};
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 
@@ -44,29 +45,6 @@ type Tensor3 = [[f64; 3]; 3];
 /// Where a part of a hole takes a flat point and a depth: its point in space and the volume's
 /// stretch there. `None` where the map cannot place the point.
 type PartMap<'m> = dyn Fn(Vec2, f64) -> Option<(Vec3, f64)> + 'm;
-
-/// What one hole takes out of a sheet, in the sheet's frame, at unit density.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HoleMass {
-    /// Its volume.
-    pub volume: f64,
-    /// The area its walls add to the body's faces, less the area it opens in them.
-    pub area: f64,
-    /// Its centroid.
-    pub centroid: Vec3,
-    /// Its inertia about its centroid, row by row.
-    pub inertia: [[f64; 3]; 3],
-}
-
-/// A panel a hole may lie on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HolePanel {
-    /// Whether the panel lies on a plane. A hole on a roll is not supported yet.
-    pub planar: bool,
-    /// Where the panel's chart lies in space, and where the flat lays the chart. `None` where
-    /// either is not known.
-    pub place: Option<(Rigid3, Rigid2)>,
-}
 
 /// A bend's zone that holes may reach: the zone in the flat, its bend in space, and the tabs the
 /// cuts left of the zone, each with the panel it lies flat with.
