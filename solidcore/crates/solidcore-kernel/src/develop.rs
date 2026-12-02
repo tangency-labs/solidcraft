@@ -8,3 +8,5 @@
 
 pub mod chart;
 pub mod hermite;
+mod plane;
+mod seg;

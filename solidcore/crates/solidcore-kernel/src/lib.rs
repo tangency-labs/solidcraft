@@ -48,6 +48,7 @@ pub mod topology;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
+pub mod develop;
 pub mod deform;
 pub mod eval;
 pub mod faceted_exchange;
