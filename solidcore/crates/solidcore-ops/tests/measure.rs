@@ -12,7 +12,7 @@ use solidcore_ops::{
     make_box, make_cylinder, make_sphere, make_torus, Body, Error, Order, PointClass,
     EDGE_POINTS_MAX,
 };
-use solidcore_record::brep::{Brep, Curve};
+use solidcore_record::brep::{Brep, Curve, Surface};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -608,6 +608,100 @@ fn a_line_lying_on_a_face_is_left_out_of_its_hits() {
     }
 }
 
+/// The one cylindrical side: a cylinder, or a cone of no half angle (a cylinder, as
+/// `Cone::is_cylinder` reads a vanishing semi-angle).
+fn cylindrical_side(record: &Brep) -> usize {
+    let sides: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| match &face.surface {
+            Surface::Cylinder { .. } => true,
+            Surface::Cone { half_angle, .. } => half_angle.abs() <= 1e-12,
+            _ => false,
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(sides.len(), 1, "one cylindrical side, got {sides:?}");
+    sides.first().copied().unwrap()
+}
+
+/// A near-axial line through a cylinder's seam meets the side once, at the point it is given.
+///
+/// Radius 20, height 40, axis +Z, base at the origin (`make_cylinder([0.0; 3], 20.0, 40.0)`),
+/// seam on +X. Closed form: on x^2 + y^2 = 400 the line (20 + t sin phi, 0, 20 + t cos phi)
+/// meets the infinite cylinder at t = 0 and at t = -40/sin phi. t = 0 is on the side (z = 20).
+/// The other root has |t| = 40/|sin phi|, which for phi <= 1e-3 is at least about 40000, so z
+/// is far outside [0, 40]. The finite side therefore meets the line once, at t = 0. The same
+/// line rotated 33 degrees off the seam, through (20 cos 33 degrees, 20 sin 33 degrees, 20) in
+/// direction (sin phi cos 33 degrees, sin phi sin 33 degrees, cos phi), is that same one
+/// meeting. Exactly along the axis (phi = 0) the line lies on the face and is left out on
+/// purpose ([`a_line_lying_on_a_face_is_left_out_of_its_hits`]); it is not a case here. A range
+/// is not a meeting: the side must answer one single hit, within 1e-6 of t = 0, whose point is
+/// that parameter on the line.
+#[test]
+fn a_near_axial_line_through_a_cylinders_seam_meets_the_side() {
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 20.0, 40.0).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let side = cylindrical_side(&record);
+    // (place, azimuth off the +X seam in degrees, tilt phi off +Z in radians).
+    let cases: [(&str, f64, f64); 9] = [
+        ("seam", 0.0, 1e-6),
+        ("seam", 0.0, 5e-6),
+        ("seam", 0.0, 1e-4),
+        ("seam", 0.0, 1e-3),
+        ("off seam", 33.0, 1e-7),
+        ("off seam", 33.0, 1e-6),
+        ("off seam", 33.0, 5e-6),
+        ("off seam", 33.0, 1e-4),
+        ("off seam", 33.0, 1e-3),
+    ];
+    let mut report = Vec::new();
+    let mut failed = false;
+    for (place, azimuth_deg, phi) in cases {
+        // The azimuth's sine and cosine (33 degrees, written out: this crate computes no geometry),
+        // and the tilt's: sin phi = phi to 1e-9 for phi <= 1e-3, cos phi = 1 - phi^2/2 to 5e-14 (the next term is phi^4/24).
+        let (sin_a, cos_a) = if azimuth_deg == 0.0 {
+            (0.0, 1.0)
+        } else {
+            (0.544_639_035_015_027, 0.838_670_567_945_424)
+        };
+        let (sin_p, cos_p) = (phi, 1.0 - phi * phi / 2.0);
+        let through = [20.0 * cos_a, 20.0 * sin_a, 20.0];
+        let direction = [sin_p * cos_a, sin_p * sin_a, cos_p];
+        let line = match body.face_line_hits(&order, side, through, direction) {
+            Err(error) => {
+                failed = true;
+                format!("FAIL {place} phi={phi:.1e}: error {error:?}")
+            }
+            Ok(hits) => {
+                let parameters: Vec<f64> = hits.iter().map(|hit| hit.parameter).collect();
+                let one = match hits.as_slice() {
+                    [hit] => {
+                        let on_line = [0, 1, 2].map(|i| through[i] + direction[i] * hit.parameter);
+                        hit.parameter.abs() <= 1e-6 && close(hit.point, on_line)
+                    }
+                    _ => false,
+                };
+                if !one {
+                    failed = true;
+                }
+                format!(
+                    "{} {place} phi={phi:.1e}: parameters {parameters:?}",
+                    if one { "PASS" } else { "FAIL" }
+                )
+            }
+        };
+        report.push(line);
+    }
+    assert!(
+        !failed,
+        "a near-axial line through a cylinder seam:\n{}",
+        report.join("\n")
+    );
+}
+
 /// A doubly curved face: a ray along +z through (1.72, 2.96) runs (0.72, 0.96) off the axis of
 /// the radius-2 sphere about (1, 2, 3), 1.2 from it (a 3-4-5 triangle scaled by 0.24), which
 /// leaves sqrt(4 - 1.44) = 1.6 in z: the ray meets the sphere first at z = 3 - 1.6 = 1.4, 11.4
@@ -1183,6 +1277,83 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
     );
 }
 
+/// Rays fired together, over the search structure the body keeps, answer each as `fire_ray`
+/// answers it alone, in order: a face, an edge, misses, a ray that is no ray (its own error,
+/// the others still answered), on a box and on a sphere; no rays, no answers.
+#[test]
+fn rays_fired_together_answer_each_as_fired_alone() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -2.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([f64::NAN, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 20.0], [0.0, 0.0, 1.0]),
+        ([3.0, 4.0, 20.0], [0.0; 3]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+    ];
+    for b in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (_, order) = b.to_record().unwrap();
+        let together = b.fire_rays(&order, &rays).unwrap();
+        let alone: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(together, alone);
+        assert_eq!(together[3], Err(Error::Argument));
+        assert_eq!(together[5], Err(Error::Argument));
+        assert!(together.iter().any(|r| matches!(r, Ok(Some(_)))));
+        assert_eq!(b.fire_rays(&order, &[]).unwrap(), Vec::new());
+    }
+}
+
+/// #24499: a body built from a record has no UV trims yet (each ray's solve prepares the ones
+/// it reaches) and its first ray makes the search structure the body then keeps. Rays fired at
+/// it one after another, over that kept structure, answer as each ray fired at a body of its
+/// own, fresh from the record (no trims, no kept structure): also after a ray that fails part
+/// way (one starting on the box's top face, whose call puts the body back), and again on a
+/// second pass over the same body.
+#[test]
+fn rays_over_a_kept_structure_answer_as_on_a_fresh_body() {
+    all_fixes();
+    let rays = [
+        ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+        ([3.0, 4.0, 10.0], [0.0, 0.0, -1.0]),
+        ([10.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ([5.0, -20.0, 5.0], [0.0, 1.0, 0.0]),
+        ([1.0, 3.0, 20.0], [0.0, 0.0, -1.0]),
+        ([1.0, 2.0, -20.0], [0.0, 0.0, 1.0]),
+        ([30.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+    ];
+    for made in [
+        make_box([0.0; 3], [10.0; 3]).unwrap(),
+        make_sphere([1.0, 2.0, 3.0], 2.0).unwrap(),
+    ] {
+        let (record, _) = made.to_record().unwrap();
+        let (b, order) = Body::from_record(&record, true).unwrap();
+        let kept = b.fire_rays(&order, &rays).unwrap();
+        let fresh: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| {
+                let (f, f_order) = Body::from_record(&record, true).unwrap();
+                f.fire_ray(&f_order, o, d)
+            })
+            .collect();
+        assert_eq!(kept, fresh);
+        assert!(kept.iter().any(|r| matches!(r, Ok(Some(_)))));
+        let again: Vec<_> = rays
+            .iter()
+            .map(|&(o, d)| b.fire_ray(&order, o, d))
+            .collect();
+        assert_eq!(again, kept);
+    }
+}
+
 /// Along each straight edge of a 1 x 2 x 3 box, `edge_points` gives `n` points evenly inside
 /// the edge: one point is `edge_middle`'s, and of three points the middle one is at the edge's
 /// middle and each is a quarter of the edge's length from its neighbours, so none is at an end.
@@ -1326,6 +1497,131 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
     b.kernel()
         .set_naming(solidcore::topology::NamingScheme::Caller);
     assert!(b.check(solidcore_ops::check::CheckLevel::All).is_ok());
+}
+
+/// The proved normal angle interval, each against its closed form:
+/// - a box's top: `[0, 0]` from `+z`, `pi / 2` from `+x`, `pi` from `-z`;
+/// - the convex side of a strip of a radius-40 cylinder across `y` in `[-10, 10]`: from
+///   `+x` its normals turn up to `asin(10 / 40)`, so the interval starts at 0 and ends at or
+///   past that, within 0.03 (whole or split at the seam);
+/// - the concave side of the same strip (the box less the cylinder), whose outward normals
+///   point back at the axis: from `+x` the interval ends at pi and starts at or below
+///   `pi - asin(10 / 40)`, within 0.03;
+/// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
+///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
+///   at the sphere's seam, each half bounded over its own wider ball);
+/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+#[test]
+fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let top = (0..order.faces.len())
+        .find(|&f| b.face_plane_normal(&order, f).unwrap().unwrap().value[2] > 0.99)
+        .unwrap();
+    let at = |d: [f64; 3]| {
+        b.face_normal_angle_interval(&order, top, d)
+            .unwrap()
+            .unwrap()
+    };
+    let [lo, hi] = at([0.0, 0.0, 2.0]);
+    assert!(lo <= 0.0 && (0.0..=1e-9).contains(&hi), "{lo} {hi}");
+    let [lo, hi] = at([1.0, 0.0, 0.0]);
+    assert!(lo <= PI / 2.0 && near(lo, PI / 2.0, 1e-9), "{lo}");
+    assert!(hi >= PI / 2.0 && near(hi, PI / 2.0, 1e-9), "{hi}");
+    let [lo, hi] = at([0.0, 0.0, -1.0]);
+    assert!(near(lo, PI, 1e-9) && hi >= PI, "{lo} {hi}");
+    assert_eq!(
+        b.face_normal_angle_interval(&order, top, [0.0; 3]).unwrap(),
+        None
+    );
+    assert!(matches!(
+        b.face_normal_angle_interval(&order, top, [f64::NAN, 0.0, 1.0]),
+        Err(Error::Argument)
+    ));
+    assert!(matches!(
+        b.face_normal_angle_interval(&order, order.faces.len(), [0.0, 0.0, 1.0]),
+        Err(Error::Argument)
+    ));
+
+    // asin(10 / 40) and acos(sqrt(23) / 5), written out: ops tests compute no geometry
+    let strip_turn = 0.252_680_255_142_078_65;
+    let cap_turn = 0.286_756_552_211_548_67;
+    let curved = |body: &Body| -> Vec<[f64; 2]> {
+        let (_, order) = body.to_record().unwrap();
+        (0..order.faces.len())
+            .filter(|&f| body.face_plane_normal(&order, f).unwrap().is_none())
+            .map(|f| {
+                body.face_normal_angle_interval(&order, f, [1.0, 0.0, 0.0])
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect()
+    };
+    let block = || make_box([30.0, -10.0, -1.0], [20.0, 20.0, 4.0]).unwrap();
+    let tube = || make_cylinder([0.0; 3], 40.0, 2.0).unwrap();
+    let convex = solidcore_ops::boolean::boolean(
+        tube(),
+        block(),
+        solidcore_ops::boolean::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let got = curved(&convex);
+    assert!(!got.is_empty());
+    let hi = got.iter().fold(0.0_f64, |m, i| m.max(i[1]));
+    assert!(got.iter().all(|i| i[0] <= 0.0), "{got:?}");
+    assert!(
+        (strip_turn..strip_turn + 0.03).contains(&hi),
+        "{hi} against {strip_turn}"
+    );
+    let concave = solidcore_ops::boolean::boolean(
+        block(),
+        tube(),
+        solidcore_ops::boolean::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let got = curved(&concave);
+    assert!(!got.is_empty());
+    let lo = got.iter().fold(PI, |m, i| m.min(i[0]));
+    assert!(got.iter().all(|i| i[1] >= PI), "{got:?}");
+    assert!(
+        (PI - strip_turn - 0.03..=PI - strip_turn).contains(&lo),
+        "{lo} against {}",
+        PI - strip_turn
+    );
+    let cap = solidcore_ops::boolean::boolean(
+        make_sphere([0.0; 3], 5.0).unwrap(),
+        make_box([3.0, -1.0, -1.0], [5.0, 2.0, 2.0]).unwrap(),
+        solidcore_ops::boolean::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    // the sphere's seam may split the cap in two, each half in a wider ball
+    let got = curved(&cap);
+    assert!((1..=2).contains(&got.len()), "{got:?}");
+    let hi = got.iter().fold(0.0_f64, |m, i| m.max(i[1]));
+    assert!(got.iter().all(|i| i[0] <= 0.0), "{got:?}");
+    assert!(
+        (cap_turn..cap_turn + 0.06).contains(&hi),
+        "{hi} against {cap_turn}"
+    );
+
+    for whole in [
+        make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+        make_sphere([0.0; 3], 5.0).unwrap(),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        for f in 0..order.faces.len() {
+            if whole.face_plane_normal(&order, f).unwrap().is_none() {
+                let got = whole
+                    .face_normal_angle_interval(&order, f, [1.0, 0.0, 0.0])
+                    .unwrap();
+                assert_eq!(got, None, "face {f}");
+            }
+        }
+    }
 }
 
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted

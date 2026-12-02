@@ -639,7 +639,7 @@ impl AppPanelRuntime {
                     Ok(false) => return Ok(()),
                     Err(reason) => {
                         self.recover_unopened_window(&app.session, host, &section)?;
-                        app.set_status(solidcraft_ui_text::tr(super::rule_key(reason.rule)).to_owned(), true);
+                        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
                         return Err(reason);
                     }
                     Ok(true) => {
@@ -949,6 +949,9 @@ impl AppPanelRuntime {
                     )?;
                 }
                 Err(reason) => {
+                    if reason.rule != Rule::NoSpace {
+                        log::warn!("saved panel layouts could not be placed ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
+                    }
                     if let Some(state) = &mut self.preferences {
                         state.failed = true;
                         state.failed_environment = environment;
@@ -1302,19 +1305,32 @@ impl crate::SolveApp {
         super::production::refresh_production(self)?;
         // Parse even without a runtime: hostile/unknown fields never become a
         // misleading capability success or reach the document command path.
-        match self.panel_runtime.as_mut() {
+        let reply = match self.panel_runtime.as_mut() {
             Some(integration) => integration.command(&self.session, id, params),
             None => {
                 commands::parse_command(id, params)?;
                 Err(error(Rule::Capability, "application panel runtime is not enabled"))
             }
+        }?;
+        if matches!(id, "layout.reset" | "layout.apply") {
+            super::production::after_layout_replace(self, id == "layout.reset")?;
         }
+        Ok(reply)
     }
     pub fn run_panel_batch(&mut self, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
-        self.panel_runtime
+        let reply = self
+            .panel_runtime
             .as_mut()
             .ok_or_else(|| error(Rule::Capability, "application panel runtime is not enabled"))?
-            .command_batch(&self.session, steps)
+            .command_batch(&self.session, steps)?;
+        let reset =
+            steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.reset"));
+        let applied = reset
+            || steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.apply"));
+        if applied {
+            super::production::after_layout_replace(self, reset)?;
+        }
+        Ok(reply)
     }
     pub fn enable_universal_panel_host(&mut self, options: HostOptions) -> PanelResult<()> {
         self.panel_runtime.as_mut().ok_or_else(|| error(Rule::Lifecycle, "enable a panel runtime before its host"))?.enable_host(options)
@@ -1440,7 +1456,7 @@ fn window_size(size: Size, (min, max): (Size, Size)) -> Size {
 
 pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     if let Err(reason) = ensure_production(app) {
-        app.set_status(solidcraft_ui_text::tr(super::rule_key(reason.rule)).to_owned(), true);
+        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
         if let Some(integration) = &mut app.panel_runtime {
             integration.last_error = Some(reason);
         }
@@ -1525,7 +1541,7 @@ pub(crate) fn show_desktop_windows(app: &mut crate::SolveApp, ctx: &egui::Contex
     let shown = integration.show_desktop_windows(app, ctx, enabled, &mut drawn);
     crate::context_menu::close_unshown_window(app, &drawn);
     if let Err(reason) = shown {
-        app.set_status(solidcraft_ui_text::tr(super::rule_key(reason.rule)).to_owned(), true);
+        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
         integration.last_error = Some(reason);
     }
     app.panel_runtime = Some(integration);

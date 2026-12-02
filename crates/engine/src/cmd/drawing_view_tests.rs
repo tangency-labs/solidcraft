@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
+use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Diagonal, QuarterTurn};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
@@ -68,7 +69,17 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
     let mut add = |d: &mut Drawing, kind: ViewKind, place: ViewPlace, settings: ViewOverrides| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let front_settings =
@@ -270,6 +281,28 @@ fn an_edit_that_takes_a_view_off_the_sheet_says_so() {
     // A display setting changes no size or place: nothing is listed.
     let styled = edit_view(&mut s, front, json!({"visual_style": "visible"}));
     assert!(styled.get("outside").is_none(), "{styled}");
+}
+
+/// A new axonometry changes a pictorial view's size, so an edit that makes it wider lists it when
+/// it now leaves the sheet's drawing space. A 100 x 60 x 20 block's dimetric view is 1.6 mm wider
+/// than its isometric one at 1:1 (114.75 against 113.14), so an isometric view 0.4 mm inside the
+/// space's left edge leaves it as dimetric.
+#[test]
+fn an_axonometry_edit_that_takes_a_view_off_the_sheet_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let space = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let (iso, id) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above_right"}));
+    let (min, centre) = (point(&iso["boundary_mm"]["min"]), boundary(&iso).1);
+    let at = [centre.x + space.min.x + 0.4 - min.x, (space.min.y + space.max.y) / 2.0];
+    let placed = edit_view(&mut s, id, json!({"place": {"at": at}}));
+    assert!(placed.get("outside").is_none(), "isometric, it fits: {placed}");
+    let wider = edit_view(&mut s, id, json!({"axonometry": "dimetric"}));
+    assert!(point(&inspect_view(&mut s, id)["boundary_mm"]["min"]).x < space.min.x, "dimetric, it leaves the space");
+    let listed: Vec<Value> = wider["outside"].as_array().unwrap().iter().map(|o| o["view"].clone()).collect();
+    assert_eq!(listed, vec![json!(ids::encode(id))], "{wider}");
 }
 
 /// A second sheet in the drawing, A3 landscape as the first: its id.
@@ -2125,6 +2158,26 @@ fn an_edge_in_iso_reads_foreshortened() {
     assert_eq!(readings(&v)[0].1, "1.000", "{v}");
 }
 
+/// Snapshot measurements accept micrometres spelled with Greek mu (`\u{3bc}m`) as well as `\u{b5}m`
+/// and `um`: 25.4 mm reads `25400.00` and a 10 mm radius reads `R10000.00`.
+#[test]
+fn measurements_accept_greek_mu_micrometres() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 7, "base": [20, 20, -1], "operation": "cut", "targets": ["Plate"]}));
+    let edge = json!({"aligned": {"from": [0, 0, 0], "to": [25.4, 0, 0]}});
+    let rim = json!({"radius": {"edge": [30, 20, 5]}});
+    for units in ["\u{3bc}m", "\u{b5}m", "um"] {
+        let v = snap(&mut s, json!({"view": "top", "measure": [edge.clone(), rim.clone()], "units": units}));
+        let got = readings(&v);
+        assert_eq!(got.len(), 2, "{units}: {v}");
+        assert!((got[0].0 - 25.4).abs() < 1e-9 && got[0].1 == "25400.00", "{units}: {got:?}");
+        assert!((got[1].0 - 10.0).abs() < 1e-9 && got[1].1 == "R10000.00", "{units}: {got:?}");
+    }
+    let one_dp = snap(&mut s, json!({"view": "top", "measure": [edge], "units": "\u{3bc}m", "decimals": 1}));
+    assert_eq!(readings(&one_dp)[0].1, "25400.0", "{one_dp}");
+}
+
 /// A 20 mm hole reads R10 where the view sees it round, on paper at the view's scale, and is refused
 /// end on, by its place in the list.
 #[test]
@@ -3858,6 +3911,7 @@ fn section_of(
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -3867,7 +3921,8 @@ fn section_of(
 
 /// A section view lists and inspects as a section of its parent, follows its parent's settings and
 /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
-/// its other views. A dimension on it inspects with no layout and isn't dragged.
+/// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
+/// a section view not drawn yet (shaded, or a half section), it has no layout and isn't dragged.
 #[test]
 fn a_section_view_inspects_copies_and_draws() {
     let (mut s, [front, ..]) = three_views();
@@ -3893,7 +3948,10 @@ fn a_section_view_inspects_copies_and_draws() {
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
     assert_eq!((&state(cut)["status"], &state(front)["status"]), (&json!("drawn"), &json!("drawn")), "{scene}");
-    // A dimension moved onto it by hand has no layout (dimensions don't read section views yet), and isn't dragged.
+    // On the drawn 1:1 full section at (150, 60) of the 100 x 50 x 10 cut block (span [100, 200] x
+    // [35, 85]), the y = 0 edge sits at paper y = 35: a dimension on it inspects with its layout
+    // (the offset -10 the add on the front view chose -> line at y = 25) and drags to put its 3.5 mm text centred on (150, 40) (lift
+    // 1 + 1.75 = 2.75 above the line -> line at y = 37.25, offset +2.25).
     let edge = json!({"point": [50, 0, 0], "path": []});
     let dimension = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": edge}}}));
     let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
@@ -3904,12 +3962,47 @@ fn a_section_view_inspects_copies_and_draws() {
     })
     .unwrap();
     let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
-    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
-    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-    let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 40]}});
-    let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
-    assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
-    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    assert!(read.get("layout").is_some() && read.get("layout_why").is_none(), "{read}");
+    let line = &read["layout"]["dimension_lines"][0];
+    assert!((point(&line[0]) - Vec2::new(100.0, 25.0)).len() < EPS && (point(&line[1]) - Vec2::new(200.0, 25.0)).len() < EPS, "{read}");
+    let edited = run(&mut s, "drawing.dimension.edit", json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 40]}}));
+    assert_eq!(edited["changed"], json!(["offset_mm", "text"]), "{edited}");
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    assert_eq!(
+        (&read["record"]["offset_mm"], &read["record"]["text"], read.get("layout_why")),
+        (&json!(2.25), &json!({"at": [0.0, -20.0]}), None),
+        "{read}"
+    );
+    let line = &read["layout"]["dimension_lines"][0];
+    assert!((point(&line[0]) - Vec2::new(100.0, 37.25)).len() < EPS && (point(&line[1]) - Vec2::new(200.0, 37.25)).len() < EPS, "{read}");
+    let text_box = &read["layout"]["text_boxes"][0];
+    let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
+    assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
+    assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
+    // On an undrawn section view (shaded, or a half section), it has no layout and isn't dragged.
+    let half = section_of(
+        &mut s,
+        front,
+        solidcraft_doc::drawing::cutting_line::SectionKind::Half,
+        &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]],
+        solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
+    );
+    edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
+    for undrawn in [cut, half] {
+        s.edit_drawing(EDIT, |d| {
+            let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
+            Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
+            Ok(())
+        })
+        .unwrap();
+        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+        assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
+        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+        let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
+        let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
+        assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
+        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    }
 }
 
 /// Saved view `id` as its sheet draws it: what it shows, its extents and its lines at its scale,
@@ -4072,7 +4165,7 @@ fn a_pictorial_view_sits_a_gap_past_its_parents_corner() {
     assert_box(&iso, [255.0, 173.5], [255.0 + wide, 173.5 + high]);
     assert_eq!(iso["scale"]["text"], "1:2");
     let view = saved(&s, iso_id);
-    assert_eq!(view.kind, ViewKind::Pictorial { parent: front, diagonal: Diagonal::AboveRight });
+    assert_eq!(view.kind, ViewKind::Pictorial { parent: front, diagonal: Diagonal::AboveRight, axonometry: Axonometry::Isometric });
     let ViewPlace::At([x, y]) = view.place else { panic!("placed at a point: {:?}", view.place) };
     assert!((Vec2::new(x, y) - Vec2::new(255.0 + wide / 2.0, 173.5 + high / 2.0)).len() < EPS, "{x} {y}");
     let inspected = inspect_view(&mut s, iso_id);
@@ -4107,6 +4200,84 @@ fn an_isometric_view_of_a_100_60_20_block_is_its_isometric_outline() {
     let (iso, _) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above_right"}));
     let (size, _) = boundary(&iso);
     assert!((size.x - 160.0 / 2f64.sqrt()).abs() < EPS && (size.y - 200.0 / 6f64.sqrt()).abs() < EPS, "{size:?}");
+}
+
+/// A dimetric view of a 100 x 60 x 20 block at 1:1 is its outline at ISO 5456-3's dimetric scales
+/// (X and Z at sqrt(8/9), the front view's depth Y at sqrt(2/9)): (100 sqrt 7 + 60) / (2 sqrt 2) =
+/// 114.75 wide and (100 + 60 sqrt 7) / (6 sqrt 2) + 40 sqrt 2 / 3 = 49.35 high. Inspect names its
+/// axonometry. Edited to isometric, one undo step naming what changed, it is the isometric outline;
+/// edited to scales 1 : 1 : 1/2, the dimetric one again.
+#[test]
+fn a_dimetric_view_of_a_100_60_20_block_is_its_dimetric_outline() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [100.0, 100.0]}));
+    let (view, id) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above_right", "axonometry": "dimetric"}));
+    let dimetric =
+        Vec2::new((100.0 * 7f64.sqrt() + 60.0) / (2.0 * 2f64.sqrt()), (100.0 + 60.0 * 7f64.sqrt()) / (6.0 * 2f64.sqrt()) + 40.0 * 2f64.sqrt() / 3.0);
+    let near = |size: Vec2, want: Vec2| (size - want).len() < EPS;
+    assert!(near(boundary(&view).0, dimetric), "{view}");
+    assert_eq!(saved(&s, id).kind, ViewKind::Pictorial { parent: front, diagonal: Diagonal::AboveRight, axonometry: Axonometry::Dimetric });
+    assert_eq!(inspect_view(&mut s, id)["axonometry"], json!("dimetric"));
+
+    let steps = s.undo.len();
+    let reply = edit_view(&mut s, id, json!({"axonometry": "isometric"}));
+    assert!(reply["changed"].as_array().unwrap().contains(&json!("axonometry")), "{reply}");
+    assert_eq!(s.undo.len(), steps + 1);
+    let inspected = inspect_view(&mut s, id);
+    assert!(near(boundary(&inspected).0, Vec2::new(160.0 / 2f64.sqrt(), 200.0 / 6f64.sqrt())), "{inspected}");
+    assert_eq!(inspected["axonometry"], json!("isometric"));
+
+    edit_view(&mut s, id, json!({"axonometry": {"scales": [1.0, 1.0, 0.5]}}));
+    let inspected = inspect_view(&mut s, id);
+    assert!(near(boundary(&inspected).0, dimetric), "{inspected}");
+    assert_eq!(inspected["axonometry"], json!({"scales": [1.0, 1.0, 0.5]}));
+    assert_eq!(inspect_view(&mut s, front).get("axonometry"), None, "only a pictorial view has one");
+}
+
+/// An axonometry is a pictorial view's alone, and one no view shows is refused whole: given with a
+/// side, set on a projected view, not one of the named kinds, not three scales, or scales more than
+/// the others allow (with the size that fits). The drawing is unchanged by each refused edit.
+#[test]
+fn hostile_axonometries_are_refused() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = json!(ids::encode(front));
+    let message = create_refused(&mut s, PROJECTED, json!({"parent": parent, "side": "right", "axonometry": "dimetric"}));
+    assert!(message.contains("only a pictorial view has an axonometry"), "{message}");
+    for bad in [json!("trimetric"), json!(7), json!({"scales": [1.0, 1.0]}), json!({"scales": [0.0, 1.0, 1.0]}), json!({"scales": ["1", 1.0, 1.0]})] {
+        create_refused(&mut s, PROJECTED, json!({"parent": parent, "side": "above_right", "axonometry": bad}));
+    }
+    let message = create_refused(&mut s, PROJECTED, json!({"parent": parent, "side": "above_right", "axonometry": {"scales": [1.0, 1.0, 1.5]}}));
+    assert!(message.contains("at most 1.414"), "{message}");
+
+    let (_, right) = create(&mut s, PROJECTED, json!({"parent": parent, "side": "right"}));
+    let (_, iso) = create(&mut s, PROJECTED, json!({"parent": parent, "side": "above_right"}));
+    let record = s.drawing("test").unwrap().clone();
+    let message = edit_refused(&mut s, right, json!({"axonometry": "dimetric"}));
+    assert!(message.contains("only a pictorial view has an axonometry"), "{message}");
+    let message = edit_refused(&mut s, iso, json!({"axonometry": {"scales": [1.0, 1.0, 1.5]}}));
+    assert!(message.contains("at most 1.414"), "{message}");
+    assert_eq!(s.drawing("test").unwrap().clone(), record, "refused whole");
+}
+
+/// `drawing.view.projection_for` previews the axonometry asked for on a diagonal: the direction
+/// `drawing.view.projected` saves for that view. A side's view has none, so it is the same with it.
+#[test]
+fn the_view_beside_a_point_takes_its_axonometry() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let ask = |s: &mut Session, offset: [f64; 2], axonometry: Value| {
+        run(s, PROJECTION_FOR, json!({"parent": ids::encode(front), "offset_mm": offset, "axonometry": axonometry}))
+    };
+    for axonometry in [json!("dimetric"), json!({"scales": [1.0, 0.9, 0.6]})] {
+        let preview = ask(&mut s, [80.0, 80.0], axonometry.clone());
+        let (_, made) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above_right", "axonometry": axonometry}));
+        assert_eq!(preview["direction"], inspect_view(&mut s, made)["direction"], "{axonometry}");
+        assert_ne!(preview["direction"], ask(&mut s, [80.0, 80.0], json!("isometric"))["direction"]);
+        assert_eq!(ask(&mut s, [80.0, 0.0], axonometry)["direction"]["named"], "right");
+    }
 }
 
 /// `drawing.view.projection_for` names the view a point gives, under the drawing's projection: in
@@ -4472,7 +4643,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
     let drawn = |dashes: &Option<Vec<f64>>| strokes.iter().filter(|(_, d)| d == dashes).map(|(path, _)| path).collect::<Vec<_>>();
     assert_eq!((drawn(&up).len(), drawn(&down).len()), (1, 1), "{strokes:?}");
     // Unturned at 1:1, the flat only moves onto the sheet: its box's corner goes to the boundary's.
-    let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, FLAT).unwrap().model;
+    let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap().model;
     let on_sheet = |p: &Value| point(p) - flat.min + point(&view["boundary_mm"]["min"]);
     for bend in bends {
         let dashes = if bend["direction"] == "up" { &up } else { &down };
@@ -4771,7 +4942,7 @@ fn an_auxiliary_view_inspects_lists_and_copies() {
 fn a_quarter_turn_turns_a_flat_view() {
     let mut s = sheet_plate();
     let reply = flat_pattern(&mut s);
-    let turned = |turn| crate::drawing_view::flat_from(&reply, turn, FLAT).unwrap().model;
+    let turned = |turn| crate::drawing_view::flat_from(&reply, turn, 0.0, FLAT).unwrap().model;
     let flat = turned(QuarterTurn::None);
     // A box centred on the plane's origin would turn to the same box at 90 and 270 degrees.
     assert!(flat.min.x != -flat.max.x || flat.min.y != -flat.max.y, "{flat:?}");
@@ -4795,6 +4966,37 @@ fn a_quarter_turn_turns_a_flat_view() {
     }
     let error = s.execute(FLAT, &json!({"sheet": "Sheet 1", "scale": "1:1", "turn": 45})).unwrap_err().to_string();
     assert!(error.contains("0, 90, 180 or 270"), "{error}");
+}
+
+/// A flat view turned on its sheet (#13044) turns its lines and its box, not only its label. Turned 90
+/// degrees, its box is the one its flat's own quarter turn gives; turned 30 degrees, it is the box of
+/// the flat's outline points turned 30 degrees anticlockwise, and its drawn lines fill that box. Turned
+/// back, it is as it was.
+#[test]
+fn a_turned_flat_view_turns_its_lines_and_its_box() {
+    let mut s = sheet_plate();
+    let reply = flat_pattern(&mut s);
+    let size = |s: &mut Session, view: u64| boundary(&inspect_view(s, view)).0;
+    let (quarter, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "turn": 90}));
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let unturned = size(&mut s, id);
+    edit_view(&mut s, id, json!({"rotation": 90}));
+    let (turned, want) = (size(&mut s, id), size(&mut s, quarter));
+    assert!((turned - want).len() < EPS, "{turned:?}, want {want:?}");
+
+    edit_view(&mut s, id, json!({"rotation": 30}));
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let points = reply["outline"].as_array().unwrap().iter().flat_map(|ring| ring.as_array().unwrap().iter().map(point));
+    let want: Aabb2 = points.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos)).collect();
+    let turned = size(&mut s, id);
+    assert!((turned - (want.max - want.min)).len() < EPS, "{turned:?}, want {want:?}");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let drawn = strokes.iter().flat_map(|(path, _)| path).fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
+    assert!(((drawn.max - drawn.min) - turned).len() < EPS, "{drawn:?}, want {turned:?}");
+
+    edit_view(&mut s, id, json!({"rotation": 0}));
+    assert!((size(&mut s, id) - unturned).len() < EPS);
 }
 
 /// A body that isn't sheet metal is refused in `sheet.flat_pattern`'s words, and so is a design with
@@ -4974,7 +5176,6 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
     for (kind, points, expected) in [
         ("half", json!([[-10.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "not supported yet: a half section"),
-        ("offset", json!([[-10.0, 5.0], [50.0, 5.0], [50.0, 15.0], [110.0, 15.0]]), "not supported yet: an offset section"),
         ("aligned", json!([[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]]), "not supported yet: an aligned section"),
     ] {
         let params = json!({
@@ -5133,6 +5334,31 @@ fn a_shafts_thread_is_seen_from_the_side() {
     assert!((limits[0].0.y - 148.5).abs() < 1e-6 && (limits[0].0.dist(limits[0].1) - 8.0).abs() < 1e-6, "{v}");
 }
 
+/// #23145: a thread offset from its end stops inside its face at both ends, so it has a limit line
+/// at each. The same shaft and view as above (paper y = 138.5 + z): M8, offset 4 and length 10
+/// from the top runs z 16 down to 6, its roots y 144.5 to 154.5 with a limit line, the major
+/// diameter long, at each.
+#[test]
+fn an_offset_shaft_thread_has_a_limit_line_at_each_end() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "offset": 4, "from": [4, 0, 20]}));
+    let v = snap(&mut s, json!({"scale": "1:1"}));
+    let minor = 4.0 - 5.0 * (1.25 * 3f64.sqrt() / 2.0) / 8.0;
+    let mut roots: Vec<(Vec2, Vec2)> = thread_segs(&v, "root", "visible").iter().map(top_first).collect();
+    roots.sort_by(|p, q| p.0.x.total_cmp(&q.0.x));
+    assert_eq!(roots.len(), 2, "{v}");
+    for ((top, bottom), x) in roots.iter().zip([210.0 - minor, 210.0 + minor]) {
+        assert!(top.dist(Vec2::new(x, 154.5)) < 1e-6 && bottom.dist(Vec2::new(x, 144.5)) < 1e-6, "{top:?} {bottom:?} {v}");
+    }
+    let mut limits: Vec<(Vec2, Vec2)> = thread_segs(&v, "limit", "visible").iter().map(top_first).collect();
+    limits.sort_by(|p, q| p.0.y.total_cmp(&q.0.y));
+    assert_eq!(limits.len(), 2, "{v}");
+    for ((a, b), y) in limits.iter().zip([144.5, 154.5]) {
+        assert!((a.y - y).abs() < 1e-6 && (b.y - y).abs() < 1e-6 && (a.dist(*b) - 8.0).abs() < 1e-6, "{a:?} {b:?} {v}");
+    }
+}
+
 /// `s`'s front view at 1:2 ([`three_views_of`]) and a full section of it along the line through
 /// `points` on its plane (x along the model's x, y up its z), its arrows to the right.
 fn front_section(s: Session, points: &[[f64; 2]]) -> (Session, u64) {
@@ -5148,7 +5374,7 @@ fn drawn_hatches(s: &Session, id: u64) -> (ShownSet, Vec<crate::drawing_view::Bo
     let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
     let shown = crate::drawing_view::shown(s);
     let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
-    let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
     let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
     assert_eq!(hatching.refused, vec![], "every cut body is hatched");
     assert_eq!(hatching.doubted, vec![], "no body is hatched in doubt");
@@ -5266,6 +5492,35 @@ fn a_cut_hole_is_not_hatched() {
     let sides: BTreeSet<i32> =
         block.strokes.iter().map(stroke_ends).map(|(p, q)| (side(p.x), side(q.x))).map(|(p, q)| if p == q { p } else { 0 }).collect();
     assert_eq!(sides, BTreeSet::from([-1, 1]), "{block:?}");
+}
+
+/// A revolved part, R14 outside and 40 long, whose bore steps from R4 to R11 by 1 every 5 mm, cut
+/// through its axis from a top view at 1:1 (#23449). A hatch line runs through a wall corner where
+/// it also crosses another edge's enclosure; both walls are hatched, every stroke inside a wall.
+#[test]
+fn a_full_section_through_a_stepped_bore_hatches_both_walls() {
+    let mut s = Session::default();
+    let mut profile = vec![json!([14, 0])];
+    for k in 0..8 {
+        profile.push(json!([4 + k, -5 * k]));
+        profile.push(json!([4 + k, -5 * k - 5]));
+    }
+    profile.push(json!([14, -40]));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": profile, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "y", "operation": "new", "body_name": "Bore"}));
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+    let line = json!({"kind": "full", "points": [[-20.0, 0.0], [20.0, 0.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": made["view"], "line": line, "place": {"at": [300.0, 150.0]}}));
+    let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let (set, hatches) = drawn_hatches(&s, cut);
+    let bore = hatch_of(&set, &hatches, "Bore");
+    assert_eq!(bore.regions.len(), 2, "two walls: {bore:?}");
+    assert_hatching_inside(bore);
+    let sides: BTreeSet<bool> = bore.strokes.iter().map(stroke_ends).map(|(p, q)| (p.x + q.x) > 0.0).collect();
+    assert_eq!(sides, BTreeSet::from([false, true]), "both walls carry strokes: {bore:?}");
 }
 
 /// A 100 x 60 x 10 plate cut through a centred 10 mm bore and a 30 x 20 x 5 pocket.
@@ -5471,6 +5726,26 @@ fn a_sheet_draws_a_sections_hatching_and_says_so() {
     assert!(want.iter().all(|h| h["strokes"].as_u64().unwrap() > 0), "{want:?}");
 }
 
+/// A section view turned a quarter turn is still cut, and measured on its turned axes (#13044): each
+/// body's cut faces on paper are the unturned ones turned a quarter turn about the view's middle, and
+/// they are hatched inside, at the hatcher's 45° on paper.
+#[test]
+fn a_turned_section_view_is_cut_and_hatched_where_it_turns() {
+    let (mut s, _, cut) = drilled_with_tab();
+    let (set, flat) = drawn_hatches(&s, cut);
+    edit_view(&mut s, cut, json!({"rotation": 90}));
+    let (_, turned) = drawn_hatches(&s, cut);
+    assert_eq!(turned.len(), flat.len());
+    for (a, b) in flat.iter().zip(&turned) {
+        let (was, now) = (hatch_box(a), hatch_box(b));
+        let quarter = Aabb2 { min: Vec2::new(-was.max.y, was.min.x), max: Vec2::new(-was.min.y, was.max.x) };
+        let body = &set.bodies[a.shown].body;
+        assert!(now.min.dist(quarter.min) < 1e-6 && now.max.dist(quarter.max) < 1e-6, "{body}: {now:?}, not {quarter:?}");
+        assert!(!b.strokes.is_empty() && (b.angle - a.angle).abs() < 1e-12, "{body}");
+        assert_hatching_inside(b);
+    }
+}
+
 /// A flange `scale` times the size of a 100 mm one: a 30 mm bore and eight 10 mm holes on a 70 mm
 /// circle, 10 mm thick.
 fn flange(scale: f64) -> Session {
@@ -5524,6 +5799,134 @@ fn hatch_lines_end_on_the_true_outline_within_the_flattening() {
             assert!(off <= FLATTEN_MM + 1e-9, "a hatch line ends {off} mm off the outline at {p:?}");
         }
     }
+}
+
+/// A view turned on its sheet (#13044) turns its box about its centre: a quarter turn swaps the
+/// box's width and height. It saves its turn, inspect and the edit's reply say it, and it gets its
+/// letter, its label reading the angle. Turned while lined up with it, the right view is placed apart
+/// where it was, with its letter. Turned back with 0, the front view keeps its place. A turn is kept
+/// as 0 up to 360, and one that isn't a number is refused.
+#[test]
+fn a_turned_view_turns_its_box_and_what_lines_up_with_it_is_placed_apart() {
+    let (mut s, [front, right, top]) = three_views();
+    let (size, centre) = boundary(&inspect_view(&mut s, front));
+    let right_centre = boundary(&inspect_view(&mut s, right)).1;
+    let reply = edit_view(&mut s, front, json!({"rotation": 90}));
+    assert!(reply["changed"].as_array().unwrap().contains(&json!("rotation")), "{reply}");
+    let turned = inspect_view(&mut s, front);
+    assert_eq!((&turned["rotation"], &turned["label"]["text"]), (&json!(90.0), &json!("VIEW A 90°")), "{turned}");
+    let (turned_size, turned_centre) = boundary(&turned);
+    assert!((turned_size - Vec2::new(size.y, size.x)).len() < EPS && (turned_centre - centre).len() < EPS, "{turned}");
+    let apart = saved(&s, right);
+    let ViewPlace::At(at) = apart.place else { panic!("{:?}", apart.place) };
+    assert!((Vec2::from(at) - right_centre).len() < EPS && apart.label.is_some(), "{apart:?}");
+    assert_eq!(saved(&s, right).rotation, 0.0, "a turn isn't inherited");
+
+    edit_view(&mut s, front, json!({"rotation": 0}));
+    let back = inspect_view(&mut s, front);
+    assert_eq!(back["rotation"], json!(0.0));
+    let (back_size, back_centre) = boundary(&back);
+    assert!((back_size - size).len() < EPS && (back_centre - centre).len() < EPS, "{back}");
+    // Kept to 0.01°, as the label prints it: a turn too small to print is none, so no label says 0° or 360°.
+    let kept_cases = [(-90.0, 270.0), (720.5, 0.5), (360.0, 0.0), (30.004, 30.0), (12.346, 12.35), (0.004, 0.0), (359.996, 0.0), (-0.004, 0.0)];
+    for (given, kept) in kept_cases {
+        edit_view(&mut s, top, json!({"rotation": given}));
+        assert_eq!(saved(&s, top).rotation, kept, "{given}");
+        let text = s.drawing("test").unwrap().label_text(top).unwrap_or_default();
+        assert!(!text.contains(" 0°") && !text.contains("360°"), "{given}: {text}");
+    }
+    let why = edit_refused(&mut s, top, json!({"rotation": "30"}));
+    assert!(why.contains("rotation"), "{why}");
+}
+
+/// A turn changes a view's box, so the edit lists the view when the turn takes it off its sheet, as a
+/// new scale or place does. The top view, 25 mm wide and 50 mm high, fits by the right edge of the A3
+/// drawing space (x 410); turned 90 degrees it is 50 mm wide and reaches x 420. Turned back, it fits.
+#[test]
+fn a_turn_that_takes_a_view_off_its_sheet_lists_it() {
+    let (mut s, [_, _, top]) = three_views();
+    let placed = edit_view(&mut s, top, json!({"place": {"at": [395.0, 250.0]}}));
+    assert!(outside(&placed).1.is_empty(), "{placed}");
+    let turned = edit_view(&mut s, top, json!({"rotation": 90}));
+    let (listed, views) = outside(&turned);
+    assert_eq!(views, [top], "{turned}");
+    assert_box(&listed[0], [370.0, 237.5], [420.0, 262.5]);
+    let back = edit_view(&mut s, top, json!({"rotation": 0}));
+    assert!(outside(&back).1.is_empty(), "{back}");
+}
+
+/// A view's notes and balloons turn with it: their places are paper offsets from its centre, so a turn
+/// of 90 degrees takes one at (40, 25) to (-25, 40), turning back takes it home, and an edit that
+/// keeps the same turn (450 degrees is 90) moves nothing. A note on the sheet stays where it is.
+#[test]
+fn a_turned_views_notes_and_balloons_turn_with_it() {
+    let (mut s, view, [_, second], _) = exploded_pair();
+    let (on_view, edge) = (ids::encode(view), json!({"point": [35, 0, 0], "path": [second]}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    let note = json!({"anchor": {"edge": {"view": on_view, "edge": edge}}, "at": [40, 25], "content": "Deburr"});
+    let note = id(run(&mut s, "drawing.note.add", note), "note");
+    let on_sheet = id(run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [100, 100], "content": "Sheet"})), "note");
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        [d.balloons.by_id(balloon).unwrap().at, d.notes.by_id(note).unwrap().at, d.notes.by_id(on_sheet).unwrap().at]
+    };
+    for (rotation, want) in [(90, [-25.0, 40.0]), (450, [-25.0, 40.0]), (0, [40.0, 25.0])] {
+        edit_view(&mut s, view, json!({"rotation": rotation}));
+        assert_eq!(places(&s), [want, want, [100.0, 100.0]], "{rotation}");
+    }
+}
+
+/// A view that has an auxiliary view isn't turned, as its side is drawn on its paper: the edit is
+/// refused and the drawing is as it was.
+#[test]
+fn a_view_with_an_auxiliary_view_isnt_turned() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13044)).unwrap();
+    let kind = ViewKind::Auxiliary { parent: front, toward: [0.0, 1.0] };
+    let sheet = d.sheets[0].id;
+    let settings = ViewOverrides::default();
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place: ViewPlace::At([60.0, 250.0]),
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = edit_refused(&mut s, front, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a section, auxiliary or detail view of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A detail view's region is saved on its parent's unturned plane, so a detail and a turn don't meet
+/// yet: no detail of a turned view, no turn for a view with a detail, and no turned detail view. Each
+/// is refused and the drawing is as it was.
+#[test]
+fn a_detail_view_and_a_turned_view_are_kept_apart() {
+    let (mut s, [_, _, top]) = three_views();
+    let detail_of_top =
+        json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+    let refusal = "not supported yet: a section, auxiliary or detail view of a turned view";
+    run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 30}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = s.execute("drawing.view.detail", &detail_of_top).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains(refusal), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 0}}));
+    let detail = ids::decode(run(&mut s, "drawing.view.detail", detail_of_top)["view"].as_str().unwrap()).unwrap();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(edit_refused(&mut s, top, json!({"rotation": 30})).contains(refusal));
+    let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a turned detail view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's

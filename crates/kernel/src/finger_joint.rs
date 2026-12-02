@@ -38,7 +38,7 @@ pub fn pair_tools(
     if !second_ops.is_manifold_solid().map_err(|error| KernelError::Failed(format!("finger joint: {error}")))? {
         return Err(KernelError::Failed("finger joint: the second body is not a manifold solid".into()));
     }
-    let Some((first_tools, second_tools)) = solidcore_ops::finger_joint::pair_tools(
+    let Some((first_tools, second_tools)) = solidcraft_features_fabrication::ops::finger_joint::pair_tools(
         &first_ops,
         &second_ops,
         first_world,
@@ -81,6 +81,6 @@ pub fn pair_intersects(
         .map_err(|error| KernelError::Failed(format!("finger joint post-check: importing the first body into SolidCore: {error}")))?;
     let (second_ops, _) = solidcore_ops::Body::from_record(second.record(), true)
         .map_err(|error| KernelError::Failed(format!("finger joint post-check: importing the second body into SolidCore: {error}")))?;
-    solidcore_ops::finger_joint::pair_intersects(&first_ops, &second_ops, first_world, second_world, feature_world)
+    solidcraft_features_fabrication::ops::finger_joint::pair_intersects(&first_ops, &second_ops, first_world, second_world, feature_world)
         .map_err(|error| KernelError::Failed(format!("finger joint: {error}")))
 }

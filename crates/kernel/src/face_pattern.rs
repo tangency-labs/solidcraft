@@ -1,5 +1,5 @@
 //! Pattern on Face: where copies stand on a face and how each is placed, through
-//! `solidcore_ops::face_pattern` (the recipe) and the kernel's `solidcore::face_pattern` (every
+//! `solidcraft_features_pattern::face_pattern_recipe` (the recipe) and the `solidcraft_features_pattern::face_pattern` (every
 //! point, direction and length). This crate computes nothing of its own here: it guards the
 //! calls and words the refusals.
 //!
@@ -15,14 +15,14 @@
 //! - [`face_placement`], [`attraction`] and [`ramp`]: the matrix that stands a copy on a station,
 //!   and how much an attractor changes it by its distance.
 
-pub use solidcore_ops::face_pattern::{
+pub use solidcraft_features_pattern::face_pattern_recipe::{
     EdgeFrame as FaceEdgeFrame, Falloff, MAX_EDGE_POINTS, MAX_FACES, MAX_GEODESIC_FREQUENCY, MAX_STATION_COUNT, Noise, Station as FaceStation,
     attraction, ramp,
 };
 
-use solidcore_ops::face_pattern as ops;
 use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
+use solidcraft_features_pattern::face_pattern_recipe as ops;
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};

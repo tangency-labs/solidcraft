@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+/// The sketch's 2D point type, for the crate's other modules to take from here.
+pub(crate) use solidcraft_kernel::api::record::Vec2;
+use solidcraft_kernel::api::record::{Plane, Seg2, Vec3};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
@@ -447,6 +449,12 @@ pub enum ConstraintKind {
         q: usize,
         l: usize,
     },
+    /// The supporting lines of `a` and `b` mirror about `l`; their endpoints can slide.
+    SymmetricLines {
+        a: usize,
+        b: usize,
+        l: usize,
+    },
     Fix {
         p: usize,
     },
@@ -654,7 +662,7 @@ impl ConstraintKind {
             Equal { .. } => "Equal",
             Concentric { .. } => "Concentric",
             Midpoint { .. } => "MidPoint",
-            Symmetric { .. } => "Symmetry",
+            Symmetric { .. } | SymmetricLines { .. } => "Symmetry",
             Fix { .. } => "Fix",
             Pierce { .. } => "Pierce",
             Distance { .. }
@@ -701,6 +709,7 @@ impl ConstraintKind {
             PointCircleDistance { p, c, .. } => (vec![p], vec![c]),
             CircleCircleDistance { a, b, .. } => (vec![], vec![a, b]),
             Symmetric { p, q, l } => (vec![p, q], vec![l]),
+            SymmetricLines { a, b, l } => (vec![], vec![a, b, l]),
             Fix { p } => (vec![p], vec![]),
             // The pierced curve belongs to another sketch: it has no index here.
             Pierce { p, .. } => (vec![p], vec![]),
@@ -782,6 +791,11 @@ impl ConstraintKind {
                 fp(q);
                 fc(l);
             }
+            SymmetricLines { a, b, l } => {
+                fc(a);
+                fc(b);
+                fc(l);
+            }
             Fix { p } => fp(p),
             // Only the point of this sketch is renumbered; the pierced curve is another
             // sketch's, named by id.
@@ -812,6 +826,9 @@ pub struct Constraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven_param: Option<String>,
     /// For dimensions: where the value text was placed, relative to the dimension's frame
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,7 +874,7 @@ pub struct SketchView {
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
 /// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SketchFrame(pub Option<solidcore_record::Plane>);
+pub struct SketchFrame(pub Option<solidcraft_kernel::api::record::Plane>);
 
 impl PartialEq for SketchFrame {
     fn eq(&self, _: &SketchFrame) -> bool {
@@ -994,6 +1011,23 @@ impl Sketch {
     /// A new unused id with the given prefix (`l` → `l3`).
     pub fn fresh(&mut self, prefix: &str) -> Result<String> {
         self.next_id(prefix, None)
+    }
+
+    /// Reserve many identities with the same counters as `fresh`, indexing taken ids once.
+    pub fn fresh_ids_on_load(&mut self, prefix: &str, count: usize) -> Result<Vec<String>> {
+        let mut taken: HashSet<String> = self.all_ids().map(str::to_owned).collect();
+        let mut ids = Vec::new();
+        for _ in 0..count {
+            let id = self.next_id(prefix, Some(&taken))?;
+            taken.insert(id.clone());
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Remove damaged guides in one pass, preserving constraints on surviving curves.
+    pub fn drop_guides_on_load(&mut self, which: &[usize]) {
+        self.drop_curves(which);
     }
 
     /// [`Sketch::fresh`], asking `taken` (every id the sketch holds, kept by a [`SketchBatch`])
@@ -1257,7 +1291,7 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, text: None });
+        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, text: None });
         Ok(id)
     }
 
@@ -1293,6 +1327,7 @@ impl Sketch {
                 Symmetric { p, q, l } => (13, pair(p, q).0, pair(p, q).1, l),
                 Fix { p } => (14, p, 0, 0),
                 Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
+                SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
                 _ => return None,
             })
         };
@@ -1355,6 +1390,19 @@ impl Sketch {
             // The middle of a line is its ends' mean; the middle of an arc is halfway along it.
             Midpoint { l, .. } if !matches!(self.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Arc { .. })) => {
                 return Err(SketchError::WrongKind(name(l), "needs a line or an arc".into()));
+            }
+            SymmetricLines { a, b, l } => {
+                if a == b || a == l || b == l {
+                    return Err(SketchError::Invalid("line symmetry needs three distinct lines".into()));
+                }
+                for i in [a, b, l] {
+                    need_line(i)?;
+                    let ends = self.curves.get(i).and_then(|c| c.kind.ends());
+                    let direction = ends.and_then(|(p, q)| (self.point(q)? - self.point(p)?).normalized());
+                    if direction.is_none() {
+                        return Err(SketchError::Invalid(format!("line symmetry needs a nonzero length for `{}`", name(i))));
+                    }
+                }
             }
             ArcLength { c, .. } | ArcSweep { c, .. } if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) => {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
@@ -2119,7 +2167,7 @@ impl Sketch {
                 _ => Vec::new(),
             },
             CurveKind::Circle { c, r } => match self.point(c) {
-                Some(c) => solidcore_record::Loop2::circle(c, r).segs,
+                Some(c) => solidcraft_kernel::api::record::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
             CurveKind::Arc { c, a, b } => match (self.point(c), self.point(a), self.point(b)) {
@@ -2181,7 +2229,9 @@ impl Sketch {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 nurbs.segs(&p, *degree)
             }
-            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= solidcore_record::MAX_BEZIER_DEGREE => {
+            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. }
+                if (*degree as usize) <= solidcraft_kernel::api::record::MAX_BEZIER_DEGREE =>
+            {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 let k = (*degree as usize).min(p.len().saturating_sub(1)).max(1);
                 Some(crate::curves::bspline_beziers(&p, k).iter().filter_map(|c| solidcraft_geom::bezier(c)).collect())
@@ -2193,7 +2243,7 @@ impl Sketch {
     /// The exact [`Seg2`] pieces of a curve of any kind, in the curve's own direction of travel:
     /// lines, circles and arcs from their analytic form, free-form curves through
     /// [`Sketch::exact_segs`]. Empty for a curve with no exact pieces (a spline above
-    /// `solidcore_record::MAX_BEZIER_DEGREE`).
+    /// `solidcraft_kernel::api::record::MAX_BEZIER_DEGREE`).
     pub fn exact_pieces(&self, ci: usize) -> Vec<Seg2> {
         match self.exact_segs(ci) {
             Some(segs) => segs,
@@ -2272,11 +2322,13 @@ impl Sketch {
                     }
                     nurbs.check(pts.len(), *degree)?;
                 }
-                if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(degree)
+                if pts.len() < 2
+                    || pts.len() > crate::curves::MAX_SPLINE_POINTS
+                    || !(1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(degree)
                 {
                     return Err(SketchError::Invalid(format!(
                         "a spline needs 2 to 500 points and degree 1 to {}",
-                        solidcore_record::MAX_BEZIER_DEGREE
+                        solidcraft_kernel::api::record::MAX_BEZIER_DEGREE
                     )));
                 }
                 if *periodic && *control {
@@ -2532,6 +2584,20 @@ impl Sketch {
         Ok(())
     }
 
+    /// Discard damaged tangent data on load while keeping points and remapping constraints.
+    pub fn discard_spline_handles_on_load(&mut self, id: &str) {
+        let removed: Vec<_> =
+            self.curves.iter().enumerate().filter(|(_, curve)| curve.spline_handle_of.as_deref() == Some(id)).map(|(index, _)| index).collect();
+        self.drop_curves(&removed);
+        for curve in &mut self.curves {
+            if curve.id == id
+                && let CurveKind::Spline { handles, .. } = &mut curve.kind
+            {
+                handles.clear();
+            }
+        }
+    }
+
     /// Refuse malformed persisted spline guides before they reach sketch evaluation.
     pub fn validate_spline_handles(&self) -> Result<()> {
         let mut work = 0usize;
@@ -2588,8 +2654,9 @@ impl Sketch {
                     _ => None,
                 })
                 .collect();
+            let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect();
             let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect();
-            if unique.len() != handles.len() || handles.iter().any(|handle| pts.contains(handle)) {
+            if unique.len() != handles.len() || handles.iter().any(|handle| fit_indices.contains(handle)) {
                 return Err(SketchError::Invalid("invalid spline tangent handle points".into()));
             }
             let fit: Vec<Vec2> = pts
@@ -2765,6 +2832,7 @@ impl Sketch {
         self.prune_offsets_for_removed_curves(which);
         let removed: std::collections::BTreeSet<String> = which.iter().filter_map(|i| self.curves.get(*i).map(|c| c.id.clone())).collect();
         self.prune_equations(&removed);
+        let which: std::collections::BTreeSet<_> = which.iter().copied().collect();
         let mut cmap = vec![None; self.curves.len()];
         let mut n = 0;
         for (i, slot) in cmap.iter_mut().enumerate() {
@@ -2869,6 +2937,13 @@ impl Sketch {
         }
         let (cid, role) = r.rsplit_once('.')?;
         Self::curve_point(self.curves.get(self.curve_index(cid)?)?, role)
+    }
+
+    /// The point a reference names, read as [`Sketch::resolve_point`] reads it. A point that a
+    /// coincident constraint merged into another keeps its id through its curve (`c1.center`), so
+    /// features naming sketch points find it as the sketch commands do (#24862).
+    pub fn point_by_ref(&self, r: &str) -> Option<&SPoint> {
+        self.points.get(self.resolve_point(r)?)
     }
 
     /// The point a role (`start`, `end`, `center`, `major` or `apex`) names on a curve. A reversed

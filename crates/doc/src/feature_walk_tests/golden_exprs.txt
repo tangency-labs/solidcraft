@@ -11,6 +11,10 @@ frame_member_turn
   inputs:
     Angle = turn.angle (Angle)
   expressions: turn.angle
+form
+  inputs:
+    Fit tolerance = form.tolerance (Length)
+  expressions: form.tolerance
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -46,18 +50,20 @@ extrude
     Distance 2 = extrude.distance2 (Length)
     Start offset = extrude.start_offset (Length)
     Taper angle = extrude.taper (Angle)
+    Taper angle 2 = extrude.taper2 (Angle)
     To offset = extrude.to_offset (Length)
-  expressions: extrude.distance, extrude.distance2, extrude.start_offset, extrude.taper, extrude.to_offset
+  expressions: extrude.distance, extrude.distance2, extrude.start_offset, extrude.taper, extrude.taper2, extrude.to_offset
 extrude_thin
   inputs:
     Distance = thin.distance (Length)
     Distance 2 = thin.distance2 (Length)
     Start offset = thin.start_offset (Length)
     Taper angle = thin.taper (Angle)
+    Taper angle 2 = thin.taper2 (Angle)
     To offset = thin.to_offset (Length)
     Thickness = thin.thickness (Length)
     Thickness 2 = thin.thickness2 (Length)
-  expressions: thin.distance, thin.distance2, thin.start_offset, thin.taper, thin.to_offset, thin.thickness, thin.thickness2
+  expressions: thin.distance, thin.distance2, thin.start_offset, thin.taper, thin.taper2, thin.to_offset, thin.thickness, thin.thickness2
 revolve
   inputs:
     Angle = revolve.angle (Angle)
@@ -94,6 +100,12 @@ chamfer
     Distance 2 = chamfer.distance2 (Length)
     Angle = chamfer.angle (Angle)
   expressions: chamfer.distance, chamfer.distance2, chamfer.angle
+vertex_chamfer
+  inputs:
+    Distance = vchamfer.distance (Length)
+    Distance 2 = vchamfer.distance2 (Length)
+    Distance 3 = vchamfer.distance3 (Length)
+  expressions: vchamfer.distance, vchamfer.distance2, vchamfer.distance3
 box
   inputs:
     Length = box.length (Length)
@@ -305,6 +317,13 @@ offset_face
   inputs:
     Distance = offset_face.distance (Length)
   expressions: offset_face.distance
+transform_face
+  inputs:
+    X distance = tx (Length)
+    Y distance = ty (Length)
+    Z distance = tz (Length)
+    Angle = turn (Angle)
+  expressions: tx, ty, tz, turn, ox, oy, oz
 delete_face
 bounding_solid
   inputs:
@@ -382,6 +401,19 @@ cell_grid
     Margin = cell_grid.margin (Length)
     Depth = cell_grid.depth (Length)
   expressions: cell_grid.sides, cell_grid.size, cell_grid.web, cell_grid.angle, cell_grid.margin, cell_grid.depth, cell_grid.x, cell_grid.y, cell_grid.z
+tab_slot
+  inputs:
+    Tabs Per Stretch = tab_slot.count (Unitless)
+    Spacing = tab_slot.spacing (Length)
+    Tab Width = tab_slot.tab_width (Length)
+    End Distance = tab_slot.end_distance (Length)
+    Clearance = tab_slot.clearance (Length)
+    Thickness Clearance = tab_slot.thickness_clearance (Length)
+    Protrusion = tab_slot.protrusion (Length)
+    Seed = tab_slot.seed (Unitless)
+    Width Jitter = tab_slot.width_jitter (Length)
+    Tip Chamfer = tab_slot.tip_chamfer (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer
 sheet_base
 sheet_contour
   inputs:
@@ -503,8 +535,9 @@ surface_extrude
     Distance 2 = surface_extrude.distance2 (Length)
     Start offset = surface_extrude.start_offset (Length)
     Taper angle = surface_extrude.taper (Angle)
+    Taper angle 2 = surface_extrude.taper2 (Angle)
     To offset = surface_extrude.to_offset (Length)
-  expressions: surface_extrude.distance, surface_extrude.distance2, surface_extrude.start_offset, surface_extrude.taper, surface_extrude.to_offset
+  expressions: surface_extrude.distance, surface_extrude.distance2, surface_extrude.start_offset, surface_extrude.taper, surface_extrude.taper2, surface_extrude.to_offset
 surface_revolve
   inputs:
     Angle = srev.angle (Angle)
@@ -529,6 +562,16 @@ surface_midsurface
     Min thickness = smid.min_thickness (Length)
     Fill holes below = smid.suppress_holes_below (Length)
   expressions: smid.max_thickness, smid.min_thickness, smid.suppress_holes_below
+surface_fillet
+  inputs:
+    Radius = sfil.radius (Length)
+  expressions: sfil.radius
+surface_chamfer
+  inputs:
+    Distance = schm.distance (Length)
+    Distance 2 = schm.distance2 (Length)
+    Angle = schm.angle (Angle)
+  expressions: schm.distance, schm.distance2, schm.angle
 surface_blend
 surface_boundary
 surface_network
@@ -537,6 +580,11 @@ surface_fair
   inputs:
     Tolerance = sfair.tolerance (Length)
   expressions: sfair.tolerance
+surface_morph
+  inputs:
+    Scale factor = smorph.scale (Unitless)
+    Tolerance = smorph.tolerance (Length)
+  expressions: smorph.scale, smorph.tolerance
 unstitch
 reverse_normal
 surface_untrim
@@ -554,6 +602,11 @@ surface_extend_to_face
   inputs:
     Distance = extend.distance (Length)
   expressions: extend.distance
+surface_extend_law
+  inputs:
+    Distance = extend.distance (Length)
+    Angle = extend.law_angle (Angle)
+  expressions: extend.distance, extend.law_angle
 surface_ruled
   inputs:
     Distance = ruled.distance (Length)

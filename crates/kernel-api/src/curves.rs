@@ -4,10 +4,11 @@
 //! values are the record's (`solidcore_record::brep`, `solidcore_record::curve_query`,
 //! `solidcore_record::projection`), so the application holds no kernel type.
 
-use solidcore_record::brep::{Curve, Curve2};
+use cad_values::{Plane, Seg2, Vec2};
+pub use solidcore_record::brep::Curve;
+use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2};
 
 use crate::Backend;
 
@@ -57,6 +58,21 @@ pub trait Curves: Backend {
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
+    /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
+    /// common domain: a certified bound, every rounding counted. For a caller that fits a curve
+    /// of its own and must know it lies within a tolerance of what it fits.
+    fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused>;
+    /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within
+    /// `tolerance` of it at every parameter, through its ends (leaving along `start`, reaching
+    /// along `end`, where given), with the certified bound of how far it is from `curve`.
+    fn rebuild_within(
+        &self,
+        curve: &Curve,
+        degree: usize,
+        tolerance: f64,
+        start: Option<[f64; 3]>,
+        end: Option<[f64; 3]>,
+    ) -> Result<(Curve, f64), CurveRefused>;
     /// Splines through `p` (closed when `periodic`), each at most `limit` points.
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused>;
     /// Whether `n` control points of `degree` with explicit clamped `knots` and positive `weights`
