@@ -724,6 +724,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
+    if owns_tools && crate::drawing_workspace::placing_section(app) {
+        crate::drawing_workspace::section::follow_sheet(app, sheet);
+        if let Some(point) = on_paper {
+            crate::drawing_workspace::section::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+        }
+    }
     let placing_note = owns_tools && crate::drawing_workspace::placing_note(app);
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
@@ -757,7 +763,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing
+        || placing_note
+        || placing_dimension
+        || (owns_tools && (crate::drawing_workspace::placing_detail(app) || crate::drawing_workspace::placing_section(app)));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
