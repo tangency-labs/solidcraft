@@ -9,7 +9,7 @@
 
 mod faces;
 
-use solidcraft_kernel::services::faceted_exchange::geometry::relative;
+use crate::faceted_exchange::geometry::relative;
 use solidcraft_kernel::services::faceted_exchange::{Closure, components};
 
 use crate::{Element, ElementClass, Georeference, GlobalId, IfcModel, Look, PValue};
@@ -291,6 +291,21 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
         "IFCGEOMETRICREPRESENTATIONCONTEXT",
         &[StepValue::Null, s("Model"), i(3), r(faces::PRECISION), rf(wcs), true_north.map(rf).unwrap_or(StepValue::Null)],
     );
+    let body_context = w.add(
+        "IFCGEOMETRICREPRESENTATIONSUBCONTEXT",
+        &[
+            s("Body"),
+            s("Model"),
+            StepValue::Derived,
+            StepValue::Derived,
+            StepValue::Derived,
+            StepValue::Derived,
+            rf(context),
+            StepValue::Null,
+            e("MODEL_VIEW"),
+            StepValue::Null,
+        ],
+    );
 
     // Project. The structure keeps the identities the model has for it, so
     // that a model exported again is the same project to whoever reads it.
@@ -442,7 +457,7 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
         let look = |body: usize| el.look_of_body(body).or(follows);
         let origin = geo.map_or([0.0; 3], ExportElement::origin);
         let placement = local_placement(&mut w, Some(site_placement), origin);
-        let id = write_element(&mut w, v, oh, context, placement, el, geo, origin, &look, &mut styler)
+        let id = write_element(&mut w, v, oh, body_context, placement, el, geo, origin, &look, &mut styler)
             .map_err(|why| format!("cannot export {} ({}): {why}", el.name, el.global_id.as_str()))?;
         written.push((&el.global_id, id));
 
@@ -862,7 +877,7 @@ fn write_element<'a>(
     w: &mut StepWriter,
     v: IfcVersion,
     oh: u64,
-    context: u64,
+    body_context: u64,
     placement: u64,
     el: &Element,
     geo: Option<&ExportElement>,
@@ -870,7 +885,7 @@ fn write_element<'a>(
     look: &dyn Fn(usize) -> Option<&'a Look>,
     styler: &mut Styler,
 ) -> Result<u64, String> {
-    let shape = geo.map(|g| write_shape(w, v, context, g, origin, look, styler)).transpose()?.flatten();
+    let shape = geo.map(|g| write_shape(w, v, body_context, g, origin, look, styler)).transpose()?.flatten();
 
     // Keep custom or newer-schema types in ObjectType when the target enum cannot carry them.
     let predefined = el.predefined_type.as_deref().filter(|name| is_predefined(el.class, v, name));
@@ -894,7 +909,7 @@ fn write_element<'a>(
 fn write_shape<'a>(
     w: &mut StepWriter,
     v: IfcVersion,
-    context: u64,
+    body_context: u64,
     g: &ExportElement,
     origin: [f64; 3],
     look: &dyn Fn(usize) -> Option<&'a Look>,
@@ -962,7 +977,7 @@ fn write_shape<'a>(
         let axis = w.add("IFCAXIS2PLACEMENT3D", &[rf(zero), StepValue::Null, StepValue::Null]);
         let identity = w.add("IFCCARTESIANTRANSFORMATIONOPERATOR3D", &[StepValue::Null, StepValue::Null, rf(zero), StepValue::Null, StepValue::Null]);
         for (_, item, kind) in &mut items {
-            let rep = w.add("IFCSHAPEREPRESENTATION", &[rf(context), s("Body"), s(kind), list(vec![rf(*item)])]);
+            let rep = w.add("IFCSHAPEREPRESENTATION", &[rf(body_context), s("Body"), s(kind), list(vec![rf(*item)])]);
             let map = w.add("IFCREPRESENTATIONMAP", &[rf(axis), rf(rep)]);
             *item = w.add("IFCMAPPEDITEM", &[rf(map), rf(identity)]);
             *kind = "MappedRepresentation";
@@ -979,7 +994,7 @@ fn write_shape<'a>(
         "SurfaceOrSolidModel"
     };
     let items = list(items.into_iter().map(|(_, id, _)| rf(id)).collect());
-    let body = w.add("IFCSHAPEREPRESENTATION", &[rf(context), s("Body"), s(kind), items]);
+    let body = w.add("IFCSHAPEREPRESENTATION", &[rf(body_context), s("Body"), s(kind), items]);
     Ok(Some(w.add("IFCPRODUCTDEFINITIONSHAPE", &[StepValue::Null, StepValue::Null, list(vec![rf(body)])])))
 }
 

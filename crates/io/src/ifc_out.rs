@@ -415,6 +415,8 @@ mod tests {
         for version in [IfcVersion::Ifc4, IfcVersion::Ifc4x3, IfcVersion::Ifc2x3] {
             let (bytes, warnings) = export_with_brep(&mut doc, &state, &state, version, "fallback.ifc", MeshQuality::Standard, failure).unwrap();
             assert!(!bytes.is_empty());
+            let file = solidcraft_ifc::step::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_body_subcontext(&file);
             if version == IfcVersion::Ifc2x3 {
                 assert!(warnings.is_empty(), "{warnings:?}");
             } else {
@@ -455,7 +457,7 @@ mod tests {
 
     /// IFC4's `IfcAdvancedBrep.HasAdvancedFaces` and `IfcAdvancedFace.ApplicableSurface` and
     /// `ApplicableEdgeCurves`, voids that are closed shells, and no pcurve or 2D context beside
-    /// the file's one model context.
+    /// the file's model context and Body subcontext.
     fn assert_advanced_brep_rules(file: &StepFile) {
         let named = |value: &StepValue| file.deref(value).map(|entity| entity.name.clone()).unwrap_or_default();
         for edge in file.of_type("IFCEDGECURVE") {
@@ -499,7 +501,24 @@ mod tests {
         for kind in ["IFCPCURVE", "IFCSURFACECURVE", "IFCSEAMCURVE", "IFCDEFINITIONALREPRESENTATION", "IFCORIENTEDCLOSEDSHELL"] {
             assert_eq!(file.of_type(kind).count(), 0, "{kind}");
         }
-        assert_eq!(file.of_type("IFCGEOMETRICREPRESENTATIONCONTEXT").count(), 1);
+        assert_body_subcontext(file);
+    }
+
+    fn assert_body_subcontext(file: &StepFile) {
+        let contexts: Vec<_> = file.of_type("IFCGEOMETRICREPRESENTATIONCONTEXT").collect();
+        let subcontexts: Vec<_> = file.of_type("IFCGEOMETRICREPRESENTATIONSUBCONTEXT").collect();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(subcontexts.len(), 1);
+
+        let body = subcontexts[0];
+        assert_eq!(body.attr(0).as_str(), Some("Body"));
+        assert_eq!(body.attr(1).as_str(), Some("Model"));
+        assert_eq!(body.attr(6).as_ref_id(), Some(contexts[0].id));
+        assert_eq!(body.attr(8).as_enum(), Some("MODEL_VIEW"));
+        assert!(
+            file.of_type("IFCSHAPEREPRESENTATION").all(|representation| representation.attr(0).as_ref_id() == Some(body.id)),
+            "shape representations must use the Body subcontext"
+        );
     }
 
     #[test]
