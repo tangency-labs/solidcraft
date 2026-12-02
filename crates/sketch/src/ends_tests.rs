@@ -257,6 +257,107 @@ fn loose_ends_take_linear_time() {
     assert!(large < small * 32, "250 in {small:?}, 2000 in {large:?}");
 }
 
+/// A fan of `n` lines from one shared point, closed round its rim by `n` chords, and one square
+/// with two ends held just past each other, so that the report reads profile finding's corners.
+/// No end is free, so the time is the held check's; returns the best time of three reports.
+fn time_shared_point(n: usize) -> std::time::Duration {
+    let mut sk = Sketch::new();
+    let h = 0.0000175;
+    let p: Vec<usize> = [v(0.0, 0.0), v(5.0 - h, 0.0), v(5.0 + h, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]
+        .iter()
+        .map(|q| sk.add_point(*q, None).unwrap())
+        .collect();
+    let first = sk.add_line_pts(p[0], p[1], None).unwrap();
+    let second = sk.add_line_pts(p[2], p[3], None).unwrap();
+    for (a, b) in [(3, 4), (4, 5), (5, 0)] {
+        sk.add_line_pts(p[a], p[b], None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
+    let hub = sk.add_point(v(100.0, 100.0), None).unwrap();
+    let rim: Vec<usize> = (0..n)
+        .map(|i| {
+            let a = i as f64 / n as f64 * std::f64::consts::TAU;
+            sk.add_point(v(100.0 + 50.0 * a.cos(), 100.0 + 50.0 * a.sin()), None).unwrap()
+        })
+        .collect();
+    for i in 0..n {
+        sk.add_line_pts(hub, rim[i], None).unwrap();
+        sk.add_line_pts(rim[i], rim[(i + 1) % n], None).unwrap();
+    }
+    (0..3)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let report = loose_ends(&sk);
+            let took = t.elapsed();
+            assert!(report.is_empty(), "{report:?}");
+            took
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Where thousands of curves share one point (up to the sketch's curve limit), reading profile
+/// finding's corners still takes linear time: each end skips the point's own ends at once.
+#[test]
+fn loose_ends_stay_linear_where_many_curves_share_a_point() {
+    let small = time_shared_point(1_000).max(std::time::Duration::from_millis(1));
+    let large = time_shared_point(8_000);
+    eprintln!("shared point: 1000 in {small:?}, 8000 in {large:?}");
+    // Eight times the lines, well under twice eight times as long; scanning the near point's own
+    // ends for each of them took about 32 times as long.
+    assert!(large < small * 16, "2000 in {small:?}, 16000 in {large:?}");
+}
+
+/// `n` lines all between the same two points, one 0.002 mm from the gap of a square whose two
+/// ends are held just past each other, the other 5 mm away: profile finding's corners are worked
+/// out around the gap, with the `n` ends at the near point in reach and nothing else near them. Returns the best time of three reports.
+fn time_repeated_ends(n: usize) -> std::time::Duration {
+    let mut sk = Sketch::new();
+    let h = 0.0000175;
+    let p: Vec<usize> = [v(0.0, 0.0), v(5.0 - h, 0.0), v(5.0 + h, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]
+        .iter()
+        .map(|q| sk.add_point(*q, None).unwrap())
+        .collect();
+    let first = sk.add_line_pts(p[0], p[1], None).unwrap();
+    let second = sk.add_line_pts(p[2], p[3], None).unwrap();
+    for (a, b) in [(3, 4), (4, 5), (5, 0)] {
+        sk.add_line_pts(p[a], p[b], None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
+    let a = sk.add_point(v(5.0, 0.002), None).unwrap();
+    let b = sk.add_point(v(5.0, 5.0), None).unwrap();
+    for _ in 0..n {
+        sk.add_line_pts(a, b, None).unwrap();
+    }
+    (0..3)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let report = loose_ends(&sk);
+            let took = t.elapsed();
+            // With this many ends this close, profile finding runs out of its budget for end joins
+            // and joins none, so the gap may be reported open, as the profile stays open.
+            assert!(report.untied.is_empty() && report.open.iter().all(|e| [p[1], p[2]].contains(e)), "{report:?}");
+            took
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Many lines between the same two points near a held end cost profile finding's end joins a
+/// bounded amount: each end skips its own point's other ends at once, and every other end it
+/// looks at counts towards the joins' budget.
+#[test]
+fn loose_ends_stay_linear_where_many_lines_repeat_their_ends() {
+    let small = time_repeated_ends(2_000).max(std::time::Duration::from_millis(1));
+    let large = time_repeated_ends(16_000);
+    eprintln!("repeated ends: 2000 in {small:?}, 16000 in {large:?}");
+    // Eight times the lines, well under twice eight times as long; scanning the near point's own
+    // ends for each of them took about 32 times as long.
+    assert!(large < small * 16, "2000 in {small:?}, 16000 in {large:?}");
+}
+
 /// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.
 #[test]
 fn an_end_held_on_the_drawn_curve_stays_tied() {

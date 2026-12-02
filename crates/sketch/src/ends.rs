@@ -149,10 +149,13 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             }
         }
     }
-    // Each profile curve end with its place, sorted by place, and profile finding's corners: made
-    // only when an end is held past a curve's end. Repeats (a point shared by two curves) don't
-    // change the result.
-    let mut past: Option<(Vec<(usize, usize)>, Vec<usize>)> = None;
+    // Too many ends to report: stop before the work below, profile finding's corners included.
+    if ends.len() > MAX_ENDS {
+        return EndReport::default();
+    }
+    // Points held on a curve but not where it is drawn, with that curve: looked at once all the
+    // others are known.
+    let mut past: Vec<(usize, usize)> = Vec::new();
     for c in &sk.constraints {
         // Held only where the point is on the curve as drawn. The solver keeps a point on a
         // line's or an arc's whole line or circle, so an end can sit just past the other curve's
@@ -173,28 +176,38 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             }
             continue;
         }
-        if past.is_none() {
-            let mut place_ends = Vec::new();
-            for (ci, c) in sk.curves.iter().enumerate() {
-                if let Some((a, b)) = c.kind.ends().filter(|_| profile_curve(sk, ci)) {
-                    for e in [a, b] {
-                        place_ends.push((find(&mut group, e), e));
+        past.push((p, target));
+    }
+    // Those held just past a curve's end: tied where profile finding makes that end and theirs one
+    // corner. Profile finding's corners are worked out only around them, and each profile curve
+    // end's place is listed, sorted by place. Repeats (a point shared by two curves) don't change
+    // the result.
+    past.retain(|&(p, _)| !held.get(find(&mut group, p)).copied().unwrap_or(true));
+    if !past.is_empty() {
+        let near: Vec<Vec2> = past.iter().filter_map(|&(p, _)| sk.point(p)).collect();
+        let corners = crate::profiles::joined_end_corners(sk, &near);
+        let places: std::collections::HashSet<usize> = past.iter().map(|&(p, _)| find(&mut group, p)).collect();
+        let mut place_ends = Vec::new();
+        for (ci, c) in sk.curves.iter().enumerate() {
+            if let Some((a, b)) = c.kind.ends().filter(|_| profile_curve(sk, ci)) {
+                for e in [a, b] {
+                    let g = find(&mut group, e);
+                    if places.contains(&g) {
+                        place_ends.push((g, e));
                     }
                 }
             }
-            place_ends.sort_unstable();
-            past = Some((place_ends, crate::profiles::joined_end_corners(sk)));
         }
-        let Some((place_ends, corners)) = &past else { continue };
-        let at_place = &place_ends[place_ends.partition_point(|e| e.0 < g)..place_ends.partition_point(|e| e.0 <= g)];
-        if joined_past_end(sk, target, at_place, corners)
-            && let Some(h) = held.get_mut(g)
-        {
-            *h = true;
+        place_ends.sort_unstable();
+        for (p, target) in past {
+            let g = find(&mut group, p);
+            let at_place = &place_ends[place_ends.partition_point(|e| e.0 < g)..place_ends.partition_point(|e| e.0 <= g)];
+            if joined_past_end(sk, target, at_place, &corners)
+                && let Some(h) = held.get_mut(g)
+            {
+                *h = true;
+            }
         }
-    }
-    if ends.len() > MAX_ENDS {
-        return EndReport::default();
     }
     // Ends tied to nothing: the ones to look at by position.
     let mut free: Vec<(usize, usize, Vec2)> = Vec::new();

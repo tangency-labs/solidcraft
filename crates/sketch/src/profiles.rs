@@ -651,13 +651,29 @@ fn ends_on_each_other(p: Vec2, pc: Carrier, q: Vec2, qc: Carrier) -> bool {
     distinct && qc.distance(p) <= ON_CARRIER_TOL && pc.distance(q) <= ON_CARRIER_TOL
 }
 
-/// The corners profile finding makes of line and arc ends a little apart, as
-/// [`merge_nearby_endpoints`] decides them for [`island_loops`]: for each point, the root of its
-/// corner, shared by ends profile finding joins. Loose ends read this so that they agree with
-/// profiles. When there are too many ends close together to look at (profile finding then joins
-/// none), each point is its own corner.
-pub(crate) fn joined_end_corners(sk: &Sketch) -> Vec<usize> {
+/// How far (mm) from a place the ends that can change profile finding's corner there may lie: a
+/// join reaches [`TANGENT_JOIN_TOL`], and the unique nearest end rule and the corner exception
+/// look a few joins further.
+const CORNER_REACH: f64 = TANGENT_JOIN_TOL * 8.0;
+
+/// The corners profile finding makes of line and arc ends a little apart near the places `near`,
+/// as [`merge_nearby_endpoints`] decides them for [`island_loops`]: for each point, the root of
+/// its corner, shared by ends profile finding joins. Only ends within [`CORNER_REACH`] of a place
+/// take part, so the cost follows the places, not the sketch. Loose ends read this so that they
+/// agree with profiles. When there are too many ends close together to look at (profile finding
+/// then joins none), each point is its own corner.
+pub(crate) fn joined_end_corners(sk: &Sketch, near: &[Vec2]) -> Vec<usize> {
     let mut groups: Vec<usize> = (0..sk.points.len()).collect();
+    let cell = |p: Vec2| ((p.x / CORNER_REACH).floor() as i64, (p.y / CORNER_REACH).floor() as i64);
+    let cells: std::collections::HashSet<(i64, i64)> = near.iter().filter(|p| p.is_finite()).map(|&p| cell(p)).collect();
+    // A quick box test first: most ends of a large sketch are far from every place.
+    let bounds = near.iter().filter(|p| p.is_finite()).copied().collect::<Aabb2>().inflated(CORNER_REACH * 2.0);
+    let reached = |p: usize| {
+        sk.point(p).filter(|v| v.is_finite() && bounds.contains(*v)).is_some_and(|v| {
+            let (cx, cy) = cell(v);
+            (-1..=1).any(|dx| (-1..=1).any(|dy| cells.contains(&(cx.saturating_add(dx), cy.saturating_add(dy)))))
+        })
+    };
     let endpoints: Vec<(usize, usize)> = sk
         .curves
         .iter()
@@ -665,6 +681,7 @@ pub(crate) fn joined_end_corners(sk: &Sketch) -> Vec<usize> {
         .filter(|(_, c)| !c.construction && !c.centerline && !c.infinite && matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
         .filter_map(|(ci, c)| c.kind.ends().map(|(a, b)| [(a, ci), (b, ci)]))
         .flatten()
+        .filter(|&(p, _)| reached(p))
         .collect();
     if !merge_nearby_endpoints(sk, &endpoints, &mut groups, MAX_EDGES) {
         return (0..sk.points.len()).collect();
@@ -695,7 +712,10 @@ fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mu
             Some(((*a).min(*b), (*a).max(*b)))
         })
         .collect();
-    let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
+    // Each cell's ends seen so far: every point once, with the curves that end at it, so that a
+    // point many curves share skips its own ends in one step instead of one per pair of them.
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, Vec<usize>)>> = std::collections::HashMap::new();
+    let mut slot = std::collections::HashMap::<usize, usize>::new();
     let mut joins = std::collections::HashMap::<(usize, usize), f64>::new();
     let mut checks = 0usize;
     let check_limit = max_edges.saturating_mul(16).max(16);
@@ -707,20 +727,24 @@ fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mu
             for dy in -1..=1 {
                 let (Some(x), Some(y)) = (cx.checked_add(dx), cy.checked_add(dy)) else { continue };
                 if let Some(candidates) = grid.get(&(x, y)) {
-                    for &(other_index, other_curve) in candidates {
+                    for (other_index, other_curves) in candidates {
+                        let other_index = *other_index;
                         if other_index == point_index {
                             continue;
                         }
-                        checks += 1;
+                        // One check per other curve end, as when each was its own entry.
+                        checks += other_curves.len();
                         if checks > check_limit {
                             exceeded_limit = true;
                             break 'points;
                         }
                         let Some(other) = sk.point(other_index) else { continue };
                         let distance = point.dist(other);
-                        let touching = || match (carrier(curve_index), carrier(other_curve)) {
-                            (Some(pc), Some(qc)) => curve_index != other_curve && ends_on_each_other(point, pc, other, qc),
-                            _ => false,
+                        let touching = || {
+                            other_curves.iter().any(|&other_curve| match (carrier(curve_index), carrier(other_curve)) {
+                                (Some(pc), Some(qc)) => curve_index != other_curve && ends_on_each_other(point, pc, other, qc),
+                                _ => false,
+                            })
                         };
                         if distance <= ENDPOINT_JOIN_TOL || (distance <= tol && touching()) {
                             let pair = (point_index.min(other_index), point_index.max(other_index));
@@ -730,7 +754,14 @@ fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mu
                 }
             }
         }
-        grid.entry((cx, cy)).or_default().push((point_index, curve_index));
+        let cell_ends = grid.entry((cx, cy)).or_default();
+        match slot.get(&point_index).and_then(|&i| cell_ends.get_mut(i)) {
+            Some((_, curves)) => curves.push(curve_index),
+            None => {
+                slot.insert(point_index, cell_ends.len());
+                cell_ends.push((point_index, vec![curve_index]));
+            }
+        }
     }
     if !exceeded_limit {
         let mut nearest = std::collections::HashMap::<usize, (f64, Option<usize>)>::new();
