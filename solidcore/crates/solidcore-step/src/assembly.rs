@@ -921,6 +921,10 @@ impl<'t> Assembly<'t> {
     ) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
+        let flat_voids = self.drop_flat_voids(&mut shells, kind)?;
+        if flat_voids > 0 {
+            notes.push(format!("{flat_voids} voids of no volume left out (each a flat sheet written on both sides, all its faces in one plane)"));
+        }
         let hairpins = self.drop_hairpin_faces(&mut shells)?;
         if hairpins > 0 {
             notes.push(format!("{hairpins} walls no wider than {} mm left out (an outline running out and back along itself)", self.tol));
@@ -1438,6 +1442,66 @@ impl<'t> Assembly<'t> {
             disagreement(&e, &face_origin)
         })?;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces })
+    }
+
+    /// Leaves out the voids of a solid with voids that enclose no volume: a shell after the first
+    /// whose faces are all planar and all lie in one plane, a flat sheet written on both sides (as
+    /// mesh converters write a cavity of no thickness). It bounds no material, and its faces,
+    /// coincident two by two round the edges they share, have no radial order there: the body
+    /// was refused for want of one (#15018). The number left out.
+    fn drop_flat_voids(&self, shells: &mut Vec<Vec<(u32, bool)>>, kind: Kind) -> R<usize> {
+        if kind != Kind::Voids || shells.len() < 2 {
+            return Ok(0);
+        }
+        let mut flat = Vec::new();
+        for (s, shell) in shells.iter().enumerate().skip(1) {
+            if self.is_flat_shell(shell)? {
+                flat.push(s);
+            }
+        }
+        for &s in flat.iter().rev() {
+            shells.remove(s);
+        }
+        Ok(flat.len())
+    }
+
+    /// Whether every face of `shell` is planar and every point of its edges and vertex loops lies
+    /// within the tolerance of the first face's plane. A planar face whose boundary lies in that
+    /// plane lies in it, so the shell encloses no volume.
+    fn is_flat_shell(&self, shell: &[(u32, bool)]) -> R<bool> {
+        let Some(&(first, _)) = shell.first() else { return Ok(false) };
+        let face = self.faces.get(first as usize).ok_or("face reference")?;
+        let Some((origin, normal)) = plane_frame(&face.surface) else { return Ok(false) };
+        let off = |p: Vec3| (p - origin).dot(normal).abs() > self.tol;
+        for &(f, _) in shell {
+            let face = self.faces.get(f as usize).ok_or("face reference")?;
+            if plane_frame(&face.surface).is_none() {
+                return Ok(false);
+            }
+            for bound in &face.loops {
+                match bound {
+                    Bound::Vertex(v) => {
+                        if off(v3(self.point(*v)?)) {
+                            return Ok(false);
+                        }
+                    }
+                    Bound::Edges(es) => {
+                        for &(e, _) in es {
+                            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                            let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                            let [lo, hi] = edge.interval;
+                            for k in 0..=8 {
+                                let p = c.point(lo + (hi - lo) * f64::from(k) / 8.0).ok_or("edge point")?;
+                                if off(p) {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Leaves out each face that is no wider than the tolerance: one loop whose two open edges
@@ -2436,6 +2500,19 @@ pub(crate) fn unsupported(what: impl std::fmt::Display) -> String {
 
 pub(crate) fn index(i: usize) -> R<u32> {
     u32::try_from(i).map_err(|_| "too many items".to_string())
+}
+
+/// A planar surface's origin and unit normal; `None` for any other surface or a degenerate plane.
+fn plane_frame(surface: &BSurface) -> Option<(Vec3, Vec3)> {
+    let (origin, n) = match surface {
+        BSurface::Plane { origin, u_axis, v_axis } => (v3(*origin), v3(*u_axis).cross(v3(*v_axis))),
+        BSurface::PlaneThrough { origin, u_point, v_point } => {
+            let o = v3(*origin);
+            (o, (v3(*u_point) - o).cross(v3(*v_point) - o))
+        }
+        _ => return None,
+    };
+    Some((origin, n.normalized()?))
 }
 
 pub(crate) fn v3(p: P3) -> Vec3 {
