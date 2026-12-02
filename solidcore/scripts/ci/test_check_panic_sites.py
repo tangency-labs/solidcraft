@@ -252,8 +252,8 @@ class Main(unittest.TestCase):
     def test_clippy_json_run_and_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "crates/solidcore/src").mkdir(parents=True)
-            (root / "plan").mkdir()
+            (root / "crates/solidcore-kernel/src").mkdir(parents=True)
+            (root / "scripts/ci").mkdir(parents=True)
             src = "fn f(v: &mut Vec<u8>, i: usize) {\n    v.remove(i);\n}\n"
             (root / LIB).write_text(src)
             js = root / "clippy.json"
@@ -286,7 +286,7 @@ class Paths(unittest.TestCase):
     def test_a_windows_span_is_a_library_site(self):
         src = "fn f(v: &mut Vec<u8>, i: usize) {\n    v.remove(i);\n}\n"
         msg = remove(src)
-        msg["message"]["spans"][0]["file_name"] = "crates\\solidcore\\src\\a.rs"
+        msg["message"]["spans"][0]["file_name"] = "crates\\solidcore-kernel\\src\\a.rs"
         self.assertEqual([r["file"] for r in rows(src, [msg])], [LIB])
 
     def test_the_base_list_is_read_with_a_windows_path(self):
