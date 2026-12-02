@@ -3232,6 +3232,33 @@ fn cancel_opposite_pairs(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], 
     shared
 }
 
+/// Whether two free-form overlap sub-segments stay within `carrier_tol` across their interior.
+/// Identical-control-point cubics pass directly via the Bézier convex-hull bound; general pairs
+/// (including higher-degree Béziers or reparametrised conics) are checked along both chord-bounded
+/// polylines so a gap between fixed sample parameters cannot slip through.
+fn freeform_on_carrier(sub_a: Seg2, sub_b: Seg2, end_tol: f64, carrier_tol: f64) -> bool {
+    if let (Seg2::Cubic { p0: a0, p1: a1, p2: a2, p3: a3 }, Seg2::Cubic { p0: b0, p1: b1, p2: b2, p3: b3 }) = (sub_a, sub_b)
+        && a0.dist(b0) <= carrier_tol
+        && a1.dist(b1) <= carrier_tol
+        && a2.dist(b2) <= carrier_tol
+        && a3.dist(b3) <= carrier_tol
+    {
+        return true;
+    }
+    let covers = |src: Seg2, dst: Seg2| -> bool {
+        let mut pts = src.polyline(carrier_tol * 0.25);
+        if pts.len() < 17 {
+            pts = (0..=16).map(|i| src.point_at(f64::from(i) / 16.0)).collect();
+        }
+        let (s0, s1) = (src.start(), src.end());
+        pts.into_iter().all(|p| {
+            let d = dst.point_at(dst.closest_param(p)).dist(p);
+            if p.dist(s0) <= end_tol || p.dist(s1) <= end_tol { d <= end_tol } else { d <= carrier_tol }
+        })
+    };
+    covers(sub_a, sub_b) && covers(sub_b, sub_a)
+}
+
 /// Interior split parameters on `a` and `b` where `a` and `b.reversed()` partially overlap along
 /// the same carrier (#25609: e.g. one region spans an unbroken spline segment while an adjacent
 /// region stops at a crossing inside that segment).
@@ -3279,17 +3306,10 @@ fn partial_overlap(a: Seg2, b: Seg2, end_tol: f64, carrier_tol: f64) -> Option<(
     if !same_seg(&sub_a, &sub_b, end_tol, carrier_tol) {
         return None;
     }
-    // For free-form curves, also verify the interior lies within `carrier_tol` so parallel walls
-    // of a narrow sliver (> MERGE_TOL apart, <= end_tol) never falsely split and cancel.
-    if !matches!(a, Seg2::Line { .. } | Seg2::Arc { .. }) {
-        let on_carrier = [0.25, 0.5, 0.75].iter().all(|&t| {
-            let pa = sub_a.point_at(t);
-            let pb = sub_b.point_at(t);
-            sub_b.point_at(sub_b.closest_param(pa)).dist(pa) <= carrier_tol && sub_a.point_at(sub_a.closest_param(pb)).dist(pb) <= carrier_tol
-        });
-        if !on_carrier {
-            return None;
-        }
+    // For free-form curves, verify the full interior stays within `carrier_tol` so parallel walls
+    // or a gap between fixed sample parameters (> MERGE_TOL apart) never falsely split and cancel.
+    if !matches!(a, Seg2::Line { .. } | Seg2::Arc { .. }) && !freeform_on_carrier(sub_a, sub_b, end_tol, carrier_tol) {
+        return None;
     }
     let mut sa = Vec::new();
     if split_a_lo {
@@ -3389,6 +3409,7 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
     }
 
     let mut did_split = false;
+    let mut projected = segs.len();
     let mut new_segs: Vec<Seg2> = Vec::with_capacity(segs.len() + splits.len());
     let mut new_loops: Vec<usize> = Vec::with_capacity(loop_ids.len() + splits.len());
     let mut new_alive: Vec<bool> = Vec::with_capacity(alive.len() + splits.len());
@@ -3425,9 +3446,10 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
             new_alive.push(true);
             continue;
         }
-        if new_segs.len() + cuts.len() - 1 > MAX_EDGES {
+        if projected + cuts.len() - 2 > MAX_EDGES {
             return false;
         }
+        projected += cuts.len() - 2;
         did_split = true;
         for w in cuts.windows(2) {
             if let [t0, t1] = *w {
@@ -4839,5 +4861,28 @@ mod tests {
         assert_eq!(merged.len(), 1, "{merged:?}");
         assert!((merged[0].area() - want_area).abs() < 1e-6, "got {}, want {want_area}", merged[0].area());
         assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6));
+
+        // Case C: a degree-8 Bézier that meets a straight cubic at t = 0, 0.25, 0.5, 0.75, 1 but
+        // bulges past MERGE_TOL between those parameters must NOT be treated as a partial overlap.
+        let straight = Seg2::Cubic { p0: Vec2::new(-100.0, 0.0), p1: Vec2::new(0.0, 0.0), p2: Vec2::new(100.0, 0.0), p3: Vec2::new(200.0, 0.0) };
+        let mono = [0.0, 9.0 / 10240.0, -33.0 / 2560.0, 149.0 / 2560.0, -35.0 / 256.0, 23.0 / 128.0, -11.0 / 80.0, 3.0 / 50.0, -1.0 / 100.0];
+        let binom = |n: usize, k: usize| -> f64 {
+            let mut r = 1.0;
+            for i in 0..k {
+                r = r * (n - i) as f64 / (i + 1) as f64;
+            }
+            r
+        };
+        let mut pts = Vec::with_capacity(9);
+        for i in 0..=8 {
+            let mut y = 0.0;
+            for (j, &a_j) in mono.iter().enumerate().take(i + 1) {
+                y += a_j * binom(i, j) / binom(8, j);
+            }
+            pts.push(Vec2::new(100.0 * (i as f64 / 8.0), y));
+        }
+        let wavy = solidcraft_geom::bezier(&pts).unwrap();
+        assert!(wavy.point_at(0.125).y.abs() > 5.0 * MERGE_TOL, "bulge at 0.125: {:?}", wavy.point_at(0.125));
+        assert!(partial_overlap(straight, wavy.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none());
     }
 }
