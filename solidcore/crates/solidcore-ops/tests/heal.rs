@@ -1660,6 +1660,57 @@ fn a_raised_edge_s_end_vertices_read_at_the_size_class_tolerance_are_floored_at_
     }
 }
 
+/// #21097 review: the heal can be called on a list of vertices, edges and faces
+/// (`topology::brep::p1::heal_brep`), and `Fix_TolSizes` measures and proves only those. A
+/// vertex the list leaves out was not proved clear: the prism (top edge bowed 0.03, foot 0.015
+/// deep, top 0.1) with its corner at the origin read at a zone of 0.02, past the size class's
+/// limit (1e-2) and under the 0.0303 limit the raise gives the check, whose ball reaches the back
+/// face 0.015 away. Healed with every vertex but that one, the body was raised to about 3.03e-5,
+/// and the check, which proves no ball below its limit, would pass that vertex. A raise is now
+/// taken only when the targets are the whole body: on that list the body keeps its size class's
+/// 1e-5. Healed whole, the same body is raised (the corner is re-measured at its formula).
+#[test]
+fn a_heal_on_part_of_the_body_does_not_raise_its_tolerance() {
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::topology::brep::p1::heal_brep;
+    let mut rec = prism_with_two_bowed_edges(0.03, 0.0, 0.015, 0.1, TOLS);
+    let corner = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [0.0, 0.0, 0.0])
+        .unwrap();
+    rec.vertices[corner].tolerance = 0.04;
+    let heal = |part: bool| {
+        let mut k = solidcore::Kernel::default();
+        let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let vertices: Vec<_> = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .filter(|&v| !part || v != order.vertices[corner])
+            .collect();
+        let edges = b.edge_list().to_vec();
+        let faces = b.face_list().to_vec();
+        heal_brep(
+            &mut k,
+            &mut b,
+            HealerOpType::All,
+            Some(&vertices),
+            Some(&edges),
+            Some(&faces),
+            false,
+        )
+        .unwrap();
+        b.tolerance()
+    };
+    assert_eq!(heal(true), 1e-5);
+    let whole = heal(false);
+    assert!(
+        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&whole),
+        "whole body: {whole}"
+    );
+}
+
 /// #21097: past the clamp the read puts on a stored zone tolerance (1e-4 of the vertices' size,
 /// validity-and-tolerances.md §7.1; 1e-3 for this box, whose farthest coordinate is 10) the
 /// body's tolerance is not raised: a bow of 1 needs `1 / 990 = 1.01e-3`. The body keeps its size

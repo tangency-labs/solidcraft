@@ -3263,6 +3263,9 @@ impl<O: LoopObject> HealData<O> {
     /// ([`certified_edge_face_gap`]) with the formula's other terms, as the edge branch below
     /// takes it. The body's tolerance is the largest need over 990 (the check's own 1% margin
     /// under the limit), when:
+    /// - the heal's targets are the whole body ([`HealData::targets_whole_body`]): the check
+    ///   holds every entity to the raised band, and one left out was neither measured nor
+    ///   proved;
     /// - every edge at the limit has a certified bound (a sampled gap justifies no growth,
     ///   §8: "a bound must be a bound");
     /// - it is above the size class's, which it only raises;
@@ -3284,6 +3287,12 @@ impl<O: LoopObject> HealData<O> {
     /// Those of the props lookups and the topology and gap queries. A props record whose
     /// entity is gone is passed over, as the edge branch never reaches one.
     fn gap_holding_body_tolerance(&self, k: &Kernel, b: &mut Brep) -> Result<Option<f64>> {
+        // the raise is decided over the targets, but the check holds every entity of the body
+        // to the raised band: an entity the call leaves out has no props, so no bound was
+        // measured for it nor any ball proved
+        if !self.targets_whole_body(b) {
+            return Ok(None);
+        }
         let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
         // the edges this step re-measures, with their edge/edge and edge/face gaps
         let mut remeasured = Vec::new();
@@ -3367,6 +3376,19 @@ impl<O: LoopObject> HealData<O> {
             }
         }
         Ok(Some(raised))
+    }
+
+    /// Not upstream (#21097): whether every vertex, edge and face of `b` is a target of this
+    /// heal, as when `heal_brep` is called without lists (every caller outside the healer's own
+    /// tests and goldens). A raise is taken only then ([`HealData::gap_holding_body_tolerance`]).
+    fn targets_whole_body(&self, b: &Brep) -> bool {
+        fn covers<T: Ord>(body: &[T], targets: &[T]) -> bool {
+            let targets: std::collections::BTreeSet<&T> = targets.iter().collect();
+            body.iter().all(|x| targets.contains(x))
+        }
+        covers(b.vertex_list(), &self.tgt_vertices)
+            && covers(b.edge_list(), &self.tgt_edges)
+            && covers(b.face_list(), &self.tgt_faces)
     }
 
     /// Not upstream (#21097): the tolerance `Fix_TolSizes`'s edge branch gives each of the
