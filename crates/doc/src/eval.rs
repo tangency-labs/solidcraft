@@ -2625,11 +2625,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.
         "loft-joined-sections".hash(&mut h);
-    }
-    if matches!(&f.kind, FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. } if !rails.is_empty()) {
-        // Saved lofts along guide rails predating the rails turning the sections' pairing
-        // (#16528) rebuild once.
-        "loft-rail-guides".hash(&mut h);
+        // And lofts predating the pairing of #16528 (a circle on a tilted plane, a smooth closed
+        // section, tangent joints beside a corner, rails turning smooth sections), with or
+        // without rails.
+        "loft-pairing-16528".hash(&mut h);
     }
     let owned;
     let names: &[String] = match &cached {

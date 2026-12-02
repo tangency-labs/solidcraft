@@ -2786,17 +2786,23 @@ mod imp {
     /// and lined up), `first` the index of the section given first (its cap is the start cap),
     /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS)
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false)
     }
 
     /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
     /// drawn curve (#17014): each run goes to the skin as one curve, joined at the speed its
     /// pieces meet with, so the walls are as smooth as the sections. `leaves` say how it leaves
     /// its first section and arrives at its last, in the order the sections are given here
-    /// (#16528); both at their default, it is the loft without them.
-    pub(crate) fn loft_joined(sections: &[(Plane, Vec<Piece>)], first: usize, leaves: [solidcore_ops::sweep::LoftLeave; 2]) -> Result<Body> {
+    /// (#16528); both at their default, it is the loft without them. `connected` says the
+    /// sections' starts are a connector's points: the skin keeps them ([`loft_through`]).
+    pub(crate) fn loft_joined(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        connected: bool,
+    ) -> Result<Body> {
         let (curves, degree) = joined_skin(sections)?;
-        loft_through(sections, first, &curves, degree, leaves)
+        loft_through(sections, first, &curves, degree, leaves, connected)
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
@@ -2824,7 +2830,7 @@ mod imp {
     /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS)
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false)
     }
 
     /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
@@ -2839,15 +2845,19 @@ mod imp {
     /// not both at their default (in the order of `curves`), solidcore conditions both ends
     /// against the skin without them (`solidcore_ops::sweep::loft_leaving`, #16528); its refusal
     /// of an end names the end as the app gave it (`first` says whether the loft runs last
-    /// section first).
+    /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
+    /// keeps each section's start where a section's plane turns from the one before, as with
+    /// `leaves`; without, it moves that start to the one nearest the section before, as it
+    /// always did.
     fn loft_through(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         curves: &[Vec<Curve>],
         degree: u32,
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        connected: bool,
     ) -> Result<Body> {
-        if leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
+        if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
             let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
             return loft_roles(body_of(brep, "loft")?, sections, first);
         }
@@ -2920,9 +2930,10 @@ mod imp {
     }
 
     /// The railed loft through `sections` (as [`loft`] takes them) skinned through `all`
-    /// ([`rail_curves`]), cubic across them: the railed loft.
-    pub(crate) fn loft_curves(sections: &[(Plane, Vec<Piece>)], first: usize, all: &[Vec<Curve>]) -> Result<Body> {
-        loft_through(sections, first, all, 3, PLAIN_ENDS)
+    /// ([`rail_curves`]), cubic across them: the railed loft. `connected` as [`loft_joined`]
+    /// takes it.
+    pub(crate) fn loft_curves(sections: &[(Plane, Vec<Piece>)], first: usize, all: &[Vec<Curve>], connected: bool) -> Result<Body> {
+        loft_through(sections, first, all, 3, PLAIN_ENDS, connected)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's

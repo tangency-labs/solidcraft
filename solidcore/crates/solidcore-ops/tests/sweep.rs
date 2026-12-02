@@ -3799,35 +3799,52 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
 }
 
 /// Matched sections keep their pairing through the skin where their planes turn: a square on
-/// z = 0 from its corner (10, -10, 0) and a square on a plane tilted 30 degrees about x, given
-/// from the corner a quarter turn on (the match's connector there). The skin of matched
-/// sections joins the two given starts by an edge; it does not move the second start to the
-/// corner nearest the first, as the skin of unmatched sections does.
+/// z = 0 from its corner (10, -10, 0) and a square on a plane tilted about x, wound the same
+/// way about its normal and given from the corner a quarter turn on (the match's connector
+/// there). The skin of matched sections joins each corner to the corner given in the same
+/// place, by an edge; it does not move the second start to the corner nearest the first, as
+/// the skin of unmatched sections does. Tilted 30 degrees above the first square, and tilted
+/// 40 degrees beside it (the step between the centroids, (0, 40, 6), leaves the first plane
+/// upwards and the second below its normal, where the skin of unmatched sections turns the
+/// second loop round).
 #[test]
 fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
-    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
-    let tilted = |x: f64, y: f64| [x, y * c, 20.0 + y * s];
-    let bottom = polygon(&[
-        [10.0, -10.0, 0.0],
-        [10.0, 10.0, 0.0],
-        [-10.0, 10.0, 0.0],
-        [-10.0, -10.0, 0.0],
-    ]);
-    let top = polygon(&[
-        tilted(8.0, 8.0),
-        tilted(-8.0, 8.0),
-        tilted(-8.0, -8.0),
-        tilted(8.0, -8.0),
-    ]);
-    let b = loft_leaving(&[bottom, top], 1, true, [LoftLeave::default(); 2]).unwrap();
-    let (record, _) = b.to_record().unwrap();
-    let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-6);
-    let (from, to) = ([10.0, -10.0, 0.0], tilted(8.0, 8.0));
-    let joined = record.edges.iter().any(|e| {
-        let [a, b] = e.vertices.map(|j| record.vertices[j as usize].point);
-        (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
-    });
-    assert!(joined, "no edge joins the given starts");
+    for (degrees, offset) in [(30.0f64, [0.0, 0.0, 20.0]), (40.0, [0.0, 40.0, 6.0])] {
+        let (c, s) = (degrees.to_radians().cos(), degrees.to_radians().sin());
+        let tilted = |x: f64, y: f64| [x + offset[0], y * c + offset[1], y * s + offset[2]];
+        let corners = [
+            [10.0, -10.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [-10.0, 10.0, 0.0],
+            [-10.0, -10.0, 0.0],
+        ];
+        let given = [
+            tilted(8.0, 8.0),
+            tilted(-8.0, 8.0),
+            tilted(-8.0, -8.0),
+            tilted(8.0, -8.0),
+        ];
+        let b = loft_leaving(
+            &[polygon(&corners), polygon(&given)],
+            1,
+            true,
+            [LoftLeave::default(); 2],
+        )
+        .unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "tilted {degrees}: not a valid body"
+        );
+        let (record, _) = b.to_record().unwrap();
+        let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-6);
+        for (from, to) in corners.into_iter().zip(given) {
+            let joined = record.edges.iter().any(|e| {
+                let [a, b] = e.vertices.map(|j| record.vertices[j as usize].point);
+                (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
+            });
+            assert!(joined, "tilted {degrees}: no edge joins {from:?} to {to:?}");
+        }
+    }
 }
 
 /// Creases along the connector edges of a sheet lofted through a circle (z = 0), a closed

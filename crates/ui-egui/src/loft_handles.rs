@@ -429,7 +429,9 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
 
 /// What the dialog says about its connectors: that the stored ones do not fit the sections now
 /// picked and are not used (Undo of the pick brings them back), and why the engine left any out.
-fn notes(ui: &mut egui::Ui, d: &Dialog) {
+/// Stored connectors the engine left out (a curve their section no longer has) have no dot to
+/// reset, so a button removes them (Undo brings them back).
+fn notes(ui: &mut egui::Ui, d: &mut Dialog) {
     let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
     let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
     if let Some(n) = sections
@@ -444,6 +446,28 @@ fn notes(ui: &mut egui::Ui, d: &Dialog) {
     if let Some(why) = &d.loft_shape.notice {
         crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
     }
+    let (count, lost) = unplaced(d);
+    if !lost.is_empty() {
+        let response = crate::ui_kit::button(ui, tr!("ui.loft_remove_lost_connectors"), crate::ui_kit::Button::Small);
+        crate::scenario::publish_target("dialog:loft_remove_lost_connectors", response.rect);
+        if response.clicked() {
+            let before = d.extra.clone();
+            let kept: Vec<Value> =
+                connector_list(&d.extra, count).into_iter().enumerate().filter(|(i, _)| !lost.contains(i)).map(|(_, c)| c).collect();
+            d.extra.insert(CONNECTORS.into(), Value::Array(kept));
+            crate::dialog_drag_undo::record(d, before);
+        }
+    }
+}
+
+/// The places in the dialog's stored list (of connectors on `count` sections) of the stored
+/// connectors the handles left out: each names a curve its section no longer has, and has no
+/// dot. None while the handles shown answer older parameters.
+fn unplaced(d: &Dialog) -> (usize, Vec<usize>) {
+    let Some(shown) = d.loft_shape.shown.as_ref().filter(|_| d.loft_shape.fresh) else { return (0, Vec::new()) };
+    let count = shown.outlines.len();
+    let stored = connector_list(&d.extra, count).len();
+    (count, (0..stored).filter(|i| !shown.handles.connectors.iter().any(|c| c.stored == Some(*i))).collect())
 }
 
 /// A value as its row shows it: an angle in degrees with its unit, a strength as a number, with

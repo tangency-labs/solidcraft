@@ -50,7 +50,7 @@
 //! | [`skinned_surface_with_end_tangents`] | (none; the conversions of `CreateSkinnedSurface`) |
 //! | [`SkinEnd`], [`end_tangents_of`] | (none) |
 //! | [`Leave`], [`skin_leaving`], [`skinned_surface_leaving`] | (none) |
-//! | [`AngleFrame`], [`smooth`], [`GAUSS_8`] | (none) |
+//! | [`AngleFrame`], [`smooth`], [`GAUSS_8`], [`span_swept`] | (none) |
 
 use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -734,8 +734,8 @@ fn unit_tangent(c: &Curve, u: f64, side: Side) -> Option<Vec3> {
         .filter(|t| t.x.is_finite() && t.y.is_finite() && t.z.is_finite())
 }
 
-/// Twice the area the closed curve `c` sweeps about `n` (positive counter-clockwise), by the
-/// eight-point Gauss rule on each knot span of exact evaluations.
+/// Twice the area the closed curve `c` sweeps about `n` (positive counter-clockwise), span by
+/// span ([`span_swept`]) over its knot spans, from exact evaluations.
 fn winding(c: &Curve, n: Vec3) -> Option<f64> {
     let origin = c.cpts().first()?.to_euclid();
     let mut area = 0.0;
@@ -746,14 +746,37 @@ fn winding(c: &Curve, n: Vec3) -> Option<f64> {
         if a.is_nan() || b.is_nan() || b <= a {
             continue;
         }
-        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-        for (x, w) in GAUSS_8 {
-            let d = c.derivs(mid + half * x, Side::Left, 1).ok()?;
-            let (p, dp) = (*d.first()?, *d.get(1)?);
-            area += w * half * (p - origin).cross(dp).dot(n);
-        }
+        area += span_swept(origin, n, a, b, |t| {
+            let d = c.derivs(t, Side::Left, 1).ok()?;
+            Some((*d.first()?, *d.get(1)?))
+        })?;
     }
     area.is_finite().then_some(area)
+}
+
+/// Twice the area a curve sweeps about `n`, seen from `origin`, over its span from `a` to `b`
+/// (`∫ (p - origin) × p' · n`), from `at`, the curve's point and first derivative at a
+/// parameter: the triangle from `origin` over the span's chord, exact, plus the span's bulge
+/// from its chord, `∫ (p - p(a)) × p' · n`, by the eight-point Gauss rule. On a straight span
+/// the bulge is 0 at every point however the parameter runs (a rational span of very uneven
+/// weights), so the sum of a closed loop's spans is the exact polygon through its knot points
+/// plus the bulges of its curved spans alone.
+pub fn span_swept(
+    origin: Vec3,
+    n: Vec3,
+    a: f64,
+    b: f64,
+    at: impl Fn(f64) -> Option<(Vec3, Vec3)>,
+) -> Option<f64> {
+    let (start, _) = at(a)?;
+    let (end, _) = at(b)?;
+    let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+    let mut bulge = 0.0;
+    for (x, w) in GAUSS_8 {
+        let (p, dp) = at(mid + half * x)?;
+        bulge += w * half * (p - start).cross(dp).dot(n);
+    }
+    Some((start - origin).cross(end - start).dot(n) + bulge)
 }
 
 /// The leaving derivatives `field` (homogeneous, one per control point of `section`, into the
@@ -1493,5 +1516,34 @@ mod tests {
             (across(now) - 1.5 * across(was)).abs() < 1e-9 * across(was),
             "{now:?} {was:?}"
         );
+    }
+
+    /// The winding an end's outward normal is taken from depends on the section, not on how its
+    /// parameter runs: a straight-sided loop through (0, 0), (4, 0), (4, 4), (2, 1), (0, 4)
+    /// sweeps twice the area 20 about +z whether its control points weigh 1 each or 0.002, 50,
+    /// 0.002, 0.002, 50, 0.002 (a rational degree 1 curve, the same polygon run at very uneven
+    /// speeds, where eight Gauss points a span miss most of each side).
+    #[test]
+    fn the_winding_of_a_section_does_not_follow_its_weights() {
+        let corners = [
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 4.0),
+            (2.0, 1.0),
+            (0.0, 4.0),
+            (0.0, 0.0),
+        ];
+        let loop_of = |weights: [f64; 6]| {
+            let pts = corners
+                .iter()
+                .zip(weights)
+                .map(|(&(x, y), w)| CPoint::new(x * w, y * w, 0.0, w))
+                .collect();
+            Curve::new(pts, 1, vec![0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0]).unwrap()
+        };
+        for weights in [[1.0; 6], [0.002, 50.0, 0.002, 0.002, 50.0, 0.002]] {
+            let area = winding(&loop_of(weights), UP).unwrap();
+            assert!((area - 20.0).abs() < 1e-9, "{weights:?}: {area}");
+        }
     }
 }

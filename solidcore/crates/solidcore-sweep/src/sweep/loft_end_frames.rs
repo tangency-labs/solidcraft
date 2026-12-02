@@ -20,7 +20,7 @@ use crate::math::Vec3;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, MODEL_TOL, NOW};
 use crate::nurbs::srf_basic::Surface;
-use crate::sweep::skin_ends::{AngleFrame, SkinEnd, GAUSS_8};
+use crate::sweep::skin_ends::{span_swept, AngleFrame, SkinEnd};
 use crate::{Result, SolidError};
 
 const OP_FRAMES: &str = "sweep::skin_ends::loft_end_frames";
@@ -310,7 +310,8 @@ fn end_frame(
             });
         }
     }
-    // Twice the area the section sweeps about a normal, along the skin's parameter.
+    // Twice the area the section sweeps about a normal, along the skin's parameter, as the
+    // build's frame measures it (`span_swept`).
     let swept = |n: Vec3| -> Option<f64> {
         let mut area = 0.0;
         let origin = points.first().copied().unwrap_or(point);
@@ -333,17 +334,14 @@ fn end_frame(
                 if a.is_nan() || b.is_nan() || b <= a {
                     continue;
                 }
-                let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-                for (x, w) in GAUSS_8 {
-                    let t = mid + half * x;
+                area += span_swept(origin, n, a, b, |t| {
                     let d = patch
                         .nurb
                         .derivs(u, t, side, Side::Left, false, 0, 1)
                         .ok()?;
                     let row = d.first()?;
-                    let (q, dq) = (*row.first()?, *row.get(1)?);
-                    area += w * half * (q - origin).cross(dq).dot(n);
-                }
+                    Some((*row.first()?, *row.get(1)?))
+                })?;
             }
         }
         area.is_finite().then_some(area)

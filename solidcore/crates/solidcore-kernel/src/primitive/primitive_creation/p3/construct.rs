@@ -144,20 +144,17 @@ fn linear_section_centroid(
 }
 
 /// Carry the winding through a turn before joining the section's constituent curves.
-/// Reorder the edge provenance with the curves, so skin history follows the new seam. With
-/// `search` false (sections matched before the skin) only the winding is carried: the loop
-/// keeps its start, and its pieces are not cut at a single curve's knots.
+/// Reorder the edge provenance with the curves, so skin history follows the new seam.
 fn align_section_loop(
     k: &crate::kernel::Kernel,
     composite: &mut CompositeCurve,
     edges: &mut Vec<crate::topology::EdgeId>,
     previous: &BSplineCurve,
     reverse: bool,
-    search: bool,
 ) -> Result<()> {
     // A closed B-spline can hold an entire loop in one edge. Its knot parameters
     // are seam candidates too; every piece retains that edge's source.
-    if search && composite.num_segments() == 1 {
+    if composite.num_segments() == 1 {
         let joined = composite.make_composite_nurb()?;
         let domain = joined.natural_interval();
         let (knots, _) = joined.knots(None)?;
@@ -216,13 +213,6 @@ fn align_section_loop(
         }
         Ok::<_, SolidError>(candidate)
     };
-    if !search {
-        if reverse {
-            let wound = make(&segments)?;
-            *composite = wound;
-        }
-        return Ok(());
-    }
     let mut best = make(&segments)?;
     let mut best_score = f64::INFINITY;
     let mut best_shift = 0;
@@ -589,11 +579,12 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `matched` says the sections come matched and started alike (not upstream:
+    /// `matched` says the sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
-    /// from the one before is then only wound the way the one before winds, its start kept,
-    /// where otherwise its start moves to the cyclic shift nearest the section before it
-    /// (`align_section_loop`), which would undo the match's pairing.
+    /// from the one before is then skinned as given, where otherwise it is turned round when it
+    /// faces back from the step between the sections' centroids and its start moves to the
+    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
+    /// match's pairing: the match winds by the planes' normals, not by that step.
     ///
     /// # Errors
     ///
@@ -688,7 +679,8 @@ impl PrimitiveCreation {
             }
             let mut current_loops = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
-                if align {
+                // Matched sections are wound and started as the match pairs them: kept.
+                if align && !matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -696,7 +688,6 @@ impl PrimitiveCreation {
                             &mut edges,
                             previous,
                             reverse,
-                            !matched,
                         )?;
                     }
                 }

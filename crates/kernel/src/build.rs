@@ -1287,7 +1287,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // The loft is built from the section given last when its first section is not the first
         // given ([`loft_reversed`]): its ends turn round with it.
         return if joins.is_some() {
-            crate::smlib_sweeps::loft_joined(&pieces, first, shape.leaves(first != 0)?)
+            crate::smlib_sweeps::loft_joined(&pieces, first, shape.leaves(first != 0)?, !shape.connectors.is_empty())
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
@@ -1316,7 +1316,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, rails, fit, runs)?;
     }
-    crate::smlib_sweeps::loft_curves(&pieces, first, &all)
+    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty())
 }
 
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
@@ -1500,7 +1500,7 @@ fn smlib_loft_regions_by(
         return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, leaves);
     }
     let first = if reversed { sections.len().saturating_sub(1) } else { 0 };
-    if joins.is_some() { crate::smlib_sweeps::loft_joined(&sections, first, leaves) } else { crate::smlib_sweeps::loft(&sections, first) }
+    if joins.is_some() { crate::smlib_sweeps::loft_joined(&sections, first, leaves, false) } else { crate::smlib_sweeps::loft(&sections, first) }
 }
 
 pub(crate) fn loft_reversed(sections: &[(Plane, Loop2)]) -> Result<bool> {
