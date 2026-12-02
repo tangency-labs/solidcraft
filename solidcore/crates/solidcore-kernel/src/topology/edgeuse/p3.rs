@@ -2582,14 +2582,15 @@ const PRE_MOVE_CUTOFF_STEPS: [f64; 10] =
 /// the cutoff bit for bit) answered it for no other move, so each instance of an assembly placed
 /// by its own move proved every trim of its body again. A step depends on `tol` alone: moves
 /// whose `covered` falls between the same two steps ask the same question, and the memo answers
-/// it after the first. A bound within the step is within `covered`. The caller asks any answer
-/// but a bound within `covered` or a capped bisection again at `covered`. A capped bisection is
-/// taken from the step as the cap is taken at `covered`: every end it evaluated is within the
-/// step, so within `covered`, and the trim is let pass unproved, as one capped at `covered` is.
-/// (Asked at `covered`, such a trim may instead close within the cap above `covered`.) The
-/// step's margin below `T` is at most twice the one `covered` leaves, or one
-/// [`TRIM_BOUND_FLOOR`] of `T` where that is smaller. The step needs no enclosure: it is only
-/// compared with `covered`, exactly.
+/// it after the first. A bound within the step is within `covered`. The caller asks a bound
+/// above `covered` and an unproved trim again at `covered`, and raises on that answer. It takes
+/// two other answers from the step, as asking at `covered` would take them, leaving the edge as
+/// the move left it: a capped bisection (every end it evaluated is within the step, so within
+/// `covered`) and a gap past `T`. Asked at `covered`, whose bisection cuts fewer pieces, such a
+/// trim may instead close within `T` above `covered` and be raised; asking again for these
+/// would bisect them for every move again. The step's margin below `T` is at most twice the
+/// one `covered` leaves, or one [`TRIM_BOUND_FLOOR`] of `T` where that is smaller. The step
+/// needs no enclosure: it is only compared with `covered`, exactly.
 fn pre_move_cutoff(tol: f64, covered: f64) -> Option<f64> {
     PRE_MOVE_CUTOFF_STEPS
         .iter()
@@ -2699,14 +2700,15 @@ fn cover_moved_edge(
             };
             // (solidcore#3513: asked first at a step of `T` at most `covered`, so later copies
             // moved by other moves read it back from the memo of trim bounds. Only a bound
-            // within `covered` or a capped bisection is taken from the step; any other answer
-            // is asked again at `covered`, so it is the one asking at `covered` gives.)
+            // within `covered`, a capped bisection and a gap past `T` are taken from the step
+            // ([`pre_move_cutoff`]); a bound above `covered` and an unproved trim are asked
+            // again at `covered`, so a raise is decided on the answer asking at `covered` gives.)
             let step = pre_move_cutoff(tol, covered).filter(|_| can_fast_cover);
             let mut outcome = ask(step.unwrap_or(covered.max(bound_floor)))?;
             let settled = |o: TrimBoundOutcome| match o {
                 TrimBoundOutcome::Proved(b0) => b0 <= covered,
-                TrimBoundOutcome::BudgetStopped => true,
-                TrimBoundOutcome::ExceedsOver | TrimBoundOutcome::Unproved => false,
+                TrimBoundOutcome::BudgetStopped | TrimBoundOutcome::ExceedsOver => true,
+                TrimBoundOutcome::Unproved => false,
             };
             if step.is_some() && !settled(outcome) {
                 outcome = ask(covered.max(bound_floor))?;
