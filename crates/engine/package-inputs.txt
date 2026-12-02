@@ -233,4 +233,6 @@ assets/render/starter/materials/manifest.json
 assets/render/starter/materials/source/recipes.json
 docs/plugin-examples/dusk/plugin.json
 docs/plugin-examples/panorama/plugin.json
+examples/acceptance/midsurface_isogrid_drafted.json
+examples/acceptance/midsurface_stiffened_panel.json
 examples/acceptance/sensor_enclosure.json

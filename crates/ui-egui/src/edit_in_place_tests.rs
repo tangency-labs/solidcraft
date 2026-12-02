@@ -1066,3 +1066,39 @@ fn context_visibility_filtering_and_non_pickability_stay_exact() {
     let plate_screen = proj.to_screen(Vec3::new(5.0, 10.0, 30.0)).expect("edited plate on screen");
     assert!(!crate::viewport::pick(&f.app, &proj, plate_screen).is_empty(), "edited part remains pickable");
 }
+
+/// The assembly's design name in the "no longer open" and "Updating links" statuses is shown as it
+/// is in German: a name that reads like an engine sentence is not translated.
+#[test]
+fn german_edit_in_place_statuses_keep_a_stitch_diagnostic_assembly_name() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+    let language = solidcraft_ui_text::Locale::for_language("de");
+    let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+    // Updating links in the assembly.
+    let mut f = assembly("german-refreshing");
+    f.app.preferences.language = "de".into();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.edit_in_place.active.as_mut().unwrap().assembly_name = sentence.to_string();
+    refresh(&mut f.app);
+    assert!(f.app.edit_in_place.refreshing());
+    let status = said(&f.app);
+    assert_eq!(status, tr!(language, "ui.edit_in_place_refreshing", name = sentence));
+    assert!(!status.contains(&stitch), "{status}");
+    settle(&mut f.app);
+    // The assembly closed.
+    let mut f = assembly("german-closed");
+    f.app.preferences.language = "de".into();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.edit_in_place.active.as_mut().unwrap().assembly_name = sentence.to_string();
+    crate::documents::close(&mut f.app, 0, false);
+    refresh(&mut f.app);
+    let status = said(&f.app);
+    assert_eq!(status, tr!(language, "ui.edit_in_place_assembly_closed", name = sentence));
+    assert!(!status.contains(&stitch), "{status}");
+}

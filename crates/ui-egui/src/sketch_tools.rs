@@ -1246,6 +1246,17 @@ pub fn refine_snap(
         return finish(state, lined, None);
     }
 
+    // 3. A single horizontal or vertical guide that shows takes the cursor onto it (#25163); the
+    // free coordinate follows the grid as above. Shift and Snap off leave the cursor where it is.
+    if !mid_only
+        && !sk.view.no_snap
+        && app.viewport.tracking.meeting(sk, plane, proj, a).is_none()
+        && let Some((from, horizontal)) = app.viewport.tracking.single_guide(sk, proj, lp, a, &|p: Vec2| proj.to_screen(plane.to_world(p)))
+    {
+        let at = if horizontal { Vec2::new(g(lp.x, from.y), from.y) } else { Vec2::new(from.x, g(lp.y, from.x)) };
+        return finish(SnapState::new(at), lined, None);
+    }
+
     SNAP.with(|s| *s.borrow_mut() = None);
     None
 }
@@ -1496,6 +1507,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         dim_history: Vec::new(),
         dims_stage: usize::MAX,
         dims_focus: false,
+        square: false,
         arc_turn: 0.0,
         lined: Vec::new(),
         chain: Default::default(),
@@ -3022,6 +3034,7 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
         Midpoint { p, l } => (vec![l], vec![p]),
         PointOnCurve { p, c } | PointAlong { p, c, .. } => (vec![c], vec![p]),
         Symmetric { p, q, l } => (vec![l], vec![p, q]),
+        SymmetricLines { a, b, l } => (vec![a, b, l], vec![]),
         Horizontal { l } | Vertical { l } => (vec![l], vec![]),
         Parallel { a, b }
         | Perpendicular { a, b }
@@ -3061,6 +3074,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
             sk.point(p).zip(sk.point(q)).map(|(a, b)| ((a + b) * 0.5, None)).into_iter().collect()
         }
         Horizontal { l } | Vertical { l } => mid(l).into_iter().collect(),
+        SymmetricLines { a, b, .. } => [mid(a), mid(b)].into_iter().flatten().collect(),
         Parallel { a, b }
         | Perpendicular { a, b }
         | Collinear { a, b }

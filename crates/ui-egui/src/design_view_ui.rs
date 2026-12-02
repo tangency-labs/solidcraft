@@ -446,13 +446,13 @@ fn open_new_window(app: &mut SolveApp, view: Option<&str>) {
     let name = crate::i18n::tr_name(&documents::tab_name(app, &app.session));
     let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), app.session.is_dirty()));
     let Some(path) = path else {
-        app.set_status(tr!("ui.new_window.save_first", name = &name), false);
+        app.set_localized_status(tr!("ui.new_window.save_first", name = &name), false);
         return;
     };
     match new_window::open_in_new_window(Path::new(&path), view) {
         Ok(()) => {
             documents::close(app, app.docs.active, true);
-            app.set_status(tr!("ui.new_window.opened", name = &name), false);
+            app.set_localized_status(tr!("ui.new_window.opened", name = &name), false);
         }
         Err(error) => {
             let reason = if error == "ui.new_window.unsupported" { solidcraft_ui_text::tr_by_id(&error).to_string() } else { error };
@@ -594,5 +594,26 @@ mod tests {
             assert!(!n.title.is_empty());
             assert!(!n.primary.is_empty() && !n.secondary.is_empty() && n.primary != n.secondary);
         }
+    }
+
+    /// Moving a design to a new window names the design as it is in German: a name that reads
+    /// like an engine sentence is not translated.
+    #[test]
+    fn german_new_window_status_keeps_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = sentence.to_string();
+        open_new_window(&mut h.app, None);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        let name = crate::i18n::tr_name(&documents::tab_name(&h.app, &h.app.session));
+        assert!(name.contains(sentence), "{name}");
+        assert_eq!(said, tr!(language, "ui.new_window.save_first", name = &name));
+        assert!(!said.contains(&stitch), "{said}");
     }
 }

@@ -720,9 +720,15 @@ but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend 
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 
-Other features that change a sheet body's material without the sheet knowing it (a fillet or
-chamfer on a corner, an extrude joined onto it, a Mirror or Combine joined into it) are not in
-the flat pattern yet. Such a feature warns, and while the body carries its change the flat
+A fillet or chamfer on a corner through the thickness (an edge from one face of the sheet to the
+other) is read back onto the sheet like a cut: an arc or a straight cut of the flat's outline,
+kept through Unfold / Refold and in the DXF. A fillet or chamfer on an edge of the sheet's outline
+across the thickness (where a face meets the edge of the sheet) can't be kept in sheet metal yet
+and is refused, and the sheet stays as it was: round the corner through the thickness instead.
+
+Other features that change a sheet body's material without the sheet knowing it (an extrude
+joined onto it, a Mirror or Combine joined into it) are not in the flat pattern yet. Such a
+feature warns, and while the body carries its change the flat
 pattern, the DXF and the bend table are refused with an error that names it, rather than writing
 a part that does not match the body. A later sheet metal feature rebuilds the body from its sheet
 features and says that the change is not kept. Moving the body, splitting its faces and cosmetic

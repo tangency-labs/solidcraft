@@ -3,10 +3,10 @@
 //!
 //! Pages runs it on the release build it publishes (dist/web), right after building it, so a wasm
 //! that grows shows up on the push to main that grew it. It measures every `*_bg.wasm` under the
-//! site: the app (`solidcraft-web-<hash>_bg.wasm`) and the compute worker
-//! (`workers/<id>/solidcraft-compute-worker_bg.wasm`), each named without its content hash. For
-//! each it prints the raw size, the gzip size (what a browser downloads) and the code section,
-//! and, when the wasm still has a name section, the code each crate adds.
+//! site: the app (`solidcraft-web-<hash>_bg.wasm`, which also runs the Forms compute worker),
+//! named without its content hash. For each it prints the raw size, the gzip size (what a browser
+//! downloads) and the code section, and, when the wasm still has a name section, the code each
+//! crate adds.
 //!
 //! Budgets live in xtask/web-size-budget.toml, one table per wasm. Going over fails with the
 //! lines to put there; a raise is a reviewed line in a diff, never silent. A wasm with no table, or
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn names_drop_the_content_hash_only() {
         assert_eq!(wasm_name("solidcraft-web-8939e1fc068a0728"), "solidcraft-web");
-        assert_eq!(wasm_name("solidcraft-compute-worker"), "solidcraft-compute-worker");
+        assert_eq!(wasm_name("solidcraft-web"), "solidcraft-web");
         assert_eq!(crate_of("_ZN9solidcore3ops6fillet17h0123E"), "solidcore");
         assert_eq!(crate_of("&mut dyn egui::Widget"), "egui");
         assert_eq!(crate_of("memcpy"), "(other)");
@@ -458,6 +458,6 @@ mod tests {
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("web-size-budget.toml")).unwrap();
         let budgets = parse_budgets(&text).unwrap();
         assert!(budgets.contains_key("solidcraft-web"));
-        assert!(budgets.contains_key("solidcraft-compute-worker"));
+        assert_eq!(budgets.len(), 1, "one wasm: the app, which also runs the Forms compute worker");
     }
 }

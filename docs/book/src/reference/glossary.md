@@ -508,6 +508,18 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
 
+### interleaved grooves
+
+The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
+of the thread then advancing that many pitches.
+
+- **In SolidCraft:** the Thread dialog's Interleaved Grooves row; `solid.thread`'s `starts`
+  parameter and the thread's `starts` design-file key.
+- **Don't use:** starts (as a label: it reads as where the thread starts).
+- **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
+- **For translators:** a count of grooves wound together; not the turns of one groove along the
+  thread, and not the end the thread starts from.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.
@@ -1087,6 +1099,21 @@ The ordered list of a design's features, which SolidCraft computes from first to
 - **Don't use:** feature history, history (for the timeline).
 - **Elsewhere:** timeline, history, feature tree.
 - **For translators:** not the undo history.
+
+### tip (of a loft)
+
+How a loft closes at a sketch point that ends it: in a point, its walls straight from the
+profile, or in a dome that reaches the sketch point tangent to the plane through it parallel to
+the profile's sketch plane.
+
+- **In SolidCraft:** the `tip` key of a point section of `solid.loft` (`{sketch, point, tip}`)
+  and of the design file: `pointed` (the default, and a loft saved without the key) or
+  `tangent`; the Loft dialog's Tip row, shown when a sketch point is among the profiles.
+- **Don't use:** end condition (that is how a loft leaves a profile or a face), cap, apex (for
+  the choice; the apex is the sketch point itself).
+- **Elsewhere:** point end condition, sharp or tangent point, domed end.
+- **For translators:** the end of the solid, not a hint or a piece of advice; "Tangent" is the
+  geometric relation, as in a tangent constraint.
 
 ### turn (of two rounds)
 

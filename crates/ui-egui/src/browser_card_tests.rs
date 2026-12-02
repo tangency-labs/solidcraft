@@ -24,7 +24,7 @@ fn clicked_browser_folders_toggle_visibility_with_v() {
             ("Bodies", "c0/bodies".into()),
             ("Sketches", "c0/sketches".into()),
             ("Construction", "c0/construction".into()),
-            ("Group (1)", format!("c0/g{group}")),
+            ("Group", format!("c0/g{group}")),
         ] {
             h.app.run("select.set", json!({"items":[Sel::Body {name:"One".into()}]})).unwrap();
             let before = h.app.session.visibility.clone();
@@ -72,10 +72,10 @@ fn a_new_group_in_a_folder_with_nothing_in_it_yet_shows() {
     group_action(&mut h.app, "ui.newGroup", &json!({"component": 0}));
     h.settle();
     let group = h.app.session.doc.browser_groups.first().map(|g| (g.id, g.name.clone())).expect("New Group makes a group");
-    assert!(handle_at(&format!("row:{} (0)", group.1)).is_some(), "the new group shows in the Browser");
+    assert!(handle_at(&format!("row:{}", group.1)).is_some(), "the new group shows in the Browser");
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
     h.settle();
-    h.step(&json!({"drag":[{"handle":"row:One"},{"handle":format!("row:{} (0)", group.1)}]})).unwrap();
+    h.step(&json!({"drag":[{"handle":"row:One"},{"handle":format!("row:{}", group.1)}]})).unwrap();
     h.settle();
     let items = h.app.session.doc.browser_group(group.0).map(|g| g.items.len()).unwrap_or(0);
     assert_eq!(items, 1, "the body went into the group");
@@ -105,7 +105,7 @@ fn f2_on_a_clicked_browser_group_renames_the_group() {
         h.settle();
         let world_body = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
         h.app.run("select.set", json!({"items":[Sel::Body { name: world_body.clone() }]})).unwrap();
-        h.step(&json!({"click":{"handle":"row:Group (1)"}})).unwrap();
+        h.step(&json!({"click":{"handle":"row:Group"}})).unwrap();
         h.step(&json!({"key":"F2"})).unwrap();
         h.frames(2);
         let what = h.app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone()));
@@ -162,9 +162,9 @@ fn a_refused_inline_group_rename_keeps_the_editor() {
     let group = h.app.run("browser.group", json!({"folder":"bodies","items":["A"],"name":"Held"})).unwrap()["group"].as_u64().unwrap();
     h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
     h.settle();
-    h.step(&json!({"click":{"handle":"row:Held (1)"}})).unwrap();
+    h.step(&json!({"click":{"handle":"row:Held"}})).unwrap();
     h.frames(30);
-    h.step(&json!({"click":{"handle":"row:Held (1)"}})).unwrap();
+    h.step(&json!({"click":{"handle":"row:Held"}})).unwrap();
     h.frames(30);
     assert!(h.app.menu.rename.as_ref().is_some_and(|r| r.inline), "the group's row is being renamed");
     h.step(&json!({"text":"x".repeat(200)})).unwrap();
@@ -177,6 +177,42 @@ fn a_refused_inline_group_rename_keeps_the_editor() {
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.doc.browser_group(group).map(|g| g.name.as_str()), Some("Kept"));
+}
+
+/// #25301: a group made with Group Selected shows the exact name typed in the Browser row rather
+/// than baking " (2)" into its label, while its item count stays in the muted trailing count slot.
+#[test]
+fn group_selected_and_renamed_shows_exact_name_without_count_suffix_in_label() {
+    let mut h = Harness::new();
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    group_action(&mut h.app, "ui.groupSelected", &json!({"component": 0, "folder": "bodies", "items": ["Left", "Right"]}));
+    h.settle();
+    let group = h.app.session.doc.browser_groups.first().expect("Group Selected creates a group");
+    let id = group.id;
+    assert_eq!(group.name, "Group1");
+    assert!(handle_at("row:Group1").is_some(), "initial group row uses its plain name");
+    assert!(handle_at("row:Group1 (2)").is_none(), "item count is not baked into the group label");
+
+    h.step(&json!({"click":{"handle":"row:Group1"}})).unwrap();
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text":"Brackets"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+
+    assert_eq!(h.app.session.doc.browser_group(id).map(|g| g.name.as_str()), Some("Brackets"));
+    assert!(handle_at("row:Brackets").is_some(), "renamed group row shows the exact typed name");
+    assert!(handle_at("row:Brackets (2)").is_none(), "renamed two-item group must not look like a duplicate (2)");
+    assert!(rect_of("row_label:Brackets").is_some(), "the painted row label is Brackets");
+    let rows = super::arrange(&h.app.session.doc, 0, "bodies", "c0", super::entries(&h.app, 0, "bodies"));
+    let grouped = rows.iter().find_map(|row| match row {
+        super::cache::Row::Group(g) if g.id == id => Some((g.label.as_str(), g.count)),
+        _ => None,
+    });
+    assert_eq!(grouped, Some(("Brackets", 2)), "cached group keeps exact label and separate item count");
 }
 
 /// Renaming a component to a name another component has takes the next free number; a name
@@ -565,7 +601,7 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
         h.step(&json!({"click":{"handle":"row:Two"},"button":"right"})).unwrap();
         assert!(matches!(&h.app.menu.target, crate::context_menu::Target::Body { name } if name == "Two"));
         h.step(&json!({"key":"Escape"})).unwrap();
-        h.step(&json!({"drag":[{"handle":"row:Two"},{"handle":"row:Group (1)"}]})).unwrap();
+        h.step(&json!({"drag":[{"handle":"row:Two"},{"handle":"row:Group"}]})).unwrap();
         h.settle();
         let group = h.app.session.doc.browser_groups.iter().find(|g| g.id == group).unwrap();
         assert!(group.has_item("Two"), "body drop into the folder failed in {mode:?}");
@@ -890,11 +926,11 @@ fn a_group_dragged_onto_another_group_nests_in_it_or_goes_before_it() {
         h.settle();
     };
     let parent = |h: &Harness, id: u64| h.app.session.doc.browser_group(id).unwrap().parent;
-    drag(&mut h, "row:Alpha (1)", "row:Beta (1)", 0.0);
+    drag(&mut h, &format!("row:group:{alpha}"), &format!("row:group:{beta}"), 0.0);
     assert_eq!(parent(&h, alpha), Some(beta));
-    drag(&mut h, "row:Beta (2)", "row:Alpha (1)", 0.0);
+    drag(&mut h, &format!("row:group:{beta}"), &format!("row:group:{alpha}"), 0.0);
     assert_eq!(parent(&h, beta), None, "a group does not go into its own group");
-    drag(&mut h, "row:Gamma (1)", "row:Beta (2)", -10.0);
+    drag(&mut h, &format!("row:group:{gamma}"), &format!("row:group:{beta}"), -10.0);
     assert_eq!(h.app.session.doc.ordered_entries(0, "bodies", None), [BrowserEntry::Group(gamma), BrowserEntry::Group(beta)]);
 }
 
@@ -908,6 +944,47 @@ fn three_bodies(h: &mut Harness) {
 
 fn body_hidden(h: &Harness, name: &str) -> bool {
     h.app.session.visibility.hidden_bodies.iter().any(|b| b == name)
+}
+
+/// Ctrl-clicking a body eye isolates it, while plain clicks retain their normal toggle.
+/// Each gesture is undoable as one visibility change (#17864).
+#[test]
+fn ctrl_click_body_eye_isolates_while_plain_click_toggles() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Two"},"ctrl":true})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "Two"));
+    assert!(body_hidden(&h, "One") && body_hidden(&h, "Three"), "only Two remains visible");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "isolation is one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "One") && !body_hidden(&h, "Two") && !body_hidden(&h, "Three"));
+    h.step(&json!({"click":{"handle":"eye:Two"}})).unwrap();
+    h.settle();
+    assert!(body_hidden(&h, "Two") && !body_hidden(&h, "One") && !body_hidden(&h, "Three"), "plain click toggles only Two");
+}
+
+/// Ctrl-clicking a placement eye isolates that occurrence without hiding its own bodies.
+#[test]
+fn ctrl_click_placement_eye_isolates_the_selected_copy() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let a = h.app.run("component.create", json!({"name":"First"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"First body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let b = h.app.run("component.create", json!({"name":"Second"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Second body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":format!("eye:occurrence:{a}")},"ctrl":true})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[a]));
+    assert!(h.app.session.occurrence_hidden(&[b]), "other placement is hidden");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[a]) && !h.app.session.occurrence_hidden(&[b]));
 }
 
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's
@@ -1440,7 +1517,7 @@ fn semantic_drop_runs_once_in_either_owner_submission_order() {
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
             let from = semantic_at(owner, "One");
-            let to = semantic_at(owner, "Destination (0)");
+            let to = semantic_at(owner, "Destination");
             let undo = h.app.session.undo.len();
             semantic_frame(&mut h, &owners, vec![egui::Event::PointerMoved(from)], egui::Modifiers::NONE);
             semantic_frame(
@@ -1632,7 +1709,7 @@ fn switching_documents_cancels_body_payloads_before_matching_incoming_groups_can
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
             let from = semantic_at(owner, "One");
-            let to = semantic_at(owner, "Destination (0)");
+            let to = semantic_at(owner, "Destination");
             semantic_drag_start(&mut h, &owners, from);
             let outgoing = h.app.session.uid;
             let payload = egui::DragAndDrop::payload::<Dragged>(&h.ctx).unwrap();
@@ -1829,8 +1906,8 @@ fn hidden_body_or_group_drag_source_cannot_drop_through_a_surviving_history_targ
             for _ in 0..3 {
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
-            let from = semantic_at(ContentOwner::BROWSER, if group_source { "Source (1)" } else { "One" });
-            let to = semantic_at(ContentOwner::HISTORY, "Destination (0)");
+            let from = semantic_at(ContentOwner::BROWSER, if group_source { "Source" } else { "One" });
+            let to = semantic_at(ContentOwner::HISTORY, "Destination");
             let document = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
             semantic_drag_start(&mut h, &owners, from);
@@ -1912,7 +1989,7 @@ fn session_switch_after_target_rows_render_discards_their_already_queued_drop() 
         semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
     }
     let from = semantic_at(ContentOwner::BROWSER, "One");
-    let to = semantic_at(ContentOwner::HISTORY, "Destination (0)");
+    let to = semantic_at(ContentOwner::HISTORY, "Destination");
     semantic_drag_start(&mut h, &owners, from);
     semantic_frame_transitions(
         &mut h,
@@ -1942,7 +2019,7 @@ fn semantic_entrypoints_reject_replaced_sessions_even_without_a_documents_hook()
     }
     let from = semantic_at(ContentOwner::BROWSER, "One");
     semantic_click(&mut h, &owners, from, egui::Modifiers::NONE);
-    let to = semantic_at(ContentOwner::BROWSER, "Destination (0)");
+    let to = semantic_at(ContentOwner::BROWSER, "Destination");
     semantic_drag_start(&mut h, &owners, from);
     assert!(egui::DragAndDrop::has_payload_of_type::<Dragged>(&h.ctx));
     h.app.session.replace_design(incoming);
