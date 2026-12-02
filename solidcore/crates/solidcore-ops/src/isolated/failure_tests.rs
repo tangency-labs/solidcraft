@@ -1,9 +1,9 @@
 use super::*;
-use crate::Brep;
+use crate::isolated::Brep;
 
 /// A 2 thick wall, 30 x 2 x 10, both its top edges rounded at `radius`: past 1 the two rounds'
 /// bands overlap on the 2 wide top, so the round is refused.
-fn round_wall_top(radius: f64) -> crate::Result<Brep> {
+fn round_wall_top(radius: f64) -> crate::isolated::Result<Brep> {
     let b = Brep::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
     b.fillet(&[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3, radius)
 }

@@ -11,14 +11,14 @@
 
 use std::cell::RefCell;
 
-pub use solidcore_ops::FailureCode;
+pub use crate::FailureCode;
 
 thread_local! {
     static LAST: RefCell<Option<(FailureCode, String)>> = const { RefCell::new(None) };
 }
 
 /// Notes that the call failed with `code`, as this crate's error `e`.
-pub(crate) fn failed(code: FailureCode, e: &crate::Error) {
+pub(crate) fn failed(code: FailureCode, e: &crate::isolated::Error) {
     let message = e.to_string();
     // (a thread being torn down notes nothing)
     let _ = LAST.try_with(|l| l.replace(Some((code, message))));

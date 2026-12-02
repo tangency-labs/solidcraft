@@ -3,36 +3,36 @@
 //! `capi/src/smlib_pick.h`'s `pick_edges`).
 //!
 //! As there, each works on a copy of its body (`SmApiBrepCopy`), and both are solidcore-ops'. A
-//! stitch ([`solidcore_ops::stitch::stitch`]) is `SmBrep::StitchFaces` at the caller's tolerance,
+//! stitch ([`crate::stitch::stitch`]) is `SmBrep::StitchFaces` at the caller's tolerance,
 //! once, edges still lamina glued onto the edges they lie on as the fork's e5d9bba, then
-//! `SmBrep::OrientTrimmedSurfaces`. A merge ([`solidcore_ops::stitch::merge_faces_with`]) is
+//! `SmBrep::OrientTrimmedSurfaces`. A merge ([`crate::stitch::merge_faces_with`]) is
 //! `SmBrep::RemoveTopologicalEdgesAndVertices` keeping the edges picked by point or named by
 //! index.
 
-use solidcore_ops::Contract;
-use solidcore_ops::pick::Miss;
-use solidcore_ops::stitch::{KeptEdges, MergeOptions};
+use crate::Contract;
+use crate::pick::Miss;
+use crate::stitch::{KeptEdges, MergeOptions};
 
 use super::Body;
 use super::blend::{points_ok, tolerance_ok};
 use super::call::ops_as;
-use crate::{Error, Result};
+use crate::isolated::{Error, Result};
 
 /// `smlib_stitch`: the faces of a copy of `body` sewn along the vertices and edges that coincide
 /// within `tolerance` (finite, positive, at most 1e3), then oriented; with whether the result is a
 /// closed solid (no lamina edge left and `IsManifoldSolid`).
 pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch)
+    stitch_by(body, tolerance, crate::stitch::stitch)
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
-/// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
+/// ([`crate::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_uncovered)
+    stitch_by(body, tolerance, crate::stitch::stitch_uncovered)
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> crate::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }
@@ -42,7 +42,7 @@ fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::R
     ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || sew(body.copy()?, tolerance))
 }
 
-/// The capi's merge contract, as solidcore-ops runs it ([`solidcore_ops::stitch::merge_faces_with`]):
+/// The capi's merge contract, as solidcore-ops runs it ([`crate::stitch::merge_faces_with`]):
 /// a solid in gives a closed manifold solid by the topology test, the result's tolerances first
 /// grown to cover marginal gaps (SolidCraft issue #10: fuzzer seeds 178 and others).
 const CAPI_MERGE: MergeOptions = MergeOptions { contract: Contract::Closed, grow_tolerances: true };
@@ -57,7 +57,7 @@ fn merge_faces_with(body: &Body, keep: KeptEdges<'_>) -> Result<Body> {
     if body.kernel_left_unfinished() {
         return Err(Error::Internal(format!("{CALL}: the body was left unfinished by an earlier panic")));
     }
-    let merged = ops_as(CALL, &[("brep", body)], super::blend::refused, || solidcore_ops::stitch::merge_faces_with(body.copy()?, keep, CAPI_MERGE))?;
+    let merged = ops_as(CALL, &[("brep", body)], super::blend::refused, || crate::stitch::merge_faces_with(body.copy()?, keep, CAPI_MERGE))?;
     merged.map_err(|m| {
         let e = match m {
             Miss::None(point) => Error::NoMatch { point },

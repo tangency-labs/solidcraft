@@ -1,5 +1,5 @@
 //! Face and edge history: a port of the fork's `capi/src/smlib_history.cpp` (`smlib_history_tag`,
-//! `smlib_history_read`) onto solidcore-ops' provenance ([`solidcore_ops::provenance`]): data on
+//! `smlib_history_read`) onto solidcore-ops' provenance ([`crate::provenance`]): data on
 //! the B-rep's faces and edges that the kernel's operations carry through their edits as SMLib's
 //! `SmAObject::Notify` does: Split when a face or edge is cut in two, Merge when two become one,
 //! Copy when an object is copied (a boolean copies the second operand into the first), Coincident
@@ -14,15 +14,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_ops::Order;
-use solidcore_ops::measure::Adjacency;
-use solidcore_ops::provenance::{Carrier, FIRST_ID, Provenance};
+use crate::Order;
+use crate::measure::Adjacency;
+use crate::provenance::{Carrier, FIRST_ID, Provenance};
 use solidcore_record::brep::history::Change;
 
 use super::Body;
 use super::call::{ops, ops_on};
-use crate::history::{Raw, RawEdge, RawFace};
-use crate::{Error, Result};
+use crate::isolated::history::{Raw, RawEdge, RawFace};
+use crate::isolated::{Error, Result};
 
 /// `TAG_ID`: above SMLib's own ids (all below `SM_AI_USER_1`).
 const TAG_ID: u64 = FIRST_ID + 7;
@@ -87,7 +87,7 @@ const SAMPLES: [f64; 5] = [0.0, 1.0, 0.25, 0.5, 0.75];
 
 /// Whether `p` and `q` are within `tol` (the kernel's distance; a distance it refuses is not).
 fn near(p: [f64; 3], q: [f64; 3], tol: f64) -> bool {
-    solidcore_ops::point_distance(p, q).is_ok_and(|d| d.value <= tol)
+    crate::point_distance(p, q).is_ok_and(|d| d.value <= tol)
 }
 
 /// `moved`: have `pieces`, the result edges (indices of `order`) standing for one edge, moved from

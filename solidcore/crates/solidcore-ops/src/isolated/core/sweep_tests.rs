@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use super::sweep::{extrude, face_section, loft, loft_to_point, planar_faces, project_curves, revolve, screw_sweep, sweep_placed, sweep_stations};
 use super::{Body, area, bounds, counts, make_box, make_cylinder, to_arrays, volume};
-use crate::Error;
-use crate::export::native;
-use crate::sweeps::{Affine, CornerRefusal, Curve, DraftCorner, Ends, SweepFrame};
+use crate::isolated::Error;
+use crate::isolated::export::native;
+use crate::isolated::sweeps::{Affine, CornerRefusal, Curve, DraftCorner, Ends, SweepFrame};
 
 /// A case longer than this is a hang.
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -311,7 +311,7 @@ fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
     out
 }
 
-fn on_core(op: &Op) -> crate::Result<Body> {
+fn on_core(op: &Op) -> crate::isolated::Result<Body> {
     match op {
         Op::PlanarFaces(l) => planar_faces(l),
         Op::Extrude(p, d, dist, draft, corner, cap) => extrude(p, *d, *dist, *draft, *corner, *cap),
@@ -368,7 +368,7 @@ fn solidcore_case(name: &'static str) -> Got {
             let size = if sheet { area(&body, 1e-8) } else { volume(&body, 1e-8) }.unwrap_or_else(|e| panic!("{name}: size: {e}"));
             let n = counts(&body).unwrap();
             let (rec, _) = native(&to_arrays(&body).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-            solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+            crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
             bounds(&body).unwrap();
             Measured { size, counts: n, kinds: kinds(&rec) }
         });
@@ -634,7 +634,7 @@ fn hostile_arguments_are_refused() {
     assert_eq!(sweep_stations(&sq, &[translate([0.0; 3]), flat], Ends::Capped).err(), Some(Error::Argument), "a singular map");
     assert_eq!(sweep_stations(&sq, &[translate([0.0; 3])], Ends::Capped).err(), Some(Error::Argument), "one station");
     assert_eq!(screw_sweep(&sq, [0.0; 3], Z, 0.0, 1.0, None, 1e-3, false).err(), Some(Error::Argument), "no pitch");
-    let past = solidcore_ops::sweep::SCREW_MAX_TURNS + 1.0;
+    let past = crate::sweep::SCREW_MAX_TURNS + 1.0;
     assert_eq!(screw_sweep(&sq, [0.0; 3], Z, 1.0, past, None, 1e-3, false).err(), Some(Error::Argument), "too many turns");
     assert_eq!(
         screw_sweep(&sq, [0.0; 3], Z, 1.0, 1.0, Some(&[(0.5, 0.0), (0.2, 0.0)]), 1e-3, false).err(),
@@ -655,7 +655,7 @@ fn hostile_arguments_are_refused() {
 #[test]
 fn routed_curve_sweeps_are_solidcore_ops() {
     use super::sweep::ops_curves;
-    use solidcore_ops::sweep as ops;
+    use crate::sweep as ops;
     // a w x h rectangle square to the paths' start (0, -20, 0), either way round
     let rect = |w: f64, h: f64, backwards: bool| {
         let (y, z) = (w / 2.0, h / 2.0);
@@ -699,7 +699,7 @@ fn routed_curve_sweeps_are_solidcore_ops() {
             for (frame, of) in [(SweepFrame::Follow, ops::SweepFrame::Follow), (SweepFrame::Translate, ops::SweepFrame::Translate)] {
                 for cap in [true, false] {
                     let ours = sweep_placed(profile, path, frame, cap);
-                    let direct = ops::curve_sweep(&ops_curves(profile), &ops_curves(path), of, cap, solidcore_ops::Contract::Closed);
+                    let direct = ops::curve_sweep(&ops_curves(profile), &ops_curves(path), of, cap, crate::Contract::Closed);
                     match (ours, direct) {
                         (Ok((b, m)), Ok((ob, om))) => {
                             assert_eq!(b.to_smb(false).unwrap(), ob.to_smb(false).unwrap(), "{frame:?} {cap} {profile:?} {path:?}");

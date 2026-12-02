@@ -11,8 +11,8 @@ use std::time::Duration;
 use super::blend::{Corners, blend, blend_dropping, blend_holes, chamfer_sides, fillet_variable};
 use super::boolean::boolean;
 use super::{Body, counts, make_box, make_cylinder, to_arrays, volume};
-use crate::export::native;
-use crate::{Blend, BooleanOp, ChamferSecond, Error, Turn};
+use crate::isolated::export::native;
+use crate::isolated::{Blend, BooleanOp, ChamferSecond, Error, Turn};
 
 /// A case longer than this is a hang.
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -224,7 +224,7 @@ fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
     out
 }
 
-fn on_core(name: &str, c: &Case) -> crate::Result<Body> {
+fn on_core(name: &str, c: &Case) -> crate::isolated::Result<Body> {
     let tol = tolerance(name);
     match &c.op {
         Op::Blend(s, kind, points, size) => blend(&s.core(), *kind, points, &[*size], tol, &[], &[], Corners::Filled),
@@ -284,7 +284,7 @@ fn solidcore_case(name: &'static str) -> Got {
             let v = volume(&body, 1e-8).unwrap_or_else(|e| panic!("{name}: volume: {e}"));
             let n = counts(&body).unwrap();
             let (rec, _) = native(&to_arrays(&body).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-            solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+            crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
             Measured { volume: v, counts: n, kinds: kinds(&rec) }
         });
         judge(name, "solidcore", &c.expect, got)
@@ -347,18 +347,18 @@ fn a_blend_too_large_is_refused_with_the_largest_size_that_fits() {
     for r in [3.001, 3.5] {
         let e = timed("fit_199", move || blend(&bar.core(), Blend::Round, &uprights, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
         let Error::TooLarge { size, kind, at: Some(at), .. } = e else { panic!("{r}: {e:?}") };
-        assert!((size - 3.0).abs() < 1e-9 && kind == crate::FitKind::Radius, "{r}: {size} {kind:?}");
+        assert!((size - 3.0).abs() < 1e-9 && kind == crate::isolated::FitKind::Radius, "{r}: {size} {kind:?}");
         assert!(uprights.iter().any(|p| (0..3).all(|i| (p[i] - at[i]).abs() < 1e-9)), "{r}: {at:?}");
     }
     let rib = Shape::Box([0.0; 3], [40.0, 4.0, 20.0]);
     let top = [[20.0, 0.0, 20.0], [20.0, 4.0, 20.0]];
     let e = timed("fit_1080", move || blend(&rib.core(), Blend::Chamfer, &top, &[3.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
     let Error::TooLarge { size, kind, at: Some(_), .. } = e else { panic!("{e:?}") };
-    assert!((size - 2.0).abs() < 1e-12 && kind == crate::FitKind::Distance, "{size} {kind:?}");
+    assert!((size - 2.0).abs() < 1e-12 && kind == crate::isolated::FitKind::Distance, "{size} {kind:?}");
 }
 
 /// A blend too large reaches SolidCraft's error with ops' reason as ops gives it
-/// ([`solidcore_ops::blend::session_refusal`]), one case per reason a SolidCraft blend of
+/// ([`crate::blend::session_refusal`]), one case per reason a SolidCraft blend of
 /// boxes and cylinders gives, each the kernel's or ops' own case of that reason
 /// (solidcore's `wr696_fit_sizes.rs`): the L's inner edge past its
 /// wall's top, a square top chamfered across, a bossed can's rim past the boss, both
@@ -369,7 +369,7 @@ fn a_blend_too_large_is_refused_with_the_largest_size_that_fits() {
 /// pins that they still do.
 #[test]
 fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
-    use crate::{FitKind as K, RoomReason as R};
+    use crate::isolated::{FitKind as K, RoomReason as R};
     let union = |a: Shape, b: Shape| boolean(&a.core(), &b.core(), BooleanOp::Union).unwrap().unwrap();
     let rim = |r: f64, z: f64| [r * 100f64.to_radians().cos(), r * 100f64.to_radians().sin(), z];
     #[allow(clippy::type_complexity)]
@@ -452,13 +452,13 @@ fn a_distance_angle_chamfer_with_equal_setbacks_too_large_names_its_distance() {
     const TOP: [[f64; 3]; 2] = [[20.0, 0.0, 20.0], [20.0, 4.0, 20.0]];
     let sides = |d: f64| chamfer_sides(&RIB.core(), &TOP, TOL, d, ChamferSecond::Angle(PI / 4.0), [0.0, 0.0, 1.0]);
     let e = timed("angle_fit", move || sides(3.0).map(|_| ()).unwrap_err());
-    let Error::TooLarge { size, kind: crate::FitKind::Distance, at: Some(_), why: Some(crate::RoomReason::BandsOverlap), .. } = e else {
+    let Error::TooLarge { size, kind: crate::isolated::FitKind::Distance, at: Some(_), why: Some(crate::isolated::RoomReason::BandsOverlap), .. } = e else {
         panic!("{e:?}")
     };
     assert!((size - 2.0).abs() < 1e-9, "{size}");
     timed("angle_fit_builds", move || sides(size).unwrap());
     let above = timed("angle_fit_above", move || sides(2.01).map(|_| ()).unwrap_err());
-    assert!(matches!(above, Error::TooLarge { kind: crate::FitKind::Distance, .. }), "{above:?}");
+    assert!(matches!(above, Error::TooLarge { kind: crate::isolated::FitKind::Distance, .. }), "{above:?}");
 }
 
 /// A setback shorter than where the rails of its corner's rounds cross: the 60 x 40 x 20 box's
@@ -491,7 +491,7 @@ fn a_setback_short_of_where_the_rails_cross_names_the_least() {
 #[test]
 fn a_knife_edge_chamfer_too_large_names_its_distance() {
     use super::sweep::extrude;
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     const R: f64 = 21.0;
     const TIP: f64 = 62.0 + 1.0 / 6.0;
     const H: f64 = 10.0;
@@ -506,7 +506,7 @@ fn a_knife_edge_chamfer_too_large_names_its_distance() {
     let again = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
     let tip = [TIP, 0.0, H / 2.0];
     let e = timed("knife_fit", move || blend(&again, Blend::Chamfer, &[tip], &[200.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-    let Error::TooLarge { size: d, kind: crate::FitKind::Distance, at: Some(at), .. } = e else { panic!("{e:?}") };
+    let Error::TooLarge { size: d, kind: crate::isolated::FitKind::Distance, at: Some(at), .. } = e else { panic!("{e:?}") };
     let closed = TIP * TIP / R - 0.01;
     assert!((d - closed).abs() < 1e-9, "{d}");
     assert!((0..3).all(|i| (at[i] - tip[i]).abs() < 1e-9), "{at:?}");
@@ -542,7 +542,7 @@ fn a_knife_edge_chamfer_too_large_names_its_distance() {
 #[test]
 fn a_knife_edge_chamfer_wider_than_the_part_keeps_nothing() {
     use super::sweep::extrude;
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     const R: f64 = 21.0;
     const TIP: f64 = 62.0 + 1.0 / 6.0;
     const H: f64 = 10.0;
@@ -557,9 +557,9 @@ fn a_knife_edge_chamfer_wider_than_the_part_keeps_nothing() {
     let tip = [TIP, 0.0, H / 2.0];
     let e =
         timed("knife_keeps_nothing", move || blend(&part, Blend::Chamfer, &[tip], &[200.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-    let Error::TooLarge { size: d, kind: crate::FitKind::Distance, at: Some(_), why, .. } = e else { panic!("{e:?}") };
-    assert_eq!(why, Some(crate::RoomReason::OverflowKeepsNothing));
-    assert_ne!(why, Some(crate::RoomReason::CornersTakeWholeEdge));
+    let Error::TooLarge { size: d, kind: crate::isolated::FitKind::Distance, at: Some(_), why, .. } = e else { panic!("{e:?}") };
+    assert_eq!(why, Some(crate::isolated::RoomReason::OverflowKeepsNothing));
+    assert_ne!(why, Some(crate::isolated::RoomReason::CornersTakeWholeEdge));
     let closed = TIP * TIP / R - 0.01;
     assert!((d - closed).abs() < 1e-9, "{d} vs {closed}");
 }
@@ -574,7 +574,7 @@ fn a_cliff_overflow_the_fork_refuses_has_no_room() {
     let r = timed("cliff_refused", move || {
         blend(&Shape::Box([0.0; 3], [20.0; 3]).core(), Blend::Round, &corner, &[20.0; 3], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err()
     });
-    let Error::TooLarge { size, kind: crate::FitKind::Radius, at: Some(_), .. } = r else { panic!("{r:?}") };
+    let Error::TooLarge { size, kind: crate::isolated::FitKind::Radius, at: Some(_), .. } = r else { panic!("{r:?}") };
     assert!((size - 19.99).abs() < 1e-9, "{size}");
     timed("cliff_fit", move || {
         blend(&Shape::Box([0.0; 3], [20.0; 3]).core(), Blend::Round, &corner, &[size; 3], TOL, &[], &[], Corners::Filled).unwrap()
@@ -606,7 +606,7 @@ fn chamfers_that_overlap_are_too_large_not_a_non_solid() {
 /// The refusal of blends whose contact lines on a face they share cross: unsized, or sized with
 /// the bands' reason.
 fn overlap_refusal(e: &Error) -> bool {
-    matches!(e, Error::NoRoom | Error::TooLarge { why: Some(crate::RoomReason::BandsOverlap), .. })
+    matches!(e, Error::NoRoom | Error::TooLarge { why: Some(crate::isolated::RoomReason::BandsOverlap), .. })
 }
 
 /// The capi's `overflow_goes_first` (fork 241f7ba): R21 on a 20 cube's edge takes all of both faces
@@ -862,7 +862,7 @@ fn a_blend_on_a_cap_that_seals_a_hole_keeps_the_void() {
             let want = whole - 2.0 * PI * (big - inset) * area;
             assert!(rel(v, want) < 1e-9, "{kind:?} at z {z}: volume {v}, want {want}");
             let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{kind:?} at z {z}: record: {e:?}"));
-            solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{kind:?} at z {z}: record: {e}"));
+            crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{kind:?} at z {z}: record: {e}"));
             assert_eq!(rec.shells.len(), 2, "{kind:?} at z {z}");
             assert_eq!(rec.regions.iter().filter(|r| r.void).count(), 1, "{kind:?} at z {z}");
             assert_eq!(counts(&b).unwrap(), [7, 8, 5], "{kind:?} at z {z}");
@@ -891,9 +891,9 @@ fn a_setback_corner_left_open_returns_its_hole() {
     assert_eq!(hole.edges.len(), 9);
     let flat = to_arrays(&open).unwrap();
     let (rec, _) = native(&flat).unwrap();
-    solidcore_ops::record_check::validate(&rec).unwrap();
-    let ends = &flat.ints[&crate::flat::EDGE_VERTICES];
-    let end = |h: &crate::HoleEdge, last: bool| ends[2 * h.edge + usize::from(h.forward == last)];
+    crate::record_check::validate(&rec).unwrap();
+    let ends = &flat.ints[&crate::isolated::flat::EDGE_VERTICES];
+    let end = |h: &crate::isolated::HoleEdge, last: bool| ends[2 * h.edge + usize::from(h.forward == last)];
     for (k, h) in hole.edges.iter().enumerate() {
         let next = &hole.edges[(k + 1) % 9];
         assert_eq!(end(h, true), end(next, false), "edge {k} ends where the next starts");
@@ -925,7 +925,7 @@ fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
     for (at, alpha) in [(a, 0.75 * PI), (b, 0.5 * PI)] {
         let round = blend(&chamfered, Blend::Curvature, &[at], &[r], TOL, &[], &[], Corners::Filled).unwrap();
         let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
-        solidcore_ops::record_check::validate(&rec).unwrap();
+        crate::record_check::validate(&rec).unwrap();
         let removed = v0 - volume(&round, 1e-8).unwrap();
         assert!(rel(removed, 40.0 * cut(alpha)) < 1e-6, "{removed} vs {}", 40.0 * cut(alpha));
     }
@@ -933,11 +933,11 @@ fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
     for both in [[a, b], [b, a]] {
         let round = blend(&chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).unwrap();
         let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
-        solidcore_ops::record_check::validate(&rec).unwrap();
+        crate::record_check::validate(&rec).unwrap();
         let removed = v0 - volume(&round, 1e-8).unwrap();
         assert!(rel(removed, want) < 1e-6, "{both:?}: {removed} vs {want}");
         let (_, order) = round.to_record().unwrap();
-        let tol = solidcore_ops::continuity::ContinuityTolerances {
+        let tol = crate::continuity::ContinuityTolerances {
             gap_mm: 1e-3,
             angle_rad: PI / 180.0,
             curvature_per_mm: 1e-2,
@@ -970,7 +970,7 @@ fn a_variable_round_is_the_union_of_its_balls() {
     let removed = |radii: &[f64], start: [f64; 3]| {
         let r = fillet_variable(&b, TOP_FRONT, TOL, start, 1, &[0.0, 0.0, 1.0, 1.0], radii).unwrap();
         let (rec, _) = native(&to_arrays(&r).unwrap()).unwrap();
-        solidcore_ops::record_check::validate(&rec).unwrap();
+        crate::record_check::validate(&rec).unwrap();
         ABC - volume(&r, 1e-8).unwrap()
     };
     let constant = removed(&[2.0, 2.0], [0.0, 0.0, 10.0]);
@@ -1061,7 +1061,7 @@ fn the_first_distance_goes_on_the_face_along_first() {
 fn knife_edge_chamfers() {
     use super::sweep::extrude;
     use super::transform::transform;
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
 
     const R: f64 = 21.0;
     const TIP: f64 = 62.0 + 1.0 / 6.0;
@@ -1154,7 +1154,7 @@ fn rounds_on_the_871_part() {
 #[test]
 fn tabbed_plate_rounds_mitred_on_the_arcs_continuation() {
     use super::sweep::extrude;
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
     let theta = (4.0_f64 / 25.0).acos();
     let y = 609.0_f64.sqrt();
@@ -1198,9 +1198,9 @@ fn tabbed_plate_rounds_mitred_on_the_arcs_continuation() {
     let removed = volume(&plate, 1e-8).unwrap() - volume(&round, 1e-8).unwrap();
     assert!(rel(removed, want) < 1e-6, "removed {removed}, expected {want}");
     let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
-    solidcore_ops::record_check::validate(&rec).unwrap();
+    crate::record_check::validate(&rec).unwrap();
     assert!(super::is_manifold_solid(&round).unwrap());
-    assert!(super::check(&round, crate::check::CheckLevel::All).unwrap().is_valid());
+    assert!(super::check(&round, crate::isolated::check::CheckLevel::All).unwrap().is_valid());
 }
 
 /// Face and edge tags (`Brep::tagged`) through blends: a 20 x 30 x 10 box tagged as operand 0,
@@ -1209,8 +1209,8 @@ fn tabbed_plate_rounds_mitred_on_the_arcs_continuation() {
 mod history {
     use solidcore_record::brep::history::Change;
 
-    use crate::history::Raw;
-    use crate::{Blend, Brep};
+    use crate::isolated::history::Raw;
+    use crate::isolated::{Blend, Brep};
 
     fn one_edge(kind: Blend, size: f64) -> Raw {
         let a = Brep::make_box([0.0; 3], [20.0, 30.0, 10.0]).unwrap().tagged(0).unwrap();
@@ -1246,7 +1246,7 @@ mod history {
 #[test]
 fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     use super::sweep::extrude;
-    use crate::sweeps::{Curve, DraftCorner};
+    use crate::isolated::sweeps::{Curve, DraftCorner};
     let para = |a: [f64; 2], c: [f64; 2], b: [f64; 2], t: f64| -> [f64; 2] {
         let w = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
         [a[0] * w[0] + c[0] * w[1] + b[0] * w[2], a[1] * w[0] + c[1] * w[1] + b[1] * w[2]]

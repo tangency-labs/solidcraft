@@ -2,7 +2,7 @@
 //! surfaces rather than a tessellation; the exact box; how far an edge lies from a face's surface;
 //! where a point lies against a body.
 
-use crate::{Brep, Result, core};
+use crate::isolated::{Brep, Result, core};
 
 /// The accuracy [`Brep::mass_properties`] and [`Brep::area`] use unless told otherwise: the
 /// finest SMLib allows. Analytic primitives then come out within 2e-7 of their closed forms.
@@ -48,7 +48,7 @@ impl Brep {
     /// tessellation) by SMLib's `SmBrep::Point3DClassify` at the body's own zone tolerance: on
     /// the boundary when within that tolerance of a face, an edge or a vertex (sheet faces too),
     /// else inside a material region or outside. A body with no material (a sheet, an open shell)
-    /// has no inside. A non-finite coordinate is [`Error::Argument`](crate::Error::Argument).
+    /// has no inside. A non-finite coordinate is [`Error::Argument`](crate::isolated::Error::Argument).
     pub fn classify_point(&self, p: [f64; 3]) -> Result<PointClass> {
         core::classify_point(self.core(), p)
     }
@@ -197,7 +197,7 @@ pub(crate) mod closed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
+    use crate::isolated::Error;
     fn rel(a: f64, b: f64) -> f64 {
         if b == 0.0 { a.abs() } else { (a / b - 1.0).abs() }
     }

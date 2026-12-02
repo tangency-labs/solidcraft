@@ -243,7 +243,7 @@ mod sheets {
     use solidcore_record::Vec3;
     use solidcore_record::brep::Loop;
     use solidcore_record::brep::Surface;
-    use solidcraft_smlib::{BooleanOp, Brep};
+    use solidcore_ops::isolated::{BooleanOp, Brep};
 
     use super::*;
     use crate::prism_curve::{Run, projected};

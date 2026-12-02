@@ -1,12 +1,12 @@
 //! `.smb` files (`smlib_brep_read`, `smlib_brep_write`): the B-rep's contents are solidcore-ops'
-//! ([`solidcore_ops::Body::from_smb`], [`solidcore_ops::Body::to_smb`]), the file itself read and
+//! ([`crate::Body::from_smb`], [`crate::Body::to_smb`]), the file itself read and
 //! written here (the library touches no files, so that it builds for the browser).
 
 use std::path::Path;
 
 use super::Body;
 use super::call::{ops, ops_on};
-use crate::{Error, Result};
+use crate::isolated::{Error, Result};
 
 fn io(what: &str, path: &Path, e: &std::io::Error) -> Error {
     Error::Solidcore(format!("{what} {}: {e}", path.display()))

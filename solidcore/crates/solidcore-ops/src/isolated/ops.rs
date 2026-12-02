@@ -8,8 +8,8 @@
 
 use serde_json::json;
 
-use crate::trace::{self, PickKind};
-use crate::{Brep, Error, Result, core};
+use crate::isolated::trace::{self, PickKind};
+use crate::isolated::{Brep, Error, Result, core};
 
 /// How [`Brep::boolean`] combines two bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum BooleanOp {
 }
 
 impl BooleanOp {
-    /// The operation's name in a trace ([`crate::trace`]).
+    /// The operation's name in a trace ([`crate::isolated::trace`]).
     pub fn word(self) -> &'static str {
         match self {
             BooleanOp::Union => "union",
@@ -47,7 +47,7 @@ pub enum Blend {
 }
 
 impl Blend {
-    /// The section's name in a trace ([`crate::trace`]).
+    /// The section's name in a trace ([`crate::isolated::trace`]).
     pub fn word(self) -> &'static str {
         match self {
             Blend::Round => "round",
@@ -77,7 +77,7 @@ pub enum Turn {
 }
 
 impl Turn {
-    /// The turn's name in a trace ([`crate::trace`]).
+    /// The turn's name in a trace ([`crate::isolated::trace`]).
     pub fn word(self) -> &'static str {
         match self {
             Turn::Mitre => "mitre",
@@ -216,7 +216,7 @@ impl Brep {
 
     /// The number of separate solid regions (voids not counted).
     pub fn solid_count(&self) -> Result<usize> {
-        crate::core::solid_count(self.core())
+        crate::isolated::core::solid_count(self.core())
     }
 
     /// The edges nearest to `edges` (each within `tolerance`), exactly those, rounded

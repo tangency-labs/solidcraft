@@ -3,7 +3,7 @@
 use std::f64::consts::{PI, TAU};
 
 use super::*;
-use crate::{CheckLevel, Error};
+use crate::isolated::{CheckLevel, Error};
 
 fn solid_volume(b: &Brep, what: &str) -> f64 {
     let report = b.check(CheckLevel::All).unwrap();
@@ -202,7 +202,7 @@ fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
             assert_close(solid_volume(&back, &what), want, 1e-7, &what);
             // The issue's join: a unit box apart from the body.
             let cube = Brep::make_box([100.0, 100.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
-            let joined = cube.boolean(&back, crate::BooleanOp::Union).unwrap_or_else(|e| panic!("{what}: join: {e}")).unwrap();
+            let joined = cube.boolean(&back, crate::isolated::BooleanOp::Union).unwrap_or_else(|e| panic!("{what}: join: {e}")).unwrap();
             assert_eq!(joined.counts().unwrap()[0], 12, "{what}: the box's faces and the body's");
             assert_close(solid_volume(&joined, &what), want + 1.0, 1e-7, &what);
         }
@@ -225,7 +225,7 @@ fn revolutions_whole_and_partial() {
 
 #[test]
 fn a_stopped_revolve_refuses_before_parsing_its_profile() {
-    let stop = crate::stop::Stop::new();
+    let stop = crate::isolated::stop::Stop::new();
     stop.stop();
     let r = stop.within(|| Brep::revolve_joining_arcs(&[], [0.0; 3], [0.0, 0.0, 1.0], TAU, true));
     assert_eq!(r.err(), Some(Error::Cancelled("smlib_revolve")));
@@ -263,7 +263,7 @@ fn a_horn_torus_comes_out_as_its_nurbs() {
     let want = 1.5 * PI * (14.0 + 56.0 / (3.0 * PI)) * PI * 98.0;
     assert_close(solid_volume(&b, "horn torus"), want, 1e-6, "horn torus");
     let record = b.to_native().unwrap();
-    solidcore_ops::record_check::validate(&record).unwrap();
+    crate::record_check::validate(&record).unwrap();
     assert!(record.faces.iter().all(|f| !matches!(f.surface, solidcore_record::brep::Surface::Torus { .. })), "a torus label on a horn torus");
 }
 
@@ -306,7 +306,7 @@ fn sweeps_lofts_and_screws() {
     assert_close(solid_volume(&b, "screw"), 0.16 * TAU * 4.2 * 3.0, 1e-4, "screw sweep");
     let historical = b.to_native().unwrap();
     assert!(historical.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. })).count() > 2);
-    let options = crate::sweeps::ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 1e-4 };
+    let options = crate::isolated::sweeps::ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 1e-4 };
     let b = Brep::screw_sweep_with_options(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 3.0, options).unwrap();
     let record = b.to_native().unwrap();
     let flanks = record.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. })).count();
@@ -318,7 +318,7 @@ fn sweeps_lofts_and_screws() {
         [0.0, 0.0, 1.0],
         1.0,
         3.0,
-        crate::sweeps::ScrewSweepOptions { law: Some(&[(0.0, 0.0), (3.0, 1.0)]), join_spline_walls: true, tolerance: 1e-4 },
+        crate::isolated::sweeps::ScrewSweepOptions { law: Some(&[(0.0, 0.0), (3.0, 1.0)]), join_spline_walls: true, tolerance: 1e-4 },
     )
     .unwrap();
     assert_close(solid_volume(&b, "radial screw"), 0.16 * TAU * (4.2 * 3.0 + 1.5), 1e-4, "radial screw sweep");
@@ -332,7 +332,7 @@ fn sweeps_lofts_and_screws() {
         [0.0, 0.0, 1.0],
         1.0,
         3.2,
-        crate::sweeps::ScrewSweepOptions { law: Some(&law), join_spline_walls: true, tolerance: 1e-4 },
+        crate::isolated::sweeps::ScrewSweepOptions { law: Some(&law), join_spline_walls: true, tolerance: 1e-4 },
     )
     .unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());

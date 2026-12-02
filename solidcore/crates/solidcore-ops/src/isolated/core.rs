@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
 
-use crate::{Error, Result};
+use crate::isolated::{Error, Result};
 
 pub(crate) mod blend;
 #[cfg(test)]
@@ -61,7 +61,7 @@ pub(crate) use measure::{
 /// `&mut Brep`, even to measure). The operation families that still call the kernel crate here
 /// make one with `Body::from_kernel` and lock it with `Body::kernel`, a bridge solidcore-ops
 /// keeps until the last family calls it instead (tangency-labs/solidcore#3304).
-pub(crate) use solidcore_ops::Body;
+pub(crate) use crate::Body;
 
 /// The fixes this backend runs with: every one of solidcore's opt-in fixes of upstream SMLib
 /// defects (`UpstreamFixes`, each naming its record and issue), whether or not the C++ fork has it.
@@ -133,7 +133,7 @@ static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 
 /// answer, only the work). A feature's operations run on this pool and the check of its
 /// bodies on the session's, so without them the check met almost none of what the
 /// operations and the checks before it had seen.
-static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
+static SHARED_MEMOS: Mutex<Option<crate::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
 /// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
@@ -144,14 +144,14 @@ pub(crate) fn start() {
     ONCE.call_once(|| {
         let fixes = fixes();
         let on = fixes.flags().filter(|(_, on)| *on).map(|(name, _)| name);
-        if let Err(e) = solidcore_ops::session::set_fixes(on) {
+        if let Err(e) = crate::session::set_fixes(on) {
             log::warn!(target: "smlib", "solidcore-ops' session did not take the fixes: {e}");
         }
         // every kernel this backend's pool and solidcore-ops' session make shares one set of
         // memos: what one kernel worked out serves the next, whichever pool made it
-        let memos = solidcore_ops::session::SharedMemos::default();
+        let memos = crate::session::SharedMemos::default();
         *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(memos.clone());
-        solidcore_ops::session::set_shared_memos(memos);
+        crate::session::set_shared_memos(memos);
     });
 }
 
@@ -187,7 +187,7 @@ fn start_clean(k: &mut Kernel) {
     k.upstream_ub_passed.clear();
 }
 
-/// A kernel kept out of use until dropped ([`crate::hold_a_kernel`]).
+/// A kernel kept out of use until dropped ([`crate::isolated::hold_a_kernel`]).
 pub struct HeldKernel(Option<Kernel>);
 
 impl Drop for HeldKernel {
@@ -202,7 +202,7 @@ pub(crate) fn hold_a_kernel() -> HeldKernel {
 
 /// Runs `f` on a kernel of its own. A panic in solidcore is caught: the kernel, which it may have
 /// left half-updated, is dropped and the call fails with [`Error::Internal`]. A token over this
-/// thread's work ([`crate::stop`]) stops it.
+/// thread's work ([`crate::isolated::stop`]) stops it.
 pub(crate) fn run<T: dump::Answer>(call: &'static str, f: impl FnOnce(&mut Kernel) -> std::result::Result<T, solidcore::SolidError>) -> Result<T> {
     run_on(call, &[], f)
 }
@@ -215,7 +215,7 @@ thread_local! {
 /// Is this thread inside a solidcore call, whose panic [`run_on`] or solidcore-ops' session
 /// catches? (Crash reports mark such a panic recovered.)
 pub(crate) fn in_call() -> bool {
-    IN_CALL.with(std::cell::Cell::get) > 0 || solidcore_ops::session::in_call()
+    IN_CALL.with(std::cell::Cell::get) > 0 || crate::session::in_call()
 }
 
 /// [`run`] for a call that reads the bodies `inputs`: should it fail while a dump folder is set,
@@ -225,7 +225,7 @@ pub(crate) fn run_on<T: dump::Answer>(
     inputs: dump::Inputs<'_>,
     f: impl FnOnce(&mut Kernel) -> std::result::Result<T, solidcore::SolidError>,
 ) -> Result<T> {
-    let stop = crate::stop::token();
+    let stop = crate::isolated::stop::token();
     if stop.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(Error::Cancelled(call));
     }
@@ -245,8 +245,8 @@ fn call_on<T: dump::Answer>(
     };
     start_clean(&mut k);
     k.cancel = stop.clone();
-    // "Certify geometry" as this thread's work names it (`crate::certifying`)
-    k.certify_geometry = solidcore_ops::session::certifies();
+    // "Certify geometry" as this thread's work names it (`crate::isolated::certifying`)
+    k.certify_geometry = crate::session::certifies();
     // A profiler span per call: where the kernel's time goes.
     let _span = solidcraft_profile::span("solidcore", call);
     let in_flight = dump::in_flight(call);
@@ -264,15 +264,15 @@ fn call_on<T: dump::Answer>(
     let r = match caught {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
-            code = Some(crate::failure::FailureCode::of_kernel(call, &e));
+            code = Some(crate::isolated::failure::FailureCode::of_kernel(call, &e));
             Err(Error::Solidcore(format!("{call}: {e}")))
         }
         Err(p) => {
-            code = Some(crate::failure::FailureCode {
+            code = Some(crate::isolated::failure::FailureCode {
                 call,
-                kind: crate::failure::FailureCode::OPS,
+                kind: crate::isolated::failure::FailureCode::OPS,
                 operation: "Internal",
-                class: solidcore_ops::ErrorClass::Unclassed,
+                class: crate::ErrorClass::Unclassed,
             });
             k = fresh();
             let why = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
@@ -292,7 +292,7 @@ fn call_on<T: dump::Answer>(
         };
     }
     if let (Some(code), Err(e)) = (code, &r) {
-        crate::failure::failed(code, e);
+        crate::isolated::failure::failed(code, e);
     }
     let why = match &r {
         Ok(v) => v.refusal(),
@@ -349,7 +349,7 @@ pub(crate) fn with_own_body<T: dump::Answer>(
     if body.kernel_left_unfinished() {
         return Err(Error::Internal(format!("{call}: the body was left unfinished by an earlier panic")));
     }
-    let stop = crate::stop::token();
+    let stop = crate::isolated::stop::token();
     if stop.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(Error::Cancelled(call));
     }
@@ -357,31 +357,31 @@ pub(crate) fn with_own_body<T: dump::Answer>(
 }
 
 /// An axis-aligned box from its lower corner, every edge length positive
-/// ([`solidcore_ops::make_box`]).
+/// ([`crate::make_box`]).
 pub(crate) fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
-    call::ops("create_box", || solidcore_ops::make_box(origin, size))
+    call::ops("create_box", || crate::make_box(origin, size))
 }
 
 /// A cylinder about +Z from its base centre, radius and height positive
-/// ([`solidcore_ops::make_cylinder`]).
+/// ([`crate::make_cylinder`]).
 pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Body> {
-    call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
+    call::ops("create_cylinder", || crate::make_cylinder(origin, radius, height))
 }
 
-/// A sphere, radius positive ([`solidcore_ops::make_sphere`]).
+/// A sphere, radius positive ([`crate::make_sphere`]).
 pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
-    call::ops("create_sphere", || solidcore_ops::make_sphere(center, radius))
+    call::ops("create_sphere", || crate::make_sphere(center, radius))
 }
 
 /// A cone or frustum about +Z: base radius and height positive, top radius at least 0 and not
-/// the base radius ([`solidcore_ops::make_cone`]).
+/// the base radius ([`crate::make_cone`]).
 pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Body> {
-    call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
+    call::ops("create_cone", || crate::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
+/// A ring torus about +Z, major radius > minor radius > 0 ([`crate::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
-    call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
+    call::ops("create_torus", || crate::make_torus(center, major_radius, minor_radius))
 }
 
 /// The enclosed volume (`SmApiBrepComputeVolume`, [`Body::volume`]), its accuracy clamped as
@@ -389,12 +389,12 @@ pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64)
 pub(crate) fn volume(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let relative_accuracy = measure::accuracy(relative_accuracy)?;
     // A read on a body itself is not stopped by a cancelled token (as before with `with_body`).
-    crate::stop::unstoppable(|| call::ops_on("brep_volume", &[("brep", body)], || body.volume(relative_accuracy)))
+    crate::isolated::stop::unstoppable(|| call::ops_on("brep_volume", &[("brep", body)], || body.volume(relative_accuracy)))
 }
 
 /// Face, edge and vertex counts ([`Body::counts`]).
 pub(crate) fn counts(body: &Body) -> Result<[usize; 3]> {
-    crate::stop::unstoppable(|| call::ops_on("counts", &[("brep", body)], || body.counts()))
+    crate::isolated::stop::unstoppable(|| call::ops_on("counts", &[("brep", body)], || body.counts()))
 }
 
 #[cfg(test)]

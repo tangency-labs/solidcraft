@@ -130,16 +130,16 @@ pub enum Error {
     /// solidcore reported an error (the call, then its message).
     Solidcore(String),
     /// A refusal solidcore-ops types, carried as it is: the app words it from its fields
-    /// (an offset refused with its reason, [`solidcore_ops::Error::OffsetRefused`]; a fillet or
-    /// chamfer failed with the kernel's statement of why, [`solidcore_ops::Error::BlendFailed`]).
-    Refused(solidcore_ops::Error),
+    /// (an offset refused with its reason, [`crate::Error::OffsetRefused`]; a fillet or
+    /// chamfer failed with the kernel's statement of why, [`crate::Error::BlendFailed`]).
+    Refused(crate::Error),
     /// SMLib rejected its input and solidcore said why (`SM_ERR_INVALID_INPUT` with its reason:
     /// `SolidError::InvalidInput`, or solidcore-ops' `Refused`): the routine that rejected it and
     /// what was wrong, rather than the bare status.
     Rejected { operation: &'static str, reason: &'static str },
     /// A typed refusal together with the kernel's complete diagnostic, including its
     /// operation, entities and nested causes. The refusal remains available as data.
-    RefusedWithDiagnostic { refusal: solidcore_ops::Error, diagnostic: String },
+    RefusedWithDiagnostic { refusal: crate::Error, diagnostic: String },
     /// solidcore panicked; the guard caught it (the call, then the panic's message).
     Internal(String),
     /// A classification that needs one nearest point on a face's surface found `found` of them
@@ -160,8 +160,8 @@ pub enum Error {
 
 /// Why a blend has no room, and what the largest size that builds a refused blend sizes
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
-pub use solidcore_ops::FitKind;
-pub use solidcore_ops::RoomReason;
+pub use crate::FitKind;
+pub use crate::RoomReason;
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -327,10 +327,10 @@ pub fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Result<()>
     core::write_kernel_profiles(w)
 }
 
-/// [`solidcore_ops::session::profiled`], re-exported so the applications can dump each
+/// [`crate::session::profiled`], re-exported so the applications can dump each
 /// solidcore-ops call's kernel profile (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
-pub use solidcore_ops::session::profiled;
+pub use crate::session::profiled;
 
 /// A panic inside a solidcore call, which the call catches as it catches any
 /// ([`Error::Internal`], the kernel replaced by a fresh one): the crash-report check

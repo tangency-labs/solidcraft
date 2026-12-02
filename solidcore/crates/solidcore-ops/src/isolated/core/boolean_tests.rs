@@ -15,8 +15,8 @@ use solidcore::primitive::primitive_creation::p1::create_rectangle;
 
 use super::boolean::{boolean, boolean2d, imprint, union_all};
 use super::{Body, counts, make_box, make_cylinder, make_sphere, run, solid_count, to_arrays, volume, with_body};
-use crate::export::native;
-use crate::{BooleanOp, Error};
+use crate::isolated::export::native;
+use crate::isolated::{BooleanOp, Error};
 
 /// A case longer than this is a hang.
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -144,7 +144,7 @@ fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
 }
 
 /// The case on solidcore: `None` for an empty result.
-fn on_core(c: &Case) -> crate::Result<Option<Body>> {
+fn on_core(c: &Case) -> crate::isolated::Result<Option<Body>> {
     match &c.op {
         Op::Boolean(a, b, op) => boolean(&a.core(), &b.core(), *op),
         Op::UnionAll(shapes) => {
@@ -190,7 +190,7 @@ fn solidcore_case(name: &'static str) -> Option<Measured> {
         let solids = solid_count(body).unwrap_or_else(|e| panic!("{name}: solid count: {e}"));
         assert_eq!(solids, c.solids, "{name}: solids");
         let (rec, _) = native(&to_arrays(body).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-        solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+        crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Some(Measured { volume: v, counts: n, kinds: kinds(&rec), solids })
     })
 }
@@ -253,10 +253,10 @@ fn boolean2d_combines_overlapping_squares() {
 /// without the retry; the kernel-to-ops mapping has its own test in solidcore-ops.
 #[test]
 fn not_one_foot_travels_by_its_type() {
-    let typed = super::call::error("smlib_boolean_union_all", solidcore_ops::Error::NotOneFoot { found: 3 }, None);
+    let typed = super::call::error("smlib_boolean_union_all", crate::Error::NotOneFoot { found: 3 }, None);
     assert_eq!(typed, Error::NotOneFoot { found: 3 });
     // a deliberate refusal of its own kind is not the classification's, and is not retried
-    let other = super::call::error("smlib_boolean_union_all", solidcore_ops::Error::Exception, None);
+    let other = super::call::error("smlib_boolean_union_all", crate::Error::Exception, None);
     assert_ne!(other, Error::NotOneFoot { found: 3 }, "a deliberate refusal is not the classification's");
 }
 
@@ -342,8 +342,8 @@ fn a_failed_closest_point_counts_as_off_the_piece() {
 #[test]
 fn a_ring_and_a_lip_with_walls_nearly_together() {
     use super::sweep::extrude;
-    use crate::sweeps::Curve;
-    use crate::sweeps::DraftCorner;
+    use crate::isolated::sweeps::Curve;
+    use crate::isolated::sweeps::DraftCorner;
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
     let up = |p: &[Curve], d| extrude(p, Z, d, 0.0, DraftCorner::default(), true).unwrap();
     let arc = |c: [f64; 3], radius, start, end| Curve::Arc { center: c, axis: Z, reference: [1.0, 0.0, 0.0], radius, start, end };
@@ -362,7 +362,7 @@ fn a_ring_and_a_lip_with_walls_nearly_together() {
         );
         let u = boolean(&ring, &lip, BooleanOp::Union).unwrap().unwrap();
         let v = volume(&u, 1e-8).unwrap();
-        let report = super::check(&u, crate::check::CheckLevel::All).unwrap();
+        let report = super::check(&u, crate::isolated::check::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "e {e}: {report}");
         assert_eq!(solid_count(&u).unwrap(), 1, "e {e}");
         assert!(super::is_manifold_solid(&u).unwrap(), "e {e}");
@@ -372,9 +372,9 @@ fn a_ring_and_a_lip_with_walls_nearly_together() {
 
 /// A 10 mm box with one edge on the face x = 0 whose line misses its start vertex by `gap`.
 /// That edge and its vertices keep tolerance `tol`. The tools used with it sit on the opposite face.
-fn box_with_an_edge_off_its_vertex(gap: f64, tol: f64) -> crate::Brep {
+fn box_with_an_edge_off_its_vertex(gap: f64, tol: f64) -> crate::isolated::Brep {
     use solidcore_record::brep::Curve;
-    let src = crate::Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let src = crate::isolated::Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
     let mut rec = src.to_native().unwrap();
     let edge = rec.edges.iter_mut().find(|e| matches!(&e.curve, Curve::Line { start, end } if start[0].abs() < 1e-9 && end[0].abs() < 1e-9)).unwrap();
     if let Curve::Line { start, end } = &mut edge.curve {
@@ -389,7 +389,7 @@ fn box_with_an_edge_off_its_vertex(gap: f64, tol: f64) -> crate::Brep {
     let vs = edge.vertices;
     rec.vertices[vs[0] as usize].tolerance = tol;
     rec.vertices[vs[1] as usize].tolerance = tol;
-    crate::Brep::from_record(&rec, true).unwrap()
+    crate::isolated::Brep::from_record(&rec, true).unwrap()
 }
 
 /// Issue 790: a multi-body union must pass the check a chain of single unions passes.
@@ -402,18 +402,18 @@ fn box_with_an_edge_off_its_vertex(gap: f64, tol: f64) -> crate::Brep {
 #[test]
 fn union_all_of_a_body_with_an_edge_off_its_vertex_passes_the_check_a_chain_of_unions_passes() {
     let target = box_with_an_edge_off_its_vertex(4e-4, 2.6e-4);
-    assert!(!target.check(crate::check::CheckLevel::All).unwrap().is_valid(), "the target is the body whose own check fails");
-    let a = crate::Brep::make_box([9.0, 2.0, 2.0], [3.0, 2.0, 2.0]).unwrap();
-    let b = crate::Brep::make_box([9.0, 6.0, 2.0], [3.0, 2.0, 2.0]).unwrap();
+    assert!(!target.check(crate::isolated::check::CheckLevel::All).unwrap().is_valid(), "the target is the body whose own check fails");
+    let a = crate::isolated::Brep::make_box([9.0, 2.0, 2.0], [3.0, 2.0, 2.0]).unwrap();
+    let b = crate::isolated::Brep::make_box([9.0, 6.0, 2.0], [3.0, 2.0, 2.0]).unwrap();
     let once = target.boolean(&a, BooleanOp::Union).unwrap().unwrap();
-    assert!(once.check(crate::check::CheckLevel::All).unwrap().is_valid(), "one union");
+    assert!(once.check(crate::isolated::check::CheckLevel::All).unwrap().is_valid(), "one union");
     assert!((once.volume(1e-8).unwrap() - 1008.0).abs() < 1e-6, "{}", once.volume(1e-8).unwrap());
     let chain = target.boolean(&a, BooleanOp::Union).unwrap().unwrap().boolean(&b, BooleanOp::Union).unwrap().unwrap();
-    let chain_report = chain.check(crate::check::CheckLevel::All).unwrap();
+    let chain_report = chain.check(crate::isolated::check::CheckLevel::All).unwrap();
     assert!(chain_report.is_valid(), "the chain: {chain_report}");
     assert!((chain.volume(1e-8).unwrap() - 1016.0).abs() < 1e-6, "{}", chain.volume(1e-8).unwrap());
-    let all = crate::Brep::union_all(&[&target, &a, &b]).unwrap();
-    let report = all.check(crate::check::CheckLevel::All).unwrap();
+    let all = crate::isolated::Brep::union_all(&[&target, &a, &b]).unwrap();
+    let report = all.check(crate::isolated::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     assert!((all.volume(1e-8).unwrap() - 1016.0).abs() < 1e-6, "{}", all.volume(1e-8).unwrap());
 }
@@ -423,8 +423,8 @@ fn union_all_of_a_body_with_an_edge_off_its_vertex_passes_the_check_a_chain_of_u
 mod history {
     use solidcore_record::brep::history::Change;
 
-    use crate::history::Raw;
-    use crate::{BooleanOp, Brep};
+    use crate::isolated::history::Raw;
+    use crate::isolated::{BooleanOp, Brep};
 
     fn tagged_box(origin: [f64; 3], size: [f64; 3], operand: usize) -> Brep {
         Brep::make_box(origin, size).unwrap().tagged(operand).unwrap()

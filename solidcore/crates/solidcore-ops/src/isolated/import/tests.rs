@@ -92,7 +92,7 @@ fn cube(s: f64) -> Record {
 #[test]
 fn a_cube_record_is_valid_and_maps_to_two_shells() {
     let r = cube(10.0);
-    solidcore_ops::record_check::validate(&r).unwrap();
+    crate::record_check::validate(&r).unwrap();
     let a = arrays(&r, true).unwrap();
     // The infinite region (a void in SMLib) and the solid, one shell each, every face once per side.
     assert_eq!(a.ints[&flat::REGION_SHELL_COUNT], vec![1, 1]);
@@ -120,7 +120,7 @@ fn records_smlib_cannot_take_are_errors() {
 
 #[test]
 fn a_cube_record_imports_into_smlib() {
-    let b = crate::Brep::from_record(&cube(10.0), true).unwrap();
+    let b = crate::isolated::Brep::from_record(&cube(10.0), true).unwrap();
     assert!((b.volume(1e-7).unwrap() - 1000.0).abs() < 1e-6);
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(b.is_manifold_solid().unwrap());
@@ -144,10 +144,10 @@ fn a_plane_on_other_axes_goes_as_smlibs_plane() {
             }
         }
     }
-    solidcore_ops::record_check::validate(&r).unwrap();
+    crate::record_check::validate(&r).unwrap();
     let a = arrays(&r, true).unwrap();
     assert_eq!(a.ints[&flat::FACE_SURFACE_TYPE][0], i64::from(flat::SURFACE_PLANE));
-    let b = crate::Brep::from_record(&r, true).unwrap();
+    let b = crate::isolated::Brep::from_record(&r, true).unwrap();
     assert!((b.volume(1e-7).unwrap() - 36.0).abs() < 1e-6, "{:?}", b.volume(1e-7));
 }
 
