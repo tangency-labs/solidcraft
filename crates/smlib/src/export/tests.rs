@@ -868,6 +868,50 @@ mod long_spline_tests {
         }
     }
 
+    /// (Upstream now evaluates through the cached EdgePointEval; this independent de Boor oracle stays for these tests.) An edge curve's point at `t` within its domain: a line's, or a spline's (de Boor on the
+    /// homogeneous coefficients); none for other kinds, or outside the domain.
+    fn point3(c: &b::Curve, t: f64) -> Option<[f64; 3]> {
+        // the homogeneous control point `i`, read in place: a copy of all of them per point was
+        // most of an export's cost on a long curve
+        let (knots, n, at): (&[f64], usize, &dyn Fn(usize) -> Option<[f64; 4]>) = match c {
+            b::Curve::Line { start, end } => return Some([0, 1, 2].map(|k| start[k] + t * (end[k] - start[k]))),
+            b::Curve::Spline { knots, points } => (knots, points.len(), &|i| points.get(i).map(|p| [p[0], p[1], p[2], 1.0])),
+            b::Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.len(), &|i| homogeneous.get(i).copied()),
+            _ => return None,
+        };
+        let p = knots.len().checked_sub(n + 1)?;
+        if !(*knots.get(p)? <= t && t <= *knots.get(n)?) {
+            return None;
+        }
+        let mut s = p;
+        while s + 1 < n && *knots.get(s + 1)? <= t {
+            s += 1;
+        }
+        // de Boor's points, on the stack for the degrees records hold
+        let mut stack = [[0.0; 4]; 16];
+        let mut heap: Vec<[f64; 4]>;
+        let d: &mut [[f64; 4]] = if p < stack.len() {
+            let d = stack.get_mut(..=p)?;
+            for (j, x) in d.iter_mut().enumerate() {
+                *x = at(s + j - p)?;
+            }
+            d
+        } else {
+            heap = (0..=p).map(|j| at(s + j - p)).collect::<Option<Vec<_>>>()?;
+            &mut heap
+        };
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = s + j - p;
+                let den = knots.get(i + p + 1 - r)? - knots.get(i)?;
+                let a = if den == 0.0 { 0.0 } else { (t - knots.get(i)?) / den };
+                let (lo, hi) = (*d.get(j - 1)?, *d.get(j)?);
+                *d.get_mut(j)? = [0, 1, 2, 3].map(|c| (1.0 - a) * lo[c] + a * hi[c]);
+            }
+        }
+        let q = d.get(p)?;
+        (q[3] != 0.0).then(|| [q[0] / q[3], q[1] / q[3], q[2] / q[3]])
+    }
     fn point(c: &b::Curve, t: f64) -> [f64; 3] {
         point3(c, t).unwrap()
     }
