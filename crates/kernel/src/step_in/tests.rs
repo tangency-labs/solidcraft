@@ -525,6 +525,25 @@ fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
     }
 }
 
+/// A tube of radii 10 and 8, 10 high about z, with two windows through its wall (#25089): one from
+/// −100° to 100° at z 2 to 4, one from 80° to 280° at z 6 to 8, their sides in planes through the
+/// axis. Each wall is one cylinder face bounded by its two rims and the two windows, with no seam.
+/// The windows overlap in angle, so no ruling from rim to rim misses both; the walls were left
+/// out ("a band whose other loops leave its seam no angle") and the solid came in open. It reads
+/// as one closed body of the file's 12 faces. Its volume is the tube's, π·(10² − 8²)·10 = 360π,
+/// less each window's, a 200° sector of the ring 2 high, (200/360)·36π·2 = 40π: 280π.
+#[test]
+fn a_tube_whose_windows_together_cover_every_angle_imports_closed() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/tube_windows_covering_every_angle.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("surfaces")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.shells), (12, 1));
+    assert!(rel(m.volume, 280.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 280.0 * PI);
+}
+
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
 /// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
 /// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its
