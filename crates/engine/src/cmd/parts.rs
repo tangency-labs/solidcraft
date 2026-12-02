@@ -1234,6 +1234,7 @@ pub(crate) struct PartFamilySummary {
 
 /// Every built-in standard part family with its sizes and common shorthand keywords.
 pub(crate) fn catalog_families() -> Vec<PartFamilySummary> {
+    let unified = unified_threads();
     FAMILIES
         .iter()
         .map(|&(id, name, standard)| {
@@ -1247,7 +1248,7 @@ pub(crate) fn catalog_families() -> Vec<PartFamilySummary> {
                 "set_screw" => SET_SCREW.iter().map(|r| r.0.to_string()).collect(),
                 "dowel_pin" => DOWEL.iter().map(|d| format!("{d}")).collect(),
                 "bearing" => BEARINGS.iter().map(|r| r.0.to_string()).collect(),
-                "hex_bolt_gost" => GOST_HEX.iter().filter(|r| r.4.is_some()).map(|r| r.0.to_string()).collect(),
+                "hex_bolt_gost" => GOST_HEX.iter().filter(|r| r.2.is_some()).map(|r| r.0.to_string()).collect(),
                 "socket_head_cap_screw_gost" => GOST_SHCS.iter().map(|r| r.0.to_string()).collect(),
                 "set_screw_gost" => GOST_SET_SCREW.iter().map(|r| r.0.to_string()).collect(),
                 "hex_nut_gost" => GOST_HEX.iter().map(|r| r.0.to_string()).collect(),
@@ -1255,8 +1256,8 @@ pub(crate) fn catalog_families() -> Vec<PartFamilySummary> {
                 "washer_gost" => GOST_WASHER.iter().map(|r| r.0.to_string()).collect(),
                 "washer_large_gost" => GOST_LARGE_WASHER.iter().map(|r| r.0.to_string()).collect(),
                 "dowel_pin_gost" => GOST_PIN.iter().map(|d| format!("{d}")).collect(),
-                "hex_cap_screw_inch" => INCH_HEX_CAP.iter().flat_map(|r| unified_sizes(r.0).into_iter().map(|t| t.designation)).collect(),
-                "hex_nut_inch" => INCH_HEX_NUT.iter().flat_map(|r| unified_sizes(r.0).into_iter().map(|t| t.designation)).collect(),
+                "hex_cap_screw_inch" => INCH_HEX_CAP.iter().flat_map(|r| unified_sizes(&unified, r.0).map(|t| t.0.clone())).collect(),
+                "hex_nut_inch" => INCH_HEX_NUT.iter().flat_map(|r| unified_sizes(&unified, r.0).map(|t| t.0.clone())).collect(),
                 "washer_sae" => WASHER_SAE.iter().map(|r| r.0.to_string()).collect(),
                 "washer_uss" => WASHER_USS.iter().map(|r| r.0.to_string()).collect(),
                 _ => Vec::new(),
