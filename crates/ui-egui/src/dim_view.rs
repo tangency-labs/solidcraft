@@ -1185,6 +1185,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         let e = edit.as_mut()?;
         let current = e.draft.as_ref()?.at;
+        let pad = PAD_AT.get().is_some_and(|(at, _)| at == e.opened);
         if let Some(live) = e.live.as_mut() {
             // The text follows the pointer once it leaves the pick.
             let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| proj.rect.contains(*p));
@@ -1194,7 +1195,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let hover = app.tool.as_ref().and_then(|t| t.hover.as_ref()).map(|h| h.0);
             // A finger has no hover to follow, and its taps on the number pad aren't places.
             if live.moved
-                && PAD_AT.get().is_none()
+                && !pad
                 && let Some(at) = hover
                 && current != Some(at)
             {
@@ -1892,13 +1893,19 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
 thread_local! {
     /// The opening (`Edit::opened`) whose number pad gave way to the system keyboard.
     static PAD_OFF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Where the number pad was drawn last, while it shows.
-    static PAD_AT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// Where the number pad was drawn last while it shows, and for which opening of the box.
+    static PAD_AT: std::cell::Cell<Option<(u64, Rect)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A tap at `pos` is on the number pad: it types, so the Dimension tool doesn't take it.
 pub(crate) fn on_pad(pos: Pos2) -> bool {
-    editing() && PAD_AT.get().is_some_and(|r| r.contains(pos))
+    pad_shown() && PAD_AT.get().is_some_and(|(_, r)| r.contains(pos))
+}
+
+/// The pad was drawn for the box open now (not one an earlier edit left behind).
+fn pad_shown() -> bool {
+    let opened = EDIT.with(|e| e.borrow().as_ref().map(|e| e.opened));
+    opened.is_some() && PAD_AT.get().map(|(at, _)| at) == opened
 }
 
 /// The number pad under the value while the box was last reached by a finger or a pen (#24022):
@@ -1914,7 +1921,7 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
     }
     ui.ctx().output_mut(|o| o.ime = None);
     let (key, rect) = crate::ui_kit::number_pad(ui);
-    PAD_AT.set(Some(rect));
+    PAD_AT.set(Some((e.opened, rect)));
     // From the press to its release: the field gives up the keyboard when the press lands.
     let on_pad = ui.input(|i| {
         (i.pointer.any_down() || i.pointer.any_released()) && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| rect.contains(*p))
