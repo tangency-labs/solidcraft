@@ -352,6 +352,23 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
 }
 
+#[test]
+fn cancelling_step_import_interrupts_the_shell_volume_check() {
+    use solidcore_ops::cancel::{CancelToken, within};
+
+    let ex = cube(BoxStyle::default());
+    let solid = one_solid(&ex);
+    // Allow the initial check. The volume calculation must also poll the token.
+    let token = CancelToken::after_polls(2);
+    let sign = within(&token, || crate::kernel::shell_volume_positive(&solid.brep, 0));
+    let error = sign.expect_err("the shell check must stop the read");
+    assert!(error.contains("cancelled"), "{error}");
+
+    let read = within(&token, || read_solid(&ex, solid.item, units::Context::default()));
+    assert_eq!(read.unwrap_err(), "STEP import cancelled");
+    assert_eq!(counts(&one_solid(&ex).brep), [2, 1, 6, 12, 8]);
+}
+
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
 /// loop stays open and the solid is refused naming it, as before vertices could join.
 #[test]
