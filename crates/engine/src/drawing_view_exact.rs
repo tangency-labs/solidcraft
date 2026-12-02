@@ -444,7 +444,9 @@ fn prepare(
         }
         Some((drawn, tangent))
     });
-    // A worker that panicked lost its body's edges (`None`): the body is read as one `hlr` can't draw.
+    // A worker that panicked lost its body's edges (`None`): the body is read as one `hlr` can't draw,
+    // and is neither prepared nor kept, since what it leaves out isn't known (a later view prepares it
+    // with its own edges).
     let mut classified: Vec<Option<(Vec<bool>, Vec<bool>)>> = Vec::with_capacity(firsts.len());
     for result in results {
         match result {
@@ -452,19 +454,19 @@ fn prepare(
             result => classified.push(result.flatten()),
         }
     }
-    // The records of the bodies no earlier view prepared, in order (`None` for a mesh body), with
+    // Whether the body of first `i` is still to prepare: no earlier view prepared it.
+    let unknown = |i: usize| index_of(i).is_none_or(|index| !prepared.bodies.contains_key(&index));
+    // The records of the classified bodies still to prepare, in order (`None` for a mesh body), with
     // the section's edges and the tangent edges left out.
     let wanted: Vec<(Option<&Brep>, Option<&SectionEdges>, Vec<usize>)> = firsts
         .iter()
         .zip(&classified)
-        .filter(|((i, _), _)| index_of(*i).is_none_or(|index| !prepared.bodies.contains_key(&index)))
-        .map(|((i, item), edges)| {
+        .filter_map(|((i, item), edges)| {
+            let (drawn, tangent) = edges.as_ref().filter(|_| unknown(*i))?;
             let omit = shown.bodies.get(*i).and_then(|b| shown.section_edges.get(&b.index));
-            let left_out = match edges {
-                Some((drawn, tangent)) if hides => tangent.iter().zip(drawn).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect(),
-                _ => Vec::new(),
-            };
-            ((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out)
+            let left_out =
+                if hides { tangent.iter().zip(drawn).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect() } else { Vec::new() };
+            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
         })
         .collect();
     let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
@@ -488,6 +490,7 @@ fn prepare(
         let index = index_of(i);
         let def = match index.and_then(|index| prepared.bodies.get(&index)) {
             Some(known) => *known,
+            None if classified.get(k).is_none_or(Option::is_none) => Err(Fallback::Unread),
             None => {
                 // A worker that panicked lost its body: it is read as one `hlr` can't draw.
                 let made = match made.next().flatten() {
@@ -722,6 +725,29 @@ mod tests {
         assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
         let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
         assert!(matches!(groups.as_slice(), [Ok(Group { def: 0, .. })]));
+        assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
+    }
+
+    /// A body whose edges a view could not classify (the classifying worker panicked) is drawn from
+    /// the mesh and not kept: what a view hiding tangent edges leaves out of it isn't known. The next
+    /// view prepares it with its own edges, its round's two tangent edges left out, and keeps it.
+    #[test]
+    fn a_body_whose_edges_were_lost_is_not_kept() {
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 40, "width": 30, "height": 20, "body_name": "Rounded"})).unwrap();
+        s.execute("solid.fillet", &serde_json::json!({"edges": [[40, 15, 20]], "radius": 5, "body": "Rounded"})).unwrap();
+        let shown = crate::drawing_view::shown(&s).unwrap();
+        let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let lost = |_: &Placed| -> (Vec<bool>, Vec<bool>) { panic!("classifying lost") };
+        let mut prepared = PreparedBodies::default();
+        let groups = prepare(&placed, &shown, &options(), true, &lost, &|| false, &|| {}, &mut prepared).unwrap();
+        assert!(matches!(groups.as_slice(), [Err(Fallback::Unread)]));
+        assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
+        let [Ok(group)] = groups.as_slice() else { panic!("{:?}", groups.iter().map(Result::is_ok).collect::<Vec<_>>()) };
+        assert_eq!(group.tangent.iter().zip(&group.drawn).filter(|(t, d)| **t && !**d).count(), 2);
         assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
     }
 
