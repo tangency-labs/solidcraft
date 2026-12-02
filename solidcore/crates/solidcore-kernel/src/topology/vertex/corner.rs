@@ -544,23 +544,21 @@ pub fn calc_corner_from_faces(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<F
 /// # Errors
 ///
 /// The errors of [`calc_corner_from_faces`] that every fallback passes on
-/// ([`SolidError::is_unported_or_cancelled`]); any other failure is no best point, as
-/// upstream ignores the status.
+/// ([`SolidError::is_unported_or_cancelled`]), and those of the vertex lookup; any other
+/// failure of [`calc_corner_from_faces`] is no best point, as upstream ignores the status.
 pub fn is_on_face_corner(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<(bool, FaceCorner)> {
     // look for a best vertex point position defined by the faces connected to the
     // vertex (status ignored: the outputs keep their initial values)
     let corner = match calc_corner_from_faces(k, b, v) {
         Ok(c) => c,
         // as the fork, any failure is no best point and leaves the initial outputs
-        // (tangency-labs/smlib 7a35f33); an unported step and a stop pass on
-        Err(e) if !e.is_unported_or_cancelled() => {
-            FaceCorner {
-                found_point: false,
-                max_gap_3d: -1.0,
-                max_gap_face: None,
-                best_point: Vec3::UNDEF,
-            }
-        }
+        // (tangency-labs/smlib 7a35f33); what every fallback passes on passes on
+        Err(e) if !e.is_unported_or_cancelled() => FaceCorner {
+            found_point: false,
+            max_gap_3d: -1.0,
+            max_gap_face: None,
+            best_point: Vec3::UNDEF,
+        },
         Err(e) => return Err(e),
     };
 

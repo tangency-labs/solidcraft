@@ -5148,11 +5148,11 @@ mod tests {
         assert!(b.vertices().is_empty());
     }
 
-    /// #25048: the no-sector failure is its cause, at either end; another cause at
-    /// `MakeEdgeInFace`'s operation, with the same status, edited the B-rep and is not one.
+    /// #25048: the no-sector failure is told by its cause, at either end; a failure of
+    /// another cause is not one, even at `MakeEdgeInFace`'s operation with the same status.
     #[test]
     fn no_vertex_sector_is_the_missing_sector_cause() {
-        use crate::error::replaced_upstream_samples::replaced_upstream;
+        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
         for at_end in [false, true] {
             let e = SolidError::topology(
                 NO_VERTEX_SECTOR_OP,
@@ -5160,7 +5160,10 @@ mod tests {
             );
             assert!(is_no_vertex_sector(&e), "{e:?}");
         }
-        for other in replaced_upstream(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER, None) {
+        for other in replaced_upstream(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER, None)
+            .into_iter()
+            .chain(native_failures(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER))
+        {
             assert!(!is_no_vertex_sector(&other), "{other:?}");
         }
         assert!(!is_no_vertex_sector(&SolidError::topology(
