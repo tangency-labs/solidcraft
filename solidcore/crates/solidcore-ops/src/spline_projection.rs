@@ -462,6 +462,15 @@ pub fn projected_edge_within(
             return Ok(Some(projections));
         }
     }
-    crate::conic_projection::classify_pieces_within(plane, &pieces, limit, max_coord, nets)
-        .map(Some)
+    // The merge of a big net's part is paid from the body's budget; a small net's is not charged.
+    if body
+        .edges
+        .get(index)
+        .is_some_and(|e| is_big_net(e.parameters()))
+    {
+        crate::conic_projection::classify_pieces_within(plane, &pieces, limit, max_coord, nets)
+            .map(Some)
+    } else {
+        crate::conic_projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some)
+    }
 }
