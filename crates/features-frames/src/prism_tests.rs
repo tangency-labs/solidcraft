@@ -1,11 +1,16 @@
 //! The member and gusset tests that came with them from the kernel's prism tests.
 
-use solidcore::math::{Vec2, det};
-use solidcore::prism::profile::{Loop2, Seg2};
+use solidcraft_kernel::Solidcore;
+use solidcraft_kernel_api::{Affine, Loop2, Seg2, Vec2};
 
 /// The closed polygon through `pts` (the kernel prism tests' helper, which their other tests keep).
 fn polygon(pts: &[Vec2]) -> Loop2 {
     Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() }
+}
+
+/// The kernel's signed area of `region` (outer and holes), as the kernel's prism tests read it.
+fn region_area(region: &solidcraft_kernel_api::Region2) -> f64 {
+    region.loops().map(|lp| Solidcore.loop_signed_area(lp).unwrap().value).sum()
 }
 
 /// Straight members (`member`): closed forms for the middle line, the extrusion range, trims to
@@ -14,9 +19,8 @@ mod member {
     use std::f64::consts::FRAC_1_SQRT_2;
 
     use crate::prism_member::{End, Member, Refusal, Side, axis, butt, extent, gap_moves, run_on, to_line, to_plane, to_point};
-    use solidcore::eval::Frame;
-    use solidcore::geom::vector3d::{Point3, Vec3};
-    use solidcore::math::Vec2;
+    use crate::vec::{Frame, Point3, Vec2, Vec3};
+    use solidcraft_kernel::Solidcore;
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
         Frame { origin: o, x_axis: x, y_axis: y }
@@ -102,12 +106,12 @@ mod member {
     fn a_slanted_end_crosses_the_middle_line_where_the_plane_does() {
         let m = bar_along_x(0.0, 100.0, 10.0);
         let ends = [None, Some(plane([150.0, 0.0, 0.0], [FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2]))];
-        let a = axis(&m, &ends).unwrap();
+        let a = axis(&Solidcore, &m, &ends).unwrap();
         assert!(near(a.t0, 0.0) && near(a.t1, 150.0) && near(a.length, 150.0), "{a:?}");
-        let e = extent(&m, &ends).unwrap();
+        let e = extent(&Solidcore, &m, &ends).unwrap();
         assert!(near(e.from, 0.0) && near(e.to, 155.0 + 10.0 + 1.0) && e.cut == [false, true], "{e:?}");
         // Square ends: the line's own ends, nothing cut.
-        let e = extent(&m, &[None, None]).unwrap();
+        let e = extent(&Solidcore, &m, &[None, None]).unwrap();
         assert!(near(e.from, 0.0) && near(e.to, 100.0) && e.cut == [false, false], "{e:?}");
     }
 
@@ -119,23 +123,23 @@ mod member {
         let m = bar_along_x(0.0, 30.0, 45.0);
         let start = Some(plane([0.0; 3], [-FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0]));
         let parallel = [start.clone(), Some(plane([30.0, 0.0, 0.0], [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0]))];
-        let e = extent(&m, &parallel).unwrap();
+        let e = extent(&Solidcore, &m, &parallel).unwrap();
         assert!(e.cut == [true, true], "{e:?}");
-        assert!(near(axis(&m, &parallel).unwrap().length, 30.0));
+        assert!(near(axis(&Solidcore, &m, &parallel).unwrap().length, 30.0));
         let crossing = [start, Some(plane([30.0, 0.0, 0.0], [FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0]))];
-        assert_eq!(extent(&m, &crossing).unwrap_err(), Refusal::EndsCross);
+        assert_eq!(extent(&Solidcore, &m, &crossing).unwrap_err(), Refusal::EndsCross);
     }
 
     #[test]
     fn end_planes_facing_into_the_member_running_along_it_or_too_far_are_refused() {
         let m = bar_along_x(0.0, 100.0, 10.0);
         let into = [None, Some(plane([90.0, 0.0, 0.0], [-1.0, 0.0, 0.0]))];
-        assert_eq!(extent(&m, &into).unwrap_err(), Refusal::WrongWay);
+        assert_eq!(extent(&Solidcore, &m, &into).unwrap_err(), Refusal::WrongWay);
         let along = [None, Some(plane([0.0, 50.0, 0.0], [0.0, 1.0, 0.0]))];
-        assert_eq!(extent(&m, &along).unwrap_err(), Refusal::WrongWay);
-        assert_eq!(axis(&m, &along).unwrap_err(), Refusal::RunsAlong);
+        assert_eq!(extent(&Solidcore, &m, &along).unwrap_err(), Refusal::WrongWay);
+        assert_eq!(axis(&Solidcore, &m, &along).unwrap_err(), Refusal::RunsAlong);
         let far = [None, Some(plane([2e6, 0.0, 0.0], [1.0, 0.0, 0.0]))];
-        assert_eq!(extent(&m, &far).unwrap_err(), Refusal::TooFar);
+        assert_eq!(extent(&Solidcore, &m, &far).unwrap_err(), Refusal::TooFar);
     }
 
     /// A bar from 0 to 100 trimmed to x = 150 with a gap of 2: its end moves, to the plane
@@ -143,16 +147,16 @@ mod member {
     #[test]
     fn a_trim_to_a_plane_moves_the_nearer_end_short_of_it_by_the_gap() {
         let m = bar_along_x(0.0, 100.0, 10.0);
-        let a = axis(&m, &[None, None]).unwrap();
+        let a = axis(&Solidcore, &m, &[None, None]).unwrap();
         let target = plane([150.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
-        let (which, cut) = to_plane(&m, &a, End::Nearer, &target, 2.0).unwrap();
+        let (which, cut) = to_plane(&Solidcore, &m, &a, End::Nearer, &target, 2.0).unwrap();
         assert_eq!(which, 1);
         assert!(near(cut.origin.x, 148.0) && near(cut.normal.dot(Vec3::new(1.0, 0.0, 0.0)), 1.0), "{cut:?}");
-        let (which, cut) = to_plane(&m, &a, End::Start, &target, 0.0).unwrap();
+        let (which, cut) = to_plane(&Solidcore, &m, &a, End::Start, &target, 0.0).unwrap();
         assert_eq!(which, 0);
         assert!(near(cut.origin.x, 150.0) && near(cut.normal.dot(Vec3::new(-1.0, 0.0, 0.0)), 1.0), "{cut:?}");
         // A plane along the bar doesn't trim it.
-        assert!(to_plane(&m, &a, End::Nearer, &plane([0.0, 30.0, 0.0], [0.0, 1.0, 0.0]), 0.0).is_none());
+        assert!(to_plane(&Solidcore, &m, &a, End::Nearer, &plane([0.0, 30.0, 0.0], [0.0, 1.0, 0.0]), 0.0).is_none());
     }
 
     /// A bar from 0 to 100 along x. A point at (150, 30, 7): its end moves to the plane square to
@@ -163,19 +167,19 @@ mod member {
     #[test]
     fn a_trim_to_a_point_or_a_line_cuts_square_or_through_the_line() {
         let m = bar_along_x(0.0, 100.0, 10.0);
-        let a = axis(&m, &[None, None]).unwrap();
-        let (which, cut) = to_point(&m, &a, End::Nearer, Point3::new(150.0, 30.0, 7.0), 2.0).unwrap();
+        let a = axis(&Solidcore, &m, &[None, None]).unwrap();
+        let (which, cut) = to_point(&Solidcore, &m, &a, End::Nearer, Point3::new(150.0, 30.0, 7.0), 2.0).unwrap();
         assert_eq!(which, 1);
         assert!(near(cut.origin.x, 148.0) && near(cut.normal.dot(Vec3::new(1.0, 0.0, 0.0)), 1.0), "{cut:?}");
         let along = Vec3::new(1.0, 1.0, 0.0);
-        let (which, cut) = to_line(&m, &a, End::Nearer, Point3::new(150.0, -50.0, 0.0), along, 0.0).unwrap().unwrap();
+        let (which, cut) = to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(150.0, -50.0, 0.0), along, 0.0).unwrap().unwrap();
         assert_eq!(which, 1);
         let n = Vec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
         assert!(near(cut.normal.dot(n), 1.0), "{cut:?}");
         // On the cut plane, where it crosses the middle line: (200, 0, 0).
         assert!(near((Point3::new(200.0, 0.0, 0.0) - cut.origin).dot(n), 0.0), "{cut:?}");
-        assert_eq!(to_line(&m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 0.0, 0.0), 0.0).unwrap_err(), Refusal::RunsAlong);
-        assert_eq!(to_line(&m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(0.0, 0.0, 0.0), 0.0).unwrap_err(), Refusal::Degenerate);
+        assert_eq!(to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 0.0, 0.0), 0.0).unwrap_err(), Refusal::RunsAlong);
+        assert_eq!(to_line(&Solidcore, &m, &a, End::Nearer, Point3::new(0.0, 30.0, 0.0), Vec3::new(0.0, 0.0, 0.0), 0.0).unwrap_err(), Refusal::Degenerate);
     }
 
     /// A box's six faces (repeats among them): a move of 2 along each of the six, and for each of
@@ -202,7 +206,7 @@ mod member {
     #[test]
     fn a_run_on_goes_a_sections_reach_past_the_box() {
         let m = bar_along_x(0.0, 100.0, 10.0);
-        let a = axis(&m, &[None, None]).unwrap();
+        let a = axis(&Solidcore, &m, &[None, None]).unwrap();
         let reach = 10.0 * std::f64::consts::SQRT_2;
         let lo = Point3::new(200.0, -50.0, -50.0);
         let hi = Point3::new(210.0, 50.0, 50.0);
@@ -229,15 +233,15 @@ mod member {
             Vec2::new(22.5, 22.5),
         )
         .unwrap();
-        let post_axis = axis(&post, &[None, None]).unwrap();
+        let post_axis = axis(&Solidcore, &post, &[None, None]).unwrap();
         let rail = bar_along_x(100.0, 300.0, 45.0);
-        let rail_axis = axis(&rail, &[None, None]).unwrap();
-        let (which, cut) = butt(&rail, &rail_axis, End::Nearer, &post, &post_axis, None, 0.0).unwrap().unwrap();
+        let rail_axis = axis(&Solidcore, &rail, &[None, None]).unwrap();
+        let (which, cut) = butt(&Solidcore, &rail, &rail_axis, End::Nearer, &post, &post_axis, None, 0.0).unwrap().unwrap();
         assert_eq!(which, 0);
         assert!(near(cut.origin.x, 22.5) && near(cut.normal.dot(Vec3::new(-1.0, 0.0, 0.0)), 1.0), "{cut:?}");
-        let left = butt(&rail, &rail_axis, End::Nearer, &post, &post_axis, Some(Side::Left), 0.0).unwrap().unwrap();
+        let left = butt(&Solidcore, &rail, &rail_axis, End::Nearer, &post, &post_axis, Some(Side::Left), 0.0).unwrap().unwrap();
         assert_eq!(left, (which, cut));
-        let away = butt(&rail, &rail_axis, End::Nearer, &post, &post_axis, Some(Side::Right), 0.0);
+        let away = butt(&Solidcore, &rail, &rail_axis, End::Nearer, &post, &post_axis, Some(Side::Right), 0.0);
         assert_eq!(away.unwrap_err(), Refusal::FacesAway);
         let beside = Member::along(
             frame([100.0, 200.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
@@ -247,67 +251,61 @@ mod member {
             Vec2::new(22.5, 22.5),
         )
         .unwrap();
-        let beside_axis = axis(&beside, &[None, None]).unwrap();
-        assert!(butt(&beside, &beside_axis, End::Nearer, &post, &post_axis, None, 0.0).unwrap().is_none());
-        assert!(butt(&rail, &rail_axis, End::Nearer, &beside, &beside_axis, None, 0.0).unwrap().is_none());
+        let beside_axis = axis(&Solidcore, &beside, &[None, None]).unwrap();
+        assert!(butt(&Solidcore, &beside, &beside_axis, End::Nearer, &post, &post_axis, None, 0.0).unwrap().is_none());
+        assert!(butt(&Solidcore, &rail, &rail_axis, End::Nearer, &beside, &beside_axis, None, 0.0).unwrap().is_none());
     }
 }
 
 #[test]
 /// Curved face boundaries contribute their actual area and projected extent to contact checks.
 fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
-    use crate::gusset::{conic_share, counter_clockwise, loop_signed_area, scalar_extent, seg_extent};
-    use solidcore::math::Vec2 as V;
-    use solidcore::prism::profile::{Loop2, Seg2};
+    use crate::gusset::{counter_clockwise, scalar_extent, seg_extent};
+    use crate::vec::Vec2 as V;
+    use solidcraft_kernel_api::Vec2 as P;
+    let loop_signed_area = |lp: &Loop2| crate::gusset::loop_signed_area(&Solidcore, lp);
     use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
     // A clockwise circle is turned counter-clockwise and encloses exactly pi.
-    let circle = Loop2 { segs: vec![Seg2::Arc { center: V::new(2., 0.), radius: 1., start: 0., sweep: -TAU }] };
+    let circle = Loop2 { segs: vec![Seg2::Arc { center: P::new(2., 0.), radius: 1., start: 0., sweep: -TAU }] };
     assert!((loop_signed_area(&circle).unwrap() + PI).abs() < 1e-12);
-    assert!((loop_signed_area(&counter_clockwise(circle).unwrap()).unwrap() - PI).abs() < 1e-12);
+    assert!((loop_signed_area(&counter_clockwise(&Solidcore, circle).unwrap()).unwrap() - PI).abs() < 1e-12);
     // A quarter arc reaches its extreme between its ends, not at them.
-    let quarter = Seg2::Arc { center: V::new(0., 0.), radius: 1., start: -0.25 * PI, sweep: 0.5 * PI };
+    let quarter = Seg2::Arc { center: P::new(0., 0.), radius: 1., start: -0.25 * PI, sweep: 0.5 * PI };
     let (lo, hi) = seg_extent(&quarter, V::new(1., 0.)).unwrap();
     assert!((hi - 1.).abs() < 1e-12 && (lo - FRAC_1_SQRT_2).abs() < 1e-12, "{lo} {hi}");
     // A cubic's bulge counts: (0,0)-(0,1)-(1,1)-(1,0) peaks at y = 3/4 and encloses 3/5 with its chord.
-    let cubic = Seg2::Cubic { p0: V::new(0., 0.), p1: V::new(0., 1.), p2: V::new(1., 1.), p3: V::new(1., 0.) };
+    let cubic = Seg2::Cubic { p0: P::new(0., 0.), p1: P::new(0., 1.), p2: P::new(1., 1.), p3: P::new(1., 0.) };
     let (_, top) = seg_extent(&cubic, V::new(0., 1.)).unwrap();
     assert!((top - 0.75).abs() < 1e-9, "{top}");
-    let closed = Loop2 { segs: vec![cubic, Seg2::Line { a: V::new(1., 0.), b: V::new(0., 0.) }] };
+    let closed = Loop2 { segs: vec![cubic, Seg2::Line { a: P::new(1., 0.), b: P::new(0., 0.) }] };
     assert!((loop_signed_area(&closed).unwrap().abs() - 0.6).abs() < 1e-12);
     // An extent that can't be resolved in the halvings allowed is an error, never the hull.
     assert!(scalar_extent(vec![(0., 1.), (1., 1.), (1., 1.), (0., 1.)], 0).is_err());
 
     // Conics: a quarter circle as a rational quadratic (w = cos 45°) closed through the centre
     // encloses pi/4 exactly, and reaches 1 along the diagonal.
-    let arc = Seg2::Conic { a: V::new(1., 0.), apex: V::new(1., 1.), b: V::new(0., 1.), w: FRAC_1_SQRT_2 };
-    let sector = Loop2 { segs: vec![arc, Seg2::Line { a: V::new(0., 1.), b: V::new(0., 0.) }, Seg2::Line { a: V::new(0., 0.), b: V::new(1., 0.) }] };
+    let arc = Seg2::Conic { a: P::new(1., 0.), apex: P::new(1., 1.), b: P::new(0., 1.), w: FRAC_1_SQRT_2 };
+    let sector = Loop2 { segs: vec![arc, Seg2::Line { a: P::new(0., 1.), b: P::new(0., 0.) }, Seg2::Line { a: P::new(0., 0.), b: P::new(1., 0.) }] };
     assert!((loop_signed_area(&sector).unwrap() - PI / 4.).abs() < 1e-12);
     let (_, far) = seg_extent(&arc, V::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2)).unwrap();
     assert!((far - 1.).abs() < 1e-9, "{far}");
-    // A parabola (w = 1) takes 2/3 of its control triangle; a hyperbola (w = cosh 1) takes
-    // cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1; across w = 1 the share is continuous.
-    assert!((conic_share(1.).unwrap() - 2. / 3.).abs() < 1e-15);
-    let (c, sh) = (det::cosh(1f64), det::sinh(1f64));
-    assert!((conic_share(c).unwrap() - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12);
-    for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
-        assert!((conic_share(w).unwrap() - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8, "{w}");
-    }
-    let parabola = Seg2::Conic { a: V::new(-1., 0.), apex: V::new(0., 2.), b: V::new(1., 0.), w: 1. };
-    let cap = Loop2 { segs: vec![parabola, Seg2::Line { a: V::new(1., 0.), b: V::new(-1., 0.) }] };
+    // A parabola (w = 1) takes 2/3 of its control triangle (the kernel's conic share, tested
+    // with the kernel's profile: `conic_shares_are_the_closed_forms`).
+    let parabola = Seg2::Conic { a: P::new(-1., 0.), apex: P::new(0., 2.), b: P::new(1., 0.), w: 1. };
+    let cap = Loop2 { segs: vec![parabola, Seg2::Line { a: P::new(1., 0.), b: P::new(-1., 0.) }] };
     assert!((loop_signed_area(&cap).unwrap().abs() - 4. / 3.).abs() < 1e-12);
     // A weight that isn't positive is refused, not measured.
     for w in [0., -0.5, f64::NAN] {
-        let bad = Seg2::Conic { a: V::new(1., 0.), apex: V::new(1., 1.), b: V::new(0., 1.), w };
-        assert!(seg_extent(&bad, V::new(1., 0.)).is_err() && conic_share(w).is_err(), "{w}");
+        let bad = Seg2::Conic { a: P::new(1., 0.), apex: P::new(1., 1.), b: P::new(0., 1.), w };
+        assert!(seg_extent(&bad, V::new(1., 0.)).is_err(), "{w}");
     }
 }
 
 #[test]
 fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
     use crate::gusset::{self, Dimensions, Face, Placement};
-    use solidcore::eval::Frame;
-    use solidcore::math::Transform;
-    use solidcore::prism::profile::Region2;
+    use crate::vec::{Frame, Transform};
+    use solidcraft_kernel_api::Region2;
 
     let rectangle =
         |x0, x1, y0, y1| Region2 { outer: polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]), holes: Vec::new() };
@@ -323,22 +321,22 @@ fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
     let a = support(Frame { origin: [0.0; 3], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, rectangle(-20.0, 20.0, 0.0, 200.0));
     let b = support(Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, rectangle(0.0, 200.0, -20.0, 20.0));
     let dimensions = Dimensions { leg1: 100.0, leg2: 100.0, thickness: 6.0, relief: 0.0, clip: 0.0, offset: 5.0 };
-    let plan = gusset::plan([&a, &b], dimensions, Placement::Center).unwrap();
+    let plan = gusset::plan(&Solidcore, [&a, &b], dimensions, Placement::Center).unwrap();
     assert_eq!(plan.plane.origin, [0.0, -5.0, 0.0]);
     assert_eq!((plan.start, plan.end), (-3.0, 3.0));
     // A right triangle of legs 100 has area 5000; each contact is 100 x 6.
-    assert!((plan.profile.signed_area().unwrap().value - 5000.0).abs() < 1e-9);
+    assert!((region_area(&plan.profile) - 5000.0).abs() < 1e-9);
     for contact in &plan.contacts {
-        assert!((contact.region.signed_area().unwrap().value - 600.0).abs() < 1e-9);
+        assert!((region_area(&contact.region) - 600.0).abs() < 1e-9);
     }
-    let cut = gusset::plan([&a, &b], Dimensions { relief: 10.0, clip: 10.0, ..dimensions }, Placement::Positive).unwrap();
+    let cut = gusset::plan(&Solidcore, [&a, &b], Dimensions { relief: 10.0, clip: 10.0, ..dimensions }, Placement::Positive).unwrap();
     assert_eq!((cut.start, cut.end), (0.0, 6.0));
     // Relief removes 10*10/2. Each tip removes 10*10/(2*sqrt(2)).
     let expected_area = 5000.0 - 50.0 - 100.0 / 2.0_f64.sqrt();
-    assert!((cut.profile.signed_area().unwrap().value - expected_area).abs() < 1e-9);
+    assert!((region_area(&cut.profile) - expected_area).abs() < 1e-9);
     for contact in &cut.contacts {
-        assert!((contact.region.signed_area().unwrap().value - 480.0).abs() < 1e-9);
+        assert!((region_area(&contact.region) - 480.0).abs() < 1e-9);
     }
-    let negative = gusset::plan([&a, &b], dimensions, Placement::Negative).unwrap();
+    let negative = gusset::plan(&Solidcore, [&a, &b], dimensions, Placement::Negative).unwrap();
     assert_eq!((negative.start, negative.end), (-6.0, 0.0));
 }

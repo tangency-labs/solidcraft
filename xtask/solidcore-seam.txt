@@ -7,8 +7,6 @@ crates/smlib -> solidcore  the kernel wrapper calls the kernel crate directly un
 crates/features-drawing -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/features-holes -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/features-holes -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/features-frames -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/features-frames -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/mesh-fit -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/mesh-fit -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/features-fabrication -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B

@@ -101,7 +101,6 @@ pub mod datum;
 pub mod defeature;
 pub mod dome;
 pub mod fill;
-pub mod frame_member;
 pub mod geom;
 pub mod heal;
 pub mod intersect;

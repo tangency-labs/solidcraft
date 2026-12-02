@@ -1,5 +1,5 @@
-//! solidcore's round-tube copes ([`TubeCopes`]): each the solidcore-ops call this crate's callers
-//! made before the interface existed, its refusals kept whole.
+//! solidcore's round-tube copes ([`TubeCopes`]): the frames crate's cope maths, each the call this
+//! crate's callers made before the interface existed, its refusals kept whole.
 
 use solidcore_record::tube_cope::{Box3, Cope, Fit, Mate, Template, Terminal};
 use solidcore_record::{Plane, Vec3};
@@ -8,7 +8,7 @@ use solidcraft_kernel_api::tube_cope::{CopeFailed, CopeRefusal, TemplateRefusal,
 
 use super::Solidcore;
 
-fn failed(e: solidcore_ops::Error) -> CopeFailed {
+fn failed(e: ops::Invalid) -> CopeFailed {
     CopeFailed(e.to_string())
 }
 

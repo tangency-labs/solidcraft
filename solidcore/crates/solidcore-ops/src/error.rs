@@ -197,9 +197,14 @@ pub enum Error {
     },
     /// A planar profile the kernel refuses, and why (`solidcore::prism::profile::check_regions`).
     Profile(solidcore::prism::profile::ProfileRefusal),
-    /// A frame-stock path or its section the kernel refuses, including the curve index
-    /// when its exact path checks name one.
-    FrameMember(solidcore::error::frame_member::Refusal),
+    /// Input the caller's own checks declined, inside a guarded call ([`crate::session::run_declining`]):
+    /// `kind` names the refusal for failure codes, `words` say why.
+    Declined {
+        /// What kind of refusal it is, as failure codes name it.
+        kind: &'static str,
+        /// Why, in the caller's words.
+        words: String,
+    },
     /// The geometry has no value where one is needed (the kernel's `Degenerate`): a normal
     /// at a pole or an apex, a zero-length vector, a collapsed edge.
     Degenerate,
@@ -623,8 +628,8 @@ impl Error {
             Error::BlendsNotFollowed { .. } => "BlendsNotFollowed",
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
+            Error::Declined { kind, .. } => kind,
             Error::Datum(..) => "Datum",
-            Error::FrameMember(..) => "FrameMember",
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
@@ -1311,6 +1316,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
             ),
+            Error::Declined { words, .. } => f.write_str(words),
             Error::Profile(r) => write!(
                 f,
                 "planar profile refused: {}",
@@ -1323,7 +1329,6 @@ impl std::fmt::Display for Error {
                         "free-form segments must be finite and of some length",
                 }
             ),
-            Error::FrameMember(reason) => reason.fmt(f),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {
                 write!(f, "unsure whether region {region} is material")

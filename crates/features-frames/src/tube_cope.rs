@@ -23,12 +23,29 @@
 //!
 //! Deviations: no upstream counterpart.
 
-use solidcore::error::{Result, SolidError};
-use solidcore::geom::vector3d::sqrt;
-use solidcore::math::Vec3;
-use solidcore::math::det;
+use crate::vec::{Vec3, ZeroLength, det, sqrt};
 
 const OP: &str = "query::tube_cope";
+
+/// Input a cope refuses, in the kernel's words: the routine that refused and why. Displays as
+/// `"{operation}: {reason}"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}: {reason}")]
+pub struct Invalid {
+    /// The routine that refused the input.
+    pub operation: &'static str,
+    /// What was wrong with it.
+    pub reason: &'static str,
+}
+
+impl From<ZeroLength> for Invalid {
+    fn from(_: ZeroLength) -> Self {
+        Self { operation: ZeroLength::OPERATION, reason: ZeroLength::REASON }
+    }
+}
+
+/// A cope's result, or the input it refuses.
+pub type Result<T> = std::result::Result<T, Invalid>;
 
 /// Sketch roundoff (mm) by which a mate's axis may miss the endpoint and still be snapped to it.
 pub const AXIS_SNAP: f64 = 1e-7;
@@ -39,8 +56,8 @@ const CLEAR: f64 = 1e-5;
 /// Fewest template segments, however loose the tolerance.
 const MIN_SEGMENTS: f64 = 16.0;
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
+fn invalid(reason: &'static str) -> Invalid {
+    Invalid { operation: OP, reason }
 }
 
 /// A tube's straight end: the original path endpoint, the unit direction into the stock, the
@@ -180,7 +197,7 @@ pub fn mate_ok(m: &Mate) -> bool {
 /// turns over so that `y = axis × x` still.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a plane whose axes are not unit and orthogonal, or a length
+/// [`Invalid`] for a plane whose axes are not unit and orthogonal, or a length
 /// out of range.
 pub fn terminal_at(origin: Vec3, x: Vec3, y: Vec3, length: f64, at_end: bool) -> Result<Terminal> {
     let normal = x.cross(y);
@@ -239,7 +256,7 @@ pub struct Fit {
 /// `along` is the endpoint's station on the mate's axis.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for an end, mate or radius out of range.
+/// [`Invalid`] for an end, mate or radius out of range.
 pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<core::result::Result<Fit, Refusal>> {
     if !terminal_ok(t) || !mate_ok(m) || !radius.is_finite() || !(0.005..=5000.0).contains(&radius) {
         return Err(invalid("a tube end, mate cylinder or tube radius is out of range"));
@@ -329,7 +346,7 @@ pub struct Cope<'a> {
 /// `r*h^2/8`; each gets half the tolerance.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for an end, radius, mate, seam or tolerance out of range.
+/// [`Invalid`] for an end, radius, mate, seam or tolerance out of range.
 pub fn template(
     cope: &Cope<'_>,
     seam: f64,

@@ -5,8 +5,8 @@
 //! cut.
 //!
 //! Not upstream: SolidCraft's frame-member trim geometry (its document's `eval_frame.rs`), moved
-//! into the kernel so the layers above compute no geometry (docs/layers.md §1). The trim workflow
-//! that sequences these is `solidcore-ops`' (`frame_trim`).
+//! into this crate, which asks the kernel where lines meet ([`Lines`]). The trim workflow that
+//! sequences these is `crate::ops::frame_trim`.
 //!
 //! | Rust              | What it answers                                                  |
 //! |-------------------|------------------------------------------------------------------|
@@ -21,11 +21,9 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
-use solidcore::eval::Frame;
-use solidcore::geom::geom_utility::p1::{line_line_closest_point, line_plane_intersect};
-use solidcore::geom::vector3d::{Point3, Vec3};
-use solidcore::math::{Point2, Vec2};
-use solidcore::prism::profile::{axes, to_local, to_world};
+use solidcraft_kernel_api::Lines;
+
+use crate::vec::{Frame, Point2, Point3, Vec2, Vec3, axes, to_local, to_world};
 
 /// A plane meets a member when its normal leans at least this far (the cosine) from square to the
 /// member's line: a plane closer to running along the member does not cut it.
@@ -192,17 +190,17 @@ impl Member {
 }
 
 /// How far along `dir` from `p` the line crosses `plane`.
-fn crossing(dir: Vec3, p: Point3, plane: &Frame) -> Result<f64, Refusal> {
+fn crossing<K: Lines>(kernel: &K, dir: Vec3, p: Point3, plane: &Frame) -> Result<f64, Refusal> {
     let (o, _, _, n) = axes(plane);
-    crossing_at(dir, p, o, n)
+    crossing_at(kernel, dir, p, o, n)
 }
 
 /// [`crossing`] of the plane through `o` with normal `n`.
-fn crossing_at(dir: Vec3, p: Point3, o: Point3, n: Vec3) -> Result<f64, Refusal> {
+fn crossing_at<K: Lines>(kernel: &K, dir: Vec3, p: Point3, o: Point3, n: Vec3) -> Result<f64, Refusal> {
     if !(n.dot(dir).abs() >= MIN_CROSSING) {
         return Err(Refusal::RunsAlong);
     }
-    line_plane_intersect(p, dir, o, n).map_err(|_| Refusal::RunsAlong)
+    kernel.line_plane_crossing(p.to_array(), dir.to_array(), o.to_array(), n.to_array()).ok_or(Refusal::RunsAlong)
 }
 
 /// The middle line of `m` and where its `ends` (start, end: a plane each, or square at the line's
@@ -210,11 +208,11 @@ fn crossing_at(dir: Vec3, p: Point3, o: Point3, n: Vec3) -> Result<f64, Refusal>
 ///
 /// # Errors
 /// [`Refusal::RunsAlong`] when an end's plane runs along the member.
-pub fn axis(m: &Member, ends: &[Option<Frame>; 2]) -> Result<Axis, Refusal> {
+pub fn axis<K: Lines>(kernel: &K, m: &Member, ends: &[Option<Frame>; 2]) -> Result<Axis, Refusal> {
     let centre = to_world(&m.frame, m.middle(), 0.0);
     let at = |end: &Option<Frame>, default: f64| match end {
         None => Ok(default),
-        Some(plane) => crossing(m.dir, centre, plane),
+        Some(plane) => crossing(kernel, m.dir, centre, plane),
     };
     let [start, end] = ends;
     let (t0, t1) = (at(start, 0.0)?, at(end, m.length)?);
@@ -228,7 +226,7 @@ pub fn axis(m: &Member, ends: &[Option<Frame>; 2]) -> Result<Axis, Refusal> {
 ///
 /// # Errors
 /// [`Refusal::WrongWay`], [`Refusal::TooFar`] or [`Refusal::EndsCross`].
-pub fn extent(m: &Member, ends: &[Option<Frame>; 2]) -> Result<Extent, Refusal> {
+pub fn extent<K: Lines>(kernel: &K, m: &Member, ends: &[Option<Frame>; 2]) -> Result<Extent, Refusal> {
     let corners = m.corners();
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
     // How far along the line an end plane is at each corner.
@@ -243,7 +241,7 @@ pub fn extent(m: &Member, ends: &[Option<Frame>; 2]) -> Result<Extent, Refusal> 
         }
         let mut out = [default; 4];
         for (t, c) in out.iter_mut().zip(corners) {
-            *t = line_plane_intersect(c, m.dir, o, n).map_err(|_| Refusal::WrongWay)?;
+            *t = kernel.line_plane_crossing(c.to_array(), m.dir.to_array(), o.to_array(), n.to_array()).ok_or(Refusal::WrongWay)?;
         }
         Ok(out)
     };
@@ -282,14 +280,14 @@ fn which_end(t: f64, axis: &Axis, end: End) -> usize {
 /// The end of `m` (axis `axis`) that moves to `plane`, and where it is then cut: `gap` short of
 /// `plane`, its normal out of the member. `None` when `m` runs along `plane`.
 #[must_use]
-pub fn to_plane(m: &Member, axis: &Axis, end: End, plane: &Frame, gap: f64) -> Option<(usize, Cut)> {
+pub fn to_plane<K: Lines>(kernel: &K, m: &Member, axis: &Axis, end: End, plane: &Frame, gap: f64) -> Option<(usize, Cut)> {
     let (o, _, _, n) = axes(plane);
-    cut_at(m, axis, end, o, n, gap)
+    cut_at(kernel, m, axis, end, o, n, gap)
 }
 
 /// [`to_plane`] of the plane through `o` with normal `n` (any length).
-fn cut_at(m: &Member, axis: &Axis, end: End, o: Point3, n: Vec3, gap: f64) -> Option<(usize, Cut)> {
-    let t = crossing_at(m.dir, axis.centre, o, n).ok()?;
+fn cut_at<K: Lines>(kernel: &K, m: &Member, axis: &Axis, end: End, o: Point3, n: Vec3, gap: f64) -> Option<(usize, Cut)> {
+    let t = crossing_at(kernel, m.dir, axis.centre, o, n).ok()?;
     let which = which_end(t, axis, end);
     // The member stays on the side its kept end is: the normal turned towards it.
     let keep = if which == 0 { m.dir } else { -m.dir };
@@ -302,8 +300,8 @@ fn cut_at(m: &Member, axis: &Axis, end: End, o: Point3, n: Vec3, gap: f64) -> Op
 /// is then cut: `gap` short of that plane, its normal out of the member. `None` for a point that
 /// is not finite.
 #[must_use]
-pub fn to_point(m: &Member, axis: &Axis, end: End, at: Point3, gap: f64) -> Option<(usize, Cut)> {
-    cut_at(m, axis, end, at, m.dir, gap)
+pub fn to_point<K: Lines>(kernel: &K, m: &Member, axis: &Axis, end: End, at: Point3, gap: f64) -> Option<(usize, Cut)> {
+    cut_at(kernel, m, axis, end, at, m.dir, gap)
 }
 
 /// The end of `m` (axis `axis`) that moves to the plane through the line at `at` along `along`
@@ -314,13 +312,13 @@ pub fn to_point(m: &Member, axis: &Axis, end: End, at: Point3, gap: f64) -> Opti
 /// # Errors
 /// [`Refusal::RunsAlong`] when the line runs along `m` (no such plane crosses it), and
 /// [`Refusal::Degenerate`] when `along` has no direction.
-pub fn to_line(m: &Member, axis: &Axis, end: End, at: Point3, along: Vec3, gap: f64) -> Result<Option<(usize, Cut)>, Refusal> {
+pub fn to_line<K: Lines>(kernel: &K, m: &Member, axis: &Axis, end: End, at: Point3, along: Vec3, gap: f64) -> Result<Option<(usize, Cut)>, Refusal> {
     let along = along.unitize().map_err(|_| Refusal::Degenerate)?;
     let n = m.dir - along * m.dir.dot(along);
     if !(n.length() >= MIN_CROSSING) {
         return Err(Refusal::RunsAlong);
     }
-    Ok(cut_at(m, axis, end, at, n, gap))
+    Ok(cut_at(kernel, m, axis, end, at, n, gap))
 }
 
 /// Where a member is run on to be coped to a body in a box: the end that moves, its square cut
@@ -416,7 +414,8 @@ pub fn run_on(m: &Member, axis: &Axis, end: End, lo: Point3, hi: Point3, inside:
 ///
 /// # Errors
 /// [`Refusal::FacesAway`] when the side asked for faces away from `m`.
-pub fn butt(
+pub fn butt<K: Lines>(
+    kernel: &K,
     m: &Member,
     axis: &Axis,
     end: End,
@@ -431,7 +430,7 @@ pub fn butt(
     }
     // Where the two middle lines come closest: along `m` from its centre, along the target from
     // its.
-    let Ok((t, s)) = line_line_closest_point(axis.centre, d, target_axis.centre, td) else {
+    let Some((t, s)) = kernel.line_line_closest(axis.centre.to_array(), d.to_array(), target_axis.centre.to_array(), td.to_array()) else {
         return Ok(None);
     };
     // That point must lie in the target's section and along its length.

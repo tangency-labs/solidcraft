@@ -1,22 +1,19 @@
 //! Exact line/arc stock paths: terminal tangents, traversal, section frames and bend clearance.
 //!
-//! Moved from SolidCraft's frame-member evaluator. The sweep itself remains
-//! [`solidcore::sweep::segments::sweep_along_segments`]; this module prepares its exact inputs.
+//! Moved from SolidCraft's frame-member evaluator. The sweep itself is the kernel's (a sweep along
+//! line and arc segments); this module prepares its exact inputs.
 //! Frames follow Bishop's parallel transport: constant on a line, Rodrigues rotation on an
 //! arc, carrying the previous span's frame into the next (docs/procedural-sweep.md §3.2).
 //! Section enclosures use the convex-hull property (Piegl and Tiller, The NURBS Book, §4.2).
 //! Circular supports use Cauchy-Schwarz, with outward-rounded interval arithmetic
-//! (docs/definitions-and-certificates.md §4.2).
+//! (docs/definitions-and-certificates.md §4.2): the kernel's certified reach of a region along a
+//! direction ([`Regions::region_reach_lower`]).
 //! Not upstream. Deviations: none. No recursion; at most 1000 path pieces.
 
-use solidcore::blend::fillet_section::interval::Ivl;
-use solidcore::curve::path::Segment;
-pub use solidcore::error::frame_member::Refusal;
-use solidcore::eval::Frame;
-use solidcore::math::det;
-use solidcore::math::{Point2, Point3, Vec3};
-use solidcore::prism::profile::{Region2, Seg2};
-use solidcore::surface::procedural_sweep::path::rodrigues as rotate;
+use solidcraft_kernel_api::{PlaneDirection, Region2, Regions, Seg2};
+
+pub use crate::refusal::Refusal;
+use crate::vec::{Frame, Point2, Point3, Segment, Vec3, det, record_v2, rodrigues as rotate, seg_end, seg_start, v2};
 
 /// Minimum stock length and radius (mm), as the frame-member command has always used.
 pub const MIN_LENGTH: f64 = 1e-6;
@@ -129,7 +126,7 @@ impl Piece {
         match *segment {
             Seg2::Line { a, b } => Self::line(at(a), at(b)),
             Seg2::Arc { center, sweep, .. } => {
-                Self::arc(at(segment.start()), at(segment.end()), at(center), x.cross(y) * sweep.signum(), sweep.abs())
+                Self::arc(at(seg_start(segment)), at(seg_end(segment)), at(v2(center)), x.cross(y) * sweep.signum(), sweep.abs())
             }
             _ => Err(Refusal::Arc),
         }
@@ -297,59 +294,13 @@ pub fn terminal_planes(path: &[Piece], at: Point2, turn: f64) -> Result<[Frame; 
     Ok([start, end])
 }
 
-fn section_inward(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Result<f64, Refusal> {
-    let mut lo = f64::INFINITY;
-    let project = |p: Point2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
-    let extend = |p: Point2| {
-        if !p.x.is_finite() || !p.y.is_finite() {
-            return Err(Refusal::Profile);
-        }
-        let bound = project(p);
-        if !bound.is_finite() {
-            return Err(Refusal::Profile);
-        }
-        Ok(bound.lo)
-    };
-    for seg in &region.outer.segs {
-        match *seg {
-            Seg2::Line { a, b } => {
-                lo = lo.min(extend(a)?).min(extend(b)?);
-            }
-            Seg2::Arc { center, radius, start, sweep } => {
-                if !radius.is_finite() || !start.is_finite() || !sweep.is_finite() {
-                    return Err(Refusal::Profile);
-                }
-                // The supporting circle's directional minimum is c.d - r|d|.
-                // This encloses every angle of an arc, is tight for a full circle,
-                // and does not grow when the section rotates as a box would.
-                extend(center)?;
-                let bound = project(center) - Ivl::from(radius.abs()) * (dx * dx + dy * dy).sqrt();
-                if !bound.is_finite() {
-                    return Err(Refusal::Profile);
-                }
-                lo = lo.min(bound.lo);
-            }
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                for p in [p0, p1, p2, p3] {
-                    lo = lo.min(extend(p)?);
-                }
-            }
-            Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => {
-                for p in [a, apex, b] {
-                    lo = lo.min(extend(p)?);
-                }
-            }
-            Seg2::Bezier { n, ref p } => {
-                for &p in p.get(..=usize::from(n)).ok_or(Refusal::Profile)? {
-                    lo = lo.min(extend(p)?);
-                }
-            }
-            Seg2::Conic { .. } => return Err(Refusal::Profile),
-        }
-    }
-    if !lo.is_finite() {
-        return Err(Refusal::Profile);
-    }
+/// How far `region` reaches in from `at` along `along`, as the kernel bounds it from below
+/// ([`Regions::region_reach_lower`]), never above zero.
+///
+/// # Errors
+/// [`Refusal::Profile`] when the kernel has no certified bound.
+fn section_inward<K: Regions>(kernel: &K, region: &Region2, at: Point2, along: PlaneDirection) -> Result<f64, Refusal> {
+    let lo = kernel.region_reach_lower(region, record_v2(at), along).ok_or(Refusal::Profile)?;
     Ok(lo.min(0.0))
 }
 
@@ -358,7 +309,7 @@ fn section_inward(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Result<f64,
 ///
 /// # Errors
 /// [`Refusal::Count`], [`Refusal::Frame`], [`Refusal::Profile`] or [`Refusal::Bend`].
-pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Point2, turn: f64) -> Result<(), Refusal> {
+pub fn check_bend_clearance<K: Regions>(kernel: &K, path: &[Piece], region: &Region2, at: Point2, turn: f64) -> Result<(), Refusal> {
     if path.len() > 1000 {
         return Err(Refusal::Count);
     }
@@ -368,12 +319,12 @@ pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Point2, turn: 
     }
     let (mut x, mut y) = member_axes(first.t0, turn).ok_or(Refusal::Frame)?;
     // Validate the section even for a path without bends.
-    section_inward(region, at, Ivl::from(1.0), Ivl::from(0.0))?;
+    section_inward(kernel, region, at, PlaneDirection::Plane(solidcraft_kernel_api::Vec2::new(1.0, 0.0)))?;
     for (i, p) in path.iter().enumerate() {
         if let Segment::Arc { centre, axis, angle, .. } = p.segment {
             let radial = unit(p.a - centre).ok_or(Refusal::Arc)?;
-            let dot = |v: Vec3| Ivl::from(v.x) * Ivl::from(radial.x) + Ivl::from(v.y) * Ivl::from(radial.y) + Ivl::from(v.z) * Ivl::from(radial.z);
-            let inward = section_inward(region, at, dot(x), dot(y))?;
+            let along = PlaneDirection::Projected { x: x.to_array(), y: y.to_array(), onto: radial.to_array() };
+            let inward = section_inward(kernel, region, at, along)?;
             if p.a.distance(centre) + inward <= MIN_LENGTH + 2e-3 {
                 return Err(Refusal::Bend(i));
             }
@@ -387,8 +338,9 @@ pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Point2, turn: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::Loop2;
+    use crate::vec::Vec2;
+    use solidcraft_kernel::Solidcore;
+    use solidcraft_kernel_api::{Loop2, Vec2 as V};
     use std::f64::consts::FRAC_PI_2;
 
     fn compound_path() -> Vec<Piece> {
@@ -482,10 +434,10 @@ mod tests {
     }
 
     fn rectangle(half_width: f64) -> Region2 {
-        let a = Vec2::new(-half_width, -2.0);
-        let b = Vec2::new(half_width, -2.0);
-        let c = Vec2::new(half_width, 2.0);
-        let d = Vec2::new(-half_width, 2.0);
+        let a = V::new(-half_width, -2.0);
+        let b = V::new(half_width, -2.0);
+        let c = V::new(half_width, 2.0);
+        let d = V::new(-half_width, 2.0);
         Region2 {
             outer: Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, Seg2::Line { a: c, b: d }, Seg2::Line { a: d, b: a }] },
             holes: vec![],
@@ -495,9 +447,9 @@ mod tests {
     #[test]
     fn bend_clearance_accounts_for_the_anchored_section_enclosure() {
         let path = compound_path();
-        check_bend_clearance(&path, &rectangle(10.0), Vec2::ZERO, 0.0).unwrap();
-        assert_eq!(check_bend_clearance(&path, &rectangle(101.0), Vec2::ZERO, 0.0), Err(Refusal::Bend(1)));
-        assert_eq!(check_bend_clearance(&path, &rectangle(10.0), Vec2::new(-91.0, 0.0), 0.0), Err(Refusal::Bend(1)));
+        check_bend_clearance(&Solidcore, &path, &rectangle(10.0), Vec2::ZERO, 0.0).unwrap();
+        assert_eq!(check_bend_clearance(&Solidcore, &path, &rectangle(101.0), Vec2::ZERO, 0.0), Err(Refusal::Bend(1)));
+        assert_eq!(check_bend_clearance(&Solidcore, &path, &rectangle(10.0), Vec2::new(-91.0, 0.0), 0.0), Err(Refusal::Bend(1)));
     }
 
     #[test]
@@ -532,15 +484,15 @@ mod tests {
     fn round_section_clearance_is_independent_of_section_rotation() {
         let path = [compound_path()[1]];
         let circle = |radius| Region2 {
-            outer: Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: std::f64::consts::TAU }] },
+            outer: Loop2 { segs: vec![Seg2::Arc { center: V::ZERO, radius, start: 0.0, sweep: std::f64::consts::TAU }] },
             holes: vec![],
         };
         // The true inward reach is 80 for every rotation: the bend clears
         // its axis by 100 - 80 = 20 mm. A rotated box reaches 80 sqrt(2).
         for turn in [0.0, std::f64::consts::FRAC_PI_4, FRAC_PI_2] {
-            assert_eq!(check_bend_clearance(&path, &circle(80.0), Vec2::ZERO, turn), Ok(()));
+            assert_eq!(check_bend_clearance(&Solidcore, &path, &circle(80.0), Vec2::ZERO, turn), Ok(()));
             // Actual axis contact remains a refusal, including after rotation.
-            assert_eq!(check_bend_clearance(&path, &circle(100.0), Vec2::ZERO, turn), Err(Refusal::Bend(0)));
+            assert_eq!(check_bend_clearance(&Solidcore, &path, &circle(100.0), Vec2::ZERO, turn), Err(Refusal::Bend(0)));
         }
     }
 
@@ -550,7 +502,7 @@ mod tests {
             assert_eq!(Piece::spatial_arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z, value), Err(Refusal::Arc));
             assert_eq!(Piece::arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z, value), Err(Refusal::Arc));
             assert_eq!(Piece::retained_line(Vec3::ZERO, Vec3::X, [0.0, value]), Err(Refusal::Line));
-            assert_eq!(check_bend_clearance(&compound_path(), &rectangle(10.0), Vec2::new(value, 0.0), 0.0), Err(Refusal::Frame));
+            assert_eq!(check_bend_clearance(&Solidcore, &compound_path(), &rectangle(10.0), Vec2::new(value, 0.0), 0.0), Err(Refusal::Frame));
         }
         assert_eq!(Piece::spatial_arc(Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Z * 2.0, 1.0), Err(Refusal::Arc));
     }

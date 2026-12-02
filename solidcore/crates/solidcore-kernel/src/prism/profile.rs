@@ -2083,3 +2083,27 @@ pub fn rational_curve(knots: &[f64], homogeneous: &[[f64; 4]]) -> Result<Curve> 
     };
     Ok(Curve::from(BSplineCurve::create_canonical(&data)?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::conic_factor;
+    use crate::math::det;
+
+    /// A conic's share of its control triangle: a parabola (w = 1) takes 2/3; a hyperbola
+    /// (w = cosh 1) takes cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1; across w = 1 the share is
+    /// continuous; a weight that isn't positive has none. (Moved with the gusset tests from
+    /// SolidCraft's frames crate, which read the share through its gusset areas.)
+    #[test]
+    fn conic_shares_are_the_closed_forms() {
+        let share = |w: f64| conic_factor(w).map(|(value, _)| value);
+        assert!((share(1.).unwrap() - 2. / 3.).abs() < 1e-15);
+        let (c, sh) = (det::cosh(1f64), det::sinh(1f64));
+        assert!((share(c).unwrap() - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12);
+        for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
+            assert!((share(w).unwrap() - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8, "{w}");
+        }
+        for w in [0., -0.5, f64::NAN] {
+            assert!(share(w).is_none(), "{w}");
+        }
+    }
+}

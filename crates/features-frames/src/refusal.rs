@@ -1,4 +1,5 @@
-//! A frame member's refusals (named by ops' error).
+//! A frame member's refusals: why an exact stock path or its section can't be used. The words are
+//! the ones users have always read; a refusal is the guarded call's failure (`FrameMember`).
 
 /// Why an exact stock path or its section cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

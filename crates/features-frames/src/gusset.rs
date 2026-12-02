@@ -1,21 +1,29 @@
 //! Exact support extents, contact strips and the outline of a fabrication gusset.
 //!
 //! Not upstream: extracted from SolidCraft's attached gusset operation. Planar area
-//! uses the existing certified profile integral; curved extents retain the bounded
-//! positive-weight subdivision. The operation layer performs planar booleans.
+//! is the kernel's certified profile integral ([`Affine::loop_signed_area`]); curved extents
+//! retain the bounded positive-weight subdivision. The operation layer performs planar booleans.
 //!
 //! References: Farin, Curves and Surfaces for CAGD, sections 5.2 and 12.4;
 //! Piegl and Tiller, The NURBS Book, sections 1.4 and 7.3.
 //! Deviations: no upstream counterpart. Extent recursion is bounded to 24 halvings.
 
-use solidcore::error::{Result, SolidError};
-use solidcore::eval::Frame;
-use solidcore::math::det;
-use solidcore::math::{Transform, Vec2, Vec3};
-use solidcore::prism::profile::{self, Loop2, Region2, Seg2};
+use solidcraft_kernel_api::{Affine, Loop2, Region2, Seg2};
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input("prism::gusset", reason)
+use crate::vec::{Frame, Transform, Vec2, Vec3, axes, det, loop_reversed, point_project_to_plane, record_v2, seg_end, seg_start, to_local, v2};
+
+/// The highest degree a Bézier segment takes.
+const MAX_BEZIER_DEGREE: usize = 9;
+
+/// Why a gusset's support or plate is refused: the reason alone, as gussets have always shown it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+/// A gusset's result, or why it is refused.
+pub type Result<T> = std::result::Result<T, Refused>;
+
+fn invalid(reason: &'static str) -> Refused {
+    Refused(reason.to_string())
 }
 
 /// Evaluated dimensions in millimetres.
@@ -87,8 +95,8 @@ pub struct Plan {
 
 /// Check that split support faces share the first face's plane.
 pub fn same_plane(first: &Frame, other: &Frame, size: f64, tolerance: f64) -> Result<()> {
-    let (o, _, _, n) = profile::axes(first);
-    let (other_o, _, _, other_n) = profile::axes(other);
+    let (o, _, _, n) = axes(first);
+    let (other_o, _, _, other_n) = axes(other);
     let tilt = other_n.cross(n).length() * size.max(1.0);
     if !tilt.is_finite() || tilt > tolerance || (other_o - o).dot(n).abs() > tolerance {
         return Err(invalid("gusset support's faces don't lie in one plane"));
@@ -98,27 +106,31 @@ pub fn same_plane(first: &Frame, other: &Frame, size: f64, tolerance: f64) -> Re
 
 /// Project a saved support pick onto the current exact support plane.
 pub fn support_pick(plane: &Frame, at: Vec3) -> Vec3 {
-    let (origin, _, _, normal) = profile::axes(plane);
-    solidcore::geom::geom_utility::p1::point_project_to_plane(at, origin, normal)
+    let (origin, _, _, normal) = axes(plane);
+    point_project_to_plane(at, origin, normal)
 }
 
-/// Signed area from the kernel's existing certified Green integral.
-pub fn loop_signed_area(lp: &Loop2) -> Result<f64> {
-    lp.signed_area().map(|area| area.value)
+/// Signed area from the kernel's certified Green integral ([`Affine::loop_signed_area`]). A
+/// refusal keeps the kernel's reason alone (its words less the routine that refused).
+pub fn loop_signed_area<K: Affine>(kernel: &K, lp: &Loop2) -> Result<f64> {
+    kernel.loop_signed_area(lp).map(|area| area.value).map_err(|e| {
+        let words = e.0.as_str();
+        Refused(words.split_once(": invalid input: ").map_or(words, |(_, reason)| reason).to_string())
+    })
 }
 
 /// Orient exact segments without replacing any curved boundary.
-pub fn counter_clockwise(lp: Loop2) -> Result<Loop2> {
-    Ok(if loop_signed_area(&lp)? >= 0.0 { lp } else { lp.reversed() })
+pub fn counter_clockwise<K: Affine>(kernel: &K, lp: Loop2) -> Result<Loop2> {
+    Ok(if loop_signed_area(kernel, &lp)? >= 0.0 { lp } else { loop_reversed(&lp) })
 }
 
 /// Total material area with holes removed, preserving the operation's summation order.
-pub fn regions_area(regions: &[Region2]) -> Result<f64> {
+pub fn regions_area<K: Affine>(kernel: &K, regions: &[Region2]) -> Result<f64> {
     let mut total = 0.0;
     for region in regions {
-        let mut area = loop_signed_area(&region.outer)?.abs();
+        let mut area = loop_signed_area(kernel, &region.outer)?.abs();
         for hole in &region.holes {
-            area -= loop_signed_area(hole)?.abs();
+            area -= loop_signed_area(kernel, hole)?.abs();
         }
         total += area;
     }
@@ -133,8 +145,8 @@ pub fn chain(segs: Vec<Seg2>, tolerance: f64) -> Result<Loop2> {
     let mut segs: Vec<_> = iter.collect();
     let mut out = vec![first];
     while !segs.is_empty() {
-        let end = out.last().map(Seg2::end).ok_or_else(|| invalid("gusset support face has an empty loop"))?;
-        let next = segs.iter().position(|s| s.start().distance(end) <= close || s.end().distance(end) <= close);
+        let end = out.last().map(seg_end).ok_or_else(|| invalid("gusset support face has an empty loop"))?;
+        let next = segs.iter().position(|s| seg_start(s).distance(end) <= close || seg_end(s).distance(end) <= close);
         let i = next.ok_or_else(|| invalid("gusset support face has an open loop"))?;
         // Preserve swap_remove's traversal order, using checked accesses only.
         let s = *segs.get(i).ok_or_else(|| invalid("gusset support face has an open loop"))?;
@@ -142,9 +154,9 @@ pub fn chain(segs: Vec<Seg2>, tolerance: f64) -> Result<Loop2> {
         if let Some(slot) = segs.get_mut(i) {
             *slot = last;
         }
-        out.push(if s.start().distance(end) <= close { s } else { s.reversed() });
+        out.push(if seg_start(&s).distance(end) <= close { s } else { crate::vec::seg_reversed(&s) });
     }
-    if out.first().zip(out.last()).is_none_or(|(a, b)| a.start().distance(b.end()) > close) {
+    if out.first().zip(out.last()).is_none_or(|(a, b)| seg_start(a).distance(seg_end(b)) > close) {
         return Err(invalid("gusset support face has an open loop"));
     }
     Ok(Loop2 { segs: out })
@@ -160,20 +172,20 @@ fn angle(p: Vec2) -> f64 {
     det::atan2(p.y, p.x)
 }
 fn seg_ends(s: &Seg2) -> (Vec2, Vec2) {
-    (s.start(), s.end())
+    (seg_start(s), seg_end(s))
 }
 /// A Bézier-form piece's control points with their weights (1 for a polynomial piece). A
 /// rational piece needs positive weights: then it lies in its control points' convex hull, which
 /// bounds its extent; any other weight is refused.
 fn bezier_form(s: &Seg2) -> Result<Option<Vec<(Vec2, f64)>>> {
     let control = match s {
-        Seg2::Cubic { p0, p1, p2, p3 } => [*p0, *p1, *p2, *p3].map(|p| (p, 1.)).to_vec(),
-        Seg2::Conic { a, apex, b, w } => vec![(*a, 1.), (*apex, *w), (*b, 1.)],
+        Seg2::Cubic { p0, p1, p2, p3 } => [*p0, *p1, *p2, *p3].map(|p| (v2(p), 1.)).to_vec(),
+        Seg2::Conic { a, apex, b, w } => vec![(v2(*a), 1.), (v2(*apex), *w), (v2(*b), 1.)],
         Seg2::Bezier { n, p } => {
-            if usize::from(*n) > profile::MAX_BEZIER_DEGREE {
+            if usize::from(*n) > MAX_BEZIER_DEGREE {
                 return Err(invalid("gusset support edge's Bézier degree is past 9"));
             }
-            p.iter().take(usize::from(*n) + 1).map(|p| (*p, 1.)).collect()
+            p.iter().take(usize::from(*n) + 1).map(|p| (v2(*p), 1.)).collect()
         }
         Seg2::Line { .. } | Seg2::Arc { .. } => return Ok(None),
     };
@@ -199,7 +211,7 @@ pub fn seg_extent(s: &Seg2, e: Vec2) -> Result<(f64, f64)> {
             for extreme in [angle(e), angle(e) + std::f64::consts::PI] {
                 let turns = ((t0 - extreme) / std::f64::consts::TAU).ceil();
                 if extreme + turns * std::f64::consts::TAU <= t1 {
-                    let v = (*center + polar(extreme) * *radius).dot(e);
+                    let v = (v2(*center) + polar(extreme) * *radius).dot(e);
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
@@ -257,7 +269,7 @@ pub(crate) fn scalar_extent(h: Vec<(f64, f64)>, depth: u32) -> Result<(f64, f64)
 impl Face {
     fn along(&self, d: Vec3) -> (Vec2, f64) {
         let ds = self.to_source.transform_vector(d);
-        let (origin, x, y, _) = profile::axes(&self.source);
+        let (origin, x, y, _) = axes(&self.source);
         let k = self.to_author.transform_point(origin).dot(d);
         (Vec2::new(x.dot(ds), y.dot(ds)), k)
     }
@@ -277,16 +289,16 @@ impl Face {
 }
 
 fn polygon(points: &[Vec2]) -> Loop2 {
-    Loop2 { segs: points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() }
+    Loop2 { segs: points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: record_v2(*a), b: record_v2(*b) }).collect() }
 }
 
-fn contact(face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2], levels: [f64; 2]) -> Result<Contact> {
+fn contact<K: Affine>(kernel: &K, face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2], levels: [f64; 2]) -> Result<Contact> {
     let [from, to] = along;
     let [start, end] = levels;
     if to <= from {
         return Err(invalid("gusset contact was consumed by the relief/clipping"));
     }
-    let to_uv = |p| profile::to_local(&face.source, face.to_source.transform_point(p));
+    let to_uv = |p| to_local(&face.source, face.to_source.transform_point(p));
     let points = [
         to_uv(origin + leg * from + direction * start),
         to_uv(origin + leg * to + direction * start),
@@ -294,7 +306,7 @@ fn contact(face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2
         to_uv(origin + leg * from + direction * end),
     ];
     Ok(Contact {
-        region: Region2 { outer: counter_clockwise(polygon(&points))?, holes: Vec::new() },
+        region: Region2 { outer: counter_clockwise(kernel, polygon(&points))?, holes: Vec::new() },
         maximum_uncovered: (to - from) * (end - start) * 1e-6 + 1e-8,
     })
 }
@@ -305,7 +317,7 @@ fn unit(v: Vec3) -> Option<Vec3> {
 }
 
 /// Construct the profile and exact contact strips; ops checks each strip's remaining area.
-pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
+pub fn plan<K: Affine>(kernel: &K, [a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
     let Dimensions { leg1: l1, leg2: l2, thickness: t, relief: r, clip: c, offset } = d;
     for (value, positive) in [(l1, true), (l2, true), (t, true), (r, false), (c, false), (offset, false)] {
         if !value.is_finite() || value.abs() > 1e6 || (positive && value < 0.01) {
@@ -315,8 +327,8 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     if r < 0.0 || c < 0.0 || r + c >= l1 || r + c >= l2 {
         return Err(invalid("relief and clipping must be nonnegative and together shorter than each leg"));
     }
-    let (ao, _, _, n1) = profile::axes(&a.plane);
-    let (bo, _, _, n2) = profile::axes(&b.plane);
+    let (ao, _, _, n1) = axes(&a.plane);
+    let (bo, _, _, n2) = axes(&b.plane);
     let dot = n1.dot(n2);
     let denom = 1.0 - dot * dot;
     if !denom.is_finite() || denom < 1e-8 {
@@ -341,7 +353,8 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
         Placement::Positive => (0.0, t),
         Placement::Negative => (-t, 0.0),
     };
-    let contacts = [contact(a, origin, u, direction, [r, l1 - c], [start, end])?, contact(b, origin, v, direction, [r, l2 - c], [start, end])?];
+    let contacts =
+        [contact(kernel, a, origin, u, direction, [r, l1 - c], [start, end])?, contact(kernel, b, origin, v, direction, [r, l2 - c], [start, end])?];
     let x = unit(u).ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let n = unit(x.cross(direction.cross(u))).ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let y = unit(n.cross(x)).ok_or_else(|| invalid("gusset plane is degenerate"))?;
@@ -363,14 +376,9 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     }
     let mut points: Vec<_> = points.into_iter().map(|p| Vec2::new(p.dot(x), p.dot(y))).collect();
     points.reverse();
-    let outer = counter_clockwise(polygon(&points))?;
-    if loop_signed_area(&outer)? < 1e-6 {
+    let outer = counter_clockwise(kernel, polygon(&points))?;
+    if loop_signed_area(kernel, &outer)? < 1e-6 {
         return Err(invalid("gusset profile has no usable area"));
     }
     Ok(Plan { plane, profile: Region2 { outer, holes: Vec::new() }, start, end, contacts })
-}
-
-#[cfg(test)]
-pub(crate) fn conic_share(w: f64) -> Result<f64> {
-    profile::conic_factor(w).map(|(value, _)| value).ok_or_else(|| invalid("gusset support edge has a conic weight that isn't positive"))
 }

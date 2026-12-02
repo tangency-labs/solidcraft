@@ -181,21 +181,21 @@ mod tests {
         assert_eq!(FRAME_VERTICAL_TOLERANCE, stock::VERTICAL_TOLERANCE);
         assert_eq!(FRAME_MAX_REACH, trim::MAX_REACH);
         let line = stock_line(v(100.0, -200.0, 0.0), v(100.0, 0.0, 0.0)).unwrap();
-        assert_eq!(line, stock::line(v(100.0, -200.0, 0.0), v(100.0, 0.0, 0.0)).unwrap().data());
+        assert_eq!(line, stock::line(&Solidcore, v(100.0, -200.0, 0.0), v(100.0, 0.0, 0.0)).unwrap().data());
         let arc = stock_spatial_arc(v(100.0, 0.0, 0.0), v(0.0, 100.0, 0.0), Vec3::ZERO, v(0.0, 0.0, 1.0), 100.0).unwrap();
         assert_eq!(stock_line_length(&line).unwrap(), Some(200.0));
         assert_eq!(stock_line_length(&arc).unwrap(), None);
         // picked back to front: both turned, as ops turns them
         let mut path = [arc, line];
         orient_stock(&mut path).unwrap();
-        let mut direct = [stock::Piece::from_data(&arc).unwrap(), stock::Piece::from_data(&line).unwrap()];
-        stock::orient(&mut direct).unwrap();
+        let mut direct = [stock::Piece::from_data(&Solidcore, &arc).unwrap(), stock::Piece::from_data(&Solidcore, &line).unwrap()];
+        stock::orient(&Solidcore, &mut direct).unwrap();
         assert_eq!(path, direct.map(|p| p.data()));
         let plane = stock_section_plane(&path[0], Vec2::new(3.0, 7.0), 0.5).unwrap();
-        assert_eq!(plane, stock::section_plane(&direct[0], Vec2::new(3.0, 7.0), 0.5).unwrap());
+        assert_eq!(plane, stock::section_plane(&Solidcore, &direct[0], Vec2::new(3.0, 7.0), 0.5).unwrap());
         // a refusal keeps its kind and the kernel's words
         let refused = stock_line(Vec3::ZERO, Vec3::ZERO).unwrap_err();
-        let words = stock::line(Vec3::ZERO, Vec3::ZERO).unwrap_err().to_string();
+        let words = stock::line(&Solidcore, Vec3::ZERO, Vec3::ZERO).unwrap_err().to_string();
         assert_eq!(refused, PathFailure::Refused { why: PathRefusal::Line, words: words.clone() });
         assert_eq!(refused.to_string(), words);
         let mut gap = [line, stock_line(v(100.0, 10.0, 0.0), v(100.0, 20.0, 0.0)).unwrap()];
@@ -215,10 +215,10 @@ mod tests {
         let across = Plane { origin: v(250.0, 0.0, 0.0), x: v(0.0, 1.0, 0.0), y: v(0.0, 0.0, 1.0) };
         let none = [None, None];
         let cuts = trim_member(&rail, &none, End::Nearer, &[TrimTarget::Plane(&across)], 0.0).unwrap();
-        assert_eq!(cuts, trim::trim(&direct, &none, End::Nearer, &[trim::Target::Plane(&across)], 0.0).unwrap());
+        assert_eq!(cuts, trim::trim(&Solidcore, &direct, &none, End::Nearer, &[trim::Target::Plane(&across)], 0.0).unwrap());
         let ends = [None, Some(across)];
-        assert_eq!(member_axis(&rail, &ends).unwrap(), trim::axis(&direct, &ends).unwrap());
-        assert_eq!(member_extent(&rail, &ends).unwrap(), trim::extent(&direct, &ends).unwrap());
+        assert_eq!(member_axis(&rail, &ends).unwrap(), trim::axis(&Solidcore, &direct, &ends).unwrap());
+        assert_eq!(member_extent(&rail, &ends).unwrap(), trim::extent(&Solidcore, &direct, &ends).unwrap());
         let along = Plane { origin: v(250.0, 0.0, 0.0), x: v(1.0, 0.0, 0.0), y: v(0.0, 0.0, 1.0) };
         assert_eq!(member_axis(&rail, &[None, Some(along)]), Err(MemberRefusal::RunsAlong));
         assert_eq!(trim_member(&rail, &none, End::Nearer, &[TrimTarget::Plane(&along)], 0.0), Err(TrimRefusal::MeetsNone));

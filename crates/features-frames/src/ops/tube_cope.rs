@@ -1,18 +1,15 @@
 //! Round-tube copes on record values: a tube's straight end cut to fit the outside cylinders of
 //! mating tubes, and the cut unwrapped as a 1:1 template. Every quantity is the kernel's
-//! ([`crate::tube_cope`]); this converts the record's vectors to the kernel's and back
-//! and passes the kernel's refusals on.
+//! ([`crate::tube_cope`]); this converts the record's vectors to the crate's and back
+//! and passes the refusals on.
 
 use crate::tube_cope as k;
-use solidcore_convert::{record_vec3, vec3};
-use solidcore_record::{Plane, Vec3};
+use crate::vec::{record_v3 as record_vec3, v3 as vec3};
+use solidcraft_kernel_api::{Plane, Vec3};
 
-pub use crate::tube_cope::{AXIS_SNAP, MIN_SINE, Refusal, TemplateRefusal};
+pub use crate::tube_cope::{AXIS_SNAP, Invalid, MIN_SINE, Refusal, Result, TemplateRefusal};
 /// The cope's data, the record's ([`solidcore_record::tube_cope`]).
-pub use solidcore_record::tube_cope::{Box3, Cope, Fit, Mate, Template, Terminal};
-
-use solidcore_ops::Result;
-use solidcore_ops::error::status;
+pub use solidcraft_kernel_api::record::tube_cope::{Box3, Cope, Fit, Mate, Template, Terminal};
 
 fn kernel_terminal(t: &Terminal) -> k::Terminal {
     k::Terminal { origin: vec3(t.origin), axis: vec3(t.axis), x: vec3(t.x), y: vec3(t.y), length: t.length }
@@ -40,7 +37,7 @@ fn kernel_box(b: &Box3) -> k::Box3 {
 /// # Errors
 /// The kernel's refusal of a plane that is not orthonormal or a length out of range.
 pub fn terminal_at(plane: &Plane, length: f64, at_end: bool) -> Result<Terminal> {
-    k::terminal_at(vec3(plane.origin), vec3(plane.x), vec3(plane.y), length, at_end).map(|t| record_terminal(&t)).map_err(status)
+    k::terminal_at(vec3(plane.origin), vec3(plane.x), vec3(plane.y), length, at_end).map(|t| record_terminal(&t))
 }
 
 /// Whether `t` is a usable end ([`k::terminal_ok`]).
@@ -74,7 +71,7 @@ pub fn arc_box(a: Vec3, center: Vec3, pad: f64) -> Box3 {
 /// The kernel's refusal of an end, mate or radius out of range.
 pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<core::result::Result<Fit, Refusal>> {
     let others: Vec<k::Box3> = others.iter().map(kernel_box).collect();
-    let fitted = k::fit(&kernel_terminal(t), radius, &kernel_mate(m), &others).map_err(status)?;
+    let fitted = k::fit(&kernel_terminal(t), radius, &kernel_mate(m), &others)?;
     Ok(fitted.map(|f| Fit { origin: record_vec3(f.origin), depth: f.depth }))
 }
 
@@ -91,9 +88,9 @@ pub fn template(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<core::result::Result<Template, TemplateRefusal>> {
     let end = kernel_terminal(cope.end);
-    let mates: Vec<(solidcore::Vec3, f64)> = cope.mates.iter().map(|&(axis, r)| (vec3(axis), r)).collect();
+    let mates: Vec<(crate::vec::Vec3, f64)> = cope.mates.iter().map(|&(axis, r)| (vec3(axis), r)).collect();
     let kc = k::Cope { end: &end, radius: cope.radius, mates: &mates, depth: cope.depth };
-    let t = k::template(&kc, seam, tolerance, max_segments, cancelled).map_err(status)?;
+    let t = k::template(&kc, seam, tolerance, max_segments, cancelled)?;
     Ok(t.map(|t| Template {
         points: t.points,
         seam_direction: record_vec3(t.seam_direction),

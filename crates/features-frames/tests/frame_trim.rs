@@ -1,10 +1,11 @@
 //! The frame-member trim workflow's decisions (`frame_trim`): which end each target moves, two targets on one
 //! end refused, a member no target meets refused, and the kernel's refusals passed on with the
-//! target they are about. The geometry itself is the kernel's (`solidcraft_features_frames::prism_member`).
+//! target they are about. The geometry itself is `solidcraft_features_frames::prism_member`'s, run on solidcore.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use solidcraft_kernel::Solidcore;
+use solidcraft_kernel_api::{Plane, Vec2, Vec3};
 use solidcraft_features_frames::ops::frame_trim::{Cut, End, Member, Refusal, Side, Target, TrimRefusal, axis, extent, trim};
 
 /// A 45 × 45 bar centred on the line from `a` to `b` along +x, its section in y and z.
@@ -37,15 +38,15 @@ fn a_rail_butted_to_a_post_and_cut_to_a_plane_moves_each_end_once() {
     let none = [None, None];
     let far = across_x(250.0);
     let targets = [Target::Member { member: &post, ends: &none, side: None }, Target::Plane(&far)];
-    let cuts = trim(&rail, &none, End::Nearer, &targets, 0.0).unwrap();
+    let cuts = trim(&Solidcore, &rail, &none, End::Nearer, &targets, 0.0).unwrap();
     let [start, end] = cuts.map(Option::unwrap);
     // The start against the post's side at x = 22.5, facing back along the rail; the end at 250.
     assert!((start.origin.x - 22.5).abs() < 1e-9 && (start.normal.x + 1.0).abs() < 1e-9, "{start:?}");
     assert!((end.origin.x - 250.0).abs() < 1e-9 && (end.normal.x - 1.0).abs() < 1e-9, "{end:?}");
     let ends = [Some(plane(&start)), Some(plane(&end))];
-    let a = axis(&rail, &ends).unwrap();
+    let a = axis(&Solidcore, &rail, &ends).unwrap();
     assert!((a.length - 227.5).abs() < 1e-9, "{a:?}");
-    let e = extent(&rail, &ends).unwrap();
+    let e = extent(&Solidcore, &rail, &ends).unwrap();
     assert!(e.cut == [false, false] && (e.from - (22.5 - 100.0)).abs() < 1e-9 && (e.to - 150.0).abs() < 1e-9, "{e:?}");
 }
 
@@ -55,9 +56,9 @@ fn two_targets_on_one_end_or_none_meeting_the_member_are_refused() {
     let none = [None, None];
     let near = across_x(0.0);
     let targets = [Target::Member { member: &post, ends: &none, side: None }, Target::Plane(&near)];
-    assert_eq!(trim(&rail, &none, End::Nearer, &targets, 0.0).unwrap_err(), TrimRefusal::SameEnd { first: 0, second: 1, end: 0 });
+    assert_eq!(trim(&Solidcore, &rail, &none, End::Nearer, &targets, 0.0).unwrap_err(), TrimRefusal::SameEnd { first: 0, second: 1, end: 0 });
     let beside = Plane { origin: Vec3::new(0.0, 50.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
-    assert_eq!(trim(&rail, &none, End::Nearer, &[Target::Plane(&beside)], 0.0).unwrap_err(), TrimRefusal::MeetsNone);
+    assert_eq!(trim(&Solidcore, &rail, &none, End::Nearer, &[Target::Plane(&beside)], 0.0).unwrap_err(), TrimRefusal::MeetsNone);
 }
 
 #[test]
@@ -65,11 +66,11 @@ fn the_kernels_refusal_names_the_target_it_is_about() {
     let (rail, post) = (rail(100.0, 300.0), post());
     let none = [None, None];
     let away = [Target::Member { member: &post, ends: &none, side: Some(Side::Right) }];
-    assert_eq!(trim(&rail, &none, End::Nearer, &away, 0.0).unwrap_err(), TrimRefusal::Member { target: Some(0), why: Refusal::FacesAway });
+    assert_eq!(trim(&Solidcore, &rail, &none, End::Nearer, &away, 0.0).unwrap_err(), TrimRefusal::Member { target: Some(0), why: Refusal::FacesAway });
     let along = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
     let bad = [None, Some(along)];
     assert_eq!(
-        trim(&rail, &bad, End::Nearer, &[Target::Plane(&across_x(0.0))], 0.0).unwrap_err(),
+        trim(&Solidcore, &rail, &bad, End::Nearer, &[Target::Plane(&across_x(0.0))], 0.0).unwrap_err(),
         TrimRefusal::Member { target: None, why: Refusal::RunsAlong }
     );
 }

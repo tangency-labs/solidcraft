@@ -1,9 +1,8 @@
-//! solidcore's frame geometry ([`Frames`]): each the solidcore-ops call this crate's callers made
-//! before the interface existed. A piece, member or support crosses the interface as its data
-//! (`solidcore_record::frame`) and is rebuilt into ops' handle from it field for field
-//! (`from_data`), so every call is the one made before. Refusals keep the kernel's words whole.
+//! solidcore's frame geometry ([`Frames`]): the frames crate's calls, run on solidcore. A piece,
+//! member or support crosses the interface as its data (`solidcore_record::frame`) and is rebuilt
+//! into the crate's handle from it field for field (`from_data`), so every call is the one made
+//! before. Refusals keep their words whole.
 
-use solidcore_ops::Error;
 use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_features_frames::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
@@ -27,7 +26,7 @@ fn path_refusal(why: &stock::Refusal) -> PathRefusal {
     }
 }
 
-fn path_failure(e: stock::Failure) -> PathFailure {
+fn path_failure(e: stock::Failure<KernelError>) -> PathFailure {
     match e {
         stock::Failure::Geometry(why) => PathFailure::Refused { why: path_refusal(&why), words: why.to_string() },
         stock::Failure::Kernel(e) => PathFailure::Failed(e.to_string()),
@@ -35,14 +34,14 @@ fn path_failure(e: stock::Failure) -> PathFailure {
 }
 
 fn piece(data: &PieceData) -> Result<stock::Piece, PathFailure> {
-    stock::Piece::from_data(data).map_err(path_failure)
+    stock::Piece::from_data(&Solidcore, data).map_err(path_failure)
 }
 
 fn pieces(path: &[PieceData]) -> Result<Vec<stock::Piece>, PathFailure> {
     path.iter().map(piece).collect()
 }
 
-fn made(p: Result<stock::Piece, stock::Failure>) -> Result<PieceData, PathFailure> {
+fn made(p: Result<stock::Piece, stock::Failure<KernelError>>) -> Result<PieceData, PathFailure> {
     p.map(|p| p.data()).map_err(path_failure)
 }
 
@@ -61,16 +60,11 @@ fn member(data: &MemberData) -> Result<trim::Member, MemberRefusal> {
     trim::Member::from_data(data).map_err(member_refusal)
 }
 
-/// A gusset's failure, sorted as the gusset feature has always sorted it: a refusal's words as
-/// they are, input the kernel takes as invalid, a caught panic or broken invariant as internal,
-/// anything else as a failed operation.
-fn gusset_failure(error: Error) -> GussetFailure<KernelError> {
+/// A gusset's failure: a refusal's reason as it is, the kernel's own error as it is.
+fn gusset_failure(error: gusset::Failure<KernelError>) -> GussetFailure<KernelError> {
     match error {
-        Error::Refused { reason, .. } | Error::Unsupported(reason) => GussetFailure::Refused(reason.to_string()),
-        Error::Argument | Error::Profile(_) => GussetFailure::Kernel(KernelError::Invalid(error.to_string())),
-        Error::Internal(message) => GussetFailure::Kernel(KernelError::Internal(message)),
-        error @ Error::Invariant { defect: true, .. } => GussetFailure::Kernel(KernelError::Internal(error.to_string())),
-        other => GussetFailure::Kernel(KernelError::Failed(other.to_string())),
+        gusset::Failure::Refused(reason) => GussetFailure::Refused(reason),
+        gusset::Failure::Kernel(e) => GussetFailure::Kernel(e),
     }
 }
 
@@ -79,28 +73,28 @@ impl Frames for Solidcore {
     const MAX_REACH: f64 = trim::MAX_REACH;
 
     fn stock_line(&self, a: Vec3, b: Vec3) -> Result<PieceData, PathFailure> {
-        made(stock::line(a, b))
+        made(stock::line(self, a, b))
     }
 
     fn stock_spatial_arc(&self, a: Vec3, b: Vec3, center: Vec3, normal: Vec3, radius: f64) -> Result<PieceData, PathFailure> {
-        made(stock::spatial_arc(a, b, center, normal, radius))
+        made(stock::spatial_arc(self, a, b, center, normal, radius))
     }
 
     fn stock_planar(&self, plane: &Plane, segment: &Seg2) -> Result<PieceData, PathFailure> {
-        made(stock::planar(plane, segment))
+        made(stock::planar(self, plane, segment))
     }
 
     fn stock_retained_line(&self, start: Vec3, end: Vec3, interval: [f64; 2]) -> Result<PieceData, PathFailure> {
-        made(stock::retained_line(start, end, interval))
+        made(stock::retained_line(self, start, end, interval))
     }
 
     fn stock_line_length(&self, p: &PieceData) -> Result<Option<f64>, PathFailure> {
-        piece(p)?.line_length().map_err(path_failure)
+        piece(p)?.line_length(self).map_err(path_failure)
     }
 
     fn orient_stock(&self, path: &mut [PieceData]) -> Result<(), PathFailure> {
         let mut oriented = pieces(path)?;
-        stock::orient(&mut oriented).map_err(path_failure)?;
+        stock::orient(self, &mut oriented).map_err(path_failure)?;
         for (d, p) in path.iter_mut().zip(oriented) {
             *d = p.data();
         }
@@ -108,19 +102,19 @@ impl Frames for Solidcore {
     }
 
     fn member_axes(&self, direction: Vec3, turn: f64) -> Result<Option<(Vec3, Vec3)>, PathFailure> {
-        stock::member_axes(direction, turn).map_err(path_failure)
+        stock::member_axes(self, direction, turn).map_err(path_failure)
     }
 
     fn stock_section_plane(&self, first: &PieceData, at: Vec2, turn: f64) -> Result<Plane, PathFailure> {
-        stock::section_plane(&piece(first)?, at, turn).map_err(path_failure)
+        stock::section_plane(self, &piece(first)?, at, turn).map_err(path_failure)
     }
 
     fn stock_terminal_planes(&self, path: &[PieceData], at: Vec2, turn: f64) -> Result<[Plane; 2], PathFailure> {
-        stock::terminal_planes(&pieces(path)?, at, turn).map_err(path_failure)
+        stock::terminal_planes(self, &pieces(path)?, at, turn).map_err(path_failure)
     }
 
     fn check_bend_clearance(&self, path: &[PieceData], region: &Region2, at: Vec2, turn: f64) -> Result<(), PathFailure> {
-        stock::check_bend_clearance(&pieces(path)?, region, at, turn).map_err(path_failure)
+        stock::check_bend_clearance(self, &pieces(path)?, region, at, turn).map_err(path_failure)
     }
 
     fn member_along(&self, section: &Plane, start: Vec3, end: Vec3, lo: Vec2, hi: Vec2) -> Result<MemberData, MemberRefusal> {
@@ -128,11 +122,11 @@ impl Frames for Solidcore {
     }
 
     fn member_axis(&self, m: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Axis, MemberRefusal> {
-        trim::axis(&member(m)?, ends).map_err(member_refusal)
+        trim::axis(self, &member(m)?, ends).map_err(member_refusal)
     }
 
     fn member_extent(&self, m: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Extent, MemberRefusal> {
-        trim::extent(&member(m)?, ends).map_err(member_refusal)
+        trim::extent(self, &member(m)?, ends).map_err(member_refusal)
     }
 
     fn trim_member(
@@ -164,7 +158,7 @@ impl Frames for Solidcore {
                 (TrimTarget::Member { .. }, None) => return Err(refused(Some(k))(MemberRefusal::Degenerate)),
             });
         }
-        trim::trim(&trimmed, ends, end, &kernel_targets, gap).map_err(|why| match why {
+        trim::trim(self, &trimmed, ends, end, &kernel_targets, gap).map_err(|why| match why {
             trim::TrimRefusal::Member { target, why } => TrimRefusal::Member { target, why: member_refusal(why) },
             trim::TrimRefusal::SameEnd { first, second, end } => TrimRefusal::SameEnd { first, second, end },
             trim::TrimRefusal::MeetsNone => TrimRefusal::MeetsNone,
@@ -172,7 +166,7 @@ impl Frames for Solidcore {
     }
 
     fn member_run_on(&self, m: &MemberData, ends: &[Option<Plane>; 2], end: End, lo: Vec3, hi: Vec3, inside: Vec2) -> Result<RunOn, MemberRefusal> {
-        let r = trim::run_on(&member(m)?, ends, end, lo, hi, inside).map_err(member_refusal)?;
+        let r = trim::run_on(self, &member(m)?, ends, end, lo, hi, inside).map_err(member_refusal)?;
         Ok(RunOn { which: r.which, cut: r.cut, keep: r.keep, past: r.past })
     }
 
@@ -185,7 +179,7 @@ impl Frames for Solidcore {
     }
 
     fn gusset_support(&self, frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<SupportData, GussetFailure<KernelError>> {
-        gusset::support(frames, faces).map(|s| s.data()).map_err(gusset_failure)
+        gusset::support(self, frames, faces).map(|s| s.data()).map_err(gusset_failure)
     }
 
     fn gusset_prepare(
@@ -196,7 +190,7 @@ impl Frames for Solidcore {
     ) -> Result<Prepared, GussetFailure<KernelError>> {
         let a = gusset::Support::from_data(a).map_err(gusset_failure)?;
         let b = gusset::Support::from_data(b).map_err(gusset_failure)?;
-        gusset::prepare([&a, &b], dimensions, placement).map_err(gusset_failure)
+        gusset::prepare(self, [&a, &b], dimensions, placement).map_err(gusset_failure)
     }
 
     fn gusset_support_pick(&self, plane: &Plane, at: Vec3) -> Vec3 {

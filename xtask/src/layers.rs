@@ -182,7 +182,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
 /// Reaches up the layers that only tests make (dev-dependencies): a feature crate's unit tests
 /// run its kernel calls on the solidcore backend (`solidcraft-kernel`'s `Solidcore`), as the app
 /// does; its own code still calls the kernel through kernel-api alone (stage B of #25258).
-pub const DEV_ONLY_UP: &[(&str, &str)] = &[("features-cell-grid", "kernel")];
+pub const DEV_ONLY_UP: &[(&str, &str)] = &[("features-cell-grid", "kernel"), ("features-frames", "kernel")];
 
 fn dev_only_allowed(from: &str, to: &str) -> bool {
     let (from, to) = (short_name(from), short_name(to));

@@ -1,16 +1,15 @@
-//! Frames: the record's frame data (`solidcore_record::frame`) and the kernel's frame values
+//! Frames: the record's frame data (`solidcore_record::frame`) and the crate's frame values
 //! (`crate::sweep_member`, `crate::prism_member`, `crate::gusset`), both
-//! ways, field for field. Rebuilding a checked kernel value from data (`from_parts`) is the
-//! kernel's; these only copy.
+//! ways, field for field. Rebuilding a checked value from data (`from_parts`) is the value's
+//! own; these only copy.
 
 use crate::gusset as kg;
 use crate::prism_member as kt;
 use crate::sweep_member as km;
-use solidcore::curve::path::Segment as KSegment;
-use solidcore::math::Transform;
-use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Segment, Side, SupportData, SupportFrames};
-
-use solidcore_convert::{plane, record_plane, record_region2, record_vec2, record_vec3, region2, vec3};
+use crate::vec::{Frame, Segment as KSegment, Transform, record_v2 as record_vec2, record_v3 as record_vec3, v3 as vec3};
+use solidcraft_kernel_api::record::frame::{
+    Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Segment, Side, SupportData, SupportFrames,
+};
 
 /// The record's stock segment as the kernel's path segment.
 #[must_use]
@@ -41,7 +40,7 @@ pub fn record_piece(p: &km::Piece) -> PieceData {
 /// A kernel member as the record's data.
 #[must_use]
 pub fn record_member(m: &kt::Member) -> MemberData {
-    MemberData { frame: record_plane(&m.frame), dir: record_vec3(m.dir), length: m.length, lo: record_vec2(m.lo), hi: record_vec2(m.hi) }
+    MemberData { frame: m.frame.plane(), dir: record_vec3(m.dir), length: m.length, lo: record_vec2(m.lo), hi: record_vec2(m.hi) }
 }
 
 /// The record's end choice as the kernel's.
@@ -101,11 +100,11 @@ pub fn placement(p: Placement) -> kg::Placement {
 
 /// The record's support frames and material regions as the kernel's support face.
 #[must_use]
-pub fn support_face(frames: &SupportFrames, regions: &[solidcore_record::Region2]) -> kg::Face {
+pub fn support_face(frames: &SupportFrames, regions: &[solidcraft_kernel_api::Region2]) -> kg::Face {
     kg::Face {
-        plane: plane(&frames.plane),
-        source: plane(&frames.source),
-        regions: regions.iter().map(region2).collect(),
+        plane: Frame::of(&frames.plane),
+        source: Frame::of(&frames.source),
+        regions: regions.to_vec(),
         to_source: Transform { m: frames.to_source },
         to_author: Transform { m: frames.to_author },
         tolerance: frames.tolerance,
@@ -117,12 +116,12 @@ pub fn support_face(frames: &SupportFrames, regions: &[solidcore_record::Region2
 pub fn record_support(f: &kg::Face) -> SupportData {
     SupportData {
         frames: SupportFrames {
-            plane: record_plane(&f.plane),
-            source: record_plane(&f.source),
+            plane: f.plane.plane(),
+            source: f.source.plane(),
             to_source: f.to_source.m,
             to_author: f.to_author.m,
             tolerance: f.tolerance,
         },
-        regions: f.regions.iter().map(record_region2).collect(),
+        regions: f.regions.clone(),
     }
 }
