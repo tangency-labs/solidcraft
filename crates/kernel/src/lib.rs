@@ -860,6 +860,13 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`
+    /// names the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note`
+    /// is what a caller said after it (the tangent chain a blend cannot end at, a hint), empty
+    /// where none did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so
+    /// a caller reads the cause from `error` and never from the words.
+    #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
+    Wrapper { call: String, error: Box<solidcraft_smlib::Error>, note: String },
     /// A blend or other size too large for the geometry around it (a smaller size may work);
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
@@ -894,6 +901,11 @@ pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
     format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
 }
 
+/// The words of [`KernelError::Wrapper`] after "the operation failed: ".
+pub(crate) fn wrapper_words(call: &str, error: &solidcraft_smlib::Error, note: &str) -> String {
+    format!("{call}: {error}{note}")
+}
+
 pub type Result<T> = std::result::Result<T, KernelError>;
 
 const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
@@ -921,6 +933,11 @@ pub(crate) trait Cause: std::fmt::Display {
     fn panic(&self) -> Option<&str> {
         None
     }
+
+    /// The wrapper's error, when the cause is one: [`KernelError::smlib`] keeps it whole.
+    fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
+        None
+    }
 }
 
 impl Cause for solidcraft_smlib::Error {
@@ -929,6 +946,10 @@ impl Cause for solidcraft_smlib::Error {
             solidcraft_smlib::Error::Internal(m) => Some(m),
             _ => None,
         }
+    }
+
+    fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
+        Some(self)
     }
 }
 
@@ -943,16 +964,61 @@ impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
     }
+
+    fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
+        (**self).wrapper()
+    }
 }
 
 impl KernelError {
     /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
     /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-    /// so the engine reports it as one; any other cause is the operation's failure.
+    /// so the engine reports it as one; any other error of the wrapper is the operation's failure
+    /// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
+    /// failure in its words.
     pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
-        match e.panic() {
-            Some(m) => KernelError::Internal(format!("{context}: {m}")),
-            None => KernelError::Failed(format!("{context}: {e}")),
+        match (e.panic(), e.wrapper()) {
+            (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: Box::new(error.clone()), note: String::new() },
+            (None, None) => KernelError::Failed(format!("{context}: {e}")),
+        }
+    }
+
+    /// The words after "the operation failed: " of the operation's failure:
+    /// [`KernelError::Failed`]'s, or a failed call of the solidcore wrapper's
+    /// ([`KernelError::Wrapper`]). `None` for any other error.
+    pub fn failed_words(&self) -> Option<String> {
+        match self {
+            KernelError::Failed(m) => Some(m.clone()),
+            KernelError::Wrapper { call, error, note } => Some(wrapper_words(call, error, note)),
+            _ => None,
+        }
+    }
+
+    /// The operation's failure ([`KernelError::Failed`], [`KernelError::Wrapper`]) with `words`
+    /// said after its own; a failed wrapper call keeps its error whole. Any other error as it is.
+    #[must_use]
+    pub fn failed_and(self, words: &str) -> KernelError {
+        match self {
+            KernelError::Failed(m) => KernelError::Failed(m + words),
+            KernelError::Wrapper { call, error, note } => KernelError::Wrapper { call, error, note: note + words },
+            e => e,
+        }
+    }
+
+    /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
+    /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
+    /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
+    /// carries. `None` for a wrapper error that names none, and for every other error.
+    pub fn wrapper_status(&self) -> Option<i32> {
+        use solidcore_ops::Error as Ops;
+        use solidcraft_smlib::Error as SmError;
+        let KernelError::Wrapper { error, .. } = self else { return None };
+        match &**error {
+            SmError::Status(s)
+            | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
+            | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+            _ => None,
         }
     }
 

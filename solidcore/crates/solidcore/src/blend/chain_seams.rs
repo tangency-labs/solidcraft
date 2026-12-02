@@ -11,7 +11,10 @@
 //! turned into the middle of the widest gap ([`seam_turns_off_chain`], [`turn_seams`]): there it
 //! is as far from the chain's edges as a ruling can be, out of the band the blend covers (the
 //! face's other loops are not counted: the seam may cross them, as it may anywhere).
-//! [`seams_back`] puts it back after the blend.
+//! [`seams_back`] puts it back after the blend. A single open round can also use
+//! the adjacent loop to close the end. [`seam_turns_for_open_round`] allows that
+//! loop to meet the chain while requiring the seam itself to stay clear of the
+//! selected edge and its vertices.
 //!
 //! Cylinders only. On a true cone or a sphere the turn builds an invalid blend where the
 //! untouched twin builds a valid one (solidcore#3459): [`turn_seam`] makes the face's UV trim
@@ -46,11 +49,9 @@
 //! body's own parameterisation and pays nothing for the turn (solidcore-ops `blend::pass`). A
 //! blend beside a turned seam that built before builds the same solid, its seam put
 //! back on the input's ruling; the seam edge and the vertices it ends at are made again. The
-//! turn splits and joins only edges of the turned face off the chain, none of which meets it,
-//! and keeps the identities of the chain's edges and vertices (their trim curves on the face are
-//! made again): the edges and vertices beside the chain that a refusal names are the given
-//! body's. No face is turned onto a surface another face already lies on, so [`seams_back`]
-//! finds only the turned faces.
+//! turn splits and joins only edges of the turned face off the chain and keeps the identities
+//! of the chain's edges and vertices (their trim curves on the face are made again). No face is
+//! turned onto a surface another face already lies on, so [`seams_back`] finds only the turned faces.
 //!
 //! The gap's window reads an ellipse's (a circle's) arc from its vertices, and any other chain
 //! edge by its own interval on its curve: an edge across the start of a closed curve that is
@@ -106,6 +107,30 @@ pub fn seam_turns_off_chain(
     b: &mut Brep,
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    chain_seam_turns(k, b, chain, false)
+}
+
+/// The same turns for a single open round, allowing unselected boundaries to
+/// meet its ends. End closure can extend its contact curves past the input
+/// boundaries, so move the chart cut into the widest gap before constructing
+/// the round. The turn leaves the selected edge and vertices intact.
+///
+/// # Errors
+/// As [`seam_turns_off_chain`].
+pub fn seam_turns_for_open_round(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    chain_seam_turns(k, b, chain, true)
+}
+
+fn chain_seam_turns(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    include_end_boundaries: bool,
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
     let mut faces: Vec<FaceId> = Vec::new();
     for &e in chain {
         for f in edge::faces(b, e, None)? {
@@ -127,23 +152,26 @@ pub fn seam_turns_off_chain(
         if !matches!(was.kind(), SurfaceKind::Cone(c) if c.is_cylinder()) {
             continue;
         }
-        // a seam edge, and no other edge of the face than the chain's at a vertex of the chain:
-        // the turn edits only edges of the face away from the chain, so an entity a refusal
-        // names beside the chain is the given body's
         let mut seamed = false;
         let mut meets = false;
+        let mut seam_meets = false;
         for e in face4::edges(b, f, None, false, None)? {
-            if chain.contains(&e) {
+            let selected = chain.contains(&e);
+            if selected && !include_end_boundaries {
                 continue;
             }
-            let (s, z) = edge::start_end_vertices(b, e)?;
-            meets |= [s, z]
-                .into_iter()
-                .flatten()
-                .any(|v| chain_vertices.contains(&v));
-            seamed |= edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)?;
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            let touches_chain = selected
+                || [start, end]
+                    .into_iter()
+                    .flatten()
+                    .any(|vertex| chain_vertices.contains(&vertex));
+            let seam = edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)?;
+            seamed |= seam;
+            seam_meets |= seam && touches_chain;
+            meets |= !selected && touches_chain;
         }
-        if !seamed || meets {
+        if !seamed || seam_meets || (meets && !include_end_boundaries) {
             continue;
         }
         let mut on: Vec<EdgeId> = Vec::new();
