@@ -472,7 +472,9 @@ fn edgeuse_orientations(
 /// returns a failure status: a smooth edge (tangent faces whose binormals point apart),
 /// osculating faces (the parting below `SM_EFF_ZERO_SQRT` at the blend's size
 /// `length`), a missing radial (`NER`) or a failing binormal or normal-section
-/// evaluation (`SER`).
+/// evaluation (`SER`). Not upstream (#22694): where the middle has no sector (the faces
+/// touch there, the round fading to nothing), the side is read at [`SIDE_SAMPLES`]; it
+/// must be the same wherever there is a sector, else `None`.
 ///
 /// # Errors
 ///
@@ -490,30 +492,79 @@ pub(super) fn sector_sides(
     };
     let e = edgeuse::edge(brep, eu0)?
         .ok_or_else(|| SolidError::invalid_input(op, "edge use without edge"))?;
-    let param = edge::interval(brep, e)?.evaluate(0.5);
+    let interval = edge::interval(brep, e)?;
+    let at = |k: &Kernel, brep: &mut Brep, t: f64| {
+        sides_at(k, brep, [eu0, eu1], interval.evaluate(t), length, op)
+    };
+    match at(k, brep, 0.5)? {
+        SectorAt::Sides(sides) => return Ok(Some(sides)),
+        SectorAt::Failed => return Ok(None),
+        SectorAt::None => {}
+    }
+    // Not upstream (#22694): no sector at the middle, where the faces touch (a round
+    // fading to nothing there, the faces tangent along a line the edge crosses). The
+    // side is read where there is a sector, at the samples below; it must be one side
+    // wherever there is one, else the edge changes side and no round follows it.
+    let mut found: Option<[f64; 2]> = None;
+    for t in SIDE_SAMPLES {
+        match at(k, brep, t)? {
+            SectorAt::Sides(sides) => match found {
+                Some(seen) if seen != sides => return Ok(None),
+                _ => found = Some(sides),
+            },
+            SectorAt::Failed => return Ok(None),
+            SectorAt::None => {}
+        }
+    }
+    Ok(found)
+}
 
+/// Where [`sector_sides`] reads the sector when the edge's middle has none: the eighths of
+/// the edge's interval, its ends left out.
+const SIDE_SAMPLES: [f64; 6] = [0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
+
+/// The sector of [`sector_sides`] at one point of the edge.
+enum SectorAt {
+    /// Each face's side.
+    Sides([f64; 2]),
+    /// No sector: the faces continue each other there, or osculate.
+    None,
+    /// A missing radial or a failing evaluation (`NER`, `SER`).
+    Failed,
+}
+
+/// [`sector_sides`] at edge parameter `param` of the edge uses `eus`.
+fn sides_at(
+    k: &Kernel,
+    brep: &mut Brep,
+    eus: [EdgeuseId; 2],
+    param: f64,
+    length: f64,
+    op: &'static str,
+) -> Result<SectorAt> {
+    let [eu0, eu1] = eus;
     let Some((b0, n0, uv0, d0)) = sector_binormal(k, brep, eu0, param, op)? else {
-        return Ok(None); // SER
+        return Ok(SectorAt::Failed); // SER
     };
     let Some((b1, n1, uv1, d1)) = sector_binormal(k, brep, eu1, param, op)? else {
-        return Ok(None); // SER
+        return Ok(SectorAt::Failed); // SER
     };
 
     let first = [b1.dot(n0), b0.dot(n1)];
     if first[0].abs() >= EFF_ZERO_SQRT && first[1].abs() >= EFF_ZERO_SQRT {
         let side = |d: f64| if d < 0.0 { -1.0 } else { 1.0 };
-        return Ok(Some([side(first[0]), side(first[1])]));
+        return Ok(SectorAt::Sides([side(first[0]), side(first[1])]));
     }
     if b0.dot(b1) <= 0.0 {
-        return Ok(None); // smooth: the faces continue each other
+        return Ok(SectorAt::None); // smooth: the faces continue each other
     }
 
     // a cusp: each face's normal curvature along its binormal, into the face
     let Some((c0, s0)) = normal_section(k, brep, eu0, uv0, d0, b0, op)? else {
-        return Ok(None); // SER
+        return Ok(SectorAt::Failed); // SER
     };
     let Some((c1, s1)) = normal_section(k, brep, eu1, uv1, d1, b1, op)? else {
-        return Ok(None); // SER
+        return Ok(SectorAt::Failed); // SER
     };
     let parts = [
         c1 * s1.dot(n0) - c0 * s0.dot(n0),
@@ -522,11 +573,11 @@ pub(super) fn sector_sides(
     let mut sides = [1.0, 1.0];
     for (side, part) in sides.iter_mut().zip(parts) {
         if part.abs() * length < EFF_ZERO_SQRT {
-            return Ok(None); // the faces osculate: no sector to fillet
+            return Ok(SectorAt::None); // the faces osculate: no sector to fillet
         }
         *side = if part < 0.0 { -1.0 } else { 1.0 };
     }
-    Ok(Some(sides))
+    Ok(SectorAt::Sides(sides))
 }
 
 /// [`sector_sides`]' `EvaluateBinormal(dParam, FALSE, ..)` of one edge use: the
