@@ -60,6 +60,10 @@ fn corners(e: &Extent3d) -> [f64; 6] {
     [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
 }
 
+fn corner_bits(e: &Extent3d) -> [u64; 6] {
+    corners(e).map(f64::to_bits)
+}
+
 /// The B-rep's tight box of `b` and the edge solves it made.
 fn tight_box_and_solves(k: &Kernel, b: &Brep) -> (Extent3d, u64) {
     k.work_counters.reset();
@@ -213,7 +217,7 @@ fn incremental_hole_bounds_reuses_face_memo_and_matches_uncached() {
 
         let (tight, solves) = tight_box_and_solves(&k, &b);
         let uncached = calculate_tight_bounding_box(&k_off, &b).unwrap();
-        assert_eq!(corners(&tight), corners(&uncached), "hole {i}");
+        assert_eq!(corner_bits(&tight), corner_bits(&uncached), "hole {i}");
         assert_box(&tight, [0.0, 0.0, 0.0, 60.0, 30.0, 10.0], 1e-12);
         assert_eq!(solves, 0, "hole {i}");
 
@@ -237,8 +241,8 @@ fn incremental_hole_bounds_reuses_face_memo_and_matches_uncached() {
     let tight2 = calculate_tight_bounding_box(&k2, &b).unwrap();
     let (_, hits_after, _) = k2.face_box_memo_stats();
     assert_eq!(
-        corners(&tight2),
-        corners(&calculate_tight_bounding_box(&k_off, &b).unwrap())
+        corner_bits(&tight2),
+        corner_bits(&calculate_tight_bounding_box(&k_off, &b).unwrap())
     );
     assert!(
         hits_after >= hits_before + 4,
@@ -249,7 +253,7 @@ fn incremental_hole_bounds_reuses_face_memo_and_matches_uncached() {
     for f in bp1::faces(&b, None).unwrap() {
         let exact = qf3::calculate_tight_bounding_box(&k, &b, f).unwrap();
         let exact_off = qf3::calculate_tight_bounding_box(&k_off, &b, f).unwrap();
-        assert_eq!(corners(&exact), corners(&exact_off));
+        assert_eq!(corner_bits(&exact), corner_bits(&exact_off));
     }
     // Keep `k_off` strictly uncached (no memo entries populated).
     k_off.memoize_curve_caches = false;
@@ -279,7 +283,7 @@ fn curve_and_curved_face_tight_box_memos_hit_and_match_uncached() {
     let cyl = create_cylinder(&mut k, Point3::new(1.0, 2.0, 3.0), 5.0, 20.0).unwrap();
     let cyl_box_1 = calculate_tight_bounding_box(&k, &cyl).unwrap();
     let cyl_box_off = calculate_tight_bounding_box(&k_off, &cyl).unwrap();
-    assert_eq!(corners(&cyl_box_1), corners(&cyl_box_off));
+    assert_eq!(corner_bits(&cyl_box_1), corner_bits(&cyl_box_off));
     assert_box(&cyl_box_1, [-4.0, -3.0, 3.0, 6.0, 7.0, 23.0], 1e-9);
 
     let (entries, _, misses) = k.curve_box_memo_stats();
@@ -298,7 +302,7 @@ fn curve_and_curved_face_tight_box_memos_hit_and_match_uncached() {
     let (_, hits_before, _) = k2.curve_box_memo_stats();
     let cyl_box_2 = calculate_tight_bounding_box(&k2, &cyl_copy).unwrap();
     let (_, hits_after, _) = k2.curve_box_memo_stats();
-    assert_eq!(corners(&cyl_box_2), corners(&cyl_box_off));
+    assert_eq!(corner_bits(&cyl_box_2), corner_bits(&cyl_box_off));
     assert!(
         hits_after >= hits_before + 2,
         "expected >= 2 shared curve memo hits, got {hits_before} -> {hits_after}"
@@ -308,14 +312,14 @@ fn curve_and_curved_face_tight_box_memos_hit_and_match_uncached() {
     let torus = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
     let t_box_1 = calculate_tight_bounding_box(&k, &torus).unwrap();
     let t_box_off = calculate_tight_bounding_box(&k_off, &torus).unwrap();
-    assert_eq!(corners(&t_box_1), corners(&t_box_off));
+    assert_eq!(corner_bits(&t_box_1), corner_bits(&t_box_off));
     assert_box(&t_box_1, [-13.0, -13.0, -3.0, 13.0, 13.0, 3.0], 1e-9);
 
     let (_, face_hits_before, _) = k2.face_box_memo_stats();
     let torus_copy = create_torus(&mut k2, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
     let t_box_2 = calculate_tight_bounding_box(&k2, &torus_copy).unwrap();
     let (_, face_hits_after, _) = k2.face_box_memo_stats();
-    assert_eq!(corners(&t_box_2), corners(&t_box_off));
+    assert_eq!(corner_bits(&t_box_2), corner_bits(&t_box_off));
     assert!(
         face_hits_after > face_hits_before,
         "expected shared face Exact memo hit on torus, got {face_hits_before} -> {face_hits_after}"

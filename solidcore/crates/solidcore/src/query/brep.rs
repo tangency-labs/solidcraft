@@ -328,19 +328,9 @@ pub fn calculate_tight_bounding_box<'a>(
 
     let coords_checked = all_verts_in_bound && all_edges_in_bound;
     let memo_salt = bounds_memo::salt(k, b);
-    let record_face_box = |lb: &LazyBrep<'_>,
-                           f: FaceId,
-                           digest_before: Option<crate::geom::content::ContentId>,
-                           entry: bounds_memo::FaceBox| {
-        if let Some(d) = digest_before {
-            bounds_memo::insert(k, d, entry);
-            if let Some(s) = memo_salt {
-                if let Some(after) = bounds_memo::face_digest(lb.get(), f, s) {
-                    if after != d {
-                        bounds_memo::insert(k, after, entry);
-                    }
-                }
-            }
+    let record_face_box = |lb: &LazyBrep<'_>, f: FaceId, entry: bounds_memo::FaceBox| {
+        if let Some(after) = memo_salt.and_then(|s| bounds_memo::face_digest(lb.get(), f, s)) {
+            bounds_memo::insert(k, after, entry);
         }
     };
 
@@ -390,12 +380,7 @@ pub fn calculate_tight_bounding_box<'a>(
             &mut brep_bbox,
         )? {
             qf3::AnalyticFaceBox::Contained(upper) => {
-                record_face_box(
-                    &lb,
-                    f,
-                    digest_before,
-                    bounds_memo::FaceBox::Contained(upper),
-                );
+                record_face_box(&lb, f, bounds_memo::FaceBox::Contained(upper));
                 continue;
             }
             qf3::AnalyticFaceBox::Handled => continue,
@@ -410,12 +395,7 @@ pub fn calculate_tight_bounding_box<'a>(
             &mut brep_bbox,
         )? {
             qf3::AnalyticFaceBox::Contained(upper) => {
-                record_face_box(
-                    &lb,
-                    f,
-                    digest_before,
-                    bounds_memo::FaceBox::Contained(upper),
-                );
+                record_face_box(&lb, f, bounds_memo::FaceBox::Contained(upper));
                 continue;
             }
             qf3::AnalyticFaceBox::Handled => continue,
@@ -427,12 +407,7 @@ pub fn calculate_tight_bounding_box<'a>(
             continue;
         }
         qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
-        record_face_box(
-            &lb,
-            f,
-            digest_before,
-            bounds_memo::FaceBox::Exact(face_bbox),
-        );
+        record_face_box(&lb, f, bounds_memo::FaceBox::Exact(face_bbox));
         brep_bbox = brep_bbox.union(&face_bbox);
     }
 

@@ -536,19 +536,8 @@ pub fn calculate_tight_bounding_box<'a>(
     }
     let mut face_bbox = Extent3d::new();
     calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
-    if let Some(d) = digest_before {
-        super::bounds_memo::insert(k, d, super::bounds_memo::FaceBox::Exact(face_bbox));
-        if let Some(s) = salt {
-            if let Some(after) = super::bounds_memo::face_digest(lb.get(), f, s) {
-                if after != d {
-                    super::bounds_memo::insert(
-                        k,
-                        after,
-                        super::bounds_memo::FaceBox::Exact(face_bbox),
-                    );
-                }
-            }
-        }
+    if let Some(after) = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s)) {
+        super::bounds_memo::insert(k, after, super::bounds_memo::FaceBox::Exact(face_bbox));
     }
     Ok(face_bbox)
 }
