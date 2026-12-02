@@ -5108,6 +5108,49 @@ fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
     assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
 }
 
+#[test]
+fn edit_joint_keep_in_place_defaults_off_and_emits_keep_in_place_when_enabled() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint_id = app.session.doc.assembly.joints[0].id;
+    let block_occ = occ(&app, "Block");
+    let before_world = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, block_occ);
+
+    let mut edit = edit_joint(&app, joint_id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &edit.kind else { panic!("joint form") };
+    assert!(!f.keep_in_place, "keep_in_place must default to off");
+    let default_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(default_cmds[0].0, "joint.edit");
+    assert!(default_cmds[0].1.get("keep_in_place").is_none(), "keep_in_place is omitted when unchecked: {}", default_cmds[0].1);
+
+    // Re-pick Component 1 (side a) to Block's top face with keep_in_place enabled.
+    let top_sel = face_sel(&app.session, Vec3::new(50.0, 50.0, 30.0)).unwrap();
+    edit.inputs[0].items = vec![top_sel];
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    f.keep_in_place = true;
+    let keep_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(keep_cmds[0].0, "joint.edit");
+    let params = &keep_cmds[0].1;
+    assert_eq!(params["keep_in_place"], json!(true), "{params}");
+    for conflicting in ["offset", "offset_x", "offset_y", "angle", "flip"] {
+        assert!(params.get(conflicting).is_none(), "conflicting {conflicting} must not be emitted with keep_in_place: {params}");
+    }
+
+    for (id, p) in keep_cmds {
+        app.run(&id, p).unwrap();
+    }
+    let after_world = solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, block_occ);
+    let (dt, da) = solidcraft_engine::doc::joints::transform_mismatch(&before_world, &after_world);
+    assert!(dt < 1e-6 && da < 1e-8, "Block moved by ({dt}, {da})");
+}
+
 /// Hovering a filled single-pick field in Edit Joint (such as Component 1 whose body/face label is
 /// truncated in the narrow control column) shows the full picked label in the hover tooltip and
 /// highlights that face in the viewport without triggering transient alignment preview (#25363).
