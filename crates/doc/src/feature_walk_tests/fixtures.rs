@@ -111,7 +111,12 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("hole_simple", hole(json!({"type": "simple"}))),
         ("hole_drilled", hole(json!({"type": "drilled", "tip_angle": "hole.tip_angle"}))),
         ("hole_counterbore", hole(json!({"type": "counterbore", "cb_diameter": "hole.cb_diameter", "cb_depth": "hole.cb_depth"}))),
-        ("hole_countersink", hole(json!({"type": "countersink", "cs_diameter": "hole.cs_diameter", "cs_angle": "hole.cs_angle"}))),
+        (
+            "hole_countersink",
+            hole(
+                json!({"type": "countersink", "cs_diameter": "hole.cs_diameter", "cs_angle": "hole.cs_angle", "head_clearance": "hole.head_clearance"}),
+            ),
+        ),
         ("hole_references", {
             let mut h = hole(json!({"type": "simple"}));
             h["references"] = json!([{"edge": o, "distance": "hole.reference1"}, {"edge": o, "distance": "hole.reference2"}]);
