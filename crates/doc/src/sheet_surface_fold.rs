@@ -8,12 +8,12 @@
 //! Bézier pieces of degree 7 elsewhere, such as a slanted edge across a bend, which folds to a
 //! helix.
 
-use solidcraft_develop::prelude::*;
+use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{Bent, Development, Fold, Rigid3};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -792,7 +792,7 @@ fn wall(bottom: &EdgeSpec, top: &EdgeSpec) -> Result<SurfSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_develop::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid3, Sheet, Tail, ZoneEnds, develop, fold};
+    use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid3, Sheet, Tail, ZoneEnds, develop, fold};
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
         let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
@@ -836,7 +836,7 @@ mod tests {
     #[test]
     fn a_slanted_edge_across_a_bend_folds_to_two_pieces_of_its_helix() {
         let sheet = bracket();
-        let dev = develop(&sheet, &[(0, solidcraft_develop::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
         let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
         let line = Seg2::Line { a: zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, b: zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35 };
@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn a_run_of_more_segments_than_a_chain_has_pieces_is_refused() {
         let sheet = bracket();
-        let dev = develop(&sheet, &[(0, solidcraft_develop::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
         let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
         let (a, b) = (zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35);

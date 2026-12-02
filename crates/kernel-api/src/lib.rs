@@ -153,7 +153,7 @@ pub enum OpKind {
     /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
-    /// (`solidcraft_develop::api::Develop`).
+    /// (`solidcraft_feature_sheet_metal::api::Develop`).
     Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,

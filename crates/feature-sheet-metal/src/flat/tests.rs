@@ -1,5 +1,5 @@
 //! The development's cases, graded against closed forms: bend deductions, neutral lengths,
-//! sectors, folds and their inverses (moved with the module from SolidCraft's `crates/develop`).
+//! sectors, folds and their inverses (moved with the module from SolidCraft's `crates/feature-sheet-metal`).
 
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]

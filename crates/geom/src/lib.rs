@@ -172,8 +172,6 @@ pub mod tess {
 }
 pub mod title_block;
 pub mod tspline;
-mod unit_vec3;
-mod vec;
 pub mod weld;
 
 pub use aabb2::Aabb2;
@@ -214,9 +212,9 @@ pub use profile::Seg2Geom;
 pub use profile::Similarity2;
 pub use profile::bezier;
 pub use profile::regions_apart;
-pub use unit_vec3::UnitVec3;
-pub use vec::Vec2Geom;
-pub use vec::Vec3Geom;
+pub use solidcraft_math::UnitVec3;
+pub use solidcraft_math::Vec2Geom;
+pub use solidcraft_math::Vec3Geom;
 
 /// The geometry traits of the record's plain data ([`solidcore_record::Vec3`],
 /// [`solidcore_record::Plane`], the profile types), in scope with `use solidcraft_geom::prelude::*`.
