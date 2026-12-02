@@ -171,6 +171,41 @@ fn clicking_a_named_driven_dimension_inserts_its_name() {
     crate::dim_view::cancel();
 }
 
+/// A driven dimension without a name, clicked while another dimension's value is typed, gets the
+/// next free `dN` as its read-only name, and that name goes in: before, the click did nothing and
+/// only the `sketch.toggle_driven` command could name it.
+#[test]
+fn clicking_an_unnamed_driven_dimension_names_it_and_inserts_the_name() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let name_of = |h: &Harness| {
+        let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+        h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone())
+    };
+    assert_eq!(name_of(&h), None, "made without a name");
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(&mut h, "( ) / 4");
+    h.step(&json!({"key":"Home"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    assert!(crate::dim_view::editing(), "a reference click keeps the editor open");
+    h.frames(40);
+    assert_eq!(name_of(&h).as_deref(), Some("d3"), "{:?}", h.app.status);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "( d3) / 4");
+    assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
 #[test]
 fn clicking_another_dimension_appends_its_name_to_the_typed_text() {
     for (typed, expected) in [("2 * ", "2 * d1"), ("10 + ", "10 + d1")] {

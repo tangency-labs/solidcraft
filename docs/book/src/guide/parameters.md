@@ -167,7 +167,8 @@ expressions, patterns, texts and equation curves of the sketch can't use its own
 dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
+editing, first gives it the next free name (`d3`, for example), then inserts that name.
 
 ## Checking a design across a parameter's range
 
