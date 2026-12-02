@@ -7370,7 +7370,7 @@ fn break_splits_a_3d_arc_into_arcs_of_its_circle_and_moves_its_end_constraints()
     for id in &pieces {
         let w = sk.wires.iter().find(|w| &w.id == id).unwrap();
         let a = w.arc.expect("each piece is an exact arc");
-        assert!((a.radius - 50.0).abs() < 1e-9 && a.center.dist(solidcore_record::Vec3::ZERO) < 1e-9, "{a:?}");
+        assert!((a.radius - 50.0).abs() < 1e-9 && a.center.dist(solidcraft_kernel::api::record::Vec3::ZERO) < 1e-9, "{a:?}");
     }
     let r = |v: f64| (v * 1000.0).round() / 1000.0;
     let cut = r(h);

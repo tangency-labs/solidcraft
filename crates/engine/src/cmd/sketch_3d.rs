@@ -199,7 +199,7 @@ pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at:
     let id = sketch_store::target(s, p, cmd)?;
     let world = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
     let inverse = inverse_owner_frame(s, p, cmd)?;
-    let component = solidcore_record::Plane {
+    let component = solidcraft_kernel::api::record::Plane {
         origin: solidcraft_doc::apply_point(&inverse, world.origin),
         x: solidcraft_doc::apply_vector(&inverse, world.x),
         y: solidcraft_doc::apply_vector(&inverse, world.y),
