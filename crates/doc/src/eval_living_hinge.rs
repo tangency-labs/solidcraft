@@ -3,7 +3,7 @@
 //! the prisms, apart from each other, are one tool: the plate is cut once, not once per slot.
 
 use super::*;
-use solidcraft_kernel::living_hinge::{LivingHingePlan, LivingHingeSpec, Loop2, SlotKind};
+use solidcraft_kernel::living_hinge::{HingeClip, LivingHingePlan, LivingHingeSpec, Loop2, SlotKind};
 
 /// The most slots one living hinge cuts into a body. The kernel's boolean and its check take time
 /// that grows faster than the slot count, as for a cell grid's cells. Release, 3 mm plate, the
@@ -156,6 +156,24 @@ pub(crate) fn plan(inputs: &HingeInputs, plate: &[Loop2], warning: &mut Option<S
             "the hinge has {} slots, more than the {MAX_CUT_SLOTS} a living hinge cuts into a body: use longer slots, a wider row spacing or a smaller area",
             plan.slots.len()
         )));
+    }
+    if inputs.spec.clip != HingeClip::RunOut {
+        // A hinge bends only where every row is cut through to the plate's edge (#17484): Whole and
+        // Shorten leave the strip uncut where Run out would cut through it.
+        let through = LivingHingeSpec { clip: HingeClip::RunOut, ..inputs.spec };
+        let run_out = kernel::living_hinge::plan(&inputs.field, plate, &through, inputs.angle, inputs.anchor)?
+            .slots
+            .iter()
+            .filter(|s| s.kind == SlotKind::RunOut)
+            .count();
+        if run_out > 0 {
+            append_warning(
+                warning,
+                format!(
+                    "the slots stop short of the plate's edge where {run_out} would run out: the uncut strip there keeps the plate from bending; Run out cuts through it"
+                ),
+            );
+        }
     }
     if plan.slots.len() > SLOW_CUT_SLOTS {
         append_warning(warning, format!("{} slots: cutting more than {SLOW_CUT_SLOTS} takes a while", plan.slots.len()));

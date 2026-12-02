@@ -129,6 +129,57 @@ fn the_agent_example_cuts_what_the_design_says() {
     assert!((volume(&s) - 27737.685930).abs() < 1e-5, "{}", volume(&s));
 }
 
+/// With no angle the slots run along the area's longer side, across the way the plate bends, as
+/// the dialog's Bend axis does: the 40 x 80 band cuts exactly as with angle 90 deg and stores it; an
+/// area wider than tall keeps the slots along X.
+#[test]
+fn with_no_angle_the_slots_run_along_the_areas_longer_side() {
+    let angle_of = |s: &Session, id: u64| {
+        let f = s.doc.features.iter().find(|f| f.id == id).unwrap();
+        let solidcraft_doc::FeatureKind::LivingHinge { angle, .. } = &f.kind else { panic!("{f:?}") };
+        angle.clone()
+    };
+    let mut s = wall();
+    let reply = hinge(&mut s, json!({"angle": null})).unwrap();
+    assert_eq!(angle_of(&s, reply["feature"].as_u64().unwrap()), Some(solidcraft_doc::Expr::new("90 deg")));
+    assert_eq!(reply["slots"].as_u64(), Some(95), "{reply}");
+    assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
+    assert!((volume(&s) - 27737.685930).abs() < 1e-5, "{}", volume(&s));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [120, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = hinge(&mut s, json!({"angle": null})).unwrap();
+    assert_eq!(angle_of(&s, reply["feature"].as_u64().unwrap()), None);
+    assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
+}
+
+/// A hinge bends only where every row is cut through to the plate's edge: Whole and Shorten,
+/// which stop the slots short of it, warn; Run out does not, and neither does an area inside the
+/// plate, where nothing runs out.
+#[test]
+fn slots_stopped_short_of_the_plates_edge_warn() {
+    let short = |r: &Value| r["warning"].as_str().is_some_and(|w| w.contains("stop short of the plate's edge"));
+    for clip in ["whole", "shorten"] {
+        let mut s = wall();
+        let reply = hinge(&mut s, json!({"clip": clip})).unwrap();
+        assert!(short(&reply), "{clip}: {reply}");
+    }
+    let mut s = wall();
+    let reply = hinge(&mut s, json!({"clip": "run_out"})).unwrap();
+    assert!(!short(&reply), "{reply}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [80, 70]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = hinge(&mut s, json!({"clip": "whole"})).unwrap();
+    assert!(!short(&reply), "{reply}");
+}
+
 /// Slots shorter than the bridges are still cut (design 6.9), with the warning of design 3.1.
 #[test]
 fn slots_shorter_than_the_bridges_are_cut_with_a_warning() {
