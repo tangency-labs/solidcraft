@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, apply_point};
 use solidcraft_engine::geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 
@@ -192,9 +192,7 @@ impl EntityIndex {
                 continue;
             }
             let Some(slot) = app.docs.slot(index) else { continue };
-            if slot.session.path.is_none()
-                && slot.session.doc.features.is_empty()
-                && is_untitled_tab_name(&slot.session.doc.name, localized_untitled)
+            if slot.session.path.is_none() && slot.session.doc.features.is_empty() && is_untitled_tab_name(&slot.session.doc.name, localized_untitled)
             {
                 continue;
             }
