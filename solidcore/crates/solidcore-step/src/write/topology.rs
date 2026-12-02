@@ -527,34 +527,10 @@ pub(super) fn brep_with_face_names(g: &mut GeomWriter<'_>, b: &Brep, name: &str,
     named_brep(g, b, name, |_| false, face_name)
 }
 
-/// Keep the rational chart of a cylindrical land next to an exact offset flank.
-/// Reconstructing a cylinder's angular chart from a helical edge can put its
-/// seam close to an existing edge. The stored chart already carries both trims.
-fn screw_lands(b: &Brep) -> Vec<bool> {
-    let mut keep = vec![false; b.faces.len()];
-    for edge in &b.edges {
-        let [a, z] = edge.uses.as_slice() else { continue };
-        for (screw, land) in [(a.face as usize, z.face as usize), (z.face as usize, a.face as usize)] {
-            let Some(flank) = b.faces.get(screw) else { continue };
-            let BSurface::Sweep { definition } = &flank.surface else { continue };
-            if definition.normal_offset.is_none() {
-                continue;
-            }
-            if let (Some(face), Some(slot)) = (b.faces.get(land), keep.get_mut(land)) {
-                if face.nurbs.is_some() && matches!(&face.surface, BSurface::Cylinder { .. }) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-    keep
-}
-
 fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool, face_name: &dyn Fn(usize) -> String) -> R<Written> {
-    let lands = screw_lands(b);
     let mut record = analytic_rounds(b)?;
-    if lands.contains(&true) || record.faces.iter().any(|face| use_form(&face.surface)) {
-        for (face, _) in record.to_mut().faces.iter_mut().zip(lands).filter(|(face, keep)| *keep || use_form(&face.surface)) {
+    if record.faces.iter().any(|face| use_form(&face.surface)) {
+        for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
             face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
         }
     }
