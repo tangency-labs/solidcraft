@@ -359,6 +359,8 @@ fn follow(stored: &Sketch, change: impl Fn(&mut Sketch)) -> Sketch {
 /// on the same side of the chord): only which way each points along the linked line tells the two
 /// apart. A solve from the stored state after the walls moved far landed on the turned image and
 /// reported it solved; the image counts as a flip now, and the walls walked far keep the senses.
+/// This is #7872's sketch (a box's projected right and back edges, the back one moved 600 mm up
+/// the right one by `D` = 30 -> 630 mm), cut down to the sketch.
 #[test]
 fn a_line_parallel_or_square_to_a_linked_line_keeps_its_sense_when_the_link_moves_far() {
     let bore = bore();

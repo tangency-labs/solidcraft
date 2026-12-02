@@ -900,11 +900,11 @@ The rework lands in seven steps, each behind tests committed failing first.
 | 6 | overflow trimmed at the crease, in place | [#2273](https://github.com/tangency-labs/solidcore/issues/2273) |
 | 7 | the round stored as its definition, with a certified net; a round on a round; the Ball's sphere patch kept with its definition | [#2273](https://github.com/tangency-labs/solidcore/issues/2273), [#2298](https://github.com/tangency-labs/solidcore/issues/2298), [#2357](https://github.com/tangency-labs/solidcore/issues/2357); kept through the record [#2388](https://github.com/tangency-labs/solidcore/issues/2388) |
 
-The code is in `crates/solidcore/src/blend`: `blend_corner` (classification and the corner events:
+The code is in `crates/solidcore-kernel/src/blend`: `blend_corner` (classification and the corner events:
 `ball`, `mixed`, `setback`, `swept`), `fillet_section` (the Gⁿ section generator, its definition and
 certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow` (the crease trim),
 `fillet_exact` (the exact classes) and `blend_setback` (the setback fill); the definition's surface is
-`crates/solidcore/src/surface/procedural_blend.rs`.
+`crates/solidcore-kernel/src/surface/procedural_blend.rs`.
 
 **Open work**, each a solidcore issue to claim:
 
@@ -932,7 +932,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 The case gallery shows every fillet and chamfer case of the kernel corpus
 (`crates/solidcore/tests/kernel_cases/fillets/`) with its render and its status: passes, refused as
 the case expects, or known failing with its reason. It is the site's
-[Kernel cases page](https://tangency-labs.github.io/solidcore/cases.html), which `site/build.py`
+[Kernel cases page](https://tangency-labs.github.io/solidcore/cases.html), which `crates/solidcore/tests/kernel_cases_gallery/build.py`
 generates from the case entries, the renders beside them and `kernel_cases_known_failing/`; this page keeps
 nothing about any case.
 
