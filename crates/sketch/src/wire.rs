@@ -671,7 +671,10 @@ impl Sketch {
         let w = self.wire_index(id).and_then(|i| self.wires.get(i)).ok_or_else(|| SketchError::Unknown(id.to_string()))?;
         let mut places = Vec::with_capacity(at.len());
         for q in at {
-            let near = over_plane_point(&w.pts, plane, *q).ok_or_else(|| SketchError::Invalid("nothing to break at there".into()))?;
+            // An arc's place past an end is judged on its circle, by break_drawn_wire, not on
+            // the chords of its samples: a pick just inside the start can lie behind the first.
+            let near =
+                over_plane_point(&w.pts, plane, *q, w.arc.is_none()).ok_or_else(|| SketchError::Invalid("nothing to break at there".into()))?;
             places.push(match &w.arc {
                 Some(arc) => over_plane_arc_point(arc, plane, *q, near, &w.pts),
                 None => near,
@@ -777,10 +780,11 @@ impl Sketch {
                     let pts = drawn_polyline(&fit)?;
                     (fit, None, pts)
                 }
-                Shape::Arc(..) => {
+                // On the old circle itself: a piece a hair long would not refit from three
+                // points that round to one line.
+                Shape::Arc(old, _) => {
                     let through = point(0.5 * (f0 + f1));
-                    let arc = arc_from_3_points(a, through, b)
-                        .ok_or_else(|| SketchError::Invalid("a piece of the arc would be too small to keep".into()))?;
+                    let arc = WireArc { start: a, end: b, ..*old };
                     (vec![a, through, b], Some(arc), arc_polyline(&arc, ARC_TOL))
                 }
             });
@@ -850,8 +854,14 @@ impl Sketch {
             piece.pts = pts;
             new_wires.push(piece);
         }
-        let added: usize = new_wires.iter().skip(1).map(|p| p.pts.len() + p.fit.len()).sum();
-        self.wire_budget(None, new_wires.len() - 1, added)?;
+        // The budget of the result: the old curve gone, every piece (the first too) in.
+        let size = |w: &Wire| w.pts.len().saturating_add(w.fit.len());
+        let kept = self.wires.iter().enumerate().filter(|(i, _)| *i != wi);
+        let count = kept.clone().count().saturating_add(new_wires.len());
+        let points = kept.map(|(_, w)| size(w)).chain(new_wires.iter().map(size)).fold(0usize, usize::saturating_add);
+        if count > crate::link::MAX_LINK_ENTITIES || points > 1_000_000 {
+            return Err(SketchError::Invalid("3D curves exceed the stored geometry budget".into()));
+        }
         self.wires.splice(wi..=wi, new_wires);
         self.wire_constraints = constraints;
         self.validate_wire_constraints()?;
@@ -865,8 +875,9 @@ const BREAK_GAP: f64 = 1e-6;
 
 /// The point of the polyline `pts` that lies over `q` on `plane`: the nearest to `q` once both
 /// are seen along the plane's normal. An affine projection keeps a segment's parameter, so the
-/// point is found on the segment in 3D at the parameter found on its shadow.
-fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2) -> Option<Vec3> {
+/// point is found on the segment in 3D at the parameter found on its shadow. With `refuse_past`,
+/// a place over the line past the first or last segment's outer end is `None`.
+fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2, refuse_past: bool) -> Option<Vec3> {
     if let [only] = pts {
         return Some(*only);
     }
@@ -878,7 +889,7 @@ fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2) -> Option<Vec3> {
         let d = b2 - a2;
         let raw = if d.len2() > 1e-24 { (q - a2).dot(d) / d.len2() } else { 0.0 };
         // Over the line past the curve's start or end, as Break on the sketch plane refuses.
-        let past = (i == 0 && raw < -1e-9) || (i == last && raw > 1.0 + 1e-9);
+        let past = refuse_past && ((i == 0 && raw < -1e-9) || (i == last && raw > 1.0 + 1e-9));
         let t = raw.clamp(0.0, 1.0);
         let gap = (a2 + d * t).dist(q);
         if best.is_none_or(|(g, _, _)| gap < g) {
@@ -889,7 +900,9 @@ fn over_plane_point(pts: &[Vec3], plane: &Plane, q: Vec2) -> Option<Vec3> {
 }
 
 /// The point of the exact arc that lies over `q` on `plane`, found near `near`, the point over
-/// it on the arc's samples `pts`: the cut is made on the circle, not on a chord of it.
+/// it on the arc's samples `pts`: the cut is made on the circle, not on a chord of it. The search
+/// may leave the arc's ends by up to a sample spacing, so a place over the circle past an end
+/// comes back past it, for [`Sketch::break_drawn_wire`] to refuse or take to the end.
 fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: &[Vec3]) -> Vec3 {
     use std::f64::consts::TAU;
     let u = arc.start - arc.center;
@@ -905,7 +918,8 @@ fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: Vec3, pts: 
     // The true point is within a sample spacing of the one on the samples.
     let step = pts.windows(2).filter_map(|s| Some(s.first()?.dist(*s.get(1)?))).fold(0.0, f64::max);
     let reach = if arc.radius > 1e-12 { (2.0 * step / arc.radius).min(std::f64::consts::PI) } else { 0.0 };
-    let (mut lo, mut hi) = ((guess - reach).max(0.0), (guess + reach).min(sweep));
+    // Within half a turn of the arc's middle, so an angle past an end stays on that side.
+    let (mut lo, mut hi) = ((guess - reach).max(sweep / 2.0 - std::f64::consts::PI), (guess + reach).min(sweep / 2.0 + std::f64::consts::PI));
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return near;
     }

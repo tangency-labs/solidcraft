@@ -7388,6 +7388,49 @@ fn break_splits_a_3d_arc_into_arcs_of_its_circle_and_moves_its_end_constraints()
     assert_eq!(fixed, vec![(pieces[1].clone(), 2)]);
 }
 
+/// Break cuts a drawn 3D line where a parameter change has put it, not where it was drawn: the
+/// line, 100 mm by parameter `run`, is 200 mm long after the change, so (150, 0) is on it.
+#[test]
+fn break_cuts_a_3d_line_where_a_parameter_change_put_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sketch = s.active_sketch.unwrap();
+    let line = ids(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": line, "axis": "x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [line], "value": "run = 100"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "run", "expression": "200 mm"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": line, "at": [150, 0]}))["curves"]);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_eq!(wire_fit(&s, &pieces[0]), vec![[0.0, 0.0, 0.0], [150.0, 0.0, 0.0]]);
+    assert_eq!(wire_fit(&s, &pieces[1]), vec![[150.0, 0.0, 0.0], [200.0, 0.0, 0.0]]);
+}
+
+/// A place just inside a 3D arc's start, where it lies behind the first chord of the arc's
+/// samples, still cuts the arc on its circle; and the hair-long first piece keeps that circle
+/// instead of being refitted from three points that round to one line.
+#[test]
+fn break_cuts_a_3d_arc_a_hair_from_its_start() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    // A half circle of radius 200 about the origin, on XY, from (200, 0, 0) to (-200, 0, 0).
+    let arc = ids(&run(&mut s, "sketch.arc3d", json!({"start": [200, 0, 0], "through": [0, 200, 0], "end": [-200, 0, 0]}))["curves"])[0].clone();
+    // Over the circle at an angle of 1e-8 rad: 0.002 µm along the arc from its start, which is
+    // past the 0.001 µm in which a place counts as the end, and 0.01 mm outside the circle.
+    let result = run(&mut s, "sketch.break", json!({"curve": arc, "at": [200.01, 0.000002]}));
+    let pieces = ids(&result["curves"]);
+    assert_eq!(pieces.len(), 2, "{result}");
+    let sk = sketch(&s);
+    for id in &pieces {
+        let a = sk.wires.iter().find(|w| &w.id == id).unwrap().arc.expect("each piece is an exact arc");
+        assert!((a.radius - 200.0).abs() < 1e-9 && a.center.len() < 1e-9, "{a:?}");
+    }
+    let cut = sk.wires.iter().find(|w| w.id == pieces[0]).unwrap().arc.unwrap().end;
+    assert!((cut.x - 200.0).abs() < 1e-9 && (cut.y - 2e-6).abs() < 1e-7 && cut.z.abs() < 1e-12, "{cut:?}");
+}
+
 /// What Break still refuses on a drawn 3D curve, each leaving the design and the undo history
 /// as they were: a place on its end or off it, a 3D spline, and a line held equal to another.
 #[test]
