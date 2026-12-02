@@ -57,6 +57,54 @@ fn turning_on_thin_keeps_an_open_curve_picked_before_extrude() {
 }
 
 #[test]
+fn ordinary_extrude_still_suggests_a_closed_profile_before_thin_is_turned_on() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Mixed"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
+    let line = h.app.run("sketch.line", json!({"points":[[0,-8],[24,-8]]})).unwrap();
+    let curve = line["created"]["curves"][0].as_str().unwrap().to_owned();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Mixed").unwrap().id;
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    h.step(&json!({"call":"ui.camera","params":{"target":[12,0,0],"distance":100}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"world":[12,-8,0]}})).unwrap();
+    assert_eq!(h.app.session.selected_items().unwrap(), [Sel::ExternalSketchCurve { id: curve.clone(), sketch }]);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }]);
+    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::SketchCurve { id: curve, sketch: Some(sketch) }]);
+}
+
+#[test]
+fn remembered_thin_extrude_opens_with_the_new_preselected_curve() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    rectangle(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Open"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-40,-12],[-10,-12]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Open").unwrap().id;
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    h.step(&json!({"call":"ui.camera","params":{"target":[-25,-12,0],"distance":100}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"world":[-25,-12,0]}})).unwrap();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }]);
+    assert!(h.widget("Wall Thickness").is_some());
+}
+
+#[test]
 fn a_thin_extrude_of_a_picked_profile_follows_its_outline() {
     let mut h = Harness::new();
     let sketch = rectangle(&mut h);
