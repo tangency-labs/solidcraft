@@ -1,8 +1,8 @@
 //! Loft and Surface Loft shape handles (#16528). While either dialog is open with two or more
 //! sections, every connector the loft shows gets a dot on each section, joined by a line from
 //! section to section. A dot drags along its section's outline and stores that connector where
-//! it is dropped; a double-click on an outline adds a connector there, and a double-click on a
-//! stored connector's dot removes it. The first and the last section get two arrows on the
+//! it is dropped; a double-click on an outline adds a connector there, and Reset in a stored
+//! connector's right-click menu removes it. The first and the last section get two arrows on the
 //! section curve: one for how strongly the loft leaves the section (its length) and one that
 //! turns the direction it leaves in about the section's tangent (the end's angle).
 //!
@@ -13,6 +13,7 @@
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::ui_kit::BackingTooltipExt as _;
+use crate::ui_kit::{Item, Menu};
 use crate::viewport::Proj;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
@@ -37,6 +38,8 @@ const ARROW_MIN_PX: f64 = 16.0;
 const ANGLE_ARROW: f64 = 0.6;
 /// The square about a dot or an arrow's tip a press takes it in (points).
 const GRIP: f32 = 16.0;
+/// How opaque a connector the loft finds by itself is drawn, against a stored one.
+const GHOST: f32 = 0.4;
 /// The range of a dragged strength and angle (degrees), inside what the command takes.
 const STRENGTH: (f64, f64) = (0.1, 2.9);
 const ANGLE: f64 = 85.0;
@@ -489,6 +492,11 @@ fn nearest_on_screen(screen: &[Option<Pos2>], outline: &Outline, p: Pos2) -> Opt
     best
 }
 
+/// The one item of a handle's right-click menu: Reset, available when `on`.
+fn reset_item(on: bool) -> Item {
+    Item::action("loft.reset", tr!("ui.reset"), "").on(on)
+}
+
 /// A value shown beside a dragged or hovered arrow.
 fn readout(painter: &egui::Painter, at: Pos2, text: String) {
     let t = Tokens::get();
@@ -583,10 +591,13 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
             let rect = egui::Rect::from_center_size(pos, vec2(GRIP, GRIP));
             d.loft_shape.grips.push(rect);
             let r = ui.interact(rect, egui::Id::unique(("sc_loft_dot", c, k)), egui::Sense::click_and_drag());
-            let r = if r.dragged() { r } else { r.backing_on_hover_text(tr!("ui.loft_connector_tip")) };
-            // A double-click on a stored connector's dot gives it back to the loft's own pairing.
-            if r.double_clicked()
-                && let Some(i) = conn.stored
+            let dragging = r.dragged_by(egui::PointerButton::Primary);
+            let tip = if conn.stored.is_some() { tr!("ui.loft_connector_stored_tip") } else { tr!("ui.loft_connector_default_tip") };
+            let r = if dragging { r } else { r.backing_on_hover_text(tip) };
+            // Reset in a stored connector's right-click menu gives it back to the loft's own
+            // pairing. The loft's own connectors have no menu.
+            if let Some(i) = conn.stored
+                && Menu::context_items(&r, &[reset_item(true)]).is_some()
             {
                 let mut list = connector_list(&d.extra, count);
                 if i < list.len() {
@@ -594,7 +605,7 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
                     d.extra.insert(CONNECTORS.into(), Value::Array(list));
                 }
             }
-            if r.drag_started()
+            if r.drag_started_by(egui::PointerButton::Primary)
                 && let (Some(outline), Some(here)) = (shown.outlines.get(k), shown.places.get(c).and_then(|p| p.get(k)).copied())
             {
                 let others: Vec<f64> = shown.places.iter().enumerate().filter(|(j, _)| *j != c).filter_map(|(_, p)| p.get(k).copied()).collect();
@@ -603,7 +614,7 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
                 d.loft_shape.drag = Some(Drag::Dot { connector: c, section: k, stored, bounds, at: Vec3::from(point.at) });
             }
             let mut pos = pos;
-            if r.dragged()
+            if dragging
                 && let Some(p) = r.interact_pointer_pos()
                 && let (Some(outline), Some(screen)) = (shown.outlines.get(k), screens.get(k))
                 && let Some(Drag::Dot { connector, section, stored, bounds, at }) = d.loft_shape.drag.clone()
@@ -623,7 +634,7 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
                     pos = proj.to_screen(new_at).unwrap_or(pos);
                 }
             }
-            let hot = r.hovered() || r.dragged();
+            let hot = r.hovered() || dragging;
             if hot {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
@@ -631,24 +642,18 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
         }
         dots.push(row);
     }
-    // The lines first, then the dots over them: a stored connector solid, the loft's own dashed.
+    // The lines first, then the dots over them, in one look: a connector the loft finds by itself
+    // ghosted, a stored one solid.
+    let fade = |stored: bool, c: Color32| if stored { c } else { c.gamma_multiply(GHOST) };
     for (conn, row) in shown.handles.connectors.iter().zip(&dots) {
         let pts: Vec<Pos2> = row.iter().flatten().map(|(p, _)| *p).collect();
-        if conn.stored.is_some() {
-            painter.add(egui::Shape::line(pts, Stroke::new(1.5, t.manipulator)));
-        } else {
-            painter.extend(crate::ui_kit::dashed_line(&pts, painter.clip_rect(), Stroke::new(1.0, t.text_dim), 5.0, 4.0));
-        }
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, fade(conn.stored.is_some(), t.manipulator))));
     }
     for (conn, row) in shown.handles.connectors.iter().zip(&dots) {
+        let stored = conn.stored.is_some();
         for (pos, hot) in row.iter().flatten() {
-            let ink = if *hot { t.accent } else { t.manipulator };
-            let r = if *hot { 6.5 } else { 5.0 };
-            if conn.stored.is_some() {
-                painter.circle(*pos, r, ink, Stroke::new(1.5, t.overlay));
-            } else {
-                painter.circle(*pos, r - 0.5, t.overlay, Stroke::new(1.5, ink));
-            }
+            let (ink, r) = if *hot { (t.accent, 6.5) } else { (fade(stored, t.manipulator), 5.0) };
+            painter.circle(*pos, r, ink, Stroke::new(1.5, fade(stored || *hot, t.overlay)));
         }
     }
 }
@@ -738,18 +743,19 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
         d.loft_shape.grips.push(srect);
         let sr = ui.interact(srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
-        let sr = if sr.dragged() { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
-        if sr.double_clicked() {
+        let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
+        let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
+        if Menu::context_items(&sr, &[reset_item(strength != 1.0)]).is_some() {
             set_leave(&mut d.extra, e, angle, 1.0);
         }
-        if sr.drag_started()
+        if sr.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = sr.interact_pointer_pos()
         {
             let grab = crate::canvas::along(proj, p, foot, dir).map_or(0.0, |v| v - base * strength);
             d.loft_shape.drag = Some(Drag::Strength { end: e, grab: if grab.is_finite() { grab } else { 0.0 } });
         }
         let mut strength_now = strength;
-        if sr.dragged()
+        if s_dragging
             && let Some(Drag::Strength { end: de, grab }) = d.loft_shape.drag.clone()
             && de == e
         {
@@ -773,8 +779,9 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let arect = egui::Rect::from_center_size(at, vec2(GRIP + 4.0, GRIP + 4.0));
         d.loft_shape.grips.push(arect);
         let ar = ui.interact(arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
-        let ar = if ar.dragged() { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
-        if ar.double_clicked() {
+        let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
+        let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
+        if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {
             set_leave(&mut d.extra, e, 0.0, strength_now);
         }
         let pointer_angle = |p: Pos2| -> Option<f64> {
@@ -788,14 +795,14 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
             let q = origin + ray * ((foot - origin).dot(m) / den) - foot;
             Some((-q.dot(l)).atan2(q.dot(o)).to_degrees())
         };
-        if ar.drag_started()
+        if ar.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = ar.interact_pointer_pos()
         {
             let grab = pointer_angle(p).map_or(0.0, |a| a - angle);
             d.loft_shape.drag = Some(Drag::Angle { end: e, grab });
         }
         let mut angle_now = angle;
-        if ar.dragged()
+        if a_dragging
             && let Some(Drag::Angle { end: de, grab }) = d.loft_shape.drag.clone()
             && de == e
         {
@@ -821,8 +828,8 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let across = o * turn.cos() - l * turn.sin();
         let shown_len = (base * strength_now).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
-        let s_hot = sr.hovered() || sr.dragged();
-        let a_hot = ar.hovered() || ar.dragged();
+        let s_hot = sr.hovered() || s_dragging;
+        let a_hot = ar.hovered() || a_dragging;
         let ink = |hot: bool, rest: Color32, lit: Color32| if hot { lit } else { rest };
         crate::canvas::arrow_wide(painter, fs, at, ink(a_hot, angle_ink, angle_hot), if a_hot { 2.5 } else { 2.0 });
         crate::canvas::arrow_wide(painter, fs, st, ink(s_hot, strength_ink, strength_hot), if s_hot { 2.5 } else { 2.0 });

@@ -3,72 +3,80 @@
     "cmd.solid.loft.handles": "Loft Handles",
     "cmd.surface.loft.handles": "Surface Loft Handles",
     "ui.loft_angle_readout": "Angle {value}°",
-    "ui.loft_angle_tip": "End angle: turns the direction the loft leaves this section in, outwards or inwards. Drag to turn it. Double-click for 0, the usual.",
-    "ui.loft_connector_tip": "Connector: where the loft's walls join from section to section. Drag the dot along its section to move it. Double-click a section's outline to add a connector. Double-click a filled dot to remove it.",
+    "ui.loft_angle_tip": "End angle: turns the direction the loft leaves this section in, outwards or inwards. Drag to turn it. Right-click to reset.",
+    "ui.loft_connector_default_tip": "Set by the loft. Drag to set it.",
+    "ui.loft_connector_stored_tip": "Set by you. Right-click to reset.",
     "ui.loft_strength_readout": "Strength {value}",
-    "ui.loft_strength_tip": "End strength: how far the loft keeps the direction it leaves this section in before it turns towards the next. Drag to change it. Double-click for 1, the usual."
+    "ui.loft_strength_tip": "End strength: how far the loft keeps the direction it leaves this section in before it turns towards the next. Drag to change it. Right-click to reset."
   },
   "ar": {
     "cmd.solid.loft.handles": "مقابض التشكيل الانتقالي",
     "cmd.surface.loft.handles": "مقابض التشكيل الانتقالي لسطح",
     "ui.loft_angle_readout": "الزاوية {value}°",
-    "ui.loft_angle_tip": "زاوية الطرف: تُدير الاتجاه الذي يغادر به التشكيل الانتقالي هذا المقطع، إلى الخارج أو إلى الداخل. اسحب لتدويره. انقر نقرًا مزدوجًا للقيمة 0، وهي المعتادة.",
-    "ui.loft_connector_tip": "الموصل: حيث تلتقي جدران التشكيل الانتقالي من مقطع إلى آخر. اسحب النقطة على طول مقطعها لتحريكها. انقر نقرًا مزدوجًا على حدود مقطع لإضافة موصل. انقر نقرًا مزدوجًا على نقطة ممتلئة لإزالتها.",
+    "ui.loft_angle_tip": "زاوية الطرف: تُدير الاتجاه الذي يغادر به التشكيل الانتقالي هذا المقطع، إلى الخارج أو إلى الداخل. اسحب لتدويره. انقر بزر الماوس الأيمن لإعادة التعيين.",
+    "ui.loft_connector_default_tip": "يحدده التشكيل الانتقالي. اسحب لتحديده.",
+    "ui.loft_connector_stored_tip": "حددته أنت. انقر بزر الماوس الأيمن لإعادة التعيين.",
     "ui.loft_strength_readout": "القوة {value}",
-    "ui.loft_strength_tip": "قوة الطرف: إلى أي مدى يحافظ التشكيل الانتقالي على الاتجاه الذي يغادر به هذا المقطع قبل أن ينعطف نحو المقطع التالي. اسحب لتغييرها. انقر نقرًا مزدوجًا للقيمة 1، وهي المعتادة."
+    "ui.loft_strength_tip": "قوة الطرف: إلى أي مدى يحافظ التشكيل الانتقالي على الاتجاه الذي يغادر به هذا المقطع قبل أن ينعطف نحو المقطع التالي. اسحب لتغييرها. انقر بزر الماوس الأيمن لإعادة التعيين."
   },
   "he": {
     "cmd.solid.loft.handles": "ידיות לופט",
     "cmd.surface.loft.handles": "ידיות לופט משטח",
     "ui.loft_angle_readout": "זווית {value}°",
-    "ui.loft_angle_tip": "זווית קצה: מסובבת את הכיוון שבו הלופט יוצא מהחתך הזה, החוצה או פנימה. גרור כדי לסובב. לחיצה כפולה מחזירה ל-0, הרגיל.",
-    "ui.loft_connector_tip": "מחבר: המקום שבו דפנות הלופט מתחברות מחתך לחתך. גרור את הנקודה לאורך החתך שלה כדי להזיז אותה. לחיצה כפולה על קו המתאר של חתך מוסיפה מחבר. לחיצה כפולה על נקודה מלאה מסירה אותה.",
+    "ui.loft_angle_tip": "זווית קצה: מסובבת את הכיוון שבו הלופט יוצא מהחתך הזה, החוצה או פנימה. גרור כדי לסובב. לחץ לחיצה ימנית כדי לאפס.",
+    "ui.loft_connector_default_tip": "נקבע על ידי הלופט. גרור כדי לקבוע אותו.",
+    "ui.loft_connector_stored_tip": "נקבע על ידך. לחץ לחיצה ימנית כדי לאפס.",
     "ui.loft_strength_readout": "עוצמה {value}",
-    "ui.loft_strength_tip": "עוצמת קצה: כמה רחוק הלופט שומר על הכיוון שבו הוא יוצא מהחתך הזה לפני שהוא פונה אל החתך הבא. גרור כדי לשנות. לחיצה כפולה מחזירה ל-1, הרגיל."
+    "ui.loft_strength_tip": "עוצמת קצה: כמה רחוק הלופט שומר על הכיוון שבו הוא יוצא מהחתך הזה לפני שהוא פונה אל החתך הבא. גרור כדי לשנות. לחץ לחיצה ימנית כדי לאפס."
   },
   "ja": {
     "cmd.solid.loft.handles": "ロフトハンドル",
     "cmd.surface.loft.handles": "サーフェスロフトハンドル",
     "ui.loft_angle_readout": "角度 {value}°",
-    "ui.loft_angle_tip": "端の角度: ロフトがこの断面から出ていく向きを外側または内側に回します。ドラッグで回します。ダブルクリックで標準の 0 に戻ります。",
-    "ui.loft_connector_tip": "コネクタ: ロフトの壁が断面から断面へつながる位置です。点を断面に沿ってドラッグすると動きます。断面の輪郭をダブルクリックするとコネクタを追加します。塗りつぶした点をダブルクリックすると削除します。",
+    "ui.loft_angle_tip": "端の角度: ロフトがこの断面から出ていく向きを外側または内側に回します。ドラッグで回します。右クリックでリセットします。",
+    "ui.loft_connector_default_tip": "ロフトが決めた位置です。ドラッグで設定します。",
+    "ui.loft_connector_stored_tip": "あなたが設定した位置です。右クリックでリセットします。",
     "ui.loft_strength_readout": "強さ {value}",
-    "ui.loft_strength_tip": "端の強さ: ロフトがこの断面から出ていく向きを、次の断面へ曲がる前にどこまで保つかです。ドラッグで変えます。ダブルクリックで標準の 1 に戻ります。"
+    "ui.loft_strength_tip": "端の強さ: ロフトがこの断面から出ていく向きを、次の断面へ曲がる前にどこまで保つかです。ドラッグで変えます。右クリックでリセットします。"
   },
   "vi": {
     "cmd.solid.loft.handles": "Tay nắm vuốt nối (Loft Handles)",
     "cmd.surface.loft.handles": "Tay nắm vuốt nối mặt cong (Surface Loft Handles)",
     "ui.loft_angle_readout": "Góc {value}°",
-    "ui.loft_angle_tip": "Góc đầu mút: xoay hướng mà khối vuốt nối rời mặt cắt này, ra ngoài hoặc vào trong. Kéo để xoay. Nhấp đúp để về 0, mức thường.",
-    "ui.loft_connector_tip": "Điểm nối: nơi các thành của khối vuốt nối gặp nhau từ mặt cắt này sang mặt cắt khác. Kéo chấm dọc theo mặt cắt của nó để di chuyển. Nhấp đúp vào đường bao của một mặt cắt để thêm điểm nối. Nhấp đúp vào một chấm đặc để xóa nó.",
+    "ui.loft_angle_tip": "Góc đầu mút: xoay hướng mà khối vuốt nối rời mặt cắt này, ra ngoài hoặc vào trong. Kéo để xoay. Nhấp chuột phải để đặt lại.",
+    "ui.loft_connector_default_tip": "Do khối vuốt nối đặt. Kéo để đặt.",
+    "ui.loft_connector_stored_tip": "Do bạn đặt. Nhấp chuột phải để đặt lại.",
     "ui.loft_strength_readout": "Độ mạnh {value}",
-    "ui.loft_strength_tip": "Độ mạnh đầu mút: khối vuốt nối giữ hướng rời mặt cắt này bao xa trước khi rẽ về mặt cắt kế tiếp. Kéo để thay đổi. Nhấp đúp để về 1, mức thường."
+    "ui.loft_strength_tip": "Độ mạnh đầu mút: khối vuốt nối giữ hướng rời mặt cắt này bao xa trước khi rẽ về mặt cắt kế tiếp. Kéo để thay đổi. Nhấp chuột phải để đặt lại."
   },
   "zh": {
     "cmd.solid.loft.handles": "放样控制柄",
     "cmd.surface.loft.handles": "曲面放样控制柄",
     "ui.loft_angle_readout": "角度 {value}°",
-    "ui.loft_angle_tip": "端部角度：将放样离开此截面的方向向外或向内转动。拖动以转动。双击恢复为常规值 0。",
-    "ui.loft_connector_tip": "连接点：放样的侧壁在各截面之间相连的位置。沿截面拖动圆点可移动它。双击截面轮廓可添加连接点。双击实心圆点可将其删除。",
+    "ui.loft_angle_tip": "端部角度：将放样离开此截面的方向向外或向内转动。拖动以转动。右键单击以重置。",
+    "ui.loft_connector_default_tip": "由放样设定。拖动以设定。",
+    "ui.loft_connector_stored_tip": "由你设定。右键单击以重置。",
     "ui.loft_strength_readout": "强度 {value}",
-    "ui.loft_strength_tip": "端部强度：放样在转向下一个截面之前保持离开此截面方向的距离。拖动以更改。双击恢复为常规值 1。"
+    "ui.loft_strength_tip": "端部强度：放样在转向下一个截面之前保持离开此截面方向的距离。拖动以更改。右键单击以重置。"
   },
   "de": {
     "cmd.solid.loft.handles": "Loft-Griffe",
     "cmd.surface.loft.handles": "Flächen-Loft-Griffe",
     "ui.loft_angle_readout": "Winkel {value}°",
-    "ui.loft_angle_tip": "Endwinkel: dreht die Richtung, in der der Loft diesen Querschnitt verlässt, nach außen oder nach innen. Zum Drehen ziehen. Doppelklick für 0, den üblichen Wert.",
-    "ui.loft_connector_tip": "Verbinder: wo die Wände des Lofts von Querschnitt zu Querschnitt zusammenlaufen. Den Punkt entlang seines Querschnitts ziehen, um ihn zu verschieben. Doppelklick auf den Umriss eines Querschnitts fügt einen Verbinder hinzu. Doppelklick auf einen gefüllten Punkt entfernt ihn.",
+    "ui.loft_angle_tip": "Endwinkel: dreht die Richtung, in der der Loft diesen Querschnitt verlässt, nach außen oder nach innen. Zum Drehen ziehen. Rechtsklick zum Zurücksetzen.",
+    "ui.loft_connector_default_tip": "Vom Loft gesetzt. Zum Setzen ziehen.",
+    "ui.loft_connector_stored_tip": "Von dir gesetzt. Rechtsklick zum Zurücksetzen.",
     "ui.loft_strength_readout": "Stärke {value}",
-    "ui.loft_strength_tip": "Endstärke: wie lange der Loft die Richtung beibehält, in der er diesen Querschnitt verlässt, bevor er zum nächsten abbiegt. Zum Ändern ziehen. Doppelklick für 1, den üblichen Wert."
+    "ui.loft_strength_tip": "Endstärke: wie lange der Loft die Richtung beibehält, in der er diesen Querschnitt verlässt, bevor er zum nächsten abbiegt. Zum Ändern ziehen. Rechtsklick zum Zurücksetzen."
   },
   "ko": {
     "cmd.solid.loft.handles": "로프트 핸들",
     "cmd.surface.loft.handles": "서피스 로프트 핸들",
     "ui.loft_angle_readout": "각도 {value}°",
-    "ui.loft_angle_tip": "끝 각도: 로프트가 이 단면을 떠나는 방향을 바깥쪽 또는 안쪽으로 돌립니다. 드래그하여 돌립니다. 두 번 클릭하면 기본값 0으로 돌아갑니다.",
-    "ui.loft_connector_tip": "커넥터: 로프트의 벽이 단면에서 단면으로 이어지는 위치입니다. 점을 단면을 따라 드래그하여 옮깁니다. 단면의 윤곽선을 두 번 클릭하면 커넥터를 추가합니다. 채워진 점을 두 번 클릭하면 제거합니다.",
+    "ui.loft_angle_tip": "끝 각도: 로프트가 이 단면을 떠나는 방향을 바깥쪽 또는 안쪽으로 돌립니다. 드래그하여 돌립니다. 오른쪽 클릭하여 재설정합니다.",
+    "ui.loft_connector_default_tip": "로프트가 정한 위치입니다. 드래그하여 설정합니다.",
+    "ui.loft_connector_stored_tip": "직접 설정한 위치입니다. 오른쪽 클릭하여 재설정합니다.",
     "ui.loft_strength_readout": "강도 {value}",
-    "ui.loft_strength_tip": "끝 강도: 로프트가 다음 단면으로 꺾이기 전에 이 단면을 떠나는 방향을 얼마나 오래 유지하는지입니다. 드래그하여 바꿉니다. 두 번 클릭하면 기본값 1로 돌아갑니다."
+    "ui.loft_strength_tip": "끝 강도: 로프트가 다음 단면으로 꺾이기 전에 이 단면을 떠나는 방향을 얼마나 오래 유지하는지입니다. 드래그하여 바꿉니다. 오른쪽 클릭하여 재설정합니다."
   }
 }
