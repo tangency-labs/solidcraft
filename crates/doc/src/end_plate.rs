@@ -50,7 +50,8 @@ pub struct Plate {
     pub y1: Expr,
     #[walk(length = "Thickness")]
     pub thickness: Expr,
-    /// The hole diameter; none: the bolt's + 2 mm.
+    /// The hole diameter. None: on the end plate, the bolt's diameter + 2 mm; on the face plate,
+    /// the end plate's hole diameter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "Hole Diameter")]
     pub hole: Option<Expr>,
@@ -69,8 +70,8 @@ pub struct Hole {
     pub vertical: bool,
 }
 
-/// The face plate: its own outline, thickness, chamfers and hole diameter (none: the end
-/// plate's), and its own slot length (0 = round holes), at the type's hole positions.
+/// The face plate: its own outline, thickness, chamfers and hole diameter, and its own slot
+/// length (0 = round holes), at the type's hole positions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct FacePlate {
@@ -90,7 +91,11 @@ pub enum TiltAxis {
 /// Which ends fit the type, from the first end picked: the member's profile, the angle (rad,
 /// 0..π/2) between the end face's normal and the member's axis, the profile axis it tilts about,
 /// and which way the face slopes (only for a profile not symmetric about that axis).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+///
+/// A fingerprint, not an input: it holds the profile with its dimensions as plain resolved
+/// numbers, captured when the type is made, and is not editable. So it walks nothing: no
+/// parameters, references or geometry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Variant {
     pub profile: crate::frame::MemberProfile,
@@ -99,6 +104,8 @@ pub struct Variant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign: Option<i8>,
 }
+
+impl crate::walk::Walk for Variant {}
 
 /// Builds the plates of a `FrameEndPlate` feature.
 pub(crate) fn evaluate(
