@@ -133,7 +133,7 @@ fn edge_of(b: &Brep, eu: EdgeuseId) -> Result<EdgeId> {
 }
 
 /// `SmSurface::GetSingularities`: the sides of the natural domain that are poles.
-pub(crate) fn surface_singularities(k: &Kernel, surface: &Surface) -> Result<u32> {
+pub fn surface_singularities(k: &Kernel, surface: &Surface) -> Result<u32> {
     Ok(surface.get_singularities(k, false, false)?.singular)
 }
 
@@ -1021,7 +1021,7 @@ impl WindingHull {
 /// curves are not bounded and the caller keeps its whole-box test. A curve crossing a box `n`
 /// boxes across takes about `n` of them (512 for the offset's fold test), so this leaves
 /// room for some hundred curves.
-pub(crate) const MAX_TRIM_BOXES: usize = 1 << 16;
+pub const MAX_TRIM_BOXES: usize = 1 << 16;
 
 /// Not upstream (#20961): boxes `[x0, x1, y0, y1, z0, z1]` that hold `curve` over `ivl`, each
 /// at most about `fine` across, `budget` the boxes still allowed: a line cut into equal
@@ -1174,12 +1174,7 @@ fn curve_boxes(
 /// # Errors
 ///
 /// [`SolidError::Cancelled`] when the kernel's cancel token is set.
-pub(crate) fn trim_boxes(
-    k: &Kernel,
-    b: &Brep,
-    l: LoopId,
-    fine: f64,
-) -> Result<Option<Vec<[f64; 4]>>> {
+pub fn trim_boxes(k: &Kernel, b: &Brep, l: LoopId, fine: f64) -> Result<Option<Vec<[f64; 4]>>> {
     if !(fine.is_finite() && fine > 0.0) || WindingHull::of(k, b, l).is_none() {
         return Ok(None);
     }
@@ -1242,7 +1237,7 @@ pub(crate) fn trim_boxes(
 /// # Errors
 ///
 /// [`SolidError::Cancelled`] when the kernel's cancel token is set.
-pub(crate) fn edge_curve_boxes(
+pub fn edge_curve_boxes(
     k: &Kernel,
     edge: &crate::topology::Edge,
     fine: f64,

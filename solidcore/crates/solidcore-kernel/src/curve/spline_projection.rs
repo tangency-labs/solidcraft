@@ -333,7 +333,7 @@ fn planar_of(degree: usize, knots: Vec<f64>, ctrl: &[[f64; 4]], rational: bool) 
 /// it is smoother there. Each removal is kept only when
 /// [`crate::nurbs::b_spline_curve::BSplineCurve::remove_knot_certified`] proves the curve
 /// moved by at most `SM_EFF_ZERO (1 + extent)` (its size) per copy, as a joined intersection
-/// curve's joints are removed (`offset::offset_geometry_creation::remove_joint_copies`). The
+/// curve's joints are removed (`curve::joint_copies::remove_joint_copies`). The
 /// moves add up at most (the triangle inequality), and a removal only moves the spans next to
 /// its knot: the curve stays where it was to the copies removed times that bound, nanometres
 /// on a rim of hundreds of pieces. The same curve on fewer control points, with the same domain
@@ -379,11 +379,7 @@ pub fn merge_planar_joints(s: &PlanarSpline) -> Result<PlanarSpline> {
     };
     for &at in &unique {
         if at > lo && at < hi {
-            crate::offset::offset_geometry_creation::remove_joint_copies(
-                &mut curve,
-                at,
-                usize::MAX,
-            )?;
+            crate::curve::joint_copies::remove_joint_copies(&mut curve, at, usize::MAX)?;
         }
     }
     let (kept, copies) = curve.knots(None)?;
