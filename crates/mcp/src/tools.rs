@@ -2165,7 +2165,13 @@ impl BatchOutcome {
 /// Commands that write to disk, trigger external actions, or mutate state outside a document
 /// checkpoint, and therefore cannot run inside a `batch` with `dry_run: true`.
 fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
-    let canonical = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    let Some(spec) = solidcraft_engine::find_command(id) else {
+        if id.eq_ignore_ascii_case("view.pick") {
+            return None;
+        }
+        return Some(format!("unknown command `{id}` cannot run in a `dry_run` batch"));
+    };
+    let canonical = spec.id;
     if canonical.split('.').next().is_some_and(|area| area.eq_ignore_ascii_case("panel") || area.eq_ignore_ascii_case("layout")) {
         return Some(format!("`{canonical}` changes application layout outside document checkpoints and cannot run in a `dry_run` batch"));
     }
