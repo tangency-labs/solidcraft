@@ -2796,8 +2796,8 @@ fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Opti
 /// feature. With no `joins`, the sections match exactly as [`match_loft_sections`] matches them.
 ///
 /// `connectors` are points the walls must join: each one point on every section, in loft
-/// order. Each point is a hard vertex of its section (a vertex within [`MIN_EDGE`] along the
-/// loop of it, otherwise a cut of its piece), and the points of one connector pair: between two
+/// order. Each point is a hard vertex of its section (a vertex within 1e-5 along the loop of
+/// it, the zone tolerance, otherwise a cut of its piece), and the points of one connector pair: between two
 /// connectors the vertices pair as without them, within that strip; a full circle's breaks keep
 /// the connector's point and spread between the points at the shares of today's angles.
 /// Connectors meeting on every section are one.
@@ -4860,7 +4860,7 @@ mod tests {
         let e = match_loft_section_runs(&given, &[], &connectors, &[], 100).unwrap_err();
         assert!(
             matches!(
-                e.failure().map(|f| f.reason),
+                e.failure().map(|f| &f.reason),
                 Some(crate::error::Reason::Sweep(SweepFailure::LoftConnectorsCross {
                     first: 1,
                     second: 2,

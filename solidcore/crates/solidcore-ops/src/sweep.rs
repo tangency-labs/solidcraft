@@ -1782,10 +1782,10 @@ impl LoftPointRefusal {
         let SolidError::Failed(f) = e else {
             return None;
         };
-        let Reason::Sweep(failure) = f.reason else {
+        let Reason::Sweep(failure) = &f.reason else {
             return None;
         };
-        Some(match failure {
+        Some(match *failure {
             F::LoftConnectorOffSection { connector, section } => {
                 Self::ConnectorOffSection { connector, section }
             }
@@ -2013,10 +2013,10 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
     let SolidError::Failed(f) = e else {
         return None;
     };
-    let Reason::Sweep(failure) = f.reason else {
+    let Reason::Sweep(failure) = &f.reason else {
         return None;
     };
-    let reason = match failure {
+    let reason = match *failure {
         F::LoftEndStrength { end: 0, .. } => {
             "the first section's strength is not a number above 0 and below 3"
         }
