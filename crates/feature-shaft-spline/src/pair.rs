@@ -7,11 +7,11 @@
 
 use std::f64::consts::TAU;
 
+use crate::Refused;
 use crate::mesh::{Body, Gap, Material, gap_typed, looked_from};
 use crate::outline::{Outline, Point};
-use crate::{MAX_LENGTH, in_range};
-use crate::Refused;
 use crate::teeth_error::{TeethFailure, Why};
+use crate::{MAX_LENGTH, in_range};
 
 /// One part of a pair.
 #[derive(Clone, Debug, PartialEq)]

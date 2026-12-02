@@ -6,8 +6,8 @@
 
 use crate::{Refused, Result};
 use cad_values::Vec2;
-use solidcraft_math::prelude::*;
 use cad_values::Vec3;
+use solidcraft_math::prelude::*;
 
 const LIMIT: f64 = 100_000.0;
 const MAX_MARGIN: f64 = 5_000.0;

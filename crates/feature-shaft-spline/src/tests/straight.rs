@@ -8,8 +8,8 @@ use crate::mesh::{Body, gap};
 use crate::straight::{
     Fit, Serration, StraightHub, StraightSpline, TipCorner, hub_for, serration_hub_for, serration_pair, serration_play, spline_pair, turning_play,
 };
-use crate::{Outline, Pair, Piece, Point, Role};
 use crate::teeth_error::Why;
+use crate::{Outline, Pair, Piece, Point, Role};
 
 /// How far the chords of the outlines may be from the curves: the gaps below are good to a few
 /// times this.

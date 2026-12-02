@@ -3,8 +3,8 @@
 //! to the kernel as the numbers its band reading takes.
 
 use crate::round_face as k;
-use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 use cad_values::{Plane, Vec3};
+use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 
 /// A record frame as a plane.
 fn frame(f: &solidcore_record::brep::Frame) -> Plane {

@@ -85,9 +85,14 @@ pub(crate) mod refusal;
 mod sheet;
 mod slit;
 
-pub use bead::{BeadAgainst, BeadRefusal, CREASE_TOL, MIN_BEAD_RADIUS, MIN_BEND_RISE, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline, line_in_chart, segment_in_region};
+pub use bead::{
+    BeadAgainst, BeadRefusal, CREASE_TOL, MIN_BEAD_RADIUS, MIN_BEND_RISE, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note,
+    bead_outline, line_in_chart, segment_in_region,
+};
 pub use contour::{ContourRefusal, offset_closed_contour, offset_contour};
-pub use corner_tail::{CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history};
+pub use corner_tail::{
+    CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
+};
 
 pub use fold::{Bent, Fold, fold};
 pub use holes::{Circle, note_beside, same_circle};
@@ -106,4 +111,8 @@ pub const MAX_JOINTS: usize = 20_000;
 
 #[cfg(test)]
 mod tests;
-pub use crate::data::{Anchor, Bead, BeadFace, BeadForm, BeadOutline, BeadPart, BeadSection, Bend, Corner, CornerRelief, Cut, Datum, Development, EdgeFrom, FlatPanel, FormEdge, FormFace, FormSurface, HoleMass, HolePanel, Joint, JointKind, Lap, Mismatch, Panel, Relief, Rip, Sheet, Surface, Tail, Trim, Zone, ZoneEnds};
+pub use crate::data::{
+    Anchor, Bead, BeadFace, BeadForm, BeadOutline, BeadPart, BeadSection, Bend, Corner, CornerRelief, Cut, Datum, Development, EdgeFrom, FlatPanel,
+    FormEdge, FormFace, FormSurface, HoleMass, HolePanel, Joint, JointKind, Lap, Mismatch, Panel, Relief, Rip, Sheet, Surface, Tail, Trim, Zone,
+    ZoneEnds,
+};

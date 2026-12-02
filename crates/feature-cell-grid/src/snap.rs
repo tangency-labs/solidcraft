@@ -5,7 +5,6 @@ use std::f64::consts::TAU;
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
 
-
 use super::region::{ring_next, ring_prev};
 
 use super::lattice::Lattice;

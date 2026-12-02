@@ -21,16 +21,16 @@
 //! Not upstream (SolidCraft's sheet-metal bead, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart).
-use crate::data::{Bead, BeadFace, BeadForm, BeadOutline, BeadPart, BeadSection, FormEdge, FormFace, FormSurface};
+use crate::data::{Bead, BeadFace, BeadForm, BeadOutline, BeadPart, FormEdge, FormFace, FormSurface};
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fold::Fold;
 use super::layout::crossings;
-use solidcraft_math::prelude::*;
-use solidcraft_math::Rigid3;
+use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
 use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement};
-use cad_values::{Loop2, Region2, Seg2};
+use solidcraft_math::Rigid3;
+use solidcraft_math::prelude::*;
 
 /// The narrowest a bead's crown, and the shortest its crown line, may be (mm).
 const MIN_CROWN: f64 = 1e-3;

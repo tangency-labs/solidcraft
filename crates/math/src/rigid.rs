@@ -5,8 +5,8 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::{Vec2Geom, Vec3Geom};
-use cad_values::{Vec2, Vec3};
 use cad_values::{Loop2, Region2, Seg2};
+use cad_values::{Vec2, Vec3};
 
 /// How far from a unit vector, or from square to another, a frame's axis may be.
 const FRAME_TOL: f64 = 1e-9;

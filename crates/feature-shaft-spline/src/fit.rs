@@ -56,16 +56,16 @@
 //! condition is: the kernel's fitters through the ends fix an end derivative, length and all,
 //! where a smooth join here fixes only the direction and leaves its length to the fit.
 
+use crate::Refused;
 use crate::bound::{self, exact};
 use crate::bspline::{self, MAX_DEGREE};
 use crate::outline::{Outline, Piece, Point, distance, less_gap, rotated};
-use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
-use crate::Refused;
 use crate::teeth_error::{FIT_DISTANCE, TeethFailure, Why};
-use solidcraft_math::interval::{gamma, next_up};
+use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
+use cad_values::MAX_BEZIER_CTRL;
 use solidcraft_kernel::affine::solve_banded;
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
-use cad_values::MAX_BEZIER_CTRL;
+use solidcraft_math::interval::{gamma, next_up};
 
 /// The degree [`fitted`] uses: cubic, as CAD kernels most often hold their curves.
 pub const DEFAULT_DEGREE: usize = 3;
@@ -1594,7 +1594,8 @@ pub(crate) fn profile_pieces_typed(degree: usize, knots: &[f64], control: &[Poin
                     return Err(NOT_A_SPLINE);
                 };
                 let middle = a + 0.5 * (b - a);
-                let (before, after) = curves::spline_split(&piece, middle).map_err(|_| TeethFailure::NotProved { what: FIT_DISTANCE, asked: tolerance, reached })?;
+                let (before, after) =
+                    curves::spline_split(&piece, middle).map_err(|_| TeethFailure::NotProved { what: FIT_DISTANCE, asked: tolerance, reached })?;
                 waiting.push(after);
                 waiting.push(before);
             }

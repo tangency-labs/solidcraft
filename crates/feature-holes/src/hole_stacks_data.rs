@@ -92,17 +92,7 @@ mod tests {
     fn hole_stacks_data_round_trips_through_serde() {
         let s = Stacks {
             stacks: Vec::new(),
-            lone: vec![Lone {
-                body: 1,
-                at: Vec3::ZERO,
-                axis: Vec3::Z,
-                d: 6.0,
-                depth: 3.0,
-                slot: Some(Slot {
-                    length: 12.0,
-                    along: Vec3::X,
-                }),
-            }],
+            lone: vec![Lone { body: 1, at: Vec3::ZERO, axis: Vec3::Z, d: 6.0, depth: 3.0, slot: Some(Slot { length: 12.0, along: Vec3::X }) }],
         };
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Stacks>(&json).unwrap(), s);

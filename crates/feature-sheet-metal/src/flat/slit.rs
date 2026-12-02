@@ -16,10 +16,10 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcraft_math::prelude::*;
 use super::{Anchor, Rigid2};
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
+use solidcraft_math::prelude::*;
 
 /// A corner of a panel's outline this close (mm) to the line square to its anchor at the bend's
 /// end lies on that line.
@@ -122,7 +122,6 @@ pub fn stretch_through(outer: &Loop2, holes: &[Loop2], a: Vec2, b: Vec2) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::prelude::*;
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]).ccw()

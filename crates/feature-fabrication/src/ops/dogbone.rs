@@ -223,15 +223,15 @@ fn relieve(body: &Brep, e: usize, along: Option<Vec3>, options: &Options, out: &
     let at_end = end_faces(body, v1 as usize, [first, second])?;
     let at_ends = [at_start.as_slice(), at_end.as_slice()];
     match k::edge_relief(&line, &[wa, wb], at_ends, options)? {
-        k::EdgeRelief::Relief(c) => out
-            .tools
-            .push(Tool { at, cylinder: Cylinder { base: <[f64; 3]>::from(c.base), axis: <[f64; 3]>::from(c.axis), radius: c.radius, height: c.height } }),
+        k::EdgeRelief::Relief(c) => out.tools.push(Tool {
+            at,
+            cylinder: Cylinder { base: <[f64; 3]>::from(c.base), axis: <[f64; 3]>::from(c.axis), radius: c.radius, height: c.height },
+        }),
         k::EdgeRelief::Smooth => skip(Why::Smooth, out),
         k::EdgeRelief::Skipped(why) => skip(Why::Corner(why), out),
     }
     Ok(())
 }
-
 
 /// Edge `e` from its start vertex's point to its end vertex's.
 fn ends(body: &Brep, e: usize) -> Option<k::Edge> {

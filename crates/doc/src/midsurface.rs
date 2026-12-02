@@ -635,7 +635,6 @@ fn edge_points(q: &Query, f: usize) -> Option<Vec<[f64; 3]>> {
 /// common round the axis. The charts unwrap each outline on its own turn, so `y` is also compared
 /// a turn either way; the three turned copies do not overlap, so their shares add up.
 fn common_round(x: &[Region2], y: &[Region2], slack: f64, what: &str) -> Result<f64> {
-    use solidcraft_feature_sheet_metal::prelude::*;
     if x.is_empty() || y.is_empty() {
         return Ok(0.0);
     }

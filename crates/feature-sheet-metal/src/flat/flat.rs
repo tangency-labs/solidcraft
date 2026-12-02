@@ -5,9 +5,3 @@
 //! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
-
-use crate::data::{Development, EdgeFrom, FlatPanel, Mismatch, Trim, Zone};
-use super::Rigid2;
-use cad_values::Vec2;
-use cad_values::Region2;
-

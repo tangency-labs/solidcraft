@@ -22,8 +22,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::persistent_name::FaceName;
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
-use solidcraft_geom::prelude::*;
 use solidcraft_feature_holes::hole_stacks_data::Options;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 

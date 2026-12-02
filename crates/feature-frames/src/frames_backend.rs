@@ -65,7 +65,14 @@ impl Frames for Solidcore {
         route::member_extent(m, ends)
     }
 
-    fn trim_member(&self, m: &MemberData, ends: &[Option<Plane>; 2], end: End, targets: &[TrimTarget<'_>], gap: f64) -> Result<[Option<Cut>; 2], TrimRefusal> {
+    fn trim_member(
+        &self,
+        m: &MemberData,
+        ends: &[Option<Plane>; 2],
+        end: End,
+        targets: &[TrimTarget<'_>],
+        gap: f64,
+    ) -> Result<[Option<Cut>; 2], TrimRefusal> {
         route::trim_member(m, ends, end, targets, gap)
     }
 
@@ -85,7 +92,12 @@ impl Frames for Solidcore {
         route::gusset_support(frames, faces)
     }
 
-    fn gusset_prepare(&self, [a, b]: [&SupportData; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared, GussetFailure<KernelError>> {
+    fn gusset_prepare(
+        &self,
+        [a, b]: [&SupportData; 2],
+        dimensions: Dimensions,
+        placement: Placement,
+    ) -> Result<Prepared, GussetFailure<KernelError>> {
         route::gusset_prepare([a, b], dimensions, placement)
     }
 

@@ -169,7 +169,6 @@ pub mod tess {
 pub mod title_block;
 pub mod tspline;
 
-pub use solidcraft_math::Aabb2;
 pub use arcfit::Loop2ArcFit;
 pub use arcfit::MAX_FIT_PIECES;
 pub use arcfit::Region2ArcFit;
@@ -180,13 +179,6 @@ pub use bvh::Bvh;
 pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
 pub use bvh::PointCloudIndex;
-pub use solidcraft_math::Chain;
-pub use solidcraft_math::Closed;
-pub use solidcraft_math::Ends;
-pub use solidcraft_math::Open;
-pub use solidcraft_math::Path;
-pub use solidcraft_math::Planar;
-pub use solidcraft_math::Ring;
 pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
@@ -198,18 +190,26 @@ pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
-pub use solidcraft_math::PlaneGeom;
+pub use solidcraft_math::Aabb2;
 pub use solidcraft_math::ArcMap;
+pub use solidcraft_math::Chain;
+pub use solidcraft_math::Closed;
+pub use solidcraft_math::Ends;
 pub use solidcraft_math::Loop2Geom;
 pub use solidcraft_math::MAX_DERIVATIVE_ORDER;
+pub use solidcraft_math::Open;
+pub use solidcraft_math::Path;
+pub use solidcraft_math::Planar;
+pub use solidcraft_math::PlaneGeom;
 pub use solidcraft_math::Region2Geom;
+pub use solidcraft_math::Ring;
 pub use solidcraft_math::Seg2Geom;
 pub use solidcraft_math::Similarity2;
-pub use solidcraft_math::bezier;
-pub use solidcraft_math::regions_apart;
 pub use solidcraft_math::UnitVec3;
 pub use solidcraft_math::Vec2Geom;
 pub use solidcraft_math::Vec3Geom;
+pub use solidcraft_math::bezier;
+pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`solidcore_record::Vec3`],
 /// [`solidcore_record::Plane`], the profile types), in scope with `use solidcraft_geom::prelude::*`.

@@ -307,7 +307,9 @@ fn a_curved_face_or_edge_is_skipped() {
 fn sloped() -> Body {
     let slope = make_box([-10.0, -30.0, 0.0], [60.0, 90.0, 60.0]).unwrap();
     // A turn about x taking z to (0, -0.6, 0.8), then up 2.
-    let slope = solidcraft_kernel::ops::transform_matrix(&slope, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.8, 0.6, 0.0], [0.0, -0.6, 0.8, 0.0], [0.0, 0.0, 2.0, 1.0]]).unwrap();
+    let slope =
+        solidcraft_kernel::ops::transform_matrix(&slope, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.8, 0.6, 0.0], [0.0, -0.6, 0.8, 0.0], [0.0, 0.0, 2.0, 1.0]])
+            .unwrap();
     cut(make_box([0.0; 3], [40.0, 30.0, 30.0]).unwrap(), vec![slope])
 }
 
@@ -545,10 +547,7 @@ fn a_pick_means_the_exact_face_nearest_it() {
     // Farther than the reach from every face: none.
     assert_eq!(at([100.0, 100.0, 100.0]), None);
     // Several points at once, in order.
-    assert_eq!(
-        faces_at(&body, &[[20.0, 15.0, 4.0], [100.0, 0.0, 0.0], [10.5, 15.0, 4.2]], 2.0).unwrap(),
-        vec![Some(floor), None, Some(floor)]
-    );
+    assert_eq!(faces_at(&body, &[[20.0, 15.0, 4.0], [100.0, 0.0, 0.0], [10.5, 15.0, 4.2]], 2.0).unwrap(), vec![Some(floor), None, Some(floor)]);
     assert_eq!(faces_at(&body, &[], 2.0).unwrap(), vec![]);
 }
 
@@ -574,7 +573,7 @@ fn a_pick_beside_a_round_wall_is_decided_on_the_exact_wall() {
 #[test]
 fn hostile_face_picks_are_refused() {
     let body = pocketed();
-    
+
     for reach in [-1.0, f64::NAN, f64::INFINITY] {
         assert_eq!(faces_at(&body, &[[20.0, 15.0, 4.0]], reach).map_err(|e| e.kind), Err(RefusedKind::Argument));
     }

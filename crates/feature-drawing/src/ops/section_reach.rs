@@ -5,7 +5,6 @@
 
 use crate::section_reach::{self as kernel, CutPlane};
 use cad_values::Vec3;
-use solidcraft_math::prelude::*;
 use solidcore_record::{Plane, Region2, Seg2};
 
 pub use crate::section_reach::JogEdge;

@@ -765,7 +765,12 @@ fn smlib_tools(groups: &[Vec<Patch>], reach: &Aabb3) -> Result<Vec<solidcore_ops
 }
 
 /// A result checked by SMLib and brought back with its history over `[body]`.
-pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcore_ops::isolated::history::Order, r: &solidcore_ops::isolated::Brep) -> Result<(Body, History)> {
+pub(crate) fn brought_back(
+    name: &str,
+    body: &Body,
+    ob: &solidcore_ops::isolated::history::Order,
+    r: &solidcore_ops::isolated::Brep,
+) -> Result<(Body, History)> {
     let check = r.check(solidcore_ops::isolated::CheckLevel::All).map_err(|e| failed(name, e))?;
     if !check.is_valid() {
         return Err(failed(name, format!("SMLib's check refuses the result: {check}")));
@@ -1143,7 +1148,9 @@ const SPLIT_BODY: &str = "split body";
 fn sliced(
     body: &Body,
     flip: bool,
-    cut: impl FnOnce(&solidcore_ops::isolated::Brep) -> solidcore_ops::isolated::Result<Option<(solidcore_ops::isolated::Brep, solidcore_ops::isolated::Brep)>>,
+    cut: impl FnOnce(
+        &solidcore_ops::isolated::Brep,
+    ) -> solidcore_ops::isolated::Result<Option<(solidcore_ops::isolated::Brep, solidcore_ops::isolated::Brep)>>,
 ) -> Result<Vec<Body>> {
     let counts = record::counts(&[body]);
     let whole = || crate::boolean_record::operand(body, 0, &counts);

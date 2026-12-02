@@ -24,13 +24,13 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::brep::form;
-use solidcraft_math::prelude::*;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::history::Change;
 use solidcraft_kernel::numbered::{NumberedLoop, NumberedRegion};
 use solidcraft_kernel::offset::{Surf, face_edges, surf_of};
 use solidcraft_kernel::{KernelError, Result, guard};
+use solidcraft_math::prelude::*;
 
 fn fail(s: &str) -> KernelError {
     KernelError::Invalid(format!("cylinder emboss: {s}"))

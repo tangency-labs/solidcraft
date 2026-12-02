@@ -971,7 +971,9 @@ fn flanges_meeting_at_a_corner_close_it_as_converting_the_same_metal_does() {
 /// How many rips the sheet made from surfaces has.
 fn rips(s: &Session) -> usize {
     let st = s.model.state();
-    st.surface_sheets.first().map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count())
+    st.surface_sheets
+        .first()
+        .map_or(0, |k| k.sheet.joints.iter().filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))).count())
 }
 
 /// Four flanges round a plate make a tray (#6748), each corner closed: the same as a box 100 x

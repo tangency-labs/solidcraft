@@ -258,7 +258,8 @@ pub fn tooth_at(teeth: u32, zero: f64, at: f64) -> u32 {
 /// The kernel's refusal: the space's corners give no width, or its floor cannot be made into a
 /// profile.
 pub fn cutter_section(space: &SpaceSection, root: f64, cutter_radius: f64, out_to: f64) -> Result<Option<CutterSection>, SplineRefusal> {
-    kernel::section::cutter_section(&space.floor, space.start, space.end, root, cutter_radius, out_to, space.tolerance).map_err(|e| convert::record_refusal(&e))
+    kernel::section::cutter_section(&space.floor, space.start, space.end, root, cutter_radius, out_to, space.tolerance)
+        .map_err(|e| convert::record_refusal(&e))
 }
 
 /// The whole cross-section of the tooth space `space` out to the circle of radius `out_to` about
@@ -295,8 +296,8 @@ pub fn chamfer_plane(plane: &Plane, inward: f64, seam: f64) -> Plane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::Seg2;
     use crate::shaft_spline_data::{OutlinePiece, PlanRefusal, SplineForm, SplineMake, SplineMaster, SplineQuantity, ToothRole, ToothWhy};
+    use cad_values::Seg2;
 
     /// A straight-sided spline of six teeth, 28 over 23 mm, 6 mm wide: a shaft and its hub.
     fn straight() -> SplineNumbers {

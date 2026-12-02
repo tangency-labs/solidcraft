@@ -11,7 +11,6 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
 
-
 /// Boundary tolerance (mm): geometry closer than this to a boundary counts as on it.
 pub(crate) const EPS: f64 = 1e-6;
 /// Joints closer than this (mm) are welded to one exact point.
@@ -546,11 +545,7 @@ impl Prim {
             }
             Prim::Arc { c, r, p0, p1, .. } => {
                 let v = p - c;
-                if v.length() > 0.0 && self.contains_angle(v.y.atan2(v.x), 0.0) {
-                    (v.length() - r).abs()
-                } else {
-                    p.distance(p0).min(p.distance(p1))
-                }
+                if v.length() > 0.0 && self.contains_angle(v.y.atan2(v.x), 0.0) { (v.length() - r).abs() } else { p.distance(p0).min(p.distance(p1)) }
             }
         }
     }

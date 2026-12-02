@@ -4,8 +4,8 @@
 //! (`crate::frame_data`); the refusals are mirrored here, so the application reads why
 //! without holding a kernel's types.
 
-use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, Side, SupportData, SupportFrames};
+use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 
 use solidcraft_kernel_api::Backend;
 

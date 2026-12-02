@@ -14,9 +14,9 @@
 
 use super::Zone;
 use super::layout::loop_box;
-use solidcraft_math::prelude::*;
 use cad_values::Vec2;
 use cad_values::{Region2, Seg2};
+use solidcraft_math::prelude::*;
 
 /// How far (mm) a point may lie off a line and still lie on it, and how long a stretch two
 /// edges share must be to count: the planar booleans' rounding of the edges they cut.

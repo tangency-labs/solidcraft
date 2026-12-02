@@ -5,7 +5,6 @@
 //! joint changes.
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_feature_sheet_metal::{Cut, Development, JointKind, Rigid3, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;

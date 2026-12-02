@@ -205,18 +205,12 @@ mod tests {
 
     #[test]
     fn frame_data_keeps_its_serde_names() {
-        let s = Segment::Line {
-            a: Vec3::ZERO,
-            b: Vec3::X,
-        };
+        let s = Segment::Line { a: Vec3::ZERO, b: Vec3::X };
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.starts_with("{\"line\":"), "{json}");
         assert_eq!(serde_json::from_str::<Segment>(&json).unwrap(), s);
         assert_eq!(serde_json::to_string(&End::Nearer).unwrap(), "\"nearer\"");
         assert_eq!(serde_json::to_string(&Side::Bottom).unwrap(), "\"bottom\"");
-        assert_eq!(
-            serde_json::to_string(&Placement::Center).unwrap(),
-            "\"center\""
-        );
+        assert_eq!(serde_json::to_string(&Placement::Center).unwrap(), "\"center\"");
     }
 }

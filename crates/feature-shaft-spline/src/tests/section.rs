@@ -4,17 +4,17 @@
 //! panic.
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use super::common::plane_of;
 use super::common::{HOSTILE, HOSTILE_COUNTS, failure};
 use crate::outline::{Outline, space_section};
 use crate::section::{ChamferRefusal, EndChamfer, MOST_SPACE, chamfer_plane, chamfer_section, cutter_section, outline_loop, space_region, tooth_at};
 use crate::shaft_spline::{self, SplineForm, SplineMake, SplineNumbers};
-use crate::{Piece, Role};
-use cad_values::Vec3;
-use solidcraft_math::prelude::*;
-use super::common::plane_of;
 use crate::teeth_error::{ProfileWhy, SplineQuantity, TeethFailure, Why};
+use crate::{Piece, Role};
 use cad_values::Vec2;
+use cad_values::Vec3;
 use cad_values::{MAX_BEZIER_CTRL, Seg2};
+use solidcraft_math::prelude::*;
 
 /// A straight-sided shaft of six teeth, 28 over 23 mm, 6 mm wide.
 fn straight() -> Outline {

@@ -1,10 +1,10 @@
 //! The cell grid interface ([`CellGrid`]) answered by the crate's own planner, its refusal's words
 //! kept whole.
 
-use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
-use cad_values::{Loop2, Region2};
-use crate::ops::cell_grid as ops;
 use crate::api::{CellGrid, CellGridLimits};
+use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use crate::ops::cell_grid as ops;
+use cad_values::{Loop2, Region2};
 
 use solidcraft_kernel::backend::Solidcore;
 use solidcraft_kernel::{KernelError, Result};

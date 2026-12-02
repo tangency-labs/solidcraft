@@ -29,15 +29,14 @@ pub fn plan(body: &Body, edges: &[usize], faces: &[Vec3], reach: f64, options: &
             Vec::new()
         } else {
             let points: Vec<[f64; 3]> = faces.iter().map(|p| [p.x, p.y, p.z]).collect();
-            let found = crate::ops::dogbone::faces_at(body, &points, reach)
-                .map_err(|e| KernelError::Invalid(format!("dogbone: picking faces: {e}")))?;
+            let found =
+                crate::ops::dogbone::faces_at(body, &points, reach).map_err(|e| KernelError::Invalid(format!("dogbone: picking faces: {e}")))?;
             let mut idx = Vec::with_capacity(found.len());
             for (p, f) in faces.iter().zip(found) {
                 idx.push(f.ok_or_else(|| KernelError::Invalid(format!("no face at [{}, {}, {}]", p.x, p.y, p.z)))?);
             }
             idx
         };
-        crate::ops::dogbone::plan(body.record(), edges, &face_idx, options)
-            .map_err(|e| KernelError::Invalid(format!("dogbone: {e}")))
+        crate::ops::dogbone::plan(body.record(), edges, &face_idx, options).map_err(|e| KernelError::Invalid(format!("dogbone: {e}")))
     })
 }

@@ -387,4 +387,3 @@ fn a_translation_past_the_coordinate_ceiling_is_refused() {
     let short = transform_matrix(&body, shift(10.0)).unwrap();
     assert!(short.record.pending(), "a 10 mm translation stays lazy");
 }
-

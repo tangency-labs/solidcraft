@@ -350,6 +350,7 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::point_closest;
 pub use distance::segment_closest;
+pub use dome::dome;
 pub use draft_corners::CornerFill;
 pub use draft_corners::CornerOption;
 pub use draft_corners::CornerRefusal;
@@ -476,7 +477,10 @@ pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, plane_section_regions, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history, region_place, regions_overlap};
+pub use prism::{
+    BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
+    plane_section_regions, region_place, regions_overlap,
+};
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
@@ -495,7 +499,6 @@ pub use repair::SewnGap;
 pub use repair::repair;
 pub use route::Which;
 pub use route::affine;
-pub use route::developables;
 pub use route::boolean;
 pub use route::box_solid;
 pub use route::chamfer;
@@ -504,6 +507,7 @@ pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::curves;
 pub use route::cylinder;
+pub use route::developables;
 pub use route::draft;
 pub use route::dxf;
 pub use route::extrude;
@@ -517,7 +521,6 @@ pub use route::fillet_removing;
 pub use route::fillet_setback;
 pub use route::hatch;
 pub use route::held_kernel;
-pub use route::mesh;
 pub use route::loft;
 pub use route::loft_end_frames;
 pub use route::loft_regions;
@@ -531,6 +534,7 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
+pub use route::mesh;
 pub use route::offset_faces;
 pub use route::planar;
 pub use route::points;
@@ -568,8 +572,13 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
-pub use dome::dome;
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
+pub use solidcore_ops::isolated::hold_a_kernel;
+pub use solidcore_ops::isolated::start;
+pub use solidcore_ops::isolated::stop::Stop;
+/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
+/// same on every machine): for work that may go nowhere, stopped rather than left to run.
+pub use solidcore_ops::isolated::stop::within_polls;
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
@@ -588,12 +597,6 @@ pub use solidcore_tess::GuidedMesh;
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
-pub use solidcore_ops::isolated::hold_a_kernel;
-pub use solidcore_ops::isolated::start;
-pub use solidcore_ops::isolated::stop::Stop;
-/// A limit on the kernel work of a call, in the kernel's checks for a stop (a count of work, the
-/// same on every machine): for work that may go nowhere, stopped rather than left to run.
-pub use solidcore_ops::isolated::stop::within_polls;
 
 pub use route::runtime::stop_token;
 pub use solidcore_ops::isolated::trace as smlib_trace;

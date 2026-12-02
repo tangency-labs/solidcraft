@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::Brep as Record;
 use solidcore_ops::isolated::CheckLevel;
+use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -364,8 +364,10 @@ fn verdict(what: &str, check: Result<DecodedCheck>, operands: &[Operand]) -> Res
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
-            let checks: Vec<_> =
-                operands.iter().map(|o| solidcore_ops::isolated::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+            let checks: Vec<_> = operands
+                .iter()
+                .map(|o| solidcore_ops::isolated::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All)))
+                .collect();
             if inherited(&detail, &checks) {
                 return Ok(());
             }

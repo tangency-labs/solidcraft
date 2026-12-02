@@ -22,9 +22,7 @@ pub fn round_face_extent(body: &Body, seat: &SeatFrame) -> Result<Extent, RoundF
 /// What lies past the seat's free end of a round face of `radius` of `body`
 /// ([`crate::ops::round_face::past_end`]); a body that cannot be read has a shut end.
 pub fn round_face_past_end(body: &Body, seat: &SeatFrame, radius: f64, bore: bool, reach: f64) -> End {
-    asked(body, crate::ops::round_face::shut_end(radius), |b| {
-        crate::ops::round_face::past_end(b, seat, radius, bore, reach)
-    })
+    asked(body, crate::ops::round_face::shut_end(radius), |b| crate::ops::round_face::past_end(b, seat, radius, bore, reach))
 }
 
 /// The largest radius `body` reaches over the stretch `from`..`to` outside the radius `above`

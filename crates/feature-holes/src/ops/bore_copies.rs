@@ -5,8 +5,8 @@
 
 use crate::bore_copies as k;
 use cad_values::Vec3;
-use solidcraft_math::prelude::*;
 use solidcore_record::brep::{Brep, Loop};
+use solidcraft_math::prelude::*;
 
 pub use k::{PARALLEL_DEG, Relation};
 
@@ -27,7 +27,12 @@ pub struct Bore {
 /// How `a` and `b` stand to each other ([`Relation`]).
 #[must_use]
 pub fn relate(a: &Bore, b: &Bore) -> Relation {
-    let plain = |b: &Bore| k::Bore { origin: Vec3::from(b.origin), axis: Vec3::from(b.axis), radius: b.radius, ends: b.ends.map(|[f, s]| [Vec3::from(f), Vec3::from(s)]) };
+    let plain = |b: &Bore| k::Bore {
+        origin: Vec3::from(b.origin),
+        axis: Vec3::from(b.axis),
+        radius: b.radius,
+        ends: b.ends.map(|[f, s]| [Vec3::from(f), Vec3::from(s)]),
+    };
     k::relate(&plain(a), &plain(b))
 }
 

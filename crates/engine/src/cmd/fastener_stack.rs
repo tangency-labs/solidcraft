@@ -170,8 +170,12 @@ impl Scene {
                 records.push(b.body.record());
             }
         }
-        let o =
-            solidcraft_feature_holes::hole_stacks_data::Options { touching: TOUCHING, axis_tolerance: AXIS_TOLERANCE, slots: true, diameters: Vec::new() };
+        let o = solidcraft_feature_holes::hole_stacks_data::Options {
+            touching: TOUCHING,
+            axis_tolerance: AXIS_TOLERANCE,
+            slots: true,
+            diameters: Vec::new(),
+        };
         let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&records, &o).map_err(|e| bad(cmd, e.to_string()))?;
         let mut runs = Vec::new();
         for stack in &out.stacks {

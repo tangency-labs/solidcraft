@@ -2,7 +2,6 @@
 //! expected value is derived by hand from the fixture's geometry. (Thin walls need faces whose
 //! trims the query can decide on; the engine's tests cover them on real bodies.)
 
-
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface, Vertex};
 use solidcraft_kernel::query::Query;

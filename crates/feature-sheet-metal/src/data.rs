@@ -89,10 +89,7 @@ pub enum Surface {
     Cylinder { radius: f64, material_inward: bool },
     /// A panel rolled on a cone whose rulings make `half_angle` (radians) with its axis. Its
     /// parameters are distance from the apex along a ruling and angle round the axis (radians).
-    Cone {
-        half_angle: f64,
-        material_inward: bool,
-    },
+    Cone { half_angle: f64, material_inward: bool },
 }
 
 /// Where a joint lies on one of its panels: a straight line in the panel's parameters, through
@@ -156,11 +153,7 @@ pub enum Lap {
     /// One panel covers the other's thickness, with `gap` between their facing surfaces: a
     /// lapped corner. `covering_a` says the joint's `a` panel is the one that covers; `None`
     /// as the amount covers the whole thickness, and so follows the sheet's.
-    Overlap {
-        covering_a: bool,
-        amount: Option<f64>,
-        gap: f64,
-    },
+    Overlap { covering_a: bool, amount: Option<f64>, gap: f64 },
     /// Each panel cut back the given distance from the edge, `(a, b)`, whatever the turn.
     Cut(f64, f64),
 }

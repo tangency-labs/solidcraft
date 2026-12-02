@@ -272,7 +272,7 @@ fn extruded(plane: &SketchPlane, region: &Region2, from: f64, to: f64) -> Body {
 /// swapped), the top face faces −n: 720 again. 0.5 mm off the bottom (tol 1e-3): nothing.
 #[test]
 fn the_footprint_on_p_is_the_faces_lying_in_it_facing_down() {
-        let wall = wall_solid();
+    let wall = wall_solid();
     let up = [1.0, 0.0, 0.0];
     let side = [0.0, 1.0, 0.0];
     let on = |origin, x, y| footprint_on(&wall, &frame_at(origin, x, y), TOL).expect("on");
@@ -312,7 +312,7 @@ fn a_chamfer_or_a_round_at_the_foot_is_an_eased_edge() {
 /// counter-clockwise in that frame. Above Wall (z = 100): nothing. tol 0: refused.
 #[test]
 fn the_footprint_across_p_is_the_section_of_t() {
-        let wall = wall_solid();
+    let wall = wall_solid();
     let up = [1.0, 0.0, 0.0];
     let side = [0.0, 1.0, 0.0];
     let across = |origin, x, y| footprint_across(&wall, &frame_at(origin, x, y), TOL).expect("across");
@@ -340,7 +340,7 @@ fn box_solid(lo: [f64; 3], hi: [f64; 3]) -> Body {
 /// T from z = 6, flush with the thin part's bottom: accepted (5.3). tol 0: refused.
 #[test]
 fn a_tab_running_through_the_thin_part_passes_through() {
-        // (u, v) = (z, x); n = z × x = +y.
+    // (u, v) = (z, x); n = z × x = +y.
     let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, 80.0), Vec2::new(0.0, 80.0)];
     let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() };
     let region = Region2 { outer, holes: vec![] };
@@ -421,7 +421,7 @@ fn a_skip_whose_reverse_is_a_joint_is_swapped() {
 /// slab lying flat on P: face to face, `not_square` with no angle. tol 0: refused.
 #[test]
 fn the_pair_read_from_the_bodies() {
-        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
     let wall = wall_solid();
     let got = pair_at(&wall, &bottom, p, TOL).expect("wall").expect("joint");
@@ -450,7 +450,7 @@ fn the_pair_read_from_the_bodies() {
 #[test]
 fn the_slot_face_read_from_the_body() {
     use crate::tab_slot::{SlotSkip, check_slot, slot_outline};
-        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
     let face = slot_face(&bottom, p, TOL).expect("face");
     assert_eq!(face.len(), 1, "{face:?}");
@@ -466,7 +466,7 @@ fn the_slot_face_read_from_the_body() {
 
 #[test]
 fn the_strip_read_from_the_bodies() {
-        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let wall = box_solid([10.0, 30.0, 6.0], [150.0, 36.0, 66.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
     let sigma = crate::plate_contact::strip(&wall, &bottom, p, TOL).expect("strip").expect("a strip");
@@ -484,7 +484,7 @@ fn the_strip_read_from_the_bodies() {
 /// (a facing −x) runs along −w; a face parallel to P is refused.
 #[test]
 fn the_strip_runs_square_to_the_plate_face() {
-        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let wall = box_solid([10.0, 30.0, 6.0], [150.0, 36.0, 66.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
     let a = plane(0.0, 30.0, 0.0, 0.0, -1.0, 0.0);
@@ -609,7 +609,7 @@ fn with_tolerances(b: &Body) -> Body {
 /// Wall's y pair, 6 thick.
 #[test]
 fn touch_within_tol_on_records_with_tolerances() {
-        let b = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let b = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let bottom = with_tolerances(&b);
     let at = |z: f64| {
         let w = box_solid([20.0, 30.0, z], [140.0, 36.0, 66.0]);
@@ -641,7 +641,7 @@ fn touch_within_tol_on_records_with_tolerances() {
 /// From (170, 33, 16): 10 over P and 10 past x = 160, √200. A wall lifted off Bottom: none.
 #[test]
 fn the_contact_distance_is_to_the_strip_on_s_face() {
-        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let long = box_solid([-20.0, 30.0, 6.0], [180.0, 36.0, 66.0]);
     let d = |x: f64, y: f64, z: f64| contact_distance(&long, &bottom, p(), Vec3::new(x, y, z), TOL).expect("distance").expect("contact");
     assert!(d(50.0, 33.0, 6.0).abs() < 1e-9);
@@ -663,7 +663,7 @@ fn each_slot_reads_the_thickness_under_it() {
         let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
         Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() }
     };
-        let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, 80.0), Vec2::new(0.0, 80.0)];
+    let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, 80.0), Vec2::new(0.0, 80.0)];
     let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() };
     let region = Region2 { outer, holes: vec![] };
     let side = frame_at([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
