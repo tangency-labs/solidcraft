@@ -138,6 +138,51 @@ fn ends_held_just_past_each_other_where_the_profile_closes_are_tied() {
     assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
 }
 
+/// As above, with the arc's end held on the line through a point coincident with it: the hold
+/// reaches the arc's end through the coincidence, so the closed half disc still has no loose end.
+#[test]
+fn an_end_held_through_a_coincident_point_just_past_the_other_end_is_tied() {
+    let mut sk = Sketch::new();
+    let r: f64 = 10.0;
+    let h: f64 = 0.0000175;
+    let left = -(r * r - h * h).sqrt();
+    let right_top = sk.add_point(v(r, 0.0), None).unwrap();
+    let arc = sk.add_arc(v(0.0, 0.0), v(r, 0.0), v(left, h), [None, Some(right_top), None], None).unwrap();
+    let arc_end = sk.curves[arc].kind.ends().unwrap().1;
+    let corners: Vec<usize> = [v(left, -h), v(left, -r), v(r, -r)].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let left_line = sk.add_line_pts(corners[1], corners[0], None).unwrap();
+    sk.add_line_pts(corners[1], corners[2], None).unwrap();
+    sk.add_line_pts(corners[2], right_top, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: corners[0], c: arc }, None).unwrap();
+    let stand_in = sk.add_point(v(left, h), None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: stand_in, q: arc_end }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: stand_in, c: left_line }, None).unwrap();
+    assert_eq!(find_profiles(&sk).len(), 1, "the half disc closes");
+    assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
+}
+
+/// Two lines along one side of a square, their ends 0.000035 mm apart and each held on the other
+/// line just past its end: profile finding joins ends that close at any angle, so the square
+/// closes and neither end is loose.
+#[test]
+fn collinear_ends_held_just_past_each_other_where_the_profile_closes_are_tied() {
+    let mut sk = Sketch::new();
+    let h = 0.0000175;
+    let p: Vec<usize> = [v(0.0, 0.0), v(5.0 - h, 0.0), v(5.0 + h, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]
+        .iter()
+        .map(|q| sk.add_point(*q, None).unwrap())
+        .collect();
+    let first = sk.add_line_pts(p[0], p[1], None).unwrap();
+    let second = sk.add_line_pts(p[2], p[3], None).unwrap();
+    for (a, b) in [(3, 4), (4, 5), (5, 0)] {
+        sk.add_line_pts(p[a], p[b], None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
+    assert_eq!(find_profiles(&sk).len(), 1, "the square closes");
+    assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
+}
+
 /// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.
 #[test]
 fn an_end_held_on_the_drawn_curve_stays_tied() {

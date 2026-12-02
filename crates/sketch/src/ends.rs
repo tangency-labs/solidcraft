@@ -67,16 +67,13 @@ fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
     sk.segs(ci).into_iter().any(|seg| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL)
 }
 
-/// Whether point `p`, an end of a profile curve, is joined to an end of curve `ci` the way profile
-/// finding joins a line's and an arc's ends that each lie on the other curve, a little apart where
-/// they meet tangentially (#14256). The point is held there though it lies just past `ci`'s end.
-fn joined_past_end(sk: &Sketch, p: usize, ci: usize) -> bool {
+/// Whether point `p`, at the place where the profile curves `owners` end, is joined to an end of
+/// curve `ci` the way profile finding joins ends a little apart: closer than its end join distance,
+/// or a line's and an arc's ends that each lie on the other curve where they meet tangentially
+/// (#14256). The point is held there though it lies just past `ci`'s end.
+fn joined_past_end(sk: &Sketch, p: usize, ci: usize, owners: &[usize]) -> bool {
     let Some((qa, qb)) = sk.curves.get(ci).and_then(|c| c.kind.ends()) else { return false };
-    sk.curves
-        .iter()
-        .enumerate()
-        .filter(|&(own, c)| own != ci && profile_curve(sk, own) && c.kind.ends().is_some_and(|(a, b)| a == p || b == p))
-        .any(|(own, _)| [qa, qb].into_iter().any(|q| crate::profiles::ends_join_on_each_other(sk, p, own, q, ci)))
+    owners.iter().filter(|&&own| own != ci).any(|&own| [qa, qb].into_iter().any(|q| crate::profiles::ends_join(sk, p, own, q, ci)))
 }
 
 /// A box around a segment (conservative for curved ones).
@@ -106,6 +103,8 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
     // on a profile curve.
     let mut ends_at = vec![0usize; n];
     let mut held = vec![false; n];
+    // Per place: the profile curves that end there.
+    let mut owners: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut ends: Vec<(usize, usize)> = Vec::new();
     for (ci, c) in sk.curves.iter().enumerate() {
         if !profile_curve(sk, ci) {
@@ -116,6 +115,9 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             let g = find(&mut group, p);
             if let Some(k) = ends_at.get_mut(g) {
                 *k += 1;
+            }
+            if let Some(o) = owners.get_mut(g).filter(|o| !o.contains(&ci)) {
+                o.push(ci);
             }
         }
         // Lines shorter than profile finding keeps are left out of profiles too.
@@ -131,20 +133,21 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
         // Held only where the point is on the curve as drawn. The solver keeps a point on a
         // line's or an arc's whole line or circle, so an end can sit just past the other curve's
         // end: its constraint holds, but no profile closes there (T-2362). An end just past it
-        // that profile finding still joins to the curve's end is held, as the profile closes.
-        let on = match c.kind {
-            ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } | ConstraintKind::Midpoint { p, l: c }
-                if profile_curve(sk, c) && (on_drawn_curve(sk, p, c) || joined_past_end(sk, p, c)) =>
-            {
-                Some(p)
-            }
-            _ => None,
+        // that profile finding still joins to the curve's end is held, as the profile closes. The
+        // curves ending at the point's place include those of points coincident with it.
+        let (p, target) = match c.kind {
+            ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } | ConstraintKind::Midpoint { p, l: c } => (p, c),
+            _ => continue,
         };
-        if let Some(p) = on {
-            let g = find(&mut group, p);
-            if let Some(h) = held.get_mut(g) {
-                *h = true;
-            }
+        if !profile_curve(sk, target) {
+            continue;
+        }
+        let g = find(&mut group, p);
+        let at_place = owners.get(g).map_or(&[][..], Vec::as_slice);
+        if (on_drawn_curve(sk, p, target) || joined_past_end(sk, p, target, at_place))
+            && let Some(h) = held.get_mut(g)
+        {
+            *h = true;
         }
     }
     if ends.len() > MAX_ENDS {
