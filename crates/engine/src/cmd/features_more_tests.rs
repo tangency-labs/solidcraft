@@ -6056,6 +6056,8 @@ fn emboss_and_deboss_wrap_onto_a_tube_with_slots_cut_across_its_end() {
 #[test]
 fn wrapped_round_pocket_takes_a_chamfer_as_deep_as_the_pocket() {
     let (rho, depth) = (1.0_f64, 0.2_f64);
+    // Every case runs; the failures are collected and reported together.
+    let mut failures = Vec::new();
     for radius in [10.0_f64, 22.0] {
         for distance in [depth, 0.999 * depth] {
             let mut s = Session::default();
@@ -6071,14 +6073,22 @@ fn wrapped_round_pocket_takes_a_chamfer_as_deep_as_the_pocket() {
             let before = exact_cylinder_volume(&s);
             // A point on the floor edge: sketch (rho, 7) wrapped onto the floor radius.
             let edge = round_z(radius - depth, rho / radius, 7.0);
-            let result = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": distance, "tangent_chain": true, "body": "Sleeve"}));
-            assert!(result.is_ok(), "R {radius}, distance {distance}: {result:?}");
+            let case = format!("R {radius}, distance {distance}");
+            if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": distance, "tangent_chain": true, "body": "Sleeve"})) {
+                failures.push(format!("{case}: refused: {e}"));
+                continue;
+            }
             let validity = s.model.state().body("Sleeve").unwrap().body.validity();
-            assert!(validity.is_empty(), "R {radius}, distance {distance}: {validity:?}");
+            if !validity.is_empty() {
+                failures.push(format!("{case}: invalid body: {validity:?}"));
+            }
             let added = exact_cylinder_volume(&s) - before;
             let flat = std::f64::consts::PI * (rho * distance * distance - distance.powi(3) / 3.0);
             let bound = (rho + distance) / radius + (rho / radius).powi(2);
-            assert!((added - flat).abs() <= bound * flat, "R {radius}, distance {distance}: added {added}, flat ring {flat}, bound {bound}");
+            if (added - flat).abs() > bound * flat {
+                failures.push(format!("{case}: added {added}, flat ring {flat}, bound {bound}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

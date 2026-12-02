@@ -44,7 +44,9 @@ use crate::geom::context::ALL_MARKS;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
+use crate::geom::solution_array::{
+    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
+};
 use crate::geom::tol::{
     coincidence_tol_3d, contact_tol_3d, within_coincidence_tol, xsect_tol3d,
     xsect_tol_3d_from_zones,
@@ -252,6 +254,182 @@ fn named<O: Copy>(s: &Solution<Side>, source: O, target: O) -> Solution<O> {
         });
     }
     out
+}
+
+/// A run's end gaps must reach this share of the tolerance for the run to be a touch: a
+/// run whose curves stay closer than that is an overlap, whatever its gap profile.
+const TOUCH_END_SHARE: f64 = 0.1;
+/// A touch's closest approach is at most this share of the smaller end gap.
+const TOUCH_DIP_SHARE: f64 = 0.25;
+/// The bound on the golden-section steps of [`golden_touch`].
+const TOUCH_SECTION_STEPS: usize = 80;
+
+/// The distance from the source point at `t` to `target` over `target_interval`, and the
+/// target parameter of its foot, from a local drop near `guess`; `None` where the drop
+/// finds no foot. A foot within `snap` of an end of the interval is snapped to it.
+fn touch_gap(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    target_interval: &Extent1d,
+    t: f64,
+    guess: f64,
+    snap: f64,
+) -> Result<Option<(f64, f64)>> {
+    let point = source.evaluate_point(k, t)?;
+    let Some(dropped) = ignored(target.drop_point(
+        k,
+        target_interval,
+        point,
+        None,
+        snap,
+        Some(guess),
+        SolverOperation::Minimize,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if !dropped.success || !dropped.parameter.is_finite() {
+        return Ok(None);
+    }
+    let foot = target.evaluate_point(k, dropped.parameter)?;
+    let gap = point.distance(foot);
+    Ok(gap.is_finite().then_some((gap, dropped.parameter)))
+}
+
+/// Not upstream: the curve-curve solve reports two curves that run tangent to each other
+/// and touch at one point (a chamfer's rail meeting a rim from below) as a range: the
+/// stretch over which they are within `tolerance`. Classified as a stretch along the
+/// edge, the range then shrinks to one of its ends, so the vertex that splits the edge
+/// lands away from the touch, as far off the face as the end's gap. A range whose curves
+/// are apart by a good share of the tolerance at both ends and come closest inside, by
+/// far, is such a touch: it becomes the single point of closest approach (a golden-section
+/// search over exact drops onto the target), so the vertex is on both exact curves. Two
+/// curves that run together along the range (an overlap) keep it.
+///
+/// # Errors
+///
+/// Those of the curves' evaluations.
+#[allow(clippy::too_many_arguments)]
+fn collapse_tangent_touch<S>(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    target_interval: &Extent1d,
+    tolerance: f64,
+    s: &mut Solution<S>,
+) -> Result<()> {
+    if s.solution_type != SolutionType::RangeOfValues || tolerance.is_nan() || tolerance <= 0.0 {
+        return Ok(());
+    }
+    let (t0, t1) = (s.start.param(0)?, s.end.param(0)?);
+    let (u0, u1) = (s.start.param(1)?, s.end.param(1)?);
+    if !(t0.is_finite() && t1.is_finite() && u0.is_finite() && u1.is_finite()) || t0 == t1 {
+        return Ok(());
+    }
+    let snap = tolerance;
+    let (Some((g0, _)), Some((g1, _))) = (
+        touch_gap(k, source, target, target_interval, t0, u0, snap)?,
+        touch_gap(k, source, target, target_interval, t1, u1, snap)?,
+    ) else {
+        return Ok(());
+    };
+    let ends = min2(g0, g1);
+    if ends < tolerance * TOUCH_END_SHARE {
+        return Ok(());
+    }
+    let (start, guess) = if g0 <= g1 { (t0, u0) } else { (t1, u1) };
+    let mut best = (start, ends, guess);
+    golden_touch(
+        k,
+        source,
+        target,
+        target_interval,
+        min2(t0, t1),
+        max2(t0, t1),
+        snap,
+        &mut best,
+    )?;
+    let (t, gap, u) = best;
+    if gap > ends * TOUCH_DIP_SHARE {
+        return Ok(());
+    }
+    // The gap must fall from each end to the closest approach: halfway there it lies
+    // between the two, as on a touch, not on curves that wander about each other.
+    for (end, end_gap, end_u) in [(t0, g0, u0), (t1, g1, u1)] {
+        let Some((half, _)) = touch_gap(
+            k,
+            source,
+            target,
+            target_interval,
+            0.5 * (t + end),
+            0.5 * (u + end_u),
+            snap,
+        )?
+        else {
+            return Ok(());
+        };
+        if !(half >= gap && half <= end_gap) {
+            return Ok(());
+        }
+    }
+    s.solution_type = SolutionType::SingleValue;
+    *s.start.param_mut(0)? = t;
+    *s.start.param_mut(1)? = u;
+    s.start.solution_value = gap;
+    s.end = SolutionEnd::new();
+    Ok(())
+}
+
+/// Golden-section search of the gap over `[a, b]`, keeping the best point in `best`.
+#[allow(clippy::too_many_arguments)]
+fn golden_touch(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    target_interval: &Extent1d,
+    mut a: f64,
+    mut b: f64,
+    snap: f64,
+    best: &mut (f64, f64, f64),
+) -> Result<()> {
+    const PHI: f64 = 0.618_033_988_749_895;
+    let gap_at = |t: f64, guess: f64, best: &mut (f64, f64, f64)| -> Result<f64> {
+        Ok(
+            match touch_gap(k, source, target, target_interval, t, guess, snap)? {
+                Some((g, f)) => {
+                    if g < best.1 {
+                        *best = (t, g, f);
+                    }
+                    g
+                }
+                None => BIG_DOUBLE,
+            },
+        )
+    };
+    let mut c = b - PHI * (b - a);
+    let mut d = a + PHI * (b - a);
+    let mut gc = gap_at(c, best.2, best)?;
+    let mut gd = gap_at(d, best.2, best)?;
+    for _ in 0..TOUCH_SECTION_STEPS {
+        if (b - a).abs() <= EFF_ZERO * (1.0 + a.abs().max(b.abs())) {
+            break;
+        }
+        if gc < gd {
+            b = d;
+            d = c;
+            gd = gc;
+            c = b - PHI * (b - a);
+            gc = gap_at(c, best.2, best)?;
+        } else {
+            a = c;
+            c = d;
+            gc = gd;
+            d = a + PHI * (b - a);
+            gd = gap_at(d, best.2, best)?;
+        }
+    }
+    Ok(())
 }
 
 impl<O: ClassObject> CurveClassification<O> {
@@ -606,12 +784,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 )
             };
             let found = find(tolerance)?;
-            solutions.extend(
-                found
-                    .as_slice()
-                    .iter()
-                    .map(|s| named(s, source_handle, edge.curve)),
-            );
+            for s in found.as_slice() {
+                let mut s = *s;
+                collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
+                solutions.push(named(&s, source_handle, edge.curve));
+            }
             if reach.has_region() {
                 // A point the intersector found within the reach across the curve is a
                 // contact only inside the curve's region: the reach counts across the
@@ -1375,5 +1552,92 @@ mod tests {
         }
         assert_eq!(hits, 3);
         assert!(reused >= 3);
+    }
+
+    /// A circle of radius 10 resting on a line touches it at one point. The range the solve
+    /// reports around the touch, where the two are within tolerance, becomes that point; a
+    /// range along a parallel line as near as the tolerance allows stays a range.
+    #[test]
+    fn a_tangential_touch_is_the_point_of_closest_approach() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::det;
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(
+            Vec3::new(0., 10., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(-1., 0., 0.),
+        );
+        let Ok(circle) = Ellipse::create_canonical_circle(&k, &frame, 10., None, None) else {
+            panic!("a circle of radius 10");
+        };
+        let circle = Curve::from(circle);
+        // The line from `a` along the unit `dir`, its parameter the distance from `a`.
+        let line = |a: Vec3, dir: Vec3, length: f64| {
+            Curve::from(Line::bounded(
+                a,
+                dir,
+                &Extent1d::from_min_max(0., length),
+                &BoundedLineOptions {
+                    scale: 1.,
+                    dim: 3,
+                    ..Default::default()
+                },
+            ))
+        };
+        let range = |t: [f64; 2], u: [f64; 2]| {
+            let mut s = Solution::<H>::new();
+            s.solution_type = SolutionType::RangeOfValues;
+            s.num_variables = 2;
+            s.start.parameters[0] = t[0];
+            s.start.parameters[1] = u[0];
+            s.end.parameters[0] = t[1];
+            s.end.parameters[1] = u[1];
+            s
+        };
+        // The circle touches y = 0 at (0, 0, 0). The point at angle a from there is
+        // (10 sin a, 10 (1 - cos a)): 2.0e-5 above the line at a = 0.002, 5.0e-6 at
+        // a = -0.001. Its circle parameter is found by an exact drop, whatever the
+        // circle's parameterisation.
+        let tangent = line(Vec3::new(-5., 0., 0.), Vec3::new(1., 0., 0.), 10.);
+        let span = Extent1d::from_min_max(0., 10.);
+        let on_circle = |a: f64| {
+            let p = Vec3::new(10. * det::sin(a), 10. * (1. - det::cos(a)), 0.);
+            let dropped = circle
+                .drop_point(
+                    &k,
+                    &circle.natural_interval(),
+                    p,
+                    None,
+                    1e-12,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .unwrap();
+            assert!(dropped.success);
+            dropped.parameter
+        };
+        let (a, b) = (-0.001_f64, 0.002_f64);
+        let mut s = range(
+            [on_circle(a), on_circle(b)],
+            [5. + 10. * det::sin(a), 5. + 10. * det::sin(b)],
+        );
+        collapse_tangent_touch(&k, &circle, &tangent, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s.solution_type, SolutionType::SingleValue);
+        let (t, u) = (s.start.parameters[0], s.start.parameters[1]);
+        let touch = circle.evaluate_point(&k, t).unwrap();
+        assert!(touch.length() < 1e-4, "touch at {touch:?}");
+        assert!((u - 5.).abs() < 1e-4, "line parameter {u}");
+        let gap = circle
+            .evaluate_point(&k, t)
+            .unwrap()
+            .distance(tangent.evaluate_point(&k, u).unwrap());
+        assert!(gap < 1e-9, "gap {gap}");
+        // Two parallel lines 3e-5 apart overlap within the tolerance: no touch.
+        let near = line(Vec3::new(-5., 3e-5, 0.), Vec3::new(1., 0., 0.), 10.);
+        let mut s = range([2., 8.], [2., 8.]);
+        let before = s;
+        collapse_tangent_touch(&k, &near, &tangent, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s, before);
     }
 }
