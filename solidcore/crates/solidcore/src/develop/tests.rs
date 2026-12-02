@@ -7,6 +7,7 @@
 use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
+use super::cut_holes;
 use super::plane::{from_angle, Box2, Planar, X, Y};
 use super::seg::{area, ccw, polygon, SegMeasure};
 use super::{
@@ -2021,6 +2022,80 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     );
 }
 
+/// The bracket of [`slanted_bracket`] with its plate's slanted side made a slit's, as where a
+/// flange stands on a hole's edge between slits (#11903): the plate runs on round a hole, whose
+/// top edge lies on the band's far line (y = −2, T past the sharp), and the slit's side runs
+/// from the hole's corner at (1.5, −2) up through (−3, 4) on the plate's tangent line to its
+/// tip at (−13.5, 18), the plate past it. `split` puts a vertex in that side at (−1.5, 2),
+/// halfway across the band.
+fn slit_bracket(split: bool) -> Sheet {
+    let mut sheet = slanted_bracket(Relief::Outline);
+    let mut hole = vec![(1.5, -2.0)];
+    if split {
+        hole.push((-1.5, 2.0));
+    }
+    hole.extend([
+        (-13.5, 18.0),
+        (-15.0, 18.0),
+        (0.0, -2.0),
+        (0.0, -60.0),
+        (100.0, -60.0),
+        (100.0, -2.0),
+    ]);
+    let ring = |pts: &[(f64, f64)]| {
+        ccw(polygon(
+            &pts.iter()
+                .map(|&(x, y)| Vec2::new(x, y))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    if let Some(plate) = sheet.panels.get_mut(0) {
+        plate.region = Region2 {
+            outer: ring(&[(-60.0, -80.0), (140.0, -80.0), (140.0, 60.0), (-60.0, 60.0)]),
+            holes: vec![ring(&hole).reversed()],
+        };
+    }
+    sheet
+}
+
+/// A straight side split at a vertex of its loop (an edge of the part split there) bounds the
+/// band as the side whole does. The slit's side of [`slit_bracket`] runs straight across the
+/// plate's band, so the band's end follows it, from (−3, 4) on the plate's tangent line to
+/// (1.5, −2) on its far line, and the plate past the slit keeps its band. Split halfway across
+/// the band, the side still does: a square end at −3 would cross the slit and take a triangle
+/// of the plate past it.
+#[test]
+fn a_straight_side_split_at_a_vertex_bounds_the_band_as_one_side() {
+    let trim = |split: bool| {
+        let dev = match develop(&slit_bracket(split), &[(0, Rigid2::IDENTITY)]) {
+            Ok(d) => d,
+            Err(e) => panic!("the bracket lays out (split {split}): {e:?}"),
+        };
+        dev.trims
+            .iter()
+            .find(|t| t.panel == 0)
+            .map(|t| {
+                t.region
+                    .outer
+                    .segs
+                    .iter()
+                    .map(Seg2::start)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let (whole, split) = (trim(false), trim(true));
+    assert!(
+        whole.iter().any(|p| p.dist(Vec2::new(-3.0, 4.0)) < 2e-3)
+            && whole.iter().any(|p| p.dist(Vec2::new(1.5, -2.0)) < 2e-3),
+        "the side whole: the band's end follows it across: {whole:?}"
+    );
+    assert!(
+        whole.len() == split.len() && whole.iter().zip(&split).all(|(a, b)| a.dist(*b) < 1e-9),
+        "the side split cuts the same band: {whole:?} vs {split:?}"
+    );
+}
+
 /// A free end square to its bend follows both sides straight across: the zone is the one a notch
 /// gives, a rectangle of the zone's width.
 #[test]
@@ -2172,6 +2247,50 @@ fn perforated_bracket(b: Bend) -> PerforatedBracket {
         tabs: Vec::new(),
     }];
     (panels, material, bends, zone.clone())
+}
+
+/// Holes of two cut fields that touch are refused ([`cut_holes`]) whatever their sizes and
+/// wherever they fall on its grids: two of radius 1 just within the contact distance whose
+/// centres lie two diameters' cells apart, and a wide hole that touches one of a field of narrow
+/// ones beside it (each a hole's width apart), which the wide hole's cells must not hide.
+#[test]
+fn cut_holes_meet_across_a_grids_cells_and_sizes() {
+    let (panels, material, bends, _) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let cut =
+        |holes: &[((Vec2, f64), u64, bool)]| cut_holes(&panels, &material, &bends, holes, &[]);
+    let pair = [
+        ((Vec2::new(49.999_999_75, 40.0), 1.0), 1, true),
+        ((Vec2::new(52.000_000_25, 40.0), 1.0), 2, true),
+    ];
+    assert_eq!(cut(&pair), Err(HoleRefusal::Meet { fields: [1, 2] }));
+    let narrow: Vec<((Vec2, f64), u64, bool)> = (0..20)
+        .flat_map(|i| {
+            (0..20).map(move |j| {
+                let at = Vec2::new(49.0 + 0.1 * f64::from(i), 39.0 + 0.1 * f64::from(j));
+                ((at, 0.04), 1, true)
+            })
+        })
+        .collect();
+    let with_wide = |gap: f64| {
+        let mut holes = narrow.clone();
+        holes.push((
+            (Vec2::new(49.0 + 1.9 + 0.04 + 2.0 + gap, 40.0), 2.0),
+            2,
+            true,
+        ));
+        cut(&holes)
+    };
+    assert_eq!(
+        with_wide(0.0),
+        Err(HoleRefusal::Meet { fields: [1, 2] }),
+        "touching"
+    );
+    let clear = with_wide(0.01).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        clear.iter().all(|h| h.as_ref().map(|h| h.0) == Some(0)),
+        "{clear:?}"
+    );
 }
 
 /// A perforation hole through a flat panel is a cylinder through the thickness: its volume
@@ -2424,4 +2543,70 @@ fn the_edges_two_pieces_share_are_read_along_and_across_the_bend() {
         shared_edge_ways(&flange, &rect(0.0, 12.0, 10.0, 20.0), &zone_of_no_length()),
         None
     );
+}
+
+/// Which perforation holes go into the solid ([`cut_holes`]): those of a field cut into the solid
+/// that lie on a flat panel clear of the bend, each through its panel. One the bend reaches, and
+/// every hole of a field that is not cut, stay out (their masses are [`hole_masses`]'s). Holes of
+/// two cut fields that meet or touch, and a cut hole that meets a keep-out region, are refused;
+/// holes that keep clear of both are not.
+#[test]
+fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
+    let (panels, material, bends, zone) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let [n0, n1] = zone.near;
+    let [f0, f1] = zone.far;
+    let middle = (n0 + n1 + f0 + f1) * 0.25;
+    let base = Vec2::new(50.0, 40.0);
+    let holes = [
+        ((base, 1.0), 7, true),
+        ((middle, 0.5), 7, true),
+        ((base + Vec2::new(5.0, 0.0), 1.0), 8, false),
+    ];
+    let cut =
+        cut_holes(&panels, &material, &bends, &holes, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let on: Vec<Option<usize>> = cut.iter().map(|h| h.as_ref().map(|h| h.0)).collect();
+    assert_eq!(on, vec![Some(0), None, None]);
+    // The hole through the base as a cut-out: two half circles round it, clockwise.
+    let Some((_, outline)) = &cut[0] else {
+        panic!("the hole through the base")
+    };
+    assert_eq!(outline.segs.len(), 2);
+    assert!(outline
+        .signed_area()
+        .is_ok_and(|a| (a.value + PI).abs() < 1e-9));
+    assert!(outline.segs.iter().all(|g| matches!(g, Seg2::Arc { center, radius, sweep, .. }
+        if center.dist(base) < 1e-12 && (radius - 1.0).abs() < 1e-12 && (sweep + PI).abs() < 1e-12)));
+    let pair = |dx: f64| {
+        [
+            ((base, 1.0), 9, true),
+            ((base + Vec2::new(dx, 0.0), 1.0), 7, true),
+        ]
+    };
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &pair(1.5), &[]),
+        Err(HoleRefusal::Meet { fields: [7, 9] })
+    );
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &pair(2.0), &[]),
+        Err(HoleRefusal::Meet { fields: [7, 9] }),
+        "touching"
+    );
+    assert!(cut_holes(&panels, &material, &bends, &pair(2.5), &[]).is_ok());
+    // A bead's footprint 3 wide beside the hole: one 1.5 from the hole's edge is clear of it.
+    let footprint = |x: f64| Region2 {
+        outer: polygon(&[
+            Vec2::new(x, 30.0),
+            Vec2::new(x + 3.0, 30.0),
+            Vec2::new(x + 3.0, 50.0),
+            Vec2::new(x, 50.0),
+        ]),
+        holes: Vec::new(),
+    };
+    let one = [((base, 1.0), 7, true)];
+    assert_eq!(
+        cut_holes(&panels, &material, &bends, &one, &[footprint(50.5)]),
+        Err(HoleRefusal::KeepOut { field: 7 })
+    );
+    assert!(cut_holes(&panels, &material, &bends, &one, &[footprint(52.5)]).is_ok());
 }

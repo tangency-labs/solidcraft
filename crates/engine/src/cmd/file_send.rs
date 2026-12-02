@@ -116,8 +116,9 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
 fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     let Exported { bytes, ext, fell_back, bodies, laid } = export_for(s, r)?;
     if let Some(copy) = &r.copy {
-        // The file the user keeps: named after the design, in their folder, and the slicer opens it.
-        let stem = slicer_files::copy_stem(&s.doc.name);
+        // The file the user keeps: named after the design (or the one body sent), in their folder,
+        // and the slicer opens it.
+        let stem = slicer_files::copy_stem(&s.doc.name, &bodies);
         // Replacing is for the user's own kept copy: never for the file that is open in SolidCraft.
         let overwrite = copy.overwrite && !is_open_file(s, &copy.dir, &stem, ext);
         let (file, numbered, version) = if overwrite {
@@ -217,7 +218,7 @@ fn send_app(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     // What the template calls the format: the one written, which is an STL when a 3MF could not be.
     let written = if out.get("stl_fallback").and_then(Value::as_bool) == Some(true) { "stl" } else { format };
-    let design = slicer_files::copy_stem(&s.doc.name);
+    let design = slicer_files::copy_stem(&s.doc.name, &[]);
     let Some(obj) = out.as_object_mut() else { return Ok(out) };
     // A 3MF that could not be written is an STL: an app that does not take it is not started.
     if !app.target.accepts(written) {
@@ -409,7 +410,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
-        let open = dir.join(format!("{}.sc", slicer_files::copy_stem(&s.doc.name)));
+        let open = dir.join(format!("{}.sc", slicer_files::copy_stem(&s.doc.name, &[])));
         std::fs::write(&open, b"the saved design").unwrap();
         s.path = Some(open.to_string_lossy().into_owned());
         let out = write_in_folder(&mut s, &design_send(Some(Copy { dir: dir.clone(), overwrite: true }))).unwrap();

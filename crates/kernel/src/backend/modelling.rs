@@ -148,4 +148,8 @@ impl Modelling for Solidcore {
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
         crate::helix::loft_to_point_with_rails(plane, section, apex, rails, fit)
     }
+
+    fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Body> {
+        crate::helix::loft_to_point_tangent(plane, section, apex)
+    }
 }

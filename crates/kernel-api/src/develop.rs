@@ -5,11 +5,11 @@
 //! are the kernel's own forms ([`Develop::Fold`], [`Develop::Bent`], [`Develop::Smooth`]), held
 //! by the router; the refusals are mirrored here.
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::Curve;
 use solidcore_record::develop::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
 
@@ -244,7 +244,8 @@ pub enum ContourRefusal {
 }
 
 /// Why a perforation field's holes have no masses ([`Develop::hole_masses`],
-/// [`Develop::flat_hole_masses`]): an application words it.
+/// [`Develop::flat_hole_masses`]), or cannot go into the solid ([`Develop::cut_holes`]): an
+/// application words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoleRefusal {
     /// The thickness is not a positive number.
@@ -264,6 +265,16 @@ pub enum HoleRefusal {
     Unreadable,
     /// A hole in a bend has no volume.
     NoVolume,
+    /// Holes of the two fields `fields` (sorted) go into the solid and meet there.
+    Meet {
+        /// The two fields.
+        fields: [u64; 2],
+    },
+    /// A hole of the field `field` goes into the solid and meets a keep-out region there.
+    KeepOut {
+        /// The field.
+        field: u64,
+    },
 }
 
 /// A bend's zone that perforation holes may reach ([`Develop::hole_masses`]): the zone in the
@@ -410,6 +421,8 @@ pub trait Develop: Backend {
     ) -> Result<Vec<HoleMass>, HoleRefusal>;
     /// The middle of a bend's zone in the flat: the mean of its edges' ends.
     fn zone_middle(&self, zone: &Zone) -> Vec2;
+    /// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`.
+    fn region_extent_along(&self, region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)>;
     /// Whether the lines of two bends in the flat cross: both have a length and they are not
     /// parallel.
     fn zones_cross(&self, a: &Zone, b: &Zone) -> bool;
@@ -421,6 +434,19 @@ pub trait Develop: Backend {
     /// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
     /// is `zone`, and across it. `None` for a zone of no length.
     fn shared_edge_ways(&self, a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)>;
+    /// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as
+    /// the panel it goes through and its outline in the flat (a cut-out's loop: two half circles,
+    /// clockwise), else `None`: each hole a circle in the developed flat with its
+    /// field and whether that field is cut into the solid; `panels`, `material` and `bends` as for
+    /// [`Develop::hole_masses`]; `keep_out` regions no hole in the solid may meet.
+    fn cut_holes(
+        &self,
+        panels: &[HolePanel],
+        material: &[(usize, Region2)],
+        bends: &[HoleBend<Self::Bent>],
+        holes: &[((Vec2, f64), u64, bool)],
+        keep_out: &[Region2],
+    ) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal>;
     /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
     /// through each.
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2>;

@@ -29,8 +29,8 @@ use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::ShownSet;
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
+use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::{self, Placed, Stage};
 
 /// The edges the view draws of a body, in its record's order, and which of them are tangent edges.
@@ -257,8 +257,8 @@ impl Calls<'_> {
         let [traced, crossed, classified, covered] = found.stats.phase_ms;
         exact.projection_ms += traced + crossed;
         exact.occlusion_ms += classified + covered;
-        // Every edge the view draws has a line in `hlr`, hidden or not, unless `hlr` calls it a seam:
-        // those are left to the mesh.
+        // A drawable edge without an HLR line goes to the mesh. This includes seams and curved
+        // edges trimmed along a jog.
         let mut has_line: Vec<Vec<bool>> = shown_at.iter().map(|i| self.group(*i).map_or(Vec::new(), |g| vec![false; g.drawn.len()])).collect();
         for line in &found.lines {
             if let (Source::Edge { edge, .. }, Some(seen)) = (line.source, has_line.get_mut(line.placement))
@@ -422,18 +422,21 @@ fn prepare(
     let firsts: Vec<(usize, &Placed)> = placed.iter().enumerate().filter(|(_, item)| item.first).collect();
     let index_of = |i: usize| shown.bodies.get(i).map(|b| b.index);
     // The records of the bodies no earlier view prepared, in order; `None` for a mesh body.
-    let wanted: Vec<Option<&Brep>> = firsts
+    let wanted: Vec<(Option<&Brep>, Option<&SectionEdges>)> = firsts
         .iter()
         .filter(|(i, _)| index_of(*i).is_none_or(|index| !prepared.bodies.contains_key(&index)))
-        .map(|(_, item)| (!item.body.body.is_mesh()).then(|| item.body.body.record()))
+        .map(|(i, item)| {
+            let omit = index_of(*i).and_then(|index| shown.section_edges.get(&index));
+            ((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit)
+        })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |record| {
+    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel);
+        let made = prepare_body(*record, opts, cancel, *omit);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
@@ -480,7 +483,18 @@ fn prepare(
         if cancel() {
             return None;
         }
-        firsts.get(k).map(|(_, item)| edges(item))
+        firsts.get(k).map(|(i, item)| {
+            let (mut drawn, mut tangent) = edges(item);
+            if let Some(omit) = index_of(*i).and_then(|index| shown.section_edges.get(&index)) {
+                omit.show_wall_edges(&mut drawn, &mut tangent);
+                for edge in &omit.omitted {
+                    if let Some(slot) = drawn.get_mut(*edge) {
+                        *slot = false;
+                    }
+                }
+            }
+            (drawn, tangent)
+        })
     })
     .into_iter();
     let mut groups = Vec::with_capacity(defs_for_firsts.len());
@@ -508,13 +522,27 @@ enum Made {
 }
 
 /// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
-fn prepare_body(record: Option<&Brep>, opts: &hlr::Options, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Made> {
+///  `omit` is the section's edges that draw differently ([`SectionEdges`]).
+fn prepare_body(record: Option<&Brep>, opts: &hlr::Options, cancel: &(dyn Fn() -> bool + Sync), omit: Option<&SectionEdges>) -> Option<Made> {
     let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
     Some(match hlr::prepare_cancellable(record, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
         Ok(def) if !(def.report.freeform_faces.is_empty() && def.report.unsupported_trims.is_empty()) => Made::Fallback(Fallback::Unsupported),
-        Ok(def) => Made::Def(Box::new(def)),
+        Ok(mut def) => {
+            if let Some(omit) = omit {
+                def.omit_edges(omit.omitted.iter().copied());
+                hlr::clip_silhouettes(&mut def, &omit.silhouettes);
+                for (&edge, clip) in &omit.partial {
+                    // An edge still marked drawable but absent from HLR is drawn by the mesh.
+                    // A curve can change height nonlinearly; clip its displayed segments there.
+                    if !clip.line_ranges().is_some_and(|ranges| def.restrict_line_edge(edge, &ranges)) {
+                        def.omit_edges([edge]);
+                    }
+                }
+            }
+            Made::Def(Box::new(def))
+        }
     })
 }
 

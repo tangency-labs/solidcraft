@@ -156,15 +156,43 @@ pub fn hole_masses(
     holes: &[(Vec2, f64)],
     t: f64,
 ) -> Result<Vec<HoleMass>, HoleRefusal> {
-    let bends: Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> =
-        bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect();
-    kernel().hole_masses(panels, material, &bends, holes, t)
+    kernel().hole_masses(panels, material, &kernel_bends(bends), holes, t)
+}
+
+/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
+/// panel it goes through and its outline in the flat (a cut-out's loop), else `None`: each hole a
+/// circle in the developed flat with its field and
+/// whether that field is cut into the solid; `panels`, `material` and `bends` as for
+/// [`hole_masses`]; `keep_out` regions no hole in the solid may meet (a bead's footprint).
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole that is not one, holes of two fields that meet in the
+/// solid, and one that meets a keep-out region.
+pub fn cut_holes(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[((Vec2, f64), u64, bool)],
+    keep_out: &[Region2],
+) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+    kernel().cut_holes(panels, material, &kernel_bends(bends), holes, keep_out)
+}
+
+/// The bends' zones in the kernel's own form.
+fn kernel_bends(bends: &[HoleBend]) -> Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> {
+    bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect()
 }
 
 /// The middle of a bend's zone in the flat: the mean of its edges' ends.
 #[must_use]
 pub fn zone_middle(zone: &Zone) -> Vec2 {
     kernel().zone_middle(zone)
+}
+
+/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`.
+#[must_use]
+pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
+    kernel().region_extent_along(region, direction, eps)
 }
 
 /// Whether the lines of two bends in the flat cross: both have a length and they are not

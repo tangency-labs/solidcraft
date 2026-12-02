@@ -241,7 +241,7 @@ pub fn unit_info(u: &str) -> Option<(Kind, f64)> {
 /// The spelling `UNITS` lists a unit under. The micro prefix is typed as the micro sign (U+00B5,
 /// what the Option key gives on a Mac) or as the Greek letter mu (U+03BC, what a Greek layout and
 /// most text on the web use): both are a micrometre.
-fn canonical_unit(name: &str) -> &str {
+pub(crate) fn canonical_unit(name: &str) -> &str {
     if name == "\u{3bc}m" { "\u{b5}m" } else { name }
 }
 
@@ -1379,6 +1379,17 @@ pub fn eval_count(s: &str, vals: &BTreeMap<String, Value>) -> Result<f64, DocErr
 /// units (mm, degrees, grams…).
 pub fn eval_with(s: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
     eval_with_defaults(s, lookup, Defaults::default())
+}
+
+/// Evaluate an expression with extra local bindings (such as `step` or `t`) resolved before
+/// falling back to `lookup`.
+pub fn eval_with_vars(s: &str, vars: &[(&str, Value)], lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
+    eval_with(s, &|name| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+            return Ok(*val);
+        }
+        lookup(name)
+    })
 }
 
 /// Evaluate an expression whose names with dots read a point's coordinate (`p1.x`):

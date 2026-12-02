@@ -12,6 +12,7 @@
 //! | `piece_deviation` (private)        | (solidcore's: certified piece deviation) |
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
 //! | `move_end` (private)               | (solidcore's: the pieces end there) |
+//! | `uv_curve_in_domain` (private)     | (solidcore's: the moved UV curves proved in their domains) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
 //! `NULL` skip is the arrays' length check). A failed evaluation in `sm_SingularSine`
@@ -28,7 +29,13 @@
 //! both pieces are moved to end there, by the move's blend along each piece (linear on a
 //! non-rational piece, a convex blend of the same shares on a rational one), and
 //! a minimum where no singular point solves within the tracer's node reach is not split;
-//! the fork split at the minimum and left the pieces where the curve passes.
+//! the fork split at the minimum and left the pieces where the curve passes. The move of a
+//! UV curve takes none of its control points out of its domain, or further out than it
+//! was, and a curve is kept split only when each moved UV curve is proved inside its domain
+//! as the trace takes it, enlarged by the trace's `uv_tol` (`uv_curve_in_domain`);
+//! otherwise it is put back. A moved piece's deviation is its 3D
+//! curve's: it does not cover how far each surface's image of its UV curve is from it
+//! (open: `docs/ssi.md` section 8, item 4).
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
@@ -41,6 +48,7 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
+use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
@@ -105,7 +113,9 @@ fn singular_sine(
 /// certificate gets `moved` added to it, rounded up.
 ///
 /// The deviation is the 3D curve's only: the UV curves' move under the same cleanup is
-/// not recorded (as for the joins of `join_through_tangent_points`, #17210).
+/// not recorded (as for the joins of `join_through_tangent_points`, #17210), nor is a piece's
+/// UV curves' move onto a singular point: on a surface that is not affine their image does
+/// not follow the 3D curve's move, and the deviation does not cover the gap between them.
 fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64, moved: f64) -> Option<f64> {
     let (CurveKind::BSpline(whole), CurveKind::BSpline(part)) = (parent.kind(), piece.kind())
     else {
@@ -200,13 +210,31 @@ fn singular_point(
 /// which a marcher's dense knots near a singular point make short: an end moved by 4.5e-5
 /// over a span of 2.6e-5 kinks the curve.
 ///
+/// A UV curve's move is held in its `domain`: the target lies in it (the tracer clamps
+/// every step into the domains), but the blend moves the points between by up to the move,
+/// and where the curve runs along a side of the domain with the move pointing out of it
+/// they would leave it although both ends are inside. So each coordinate of a moved control
+/// point stops at the domain's side, or where the point was when it was outside already:
+/// the move takes no control point out of the domain or further out than it was (on a
+/// rational curve, to the rounding of the product by its weight), and a curve whose control
+/// points were in the domain stays in it (each of its points is a convex combination of
+/// them). A held coordinate lies between where it was and where the blend would take it,
+/// so no point moves further than the blend would move it.
+///
 /// `None`, with `c` unchanged, for a curve that is not a B-spline, has no NURB form, is
 /// not clamped at both ends, or has a weight that is not finite and positive (no point of
 /// the curve is then bounded by its control points); `None` too when the bound is not
 /// finite, after the move (the caller then puts the parent curves back). A piece that
 /// [`Curve::create_by_split_curve`] cut is clamped at both ends: its `Trim` takes it out
 /// with `crv_trim`, which loads both end knots `p + 1` times.
-fn move_end(c: &mut Curve, start: bool, x: f64, y: f64, z: Option<f64>) -> Option<f64> {
+fn move_end(
+    c: &mut Curve,
+    start: bool,
+    x: f64,
+    y: f64,
+    z: Option<f64>,
+    domain: Option<Extent2d>,
+) -> Option<f64> {
     let CurveKind::BSpline(b) = c.kind_mut() else {
         return None;
     };
@@ -260,6 +288,21 @@ fn move_end(c: &mut Curve, start: bool, x: f64, y: f64, z: Option<f64>) -> Optio
         if z.is_some() {
             cp.z += w * d[2] * share;
         }
+        if let (Some(domain), Some(old)) = (domain, before.get(i)) {
+            // out of the domain no further than the side, or than the point was
+            let held = |c: &mut f64, was: f64, lo: f64, hi: f64| {
+                let (now, was) = (*c / w, was / w);
+                let (lo, hi) = (lo.min(was), hi.max(was));
+                if now < lo {
+                    *c = w * lo;
+                } else if now > hi {
+                    *c = w * hi;
+                }
+            };
+            let (lo, hi) = (domain.min(), domain.max());
+            held(&mut cp.x, old.x, lo.x, hi.x);
+            held(&mut cp.y, old.y, lo.y, hi.y);
+        }
     }
     // the largest move of a control point, in rounded interval arithmetic
     let mut worst = 0.0_f64;
@@ -279,6 +322,229 @@ fn move_end(c: &mut Curve, start: bool, x: f64, y: f64, z: Option<f64>) -> Optio
         worst = worst.max(moved);
     }
     Some(worst)
+}
+
+/// How many times [`uv_curve_in_domain`] halves a Bézier piece at most. A halving brings
+/// the piece's control polygon four times nearer its curve (de Casteljau: the polygon's
+/// distance from the curve is of its second differences, which a halving quarters), so
+/// after 26 halvings it has come nearer by `4^-26 = 2^-52`, the relative rounding of the
+/// coefficients themselves: deeper halving cannot decide what the rounding hides.
+const HALVINGS: usize = 26;
+
+/// How many Bézier pieces [`uv_curve_in_domain`] tries at most for one side of the domain.
+/// A piece is halved only while a coefficient is below the side, near where the curve comes
+/// closest to it, so a decided case needs a few pieces per halving there.
+const PIECES: usize = 4096;
+
+/// Whether every point of the UV curve `c` is proved to lie in `domain`, its whole natural
+/// interval (solidcore's, not the fork's: `docs/ssi.md` section 8, item 6).
+///
+/// Each side of the domain is one inequality, `u >= u_min` say. With the homogeneous control
+/// points `(X_i, Y_i, W_i)` (`W_i = 1` without weights), `u(t) - u_min = f(t) / W(t)` with
+/// `f = sum N_i (X_i - u_min W_i)` and `W = sum N_i W_i`, the same basis functions. With
+/// every weight positive `W > 0`, so the side holds where `f >= 0`: a spline whose
+/// coefficients are all non-negative is (the basis functions are). Where one is negative,
+/// `f` is taken to its Bézier pieces by inserting each inner knot up to the degree (Boehm)
+/// and each piece halved (de Casteljau) until its coefficients are all non-negative, at
+/// most [`HALVINGS`] times and [`PIECES`] pieces. The coefficients are enclosed in rounded
+/// intervals; each step makes a point between two others (a knot insertion's ratio lies in
+/// `[0, 1]`, a halving's is 1/2), so each new coefficient is also held to the hull of its
+/// two, and a coefficient that is exactly 0 stays exactly 0. A curve that runs along a side
+/// with its control points on it is thereby proved, and so is one whose control points stand
+/// past a side while the curve does not. Nothing is sampled.
+///
+/// `false`, meaning not proved, for a curve that is not a B-spline, has no NURB form, is not
+/// clamped at both ends, has a weight that is not finite and positive or a coordinate that is
+/// not finite, for one that leaves the domain, and for one not decided within the budget.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] when the kernel is cancelled: the cancel token is polled at each
+/// knot insertion and each piece.
+fn uv_curve_in_domain(k: &Kernel, c: &Curve, domain: &Extent2d) -> Result<bool> {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return Ok(false);
+    };
+    let Some(nurb) = b.nurb.as_ref() else {
+        return Ok(false);
+    };
+    let (p, knots, cpts) = (nurb.degree(), nurb.knots(), nurb.cpts());
+    let Some(n) = cpts.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    if p == 0 || nonempty_spans(knots, p, n).is_none() || !is_clamped(knots, p) {
+        return Ok(false);
+    }
+    let rational = cpts.iter().any(|cp| cp.w != NOW);
+    let mut homogeneous = Vec::new();
+    for cp in cpts {
+        let w = if rational { cp.w } else { 1.0 };
+        if !(w.is_finite() && w > 0.0 && cp.x.is_finite() && cp.y.is_finite()) {
+            return Ok(false);
+        }
+        homogeneous.push((cp.x, cp.y, w));
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    // each side: the coordinate, its bound, and whether the curve is to stay above it
+    for (in_u, bound, above) in [
+        (true, lo.x, true),
+        (true, hi.x, false),
+        (false, lo.y, true),
+        (false, hi.y, false),
+    ] {
+        if bound
+            == if above {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        {
+            continue;
+        }
+        let coefs = homogeneous.iter().map(|&(u, v, w)| {
+            let (x, w) = (Ivl::from(if in_u { u } else { v }), Ivl::from(w));
+            let side = Ivl::from(bound).mul_ulp(w);
+            if above {
+                x.sub_ulp(side)
+            } else {
+                side.sub_ulp(x)
+            }
+        });
+        if !spline_non_negative(k, p, knots, coefs.collect())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `a x + (1 - a) y` for `a` in `[0, 1]`, enclosed: the rounded intervals, held to the hull of
+/// `x` and `y` (where the point lies, whatever `a` is).
+fn between(a: Ivl, x: Ivl, y: Ivl) -> Ivl {
+    let a = Ivl::new(a.lo.max(0.0), a.hi.min(1.0));
+    let s = a.mul_ulp(x).add_ulp(Ivl::from(1.0).sub_ulp(a).mul_ulp(y));
+    Ivl::new(s.lo.max(x.lo.min(y.lo)), s.hi.min(x.hi.max(y.hi)))
+}
+
+/// Whether the spline of degree `p` on the clamped `knots` with the enclosed coefficients
+/// `coefs` is proved non-negative over its whole domain ([`uv_curve_in_domain`]). The
+/// kernel's cancel token is polled at each knot insertion and each piece.
+fn spline_non_negative(
+    kernel: &Kernel,
+    p: usize,
+    knots: &[f64],
+    mut coefs: Vec<Ivl>,
+) -> Result<bool> {
+    if coefs.iter().all(|c| c.lo >= 0.0) {
+        return Ok(true);
+    }
+    let mut knots = knots.to_vec();
+    let (Some(&first), Some(&last)) = (
+        knots.get(p),
+        knots.len().checked_sub(p + 1).and_then(|i| knots.get(i)),
+    ) else {
+        return Ok(false);
+    };
+    let mut inner: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|&t| first < t && t < last)
+        .collect();
+    inner.dedup();
+    for tau in inner {
+        // Boehm's insertion of `tau` into the span `[U_k, U_k+1)` that holds it, up to the degree
+        while knots.iter().filter(|&&t| t == tau).count() < p {
+            kernel.check_cancelled(OP)?;
+            let Some(k) = knots.iter().rposition(|&t| t <= tau) else {
+                return Ok(false);
+            };
+            let Some(from) = k.checked_sub(p) else {
+                return Ok(false);
+            };
+            let mut next = Vec::new();
+            for i in 0..=coefs.len() {
+                let c = if i <= from {
+                    coefs.get(i)
+                } else if i > k {
+                    coefs.get(i - 1)
+                } else {
+                    let (Some(&u_i), Some(&u_ip), Some(&c_i), Some(&c_prev)) = (
+                        knots.get(i),
+                        knots.get(i + p),
+                        coefs.get(i),
+                        coefs.get(i - 1),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let a = Ivl::from(tau)
+                        .sub_ulp(Ivl::from(u_i))
+                        .div_ulp(Ivl::from(u_ip).sub_ulp(Ivl::from(u_i)));
+                    next.push(between(a, c_i, c_prev));
+                    continue;
+                };
+                let Some(&c) = c else {
+                    return Ok(false);
+                };
+                next.push(c);
+            }
+            coefs = next;
+            // `k` came from `rposition`, so the new knot goes right after it (as `insert(k + 1)`)
+            knots = knots
+                .iter()
+                .take(k + 1)
+                .copied()
+                .chain(std::iter::once(tau))
+                .chain(knots.iter().skip(k + 1).copied())
+                .collect();
+        }
+    }
+    // each non-empty span's coefficients are now its Bézier piece's
+    let Some(spans) = coefs
+        .len()
+        .checked_sub(1)
+        .and_then(|n| nonempty_spans(&knots, p, n))
+    else {
+        return Ok(false);
+    };
+    let mut stack = Vec::new();
+    for i in spans {
+        let Some(piece) = i.checked_sub(p).and_then(|from| coefs.get(from..=i)) else {
+            return Ok(false);
+        };
+        stack.push((piece.to_vec(), 0));
+    }
+    let mut tried = 0;
+    while let Some((piece, depth)) = stack.pop() {
+        kernel.check_cancelled(OP)?;
+        tried += 1;
+        if tried > PIECES {
+            return Ok(false);
+        }
+        if piece.iter().all(|c| c.lo >= 0.0) {
+            continue;
+        }
+        // a piece's end coefficients are the curve's own values there
+        let ends = [piece.first(), piece.last()];
+        if depth >= HALVINGS || ends.iter().any(|e| e.is_none_or(|e| e.hi < 0.0)) {
+            return Ok(false);
+        }
+        // de Casteljau at 1/2
+        let (mut left, mut right, mut row) = (Vec::new(), Vec::new(), piece);
+        while let (Some(&l), Some(&r)) = (row.first(), row.last()) {
+            left.push(l);
+            right.push(r);
+            row = row
+                .windows(2)
+                .filter_map(|w| match w {
+                    [a, b] => Some(between(Ivl::from(0.5), *b, *a)),
+                    _ => None,
+                })
+                .collect();
+        }
+        right.reverse();
+        stack.push((left, depth + 1));
+        stack.push((right, depth + 1));
+    }
+    Ok(true)
 }
 
 fn at(v: &[f64], i: usize) -> Result<f64> {
@@ -303,7 +569,11 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// stays in place; each tail is appended to the arrays with the curve's type. Every
 /// piece's deviation is `piece_deviation`'s: the parent's, grown by the certified move of
 /// its ends onto the singular point and of any end-span cleanup (3D only; the UV curves'
-/// move is not recorded).
+/// move is not recorded); a curve with a piece that has none is left as it was, as is one
+/// whose first move failed. The UV curves' moves are held in `uv_domains` ([`move_end`]),
+/// and a curve one of whose moved UV curves is not proved inside its domain, enlarged by
+/// the trace's `uv_tol` (`EFF_ZERO (1 + max_dimension)`, [`uv_curve_in_domain`]), is left
+/// as it was too.
 ///
 /// # Errors
 ///
@@ -477,15 +747,16 @@ pub(crate) fn split_curves_at_singular_points(
             // both pieces end at the singular point
             let [u1, v1, u2, v2] = node.x;
             let Point3 { x, y, z } = node.p;
-            let lead_move = move_end(c3, false, x, y, Some(z));
-            let tail_move = move_end(&mut tail_3, true, x, y, Some(z));
-            for (piece, start, (pu, pv)) in [
-                (&mut *uv1, false, (u1, v1)),
-                (&mut tail_uv1, true, (u1, v1)),
-                (&mut *uv2, false, (u2, v2)),
-                (&mut tail_uv2, true, (u2, v2)),
+            let lead_move = move_end(c3, false, x, y, Some(z), None);
+            let tail_move = move_end(&mut tail_3, true, x, y, Some(z), None);
+            let [dom1, dom2] = uv_domains;
+            for (piece, start, (pu, pv), dom) in [
+                (&mut *uv1, false, (u1, v1), dom1),
+                (&mut tail_uv1, true, (u1, v1), dom1),
+                (&mut *uv2, false, (u2, v2), dom2),
+                (&mut tail_uv2, true, (u2, v2), dom2),
             ] {
-                ended &= move_end(piece, start, pu, pv, None).is_some();
+                ended &= move_end(piece, start, pu, pv, None, Some(dom)).is_some();
             }
             let (Some(lead_move), Some(tail_move)) = (lead_move, tail_move) else {
                 ended = false;
@@ -496,23 +767,45 @@ pub(crate) fn split_curves_at_singular_points(
             lead_moved = (Ivl::from(lead_moved) + Ivl::from(lead_move)).hi;
             tails.push((tail_3, tail_uv1, tail_uv2, tail_moved));
         }
-        if tails.is_empty() {
-            continue;
+        // every moved UV curve is proved inside its domain, or the parents go back: holding
+        // the control points keeps in only a curve whose control points were in. The
+        // domain is the trace's: each enlarged by `EFF_ZERO (1 + its largest coordinate)`,
+        // the `uv_tol` within which `trace_curve_with` takes a traced point to be in it
+        // (`check_in_domains`); the traced parents themselves touch a side from just past it
+        let [dom1, dom2] = uv_domains.map(|mut dom| {
+            let uv_tol = EFF_ZERO * (1.0 + dom.max_dimension());
+            *dom.expand_absolute(uv_tol)
+        });
+        let inside = |uv1: Option<&Curve>, uv2: Option<&Curve>| -> Result<bool> {
+            let (Some(uv1), Some(uv2)) = (uv1, uv2) else {
+                return Ok(false);
+            };
+            Ok(uv_curve_in_domain(k, uv1, &dom1)? && uv_curve_in_domain(k, uv2, &dom2)?)
+        };
+        ended = ended && inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
+        for (_, uv1, uv2, _) in &tails {
+            ended = ended && inside(Some(uv1), Some(uv2))?;
         }
         let deviation = deviations
             .get(ii)
             .copied()
             .ok_or_else(|| SolidError::invalid_input(OP, "deviations shorter than curves"))?;
         // each piece's deviation, certified against its parent (solidcore's, not the
-        // fork's copy): `None` undoes this curve's splits
+        // fork's copy): `None` puts the parents back, as for a curve none of whose cuts held
+        // or whose first move failed after its cut (no tail then; its working copies may be
+        // cut and moved). Once one piece has none, no other piece's is taken.
         let lead_dev = curves_3d
             .get(ii)
+            .filter(|_| ended && !tails.is_empty())
             .and_then(|lead| piece_deviation(&parent_3, lead, deviation, lead_moved));
-        let tail_devs: Option<Vec<f64>> = tails
-            .iter()
-            .map(|(tail_3, _, _, moved)| piece_deviation(&parent_3, tail_3, deviation, *moved))
-            .collect();
-        let (true, Some(lead_dev), Some(tail_devs)) = (ended, lead_dev, tail_devs) else {
+        let devs = lead_dev.and_then(|lead_dev| {
+            let tail_devs: Option<Vec<f64>> = tails
+                .iter()
+                .map(|(tail_3, _, _, moved)| piece_deviation(&parent_3, tail_3, deviation, *moved))
+                .collect();
+            Some((lead_dev, tail_devs?))
+        });
+        let Some((lead_dev, tail_devs)) = devs else {
             if let (Some(c3), Some(uv1), Some(uv2)) = (
                 curves_3d.get_mut(ii),
                 uv1_curves.get_mut(ii),
@@ -979,5 +1272,410 @@ mod tests {
             deviations.iter().all(|d| (low..=high).contains(d)),
             "{deviations:?}"
         );
+    }
+
+    /// A B-spline of dimension `dim` (2: a UV curve) and degree `p` through the
+    /// non-rational control points `pts` (weights `ws` when given).
+    fn spline(dim: u64, p: usize, pts: &[(f64, f64, f64)], ws: &[f64], u: Vec<f64>) -> Curve {
+        let pw = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y, z))| {
+                let w = ws.get(i).copied().unwrap_or(NOW);
+                let z = if dim == 2 { NOZ } else { z };
+                if w == NOW {
+                    CPoint::new(x, y, z, NOW)
+                } else {
+                    let wz = if z == NOZ { NOZ } else { w * z };
+                    CPoint::new(w * x, w * y, wz, w)
+                }
+            })
+            .collect();
+        Curve::from(BSplineCurve::from_gw_nurb(
+            dim,
+            &Nurb::new(pw, p, u).unwrap(),
+        ))
+    }
+
+    /// The largest v of the UV curve `uv` at 2001 parameters over `[0, 1]`.
+    fn top(k: &Kernel, uv: &Curve) -> f64 {
+        (0..=2000)
+            .map(|j| uv.evaluate_point(k, f64::from(j) / 2000.0).unwrap().y)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The largest v among the control points of the UV curve `uv` (non-rational).
+    fn top_control_point(uv: &Curve) -> f64 {
+        let CurveKind::BSpline(b) = uv.kind() else {
+            panic!("not a B-spline")
+        };
+        b.nurb
+            .as_ref()
+            .unwrap()
+            .cpts()
+            .iter()
+            .map(|c| c.y)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// A moved UV curve whose control points are in its domain stays in it. The parabola with
+    /// the control points `(0,
+    /// 0.999)`, `(0.5, 1)` and `(1, 1)` lies in `[0, 1] x [-1, 1]`, and its start moved
+    /// onto `(0, 1)`, a point of the domain, by the blend alone would move its middle control
+    /// point by 0.0005 in v: the curve would be `v = 1 + 0.001 t (1 - t)`, out of the domain
+    /// between its ends. The middle control point stops at the side instead, and the curve
+    /// stays in the domain.
+    #[test]
+    fn a_moved_uv_curve_stays_in_its_domain() {
+        let k = Kernel::default();
+        let pts = [(0.0, 0.999, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)];
+        let quad = || spline(2, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        let (mut uv, mut free) = (quad(), quad());
+        // the blend alone leaves the domain
+        move_end(&mut free, true, 0.0, 1.0, None, None).unwrap();
+        assert!(top(&k, &free) > 1.0 + 2e-4, "{}", top(&k, &free));
+        // held, it does not
+        move_end(&mut uv, true, 0.0, 1.0, None, Some(dom)).unwrap();
+        assert_eq!(top_control_point(&uv), 1.0);
+        // (to the evaluation's rounding)
+        assert!(top(&k, &uv) <= 1.0 + 4.0 * f64::EPSILON, "{}", top(&k, &uv));
+        let start = uv.evaluate_point(&k, 0.0).unwrap();
+        assert_eq!((start.x, start.y), (0.0, 1.0));
+    }
+
+    /// The hold on a rational UV curve: the parabola of
+    /// `a_moved_uv_curve_stays_in_its_domain` with the weights 1, 2, 1. Its start moved onto
+    /// `(0, 1)` by the blend alone takes the middle control point to 1.0005 in v (its
+    /// homogeneous point moves by its weight times the share) and the curve to 1 + 1/3000 at
+    /// `t = 1/2`; held, the control point stops at 1 and the curve stays in the domain.
+    #[test]
+    fn a_moved_rational_uv_curve_stays_in_its_domain() {
+        let k = Kernel::default();
+        let pts = [(0.0, 0.999, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)];
+        let ws = [1.0, 2.0, 1.0];
+        let quad = || spline(2, 2, &pts, &ws, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        // the largest v of a control point, each by its weight
+        let top_point = |uv: &Curve| {
+            let CurveKind::BSpline(b) = uv.kind() else {
+                panic!("not a B-spline")
+            };
+            let cpts = b.nurb.as_ref().unwrap().cpts();
+            assert!(cpts.iter().all(|c| c.w != NOW), "not rational");
+            cpts.iter()
+                .map(|c| c.y / c.w)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let (mut uv, mut free) = (quad(), quad());
+        // the blend alone leaves the domain
+        move_end(&mut free, true, 0.0, 1.0, None, None).unwrap();
+        assert!(
+            (top_point(&free) - 1.0005).abs() < 1e-12,
+            "{}",
+            top_point(&free)
+        );
+        assert!(top(&k, &free) > 1.0 + 3e-4, "{}", top(&k, &free));
+        // held, it does not
+        move_end(&mut uv, true, 0.0, 1.0, None, Some(dom)).unwrap();
+        assert_eq!(top_point(&uv), 1.0);
+        // (to the evaluation's rounding)
+        assert!(top(&k, &uv) <= 1.0 + 4.0 * f64::EPSILON, "{}", top(&k, &uv));
+        let start = uv.evaluate_point(&k, 0.0).unwrap();
+        assert_eq!((start.x, start.y), (0.0, 1.0));
+    }
+
+    /// A UV control point already out of its domain is moved no further out, and in as the
+    /// blend takes it. The parabola with the control points `(0, 0.5)`, `(0.5, 1.2)` and `(1,
+    /// 0.5)` is at most 0.85 in v, inside `[0, 1] x [-1, 1]`, with its middle control point
+    /// outside. Its start moved onto `(0, 0.6)` would take that point to 1.25: it stays at 1.2,
+    /// and the curve at most 0.9. Moved onto `(0, 0.4)`, the point goes to 1.15 and the curve
+    /// to at most 0.802. Only the control points are held: moved onto `(0, 1)` instead, the
+    /// middle one stays at 1.2 while the start rises to 1, and the curve reaches about 1.044,
+    /// out of the domain; such a piece is not proved in its domain
+    /// (`a_uv_curve_out_of_its_domain_is_not_proved_in_it`) and its curve is put back.
+    #[test]
+    fn a_moved_uv_control_point_outside_its_domain_goes_no_further_out() {
+        let k = Kernel::default();
+        let pts = [(0.0, 0.5, 0.0), (0.5, 1.2, 0.0), (1.0, 0.5, 0.0)];
+        let quad = || spline(2, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        let (mut out, mut back) = (quad(), quad());
+        move_end(&mut out, true, 0.0, 0.6, None, Some(dom)).unwrap();
+        assert_eq!(top_control_point(&out), 1.2);
+        assert!(top(&k, &out) <= 0.9 + 1e-12, "{}", top(&k, &out));
+        move_end(&mut back, true, 0.0, 0.4, None, Some(dom)).unwrap();
+        assert!((top_control_point(&back) - 1.15).abs() < 1e-12);
+        assert!(top(&k, &back) < 0.81, "{}", top(&k, &back));
+    }
+
+    /// A UV curve in its domain is proved in it by its refined control points
+    /// ([`uv_curve_in_domain`]), also where a control point stands outside. The parabola of
+    /// `a_moved_uv_control_point_outside_its_domain_goes_no_further_out`, `(0, 0.5)`,
+    /// `(0.5, 1.2)`, `(1, 0.5)`, is at most 0.85 in v, inside `[0, 1] x [-1, 1]`; with the
+    /// weights 1, 2, 1 at most `1.45 / 1.5`, about 0.967. The parabola held on the side
+    /// `v = 1` (control points `(0, 1)`, `(0.5, 1)`, `(1, 1)`) runs along it: exactly on it,
+    /// and proved. The quadratic with the knots 0, 0, 0, 1.25, 2.5, 2.5, 2.5 and the u
+    /// coordinates 1, 0.495, 0.5052, 1 is at least `0.50005` in u (its first piece is the
+    /// parabola 1, 0.495, 0.5001), inside `[0.5, 1]` with its second control point outside:
+    /// proved through the knot insertion. A negative weight proves nothing.
+    #[test]
+    fn a_uv_curve_is_proved_in_its_domain_by_its_refined_control_points() {
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        let pts = [(0.0, 0.5, 0.0), (0.5, 1.2, 0.0), (1.0, 0.5, 0.0)];
+        let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        assert!(uv_curve_in_domain(&k, &spline(2, 2, &pts, &[], knots()), &dom).unwrap());
+        let rational = spline(2, 2, &pts, &[1.0, 2.0, 1.0], knots());
+        assert!(uv_curve_in_domain(&k, &rational, &dom).unwrap());
+        let side = [(0.0, 1.0, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)];
+        assert!(uv_curve_in_domain(&k, &spline(2, 2, &side, &[], knots()), &dom).unwrap());
+        let dip = [
+            (1.0, 0.2, 0.0),
+            (0.495, 0.4, 0.0),
+            (0.5052, 0.6, 0.0),
+            (1.0, 0.8, 0.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5];
+        let half = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
+        assert!(uv_curve_in_domain(&k, &spline(2, 2, &dip, &[], u), &half).unwrap());
+        let negative = spline(2, 2, &side, &[1.0, -0.5, 1.0], knots());
+        assert!(!uv_curve_in_domain(&k, &negative, &dom).unwrap());
+    }
+
+    /// A UV curve out of its domain is not proved in it. The parabola of
+    /// `a_moved_uv_control_point_outside_its_domain_goes_no_further_out` with its start moved
+    /// onto `(0, 1)` and its middle control point held at 1.2: `v = (1 - t)^2 + 2.4 t (1 - t) +
+    /// 0.5 t^2`, whose largest value is `1 + 2/45`, about 1.044, past the side `v = 1`. The
+    /// same parabola before the move is proved in the domain. And the quadratic of
+    /// `a_uv_curve_is_proved_in_its_domain_by_its_refined_control_points`, at least 0.50005 in
+    /// u, is not proved in `[0.5005, 1] x [0, 1]`.
+    #[test]
+    fn a_uv_curve_out_of_its_domain_is_not_proved_in_it() {
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, -1.0, 1.0, 1.0);
+        let pts = [(0.0, 0.5, 0.0), (0.5, 1.2, 0.0), (1.0, 0.5, 0.0)];
+        let mut out = spline(2, 2, &pts, &[], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        assert!(uv_curve_in_domain(&k, &out, &dom).unwrap());
+        move_end(&mut out, true, 0.0, 1.0, None, Some(dom)).unwrap();
+        assert_eq!(top_control_point(&out), 1.2);
+        assert!(top(&k, &out) > 1.044, "{}", top(&k, &out));
+        assert!(!uv_curve_in_domain(&k, &out, &dom).unwrap());
+        let dip = [
+            (1.0, 0.2, 0.0),
+            (0.495, 0.4, 0.0),
+            (0.5052, 0.6, 0.0),
+            (1.0, 0.8, 0.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5];
+        let past = Extent2d::from_bounds(0.5005, 0.0, 1.0, 1.0);
+        assert!(!uv_curve_in_domain(&k, &spline(2, 2, &dip, &[], u), &past).unwrap());
+    }
+
+    /// A cancelled kernel stops the proof: the quadratic of
+    /// `a_uv_curve_is_proved_in_its_domain_by_its_refined_control_points` in `[0.5, 1] x
+    /// [0, 1]`, whose second control point is outside, needs its inner knot inserted, and the
+    /// cancel token is polled there.
+    #[test]
+    fn a_cancelled_kernel_stops_the_proof_of_a_uv_curve_in_its_domain() {
+        let dip = [
+            (1.0, 0.2, 0.0),
+            (0.495, 0.4, 0.0),
+            (0.5052, 0.6, 0.0),
+            (1.0, 0.8, 0.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5];
+        let half = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        k.set_cancel_token(token.clone());
+        token.cancel();
+        let r = uv_curve_in_domain(&k, &spline(2, 2, &dip, &[], u), &half);
+        assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+    }
+
+    /// The crossing of `a_curve_whose_first_move_fails_is_put_back` (the plane and the trough,
+    /// split at t = 1.25, where the second UV curve reaches u = 1/2), with a polynomial 3D
+    /// curve and a first UV curve that dips towards the side `u = u_lo` of its domain
+    /// `[u_lo, 1] x [0, 1]`: the quadratic with the knots 0, 0, 0, 1.25, 2.5, 2.5, 2.5 and the
+    /// control points `(1, 0.2)`, `(b, 0.4)`, `(1.0002 - b, 0.6)`, `(1, 0.8)`, which passes
+    /// `(0.5001, 0.5)` at the split. The branch point is on the line u = 1/2 of both surfaces,
+    /// so the first UV curve's lead piece, the parabola `1, b, 0.5001` in u, has its end moved
+    /// to u = 1/2 with its middle control point held at `b`. Returns the three arrays after the
+    /// split, and the first UV curve as it was.
+    fn split_with_a_dipping_uv_curve(b: f64, u_lo: f64) -> [Vec<Curve>; 4] {
+        let k = Kernel::default();
+        let plane = patch(&[0.0, 0.0]);
+        let trough = patch(&[1.0, -1.0, 1.0]);
+        let along = |t: f64| {
+            let x = 0.2 + 0.6 * t / 2.5;
+            (x, x, 0.0)
+        };
+        let greville = [0.0, 1.0 / 3.0, 7.0 / 6.0, 2.0, 2.5].map(along);
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 2.5, 2.5, 2.5];
+        let c3 = spline(3, 3, &greville, &[], u);
+        let dip = [
+            (1.0, 0.2, 0.0),
+            (b, 0.4, 0.0),
+            (1.0002 - b, 0.6, 0.0),
+            (1.0, 0.8, 0.0),
+        ];
+        let uv1 = spline(2, 2, &dip, &[], vec![0.0, 0.0, 0.0, 1.25, 2.5, 2.5, 2.5]);
+        let uv2 = uv_line((0.0, 0.5), (1.0, 0.5));
+        let mut curves_3d = vec![c3];
+        let mut uv1_curves = vec![uv1.clone_for_evaluation().unwrap()];
+        let mut uv2_curves = vec![uv2];
+        let mut curve_types = vec![TsectCurveType::Crossing];
+        let mut deviations = vec![1e-6];
+        split_curves_at_singular_points(
+            &k,
+            &plane,
+            &trough,
+            1e-12,
+            [
+                Extent2d::from_bounds(u_lo, 0.0, 1.0, 1.0),
+                Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+            ],
+            1.0,
+            &mut curves_3d,
+            &mut uv1_curves,
+            &mut uv2_curves,
+            &mut curve_types,
+            &mut deviations,
+        )
+        .unwrap();
+        [curves_3d, uv1_curves, uv2_curves, vec![uv1]]
+    }
+
+    /// The least u of the UV curve `uv` at 2001 parameters over its natural interval.
+    fn least_u(k: &Kernel, uv: &Curve) -> f64 {
+        let ivl = uv.natural_interval();
+        (0..=2000)
+            .map(|j| {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(j) / 2000.0;
+                uv.evaluate_point(k, t).unwrap().x
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// A split whose moved UV curve is proved in its domain stays, though a control point of
+    /// it stands outside: `split_with_a_dipping_uv_curve` with `b = 0.4` in `[0.45, 1] x
+    /// [0, 1]`. The lead piece, the parabola `1, 0.4, 0.5` in u after the move, is at least
+    /// `0.34 / 0.7`, about 0.486, its middle control point 0.05 past the side.
+    #[test]
+    fn a_split_whose_moved_uv_curve_is_proved_in_its_domain_stays() {
+        let k = Kernel::default();
+        let [curves_3d, uv1s, _, _] = split_with_a_dipping_uv_curve(0.4, 0.45);
+        assert_eq!((curves_3d.len(), uv1s.len()), (2, 2));
+        let lead = &uv1s[0];
+        let CurveKind::BSpline(b) = lead.kind() else {
+            panic!("not a B-spline")
+        };
+        let us: Vec<f64> = b
+            .nurb
+            .as_ref()
+            .unwrap()
+            .cpts()
+            .iter()
+            .map(|c| c.x)
+            .collect();
+        assert!(us.iter().any(|&u| u < 0.45), "{us:?}");
+        assert!(least_u(&k, lead) > 0.48, "{}", least_u(&k, lead));
+        let end = lead
+            .evaluate_point(&k, lead.natural_interval().max())
+            .unwrap();
+        assert!((end.x - 0.5).abs() < 1e-9, "{end:?}");
+    }
+
+    /// A split whose moved UV curve leaves its domain is put back:
+    /// `split_with_a_dipping_uv_curve` with `b = 0.495` in `[0.5, 1] x [0, 1]`. The first UV
+    /// curve is in its domain, at least 0.50005 in u, but its lead piece moved, the parabola
+    /// `1, 0.495, 0.5` in u, is at least `0.254975 / 0.51`, about 0.49995: out of the domain
+    /// by 4.9e-5 near its end, although each control point was moved no further out. The
+    /// curve is left unsplit, its three parents as they were.
+    #[test]
+    fn a_split_whose_moved_uv_curve_leaves_its_domain_is_put_back() {
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
+        let [curves_3d, uv1s, uv2s, parent] = split_with_a_dipping_uv_curve(0.495, 0.5);
+        // the parent is in the domain; its lead piece, moved, is not
+        assert!(
+            least_u(&k, &parent[0]) > 0.5 + 4e-5,
+            "{}",
+            least_u(&k, &parent[0])
+        );
+        let mut lead = parent[0].clone_for_evaluation().unwrap();
+        lead.create_by_split_curve(&k, 1.25).unwrap();
+        move_end(&mut lead, false, 0.5, 0.5, None, Some(dom)).unwrap();
+        assert!(least_u(&k, &lead) < 0.5 - 4e-5, "{}", least_u(&k, &lead));
+        // so the curve is not split
+        assert_eq!((curves_3d.len(), uv1s.len(), uv2s.len()), (1, 1, 1));
+        assert_eq!(knots_of(&uv1s[0]), knots_of(&parent[0]));
+        let (CurveKind::BSpline(g), CurveKind::BSpline(w)) = (uv1s[0].kind(), parent[0].kind())
+        else {
+            panic!("not a B-spline")
+        };
+        assert_eq!(
+            g.nurb.as_ref().unwrap().cpts(),
+            w.nurb.as_ref().unwrap().cpts()
+        );
+    }
+
+    /// A curve whose first move fails after its cut is put back. The crossing of
+    /// `a_refused_singular_split_restores_the_parents_exactly` (the plane and the trough, split
+    /// at t = 1.25) with a 3D curve of a negative weight, on the lead's side: the cut holds,
+    /// the move of the lead's end cannot be bounded ([`move_end`] is `None`) and no tail is
+    /// made. The three parents come back unchanged, with the parent's deviation.
+    #[test]
+    fn a_curve_whose_first_move_fails_is_put_back() {
+        let k = Kernel::default();
+        let plane = patch(&[0.0, 0.0]);
+        let trough = patch(&[1.0, -1.0, 1.0]);
+        let along = |t: f64| {
+            let x = 0.2 + 0.6 * t / 2.5;
+            (x, x, 0.0)
+        };
+        let greville = [0.0, 1.0 / 3.0, 7.0 / 6.0, 2.0, 2.5].map(along);
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 2.5, 2.5, 2.5];
+        let c3 = spline(3, 3, &greville, &[1.0, -0.1, 1.0, 1.0, 1.0], u);
+        let uv1 = uv_line((0.2, 0.2), (0.8, 0.8));
+        let uv2 = uv_line((0.0, 0.5), (1.0, 0.5));
+        // the cut alone holds
+        let mut lead = c3.clone_for_evaluation().unwrap();
+        lead.create_by_split_curve(&k, 1.25).unwrap();
+        assert_eq!(move_end(&mut lead, false, 0.5, 0.5, Some(0.0), None), None);
+
+        let mut curves_3d = vec![c3.clone_for_evaluation().unwrap()];
+        let mut uv1_curves = vec![uv1.clone_for_evaluation().unwrap()];
+        let mut uv2_curves = vec![uv2.clone_for_evaluation().unwrap()];
+        let mut curve_types = vec![TsectCurveType::Crossing];
+        let mut deviations = vec![0.25];
+        split_curves_at_singular_points(
+            &k,
+            &plane,
+            &trough,
+            1e-12,
+            [Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0); 2],
+            1.0,
+            &mut curves_3d,
+            &mut uv1_curves,
+            &mut uv2_curves,
+            &mut curve_types,
+            &mut deviations,
+        )
+        .unwrap();
+        assert_eq!(deviations, vec![0.25]);
+        for (got, want) in [(&curves_3d, &c3), (&uv1_curves, &uv1), (&uv2_curves, &uv2)] {
+            assert_eq!(got.len(), 1);
+            assert_eq!(knots_of(&got[0]), knots_of(want));
+            let (CurveKind::BSpline(g), CurveKind::BSpline(w)) = (got[0].kind(), want.kind())
+            else {
+                panic!("not a B-spline")
+            };
+            assert_eq!(
+                g.nurb.as_ref().unwrap().cpts(),
+                w.nurb.as_ref().unwrap().cpts()
+            );
+        }
     }
 }

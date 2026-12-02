@@ -27,6 +27,12 @@ pub trait Runtime: Backend {
     /// The code of the last call of this kernel that failed on this thread, taken: the next ask
     /// gives None until another call fails, and a call that succeeds clears it.
     fn take_failure_code(&self) -> Option<FailureCode>;
+    /// Runs this thread's calls of the kernel with `rigor` from now on ([`crate::Rigor`]),
+    /// giving the rigor they ran with before, for the caller to put back. A kernel with nothing
+    /// to prove ignores it and always gives [`crate::Rigor::Certified`].
+    fn set_thread_rigor(&self, _rigor: crate::Rigor) -> crate::Rigor {
+        crate::Rigor::Certified
+    }
 }
 
 /// A failed kernel call's stable code: the call, the kernel's number for the kind of failure,

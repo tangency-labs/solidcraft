@@ -1,6 +1,6 @@
 //! Sheet development for SolidCraft: solidcore's, re-exported with SolidCraft's wording of its
 //! refusals. A sheet metal part's surfaces are the record's
-//! (`solidcore_record::develop`, as the saved model keeps them); laying them out flat, folding the
+//! (`solidcraft_kernel::api::record::develop`, as the saved model keeps them); laying them out flat, folding the
 //! flat back and the motions that place panels are solidcore's (`solidcraft_kernel::develop`, the
 //! kernel interface's `Develop` family). Nothing here computes: this crate only names the calls for the
 //! sheet features and words a refusal for the user.
@@ -19,41 +19,45 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-pub use solidcore_record::develop::Anchor;
-pub use solidcore_record::develop::Bead;
-pub use solidcore_record::develop::BeadFace;
-pub use solidcore_record::develop::BeadForm;
-pub use solidcore_record::develop::BeadOutline;
-pub use solidcore_record::develop::BeadPart;
-pub use solidcore_record::develop::BeadSection;
-pub use solidcore_record::develop::Bend;
-pub use solidcore_record::develop::Corner;
-pub use solidcore_record::develop::CornerRelief;
-pub use solidcore_record::develop::Cut;
-pub use solidcore_record::develop::Datum;
-pub use solidcore_record::develop::Development;
-pub use solidcore_record::develop::EdgeFrom;
-pub use solidcore_record::develop::FlatPanel;
-pub use solidcore_record::develop::FormEdge;
-pub use solidcore_record::develop::FormFace;
-pub use solidcore_record::develop::FormSurface;
-pub use solidcore_record::develop::HoleMass;
-pub use solidcore_record::develop::HolePanel;
-pub use solidcore_record::develop::Joint;
-pub use solidcore_record::develop::JointKind;
-pub use solidcore_record::develop::Lap;
-pub use solidcore_record::develop::Mismatch;
-pub use solidcore_record::develop::Panel;
-pub use solidcore_record::develop::Relief;
-pub use solidcore_record::develop::Rigid2;
-pub use solidcore_record::develop::Rigid3;
-pub use solidcore_record::develop::Rip;
-pub use solidcore_record::develop::Sheet;
-pub use solidcore_record::develop::Surface;
-pub use solidcore_record::develop::Tail;
-pub use solidcore_record::develop::Trim;
-pub use solidcore_record::develop::Zone;
-pub use solidcore_record::develop::ZoneEnds;
+mod blank;
+
+pub use blank::{BlankAxes, BlankBounds, blank_bounds};
+
+pub use solidcraft_kernel::api::record::develop::Anchor;
+pub use solidcraft_kernel::api::record::develop::Bead;
+pub use solidcraft_kernel::api::record::develop::BeadFace;
+pub use solidcraft_kernel::api::record::develop::BeadForm;
+pub use solidcraft_kernel::api::record::develop::BeadOutline;
+pub use solidcraft_kernel::api::record::develop::BeadPart;
+pub use solidcraft_kernel::api::record::develop::BeadSection;
+pub use solidcraft_kernel::api::record::develop::Bend;
+pub use solidcraft_kernel::api::record::develop::Corner;
+pub use solidcraft_kernel::api::record::develop::CornerRelief;
+pub use solidcraft_kernel::api::record::develop::Cut;
+pub use solidcraft_kernel::api::record::develop::Datum;
+pub use solidcraft_kernel::api::record::develop::Development;
+pub use solidcraft_kernel::api::record::develop::EdgeFrom;
+pub use solidcraft_kernel::api::record::develop::FlatPanel;
+pub use solidcraft_kernel::api::record::develop::FormEdge;
+pub use solidcraft_kernel::api::record::develop::FormFace;
+pub use solidcraft_kernel::api::record::develop::FormSurface;
+pub use solidcraft_kernel::api::record::develop::HoleMass;
+pub use solidcraft_kernel::api::record::develop::HolePanel;
+pub use solidcraft_kernel::api::record::develop::Joint;
+pub use solidcraft_kernel::api::record::develop::JointKind;
+pub use solidcraft_kernel::api::record::develop::Lap;
+pub use solidcraft_kernel::api::record::develop::Mismatch;
+pub use solidcraft_kernel::api::record::develop::Panel;
+pub use solidcraft_kernel::api::record::develop::Relief;
+pub use solidcraft_kernel::api::record::develop::Rigid2;
+pub use solidcraft_kernel::api::record::develop::Rigid3;
+pub use solidcraft_kernel::api::record::develop::Rip;
+pub use solidcraft_kernel::api::record::develop::Sheet;
+pub use solidcraft_kernel::api::record::develop::Surface;
+pub use solidcraft_kernel::api::record::develop::Tail;
+pub use solidcraft_kernel::api::record::develop::Trim;
+pub use solidcraft_kernel::api::record::develop::Zone;
+pub use solidcraft_kernel::api::record::develop::ZoneEnds;
 pub use solidcraft_kernel::develop::BeadAgainst;
 pub use solidcraft_kernel::develop::BeadRefusal;
 pub use solidcraft_kernel::develop::Bent;
@@ -70,6 +74,7 @@ pub use solidcraft_kernel::develop::bead_flank_angle;
 pub use solidcraft_kernel::develop::bead_footprint;
 pub use solidcraft_kernel::develop::crossings;
 pub use solidcraft_kernel::develop::curve_through;
+pub use solidcraft_kernel::develop::cut_holes;
 pub use solidcraft_kernel::develop::flat_hole_masses;
 pub use solidcraft_kernel::develop::hermite;
 pub use solidcraft_kernel::develop::hole_masses;
