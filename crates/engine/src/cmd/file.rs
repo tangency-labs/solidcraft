@@ -35,7 +35,9 @@ use crate::schema::file::{
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
-use crate::schema::save::{PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave};
+use crate::schema::save::{
+    PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
+};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -3722,6 +3724,44 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// `file.package` (#23178): the design with every link broken
+/// ([`super::component_link::unlinked`]), written to a new file without the rebuild cache. The
+/// session's own design and file stay as they are.
+fn package(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.package";
+    let path = path_arg(p, cmd)?.to_string();
+    let format = str_(p, "format").unwrap_or(default_design_format(&path));
+    let compression = str_(p, "compression").unwrap_or("compact");
+    let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
+    if keep_history && !as_mesh.is_empty() {
+        return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
+    }
+    let quality = mesh_quality(p, cmd)?;
+    // The package is a new file: never the design it is made from, nor a file that design links.
+    let target = std::path::Path::new(&path);
+    if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
+        return Err(bad(cmd, format!("{path} is this design's own file: package it to a new file, so the design stays as it is")));
+    }
+    if let Some(link) = s.doc.links.values().find(|l| super::design_link::same_file(&super::design_link::resolve(s.path.as_deref(), &l.path), target))
+    {
+        return Err(bad(cmd, format!("{path} is a file this design links ({}): package it to a new file", link.path)));
+    }
+    let unlinked = super::component_link::unlinked(s)?;
+    // Without history: the bodies only, each exact B-rep or a mesh (#23179).
+    let (mut package, breps, meshes, left_out) = if keep_history {
+        (unlinked.session, Vec::new(), Vec::new(), Vec::new())
+    } else {
+        use super::package_flatten::{BodyKind, FlattenOptions, flattened};
+        let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
+        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality, joints: None })?;
+        (flat.session, flat.breps, flat.meshes, flat.left_out)
+    };
+    // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
+    // the history. No links are left, so every imported body is in the file.
+    let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
+    let mut warnings = unlinked.warnings;
+    warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {
         path,
         bytes: saved["bytes"].as_u64().and_then(|b| usize::try_from(b).ok()).unwrap_or(0),
