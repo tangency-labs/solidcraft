@@ -272,11 +272,7 @@ enum WarmOutcome {
 }
 
 fn outcome_for(path: String, skip: bool, message: String) -> WarmOutcome {
-    if skip {
-        WarmOutcome::Skipped(WarmCacheSkipped { path, reason: message })
-    } else {
-        WarmOutcome::Error(WarmCacheError { path, error: message })
-    }
+    if skip { WarmOutcome::Skipped(WarmCacheSkipped { path, reason: message }) } else { WarmOutcome::Error(WarmCacheError { path, error: message }) }
 }
 
 fn push_outcome(path: String, skip: bool, message: String, state: &mut WarmState) {
