@@ -1,11 +1,13 @@
 //! Tab and Slot calls (tabs on one flat plate T that fit slots cut in another flat plate S where
-//! T meets S square): solidcore's plan and its cut ([`solidcore_ops::plate_contact`]), each inside
+//! T meets S square): solidcore's plan and its cut ([`solidcraft_features_fabrication::ops::plate_contact`]), each inside
 //! [`guard`], with the bodies made back into this crate's [`Body`]. Computes nothing itself.
 
-pub use solidcore_ops::plate_contact::{
+pub use solidcraft_features_fabrication::ops::plate_contact::{
     Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotSkip, StretchPlan, StretchSkip, TabPlan, TabSkip,
     TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
 };
+
+use solidcraft_features_fabrication::ops::plate_contact::PlateBody as _;
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
@@ -86,7 +88,7 @@ pub fn cut(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Re
 /// In face order; empty for a mesh body or a body with no planar face.
 #[must_use]
 pub fn slot_planes(slot: &Body, tol: f64) -> Vec<Plane> {
-    solidcore_ops::plate_contact::distinct_face_planes((0..slot.face_count()).filter_map(|i| slot.planar_face(i)), tol)
+    solidcraft_features_fabrication::ops::plate_contact::distinct_face_planes((0..slot.face_count()).filter_map(|i| slot.planar_face(i)), tol)
 }
 
 /// The joint plane P of the tab plate `tab` on the slot plate `slot` (design 5.3): of `slot`'s
@@ -102,11 +104,11 @@ pub fn joint_plane(tab: &Body, slot: &Body, near: Option<solidcore_record::Vec3>
     let (t, s) = ops_pair(tab, slot)?;
     let (t, s) = (&t.0, &s.0);
     let planes = slot_planes(slot, tol);
-    let near = near.map(|q| solidcore_ops::plate_contact::Point3::new(q.x, q.y, q.z));
+    let near = near.map(|q| solidcraft_features_fabrication::ops::plate_contact::Point3::new(q.x, q.y, q.z));
     guard(WHAT, || t.plate_pair_near(s, &planes, near, tol).map_err(kernel_error))
 }
 
-/// One feature's joints in pick order (design 5.7, [`solidcore_ops::plate_contact::tab_slot_tool_faces`]):
+/// One feature's joints in pick order (design 5.7, [`solidcraft_features_fabrication::ops::plate_contact::tab_slot_tool_faces`]):
 /// each `(t, s, p)` names the tab and slot plate by index into `plates` and P. The answer: per
 /// joint `None` (made) or why it is skipped (the pair's skip, `meets_other_plate_joint`,
 /// `other_direction`), and per plate the tool faces its boolean takes over the made joints. No
@@ -120,7 +122,7 @@ pub fn joints(plates: &[&Body], joints: &[(usize, usize, Plane)], spec: TabSlotS
     let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
     guard(WHAT, || {
         let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        solidcore_ops::plate_contact::tab_slot_tool_faces(&owned, joints, spec, tol).map_err(kernel_error)
+        solidcraft_features_fabrication::ops::plate_contact::tab_slot_tool_faces(&owned, joints, spec, tol).map_err(kernel_error)
     })
 }
 
@@ -139,7 +141,7 @@ pub fn joints_each(
     let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
     guard(WHAT, || {
         let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        solidcore_ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error)
+        solidcraft_features_fabrication::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error)
     })
 }
 
@@ -155,7 +157,7 @@ mod tests {
     fn fixture_f() -> (Body, Body, Plane) {
         let bottom = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
         let wall = crate::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
-        (wall, bottom, Plane { normal: solidcore_ops::plate_contact::Vec3::Z, offset: 6.0 })
+        (wall, bottom, Plane { normal: solidcraft_features_fabrication::ops::plate_contact::Vec3::Z, offset: 6.0 })
     }
 
     fn spec(layout: Layout, width: f64, end_distance: f64) -> TabSlotSpec {

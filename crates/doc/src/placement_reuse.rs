@@ -322,6 +322,11 @@ fn local_replayed_features(doc: &Document, f: &Feature, before: &ModelState, aft
             {
                 return false;
             }
+            FeatureKind::Pattern { bodies, placements, .. }
+                if !bodies.is_empty() && (!placements.is_empty() || !bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))) =>
+            {
+                return false;
+            }
             FeatureKind::Mirror { features: inner, bodies, .. }
                 if bodies.is_empty() && !inner.iter().all(|id| super::source_feature(doc, *id).is_ok()) =>
             {
@@ -459,11 +464,15 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _ } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
-                && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
+                && rails
+                    .iter()
+                    .chain(centerline)
+                    .flat_map(crate::SweepRail::sketches)
+                    .all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
@@ -501,6 +510,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             points,
             thread: _,
             auto_thread_diameter: _,
+            saved_drill_for: _,
             thread_depth: _,
             hand: _,
             thread_class: _,
@@ -509,8 +519,10 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             to,
             references,
             old_surface_start: _,
+            mirror_outward: _,
             measure_from: _,
             hardware: _,
+            face_as_drawn: _,
             far: _,
         } => {
             no_edge_attachments(f)
@@ -531,7 +543,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             occurrences: _,
             join: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || !placements.is_empty() {
+            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {
@@ -761,6 +773,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         features,
@@ -821,6 +834,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
+        && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
         && features.len() == b.features.len()
