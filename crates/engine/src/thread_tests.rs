@@ -950,6 +950,71 @@ fn fillet_beside_a_modelled_thread_finishes() {
     assert!(volume_after < volume_before && volume_after > volume_before * 0.99, "{volume_before} -> {volume_after}");
 }
 
+/// A design saved by the last release (format 76) with custom threads opens (#25449) and builds
+/// them as it did. That release wrote a custom V as the `custom` form and `C<d>x<P>x<angle>`, which
+/// now reads as the Custom series and `Custom <d>x<P>x<angle>`, also where a text parameter the
+/// Thread names holds it. Its groove was ISO 68-1's basic profile with the fundamental triangle at
+/// the included angle α: H = P / (2 tan(α/2)), the root 5H/8 below the crest, root flat P/4, so a
+/// modelled thread over a whole shaft of its major diameter removes length/P turns of a section 2π∫
+/// r g(r) dr wide, g = P/4 + 2 (r - root) tan(α/2) ([`ext_turn_at`]): C10x1.5x90 on a d10 shaft 15
+/// long, and C12x1.75x60 (`Size`) on a d12 shaft 14 long.
+#[test]
+fn an_older_designs_custom_threads_open_and_build_as_they_did() {
+    use solidcraft_doc::thread_forms::ThreadItem;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Size", "expression": "Custom 12x1.75x60", "unit": "text"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 15, "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 6, "height": 14, "body_name": "B", "operation": "new"}));
+    let wide =
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 7.5], "designation": "Custom 10x1.5x90", "modeled": true}))["feature"].as_u64().unwrap();
+    let named = run(&mut s, "solid.thread", json!({"face": [46, 0, 7], "designation": "Size", "modeled": true}))["feature"].as_u64().unwrap();
+    // What format 76 wrote: the `custom` form and the old designation, here and in the parameter.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/76");
+    old.as_object_mut().unwrap().remove("format_pending");
+    for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "thread") {
+        let f = f.as_object_mut().unwrap();
+        assert_eq!(f.remove("series"), Some(json!("custom")));
+        f.insert("form".into(), json!("custom"));
+        if f["designation"] == json!("Custom 10x1.5x90") {
+            f.insert("designation".into(), json!("C10x1.5x90"));
+        }
+    }
+    let size = old["text_params"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "Size").unwrap();
+    size["text"] = json!("C12x1.75x60");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let errors: Vec<&String> = reopened.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let built = |id: u64| reopened.model.state().threads.iter().find(|t| t.feature == id).map(|t| (t.series, t.major_diameter, t.pitch));
+    assert_eq!(built(wide), Some((ThreadItem::Custom, 10.0, 1.5)));
+    assert_eq!(built(named), Some((ThreadItem::Custom, 12.0, 1.75)));
+    for (body, r, len, d, p, angle) in [("A", 5.0, 15.0, 10.0, 1.5, 90.0), ("B", 6.0, 14.0, 12.0, 1.75, 60.0)] {
+        let want = PI * r * r * len - len / p * ext_turn_at(d, p, r, angle);
+        let (got, now) = (exact_volume(&reopened, body), exact_volume(&s, body));
+        assert!((got - want).abs() < want * 2e-4, "{body}: {got} vs {want}");
+        assert!((got - now).abs() < want * 1e-7, "{body}: reopened {got}, made now {now}");
+    }
+    let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
+    let designations: Vec<&str> =
+        saved["features"].as_array().unwrap().iter().filter(|f| f["type"] == "thread").filter_map(|f| f["designation"].as_str()).collect();
+    assert_eq!(designations, ["Custom 10x1.5x90", "Size"]);
+    assert!(
+        saved["text_params"].as_array().unwrap().iter().any(|p| p["name"] == "Size" && p["text"] == "Custom 12x1.75x60"),
+        "{}",
+        saved["text_params"]
+    );
+}
+
+/// [`ext_turn`] at included angle `angle` (degrees): one turn of the ISO 68-1 basic external groove
+/// with its fundamental triangle at that angle, H = P / (2 tan(α/2)), inside a shaft of radius `rs`.
+fn ext_turn_at(d: f64, p: f64, rs: f64, angle: f64) -> f64 {
+    let t = (angle / 2.0).to_radians().tan();
+    let root = d / 2.0 - 5.0 * p / (2.0 * t) / 8.0;
+    let (a, b) = (p / 4.0 - 2.0 * root * t, 2.0 * t);
+    let f = |r: f64| a * r * r / 2.0 + b * r * r * r / 3.0;
+    2.0 * PI * (f(rs) - f(root))
+}
+
 /// The SMLib volume of a body (exact surfaces), for closed-form checks.
 fn exact_volume(s: &Session, b: &str) -> f64 {
     let st = s.model.state();

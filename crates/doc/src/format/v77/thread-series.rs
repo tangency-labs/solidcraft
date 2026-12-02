@@ -58,9 +58,12 @@
 //! UNC, `trapezoidal`, `acme`, `buttress`: the metric buttress, `buttress_asme`: the inch buttress,
 //! `square`, `bspp`: G, `rp` and `bspt`: R, Rp and Rc, `npt`), so an automatic size is picked from
 //! that series' catalogue sizes. The last release's `custom` form is the Custom series, and its
-//! designation `C10x1.5x90` is written as the service reads it, `Custom 10x1.5x90`; so is a tapped
-//! Hole's, which the last release read as a custom thread too (`renew_custom_designation`). A design
-//! with a custom thread failed to open before this was read (#25449). A Thread with no form takes the series its designation names,
+//! designation `C10x1.5x90` is written as the service reads it, `Custom 10x1.5x90`, as is a text
+//! parameter such a Thread names as its whole designation (`renew_custom_text_params`), and a
+//! tapped Hole's `C...` thread, which the last release read as a custom thread and refused (its
+//! tapped holes had no custom size). The custom V is the same ISO 68-1 construction at its angle
+//! in both releases, so the thread builds as it did. A design with a custom thread failed to open
+//! before this was read (#25449). A Thread with no form takes the series its designation names,
 //! else ISO metric coarse, but never a Unified one (`crate::thread_forms::formless_series`): an
 //! older release refused an inch callout with no form as metric (v69's `unified-thread-form`), and
 //! opening the design does not opt it in, so it stays ISO metric coarse and is refused as before
@@ -103,8 +106,8 @@ use serde_json::{Map, Value};
 use crate::DocError;
 use crate::text_params::Show;
 use crate::thread_forms::{
-    CustomProfile, FitRule, ScrewThread, ThreadItem, UNIFIED_FORM_SERIES, custom_designation, default_series, fit, formless_series, is_default_series, read_thread, series_key,
-    series_of, tapped_thread,
+    CustomProfile, FitRule, ScrewThread, ThreadItem, UNIFIED_FORM_SERIES, custom_designation, default_series, fit, formless_series,
+    is_default_series, read_thread, series_key, series_of, tapped_thread,
 };
 
 /// The series an old thread form's name meant, by the last release's forms (history): the series
@@ -134,6 +137,7 @@ fn series_of_form(form: &str, designation: Option<&str>) -> Option<ThreadItem> {
 }
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
+    renew_custom_text_params(v);
     let texts = texts_of(v);
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());
@@ -238,25 +242,56 @@ fn takes_series_from_designation(f: &Map<String, Value>) -> bool {
 /// angle>` (`C10x1.5x90`: plain decimals in mm and degrees, in any case and spacing, `×` for `x`),
 /// written as the thread service reads a custom thread now (`Custom 10x1.5x90`), in `field` of
 /// `f`. Anything else in `field` (a designation of another series, a text parameter or expression)
-/// is left as it is. The numbers are the service's to accept: one it refuses keeps the words the
-/// last release read, `Custom ` and the numbers as written, so the feature fails on rebuild with
-/// the service's reason, and the design still opens.
+/// is left as it is ([`renewed_custom`]).
 fn renew_custom_designation(f: &mut Map<String, Value>, field: &str) {
-    let Some(old) = f.get(field).and_then(Value::as_str) else { return };
+    if let Some(renewed) = f.get(field).and_then(Value::as_str).and_then(renewed_custom) {
+        f.insert(field.into(), Value::String(renewed));
+    }
+}
+
+/// The last release's custom designation `old` (`C10x1.5x90`) as the thread service reads a custom
+/// thread now (`Custom 10x1.5x90`). None for any other text. The numbers are the service's to
+/// accept: one it refuses keeps the words the last release read, `Custom ` and the numbers as
+/// written, so the feature fails on rebuild with the service's reason, and the design still opens.
+fn renewed_custom(old: &str) -> Option<String> {
     if old.len() > 128 {
-        return;
+        return None;
     }
     let t: String = old.trim().to_ascii_uppercase().replace('×', "X").split_whitespace().collect();
-    let Some(body) = t.strip_prefix('C') else { return };
+    let body = t.strip_prefix('C')?;
     let plain = |part: &str| -> Option<f64> {
         let ok = !part.is_empty() && part.chars().all(|c| c.is_ascii_digit() || c == '.') && part.matches('.').count() <= 1 && part != ".";
         ok.then(|| part.parse::<f64>().ok()).flatten().filter(|v| v.is_finite())
     };
     let parts: Vec<&str> = body.split('X').collect();
-    let [d, p, a] = parts.as_slice() else { return };
-    let (Some(major), Some(pitch), Some(angle)) = (plain(d), plain(p), plain(a)) else { return };
-    let renewed = custom_designation(CustomProfile::V(angle), major, pitch).unwrap_or_else(|_| format!("Custom {d}x{p}x{a}"));
-    f.insert(field.into(), Value::String(renewed));
+    let [d, p, a] = parts.as_slice() else { return None };
+    let (Some(major), Some(pitch), Some(angle)) = (plain(d), plain(p), plain(a)) else { return None };
+    Some(custom_designation(CustomProfile::V(angle), major, pitch).unwrap_or_else(|_| format!("Custom {d}x{p}x{a}")))
+}
+
+/// The text parameters a custom Thread of an older design names as its whole designation (`Size`,
+/// with `Size` at `C10x1.5x90`), written as the thread service reads a custom thread now
+/// ([`renewed_custom`]), so the Thread goes on following its parameter. A parameter holding any
+/// other text, and one that only a longer expression uses, is left as it is.
+fn renew_custom_text_params(v: &mut Value) {
+    let named: Vec<String> = match v.get("features") {
+        Some(Value::Array(features)) => features
+            .iter()
+            .filter(|f| f.get("type").and_then(Value::as_str) == Some("thread"))
+            .filter(|f| f.get("form").and_then(Value::as_str).is_some_and(|form| form.trim().eq_ignore_ascii_case("custom")))
+            .filter_map(|f| f.get("designation").and_then(Value::as_str).map(|d| d.trim().to_string()))
+            .collect(),
+        _ => return,
+    };
+    let Some(Value::Array(params)) = v.get_mut("text_params") else { return };
+    for p in params.iter_mut().filter_map(Value::as_object_mut) {
+        if !p.get("name").and_then(Value::as_str).is_some_and(|name| named.iter().any(|d| d == name)) {
+            continue;
+        }
+        if let Some(renewed) = p.get("text").and_then(Value::as_str).and_then(renewed_custom) {
+            p.insert("text".into(), Value::String(renewed));
+        }
+    }
 }
 
 /// The design's text parameters, by name (`text_params`: `name` and `text`), which a Thread's
@@ -444,7 +479,7 @@ mod tests {
     /// reads as that custom thread. A designation that is no old custom one is left as it is.
     #[test]
     fn an_older_designs_custom_thread_opens_as_the_custom_series() {
-        let mut v = json!({"features": [
+        let mut v = json!({"text_params": [{"name": "Size", "text": "C10x1.5x90"}, {"name": "Tag", "text": "C10x1.5x90"}], "features": [
             {"type": "thread", "form": "custom", "designation": "C10x1.5x90", "modeled": true},
             {"type": "thread", "form": "custom", "designation": " c 20 × 2.5 × 60 "},
             {"type": "thread", "form": "custom", "designation": "Size"},
@@ -463,6 +498,8 @@ mod tests {
         assert_eq!(f[0]["designation"], json!("Custom 10x1.5x90"));
         assert_eq!(f[1]["designation"], json!("Custom 20x2.5x60"));
         assert_eq!(f[2]["designation"], json!("Size"));
+        // The parameter a custom Thread names as its designation is renewed; one it doesn't name stays.
+        assert_eq!(v["text_params"], json!([{"name": "Size", "text": "Custom 10x1.5x90"}, {"name": "Tag", "text": "C10x1.5x90"}]));
         // An angle the service refuses keeps its numbers, to fail on rebuild with its reason.
         assert_eq!(f[3]["designation"], json!("Custom 10x1.5x10"));
         // With no form the last release read `C...` as metric, and so does this one.
