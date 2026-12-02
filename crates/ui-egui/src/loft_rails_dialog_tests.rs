@@ -8,7 +8,7 @@ use crate::scenario::Harness;
 use crate::viewport::Hit;
 use serde_json::json;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{FeatureKind, RailFit, SketchId, SweepRail};
+use solidcraft_engine::doc::{FeatureKind, PathEntry, RailFit, SketchId, SweepRail};
 
 /// Circles `Base` (z = 0) and `Top` (z = 40) and in `R` on XZ a rail `out` from (10, 0, 0) out to
 /// x = 15 halfway and back to (10, 0, 40); the circles' and the rail's sketch ids.
@@ -389,6 +389,51 @@ fn a_loft_to_a_point_keeps_the_point_section_when_reopened_for_editing() {
     assert_eq!(sections(&h), stored);
 }
 
+/// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
+/// reaches the command as the point section's `tip`, is saved on that section, and comes back
+/// when the loft is edited; Pointed, the default, is left out of the design.
+#[test]
+fn the_loft_dialogs_tip_row_makes_a_tangent_tip_and_keeps_it_through_an_edit() {
+    use solidcraft_engine::doc::LoftTip;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (base, apex) = (id(&h, "Base"), id(&h, "Apex"));
+
+    h.step(&json!({"call": "ui.start", "params": {"command": "solid.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Tip").is_none(), "no Tip row before a sketch point is picked");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{apex}:p1") }];
+    h.frames(3);
+    assert!(h.widget("Tip").is_some(), "the Tip row shows with a sketch point among the profiles");
+    let Kind::Loft { tip, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not a loft dialog") };
+    assert_eq!(*tip, 0, "Pointed is the default");
+    *tip = 1;
+    ok(&mut h);
+
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let tips = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { sections, .. } => sections.iter().map(|s| s.tip).collect::<Vec<_>>(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Tangent]);
+
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Loft { tip, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*tip, 1, "the edit brings Tangent back");
+    *tip = 0;
+    ok(&mut h);
+    assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Pointed]);
+}
+
 /// The rail rows of a Loft or Surface Loft dialog, by label, in order.
 fn rail_labels(h: &Harness) -> Vec<&'static str> {
     h.app.dialog.as_ref().unwrap().inputs.iter().skip(1).map(|i| i.label).collect()
@@ -504,6 +549,54 @@ fn loft_rail_row_labels_are_translated() {
     crate::i18n::install();
     let _de = solidcraft_ui_text::scope("de");
     assert_eq!(solidcraft_ui_text::tr_label("Rail 3"), "Leitkurve 3");
+}
+
+/// One rail picked as two pieces from two sketches (#15267): the arc's lower half in `Lo` and its
+/// upper half in `Up`, picked one after the other in the first rail row, reach solid.loft as one
+/// rail in the first piece's sketch, the other piece with its own sketch; the loft is built, and
+/// editing it brings both pieces back into the row and keeps the rail.
+#[test]
+fn a_rail_picked_from_two_sketches_is_one_rail_kept_through_an_edit() {
+    let mut h = Harness::new();
+    let (base, top, _) = setup(&mut h);
+    let x = -27.5 + (42.5_f64 * 42.5 - 100.0).sqrt();
+    for (name, id, start, end, through) in
+        [("Lo", "lo", [10.0, 0.0], [15.0, -20.0], [x, -10.0]), ("Up", "up", [15.0, -20.0], [10.0, -40.0], [x, -30.0])]
+    {
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": name})).unwrap();
+        h.app.run("sketch.arc.three_point", json!({"start": start, "end": end, "through": through, "id": id})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (lo, up) = (id(&h, "Lo"), id(&h, "Up"));
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: Default::default(), ink_frame: None };
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }];
+    d.active = 1;
+    for (sketch, curve) in [(lo, "lo"), (up, "up")] {
+        let pick = d.candidate_on(&h.app.session, &hit(sketch, curve), None).unwrap();
+        d.pick(&h.app.session, pick);
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["rails"], json!([{"sketch": lo, "curves": ["lo", {"sketch": up, "curve": "up"}]}]));
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let rails = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { rails, .. } => rails.clone(),
+        k => panic!("{k:?}"),
+    };
+    let stored = rails(&h);
+    let pieces = vec![PathEntry::OfPathSketch("lo".into()), PathEntry::OfSketch { sketch: SketchId(up), curve: "up".into() }];
+    assert_eq!(stored, vec![SweepRail { sketch: SketchId(lo), curves: pieces }]);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    let picked = vec![Sel::SketchCurve { id: "lo".into(), sketch: Some(lo) }, Sel::SketchCurve { id: "up".into(), sketch: Some(up) }];
+    assert_eq!(d.inputs[1].items, picked);
+    ok(&mut h);
+    assert_eq!(rails(&h), stored);
 }
 
 /// #21216: the Loft dialog's sections take flat faces of bodies, as Extrude's profile does: the

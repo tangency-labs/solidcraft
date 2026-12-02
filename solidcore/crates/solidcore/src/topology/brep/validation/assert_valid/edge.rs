@@ -568,6 +568,21 @@ fn sector_direction(
     Ok(eval)
 }
 
+/// Not upstream: the radial edge-use walk of [`edge`] alone, where [`edge`] runs it (a
+/// manifold or spine edge; `true` for any other edge).
+pub(super) fn radial_order_alone(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    e: EdgeId,
+) -> Result<bool> {
+    if !(tedge::is_manifold(b, e)? || tedge::is_spine(b, e)?) {
+        return Ok(true);
+    }
+    let vertices = tedge::vertices(b, e, None)?;
+    radial_order(k, b, cx, e, &vertices, &mut Binormals::default(), true)
+}
+
 /// Not upstream: whether the face of every use round edge `e` passed its geometric tests on
 /// a body before ([`crate::geom::check_memo`]). With `e`'s own neighbourhood clean too, the
 /// radial order's geometric tests (9 and 10) read nothing that is not in those digests: the

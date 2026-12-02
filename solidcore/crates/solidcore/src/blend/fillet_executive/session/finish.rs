@@ -156,6 +156,9 @@ const fn mate_entity(object: FilletObject) -> Option<EntityRef> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OpenInput {
     boundary: Vec<BoundaryPiece>,
+    /// The target's lamina edges, sorted by id, with their vertices and their piece's
+    /// index in `boundary`.
+    edges: Vec<(EdgeId, InputEdge)>,
     /// The target's faces before filleting, sorted. Ids are never reused, so a face of
     /// the result that is not here was made by the fillet.
     faces: Vec<crate::topology::FaceId>,
@@ -163,6 +166,8 @@ pub(crate) struct OpenInput {
     /// finished body must pass the level-2 check ([`OpenInput::check_kept`]).
     kept: Option<SolidError>,
 }
+
+type InputEdge = (Vec<Option<crate::topology::VertexId>>, usize);
 
 /// A lamina edge's curve, the interval between its vertices and its tolerance.
 type BoundaryPiece = (
@@ -328,8 +333,20 @@ impl OpenInput {
         let (pieces, _) = boundary_of(target)?;
         let mut faces = p1::faces(target, None)?;
         faces.sort_unstable();
+        let mut edges = pieces
+            .iter()
+            .enumerate()
+            .map(|(at, (edge, _))| {
+                Ok((
+                    *edge,
+                    (crate::topology::edge::vertices(target, *edge, None)?, at),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        edges.sort_unstable_by_key(|(edge, _)| *edge);
         Ok(Self {
             boundary: pieces.into_iter().map(|(_, piece)| piece).collect(),
+            edges,
             faces,
             kept: None,
         })
@@ -369,6 +386,10 @@ impl OpenInput {
     ///   boundary is the input's, cut back where a fillet meets it, and a seam the stitch
     ///   left unjoined, at any distance, is refused whenever one side of it is an input
     ///   face: its edge there runs off the boundary;
+    ///
+    ///   A lamina edge the input already had, with the same vertices, curve and interval
+    ///   and no larger tolerance, is the input's boundary and skips both tests (a closed
+    ///   rim cannot be certified along a piece);
     /// - no lamina edge of `result` lies on another one (its curve's middle point is on
     ///   no other lamina edge, and one that cannot be measured counts as on): two such
     ///   edges are a seam within the tolerance that the stitch did not join;
@@ -389,8 +410,24 @@ impl OpenInput {
         if !all_have_curves {
             return Ok(false);
         }
-        for (edge, (curve, interval, _)) in &lamina {
-            for vertex in crate::topology::edge::vertices(result, *edge, None)? {
+        for (edge, (curve, interval, edge_tolerance)) in &lamina {
+            let vertices = crate::topology::edge::vertices(result, *edge, None)?;
+            let unchanged = self
+                .edges
+                .binary_search_by_key(edge, |(input, _)| *input)
+                .ok()
+                .and_then(|at| self.edges.get(at))
+                .and_then(|(_, (before, piece))| Some((before, self.boundary.get(*piece)?)))
+                .is_some_and(
+                    |(before, (before_curve, before_interval, before_tolerance))| {
+                        *before == vertices
+                            && before_interval == interval
+                            && edge_tolerance <= before_tolerance
+                            && matches!(curve.approx_eq(k, before_curve), Ok(true))
+                    },
+                );
+            let ends = if unchanged { Vec::new() } else { vertices };
+            for vertex in ends {
                 let Some(vertex) = vertex else {
                     return Ok(false);
                 };
@@ -402,7 +439,10 @@ impl OpenInput {
             let on_input_face = crate::topology::edge::faces(result, *edge, None)?
                 .iter()
                 .any(|face| self.faces.binary_search(face).is_ok());
-            if on_input_face && !runs_along_one_of(k, &self.boundary, curve, interval, tolerance)? {
+            if on_input_face
+                && !unchanged
+                && !runs_along_one_of(k, &self.boundary, curve, interval, tolerance)?
+            {
                 return Ok(false);
             }
             let middle = curve.evaluate_point(k, interval.mid())?;
@@ -1604,6 +1644,46 @@ mod open_input_tests {
         assert!(!input.keeps_open_result(&mut k, &mut b).unwrap());
         input.faces.clear();
         assert!(input.keeps_open_result(&mut k, &mut b).unwrap());
+    }
+
+    /// An open cylinder: its two rims are closed edges, both ends at one vertex.
+    fn a_round_tube(k: &mut Kernel) -> Brep {
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 15.0, 10.0).unwrap();
+        let cap = p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                crate::topology::face::p4::edges(&b, f, None, false, None)
+                    .unwrap()
+                    .len()
+                    == 1
+            })
+            .unwrap();
+        let other = opposite(&b, cap);
+        open(k, &mut b, cap);
+        open(k, &mut b, other);
+        b
+    }
+
+    /// core#3429: an untouched closed rim cannot be certified along a boundary piece, but
+    /// it is the input's own edge, so the result is kept. The same edge id whose curve is
+    /// no longer the input's is checked, and refused.
+    #[test]
+    fn an_untouched_closed_rim_is_kept_and_a_moved_one_refused() {
+        let mut k = Kernel::default();
+        let mut b = a_round_tube(&mut k);
+        let input = OpenInput::capture(&b).unwrap();
+        assert_eq!(input.boundary.len(), 2);
+        assert!(input.keeps_open_result(&mut k, &mut b).unwrap());
+        let mut moved = input.clone();
+        let shift = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::new(0.0, 0.0, 1.0),
+            crate::math::Vec3::new(1.0, 0.0, 0.0),
+            crate::math::Vec3::new(0.0, 1.0, 0.0),
+        );
+        moved.boundary[0].0.transform(&k, &shift, None).unwrap();
+        assert!(!moved.keeps_open_result(&mut k, &mut b).unwrap());
     }
 
     /// A cubic through the straight boundary piece's two ends and its middle point that

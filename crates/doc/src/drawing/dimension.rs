@@ -39,8 +39,9 @@
 //! the dimension line.
 //!
 //! The rules, beside the record's: a dimension is on one of the drawing's views; a reference names
-//! a body and its feature, and 1 to [`MAX_REFERENCE_NAME_BYTES`] bytes in each name, without control
-//! characters; a corner names 2 to [`MAX_VERTEX_EDGES`] edges, a centre one; a chain has 3 to
+//! a body and its feature, 1 to [`MAX_REFERENCE_NAME_BYTES`] bytes in the body's and a face's name
+//! and 1 to [`MAX_REFERENCE_EDGE_NAME_BYTES`] in an edge's, without control characters; a corner
+//! names 2 to [`MAX_VERTEX_EDGES`] edges, a centre one; a chain has 3 to
 //! [`MAX_CHAIN_POINTS`] points, a baseline set 2 to [`MAX_SET_TARGETS`] targets and an ordinate set 1
 //! to [`MAX_SET_TARGETS`], and each shows its members' numbers, never a text instead; an occurrence
 //! path is at most [`MAX_PLACEMENT_DEPTH`] ids, none 0; a true length is measured aligned; a
@@ -87,7 +88,7 @@ use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
 use crate::appearance::face_index_at;
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
-use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds};
+use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
 use crate::{
     DocError, Document, MAX_PLACEMENT_DEPTH, Mat, Model, ModelBody, ModelState, Result, apply_point, apply_vector, ids, map_plane, mat_inverse,
 };
@@ -549,7 +550,7 @@ pub fn check_set_targets(set: SetKind, targets: usize) -> Result<()> {
 /// An edge reference's rules (a balloon's edge keeps them too).
 pub(super) fn check_edge(edge: &ModelEdge) -> Result<()> {
     check_body(&edge.body, edge.origin_feature, &edge.path)?;
-    check_reference_name(&edge.name)
+    check_edge_name(&edge.name)
 }
 
 /// A point reference's rules.
@@ -565,7 +566,7 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
     } else {
         require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet"))?;
     }
-    point.edges.iter().try_for_each(|name| check_reference_name(name))
+    point.edges.iter().try_for_each(|name| check_edge_name(name))
 }
 
 /// The body a reference is on: its name, the feature that made it, and its occurrence path.
@@ -577,7 +578,21 @@ fn check_body(body: &str, origin_feature: u64, path: &[u64]) -> Result<()> {
     })
 }
 
-/// A body's or an edge's name in a reference.
+/// The longest edge name a reference keeps, in bytes: the longest name the model's names are read
+/// in at all ([`MAX_NAME_LEN`]), so every edge name a model gives is one a reference keeps (#24361).
+/// An edge is named after the faces on its sides, two or more, and a fillet's face after the whole
+/// edge it rounds, so a face's name can pass a face's limit and no multiple of that limit bounds
+/// every edge's name. A longer one couldn't be read to find the edge again.
+pub const MAX_REFERENCE_EDGE_NAME_BYTES: usize = MAX_NAME_LEN;
+
+/// An edge's name in a reference, alone or as one of a corner's edges.
+fn check_edge_name(name: &str) -> Result<()> {
+    require(!name.is_empty() && name.len() <= MAX_REFERENCE_EDGE_NAME_BYTES && !name.chars().any(char::is_control), || {
+        format!("an edge's name in a reference is 1 to {MAX_REFERENCE_EDGE_NAME_BYTES} bytes, without control characters")
+    })
+}
+
+/// A body's or a face's name in a reference.
 fn check_reference_name(name: &str) -> Result<()> {
     require(!name.is_empty() && name.len() <= MAX_REFERENCE_NAME_BYTES && !name.chars().any(char::is_control), || {
         format!("a name in a reference is 1 to {MAX_REFERENCE_NAME_BYTES} bytes, without control characters")
@@ -774,6 +789,45 @@ impl Document {
         let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;
         Ok([apply_point(&frame, start), apply_point(&frame, end)])
+    }
+
+    /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
+    /// on that body even when another body touches the same point (#25108).
+    pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<Vec<usize>> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let (body_name, candidates) = {
+            let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+            let record = b.body.record();
+            let ends = record.edges.get(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?.vertices;
+            let candidates: [Vec<usize>; 2] =
+                ends.map(|v| record.edges.iter().enumerate().filter(|(_, e)| e.vertices.contains(&v)).map(|(i, _)| i).collect());
+            (b.name.clone(), candidates)
+        };
+        let mut last_err = DocError::Invalid(format!("edge {edge} of `{body_name}` has no corner uniquely named by its edges"));
+        for incident in candidates {
+            if incident.len() < 2 {
+                continue;
+            }
+            if incident.len() <= MAX_VERTEX_EDGES {
+                match picker.meeting(body, &incident) {
+                    Ok(()) => return Ok(incident),
+                    Err(e) => last_err = e,
+                }
+            } else {
+                for &other in &incident {
+                    if other == edge {
+                        continue;
+                    }
+                    let pair = [edge, other];
+                    match picker.meeting(body, &pair) {
+                        Ok(()) => return Ok(pair.to_vec()),
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its

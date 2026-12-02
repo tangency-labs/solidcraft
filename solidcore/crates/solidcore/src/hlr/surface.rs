@@ -1745,7 +1745,8 @@ impl Nurbs {
     /// equation of a surface of degree d, multiplied out by the weight, is a polynomial of
     /// degree d p by d q in the span's parameters, so it is zero everywhere when zero at
     /// d p + 1 by d q + 1 points. It is checked at d p + 3 by d q + 3 Chebyshev points of
-    /// every span and the span's corners: nothing between samples can hide a bump.
+    /// every span and the span's corners. A cone also needs a signed height bound,
+    /// since its implicit equation vanishes on both sides of its tip.
     fn analytic(&self, tol: f64) -> Analytic {
         let an = self.candidate(tol);
         if matches!(an, Analytic::Other | Analytic::Plane) {
@@ -1811,11 +1812,18 @@ impl Nurbs {
                 }
             }
         }
-        if 16. * det::powi(w_max / w_min, d as i32) * far <= tol * size {
-            an
-        } else {
-            Analytic::Other
+        let bound = 16. * det::powi(w_max / w_min, d as i32) * far;
+        if !(bound <= tol * size) {
+            return Analytic::Other;
         }
+        if let Analytic::Cone { apex, a, .. } = an {
+            // Reflecting a point of negative height onto the opening side moves it
+            // twice its depth. Charge that distance to the remaining fit tolerance.
+            if !self.s.above_plane(apex, a, 0.5 * (tol * size - bound)) {
+                return Analytic::Other;
+            }
+        }
+        an
     }
 
     /// Cylinder/cone/sphere/torus candidates from iso-curves and grid samples.

@@ -3,7 +3,8 @@
 //! projected boundary; the extrude's faces must still carry an exact, certified planar source.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FaceAttachmentStatus;
 use solidcraft_geom::prelude::*;
 

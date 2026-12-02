@@ -1,7 +1,8 @@
 //! Thin Extrude (#721): walls along sketch curves, their volumes worked out by hand (a wall's
 //! area times its height).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;

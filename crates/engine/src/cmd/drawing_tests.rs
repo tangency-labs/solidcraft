@@ -1,6 +1,7 @@
 use super::*;
 use crate::cmd::{Part, command_specs, find_command};
 use crate::tests::Folder;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::{Units, Updates, template};
 use solidcraft_doc::ids::IdSource;
 use solidcraft_geom::cell::Projection;

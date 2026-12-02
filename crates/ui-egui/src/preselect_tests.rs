@@ -702,6 +702,36 @@ fn transform_face_ring_drags_restore_expressions_and_compose_about_world_axes() 
 }
 
 #[test]
+fn transform_face_ring_snaps_write_whole_degrees() {
+    use crate::dialogs::transform_face::drag;
+    use crate::gizmo::{Change, Drag, Handle};
+
+    let mut app = app_with(json!([{"command":"solid.box","params":{"length":10,"width":10,"height":10}}]));
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("solid.transform_face");
+    let mut d = app.dialog.take().unwrap();
+    // The ring snaps in 5° steps held in radians; 3 and 6 steps do not convert back exactly.
+    let ring = |d: &mut Dialog, axis, steps: f64| {
+        let change = Change::Rotate { axis, angle: steps * 5f64.to_radians() };
+        drag(&app, d, Drag { handle: Handle::Ring(axis), change, started: true, done: true });
+    };
+    let written = |d: &Dialog| apply_commands(&app, d).unwrap().remove(0).1["angle"].clone();
+    for (steps, expected) in [(3.0, "15 deg"), (6.0, "30 deg")] {
+        let Kind::TransformFace { angle, .. } = &mut d.kind else { panic!("expected face form") };
+        *angle = "0 deg".into();
+        ring(&mut d, 0, steps);
+        assert_eq!(written(&d), expected);
+    }
+    // A turn about another world axis composes into a custom axis; its angle is rounded too.
+    ring(&mut d, 1, 6.0);
+    let text = written(&d);
+    let degrees = text.as_str().and_then(|t| t.strip_suffix(" deg")).unwrap_or_else(|| panic!("an angle in degrees: {text}"));
+    assert!(degrees.split_once('.').map_or(0, |(_, f)| f.len()) <= 4, "{text}");
+    let Kind::TransformFace { axis, .. } = &d.kind else { panic!("expected face form") };
+    assert_eq!(*axis, 3, "the turn composes into a custom axis");
+}
+
+#[test]
 fn transform_face_pick_pivot_on_corner_middle_and_face_center() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -2169,7 +2199,7 @@ fn thread_size_suggestion_follows_picks_without_overwriting_manual_sizes() {
     ]));
     let small = thread_face(&app, "Body1");
     let large = thread_face(&app, "Body2");
-    let unsupported = thread_face(&app, "Body3");
+    let past_coarse = thread_face(&app, "Body3");
     let planar = crate::dialogs::face_sel(&app.session, Vec3::new(0.0, 0.0, 10.0)).unwrap();
     let mut d = start(&mut app, vec![], "solid.thread");
     for (pick, expected) in [
@@ -2177,8 +2207,9 @@ fn thread_size_suggestion_follows_picks_without_overwriting_manual_sizes() {
         (large.clone(), "M20"),
         (large.clone(), "M20"),
         (small.clone(), "M8"),
-        // Past the coarse table the size is filled in with its pitch, and the next face replaces it.
-        (unsupported, "M100x4"),
+        // Past the coarse table the face takes ISO 261's 100 mm size at its coarsest pitch, 6 mm,
+        // automatically, and the next face replaces it.
+        (past_coarse, "M100x6"),
         (small.clone(), "M8"),
         (planar, ""),
     ] {
@@ -2425,7 +2456,10 @@ fn thread_choices_apply_a_fine_pitch_and_partial_modelled_thread() {
     h.app.session.selection = vec![thread_face(&h.app, "Body1")];
     h.step(&json!({"start":"solid.thread"})).unwrap();
     let saved = h.app.session.doc.to_json();
-    for handle in ["dialog:Pitch", "dialog:Pitch:1 mm", "dialog:Extent", "dialog:Extent:Length", "dialog:Length"] {
+    // A pitch of 1 mm is the ISO metric fine series' M8x1, which sizes the shaft; unticking
+    // Automatic size keeps that size, as choosing the pitch did.
+    crate::dialogs_thread::tests::choose_listed(&mut h, "thread.series", "thread.series.iso_metric_fine");
+    for handle in ["dialog:Automatic size", "dialog:Extent", "dialog:Extent:Length", "dialog:Length"] {
         h.step(&json!({"click":{"handle":handle}})).unwrap();
     }
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -2453,23 +2487,19 @@ fn thread_choices_reset_to_the_face_and_can_freeze_the_same_size() {
     h.app.run("solid.cylinder", json!({"radius":4,"height":10})).unwrap();
     h.app.session.selection = vec![thread_face(&h.app, "Body1")];
     h.step(&json!({"start":"solid.thread"})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Size"}})).unwrap();
-    // The second-choice sizes (M1 to M4.5) come before 6 mm: scroll to it before clicking.
-    let first = crate::scenario::handle_at("dialog:Size:1 mm").unwrap();
-    h.call("ui.scroll", json!({"x":first.x,"y":first.y,"delta":-120}));
-    h.frames(12);
-    for handle in ["dialog:Size:6 mm", "dialog:Pitch", "dialog:Pitch:0.75 mm"] {
-        h.step(&json!({"click":{"handle":handle}})).unwrap();
-    }
+    // A pitch of 0.75 mm on M6 is the ISO metric fine series' M6x0.75 (ISO 261).
+    crate::dialogs_thread::tests::choose_listed(&mut h, "Size", "M6");
+    crate::dialogs_thread::tests::choose_listed(&mut h, "thread.series", "thread.series.iso_metric_fine");
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["designation"], "M6x0.75");
     h.step(&json!({"click":{"handle":"dialog:Automatic size"}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == "M8"));
+    // The face's size in the series of that pitch: ISO 261's M8x1.
+    assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == "M8x1"));
     assert!(apply_commands(&h.app, d).unwrap()[0].1.get("designation").is_none());
     h.step(&json!({"click":{"handle":"dialog:Automatic size"}})).unwrap();
-    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["designation"], "M8");
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["designation"], "M8x1");
 }
 
 #[test]
@@ -2481,14 +2511,15 @@ fn thread_choices_preserve_custom_saved_pairs_and_offer_large_fine_pitches() {
         let id = h.app.run("solid.thread", json!({"face":point,"designation":designation})).unwrap()["feature"].as_u64().unwrap();
         h.app.edit_feature(id);
         h.frames(2);
-        assert!(h.widget(&format!("{diameter} mm")).is_some());
-        assert!(h.widget(if diameter == 56.0 { "5.5 mm" } else { "0.6 mm" }).is_some());
+        // The Size row names the saved size, its diameter and pitch: a catalogue size, or a custom
+        // one as it was typed.
+        assert!(h.widget(designation).is_some(), "{designation}");
         let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
         assert_eq!(params["params"]["designation"], designation);
         if diameter == 56.0 {
-            for handle in ["dialog:Pitch", "dialog:Pitch:2 mm"] {
-                h.step(&json!({"click":{"handle":handle}})).unwrap();
-            }
+            // A pitch of 2 mm is the ISO metric fine series' M56x2 (ISO 261).
+            crate::dialogs_thread::tests::choose_listed(&mut h, "thread.series", "thread.series.iso_metric_fine");
+            crate::dialogs_thread::tests::choose_listed(&mut h, "Size", "M56x2");
             let (command, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
             assert_eq!(params["params"]["designation"], "M56x2");
             h.app.session.execute(&command, &params).unwrap();
@@ -2506,24 +2537,19 @@ fn thread_choices_preserve_custom_saved_pairs_and_offer_large_fine_pitches() {
 fn thread_choices_can_start_without_a_face_and_recover_from_invalid_text() {
     let mut h = crate::scenario::Harness::new();
     h.step(&json!({"start":"solid.thread"})).unwrap();
-    for handle in ["dialog:Size", "dialog:Size:8 mm", "dialog:thread_size"] {
-        h.step(&json!({"click":{"handle":handle}})).unwrap();
-    }
+    crate::dialogs_thread::tests::choose_listed(&mut h, "Size", "M8");
+    h.step(&json!({"click":{"handle":"dialog:thread_size"}})).unwrap();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
     h.step(&json!({"text":"Munknown"})).unwrap();
     h.frames(2);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Thread { designation, .. } if designation == "Munknown"));
-    h.step(&json!({"click":{"handle":"dialog:Size"}})).unwrap();
-    // Plex's taller rows put 8 mm below the first page of this long popup. Scroll the
-    // visible list before clicking its choice, as a person would, rather than a clipped handle.
-    let first = crate::scenario::handle_at("dialog:Size:1 mm").unwrap();
-    h.call("ui.scroll", json!({"x":first.x,"y":first.y,"delta":-200}));
-    h.frames(12);
-    h.step(&json!({"click":{"handle":"dialog:Size:8 mm"}})).unwrap();
+    // The long popup opens at the text typed: scroll the visible list to the size before clicking
+    // it, as a person would, rather than a clipped handle.
+    crate::dialogs_thread::tests::choose_listed(&mut h, "Size", "M8");
     // The coarse pitch is written as ISO 261 writes it: without the pitch.
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Thread { designation, .. } if designation == "M8"));
     if let Kind::Thread { designation, .. } = &h.app.dialog.as_ref().unwrap().kind {
-        assert_eq!(solidcraft_engine::doc::parse_metric_thread(designation), Some((8.0, 1.25)));
+        assert_eq!(solidcraft_engine::doc::read_thread(designation).ok().map(|t| (t.major_diameter, t.pitch)), Some((8.0, 1.25)));
     }
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "a face is still required");
 }
@@ -4457,6 +4483,43 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     assert!(pl.normal().cross(Vec3::Z).len() < 1e-6 && (pl.origin.z - 10.0).abs() < 1e-6, "{pl:?}");
 }
 
+/// Ctrl+Z after a pick in Plane takes the pick back, and the window is the method the picks
+/// before it called for again; Ctrl+Y picks it again. The design's history is left alone
+/// (#24385).
+#[test]
+fn plane_tool_undo_takes_back_the_last_pick_before_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    let depth = h.app.session.undo.len();
+    h.app.start("construct.plane");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, 15, 20]}})).unwrap();
+    h.frames(2);
+    let first = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(first.0.len(), 1, "the top face: {first:?}");
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.frames(2);
+    let both = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(both.0.len(), 2, "and the front face: {both:?}");
+    let key = |h: &mut crate::scenario::Harness, key: &str| {
+        h.step(&json!({"key": key, "cmd": true})).unwrap();
+        h.frames(4);
+    };
+    key(&mut h, "Z");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), first, "the front face goes, and the method the top face called for is back");
+    assert!(d.auto.is_some(), "the window still stands in for Plane");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+    key(&mut h, "Y");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), both, "Redo picks the front face again");
+}
+
 /// Plane at Angle draws the tilted plane while its dialog is open, when created and when edited,
 /// and redraws it when the angle changes (it used to show only the picked plane and the label).
 #[test]
@@ -6307,6 +6370,46 @@ fn move_features_to_component_takes_the_selected_features() {
     app.start("component.move_features");
     assert_eq!(component_of(&app, boxed), part, "the selected feature moves");
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
+}
+
+/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
+/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
+/// (#24590).
+#[test]
+fn vertex_chamfer_takes_the_selected_vertices() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
+    ]));
+    let count = |app: &crate::SolveApp| app.session.doc.features.len();
+    let features = count(&app);
+
+    app.session.selection.clear();
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
+    assert!(!status.contains("must be a list"), "{status}");
+    assert_eq!(count(&app), features, "nothing is added");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    app.start("solid.vertex_chamfer");
+    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
+
+    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
+    // silently filtering or truncating.
+    app.session.selection = vec![
+        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
+        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
+    ];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("one body"), "{status}");
+    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("1000"), "{status}");
+    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not

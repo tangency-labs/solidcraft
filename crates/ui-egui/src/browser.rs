@@ -1203,7 +1203,7 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
-    if let Some((_, id)) = k.rsplit_once("/s:") {
+    if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
     if let Some(name) = k.strip_prefix("origin:") {
@@ -2169,15 +2169,19 @@ fn component_rows_inner(
         return;
     }
     let d = depth + 1;
-    if id == 0 && !crate::render_workspace::active(app) && !searching {
-        doc_settings(app, rows, d);
-        named_view_rows(app, rows, d, acts);
-        origin_rows(app, rows, d, acts);
-        canvas_rows(app, rows, d, acts);
-        point_clouds::rows(app, rows, d, acts);
-        analysis_rows(app, rows, d, acts);
-    }
     let render = crate::render_workspace::active(app);
+    if id == 0 && !render {
+        if !searching {
+            doc_settings(app, rows, d);
+            named_view_rows(app, rows, d, acts);
+            origin_rows(app, rows, d, acts);
+        }
+        canvas_rows(app, rows, d, acts);
+        if !searching {
+            point_clouds::rows(app, rows, d, acts);
+            analysis_rows(app, rows, d, acts);
+        }
+    }
     for (slot, folder) in root.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
         if render && folder != "bodies" {
             continue;
@@ -2488,6 +2492,20 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
         } else {
             app.prefs_window.shell.open = true;
         }
+    }
+    // "Certify geometry": a click turns it over; the row says whether it is on.
+    let certify = app.session.doc.certify_geometry;
+    let label = if certify { tr!("browser.certify_geometry_on") } else { tr!("browser.certify_geometry_off") };
+    let tip = tr!("browser.certify_geometry_tip");
+    if node_row(
+        rows,
+        Spec { key: "certify_geometry", ..Default::default() },
+        Row { depth: depth + 1, icon: "settings", label, tip: Some(tip), ..Default::default() },
+    )
+    .clicked
+        && let Err(e) = app.run("document.certify_geometry", json!({ "on": !certify }))
+    {
+        app.set_status(e, true);
     }
     let params = format!("Parameters ({})", app.session.doc.params.len());
     if node_row(rows, Spec { key: "params", ..Default::default() }, Row { depth: depth + 1, icon: "params", label: &params, ..Default::default() })
@@ -2866,7 +2884,11 @@ pub const CANVASES: &str = "c0/canvases";
 
 /// The Canvases folder (reference images) with an eye per canvas.
 fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let mut canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let searching = app.tree.search.on();
+    if let Some(hits) = app.tree.search.hits() {
+        canvases.retain(|c| hits.canvas(c.0));
+    }
     if canvases.is_empty() {
         return;
     }
@@ -2878,7 +2900,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(shown), icon: "folder", label: "Canvases", dim: !shown, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(shown), icon: "folder", label: "Canvases", dim: !shown || searching, ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
@@ -2893,6 +2915,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let selected = app.tree.picked_canvases.contains(&id);
         let badges: &[&str] = if locked { &["lock"] } else { &[] };
         let canvas_key = format!("canvas:{id}");
+        let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
         let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
         let lost = canvas.and_then(|c| crate::browser_canvas::lost_frame(&app.session.doc, c));
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
@@ -2908,6 +2931,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
                 rename: true,
                 selected,
                 dim: !visible || !shown,
+                emphasis,
                 badges,
                 status: lost.as_ref().map(|_| Status::Warning),
                 status_tip: lost.as_ref(),
@@ -4204,14 +4228,18 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
                 crate::prefs::dimension_colour(&app.preferences, c.driven)
             };
             let galley = painter.layout_no_wrap(
-                crate::dim_view::frame_label(
-                    &frame,
-                    &c.kind,
-                    expr,
-                    c.driven,
+                crate::dim_view::canvas_label(
+                    crate::dim_view::frame_label(
+                        &frame,
+                        &c.kind,
+                        expr,
+                        c.driven,
+                        &app.session.doc.units,
+                        app.preferences.length_decimals,
+                        app.preferences.angle_decimals,
+                    ),
                     &app.session.doc.units,
-                    app.preferences.length_decimals,
-                    app.preferences.angle_decimals,
+                    app.ui.dimension_hide_design_unit,
                 ),
                 FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
                 col,

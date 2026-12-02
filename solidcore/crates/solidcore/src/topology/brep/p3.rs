@@ -44,6 +44,9 @@
 //!   new [`Brep`] and return it;
 //!   `MergeBrep` copies from another [`Brep`] (a self-merge, `MergeBrep(*this)`, cannot
 //!   be expressed).
+//! - **Merge region (WR-24294).** [`merge_brep_with_context`] takes the region the
+//!   source's infinite region maps onto (`outside`); upstream maps it onto the
+//!   destination's infinite region always, which stays the default.
 //! - **Copy failures.** The copy constructor propagates every `MergeBrep` failure,
 //!   rather than returning a partial body as upstream's ignored status (`SE`) can.
 //!   `MergeBrep` ignores the list inserts' statuses (`SE(PostInsert(..))`) as upstream.
@@ -789,6 +792,7 @@ pub fn copy_brep(
             copy_map,
             reverse_map.as_deref_mut(),
             add_analytics,
+            None,
         )?;
 
         // inform the public about the construction and the copy
@@ -2155,10 +2159,16 @@ pub fn merge_brep(
         copy_map,
         reverse_map,
         add_analytics,
+        None,
     )
 }
 
 /// [`merge_brep`] with source callbacks resolved independently of the destination.
+///
+/// `outside` (not upstream) is the region of `b` that `other`'s infinite region is
+/// mapped onto: the void the merged faces' outer sides face. `None` is `b`'s infinite
+/// region, as upstream. A fillet on the edges of a cavity passes the cavity's region,
+/// where its faces are stitched (`blend::fillet_executive::session::original_merge`).
 #[allow(clippy::too_many_arguments)]
 pub fn merge_brep_with_context(
     k: &mut Kernel,
@@ -2169,6 +2179,7 @@ pub fn merge_brep_with_context(
     copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
+    outside: Option<RegionId>,
 ) -> Result<()> {
     with_caller_identities(k, b, env, Some((other, source.key_of)), |k, b, env| {
         merge_brep_lending(
@@ -2180,6 +2191,7 @@ pub fn merge_brep_with_context(
             copy_map,
             reverse_map,
             add_analytics,
+            outside,
         )
     })
 }
@@ -2204,6 +2216,7 @@ fn merge_brep_lending(
     copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
+    outside: Option<RegionId>,
 ) -> Result<()> {
     let source_key = source.key_of;
     let live = p2::live_entities(other);
@@ -2231,6 +2244,7 @@ fn merge_brep_lending(
             copy_map,
             reverse_map,
             add_analytics,
+            outside,
         );
     }
     let shifted = |e: EntityRef| {
@@ -2285,6 +2299,7 @@ fn merge_brep_lending(
         copy_map,
         reverse_map,
         add_analytics,
+        outside,
     );
     for (key, handles) in lent {
         for h in handles {
@@ -2329,6 +2344,7 @@ fn merge_brep_in(
     mut copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     mut reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
+    outside: Option<RegionId>,
 ) -> Result<()> {
     let source_key = source.key_of;
     let mut map = p1::ObjectMap::new();
@@ -2341,7 +2357,15 @@ fn merge_brep_in(
     };
 
     // We need to copy everything except the infinite region.
-    let my_inf = b.infinite_region();
+    // (not upstream) `outside`, when given, takes the place of this B-rep's infinite
+    // region: the void the merged faces face.
+    let my_inf = match outside {
+        Some(region) => {
+            b.region(region)?;
+            Some(region)
+        }
+        None => b.infinite_region(),
+    };
     let other_inf = other.infinite_region();
 
     // process Regions and shells

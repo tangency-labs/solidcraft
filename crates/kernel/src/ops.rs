@@ -72,7 +72,7 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
     {
         return Ok(false);
     }
-    let grown = |x: &Body| x.exact_bounds().map(|bb| bb.inflated(2.0 * x.record().tolerance));
+    let grown = |x: &Body| x.exact_bounds().map(|bb| bb.inflated(2.0 * x.tolerance()));
     Ok(!grown(a)?.meets(&grown(b)?))
 }
 
@@ -108,12 +108,12 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         }
         let cold = bodies.iter().filter(|b| !b.has_cached_bounds()).count();
         let boxes: Vec<solidcraft_geom::Aabb3> = if cold > 1 {
-            crate::par::map_on_threads(bodies, 16, |b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.record().tolerance)))
+            crate::par::map_on_threads(bodies, 16, |b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance())))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            bodies.iter().map(|b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.record().tolerance))).collect::<Result<Vec<_>>>()?
+            bodies.iter().map(|b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance()))).collect::<Result<Vec<_>>>()?
         };
         if any_two_meet(&boxes) {
             return Ok(None);
@@ -127,7 +127,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
 /// still have a full 3D inner box. Strictly inside the body's exact box.
 pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
     use solidcore_record::brep::Curve;
-    let rec = x.record();
+    let rec = x.kernel_record();
     let mut b = solidcraft_geom::Aabb3::EMPTY;
     for v in &rec.vertices {
         b.add(crate::body::v3(v.point));
@@ -156,7 +156,7 @@ pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
 /// [`union_apart`]). It lies inside the grown exact box, so where two of them meet, the exact boxes
 /// meet too.
 fn grown_inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
-    inner_box(x).map(|b| b.inflated(2.0 * x.record().tolerance))
+    inner_box(x).map(|b| b.inflated(2.0 * x.tolerance()))
 }
 
 /// Whether any two of `boxes` meet, swept along x: only boxes whose x ranges overlap are compared.
@@ -187,7 +187,7 @@ pub fn overlapping_piece_pairs(pieces: &[Body]) -> Vec<[usize; 2]> {
     for (i, p) in pieces.iter().enumerate() {
         match p.exact_bounds() {
             Ok(b) if !b.is_empty() && b.min.is_finite() && b.max.is_finite() => {
-                boxed.push((i, b.inflated(p.record().tolerance)));
+                boxed.push((i, b.inflated(p.tolerance())));
             }
             _ => unboxed.push(i),
         }
@@ -242,7 +242,7 @@ pub(crate) fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
 
 /// The records of `bodies` side by side, as one body, and where its items come from.
 fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
-    let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(Body::record).collect();
+    let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let part = part::compound(&records).map_err(|e| KernelError::Failed(format!("pieces: {e}")))?;
     // Each face's source, numbered as `compound` numbers the inputs: one after another.
     let sources: Vec<Option<crate::FaceSource>> =
@@ -281,8 +281,8 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     }
     let exact = match Rigid::of_matrix(&m) {
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
-        Some(motion) => crate::placement::moved(body.record(), &motion),
-        None => crate::placement::mapped(body.record(), &m),
+        Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
+        None => crate::placement::mapped(body.kernel_record(), &m),
     };
     let (placed, sources, paint) = match exact {
         Some(record) => {
@@ -385,9 +385,73 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     let _span = solidcraft_profile::span("kernel", "half_space");
     // The box's own construction roles describe no face of the design: the cut face has none.
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
+    // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
+    if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        return Ok((on_kept_side.then(|| body.clone()), tool));
+    }
     // Through the router, so a second kernel in the build makes the cut too (solidcore's own
     // boolean otherwise, as before).
     Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
+}
+
+/// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
+/// construction face roles are cleared before the intersection.
+pub fn intersect_prism(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    region: &solidcore_record::Region2,
+    start: f64,
+    end: f64,
+) -> Result<Option<Body>> {
+    let tool = crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false)?
+        .pop()
+        .ok_or_else(|| KernelError::Failed("section prism".into()))?
+        .with_face_sources(None);
+    boolean(body, &tool, BoolOp::Intersect)
+}
+
+/// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
+/// side [`half_space`] keeps with `positive` false): one boolean with their common region, made of boxes, where
+/// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
+/// boolean. Also the region cut with (`None` when no plane cut).
+pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    let _span = solidcraft_profile::span("kernel", "behind_planes");
+    let mut region: Option<Body> = None;
+    for plane in planes {
+        match wholly_on_one_side(body, plane, false)? {
+            Some(true) => continue,
+            Some(false) => return Ok((None, None)),
+            None => {}
+        }
+        let side = half_box(body, plane, false)?;
+        region = Some(match region {
+            None => side,
+            Some(r) => {
+                crate::route::boolean(&r, &side, BoolOp::Intersect)?.ok_or_else(|| KernelError::Failed("the planes keep nothing in common".into()))?
+            }
+        });
+    }
+    let Some(region) = region else { return Ok((Some(body.clone()), None)) };
+    let region = region.with_face_sources(None);
+    Ok((crate::route::boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+}
+
+/// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
+/// `positive`), wholly on the other (`Some(false)`), or across it (`None`). Within a billionth of the body's size of
+/// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
+fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
+    let b = body.exact_bounds()?;
+    let [lo, hi] = crate::measure::box_levels(body, plane)?;
+    let tol = 1e-9 * (1.0 + b.diagonal());
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Ok(None);
+    }
+    let (above, below) = (lo >= -tol, hi <= tol);
+    Ok(match (above, below) {
+        (true, false) => Some(positive),
+        (false, true) => Some(!positive),
+        _ => None,
+    })
 }
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
