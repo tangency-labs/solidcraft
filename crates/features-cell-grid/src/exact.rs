@@ -15,11 +15,11 @@
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
 
-use solidcore::math::det;
+use crate::vec::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Seg2, cross2};
+use crate::profile::{Seg2, cross2};
+use crate::vec::Vec2;
 
 use super::gap;
 use super::region::{Bounds, Convex, EPS, Prim};
@@ -137,11 +137,11 @@ fn chords_within(chords: &[Vec2], limit: f64, dist: impl Fn(Vec2, Vec2) -> f64) 
 
 impl Edge {
     /// The edge of a segment (in the frame it is given in).
-    pub fn of(seg: &Seg2) -> Option<Edge> {
+    pub fn of<K: solidcraft_kernel_api::Affine>(kernel: &K, seg: &Seg2) -> Option<Edge> {
         Some(match *seg {
             Seg2::Line { a, b } => Edge::Line(a, b),
             Seg2::Arc { center, radius, start, sweep } => Edge::Arc { center, radius, start, sweep },
-            other => Edge::Curve { seg: other, chords: super::flatten(&other, CHORD)? },
+            other => Edge::Curve { seg: other, chords: super::flatten(kernel, &other, CHORD)? },
         })
     }
 

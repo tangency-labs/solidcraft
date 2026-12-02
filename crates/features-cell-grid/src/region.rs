@@ -6,14 +6,14 @@
 //! and an arc keeps the end points it was given. (A circle's seam computed as sin 0 on one side
 //! and sin 2π on the other would otherwise lose a row of cells.)
 
-use solidcore::math::det;
+use crate::vec::det;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore::math::Vec2;
+use crate::vec::Vec2;
 
 use super::vec::{Vec2Ext, ring_next, ring_prev};
-use solidcore::prism::profile::cross2;
+use crate::profile::cross2;
 
 /// Boundary tolerance (mm): geometry closer than this to a boundary counts as on it.
 pub(crate) const EPS: f64 = 1e-6;

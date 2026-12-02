@@ -6448,9 +6448,8 @@ dependencies = [
 name = "solidcraft-features-cell-grid"
 version = "0.54.0"
 dependencies = [
- "solidcore",
- "solidcore-convert",
- "solidcore-record",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 

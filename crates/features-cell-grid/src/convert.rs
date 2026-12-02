@@ -2,9 +2,58 @@
 //! the kernel, the plan comes back (`crate`).
 
 use crate as k;
-use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
+use solidcraft_kernel_api::record::cell_grid::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
 
-use solidcore_convert::{loop2, record_loop2, record_vec2, vec2};
+use crate::profile::{Loop2, Seg2};
+use crate::vec::Vec2;
+use solidcraft_kernel_api::{Loop2 as RecordLoop2, Seg2 as RecordSeg2, Vec2 as RecordVec2};
+
+/// The record's point as the planner's.
+pub(crate) fn vec2(v: RecordVec2) -> Vec2 {
+    Vec2::new(v.x, v.y)
+}
+
+/// The planner's point as the record's.
+pub(crate) fn record_vec2(v: Vec2) -> RecordVec2 {
+    RecordVec2::new(v.x, v.y)
+}
+
+/// The record's segment as the planner's, field for field.
+fn seg2(s: &RecordSeg2) -> Seg2 {
+    match *s {
+        RecordSeg2::Line { a, b } => Seg2::Line { a: vec2(a), b: vec2(b) },
+        RecordSeg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: vec2(center), radius, start, sweep },
+        RecordSeg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: vec2(p0), p1: vec2(p1), p2: vec2(p2), p3: vec2(p3) },
+        RecordSeg2::Conic { a, apex, b, w } => Seg2::Conic { a: vec2(a), apex: vec2(apex), b: vec2(b), w },
+        RecordSeg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(vec2) },
+    }
+}
+
+/// The planner's segment as the record's, field for field.
+pub(crate) fn record_seg2(s: &Seg2) -> RecordSeg2 {
+    match *s {
+        Seg2::Line { a, b } => RecordSeg2::Line { a: record_vec2(a), b: record_vec2(b) },
+        Seg2::Arc { center, radius, start, sweep } => RecordSeg2::Arc { center: record_vec2(center), radius, start, sweep },
+        Seg2::Cubic { p0, p1, p2, p3 } => RecordSeg2::Cubic { p0: record_vec2(p0), p1: record_vec2(p1), p2: record_vec2(p2), p3: record_vec2(p3) },
+        Seg2::Conic { a, apex, b, w } => RecordSeg2::Conic { a: record_vec2(a), apex: record_vec2(apex), b: record_vec2(b), w },
+        Seg2::Bezier { n, p } => RecordSeg2::Bezier { n, p: p.map(record_vec2) },
+    }
+}
+
+/// The planner's region as the record's.
+pub(crate) fn record_region2(r: &crate::profile::Region2) -> solidcraft_kernel_api::Region2 {
+    solidcraft_kernel_api::Region2 { outer: record_loop2(&r.outer), holes: r.holes.iter().map(record_loop2).collect() }
+}
+
+/// The record's loop as the planner's.
+fn loop2(l: &RecordLoop2) -> Loop2 {
+    Loop2 { segs: l.segs.iter().map(seg2).collect() }
+}
+
+/// The planner's loop as the record's.
+pub(crate) fn record_loop2(l: &Loop2) -> RecordLoop2 {
+    RecordLoop2 { segs: l.segs.iter().map(record_seg2).collect() }
+}
 
 /// A record cell shape as the kernel's.
 #[must_use]
@@ -168,7 +217,7 @@ pub fn record_plan(p: &k::CellGridPlan) -> CellGridPlan {
 
 /// The record's field loops as the kernel's.
 #[must_use]
-pub fn field(loops: &[solidcore_record::Loop2]) -> Vec<solidcore::prism::profile::Loop2> {
+pub fn field(loops: &[RecordLoop2]) -> Vec<Loop2> {
     loops.iter().map(loop2).collect()
 }
 

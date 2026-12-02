@@ -48,7 +48,7 @@
 //!
 //! Not upstream: SolidCraft's cell grid planner, a kernel primitive because it computes
 //! geometry any client could use (docs/layers.md §1). The field is the kernel's own planar profile
-//! ([`solidcore::prism::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
+//! ([`crate::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
 //! the kernel has no exact clip of a free-form loop against a cell. No recursion.
 //!
 //! Inputs are hostile: sizes and the field are checked, and a field that would reach more than
@@ -62,18 +62,20 @@ mod exact;
 mod free;
 mod gap;
 pub(crate) mod lattice;
+pub mod profile;
 pub(crate) mod region;
 mod sketch;
 pub(crate) mod snap;
-mod vec;
+pub mod vec;
 pub(crate) mod voronoi;
 
 #[cfg(test)]
 mod tests;
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use crate::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use crate::vec::Vec2;
+use crate::vec::det;
+use solidcraft_kernel_api::Affine;
 
 use free::Cell as FreeCell;
 use lattice::Lattice;
@@ -335,11 +337,14 @@ impl GridCell {
     ///
     /// [`CellGridError::Field`] when a loop has no decided orientation, or a hole lies in no outer
     /// loop.
-    pub fn regions(&self) -> Result<Vec<Region2>, CellGridError> {
+    pub fn regions<K: Affine>(&self, kernel: &K) -> Result<Vec<Region2>, CellGridError> {
+        let area_of = |lp: &Loop2| {
+            kernel.loop_signed_area(&convert::record_loop2(lp)).map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))
+        };
         let mut regions: Vec<Region2> = Vec::new();
         let mut holes: Vec<&Loop2> = Vec::new();
         for lp in &self.loops {
-            let area = lp.signed_area().map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
+            let area = area_of(lp)?;
             match area.sign() {
                 Some(true) => regions.push(Region2 { outer: lp.clone(), holes: Vec::new() }),
                 Some(false) => holes.push(lp),
@@ -347,15 +352,19 @@ impl GridCell {
             }
         }
         for hole in holes {
-            let probe = hole.segs.first().map(|s| s.point_at(0.5)).ok_or_else(|| CellGridError::Field("a cell's hole is empty".into()))?;
+            let probe = hole
+                .segs
+                .first()
+                .map(|s| kernel.segment_point(&convert::record_seg2(s), 0.5))
+                .ok_or_else(|| CellGridError::Field("a cell's hole is empty".into()))?;
             // The innermost outer loop that holds it: an island inside a hole has holes of its
             // own, and they lie inside the outer loops around it as well.
             let mut owner: Option<(f64, &mut Region2)> = None;
             for r in &mut regions {
-                if r.outer.holds(probe) != Some(true) {
+                if kernel.loop_holds(&convert::record_loop2(&r.outer), probe) != Some(true) {
                     continue;
                 }
-                let area = r.outer.signed_area().map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?.value;
+                let area = area_of(&r.outer)?.value;
                 if owner.as_ref().is_none_or(|(best, _)| area < *best) {
                     owner = Some((area, r));
                 }
@@ -374,13 +383,13 @@ pub fn cell_center(spec: &CellGridSpec, i: i64, j: i64) -> Result<Vec2, CellGrid
 }
 
 /// The cells of a grid over a field given as closed loops (see the module docs).
-pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
+pub fn plan<K: Affine>(kernel: &K, field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
     if spec.shape == CellShape::Voronoi {
-        return voronoi::plan(field, spec);
+        return voronoi::plan(kernel, field, spec);
     }
     let lat = spec.lattice()?;
     let mut warnings = Vec::new();
-    let (loops, edges, flattened) = lattice_loops(field, spec, &mut warnings)?;
+    let (loops, edges, flattened) = lattice_loops(kernel, field, spec, &mut warnings)?;
     // Without lattice lines there is nothing to snap to.
     let usable = |c: Clip| {
         if c == Clip::Snap && !lat.snappable() { Clip::Whole } else { c }
@@ -536,7 +545,12 @@ fn loop_to_sketch(prims: &[Prim], spec: &CellGridSpec) -> Option<Loop2> {
 
 /// The field's loops in the lattice frame (the sketch frame moved to the anchor and turned by
 /// the angle), welded at their joints.
-fn lattice_loops(field: &[Loop2], spec: &CellGridSpec, warnings: &mut Vec<String>) -> Result<(Vec<Loop>, Vec<exact::Edge>, bool), CellGridError> {
+fn lattice_loops<K: Affine>(
+    kernel: &K,
+    field: &[Loop2],
+    spec: &CellGridSpec,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Loop>, Vec<exact::Edge>, bool), CellGridError> {
     if field.len() > MAX_LOOPS {
         return Err(CellGridError::Field(format!("{} loops, more than the {MAX_LOOPS} allowed", field.len())));
     }
@@ -556,7 +570,8 @@ fn lattice_loops(field: &[Loop2], spec: &CellGridSpec, warnings: &mut Vec<String
         for seg in &lp.segs {
             check_seg(seg, MAX_COORD).map_err(wrong)?;
             edges.push(
-                exact::Edge::of(&exact::moved_seg(seg, turn, shift)).ok_or_else(|| wrong("has a curve too complex to measure to within 0.001 mm"))?,
+                exact::Edge::of(kernel, &exact::moved_seg(seg, turn, shift))
+                    .ok_or_else(|| wrong("has a curve too complex to measure to within 0.001 mm"))?,
             );
             match *seg {
                 Seg2::Line { a, b } => prims.push(Prim::line(a, b)),
@@ -566,7 +581,7 @@ fn lattice_loops(field: &[Loop2], spec: &CellGridSpec, warnings: &mut Vec<String
                 _ => {
                     loop_flattened = true;
                     flattened = true;
-                    let pts = flatten(seg, FLATTEN_TOL).ok_or_else(|| wrong("has a curve too complex to follow"))?;
+                    let pts = flatten(kernel, seg, FLATTEN_TOL).ok_or_else(|| wrong("has a curve too complex to follow"))?;
                     prims.extend(pts.windows(2).filter_map(|w| Some(Prim::line(*w.first()?, *w.get(1)?))));
                 }
             }
@@ -650,7 +665,7 @@ const MAX_FLATTEN_PIECES: usize = 4096;
 /// error of `n` pieces is at most the largest second difference over `8 n^2`, proved from the
 /// bound on its second derivative). A conic's comes from [`flatten_conic`], a bound that holds for
 /// every positive weight.
-fn flatten(seg: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
+fn flatten<K: Affine>(kernel: &K, seg: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
     let tol = tol.max(1e-9);
     let pieces = |bow: f64| {
         let n = (bow / (8.0 * tol)).sqrt().ceil();
@@ -670,7 +685,8 @@ fn flatten(seg: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
         Seg2::Line { a, b } => return Some(vec![a, b]),
         Seg2::Arc { .. } => 8,
     };
-    Some((0..=n).map(|i| seg.point_at(i as f64 / n as f64)).collect())
+    let seg = convert::record_seg2(seg);
+    Some((0..=n).map(|i| convert::vec2(kernel.segment_point(&seg, i as f64 / n as f64))).collect())
 }
 
 /// A conic (the rational quadratic Bézier from `a` to `b` with control `apex`, end weights 1 and

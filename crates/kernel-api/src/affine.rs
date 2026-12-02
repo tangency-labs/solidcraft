@@ -43,6 +43,31 @@ pub struct SquareFaceLevel {
     pub tolerance: f64,
 }
 
+/// A loop's signed area (positive counter-clockwise) and a proved bound on its rounding
+/// ([`Affine::loop_signed_area`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignedArea {
+    /// The area as computed.
+    pub value: f64,
+    /// The bound on its error.
+    pub bound: f64,
+}
+
+impl SignedArea {
+    /// Its sign when the bound decides it: `Some(true)` positive (counter-clockwise),
+    /// `Some(false)` negative, `None` when the area is within its bound of zero.
+    #[must_use]
+    pub fn sign(&self) -> Option<bool> {
+        if self.value > self.bound {
+            Some(true)
+        } else if self.value < -self.bound {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// The placement maths of one kernel ([`crate::OpKind::Affine`]).
 pub trait Affine: Backend {
     /// Signed volume scale of the linear part.
@@ -173,6 +198,15 @@ pub trait Affine: Backend {
     /// Whether `lp` holds `p` by the even-odd rule, decided exactly: `None` when `p` is on the
     /// loop or within rounding of it.
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool>;
+    /// The signed area of `lp` (positive counter-clockwise), exact for lines, arcs and Bézier
+    /// segments, with a proved bound on its rounding. A join left open within its tolerance
+    /// counts as the straight chord across it. A malformed segment, or an area that is not
+    /// finite, is refused in the kernel's words.
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<SignedArea, AffineRefused>;
+    /// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's
+    /// own parameter), as the kernel evaluates the segment: a point that is no number for a
+    /// malformed segment.
+    fn segment_point(&self, seg: &Seg2, t: f64) -> Vec2;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.

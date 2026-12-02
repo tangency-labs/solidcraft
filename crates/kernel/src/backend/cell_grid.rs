@@ -22,14 +22,14 @@ impl CellGrid for Solidcore {
     }
 
     fn plan_cell_grid(&self, field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan> {
-        ops::plan_cell_grid(field, spec).map_err(refused)
+        ops::plan_cell_grid(self, field, spec).map_err(refused)
     }
 
     fn plan_sketch_cell_grid(&self, field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan> {
-        ops::plan_sketch_cell_grid(field, cell, spec).map_err(refused)
+        ops::plan_sketch_cell_grid(self, field, cell, spec).map_err(refused)
     }
 
     fn cell_regions(&self, cell: &GridCell) -> Result<Vec<Region2>> {
-        ops::cell_regions(cell).map_err(refused)
+        ops::cell_regions(self, cell).map_err(refused)
     }
 }

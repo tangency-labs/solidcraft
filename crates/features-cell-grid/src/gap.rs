@@ -8,8 +8,8 @@
 //! worked out in closed form, and the least distance between them and the ends is the answer. No
 //! sampling, no flattening.
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
+use crate::vec::Vec2;
+use crate::vec::det;
 
 use super::free;
 use super::region::Prim;

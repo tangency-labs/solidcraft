@@ -3,18 +3,56 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore::math::det;
+use crate::vec::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use crate::profile::{Loop2, Seg2};
+use crate::vec::Vec2;
 
 use crate::lattice::{CIRCLE_SIDES, Lattice};
+use crate::profile::cross2;
 use crate::region::{Bounds, Convex, EPS, Loop, Prim, Region, clip_halfplane, poly_area};
 use crate::snap::{piece_hits, simple, snap_loop as snap_loop_by};
 use crate::vec::{Vec2Ext, ring_next, ring_prev};
 use crate::*;
-use solidcore::prism::profile::cross2;
+use solidcraft_kernel::Solidcore;
+
+// The planner's kernel calls (a loop's exact area, a segment's point, whether a loop holds a
+// point) run on the solidcore backend here, as they do in the app.
+
+fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
+    crate::plan(&Solidcore, field, spec)
+}
+
+fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
+    crate::plan_sketch(&Solidcore, field, cell, spec)
+}
+
+fn lattice_loops(
+    field: &[Loop2],
+    spec: &CellGridSpec,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Loop>, Vec<crate::exact::Edge>, bool), CellGridError> {
+    crate::lattice_loops(&Solidcore, field, spec, warnings)
+}
+
+fn flatten(seg: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
+    crate::flatten(&Solidcore, seg, tol)
+}
+
+impl Loop2 {
+    /// Its exact signed area, as the planner reads it from the kernel.
+    fn signed_area(&self) -> Result<solidcraft_kernel_api::SignedArea, solidcraft_kernel_api::AffineRefused> {
+        solidcraft_kernel_api::Affine::loop_signed_area(&Solidcore, &crate::convert::record_loop2(self))
+    }
+}
+
+impl Seg2 {
+    /// The point a fraction `t` along it, as the planner reads it from the kernel.
+    fn point_at(&self, t: f64) -> Vec2 {
+        crate::convert::vec2(solidcraft_kernel_api::Affine::segment_point(&Solidcore, &crate::convert::record_seg2(self), t))
+    }
+}
 
 /// A vector turned a quarter turn counter-clockwise (tests only).
 trait Perp {
@@ -1425,15 +1463,15 @@ fn a_cells_regions_put_each_hole_in_the_outer_loop_that_holds_it() {
     let p = run(&[rect(-20.0, -20.0, 40.0, 40.0), rect(-0.5, -0.5, 0.5, 0.5)], &with_clip(CellShape::Hexagon, Clip::Free));
     let holed = p.cells.iter().find(|c| c.center.x.abs() < 1e-9 && c.center.y.abs() < 1e-9).unwrap();
     assert_eq!(holed.loops.len(), 2);
-    let regions = holed.regions().unwrap();
+    let regions = holed.regions(&Solidcore).unwrap();
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].holes.len(), 1);
     let whole = p.cells.iter().find(|c| c.kind == CellKind::Whole).unwrap();
-    let regions = whole.regions().unwrap();
+    let regions = whole.regions(&Solidcore).unwrap();
     assert_eq!((regions.len(), regions[0].holes.len()), (1, 0));
     // Every cell's regions keep its loops.
     for c in &p.cells {
-        let regions = c.regions().unwrap();
+        let regions = c.regions(&Solidcore).unwrap();
         let loops: usize = regions.iter().map(|r| 1 + r.holes.len()).sum();
         assert_eq!(loops, c.loops.len());
     }
@@ -1457,7 +1495,7 @@ fn a_hole_of_an_island_belongs_to_the_island_not_to_the_outer_loop_around_it() {
         ],
         area: 0.0,
     };
-    let regions = cell.regions().unwrap();
+    let regions = cell.regions(&Solidcore).unwrap();
     assert_eq!(regions.len(), 2);
     let sizes: Vec<(f64, usize)> = regions.iter().map(|r| (r.outer.segs[0].start().x.abs(), r.holes.len())).collect();
     assert!(sizes.contains(&(10.0, 1)) && sizes.contains(&(6.0, 1)), "{sizes:?}");
@@ -1493,7 +1531,7 @@ fn a_curve_that_needs_more_than_the_piece_cap_is_refused() {
 
 #[test]
 fn a_bezier_of_degree_two_is_a_curve_like_any_other() {
-    let mut p = [v(0.0, 0.0); solidcore::prism::profile::MAX_BEZIER_CTRL];
+    let mut p = [v(0.0, 0.0); crate::profile::MAX_BEZIER_CTRL];
     p[1] = v(10.0, 8.0);
     p[2] = v(20.0, 0.0);
     let field = Loop2 { segs: vec![Seg2::Bezier { n: 2, p }, Seg2::Line { a: v(20.0, 0.0), b: v(0.0, 0.0) }] };
@@ -1719,7 +1757,7 @@ fn a_curve_dipping_between_samples_drops_the_cell_it_reaches() {
     // 64 samples (and Newton from them) land far from the dip: the basin is missed, 0.017 away.
     let sampled = (0..=64).map(|i| s.point_at(f64::from(i) / 64.0).distance(q)).fold(f64::INFINITY, f64::min);
     assert!(sampled > 0.01, "{sampled}");
-    let edge = Edge::of(&s).unwrap();
+    let edge = Edge::of(&Solidcore, &s).unwrap();
     assert!(edge.within_point(q, truth * 1.01));
     let field = ExactField::new(vec![edge], 1.0);
     // Round cells about the point, of radius 0.0004 (the curve is inside it) and 0.0003 (a hair
@@ -1772,7 +1810,7 @@ fn square_and_hexagon_cells_keep_their_margin_from_a_cubic_within_the_chords_bou
         ngon(v(13.0, 10.5), 2.0, 6, FRAC_PI_6 * 3.0),
         ngon(v(14.3, 10.5), 2.0, 6, FRAC_PI_6),
     ];
-    let field = ExactField::new(vec![Edge::of(&arch).unwrap()], 1.0);
+    let field = ExactField::new(vec![Edge::of(&Solidcore, &arch).unwrap()], 1.0);
     for (k, pts) in cells.into_iter().enumerate() {
         let n = pts.len();
         // The true clearance, from a dense reference of the curve, not the code under test.
@@ -1796,7 +1834,7 @@ fn a_conic_and_a_segment_are_measured_on_the_curve_not_its_samples() {
     use crate::exact::Edge;
     // A quarter of the unit circle as a conic: the segment x + y = 2 is sqrt(2) - 1 from it.
     let w = std::f64::consts::FRAC_1_SQRT_2;
-    let edge = Edge::of(&Seg2::Conic { a: v(1.0, 0.0), apex: v(1.0, 1.0), b: v(0.0, 1.0), w }).unwrap();
+    let edge = Edge::of(&Solidcore, &Seg2::Conic { a: v(1.0, 0.0), apex: v(1.0, 1.0), b: v(0.0, 1.0), w }).unwrap();
     let gap = 2.0_f64.sqrt() - 1.0;
     let (a, b) = (v(2.0, 0.0), v(0.0, 2.0));
     assert!(!edge.within_segment(a, b, gap - 2.1e-3));
@@ -1808,8 +1846,8 @@ fn a_conic_and_a_segment_are_measured_on_the_curve_not_its_samples() {
 fn a_segment_far_from_the_origin_keeps_its_clearance_from_an_arc() {
     use crate::exact::Edge;
     let unit = |a: f64| v(det::cos(a), det::sin(a));
-    let full = Edge::of(&Seg2::Arc { center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: std::f64::consts::TAU }).unwrap();
-    let quarter = Edge::of(&Seg2::Arc { center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: FRAC_PI_2 }).unwrap();
+    let full = Edge::of(&Solidcore, &Seg2::Arc { center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: std::f64::consts::TAU }).unwrap();
+    let quarter = Edge::of(&Solidcore, &Seg2::Arc { center: v(0.0, 0.0), radius: 1.0, start: 0.0, sweep: FRAC_PI_2 }).unwrap();
     // The segment 2 mm off the centre, 5e8 long, turned to several sides: 1 mm clear of the
     // circle, whatever the turn; and the same line moved to 0.5 mm crosses it.
     for degrees in [0.0, 30.0, 45.0, 60.0, 90.0, 135.0, 225.0] {

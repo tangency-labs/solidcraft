@@ -1,11 +1,11 @@
 //! Snapping a field to the lattice: each straight edge moves onto the nearest lattice line of
 //! its direction on the solid side, so fields shrink and keep-outs grow, never the other way.
 
-use solidcore::math::det;
+use crate::vec::det;
 use std::f64::consts::TAU;
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::cross2;
+use crate::profile::cross2;
+use crate::vec::Vec2;
 
 use super::vec::Vec2Ext;
 
