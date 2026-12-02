@@ -62,16 +62,14 @@ Dome, Pipe, Scale, Flange, Capture Position, and Insert Part use `dialogs::tool_
 
 #### Example: Dome
 
-Dome provides its fields in one function. Height carries its length dimension so a host can select the right editor. The IDs remain stable across locales.
+The Dome arm in `tool_definitions::fields` declares three controls. Height carries its length dimension so a host can select the right editor. The IDs remain stable across locales.
 
 ```rust
-pub(super) fn dome_fields<'a>(height: &'a mut String, spherical: &'a mut bool, reverse: &'a mut bool) -> Vec<Field<'a>> {
-    vec![
-        Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
-        Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-        Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
-    ]
-}
+Kind::Dome { height, spherical, reverse } => vec![
+    Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
+    Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
+    Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+],
 ```
 
 Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise the production command builder, including Flange reorder, segment removal, corner swap, and editing a captured joint independently of an occurrence move. Insert Part declares a model preview by resource ID. The desktop host resolves that ID to the shared object view with its grid and hover motion.
