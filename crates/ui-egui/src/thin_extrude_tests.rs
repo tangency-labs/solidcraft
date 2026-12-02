@@ -17,6 +17,46 @@ fn volume(h: &Harness) -> f64 {
 }
 
 #[test]
+fn turning_on_thin_keeps_an_open_curve_picked_before_extrude() {
+    let diagonal = 20.0 / std::f64::consts::SQRT_2;
+    for (command, params, curve, point, expected_volume) in [
+        ("sketch.line", json!({"points":[[-13.5,0],[20,0]]}), "l1", [12.0, 0.0, 0.0], 670.0),
+        (
+            "sketch.arc.three_point",
+            json!({"start":[20,0],"through":[diagonal,diagonal],"end":[0,20]}),
+            "a1",
+            [diagonal, diagonal, 0.0],
+            200.0 * std::f64::consts::PI,
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Open"})).unwrap();
+        h.app.run(command, params).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Open").unwrap().id;
+        h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+        h.step(&json!({"call":"ui.camera","params":{"target":[3,0,0],"distance":100}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"world":point}})).unwrap();
+        let picked = Sel::SketchCurve { id: curve.into(), sketch: Some(sketch) };
+        assert_eq!(h.app.session.selected_items().unwrap(), vec![Sel::ExternalSketchCurve { id: curve.into(), sketch }]);
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+        h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![picked]);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        let feature = h.app.session.doc.features.last().unwrap();
+        let FeatureKind::Extrude { thin: Some(thin), .. } = &feature.kind else { panic!("a thin extrude: {:?}", feature.kind) };
+        assert_eq!(thin.curves, [curve]);
+        assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
+        assert!((volume(&h) - expected_volume).abs() < 1e-6, "{command}: {}", volume(&h));
+    }
+}
+
+#[test]
 fn a_thin_extrude_of_a_picked_profile_follows_its_outline() {
     let mut h = Harness::new();
     let sketch = rectangle(&mut h);

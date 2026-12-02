@@ -1781,9 +1781,30 @@ impl Dialog {
                 *at = None;
             }
         }
-        // With nothing pre-selected, a single profile in the sketch being used is taken (#684:
-        // not one a feature already builds from).
+        // Ordinary Extrude cannot use open curves. Keep the opening selection for Thin when
+        // it identifies one sketch and there is no explicit profile or face pick.
+        if let Kind::Extrude { smart, .. } = &mut d.kind
+            && d.inputs.first().is_some_and(|input| input.items.is_empty())
+        {
+            let curves: Vec<_> = preselection
+                .into_iter()
+                .filter_map(|sel| match sel {
+                    Sel::SketchCurve { .. } => Some(sel),
+                    Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(&id, sketch, s.active_sketch)),
+                    _ => None,
+                })
+                .collect();
+            if !curves.is_empty()
+                && let Some(sketch) = picks_sketch_in(s, &curves, None)
+                && let Some(sketch) = crate::open_meshing::session_world(s).sketch(sketch)
+                && curves.curve_ids().iter().all(|id| sketch.sketch.curve_index(id).is_some())
+            {
+                smart.thin_preselection = curves;
+            }
+        }
+        // With no relevant preselection, take an unused single profile in the sketch (#684).
         if matches!(d.kind, Kind::Extrude { .. } | Kind::Revolve { .. })
+            && !matches!(&d.kind, Kind::Extrude { smart, .. } if !smart.thin_preselection.is_empty())
             && let Some(inp) = d.inputs.first_mut()
             && inp.items.is_empty()
         {
