@@ -1,0 +1,5 @@
+buildq: queued solidcraft job 1796227902.043023-2000df82 (3 waiting for solidcraft)
+buildq: waiting: z87: disabled; aurora: load 44.6 (incl. 16 from jobs just started); flyer: all slots occupied; gd90-1: all slots occupied; xps: only 27 GB free disk; rog: Linux-only job
+buildq: waiting: z87: disabled; aurora: all slots occupied; flyer: all slots occupied; gd90-1: all slots occupied; xps: only 27 GB free disk; rog: Linux-only job
+buildq: waiting: z87: disabled; aurora: all slots occupied; flyer: all slots occupied; gd90-1: all slots occupied; xps: only 26 GB free disk; rog: Linux-only job
+buildq: waiting: z87: disabled; aurora: all slots occupied; flyer: all slots occupied; gd90-1: all slots occupied; xps: only 28 GB free disk; rog: Linux-only job
