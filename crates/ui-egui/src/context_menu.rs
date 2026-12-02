@@ -1574,12 +1574,25 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
+        used_by_item(app, id),
     ];
     items.retain(|item| parts || item.id != "component.move_sketches.to_parts");
     if ink {
         items.splice(0..0, stroke_edit_items(app).into_iter().chain([Item::sep()]));
     }
     items
+}
+
+/// Used by (#20405): the features built from the sketch, one entry each, which selects it and
+/// shows it in the Browser and the History as Find in Timeline does. Off when there are none.
+fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
+    let mut item = act("ui.sketchUsedBy", "Used by", "rollback");
+    for feature in crate::timeline::sketch_users(app, sketch).into_iter().filter_map(|id| app.session.doc.feature(id)) {
+        let name = crate::i18n::tr_name(&feature.name);
+        item.children.push(act("ui.findTimeline", &name, crate::timeline::icon_of(&feature.kind)).with(json!({ "feature": feature.id })));
+    }
+    let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
+    item.off_because(none)
 }
 
 /// Replace Sketch (#11125): each other sketch of the design, whose contents can take the place
@@ -2910,8 +2923,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::browser::redefine_sketch(app, id);
             }
         }
-        // Its entries are in its submenu.
-        "ui.replaceSketch" => {}
+        // Their entries are in their submenus.
+        "ui.replaceSketch" | "ui.sketchUsedBy" => {}
         "ui.replaceSketchFromFile" => {
             if let Some(id) = id_of(&p, "sketch") {
                 replace_sketch_from_file(app, id, at);

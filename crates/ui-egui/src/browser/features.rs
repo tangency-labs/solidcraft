@@ -1906,6 +1906,40 @@ mod tests {
         }
     }
 
+    /// #20405: a sketch's menu lists the features built from it, read from their inputs; picking one
+    /// selects it. A sketch nothing is built from has the entry off, saying so.
+    #[test]
+    fn a_sketch_menu_lists_the_features_that_use_it() {
+        let mut h = Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Lid outline"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let plate = h.app.run("solid.extrude", json!({"sketch": sketch, "distance":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        let spare = h.app.run("sketch.create", json!({"plane":"XZ","name":"Spare"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[40,5],"radius":3})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let lid = h.app.run("solid.extrude", json!({"sketch": sketch, "distance":2,"body_name":"Lid"})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(crate::timeline::sketch_users(&h.app, sketch), vec![plate, lid]);
+
+        let used_by = |app: &SolveApp, id: u64| {
+            crate::context_menu::items(app, &Target::Sketch { id })
+                .into_iter()
+                .find(|item| item.id == "ui.sketchUsedBy")
+                .expect("Used by in the sketch menu")
+        };
+        let item = used_by(&h.app, sketch);
+        assert!(item.enabled);
+        let names: Vec<String> = [plate, lid].iter().map(|id| crate::i18n::tr_name(&h.app.session.doc.feature(*id).unwrap().name)).collect();
+        assert_eq!(item.children.iter().map(|child| child.label.clone()).collect::<Vec<_>>(), names);
+
+        let none = used_by(&h.app, spare);
+        assert!(!none.enabled && none.children.is_empty());
+        assert_eq!(none.tip.as_deref(), Some(h.app.tr_by_id("browser.sketch_used_by_none")));
+
+        crate::context_menu::run_item(&mut h.app, &item.children[1], egui::pos2(0.0, 0.0));
+        assert_eq!(h.app.session.selection, vec![Sel::Feature { id: lid }], "picking a user selects it");
+    }
+
     /// A feature's browser row has the timeline's actions: its sketch button and menu edit the
     /// profile sketch, and the menu suppresses and rolls back; rolled-back rows stay listed.
     #[test]

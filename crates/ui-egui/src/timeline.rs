@@ -348,6 +348,13 @@ pub(crate) fn profile_sketch_tip(app: &SolveApp, sketch: u64) -> Option<String> 
     Some(tr!("browser.edit_profile_sketch_of", sketch = &name))
 }
 
+/// The features built from `sketch` (its profiles, paths or points), in timeline order (#20405).
+/// Read from the features' inputs, with no evaluation, so it is quick on a long history; unlike
+/// Dependents, it doesn't say what else would fail without the sketch.
+pub(crate) fn sketch_users(app: &SolveApp, sketch: u64) -> Vec<u64> {
+    app.session.doc.features.iter().filter(|f| f.id != sketch && f.kind.input_sketches().contains(&sketch)).map(|f| f.id).collect()
+}
+
 /// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set
 /// after this, takes the hover's place.
 pub(crate) fn naming_profile_sketch(app: &SolveApp, item: Item, sketch: Option<u64>) -> Item {
