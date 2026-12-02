@@ -307,6 +307,7 @@ rect_edge_center	false
 rect_rounded	false
 redo	false
 refold	false
+refresh	false
 rename	false
 render_image	false
 render_pick_up	false

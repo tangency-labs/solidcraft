@@ -297,8 +297,19 @@ layout.reset                      application panel layout; no geometry (engine/
 layout.save                       application panel layout; no geometry (engine/UI/MCP tests)
 layout.workspace.select           application panel layout; no geometry (engine/UI/MCP tests)
 library.apply                     material and appearance libraries
+library.create                    material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.add                 material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.copy                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.edit                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.list                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.remove              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
+library.places.add                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.list               material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.refresh            material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.remove             material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.places.set                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 material.delete                   materials and their properties
 material.edit                     materials and their properties
 material.inspect                  materials and their properties
