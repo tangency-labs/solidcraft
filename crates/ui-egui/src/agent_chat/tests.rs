@@ -9315,3 +9315,52 @@ fn assistant_clickable_open_tab_fallback_activates_target_tab() {
     assert_eq!(h.app.docs.active, 1);
     assert_eq!(h.app.session.doc.name, "SpareWheel");
 }
+
+#[test]
+fn assistant_clickable_link_navigates_with_small_pointer_jitter_and_existing_selection() {
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+    resize_chat(&mut h, 420.0);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 30, 0], "body_name": "JitterPart"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Check JitterPart carefully.".into() });
+    h.frames(4);
+
+    // First make an existing text selection elsewhere in the reply.
+    let start = entity_link_pos(&h, "Check JitterPart", "Check");
+    let end = start + egui::vec2(25.0, 0.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frame_with(vec![egui::Event::PointerMoved(end)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection());
+
+    // Now click the link with a 3px micro-jitter between press and release: must clear selection and navigate.
+    let at = entity_link_pos(&h, "Check JitterPart", "JitterPart");
+    let cam_before = h.app.cam;
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    let jittered = at + egui::vec2(3.0, 1.0);
+    h.frame_with(vec![egui::Event::PointerMoved(jittered)]);
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: jittered,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frames(1);
+
+    assert!(!h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "entity link click clears stale text selection");
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "JitterPart".into() }]);
+    assert!(h.app.cam != cam_before || h.app.cam_anim.is_some(), "jittered click still frames camera");
+}

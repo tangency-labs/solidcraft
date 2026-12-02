@@ -101,9 +101,11 @@ fn job(
             let slice = &text[start..end];
             let c_start = *char_offset;
             let c_end = c_start + slice.chars().count();
-            let underline =
-                if hovered_range == Some((c_start, c_end)) { Stroke::new(1.0, t.accent) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.45)) };
-            let link_fmt = TextFormat { color: t.accent, underline, ..normal.clone() };
+            let link_fmt = if hovered_range == Some((c_start, c_end)) {
+                TextFormat { color: t.accent, underline: Stroke::new(1.0, t.accent), ..normal.clone() }
+            } else {
+                TextFormat { color: normal.color, underline: Stroke::new(1.0, t.text_dim.gamma_multiply(0.35)), ..normal.clone() }
+            };
             append_slice(j, char_offset, slice, link_fmt);
             matches.push(MatchedSpan { start: c_start, end: c_end, entity: entity.clone() });
             cursor = end;
@@ -127,8 +129,17 @@ fn job(
                 if let Some(entity) = entities.and_then(|idx| idx.exact(x)) {
                     let c_start = char_offset;
                     let c_end = c_start + x.chars().count();
-                    let underline = if hovered_range == Some((c_start, c_end)) { Stroke::new(1.0, t.accent) } else { Stroke::NONE };
-                    let fmt = TextFormat { font_id: mono, color: t.accent, background: t.accent_soft, underline, ..plain };
+                    let fmt = if hovered_range == Some((c_start, c_end)) {
+                        TextFormat { font_id: mono, color: t.accent, background: t.field, underline: Stroke::new(1.0, t.accent), ..plain }
+                    } else {
+                        TextFormat {
+                            font_id: mono,
+                            color,
+                            background: t.field,
+                            underline: Stroke::new(1.0, t.text_dim.gamma_multiply(0.35)),
+                            ..plain
+                        }
+                    };
                     append_slice(&mut j, &mut char_offset, x, fmt);
                     matches.push(MatchedSpan { start: c_start, end: c_end, entity: entity.clone() });
                 } else {
@@ -261,18 +272,20 @@ fn spans_in(
             response.clone().backing_on_hover_text_at_pointer(format!("{} · {}", m.entity.name, m.entity.kind.label()));
             out.hovered = Some(m.entity.clone());
         }
-        let has_selection = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
-        let small_drag = ui.input(|i| {
-            !i.pointer.is_decidedly_dragging()
-                && i.pointer.press_origin().zip(response.interact_pointer_pos()).is_none_or(|(a, b)| a.distance(b) <= 4.0)
-        });
-        if response.clicked()
-            && !response.double_clicked()
-            && !has_selection
-            && small_drag
-            && let Some(click_pos) = response.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()))
+        let release_pos = response.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos())));
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+        let small_move = press_origin.zip(release_pos).is_none_or(|(a, b)| a.distance(b) <= 6.0);
+        let clicked_here = (response.clicked() || (primary_released && response.hovered())) && !response.double_clicked() && small_move;
+        if clicked_here
+            && let Some(click_pos) = release_pos
             && let Some(m) = hit_at(pos, &galley, &matches, click_pos)
+            && press_origin.is_none_or(|origin| {
+                origin.distance(click_pos) <= 6.0
+                    || hit_at(pos, &galley, &matches, origin).is_some_and(|start| start.start == m.start && start.end == m.end)
+            })
         {
+            ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
             out.clicked = Some(m.entity.clone());
         }
     }
