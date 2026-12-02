@@ -1,4 +1,4 @@
-# ssi
+# patches
 
 Surface/surface intersection of rational B-spline patches, in Rust. The target is every case of the
 [ssi-corpus](https://github.com/jyviko/ssi-corpus): transversal, tangent and singular intersections,
@@ -36,7 +36,7 @@ claims that. Points come from Newton roots, and regions are dropped only by proo
 
 ## In Solidcore
 
-In Solidcore's workspace (`crates/solidcore-ssi-core`) the crate sits beside the port, not in it: it is a method of its
+In Solidcore's workspace the `patches` module of `solidcore-ssi` sits beside the port, not in it: it is a method of its
 own, written without reading upstream SMLib, so it is no port unit and changes no unit's parity.
 `goldens --ssi-corpus` runs it as an engine, `ssi`, graded by the same scorer as the port.
 

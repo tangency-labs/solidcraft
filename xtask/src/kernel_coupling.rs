@@ -495,7 +495,6 @@ mod tests {
         let crates = [
             krate("crates/doc", &["solidcore-record", "solidcore-ops", "serde"]),
             krate("crates/kernel", &["solidcore-ops"]),
-            krate("crates/kernel", &["solidcore"]),
             krate("crates/kernel-api", &["solidcore-record"]),
             krate("apps/solidcraft", &["solidcore-record"]),
             krate("crates/theme", &["serde"]),
