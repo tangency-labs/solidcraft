@@ -439,15 +439,15 @@ fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
     ui.label(egui::RichText::new(text).size(t.font_small).color(count_ink(&t)))
 }
 
-/// The loose end counts' ink: the theme's `warning_note` where it reads on the panel at 4.5:1, as
-/// drawn there (a translucent ink over the panel). A theme's own ink on a tab's opaque panel can
+/// The loose end counts' ink: the theme's `warning_note` where it reads on the panel at 4.5:1 as
+/// drawn ([`solidcraft_theme::ink_reads_on`]: a translucent panel over any view, a translucent ink
+/// over that, by either of the renderer's blends). A theme's own ink on a tab's opaque panel can
 /// fall short, and neither may change there (a tab changes surfaces only, an authored colour
 /// stays), so the count then takes the ink [`Tokens::derived_warning_note`] gives on that panel,
-/// still a warning colour.
+/// still a warning colour, and failing that the panel's text, which the panel always keeps
+/// readable.
 fn count_ink(t: &Tokens) -> egui::Color32 {
-    let panel = t.panel.to_opaque();
-    let drawn = solidcraft_theme::composite(t.warning_note, panel);
-    if solidcraft_theme::contrast_ratio(drawn, panel) >= 4.5 { t.warning_note } else { t.derived_warning_note() }
+    [t.warning_note, t.derived_warning_note()].into_iter().find(|ink| solidcraft_theme::ink_reads_on(*ink, t.panel)).unwrap_or(t.text)
 }
 
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
@@ -1390,10 +1390,19 @@ mod tests {
         // A translucent theme ink is read as drawn over the panel: white at half alpha on #444444
         // is about 3.8:1, though opaque white would be 9.7:1.
         t.warning_note = Color32::from_rgba_unmultiplied(255, 255, 255, 0x80);
-        let drawn = |ink: Color32| solidcraft_theme::composite(ink, t.panel);
-        assert!(contrast_ratio(drawn(t.warning_note), t.panel) < 4.5);
+        let drawn = |ink: Color32, panel: Color32| solidcraft_theme::composite(ink, panel);
+        assert!(contrast_ratio(drawn(t.warning_note, t.panel), t.panel) < 4.5);
         let ink = count_ink(&t);
-        assert!(contrast_ratio(drawn(ink), t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(drawn(ink), t.panel));
+        assert!(contrast_ratio(drawn(ink, t.panel), t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(drawn(ink, t.panel), t.panel));
+        // And by both of the renderer's blends, on a light theme with a white tab panel: #0000008c
+        // reads by gamma codes (about 4.7:1) but not by decoded ones (about 2.1:1).
+        let mut light = Tokens::light();
+        light.panel = Color32::WHITE;
+        light.warning_note = Color32::from_rgba_unmultiplied(0, 0, 0, 0x8c);
+        assert!(contrast_ratio(drawn(light.warning_note, light.panel), light.panel) >= 4.5);
+        let ink = count_ink(&light);
+        assert_ne!(ink, light.warning_note);
+        assert!(solidcraft_theme::ink_reads_on(ink, light.panel), "{ink:?}");
         assert_eq!(count_ink(&Tokens::dark()), Tokens::dark().warning_note);
         assert_eq!(count_ink(&Tokens::light()), Tokens::light().warning_note);
     }

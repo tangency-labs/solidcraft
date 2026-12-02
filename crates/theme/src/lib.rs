@@ -735,6 +735,25 @@ pub fn panel_surface_readable(fill: Color32, tokens: &Tokens) -> bool {
     })
 }
 
+/// Whether `ink` reads at 4.5:1 throughout on `panel` as drawn: a translucent panel over the
+/// darkest and the lightest view behind it, a translucent ink over that, by either of the
+/// renderer's blends ([`panel_composite_bounds`]), as [`panel_surface_readable`] reads the panel's
+/// text. An opaque ink on an opaque panel is read exactly.
+pub fn ink_reads_on(ink: Color32, panel: Color32) -> bool {
+    let (low, _) = panel_composite_bounds(panel, Color32::BLACK);
+    let (_, high) = panel_composite_bounds(panel, Color32::WHITE);
+    let (background_low, background_high) = (panel_luminance(low), panel_luminance(high));
+    let ink_low = panel_luminance(panel_composite_bounds(ink, low).0);
+    let ink_high = panel_luminance(panel_composite_bounds(ink, high).1);
+    if ink_low <= background_high && ink_high >= background_low {
+        false
+    } else if ink_low > background_high {
+        (ink_low + 0.05) / (background_high + 0.05) >= 4.5
+    } else {
+        (background_low + 0.05) / (ink_high + 0.05) >= 4.5
+    }
+}
+
 /// Enclose the actual stored-premultiplied source-over, without unpremultiplying
 /// and rounding the source again. egui-wgpu's renderer uses One/OneMinusSrcAlpha;
 /// its two WGSL entry points blend gamma codes or decoded premultiplied codes.
@@ -1562,7 +1581,7 @@ impl Tokens {
         }
         let scale = percent.clamp(40.0, 100.0) / 100.0;
         let body_inks = [self.text, self.form_ink, self.dialog_label];
-        let all_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim];
+        let all_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim, self.warning_note];
         for fill in [
             &mut self.panel,
             &mut self.panel_header,
@@ -1977,6 +1996,57 @@ mod tests {
             assert!(contrast_ratio(t.warning_note, t.panel) >= contrast_ratio(t.text_dim, t.panel), "{name}: as far as dim text");
             assert_ne!(t.warning_note, t.text, "{name}");
             assert_ne!(t.warning_note, t.warning, "{name}");
+        }
+    }
+
+    /// An ink reads on a panel only where it does by both of the renderer's blends and, on a
+    /// translucent panel, over the darkest and the lightest view behind it: opaque inks on opaque
+    /// panels exactly, `#0000008c` on white not (about 4.7:1 by gamma codes, 2.1:1 by decoded
+    /// ones), and the dark palette's count not on its panel at 40% over a white view.
+    #[test]
+    fn an_ink_reads_on_a_panel_by_both_blends_and_over_any_view() {
+        assert!(ink_reads_on(Color32::BLACK, Color32::WHITE));
+        assert!(!ink_reads_on(Color32::from_rgb(160, 160, 160), Color32::WHITE));
+        let half_black = Color32::from_rgba_unmultiplied(0, 0, 0, 0x8c);
+        assert!(contrast_ratio(composite(half_black, Color32::WHITE), Color32::WHITE) >= 4.5, "gamma codes alone read");
+        assert!(!ink_reads_on(half_black, Color32::WHITE));
+        let t = Tokens::dark();
+        assert!(ink_reads_on(t.warning_note, t.panel));
+        let [r, g, b, _] = t.panel.to_srgba_unmultiplied();
+        assert!(!ink_reads_on(t.warning_note, Color32::from_rgba_unmultiplied(r, g, b, 102)));
+    }
+
+    /// The panel opacity option keeps the loose end counts readable on every panel it makes
+    /// translucent, as it keeps the dim text, by its own measure (the panel over a black and a
+    /// white view, the ink over that): at each allowed opacity, on both bases, wherever `text_dim`
+    /// reads `warning_note` reads too, and a theme's own count ink a little darker than `text_dim`
+    /// (it reads on the opaque panel) reads at every opacity. The count is drawn checked by both of
+    /// the renderer's blends on top of this (`count_ink`).
+    #[test]
+    fn panel_opacity_keeps_the_loose_end_counts_readable() {
+        let reads = |ink: Color32, panel: Color32| {
+            [Color32::BLACK, Color32::WHITE].iter().all(|bg| {
+                let ground = composite(panel, *bg);
+                contrast_ratio(composite(ink, ground), ground) >= 4.5
+            })
+        };
+        let percents = [40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 99.0];
+        for base in [Tokens::light(), Tokens::dark()] {
+            for percent in percents {
+                let mut t = base;
+                t.apply_panel_opacity(percent);
+                if reads(t.text_dim, t.panel) {
+                    assert!(reads(t.warning_note, t.panel), "{percent}%: {:?} on {:?}", t.warning_note, t.panel);
+                }
+            }
+        }
+        let mut own = Tokens::dark();
+        own.warning_note = Color32::from_rgb(146, 150, 160);
+        assert!(reads(own.warning_note, own.panel));
+        for percent in percents {
+            let mut t = own;
+            t.apply_panel_opacity(percent);
+            assert!(reads(t.warning_note, t.panel), "{percent}%: {:?} on {:?}", t.warning_note, t.panel);
         }
     }
 
