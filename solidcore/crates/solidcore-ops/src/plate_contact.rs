@@ -491,15 +491,8 @@ impl Body {
             Err(skip) => return Ok(Err(skip)),
         };
         let (d, plan) = self.tab_slot_plan_for(slot, p, &joint, spec, tol)?;
-        // An overlap joint (T sunk into S) is planned as T trimmed to P [M2]; the tabs are joined
-        // to that trimmed plate, so T keeps no material on S's side of P but its tabs.
-        let base = if joint.contact == Contact::Overlap {
-            trim_to(self, p)?
-        } else {
-            self.copy()?
-        };
         let level = level_of(joint.contact);
-        let mut tabs = vec![base];
+        let mut tabs = Vec::new();
         let mut slots = Vec::new();
         let mut roots = Vec::new();
         for st in &plan {
@@ -542,7 +535,17 @@ impl Body {
                 }
             }
         }
-        let joined = union_all(tabs)?;
+        // An overlap joint (T sunk into S) is planned as T trimmed to P [M2]; the tabs are joined
+        // to that trimmed plate, so T keeps no material on S's side of P but its tabs. A joint
+        // that makes no tab (every slot skipped) leaves T as it was.
+        let base = if joint.contact == Contact::Overlap && !slots.is_empty() {
+            trim_to(self, p)?
+        } else {
+            self.copy()?
+        };
+        let mut all = vec![base];
+        all.extend(tabs);
+        let joined = union_all(all)?;
         let tab_plate = if roots.is_empty() {
             joined
         } else {
@@ -1618,6 +1621,45 @@ mod tests {
             .expect("joint");
         let v = cut.slot_plate.mass_properties(1e-9).unwrap().volume;
         assert!((v - (96000.0 - 2.0 * 10.2 * 6.2 * 6.0)).abs() < 1e-6, "{v}");
+    }
+
+    /// Review of PR 24576: an overlap joint whose relief skips every slot (a 6.3 mm dogbone is
+    /// `bit_too_wide` on the 6.2 slots) makes no tab and leaves T untrimmed (120 x 6 x 64,
+    /// 46080), S whole; one that cuts (a 3 mm dogbone) still joins its tabs to T trimmed to P,
+    /// as the wall already trimmed is cut.
+    #[test]
+    fn an_overlap_with_every_slot_skipped_keeps_its_plate() {
+        use solidcore::dogbone::Style;
+        let (s, p) = bottom();
+        let sunk = make_box([20.0, 30.0, 2.0], [120.0, 6.0, 64.0]).unwrap();
+        let trimmed = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
+        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let with = |d| TabSlotSpec {
+            relief: Some(relief(d, Style::Normal)),
+            ..spec2()
+        };
+        let none = sunk
+            .tab_slot_cut(&s, p, with(6.3), TOL)
+            .unwrap()
+            .expect("joint");
+        assert!(none
+            .plan
+            .iter()
+            .flat_map(|st| st.tabs.as_ref().unwrap())
+            .all(|t| t.skip == Some(SlotSkip::BitTooWide)));
+        assert!((v(&none.tab_plate) - 46080.0).abs() < 1e-6, "{}", v(&none.tab_plate));
+        assert!((v(&none.slot_plate) - 96000.0).abs() < 1e-6);
+        let cut = sunk
+            .tab_slot_cut(&s, p, with(3.0), TOL)
+            .unwrap()
+            .expect("joint");
+        let want = trimmed
+            .tab_slot_cut(&s, p, with(3.0), TOL)
+            .unwrap()
+            .expect("joint");
+        assert!(v(&cut.tab_plate) < 46080.0 - 1.0);
+        assert!((v(&cut.tab_plate) - v(&want.tab_plate)).abs() < 1e-6);
+        assert!((v(&cut.slot_plate) - v(&want.slot_plate)).abs() < 1e-6);
     }
 
     /// The overlap applied [M2]: Wall sunk 4 into Bottom gets the tabs of the wall trimmed to P,
