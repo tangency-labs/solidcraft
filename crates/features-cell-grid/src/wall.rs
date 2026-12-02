@@ -314,14 +314,14 @@ pub fn plan_wall(wall: &CylinderWall, spec: &CellGridSpec, depth: WallDepth) -> 
 /// leaves.
 fn radii(wall: &CylinderWall, depth: WallDepth) -> Result<(f64, f64, f64), CellGridError> {
     let (r, tol) = (wall.radius, wall.tol);
-    if let Some(f) = wall.facing_radius {
-        if (wall.convex && f >= r - tol) || (!wall.convex && f <= r + tol) {
-            return Err(CellGridError::Parameter(format!(
-                "internal: the facing surface at radius {} is on the wrong side of the wall at {}",
-                mm(f),
-                mm(r)
-            )));
-        }
+    if let Some(f) = wall.facing_radius
+        && ((wall.convex && f >= r - tol) || (!wall.convex && f <= r + tol))
+    {
+        return Err(CellGridError::Parameter(format!(
+            "internal: the facing surface at radius {} is on the wrong side of the wall at {}",
+            mm(f),
+            mm(r)
+        )));
     }
     let thickness = wall.facing_radius.map(|f| (f - r).abs());
     let ov = (0.2 * thickness.unwrap_or(r)).clamp(0.1, 2.0);
@@ -422,10 +422,10 @@ fn check_wall(wall: &CylinderWall) -> Result<f64, CellGridError> {
     {
         return Err(bad("its ends must be finite, the upper above the lower"));
     }
-    if let Some(f) = wall.facing_radius {
-        if !(f.is_finite() && f > 0.0 && f <= MAX_COORD) {
-            return Err(bad("the facing radius must be a positive length"));
-        }
+    if let Some(f) = wall.facing_radius
+        && !(f.is_finite() && f > 0.0 && f <= MAX_COORD)
+    {
+        return Err(bad("the facing radius must be a positive length"));
     }
     let unit = |v: [f64; 3]| (dot(v, v).sqrt() - 1.0).abs() <= 1e-6;
     if !(unit(wall.axis) && unit(wall.x_dir) && dot(wall.axis, wall.x_dir).abs() <= 1e-6) {
