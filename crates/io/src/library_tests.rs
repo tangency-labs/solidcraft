@@ -1562,7 +1562,7 @@ fn hold(file: &Path) -> impl FnOnce() + use<> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
     }
     let file = file.to_path_buf();
     move || {
