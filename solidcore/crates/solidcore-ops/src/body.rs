@@ -396,6 +396,7 @@ impl Body {
             primitive: held.primitive.take(),
         };
         held.rays = None;
+        held.edits = held.edits.wrapping_add(1);
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
@@ -538,7 +539,18 @@ impl Body {
     /// # Errors
     /// Those of [`Self::copy`]; [`Error::Record`] when an entity in `order` has no copy.
     pub fn copy_with_order(&self, order: &Order) -> Result<(Body, Order)> {
-        let (copy, order) = read_body("SmApiBrepCopy", self, |k, b| {
+        self.copy_counted_with_order(order)
+            .map(|(copy, order, _)| (copy, order))
+    }
+
+    /// [`Body::copy_with_order`], with how many times this body's B-rep had been open to change
+    /// when the copy was made, read under the same lock ([`Body::copy_counted`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::copy_with_order`].
+    pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
+        let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+            let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
@@ -572,9 +584,10 @@ impl Body {
                     edges,
                     vertices,
                 },
+                held.0.edits,
             )))
         })??;
-        Ok((Body::new(copy), order))
+        Ok((Body::new(copy), order, edits))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the

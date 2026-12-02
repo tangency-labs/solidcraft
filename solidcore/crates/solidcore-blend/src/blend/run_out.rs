@@ -472,7 +472,8 @@ fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64)
 /// along the edge: read in the face's own plane, in the frame of the edge's start, the edge's
 /// direction and `into`, the face's region (its loops read exactly,
 /// [`crate::prism::sheet::planar_face_regions`]) holds both ends of the line and no loop of it
-/// crosses the line ([`crate::develop::segment_in_region`]); on an edge no longer than twice
+/// crosses the line ([`crate::develop::segment_in_region`]), the line taken `tolerance` nearer
+/// the edge so that a face exactly as wide as the band holds it; on an edge no longer than twice
 /// `reach` the line is one point, found on the face ([`point_on_face`]). A face that holds no region of
 /// the frame's plane, a hold that is not decided, or a region the read refuses (an edge not
 /// read exactly in the plane) holds no contact line.
@@ -505,7 +506,11 @@ fn holds_contact_line(
         Err(SolidError::Unsupported { .. }) => return Ok(false),
         Err(e) => return Err(e),
     };
-    let (a, z) = (Vec2::new(along[0], reach), Vec2::new(along[1], reach));
+    // the line taken `tolerance` in from the face's far side, as far as the points of the plan
+    // are found within: a band as wide as its face (its contact line on the face's far edge)
+    // fits, as a point on that edge is on the face; an opening wider than that crosses it
+    let y = (reach - tolerance).max(0.0);
+    let (a, z) = (Vec2::new(along[0], y), Vec2::new(along[1], y));
     Ok(regions
         .iter()
         .any(|r| segment_in_region(r, a, z) == Some(true)))
@@ -583,7 +588,9 @@ mod tests {
 
     /// The contact line 1 mm in from an 18 mm box's top front edge, from x = 1 to x = 17, is
     /// held by the top face whole; with a 0.2 mm pocket across it at x 8.4 to 8.6, between the
-    /// whole millimetres the line was once tried at, it is not.
+    /// whole millimetres the line was once tried at, it is not. A band as wide as the face (its
+    /// contact line on the face's far edge, 10 mm in) still fits, as on the face; one 0.1 mm
+    /// wider does not.
     #[test]
     fn an_opening_across_the_contact_line_between_whole_millimetres_is_found() -> Result<()> {
         let mut k = Kernel::default();
@@ -599,6 +606,11 @@ mod tests {
             1.0,
             1e-9
         )?);
+        let line = |b: &mut Brep, reach: f64| {
+            holds_contact_line(&k, b, &w, face, into, [1.0, 17.0], reach, 1e-9)
+        };
+        assert!(line(&mut b, 10.0)?);
+        assert!(!line(&mut b, 10.1)?);
 
         let pocket = create_box(&mut k, Point3::new(8.4, 0.5, 9.0), 0.2, 1.0, 2.0)?;
         let mut cut = crate::boolean::api_brep::boolean(

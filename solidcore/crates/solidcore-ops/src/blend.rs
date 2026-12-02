@@ -4140,10 +4140,19 @@ fn blend_running_out(
         _ => return Ok(None),
     };
     // one copy, and how often `body` had been opened to change when it was taken: the plan and
-    // the build read only the copy
-    let (snapshot, seen) = body.copy_counted()?;
+    // the build read only the copy, the picks through `order` mapped onto the copy's own edges
+    // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
     let planned = with_body("blend_running_out", &snapshot, |k, b| {
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let edge_order = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {
             match edge_order.get(i) {

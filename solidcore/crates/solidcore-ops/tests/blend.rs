@@ -2771,7 +2771,9 @@ fn slot_and_post() -> (Body, [usize; 4]) {
 /// chamfer, which the blend executives refuse and the run-out builds. Under either contract it
 /// is built, to the case's analytic volume (its `method`: 14448 less 25.8 * 1.9^2 / 2), with
 /// the run-out's faces among those it reports made: under [`Contract::Proved`] its result is
-/// proved as the blend's own passes prove theirs.
+/// proved as the blend's own passes prove theirs. Picked through an order too, as the
+/// application picks (`blend_ordered`): the run-out reads a copy of the body, whose entities are
+/// numbered afresh, so the order's edges are mapped onto the copy's.
 #[test]
 fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contract() {
     use solidcore_ops::Contract;
@@ -2789,23 +2791,44 @@ fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contrac
     let records: serde_json::Value = serde_json::from_str(&text).unwrap();
     let record: Record = serde_json::from_value(records["b2"].clone()).unwrap();
     for contract in [Contract::Closed, Contract::Proved] {
-        let (b, _) = Body::from_record(&record, true).unwrap();
-        let e = nearest_edge(&b, [14.0, 7.906_404_014_109_142_5, 29.0]);
-        let made = blend_with(
-            &b,
-            Blend::Chamfer,
-            &[e],
-            &[1.9],
-            &[],
-            Corners::Filled,
-            BlendOptions {
+        for ordered in [false, true] {
+            let (b, _) = Body::from_record(&record, true).unwrap();
+            let e = nearest_edge(&b, [14.0, 7.906_404_014_109_142_5, 29.0]);
+            let options = BlendOptions {
                 contract,
                 ..BlendOptions::default()
-            },
-        )
-        .unwrap();
-        assert!(!made.made.is_empty(), "{contract:?}");
-        assert!(rel(volume(&b), V) < 1e-9, "{contract:?}: {}", volume(&b));
+            };
+            let made = if ordered {
+                let order = b.own_order();
+                blend_ordered(
+                    &b,
+                    &order,
+                    Blend::Chamfer,
+                    &[e],
+                    &[1.9],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            } else {
+                blend_with(
+                    &b,
+                    Blend::Chamfer,
+                    &[e],
+                    &[1.9],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
+            }
+            .unwrap();
+            assert!(!made.made.is_empty(), "{contract:?} ordered {ordered}");
+            assert!(
+                rel(volume(&b), V) < 1e-9,
+                "{contract:?} ordered {ordered}: {}",
+                volume(&b)
+            );
+        }
     }
 }
 
