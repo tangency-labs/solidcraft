@@ -145,14 +145,16 @@ fn materials_carry_density_and_card_properties() {
             .unwrap();
     }
     let card = serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "designation": "Test alloy",
         "family": "metal",
         "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
         "properties": [
             {"data": {"kind": "elasticity", "model": {"symmetry": "isotropic", "young_modulus_pa": 2.0e11, "poisson_ratio": 0.3}}, "source_id": "s1",
              "conditions": {"temperature_k": 293.15, "moisture_dry_basis_kg_kg": null, "strain_rate_per_s": null, "state": "annealed"}},
-            {"data": {"kind": "thermal_conductivity", "w_m_k": [40.0, 41.0, 42.0], "axes": "material123"}, "source_id": "s1"}
+            {"data": {"kind": "thermal_conductivity", "w_m_k": [40.0, 41.0, 42.0], "axes": "material123"}, "source_id": "s1"},
+            {"data": {"kind": "tensile_strength", "pa": 5.0e7}, "source_id": "s1", "conditions": {"direction": "z"}},
+            {"data": {"kind": "elongation_break", "ratio": 0.1}, "source_id": "s1"}
         ]
     });
     doc.user_materials.push(UserMaterial {
@@ -179,6 +181,9 @@ fn materials_carry_density_and_card_properties() {
     );
     let k = alloy.properties.iter().find(|p| matches!(p.property, Property::ThermalConductivity { .. })).unwrap();
     assert_eq!(k.property, Property::ThermalConductivity { w_m_k: [40.0, 41.0, 42.0], axes: MaterialAxes::Material123 });
+    // A card schema 2 kind, and a value measured in one direction, are kinds this snapshot doesn't
+    // know: never a tensile strength without its direction.
+    assert_eq!(alloy.properties[2..].iter().map(|p| &p.property).collect::<Vec<_>>(), [&Property::Other, &Property::Other]);
     // A body filter keeps only the bodies, and the materials, asked for.
     let one = open(&bytes(&doc)).unwrap().snapshot(&Options::default().with_bodies(vec![BodyName::from("Body1")])).unwrap();
     assert_eq!(one.bodies.len(), 1);
