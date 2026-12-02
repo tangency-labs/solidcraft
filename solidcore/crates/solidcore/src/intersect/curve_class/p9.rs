@@ -55,7 +55,7 @@ use crate::intersect::point_class::{
     ClassGeometry, ClassObject, PointClassType, PointClassification,
 };
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, Point2, Point3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::FaceContainment;
@@ -261,6 +261,11 @@ fn named<O: Copy>(s: &Solution<Side>, source: O, target: O) -> Solution<O> {
 const TOUCH_END_SHARE: f64 = 0.1;
 /// A touch's closest approach is at most this share of the smaller end gap.
 const TOUCH_DIP_SHARE: f64 = 0.25;
+/// A touch's closest approach is at most this share of the tolerance: the curves meet.
+const TOUCH_FLOOR_SHARE: f64 = 0.01;
+/// How far (as a ratio) a touch's end gaps may be from the ones its tangents and
+/// curvatures predict.
+const TOUCH_FIT: f64 = 1.25;
 /// The bound on the golden-section steps of [`golden_touch`].
 const TOUCH_SECTION_STEPS: usize = 80;
 
@@ -303,9 +308,11 @@ fn touch_gap(
 /// edge, the range then shrinks to one of its ends, so the vertex that splits the edge
 /// lands away from the touch, as far off the face as the end's gap. A range whose curves
 /// are apart by a good share of the tolerance at both ends and come closest inside, by
-/// far, is such a touch: it becomes the single point of closest approach (a golden-section
-/// search over exact drops onto the target), so the vertex is on both exact curves. Two
-/// curves that run together along the range (an overlap) keep it.
+/// far, and whose width is the window the curves' tangents and curvatures give a touch
+/// ([`fits_a_touch`]), is such a touch: it becomes the single point of closest approach
+/// (a golden-section search over exact drops onto the target), so the vertex is on both
+/// exact curves. Curves that run together along the range (an overlap), cross at an
+/// angle, or only come near each other keep it.
 ///
 /// # Errors
 ///
@@ -373,12 +380,105 @@ fn collapse_tangent_touch<S>(
             return Ok(());
         }
     }
+    if !fits_a_touch(
+        k,
+        source,
+        target,
+        (t, gap, u),
+        [(t0, g0, u0), (t1, g1, u1)],
+        tolerance,
+    )? {
+        return Ok(());
+    }
     s.solution_type = SolutionType::SingleValue;
     *s.start.param_mut(0)? = t;
     *s.start.param_mut(1)? = u;
     s.start.solution_value = gap;
     s.end = SolutionEnd::new();
     Ok(())
+}
+
+/// The unit tangent and the curvature vector of `curve` at `t`, from the left or the
+/// right of `t` (they differ at a knot); `None` where the derivatives are missing or
+/// the tangent vanishes.
+fn tangent_and_curvature(
+    k: &Kernel,
+    curve: &Curve,
+    t: f64,
+    from_left: bool,
+) -> Result<Option<(Vec3, Vec3)>> {
+    let Some(d) = ignored(curve.evaluate(k, t, 2, from_left, false))? else {
+        return Ok(None);
+    };
+    let (Some(&d1), Some(&d2)) = (d.get(1), d.get(2)) else {
+        return Ok(None);
+    };
+    let speed2 = d1.length_squared();
+    if !speed2.is_finite() || speed2 <= EFF_ZERO * EFF_ZERO || !d2.length_squared().is_finite() {
+        return Ok(None);
+    }
+    let tangent = d1 * (1.0 / speed2.sqrt());
+    let normal_part = d2 - tangent * d2.dot(tangent);
+    Ok(Some((tangent, normal_part * (1.0 / speed2))))
+}
+
+/// Whether the range around the closest approach `(t, gap, u)` is the tolerance window
+/// of one tangential touch. The minimum must be well under the tolerance (at most
+/// [`TOUCH_FLOOR_SHARE`] of it). From there, along the source's tangent by a signed
+/// distance `s`, the curves part as `s a + s^2 b / 2`, `a` the difference of their unit
+/// tangents and `b` of their curvature vectors (the mean of those at the closest point,
+/// on the end's side, and halfway to the end, as they jump at a knot), both across the
+/// source's tangent. At each end
+/// of the range (`(t, gap, u)` of the end) the curvature term must outweigh the tangent
+/// term, so the curves are tangent rather than crossing at an angle, and the gap must
+/// have risen by that model's separation to within a factor [`TOUCH_FIT`]: the range is
+/// as wide as the curvature difference makes the window of a touch.
+fn fits_a_touch(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    (t, gap, u): (f64, f64, f64),
+    ends: [(f64, f64, f64); 2],
+    tolerance: f64,
+) -> Result<bool> {
+    if gap > tolerance * TOUCH_FLOOR_SHARE {
+        return Ok(false);
+    }
+    let at = source.evaluate_point(k, t)?;
+    for (end, end_gap, end_u) in ends {
+        let (Some((ts, ks)), Some((tt, kt))) = (
+            tangent_and_curvature(k, source, t, end < t)?,
+            tangent_and_curvature(k, target, u, end_u < u)?,
+        ) else {
+            return Ok(false);
+        };
+        // The curvatures halfway to the end too: a knot at the closest point makes the
+        // one there stand for only part of the way.
+        let (Some((_, ks_half)), Some((_, kt_half))) = (
+            tangent_and_curvature(k, source, 0.5 * (t + end), end < t)?,
+            tangent_and_curvature(k, target, 0.5 * (u + end_u), end_u < u)?,
+        ) else {
+            return Ok(false);
+        };
+        let tt = if tt.dot(ts) < 0.0 { tt * -1.0 } else { tt };
+        let across = |v: Vec3| v - ts * v.dot(ts);
+        let a = across(tt - ts);
+        let b = across((kt + kt_half) * 0.5 - (ks + ks_half) * 0.5);
+        let s = (source.evaluate_point(k, end)? - at).dot(ts);
+        let (linear, curved) = (s.abs() * a.length(), 0.5 * s * s * b.length());
+        let predicted = (a * s + b * (0.5 * s * s)).length();
+        let rise = end_gap - gap;
+        let fits = curved.is_finite()
+            && linear <= curved
+            && rise > 0.0
+            && predicted > 0.0
+            && rise <= TOUCH_FIT * predicted
+            && predicted <= TOUCH_FIT * rise;
+        if !fits {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Golden-section search of the gap over `[a, b]`, keeping the best point in `best`.
@@ -1556,7 +1656,8 @@ mod tests {
 
     /// A circle of radius 10 resting on a line touches it at one point. The range the solve
     /// reports around the touch, where the two are within tolerance, becomes that point; a
-    /// range along a parallel line as near as the tolerance allows stays a range.
+    /// range along a parallel line as near as the tolerance allows, or around a line
+    /// crossing it at a small angle, stays a range.
     #[test]
     fn a_tangential_touch_is_the_point_of_closest_approach() {
         use crate::curve::ellipse::Ellipse;
@@ -1638,6 +1739,19 @@ mod tests {
         let mut s = range([2., 8.], [2., 8.]);
         let before = s;
         collapse_tangent_touch(&k, &near, &tangent, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s, before);
+        // A line crossing it at a small angle, 3e-5 off at the range's ends: it meets the
+        // line, but crossing, not touching.
+        let slope = 1e-5_f64;
+        let length = 10. * (1. + slope * slope).sqrt();
+        let crossing = line(
+            Vec3::new(-5., -5. * slope, 0.),
+            Vec3::new(10., 10. * slope, 0.) * (1. / length),
+            length,
+        );
+        let mut s = range([2. * length / 10., 8. * length / 10.], [2., 8.]);
+        let before = s;
+        collapse_tangent_touch(&k, &crossing, &tangent, &span, 4e-5, &mut s).unwrap();
         assert_eq!(s, before);
     }
 }
