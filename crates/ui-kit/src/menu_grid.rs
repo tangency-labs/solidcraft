@@ -17,6 +17,8 @@ const PIN_BOX: f32 = 15.0;
 const PIN_INSET: f32 = 2.5;
 const CELL_INSET: f32 = 2.0;
 const TIP_GAP: f32 = 2.0;
+/// The room a separator leaves between stacked groups, its rule in the middle.
+const SEPARATOR_GAP: f32 = 9.0;
 /// Columns a grid fills before a second row; a group with fewer commands is as wide as it needs.
 pub const GRID_COLUMNS: usize = 5;
 /// Rows at most: a bigger menu grows to the right instead (unless the window is too narrow).
@@ -38,80 +40,88 @@ pub struct GridPin<'a> {
     pub handle: &'a str,
 }
 
-/// One icon to draw: the item, the heading of the group it starts, and whether it stands apart
-/// from the groups before it (after a separator).
+/// One icon to draw: the item, the heading of the group it starts, and whether a separator
+/// stands right before it (it then starts a group of its own, set apart from the one before).
 struct Entry<'a> {
     item: &'a Item,
     heading: Option<String>,
-    loose: bool,
+    after_separator: bool,
 }
 
 /// The menu's commands in order. A heading names the group of the commands after it; a submenu
 /// (a family of variants) becomes a group under its own name with every variant shown; a
 /// separator sets the commands after it apart.
 fn entries(items: &[Item]) -> Vec<Entry<'_>> {
-    fn push<'a>(out: &mut Vec<Entry<'a>>, item: &'a Item, heading: &mut Option<String>, loose: bool) {
-        out.push(Entry { item, heading: heading.take(), loose });
+    fn push<'a>(out: &mut Vec<Entry<'a>>, item: &'a Item, heading: &mut Option<String>, after_separator: &mut bool) {
+        let after_separator = std::mem::take(after_separator) && heading.is_none();
+        out.push(Entry { item, heading: heading.take(), after_separator });
     }
     let mut out = Vec::new();
     let mut heading = None;
-    let mut loose = false;
+    let mut after_separator = false;
     for item in items {
         if item.is_sep() {
             heading = None;
-            loose = true;
+            after_separator = true;
         } else if item.is_heading() {
             heading = Some(item.label.clone());
-            loose = false;
+            after_separator = false;
         } else if !item.children.is_empty() {
             let mut family = Some(item.label.clone());
+            after_separator = false;
             for child in item.children.iter().filter(|child| !child.is_sep() && !child.is_heading() && child.children.is_empty()) {
-                push(&mut out, child, &mut family, false);
+                push(&mut out, child, &mut family, &mut after_separator);
             }
             heading = None;
         } else {
-            push(&mut out, item, &mut heading, loose);
+            push(&mut out, item, &mut heading, &mut after_separator);
         }
     }
     out
 }
 
 /// Where a grid puts things, relative to its top left: each entry's icon with its (row, column)
-/// for the arrow keys, each group heading (where, how wide, its text), the separators between
-/// groups side by side (their x), and the whole size.
+/// for the arrow keys, each group heading (where, how wide, its text), the lines between groups
+/// side by side (their x), the rules between stacked groups a separator sets apart (their y), and
+/// the whole size.
 #[derive(Debug)]
 pub(crate) struct GridLayout<'a> {
     pub cells: Vec<(Rect, (usize, usize))>,
     pub headings: Vec<(Pos2, f32, &'a str)>,
     pub separators: Vec<f32>,
+    pub rules: Vec<f32>,
     pub size: egui::Vec2,
 }
 
 /// Lay out a grid, at most [`GRID_ROWS`] high, growing to the right. `grouped` is each entry's
-/// heading (on the entry that starts its group) and whether it stands apart. A menu of two or
-/// more headed groups puts the groups side by side, each heading over a column of its icons,
-/// [`GROUP_COLUMNS`] across (more for a group too big for three rows), when that fits in `room`.
-/// Any other menu, or one too wide for the window, fills rows: [`GRID_COLUMNS`] across, more when
-/// that would take over three rows, fewer when the window is narrower; a heading starts a new row.
-pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], room: f32) -> GridLayout<'a> {
+/// heading (on the entry that starts its group) and whether a separator stands right before it;
+/// either starts a group. `heading_width` measures a heading as drawn, with its inset. A menu of
+/// two or more headed groups puts the groups side by side, each heading over a column of its
+/// icons, [`GROUP_COLUMNS`] across (more for a group too big for three rows or under a wider
+/// heading), when that fits in `room`. Any other menu, or one too wide for the window, fills rows:
+/// [`GRID_COLUMNS`] across, more when that would take over three rows or a heading is wider, fewer
+/// when the window is narrower; a heading starts a new row, and a separator a new row under a rule.
+pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], heading_width: impl Fn(&str) -> f32, room: f32) -> GridLayout<'a> {
     let mut groups: Vec<(Option<&'a str>, Vec<usize>)> = Vec::new();
-    for (i, (heading, loose)) in grouped.iter().enumerate() {
-        let after_a_group = groups.last().is_some_and(|(h, _)| h.is_some());
-        if heading.is_some() || groups.is_empty() || (after_a_group && *loose) {
+    for (i, (heading, after_separator)) in grouped.iter().enumerate() {
+        if heading.is_some() || groups.is_empty() || *after_separator {
             groups.push((*heading, Vec::new()));
         }
         if let Some((_, items)) = groups.last_mut() {
             items.push(i);
         }
     }
-    // A heading needs two icons' width; loose entries only as many columns as they fill.
-    let group_columns = |heading: Option<&str>, n: usize| n.div_ceil(GRID_ROWS).max(if heading.is_some() { GROUP_COLUMNS } else { 1 });
+    // The columns a heading needs to be read whole: at least two icons' width.
+    let heading_columns = |heading: &str| ((heading_width(heading) / GRID_CELL).ceil() as usize).max(GROUP_COLUMNS);
+    // Commands under no heading take only as many columns as they fill.
+    let group_columns = |heading: Option<&str>, n: usize| n.div_ceil(GRID_ROWS).max(heading.map_or(1, heading_columns));
     let headed = groups.iter().filter(|(h, _)| h.is_some()).count();
     let side_columns: usize = groups.iter().map(|(h, items)| group_columns(*h, items.len())).sum();
     let side_by_side = headed >= 2 && side_columns as f32 * GRID_CELL <= room;
     let mut cells = vec![(Rect::NOTHING, (0, 0)); grouped.len()];
     let mut headings = Vec::new();
     let mut separators = Vec::new();
+    let mut rules = Vec::new();
     let cell = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(GRID_CELL, GRID_CELL));
     let size = if side_by_side {
         let (mut first_column, mut rows) = (0, 0);
@@ -137,9 +147,15 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], room: f32) ->
     } else {
         let n = grouped.len();
         let fit = ((room / GRID_CELL).floor() as usize).max(1);
-        let columns = n.div_ceil(GRID_ROWS).max(n.min(GRID_COLUMNS)).min(fit).max(1);
+        let widest_heading = groups.iter().filter_map(|(h, _)| h.map(heading_columns)).max().unwrap_or(1);
+        let columns = n.div_ceil(GRID_ROWS).max(n.min(GRID_COLUMNS)).max(widest_heading).min(fit).max(1);
         let (mut y, mut first_row) = (0.0, 0);
-        for (heading, items) in &groups {
+        for (g, (heading, items)) in groups.iter().enumerate() {
+            // A separator sets the commands after it apart: a new row under a rule.
+            if heading.is_none() && g > 0 {
+                rules.push(y + SEPARATOR_GAP / 2.0);
+                y += SEPARATOR_GAP;
+            }
             if let Some(h) = heading {
                 headings.push((pos2(0.0, y), columns as f32 * GRID_CELL, *h));
                 y += GRID_HEADING;
@@ -156,7 +172,7 @@ pub(crate) fn grid_layout<'a>(grouped: &[(Option<&'a str>, bool)], room: f32) ->
         }
         vec2(columns as f32 * GRID_CELL, y)
     };
-    GridLayout { cells, headings, separators, size }
+    GridLayout { cells, headings, separators, rules, size }
 }
 
 /// An arrow key in a grid.
@@ -270,8 +286,10 @@ impl Menu {
         // Groups stand side by side when the window is wide enough: the grid then moves left of
         // its opener as far as it needs ([`place`]).
         let room = (screen.width() - margin.x - 24.0).max(GRID_CELL);
-        let grouped: Vec<(Option<&str>, bool)> = entries.iter().map(|e| (e.heading.as_deref(), e.loose)).collect();
-        let layout = grid_layout(&grouped, room);
+        let grouped: Vec<(Option<&str>, bool)> = entries.iter().map(|e| (e.heading.as_deref(), e.after_separator)).collect();
+        let heading_inset = 2.0 * Tokens::get().space_8;
+        let heading_width = |heading: &str| ctx.fonts_mut(|fonts| fonts.layout_job(Menu::heading_job(heading))).size().x + heading_inset;
+        let layout = grid_layout(&grouped, heading_width, room);
         let width = layout.size.x.max(200.0);
         // Like the rows, the grid scrolls when it would run past the window's bottom (#874).
         let height = layout.size.y.min((screen.height() - margin.y - 16.0).max(GRID_CELL * 2.0));
@@ -302,12 +320,24 @@ impl Menu {
                     let mut cells = |ui: &mut egui::Ui| {
                         let (all, _) = ui.allocate_exact_size(vec2(width, layout.size.y), Sense::hover());
                         let origin = all.left_top() + vec2(inset, 0.0);
-                        // Headings as the rows write them, centred over their group's icons.
+                        // Headings as the rows write them, centred over their group's icons. One wider
+                        // than even the window allows starts at its group's left instead, so that it
+                        // reads from its first letter.
                         for (at, w, heading) in &layout.headings {
                             let clip = ui.clip_rect().intersect(Rect::from_min_size(origin + at.to_vec2(), vec2(*w, GRID_HEADING)));
                             let galley = ui.painter().layout_job(Menu::heading_job(heading));
-                            let centre = origin + at.to_vec2() + vec2(w / 2.0, GRID_HEADING / 2.0);
-                            ui.painter().with_clip_rect(clip).galley(centre - galley.size() / 2.0, galley, t.form_dim);
+                            let y = origin.y + at.y + (GRID_HEADING - galley.size().y) / 2.0;
+                            let x = if galley.size().x + 2.0 * t.space_8 > *w {
+                                origin.x + at.x + t.space_8
+                            } else {
+                                origin.x + at.x + (w - galley.size().x) / 2.0
+                            };
+                            ui.painter().with_clip_rect(clip).galley(pos2(x, y), galley, t.form_dim);
+                        }
+                        // A rule where a separator sets stacked commands apart, as in the rows.
+                        for y in &layout.rules {
+                            let y = origin.y + y;
+                            ui.painter().line_segment([pos2(origin.x, y), pos2(origin.x + layout.size.x, y)], Self::separator_stroke(&t));
                         }
                         // A line between groups side by side, as between the ribbon's groups.
                         for x in &layout.separators {
@@ -499,8 +529,13 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
 mod tests {
     use super::*;
 
+    /// A heading as wide as eight points a letter, with its inset.
+    fn heading_width(heading: &str) -> f32 {
+        heading.len() as f32 * 8.0 + 16.0
+    }
+
     fn layout(grouped: &[(Option<&'static str>, bool)], room: f32) -> GridLayout<'static> {
-        grid_layout(grouped, room)
+        grid_layout(grouped, heading_width, room)
     }
 
     fn rows(layout: &GridLayout) -> usize {
@@ -525,6 +560,45 @@ mod tests {
         let loose = [(Some("Edges"), false), (None, false), (Some("Faces"), false), (None, true)];
         let apart = layout(&loose, 1000.0);
         assert_eq!(apart.separators.len(), 2, "a loose command stands apart after the groups");
+    }
+
+    /// A separator between plain commands sets them apart (#25184 review): a new row under a rule
+    /// when stacked, a line when side by side; commands with no separator between them stay together.
+    #[test]
+    fn a_separator_sets_the_commands_after_it_apart() {
+        let plain = [(None, false), (None, false), (None, true), (None, false)];
+        let stacked = layout(&plain, 1000.0);
+        let at = |l: &GridLayout| l.cells.iter().map(|(_, at)| *at).collect::<Vec<_>>();
+        assert_eq!(at(&stacked), [(0, 0), (0, 1), (1, 0), (1, 1)], "a new row after the separator");
+        assert_eq!(stacked.rules.len(), 1);
+        let rule = stacked.rules.first().copied().unwrap_or_default();
+        let above = stacked.cells.get(1).map_or(0.0, |(r, _)| r.bottom());
+        let below = stacked.cells.get(2).map_or(0.0, |(r, _)| r.top());
+        assert!(above < rule && rule < below, "the rule sits between the rows: {above} {rule} {below}");
+        let together = layout(&[(None, false); 4], 1000.0);
+        assert!(together.rules.is_empty() && rows(&together) == 1, "no separator, no break");
+        let groups = [(Some("Edges"), false), (None, false), (Some("Faces"), false), (None, false), (None, true)];
+        let side = layout(&groups, 1000.0);
+        assert_eq!(side.separators.len(), 2, "side by side: a line before the command set apart");
+        let stacked_groups = layout(&groups, 100.0);
+        assert_eq!(stacked_groups.rules.len(), 1, "stacked: a rule before it");
+    }
+
+    /// A translated heading wider than two icons widens its group, side by side and stacked; one
+    /// wider than the window still gets the whole width the window allows.
+    #[test]
+    fn a_wide_heading_widens_its_group() {
+        let long = "Konstruktionslinie";
+        let grouped = [(Some(long), false), (None, false), (Some("Arc"), false), (None, false)];
+        let side = layout(&grouped, 1000.0);
+        let width = |l: &GridLayout, h: &str| l.headings.iter().find(|(_, _, t)| *t == h).map_or(0.0, |(_, w, _)| *w);
+        assert!(width(&side, long) >= heading_width(long), "{} < {}", width(&side, long), heading_width(long));
+        assert_eq!(width(&side, "Arc"), GROUP_COLUMNS as f32 * GRID_CELL, "a short heading keeps two icons' width");
+        let stacked = layout(&grouped, 4.0 * GRID_CELL);
+        assert!(stacked.separators.is_empty());
+        assert!(width(&stacked, long) >= heading_width(long) && stacked.size.x <= 4.0 * GRID_CELL);
+        let narrow = layout(&grouped, 2.0 * GRID_CELL);
+        assert_eq!(narrow.size.x, 2.0 * GRID_CELL, "never wider than the window");
     }
 
     /// A big menu grows to the right rather than past three rows, unless the window is too narrow.
@@ -564,7 +638,8 @@ mod tests {
             Item::sep(),
             action("x"),
         ];
-        let got: Vec<(&str, Option<String>, bool)> = entries(&items).iter().map(|e| (e.item.id.as_str(), e.heading.clone(), e.loose)).collect();
+        let got: Vec<(&str, Option<String>, bool)> =
+            entries(&items).iter().map(|e| (e.item.id.as_str(), e.heading.clone(), e.after_separator)).collect();
         assert_eq!(
             got,
             [
@@ -575,5 +650,9 @@ mod tests {
                 ("x", None, true)
             ]
         );
+        // Only the command right after a separator starts a group; the next one joins it.
+        let items = vec![action("a"), Item::sep(), action("b"), action("c")];
+        let after: Vec<bool> = entries(&items).iter().map(|e| e.after_separator).collect();
+        assert_eq!(after, [false, true, false]);
     }
 }
