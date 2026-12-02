@@ -409,6 +409,12 @@ struct SessionObjects<'target> {
     /// How a blend corner's Turn is made ([`FilletSession::set_turns`]; the fork's
     /// `m_bSweptTurns`, WR-697, is [`TurnChoice::Swept`]).
     turns: crate::blend::blend_corner::TurnChoice,
+    /// Not upstream: per-edge turn overrides `(edge, turn, order)`
+    /// ([`FilletSession::set_edge_turns`]). When non-empty, each `BlendCornerEvent::Turn`
+    /// corner picks the [`TurnChoice`] of whichever blended edge at the vertex has the
+    /// highest `order` (so earlier rounds re-blended with a later round keep their own turn
+    /// choice at corners they already formed).
+    edge_turns: Vec<(EdgeId, crate::blend::blend_corner::TurnChoice, u32)>,
     /// Not upstream (#10876): note the blend corner's Roll-over corners the corners step
     /// refuses ([`FilletSession::set_roll_over_classify`]).
     roll_over_classify: bool,
@@ -2077,6 +2083,7 @@ impl<'target> FilletSession<'target> {
                 self_intersection_handler: None,
                 curve_blend_self_intersection_handler: None,
                 turns: crate::blend::blend_corner::TurnChoice::Mitre,
+                edge_turns: Vec::new(),
                 roll_over_classify: false,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
@@ -2649,6 +2656,7 @@ impl<'target> FilletSession<'target> {
             solvers,
             corners,
             turns,
+            edge_turns,
             set_back_vertices,
             chamfer_corner,
             set_back_fills,
@@ -2659,6 +2667,7 @@ impl<'target> FilletSession<'target> {
             ..
         } = &mut self.objects;
         let turns = *turns;
+        let edge_turns = edge_turns.as_slice();
         let roll_over_classify = *roll_over_classify;
         let roll_over_ends = &*roll_over_ends;
         let chamfer_corner = *chamfer_corner;
@@ -3069,9 +3078,12 @@ impl<'target> FilletSession<'target> {
                 // The fork's (WR-697, e647dac): with GetSweptTurns() a blend corner's
                 // Turn is Swept, or refused with its reason (SmBlendCorner::Classify); with
                 // Auto (not upstream) it is Swept where that classification builds it and
-                // stays Mitred where it does not
+                // stays Mitred where it does not. With per-edge turn overrides
+                // (`set_edge_turns`), each Turn corner takes the choice of whichever blended
+                // edge at the vertex carries the highest order.
+                let corner_turn = resolve_turn_choice(target, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
-                    turns != crate::blend::blend_corner::TurnChoice::Mitre
+                    corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
                 }) {
                     let lookup = SweptSessionSolvers {
@@ -3090,20 +3102,20 @@ impl<'target> FilletSession<'target> {
                     match refusal {
                         None => blend.turn = crate::blend::blend_corner::BlendTurn::Swept,
                         // Auto: the Turn the Swept construction does not build is Mitred
-                        Some(_) if turns == crate::blend::blend_corner::TurnChoice::Auto => {}
+                        Some(_) if corner_turn == crate::blend::blend_corner::TurnChoice::Auto => {}
                         Some(refusal) => {
-                        let location = crate::topology::vertex::point(target, vertex).ok();
-                        return Ok(CornerCreation::Refused {
-                            location,
-                            error: refusal.error,
-                            comment: refusal.comment,
-                            fit_edge: refusal.fit_edge.map(|e| {
-                                FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
-                            }),
-                            fit: None,
-                            refusal: refusal.refusal,
-                        });
-                    }
+                            let location = crate::topology::vertex::point(target, vertex).ok();
+                            return Ok(CornerCreation::Refused {
+                                location,
+                                error: refusal.error,
+                                comment: refusal.comment,
+                                fit_edge: refusal.fit_edge.map(|e| {
+                                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
+                                }),
+                                fit: None,
+                                refusal: refusal.refusal,
+                            });
+                        }
                     }
                 }
                 let id = FilletCornerId(
@@ -3509,6 +3521,18 @@ impl<'target> FilletSession<'target> {
     /// not. Set it before [`Self::do_fillet`] (the corners are made there).
     pub fn set_turns(&mut self, turns: crate::blend::blend_corner::TurnChoice) {
         self.objects.turns = turns;
+    }
+
+    /// Not upstream: per-edge turn overrides `(edge, turn, order)` read when corners are
+    /// created. At a two-round `Turn` corner, the corner takes the [`TurnChoice`] of whichever
+    /// blended edge meeting at its vertex carries the highest `order` (ties broken
+    /// deterministically), falling back to [`Self::set_turns`] when none of the corner's edges
+    /// is listed. Set before [`Self::create_corners`] / [`Self::do_fillet`].
+    pub fn set_edge_turns(
+        &mut self,
+        edge_turns: Vec<(EdgeId, crate::blend::blend_corner::TurnChoice, u32)>,
+    ) {
+        self.objects.edge_turns = edge_turns;
     }
 
     /// Not upstream (#10876): note the blend corner's Roll-over corners
@@ -10203,6 +10227,42 @@ fn unclassified_corner<O>(
         location,
         cause: Some(cause),
     })
+}
+
+/// Resolves the [`crate::blend::blend_corner::TurnChoice`] for a single `BlendCornerEvent::Turn`
+/// corner from optional per-edge overrides `(edge, choice, order)`, taking the choice with the
+/// highest `order` (ties broken deterministically by `Mitre < Auto < Swept`) and falling back to
+/// the session default `default_turns` when no edge at the corner is overridden.
+fn resolve_turn_choice(
+    target: &Brep,
+    edgeuses: &[EdgeuseId],
+    default_turns: crate::blend::blend_corner::TurnChoice,
+    edge_turns: &[(EdgeId, crate::blend::blend_corner::TurnChoice, u32)],
+) -> crate::blend::blend_corner::TurnChoice {
+    use crate::blend::blend_corner::TurnChoice;
+    if edge_turns.is_empty() {
+        return default_turns;
+    }
+    let rank = |c: TurnChoice| -> u8 {
+        match c {
+            TurnChoice::Mitre => 0,
+            TurnChoice::Auto => 1,
+            TurnChoice::Swept => 2,
+        }
+    };
+    let mut best: Option<(u32, u8, TurnChoice)> = None;
+    for &eu in edgeuses {
+        let Some(edge) = target.edgeuse(eu).ok().and_then(|u| u.edge) else {
+            continue;
+        };
+        for &(_, choice, order) in edge_turns.iter().filter(|&&(e, _, _)| e == edge) {
+            let key = (order, rank(choice));
+            if best.is_none_or(|(bo, br, _)| key > (bo, br)) {
+                best = Some((order, rank(choice), choice));
+            }
+        }
+    }
+    best.map_or(default_turns, |(_, _, choice)| choice)
 }
 
 #[cfg(test)]

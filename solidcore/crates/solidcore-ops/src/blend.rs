@@ -225,6 +225,35 @@ pub enum Turn {
     Auto,
 }
 
+/// Per-edge turn rule when one blend re-runs edges from several earlier operations together
+/// ([`blend_with_turns`], [`blend_ordered_with_turns`]): at a two-round sharp-side-edge Turn
+/// corner, the corner takes the [`Turn`] of whichever blended edge meeting there carries the
+/// highest `group` (so earlier rounds keep their own turn choice at corners they already
+/// formed, while corners formed by or meeting a later group take the later group's choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTurn {
+    /// How turns owned by this edge's group close.
+    pub turn: Turn,
+    /// Chronological precedence group (higher wins where two groups meet at one Turn corner).
+    pub group: u32,
+}
+
+fn any_swept(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
+    if edge_turns.is_empty() {
+        turn == Turn::Swept
+    } else {
+        edge_turns.iter().any(|t| t.turn == Turn::Swept)
+    }
+}
+
+fn any_auto(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
+    if edge_turns.is_empty() {
+        turn == Turn::Auto
+    } else {
+        edge_turns.iter().any(|t| t.turn == Turn::Auto)
+    }
+}
+
 /// How chamfers close a corner where every edge at a vertex is chamfered between planes (the
 /// kernel's blend corner, `solidcore::blend::blend_corner::chamfer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1076,6 +1105,8 @@ struct Pass<'a> {
     overflow: Option<Overflow>,
     /// How two rounds turn at a sharp side edge, set before the corners are made.
     turn: Turn,
+    /// Optional per-edge turn overrides parallel to `edges` (empty: `turn` applies to every edge).
+    edge_turns: &'a [EdgeTurn],
     /// How chamfers close their corners, set before the corners are made.
     chamfer_corner: ChamferCorner,
     /// The blend corner's Roll-over step of the pass (#10876).
@@ -1200,6 +1231,23 @@ fn pass_on(
             Turn::Auto if p.section.chamfer() => TurnChoice::Mitre,
             Turn::Auto => TurnChoice::Auto,
         });
+        if !p.edge_turns.is_empty() && !p.section.chamfer() {
+            let mapped: Vec<(EdgeId, TurnChoice, u32)> = p
+                .edges
+                .iter()
+                .copied()
+                .zip(p.edge_turns.iter().copied())
+                .map(|(e, et)| {
+                    let choice = match et.turn {
+                        Turn::Mitre => TurnChoice::Mitre,
+                        Turn::Swept => TurnChoice::Swept,
+                        Turn::Auto => TurnChoice::Auto,
+                    };
+                    (e, choice, et.group)
+                })
+                .collect();
+            s.set_edge_turns(mapped);
+        }
         // the corner type the caller chose, always asked: a type refused where it does not
         // exist, with its fit (the kernel picks a type itself only where none is asked)
         s.set_chamfer_corner(match p.chamfer_corner {
@@ -1227,7 +1275,7 @@ fn pass_on(
             .map(|()| Ok(Vec::new()));
         // a swept turn the corners step refused, with the kernel's reason
         let refused_turn = match &step {
-            Err(e) if p.turn == Turn::Swept && prepared_ok => {
+            Err(e) if any_swept(p.turn, p.edge_turns) && prepared_ok => {
                 turn_refusal(&s, e, names.unwrap_or_else(|| Names::of(s.target())))
             }
             _ => None,
@@ -1366,11 +1414,13 @@ fn pass_or_refuse(k: &mut Kernel, b: &mut Brep, p: Pass<'_>) -> solidcore::Resul
     })
 }
 
-/// A plain pass of `edges` with `section`, turning as `turn`, handed `earlier`'s faces.
+/// A plain pass of `edges` with `section`, turning as `turn` (or per-edge `edge_turns`), handed
+/// `earlier`'s faces.
 fn together<'a>(
     edges: &'a [EdgeId],
     section: Section<'a>,
     turn: Turn,
+    edge_turns: &'a [EdgeTurn],
     earlier: &'a [FaceId],
     contract: Contract,
 ) -> Pass<'a> {
@@ -1383,6 +1433,7 @@ fn together<'a>(
         patches: false,
         overflow: None,
         turn,
+        edge_turns,
         chamfer_corner: ChamferCorner::Mitre,
         roll_over: RollOverStep::No,
         contract,
@@ -1482,8 +1533,12 @@ fn separated_end_passes(
         } else {
             Section::Round(sizes)
         };
-        pass_or_refuse(k, b, together(edges, section, Turn::Mitre, &[], contract))
-            .map(|result| result.map(|_| ()))
+        pass_or_refuse(
+            k,
+            b,
+            together(edges, section, Turn::Mitre, &[], &[], contract),
+        )
+        .map(|result| result.map(|_| ()))
     };
     groups.build(k, b, pass_group).map(Some)
 }
@@ -1520,6 +1575,7 @@ fn crossing_end_passes(
             patches: false,
             overflow: None,
             turn,
+            edge_turns: &[],
             chamfer_corner,
             roll_over: RollOverStep::No,
             contract,
@@ -1553,6 +1609,7 @@ fn overflow_first(
     sizes: &[f64],
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
+    edge_turns: &[EdgeTurn],
     overflowing: &[EdgeId],
     mitred: &[EdgeId],
     dropped: &mut [bool],
@@ -1581,7 +1638,8 @@ fn overflow_first(
             overflow: Some(Overflow {
                 classify_only: true,
             }),
-            turn,
+            turn: edge_turns.get(i).map_or(turn, |et| et.turn),
+            edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
@@ -1628,11 +1686,15 @@ fn overflow_first(
             }
         }
     }
-    let (mut lead, mut lead_sizes, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut lead, mut lead_sizes, mut lead_turns, mut rest) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, ((&to, &size), &first)) in again.iter().zip(sizes).zip(&goes_first).enumerate() {
         if first {
             lead.push(to);
             lead_sizes.push(size);
+            if let Some(&et) = edge_turns.get(i) {
+                lead_turns.push(et);
+            }
         } else {
             rest.push(i);
         }
@@ -1643,7 +1705,7 @@ fn overflow_first(
         let one = pass_or_refuse(
             k,
             &mut fresh,
-            together(&again, section(&sizes), turn, &[], contract),
+            together(&again, section(&sizes), turn, edge_turns, &[], contract),
         )?;
         if let Err(e) = one {
             return Ok(Err(e));
@@ -1651,18 +1713,28 @@ fn overflow_first(
         untagged(&mut fresh)?;
         return Ok(Ok(fresh));
     }
-    let lead_pass = together(&lead, section(&lead_sizes), turn, &[], contract);
+    let lead_pass = together(
+        &lead,
+        section(&lead_sizes),
+        turn,
+        &lead_turns,
+        &[],
+        contract,
+    );
     let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
         Err(e) => return Ok(Err(e)),
     };
-    let (mut rest_edges, mut rest_sizes) = (Vec::new(), Vec::new());
+    let (mut rest_edges, mut rest_sizes, mut rest_turns) = (Vec::new(), Vec::new(), Vec::new());
     for i in rest {
         let mut left = false;
         for e in fresh.edge_list().to_vec() {
             if picked_on(&fresh, e).is_some_and(|(_, p)| p == i) {
                 rest_edges.push(e);
                 rest_sizes.push(sizes.get(i).copied().unwrap_or(0.0));
+                if let Some(&et) = edge_turns.get(i) {
+                    rest_turns.push(et);
+                }
                 left = true;
             }
         }
@@ -1674,7 +1746,14 @@ fn overflow_first(
     }
     if !rest_edges.is_empty() {
         // the second pass meets the first rounds as one blend: it is handed their faces
-        let second = together(&rest_edges, section(&rest_sizes), turn, &first, contract);
+        let second = together(
+            &rest_edges,
+            section(&rest_sizes),
+            turn,
+            &rest_turns,
+            &first,
+            contract,
+        );
         if let Err(e) = pass_or_refuse(k, &mut fresh, second)? {
             return Ok(Err(e));
         }
@@ -1694,6 +1773,7 @@ struct Alone<'a> {
     ends: &'a [VertexId],
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
+    edge_turns: &'a [EdgeTurn],
 }
 
 /// The Roll-over's second pass asked on its own (#10876, #19476), on `copy`, a copy of the
@@ -1709,17 +1789,23 @@ fn chain_alone(
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<Brep>> {
-    let (chain, sizes, ends, turned) =
+    let (chain, sizes, ends, turned, chain_turns) =
         match chain_off_seams(k, &mut copy, alone.chain, alone.sizes)? {
             Some(off) => {
                 let ends = concave_chain_ends(k, &mut copy, &off.edges)?;
-                (off.edges, off.sizes, ends, off.turned)
+                let chain_turns = if alone.edge_turns.len() == off.edges.len() {
+                    alone.edge_turns.to_vec()
+                } else {
+                    Vec::new()
+                };
+                (off.edges, off.sizes, ends, off.turned, chain_turns)
             }
             None => (
                 alone.chain.to_vec(),
                 alone.sizes.to_vec(),
                 alone.ends.to_vec(),
                 Vec::new(),
+                alone.edge_turns.to_vec(),
             ),
         };
     if ends.is_empty() {
@@ -1728,9 +1814,25 @@ fn chain_alone(
         )));
     }
     let section = alone.section;
+    let chain_turn = if chain_turns.is_empty() {
+        alone
+            .edge_turns
+            .iter()
+            .max_by_key(|et| et.group)
+            .map_or(alone.turn, |et| et.turn)
+    } else {
+        alone.turn
+    };
     let p = Pass {
         roll_over: RollOverStep::Concave(&ends),
-        ..together(&chain, section(&sizes), alone.turn, &[], contract)
+        ..together(
+            &chain,
+            section(&sizes),
+            chain_turn,
+            &chain_turns,
+            &[],
+            contract,
+        )
     };
     if let Err(e) = pass_or_refuse(k, &mut copy, p)? {
         return Ok(Err(e));
@@ -1757,6 +1859,7 @@ fn roll_over(
     sizes: &[f64],
     section: fn(&[f64]) -> Section<'_>,
     turn: Turn,
+    edge_turns: &[EdgeTurn],
     roll_overs: &[RollOver],
     dropped: &mut [bool],
     contract: Contract,
@@ -1771,7 +1874,8 @@ fn roll_over(
             None => return Ok(Err(Error::Exception)),
         }
     }
-    let (mut lead, mut lead_sizes, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut lead, mut lead_sizes, mut lead_turns, mut rest) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
         fresh.add_attribute(
             EntityRef::Edge(to),
@@ -1782,6 +1886,9 @@ fn roll_over(
         } else {
             lead.push(to);
             lead_sizes.push(size);
+            if let Some(&et) = edge_turns.get(i) {
+                lead_turns.push(et);
+            }
         }
     }
     // A cusp's end face split along a line through the cusp, its two pieces on one surface (a
@@ -1821,12 +1928,19 @@ fn roll_over(
     let first = match pass_or_refuse(
         k,
         &mut fresh,
-        together(&lead, section(&lead_sizes), turn, &[], contract),
+        together(
+            &lead,
+            section(&lead_sizes),
+            turn,
+            &lead_turns,
+            &[],
+            contract,
+        ),
     )? {
         Ok(made) => made.faces,
         Err(e) => return Ok(Err(e)),
     };
-    let (mut remnants, mut size_of) = (Vec::new(), Vec::new());
+    let (mut remnants, mut size_of, mut remnant_turns) = (Vec::new(), Vec::new(), Vec::new());
     for i in rest {
         let mut left = false;
         for e in fresh.edge_list().to_vec() {
@@ -1838,6 +1952,9 @@ fn roll_over(
             {
                 remnants.push(e);
                 size_of.push(sizes.get(i).copied().unwrap_or(0.0));
+                if let Some(&et) = edge_turns.get(i) {
+                    remnant_turns.push(et);
+                }
                 left = true;
             }
         }
@@ -1871,13 +1988,24 @@ fn roll_over(
             )));
         }
         let chain_sizes = vec![size; chain.len()];
+        let chain_turn = remnant_turns
+            .iter()
+            .max_by_key(|et| et.group)
+            .map_or(turn, |et| et.turn);
         let p = Pass {
             roll_over: if ends.is_empty() {
                 RollOverStep::No
             } else {
                 RollOverStep::Concave(&ends)
             },
-            ..together(&chain, section(&chain_sizes), turn, &first, contract)
+            ..together(
+                &chain,
+                section(&chain_sizes),
+                chain_turn,
+                &[],
+                &first,
+                contract,
+            )
         };
         if let Err(e) = pass_or_refuse(k, &mut fresh, p)? {
             return Ok(Err(e));
@@ -2005,6 +2133,7 @@ pub fn blend(
         kind,
         edges,
         sizes,
+        &[],
         setbacks,
         corners,
         BlendOptions::default(),
@@ -2046,6 +2175,39 @@ pub fn blend_ordered(
         kind,
         edges,
         sizes,
+        &[],
+        setbacks,
+        corners,
+        options,
+    )
+}
+
+/// [`blend_ordered`] with per-edge turn overrides ([`EdgeTurn`]), one per entry of `edges`
+/// (or empty to use `options.turn` for every edge).
+///
+/// # Errors
+/// The errors of [`blend_ordered`], plus [`Error::Argument`] when `edge_turns` is neither
+/// empty nor the length of `edges`, or names [`Turn::Swept`] for a blend other than
+/// [`Blend::Round`].
+#[allow(clippy::too_many_arguments)]
+pub fn blend_ordered_with_turns(
+    body: &Body,
+    order: &crate::Order,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    blend_impl(
+        body,
+        Some(order),
+        kind,
+        edges,
+        sizes,
+        edge_turns,
         setbacks,
         corners,
         options,
@@ -2069,17 +2231,52 @@ pub fn blend_with(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
-    blend_impl(body, None, kind, edges, sizes, setbacks, corners, options)
+    blend_impl(
+        body,
+        None,
+        kind,
+        edges,
+        sizes,
+        &[],
+        setbacks,
+        corners,
+        options,
+    )
+}
+
+/// [`blend_with`] with per-edge turn overrides ([`EdgeTurn`]), one per entry of `edges`
+/// (or empty to use `options.turn` for every edge).
+///
+/// # Errors
+/// The errors of [`blend_with`], plus [`Error::Argument`] when `edge_turns` is neither empty
+/// nor the length of `edges`, or names [`Turn::Swept`] for a blend other than [`Blend::Round`].
+#[allow(clippy::too_many_arguments)]
+pub fn blend_with_turns(
+    body: &Body,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    blend_impl(
+        body, None, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    )
 }
 
 /// [`blend`] and [`blend_ordered`]: the edges and setback vertices picked natively or through
-/// `order`, blended with every pass turning and chamfers closing as `options` says.
+/// `order`, blended with every pass turning and chamfers closing as `options` says (or per-edge
+/// `edge_turns` when non-empty).
+#[allow(clippy::too_many_arguments)]
 fn blend_impl(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
     sizes: &[f64],
+    edge_turns: &[EdgeTurn],
     setbacks: &[SetBack],
     corners: Corners,
     options: BlendOptions,
@@ -2090,6 +2287,7 @@ fn blend_impl(
         kind,
         edges,
         sizes,
+        edge_turns,
         setbacks,
         corners,
         options,
@@ -2114,6 +2312,7 @@ fn blend_impl_in(
     kind: Blend,
     edges: &[usize],
     sizes: &[f64],
+    edge_turns: &[EdgeTurn],
     setbacks: &[SetBack],
     corners: Corners,
     options: BlendOptions,
@@ -2123,9 +2322,10 @@ fn blend_impl_in(
     let one_size = sizes.len() == 1;
     if edges.is_empty()
         || !(one_size || sizes.len() == edges.len())
+        || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
         || !setbacks.iter().all(|s| size_ok(s.distance))
-        || (turn == Turn::Swept && kind != Blend::Round)
+        || (any_swept(turn, edge_turns) && kind != Blend::Round)
         || (options.chamfer_corner == ChamferCorner::Facet && kind != Blend::Chamfer)
     {
         return Err(Error::Argument);
@@ -2150,6 +2350,7 @@ fn blend_impl_in(
             order,
             edges,
             each: &each,
+            edge_turns,
         };
         if let Some(made) = turned_over_in_turns(body, asked, options)? {
             return Ok(made);
@@ -2162,6 +2363,7 @@ fn blend_impl_in(
         kind,
         edges,
         &each,
+        edge_turns,
         setbacks,
         corners,
         options,
@@ -2172,16 +2374,32 @@ fn blend_impl_in(
         // ([`TurnChoice::Auto`]), each one the blend corner builds on its own, but a swept turn
         // can still leave a round no room beside another corner of it (a round shorter than its
         // radius between a swept turn and a mitre: its rail trimmed past the swept turn's
-        // section). Where the blend with Auto's turns does not build, it is the mitred blend,
-        // run on the untouched `body`; the mitre's refusal is the answer where that does not
-        // build either.
+        // section). Where the blend with Auto's turns does not build, only Auto turns fall back
+        // to Mitre on the untouched `body` (explicit Swept edges stay Swept); the retry's
+        // refusal is the answer where that does not build either.
         Err(e)
-            if turn == Turn::Auto && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+            if any_auto(turn, edge_turns)
+                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             let mitred = BlendOptions {
-                turn: Turn::Mitre,
+                turn: if turn == Turn::Auto {
+                    Turn::Mitre
+                } else {
+                    turn
+                },
                 ..options
             };
+            let mitred_edges: Vec<EdgeTurn> = edge_turns
+                .iter()
+                .map(|&et| EdgeTurn {
+                    turn: if et.turn == Turn::Auto {
+                        Turn::Mitre
+                    } else {
+                        et.turn
+                    },
+                    group: et.group,
+                })
+                .collect();
             crossing.clear();
             blend_session(
                 body,
@@ -2189,6 +2407,7 @@ fn blend_impl_in(
                 kind,
                 edges,
                 &each,
+                &mitred_edges,
                 setbacks,
                 corners,
                 mitred,
@@ -2232,6 +2451,7 @@ fn blend_impl_in(
                     order,
                     edges,
                     each: &each,
+                    edge_turns,
                 };
                 match crossing_in_turns(body, asked, options, &crossing) {
                     Ok(Some(made)) => return Ok(made),
@@ -2246,12 +2466,13 @@ fn blend_impl_in(
 }
 
 /// The asked rounds of [`crossing_in_turns`]: the edges at `edges` (through `order`, or the
-/// body's own edge order), `each` the radius of each.
+/// body's own edge order), `each` the radius of each, and optional per-edge turns.
 #[derive(Clone, Copy)]
 struct Asked<'a> {
     order: Option<&'a crate::Order>,
     edges: &'a [usize],
     each: &'a [f64],
+    edge_turns: &'a [EdgeTurn],
 }
 
 /// The attribute id of the faces a turn of [`crossing_in_turns`] made, below [`PICKED_ID`] and
@@ -2293,7 +2514,12 @@ fn crossing_in_turns(
     options: BlendOptions,
     crossing: &[[usize; 2]],
 ) -> Result<Option<Blended>> {
-    let Asked { order, edges, each } = asked;
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
@@ -2336,6 +2562,7 @@ fn crossing_in_turns(
             build: TurnBuild::Blend {
                 kind: Blend::Round,
                 each,
+                edge_turns,
                 options,
             },
         };
@@ -2410,7 +2637,12 @@ fn turned_over_in_turns(
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
-    let Asked { order, edges, each } = asked;
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
     let Some(second) = turned_over_second(body, order, edges)? else {
         return Ok(None);
     };
@@ -2426,6 +2658,7 @@ fn turned_over_in_turns(
         build: TurnBuild::Blend {
             kind: Blend::Chamfer,
             each,
+            edge_turns,
             options,
         },
     };
@@ -2569,6 +2802,7 @@ enum TurnBuild<'a> {
     Blend {
         kind: Blend,
         each: &'a [f64],
+        edge_turns: &'a [EdgeTurn],
         options: BlendOptions,
     },
     /// [`chamfer_sides`]' chamfer: `distance` along each asked edge's first face (by its place
@@ -2666,7 +2900,8 @@ fn in_turns(
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
             .collect();
         let found = with_body("blend_in_turns", &out, |_, b| {
-            let (mut at, mut sizes, mut along) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut at, mut sizes, mut turns_for_at, mut along) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let edges = b.edge_list().to_vec();
             for &i in &mine {
                 let mut left = false;
@@ -2675,8 +2910,13 @@ fn in_turns(
                         continue;
                     }
                     match build {
-                        TurnBuild::Blend { each, .. } => {
+                        TurnBuild::Blend {
+                            each, edge_turns, ..
+                        } => {
                             sizes.push(each.get(i).copied().unwrap_or(0.0));
+                            if let Some(&et) = edge_turns.get(i) {
+                                turns_for_at.push(et);
+                            }
                         }
                         TurnBuild::Sides { .. } => {
                             let Some(f) = along_place(b, e, i)? else {
@@ -2692,9 +2932,9 @@ fn in_turns(
                     return Ok(Ok::<_, Error>(None));
                 }
             }
-            Ok(Ok(Some((at, sizes, along))))
+            Ok(Ok(Some((at, sizes, turns_for_at, along))))
         })??;
-        let Some((at, sizes, along)) = found else {
+        let Some((at, sizes, turns_for_at, along)) = found else {
             return Ok(None);
         };
         let turn = match build {
@@ -2717,6 +2957,7 @@ fn in_turns(
             TurnBuild::Blend {
                 kind,
                 each: _,
+                edge_turns: _,
                 options,
             } => blend_impl_in(
                 &out,
@@ -2724,6 +2965,7 @@ fn in_turns(
                 kind,
                 &at,
                 &sizes,
+                &turns_for_at,
                 &[],
                 Corners::Filled,
                 options,
@@ -2784,6 +3026,7 @@ fn blend_session(
     kind: Blend,
     edges: &[usize],
     each: &[f64],
+    edge_turns: &[EdgeTurn],
     setbacks: &[SetBack],
     corners: Corners,
     options: BlendOptions,
@@ -2794,7 +3037,7 @@ fn blend_session(
         // this blend, whatever the caller had it at, and put back after
         let outer = k.blend_face_log.replace(BlendFaceLog::default());
         let ran = blend_on_body(
-            k, b, order, kind, edges, each, setbacks, corners, options, crossing,
+            k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
         );
         let ours = std::mem::replace(&mut k.blend_face_log, outer);
         let made: HashSet<FaceId> = ours
@@ -2830,12 +3073,14 @@ fn blend_on_body(
     kind: Blend,
     edges: &[usize],
     each: &[f64],
+    edge_turns: &[EdgeTurn],
     setbacks: &[SetBack],
     corners: Corners,
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
 ) -> solidcore::Result<Result<Blended>> {
     let turn = options.turn;
+    let has_swept = any_swept(turn, edge_turns);
     let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
     let picked = match each_once(edge_order, edges) {
         Ok(p) => p,
@@ -2863,7 +3108,7 @@ fn blend_on_body(
     if picked.len() > 1
         && back.is_empty()
         && corners == Corners::Filled
-        && turn != Turn::Swept
+        && !has_swept
         && options.chamfer_corner == ChamferCorner::Mitre
         && matches!(kind, Blend::Chamfer | Blend::Round)
     {
@@ -2883,11 +3128,7 @@ fn blend_on_body(
     // `exact_round::endings` only covers valence-3 vertices with 1 or 3 rounded edges (never a
     // 2-round sharp-side-edge turn where `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto`
     // is semantically identical here.
-    if kind == Blend::Round
-        && matches!(turn, Turn::Mitre | Turn::Auto)
-        && back.is_empty()
-        && corners == Corners::Filled
-    {
+    if kind == Blend::Round && !has_swept && back.is_empty() && corners == Corners::Filled {
         if let Some((rounded, made)) = exact_round::round_on(k, b, &picked, each)? {
             if let Ok((r, _)) = finish_under(k, rounded, expect, contract)? {
                 *b = r;
@@ -2943,6 +3184,7 @@ fn blend_on_body(
                 patches: false,
                 overflow: None,
                 turn,
+                edge_turns: &[],
                 chamfer_corner: options.chamfer_corner,
                 roll_over: RollOverStep::No,
                 contract,
@@ -2969,34 +3211,51 @@ fn blend_on_body(
     let merged = through.is_some();
     // the asked edges, at their places in `edges`, for the crossings noted below
     let asked = picked.clone();
-    let (picked, sizes): (Vec<EdgeId>, Vec<f64>) = match through {
+    let (picked, sizes, remapped_turns): (Vec<EdgeId>, Vec<f64>, Vec<EdgeTurn>) = match through {
         Some((clean, picks, kept)) => {
             *b = clean;
             let sizes = kept
                 .iter()
                 .map(|&i| each.get(i).copied().unwrap_or(0.0))
                 .collect();
-            (picks, sizes)
+            let remapped_turns = if edge_turns.is_empty() {
+                Vec::new()
+            } else {
+                kept.iter()
+                    .filter_map(|&i| edge_turns.get(i).copied())
+                    .collect()
+            };
+            (picks, sizes, remapped_turns)
         }
-        None => (picked, each.to_vec()),
+        None => (picked, each.to_vec(), edge_turns.to_vec()),
     };
     // a piece of the chain that a closed face's seam (a B-spline's, a cone's or a torus's) cuts
     // off no longer than the blend reaches: the seam moved off the chain first, on a copy, the
     // pieces joined (#19691, #23648, #19689)
-    let (picked, sizes, asked) = match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
-        Some(off) => {
-            *b = off.body;
-            let sizes = off
-                .kept
-                .iter()
-                .filter_map(|&(i, _)| sizes.get(i).copied())
-                .collect();
-            let picks = off.kept.iter().map(|&(_, e)| e).collect();
-            (picks, sizes, off.asked)
-        }
-        None => (picked, sizes, asked),
-    };
+    let (picked, sizes, asked, remapped_turns) =
+        match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
+            Some(off) => {
+                *b = off.body;
+                let sizes = off
+                    .kept
+                    .iter()
+                    .filter_map(|&(i, _)| sizes.get(i).copied())
+                    .collect();
+                let remapped_turns = if remapped_turns.is_empty() {
+                    Vec::new()
+                } else {
+                    off.kept
+                        .iter()
+                        .filter_map(|&(i, _)| remapped_turns.get(i).copied())
+                        .collect()
+                };
+                let picks = off.kept.iter().map(|&(_, e)| e).collect();
+                (picks, sizes, off.asked, remapped_turns)
+            }
+            None => (picked, sizes, asked, remapped_turns),
+        };
     let each = sizes.as_slice();
+    let edge_turns = remapped_turns.as_slice();
     let may_go_first = OVERFLOW_GOES_FIRST
         && !merged
         && back.is_empty()
@@ -3004,10 +3263,8 @@ fn blend_on_body(
         && picked.len() > 1;
     // a round that may be the Roll-over's concave chain asked on its own (#10876), of one edge
     // too (#19476: the foot of a cylinder that stands through a face)
-    let asked_alone = kind == Blend::Round
-        && turn != Turn::Swept
-        && back.is_empty()
-        && corners == Corners::Filled;
+    let asked_alone =
+        kind == Blend::Round && !has_swept && back.is_empty() && corners == Corners::Filled;
     let may_be_chain = asked_alone && has_end_arc(k, b, &picked)?;
     // the untouched input, for the overflowing rounds to go first on, or the chain to be built on
     let fresh = if may_go_first || may_be_chain {
@@ -3019,7 +3276,7 @@ fn blend_on_body(
     // refuses them; a round asked of the event's concave chain on its own (B1 rounded by an
     // earlier feature: [`is_concave_chain`], the ledge's edges once B1 is rounded, never a
     // pocket floor's) is the event's second pass where the first call refuses it
-    let step = if may_go_first && kind == Blend::Round && turn != Turn::Swept {
+    let step = if may_go_first && kind == Blend::Round && !has_swept {
         RollOverStep::Classify
     } else {
         RollOverStep::No
@@ -3038,6 +3295,7 @@ fn blend_on_body(
             classify_only: false,
         }),
         turn,
+        edge_turns,
         chamfer_corner: ChamferCorner::Mitre,
         roll_over: step,
         contract,
@@ -3063,6 +3321,7 @@ fn blend_on_body(
                 each,
                 section,
                 turn,
+                edge_turns,
                 &stopped.roll_overs,
                 &mut rolled_dropped,
                 contract,
@@ -3126,6 +3385,7 @@ fn blend_on_body(
                     ends: &ends,
                     section,
                     turn,
+                    edge_turns,
                 };
                 match chain_alone(k, copy, input, alone, expect, contract) {
                     Ok(Ok(rolled)) => {
@@ -3165,6 +3425,7 @@ fn blend_on_body(
             each,
             section,
             turn,
+            edge_turns,
             &overflowing,
             &mitred,
             &mut dropped,
@@ -4575,6 +4836,7 @@ fn chamfer_sides_impl(
             overflow: None,
             // a swept turn is a round's: these are chamfers
             turn: Turn::Mitre,
+            edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
@@ -4883,6 +5145,7 @@ pub fn fillet_variable_chain_from(
             overflow: None,
             // one chain: its rounds run on into each other, none turns at a side edge
             turn: Turn::Mitre,
+            edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,
@@ -4969,6 +5232,7 @@ fn fillet_variable_impl(
             overflow: None,
             // one edge: no two rounds meet to turn
             turn: Turn::Mitre,
+            edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
             roll_over: RollOverStep::No,
             contract,

@@ -11530,3 +11530,230 @@ fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
         check_seams("convex box R=5", &part, 4, base_r2 - straight - corners);
     }
 }
+
+/// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]): on the 6-sided notched block
+/// whose concave vertical edge at `(15, -25)` has a Turn corner on both top (`z = 10`) and
+/// bottom (`z = 0`), passing `Mitre` at group 0 for the top edges and `Auto` at group 1 for the
+/// bottom edges plus a vertical corner keeps the top Turn corner Mitred while sweeping the bottom
+/// Turn corner; flipping the groups sweeps top and mitres bottom.
+#[test]
+fn blend_with_turns_preserves_per_corner_turn_by_group() {
+    use solidcore_ops::{blend_with_turns, EdgeTurn, PointClass};
+    all_fixes();
+
+    let make_notched_block = || -> Body {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, -40.0, 0.0],
+            [15.0, -25.0, 0.0],
+            [15.0, -40.0, 0.0],
+            [30.0, -40.0, 0.0],
+            [30.0, 0.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    // Exact 3D probe points at horizontal distance s = 1 along Corner B's material bisector
+    // (+sin 22.5°, +cos 22.5°) for r = 2: swept horn torus sits at z = 8 + sqrt(3) ≈ 9.732 (top)
+    // and z = 2 - sqrt(3) ≈ 0.268 (bottom), while the Mitred cylinders meet at z ≈ 9.177 / 0.823.
+    // The midpoint z = 9.45 (top) / 0.55 (bottom) is strictly Inside a Swept turn and strictly
+    // Outside a Mitred turn (0.27 mm clear of both surfaces).
+    let half = 22.5_f64.to_radians();
+    let (bx, by) = (15.0 + half.sin(), -25.0 + half.cos());
+    let z_swept = 3.0_f64.sqrt();
+    let top_swept = [bx, by, 8.0 + z_swept];
+    let top_mid = [bx, by, 9.45];
+    let bot_swept = [bx, by, 2.0 - z_swept];
+    let bot_mid = [bx, by, 0.55];
+    let has_face_at = |b: &Body, p: [f64; 3]| {
+        let (_, o) = b.to_record().unwrap();
+        b.face_at(&o, p, 1e-4).unwrap().is_some()
+    };
+    let is_inside = |b: &Body, p: [f64; 3]| b.classify_point(p).unwrap() == PointClass::Inside;
+
+    let top_pts = [
+        [0.0, -20.0, 10.0],
+        [7.5, -32.5, 10.0],
+        [15.0, -32.5, 10.0],
+        [22.5, -40.0, 10.0],
+        [30.0, -20.0, 10.0],
+    ];
+    let bot_pts = [[7.5, -32.5, 0.0], [15.0, -32.5, 0.0]];
+    let corner_c = [15.0, -40.0, 5.0];
+
+    // Case 1: top = Mitre (group 0), bottom + corner C = Auto (group 1).
+    let b1 = make_notched_block();
+    let mut edges: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b1, p)).collect();
+    edges.push(edge_at(&b1, corner_c));
+    edges.extend(bot_pts.iter().map(|&p| edge_at(&b1, p)));
+    let sizes = vec![2.0; edges.len()];
+    let mut turns = vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0,
+        };
+        top_pts.len()
+    ];
+    turns.extend(vec![
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 1,
+        };
+        1 + bot_pts.len()
+    ]);
+    blend_with_turns(
+        &b1,
+        Blend::Round,
+        &edges,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Auto,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(b1.check(CheckLevel::All).unwrap().is_valid());
+    assert!(!is_inside(&b1, top_mid) && !has_face_at(&b1, top_swept));
+    assert!(is_inside(&b1, bot_mid) && has_face_at(&b1, bot_swept));
+
+    // Case 2: explicit Swept on group 0 refuses the convex top turn at (30, -40, 10) with
+    // Error::TurnRefused even when options.turn is Mitre, proving per-edge Swept is enforced.
+    let b_swept_err = make_notched_block();
+    let mut edges_err: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b_swept_err, p)).collect();
+    edges_err.push(edge_at(&b_swept_err, corner_c));
+    edges_err.extend(bot_pts.iter().map(|&p| edge_at(&b_swept_err, p)));
+    let mut turns_err = vec![
+        EdgeTurn {
+            turn: Turn::Swept,
+            group: 0,
+        };
+        top_pts.len()
+    ];
+    turns_err.extend(vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 1,
+        };
+        1 + bot_pts.len()
+    ]);
+    assert!(matches!(
+        blend_with_turns(
+            &b_swept_err,
+            Blend::Round,
+            &edges_err,
+            &sizes,
+            &turns_err,
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..BlendOptions::default()
+            },
+        ),
+        Err(Error::TurnRefused { room: true, .. })
+    ));
+
+    // Case 3: reverse — top = Auto (group 0, sweeps concave Corner B & mitres convex Corner D),
+    // bottom + corner C = Mitre (group 1).
+    let b2 = make_notched_block();
+    let mut edges2: Vec<usize> = top_pts.iter().map(|&p| edge_at(&b2, p)).collect();
+    edges2.push(edge_at(&b2, corner_c));
+    edges2.extend(bot_pts.iter().map(|&p| edge_at(&b2, p)));
+    let mut turns2 = vec![
+        EdgeTurn {
+            turn: Turn::Auto,
+            group: 0,
+        };
+        top_pts.len()
+    ];
+    turns2.extend(vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 1,
+        };
+        1 + bot_pts.len()
+    ]);
+    blend_with_turns(
+        &b2,
+        Blend::Round,
+        &edges2,
+        &sizes,
+        &turns2,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Mitre,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(b2.check(CheckLevel::All).unwrap().is_valid());
+    assert!(is_inside(&b2, top_mid) && has_face_at(&b2, top_swept));
+    assert!(!is_inside(&b2, bot_mid) && !has_face_at(&b2, bot_swept));
+    // Symmetry: swapping top and bottom turns gives the exact same volume.
+    assert!(
+        (b1.volume(1e-8).unwrap() - b2.volume(1e-8).unwrap()).abs() < 1e-6,
+        "{} vs {}",
+        b1.volume(1e-8).unwrap(),
+        b2.volume(1e-8).unwrap()
+    );
+
+    // Argument validation: mismatched edge_turns length and Swept on a chamfer are refused.
+    let b3 = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let e0 = edge_at(&b3, [5.0, 0.0, 10.0]);
+    assert!(matches!(
+        blend_with_turns(
+            &b3,
+            Blend::Round,
+            &[e0],
+            &[1.0],
+            &[
+                EdgeTurn {
+                    turn: Turn::Mitre,
+                    group: 0
+                },
+                EdgeTurn {
+                    turn: Turn::Auto,
+                    group: 1
+                },
+            ],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        ),
+        Err(Error::Argument)
+    ));
+    assert!(matches!(
+        blend_with_turns(
+            &b3,
+            Blend::Chamfer,
+            &[e0],
+            &[1.0],
+            &[EdgeTurn {
+                turn: Turn::Swept,
+                group: 0
+            }],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        ),
+        Err(Error::Argument)
+    ));
+}

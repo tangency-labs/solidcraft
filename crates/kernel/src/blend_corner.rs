@@ -22,12 +22,13 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History
 use crate::{KernelError, Result};
 
 /// The constant-radius rounds that made a body ([`crate::fillet`], [`fillet_radii`]): the body
-/// they were made on, and each edge they rounded (its index in that body's edge order) with its
-/// radius. The body's history is over `before`.
+/// they were made on, each edge they rounded (its index in that body's edge order) with its
+/// radius, and how those rounds turn at sharp side edges. The body's history is over `before`.
 #[derive(Clone, Debug)]
 pub(crate) struct Rounds {
     pub(crate) before: Body,
     pub(crate) edges: Vec<(usize, f64)>,
+    pub(crate) turn: crate::FilletTurn,
 }
 
 /// A later round at corners where earlier rounds meet ([`later_corners`]): what is blended in
@@ -35,9 +36,10 @@ pub(crate) struct Rounds {
 pub(crate) struct Later {
     /// The body before the earliest of the rounds that meet at the new edges' corners.
     pub(crate) base: Body,
-    /// The edges blended on `base` (its edge order) with their radii: the edges of every round
-    /// from that earliest on, and the new edges.
-    pub(crate) edges: Vec<(usize, f64)>,
+    /// The edges blended on `base` (its edge order) with their radii, the [`crate::FilletTurn`]
+    /// of the round feature that created them, and their chronological feature group (earliest
+    /// round is `0`, the new round is `level + 1`).
+    pub(crate) edges: Vec<(usize, f64, crate::FilletTurn, u32)>,
     /// The body over `base`: the histories of those rounds composed.
     chain: History,
     /// The new edges: each one's index in the body, and in `base`.
@@ -53,6 +55,98 @@ impl Later {
     }
 }
 
+/// Composes two single-operand round histories (`outer` over `inner`), extending
+/// [`History::substituted`] for one case [`rebase`] introduces: a corner patch whose origin is a
+/// mitre seam `s` generated between two rounds of `inner` ([`between_rounds`]). Over `inner`'s
+/// operand, that seam origin expands to the origins of the two rounds meeting along `s`.
+fn compose_rounds(outer: &History, inner: &History) -> Option<History> {
+    if let Ok(h) = outer.clone().substituted(0, inner) {
+        return Some(h);
+    }
+    if outer.operands != 1 || inner.operands != 1 {
+        return None;
+    }
+    let inner_rounds = rounds_of(inner);
+    let map_face = |o: FaceOrigin| -> Option<(Vec<FaceOrigin>, Option<Change>)> {
+        match o {
+            FaceOrigin::Face { operand: 0, face } => {
+                let p = inner.faces.get(face)?;
+                Some((p.origins.clone(), Some(p.change)))
+            }
+            FaceOrigin::Offset { operand: 0, face } => match inner.faces.get(face)?.origins.as_slice() {
+                [FaceOrigin::Face { operand: 0, face }] => Some((vec![FaceOrigin::Offset { operand: 0, face: *face }], None)),
+                _ => None,
+            },
+            FaceOrigin::Edge { operand: 0, edge } => {
+                let e = inner.edges.get(edge)?;
+                match e.origins.as_slice() {
+                    [EdgeOrigin::Edge { operand: 0, edge }] => Some((vec![FaceOrigin::Edge { operand: 0, edge: *edge }], None)),
+                    _ if between_rounds(inner, &inner_rounds, edge) => {
+                        let mut origins = BTreeSet::new();
+                        for &f in &e.faces {
+                            origins.extend(inner.faces.get(f)?.origins.iter().copied());
+                        }
+                        if origins.is_empty() {
+                            return None;
+                        }
+                        Some((origins.into_iter().collect(), None))
+                    }
+                    _ => None,
+                }
+            }
+            other => Some((vec![other], None)),
+        }
+    };
+    let mut faces = Vec::with_capacity(outer.faces.len());
+    for f in &outer.faces {
+        let mut origins = BTreeSet::new();
+        let mut kept = f.change == Change::Kept;
+        for &o in &f.origins {
+            let (os, change) = map_face(o)?;
+            origins.extend(os);
+            kept &= change.is_none_or(|c| c == Change::Kept);
+        }
+        let origins: Vec<FaceOrigin> = origins.into_iter().collect();
+        let change = if f.change == Change::Generated || !origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) {
+            Change::Generated
+        } else if origins.len() > 1 {
+            Change::Merged
+        } else if kept {
+            Change::Kept
+        } else {
+            Change::Modified
+        };
+        faces.push(FaceProv { origins, change });
+    }
+    crate::record::mark_shared_split(&mut faces);
+    let side = |s: &solidcore_record::brep::history::Side| -> Option<solidcore_record::brep::history::Side> {
+        let mut origins = Vec::new();
+        for &o in s.origins() {
+            origins.extend(map_face(o)?.0);
+        }
+        solidcore_record::brep::history::Side::new(origins)
+    };
+    let mut edges = Vec::with_capacity(outer.edges.len());
+    for e in &outer.edges {
+        let mut origins = BTreeSet::new();
+        for o in &e.origins {
+            match o {
+                EdgeOrigin::Edge { operand: 0, edge } => {
+                    origins.extend(inner.edges.get(*edge)?.origins.iter().cloned());
+                }
+                EdgeOrigin::Edge { .. } => {
+                    origins.insert(o.clone());
+                }
+                EdgeOrigin::Meet { a, b } => {
+                    origins.insert(EdgeOrigin::meet(side(a)?, side(b)?));
+                }
+            }
+        }
+        edges.push(EdgeProv { faces: e.faces.clone(), origins: origins.into_iter().collect() });
+    }
+    Some(History { operands: 1, faces, edges })
+}
+
 /// The history of `body` over the body `levels` rounds back ([`Rounds::before`] taken that many
 /// times), composed; `None` when a step has no record or history, or for no levels.
 fn down(body: &Body, levels: usize) -> Option<History> {
@@ -63,7 +157,7 @@ fn down(body: &Body, levels: usize) -> Option<History> {
         let step = at.history().filter(|h| h.operands == 1)?.clone();
         composed = Some(match composed {
             None => step,
-            Some(h) => h.substituted(0, &step).ok()?,
+            Some(h) => compose_rounds(&h, &step)?,
         });
         at = rounds.before.clone();
     }
@@ -106,7 +200,7 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
 /// body's record of rounds takes. `Ok(None)` when none does, or when the rounds are not on record
 /// down to that corner. A picked seam between earlier rounds is refused unless a new edge of
 /// the same radius meets it: it has no round of its own.
-pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64]) -> Result<Option<(Later, Vec<(usize, f64)>)>> {
+pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Option<(Later, Vec<(usize, f64)>)>> {
     // The rounds on record, latest first: each one's body before it and the body over that.
     let mut levels: Vec<(Rounds, History)> = Vec::new();
     while let Some(h) = down(body, levels.len() + 1) {
@@ -148,24 +242,28 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64]) -> Res
         return Ok(None);
     };
     let Some((base, chain)) = levels.get(level).map(|(r, h)| (r.before.clone(), h.clone())) else { return Ok(None) };
-    // Every round's edges from that level on, in `base`'s edge order.
-    let mut edges: Vec<(usize, f64)> = Vec::new();
+    // Every round's edges from that level on, in `base`'s edge order, with each feature's turn
+    // choice and chronological group (`0` for the earliest round at `levels[level]`, up to
+    // `level` for the latest earlier round at `levels[0]`, and `level + 1` for the new edges).
+    let mut edges: Vec<(usize, f64, crate::FilletTurn, u32)> = Vec::new();
     for (step, (r, _)) in levels.iter().enumerate().take(level + 1) {
         let inner = down(&r.before, level - step);
+        let group = u32::try_from(level - step).unwrap_or(u32::MAX);
         for (e, radius) in &r.edges {
             let at = match &inner {
                 None => Some(*e),
                 Some(h) => edge_origin(h, *e),
             };
             let Some(at) = at else { return Ok(None) };
-            edges.push((at, *radius));
+            edges.push((at, *radius, r.turn, group));
         }
     }
+    let new_group = u32::try_from(level + 1).unwrap_or(u32::MAX);
     let mut mapped = Vec::with_capacity(new.len());
     for (e, radius) in &new {
         let Some(at) = edge_origin(&chain, *e) else { return Ok(None) };
         mapped.push((*e, at));
-        edges.push((at, *radius));
+        edges.push((at, *radius, turn, new_group));
     }
     Ok(Some((Later { base, edges, chain, new: mapped, seams }, new)))
 }
@@ -181,7 +279,27 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64]) -> Res
 pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History> {
     let chain = &later.chain;
     let set = |p: &FaceProv| p.origins.iter().copied().collect::<BTreeSet<FaceOrigin>>();
-    let mut faces = Vec::with_capacity(h.faces.len());
+    let adj_of = |edges: &[EdgeProv], n: usize| -> Vec<Vec<usize>> {
+        let mut adj = vec![Vec::new(); n];
+        for e in edges {
+            for &f in &e.faces {
+                for &g in &e.faces {
+                    if f != g
+                        && let Some(list) = adj.get_mut(f)
+                        && !list.contains(&g)
+                    {
+                        list.push(g);
+                    }
+                }
+            }
+        }
+        adj
+    };
+    enum Slot {
+        Generated(FaceProv),
+        Match(Vec<usize>),
+    }
+    let mut slots = Vec::with_capacity(h.faces.len());
     for p in &h.faces {
         let origins = set(p);
         let new_edges: Vec<FaceOrigin> = later
@@ -193,11 +311,14 @@ pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History>
         if !new_edges.is_empty() {
             // The seams between rounds all of whose origins this face takes up.
             let replaced = later.seams.iter().filter(|s| {
-                chain.edges.get(**s).is_some_and(|e| e.faces.iter().all(|f| chain.faces.get(*f).is_some_and(|f| set(f).is_subset(&origins))))
+                chain
+                    .edges
+                    .get(**s)
+                    .is_some_and(|e| !e.faces.is_empty() && e.faces.iter().all(|f| chain.faces.get(*f).is_some_and(|f| set(f).is_subset(&origins))))
             });
             let mut all = new_edges;
             all.extend(replaced.map(|s| FaceOrigin::Edge { operand: 0, edge: *s }));
-            faces.push(crate::record::generated(all));
+            slots.push(Slot::Generated(crate::record::generated(all)));
             continue;
         }
         let candidates: Vec<usize> = if p.change == Change::Generated {
@@ -207,13 +328,74 @@ pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History>
                 .filter(|f| chain.faces.get(*f).is_some_and(|c| c.change != Change::Generated && c.origins.iter().any(|o| origins.contains(o))))
                 .collect()
         };
-        let change = match candidates[..] {
-            [] => return None,
-            [f] if p.change == Change::Kept && chain.faces.get(f).is_some_and(|c| c.change == Change::Kept) => Change::Kept,
-            [_] => Change::Modified,
-            _ => Change::Merged,
+        if candidates.is_empty() {
+            return None;
+        }
+        slots.push(Slot::Match(candidates));
+    }
+    // Disambiguate multi-patch earlier corners (e.g., an untouched earlier 6-patch Setback corner
+    // whose patches share the same edge-origin set): first by external neighbor origin sets
+    // (matching the setback ramps 1-to-1), then by already-unique matched neighbors (matching the
+    // interior quads 1-to-1).
+    let needs_disambig = slots
+        .iter()
+        .enumerate()
+        .any(|(i, s)| matches!(s, Slot::Match(c) if c.len() > 1) && h.faces.get(i).is_some_and(|p| p.change == Change::Generated));
+    if needs_disambig {
+        let h_adj = adj_of(&h.edges, h.faces.len());
+        let c_adj = adj_of(&chain.edges, chain.faces.len());
+        let ext_sig = |faces: &[FaceProv], adj: &[Vec<usize>], i: usize, own: &BTreeSet<FaceOrigin>| -> BTreeSet<Vec<FaceOrigin>> {
+            adj.get(i).into_iter().flatten().filter_map(|&nb| faces.get(nb)).map(set).filter(|s| s != own).map(|s| s.into_iter().collect()).collect()
         };
-        faces.push(FaceProv { origins: candidates.into_iter().map(|face| FaceOrigin::Face { operand: 0, face }).collect(), change });
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let Slot::Match(cands) = slot else { continue };
+            if cands.len() <= 1 || h.faces.get(i).is_none_or(|p| p.change != Change::Generated) {
+                continue;
+            }
+            let own = h.faces.get(i).map(set).unwrap_or_default();
+            let sig = ext_sig(&h.faces, &h_adj, i, &own);
+            let narrowed: Vec<usize> = cands.iter().copied().filter(|&f| ext_sig(&chain.faces, &c_adj, f, &own) == sig).collect();
+            if !narrowed.is_empty() {
+                *cands = narrowed;
+            }
+        }
+        let unique: Vec<Option<usize>> = slots
+            .iter()
+            .map(|s| match s {
+                Slot::Match(c) if c.len() == 1 => c.first().copied(),
+                _ => None,
+            })
+            .collect();
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let Slot::Match(cands) = slot else { continue };
+            if cands.len() <= 1 || h.faces.get(i).is_none_or(|p| p.change != Change::Generated) {
+                continue;
+            }
+            let known_nbs: Vec<usize> = h_adj.get(i).into_iter().flatten().filter_map(|&nb| unique.get(nb).copied().flatten()).collect();
+            if known_nbs.is_empty() {
+                continue;
+            }
+            let narrowed: Vec<usize> =
+                cands.iter().copied().filter(|&f| c_adj.get(f).is_some_and(|nbs| known_nbs.iter().all(|k| nbs.contains(k)))).collect();
+            if !narrowed.is_empty() {
+                *cands = narrowed;
+            }
+        }
+    }
+    let mut faces = Vec::with_capacity(h.faces.len());
+    for (p, slot) in h.faces.iter().zip(slots) {
+        match slot {
+            Slot::Generated(prov) => faces.push(prov),
+            Slot::Match(candidates) => {
+                let change = match candidates[..] {
+                    [] => return None,
+                    [f] if p.change == Change::Kept && chain.faces.get(f).is_some_and(|c| c.change == Change::Kept) => Change::Kept,
+                    [_] => Change::Modified,
+                    _ => Change::Merged,
+                };
+                faces.push(FaceProv { origins: candidates.into_iter().map(|face| FaceOrigin::Face { operand: 0, face }).collect(), change });
+            }
+        }
     }
     crate::record::mark_shared_split(&mut faces);
     // The body's faces under each result face, and the body's edges by the faces they separate.
@@ -615,5 +797,119 @@ mod tests {
         assert!(result.validity().is_empty(), "{:?}", result.validity());
         let v = crate::measure(&result).unwrap().volume;
         assert!((v - (before - removed)).abs() < 1e-6 * before, "{v} vs {}", before - removed);
+    }
+
+    /// Re-blending earlier rounds with a later fillet whose [`crate::FilletTurn`] differs must
+    /// keep each earlier Turn corner's own turn choice, so:
+    /// 1. an untouched Mitred turn does not silently flip to Swept (which also broke [`rebase`],
+    ///    dropping history and preventing later corners from re-blending);
+    /// 2. an untouched Swept turn does not silently flip back to Mitred; and
+    /// 3. when the later fillet itself introduces a new Turn corner alongside an earlier Mitred
+    ///    turn, the earlier corner stays Mitred while the new corner takes the later fillet's turn.
+    #[test]
+    fn reblend_preserves_earlier_turn_choice_and_history_on_notched_block() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        // 6-sided notched block (height 10): 45° convex Corner A at (0, -40), 45° concave Corner B
+        // at (15, -25), 90° convex Corner C at (15, -40) and Corner D at (30, -40).
+        let outline = Loop2::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, -40.0),
+            Vec2::new(15.0, -25.0),
+            Vec2::new(15.0, -40.0),
+            Vec2::new(30.0, -40.0),
+            Vec2::new(30.0, 0.0),
+        ]);
+        let block = crate::extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+        assert!((vol(&block) - 10_875.0).abs() < 1e-6);
+
+        let top_edges = [
+            Vec3::new(0.0, -20.0, 10.0),  // l1|top
+            Vec3::new(7.5, -32.5, 10.0),  // l2|top
+            Vec3::new(15.0, -32.5, 10.0), // l3|top
+            Vec3::new(22.5, -40.0, 10.0), // l4|top
+            Vec3::new(30.0, -20.0, 10.0), // l5|top
+        ];
+        let corner_c = Vec3::new(15.0, -40.0, 5.0);
+        let corner_d = Vec3::new(30.0, -40.0, 5.0);
+        let corner_a = Vec3::new(0.0, -40.0, 5.0);
+
+        // Corner B is at (15, -25), with material bisector (+sin 22.5°, +cos 22.5°).
+        // At horizontal distance s = 1 along that bisector (r = 2):
+        // - a Swept horn torus around the vertical edge sits at z = 8 + sqrt(3) (top) / 2 - sqrt(3) (bottom);
+        // - a Mitred pair of r = 2 cylinders meets along the bisector at distance d = sin(22.5°) from each wall,
+        //   so z = 8 + sqrt(4 - (2 - d)^2) ≈ 9.17655 (0.555 mm below the swept torus).
+        let half = 22.5_f64.to_radians();
+        let (bx, by) = (15.0 + half.sin(), -25.0 + half.cos());
+        let top_swept_pt = Vec3::new(bx, by, 8.0 + 3.0_f64.sqrt());
+        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - half.sin()).powi(2)).sqrt());
+        let bot_swept_pt = Vec3::new(bx, by, 2.0 - 3.0_f64.sqrt());
+        let has_face_at = |b: &Body, p: Vec3| b.face_at_point(p).unwrap().is_some();
+
+        // Oracles: all 8 edges blended at once in pure Mitre vs pure Auto.
+        let mut all_edges = top_edges.iter().map(|&p| (p, 2.0)).collect::<Vec<_>>();
+        all_edges.extend([(corner_c, 3.0), (corner_d, 2.0), (corner_a, 2.0)]);
+        let all_pts: Vec<Vec3> = all_edges.iter().map(|&(p, _)| p).collect();
+        let all_r: Vec<f64> = all_edges.iter().map(|&(_, r)| r).collect();
+        let oracle_mitre = crate::blend_smlib::fillet_each(&block, &all_pts, &all_r, crate::FilletTurn::Mitre).unwrap();
+        let oracle_auto = crate::blend_smlib::fillet_each(&block, &all_pts, &all_r, crate::FilletTurn::Auto).unwrap();
+        assert!(has_face_at(&oracle_mitre, top_mitre_pt) && !has_face_at(&oracle_mitre, top_swept_pt), "Mitre oracle is mitred at Corner B");
+        assert!(has_face_at(&oracle_auto, top_swept_pt) && !has_face_at(&oracle_auto, top_mitre_pt), "Auto oracle sweeps Corner B");
+        assert_eq!(oracle_auto.face_count(), oracle_mitre.face_count() + 1);
+
+        // 1. Fillet1 = Mitre, then Fillet2..4 = Auto: Corner B stays Mitred and rebase keeps
+        //    history alive so Fillet4 at the 45° acute Corner A also re-blends and succeeds.
+        let f1 = crate::blend_smlib::fillet(&block, &top_edges, 2.0, crate::FilletTurn::Mitre).unwrap();
+        assert!(has_face_at(&f1, top_mitre_pt) && !has_face_at(&f1, top_swept_pt));
+        let f2 = crate::blend_smlib::fillet(&f1, &[corner_c], 3.0, crate::FilletTurn::Auto).unwrap();
+        assert!(f2.validity().is_empty(), "{:?}", f2.validity());
+        assert!(f2.history().is_some(), "f2 must keep rebased history over f1");
+        assert!(has_face_at(&f2, top_mitre_pt) && !has_face_at(&f2, top_swept_pt), "Corner B must remain Mitred after f2");
+        let f3 = crate::blend_smlib::fillet(&f2, &[corner_d], 2.0, crate::FilletTurn::Auto).unwrap();
+        assert!(f3.validity().is_empty(), "{:?}", f3.validity());
+        assert!(f3.history().is_some(), "f3 must keep rebased history over f2");
+        assert!(has_face_at(&f3, top_mitre_pt) && !has_face_at(&f3, top_swept_pt), "Corner B must remain Mitred after f3");
+        let f4 = crate::blend_smlib::fillet(&f3, &[corner_a], 2.0, crate::FilletTurn::Auto).unwrap();
+        assert!(f4.validity().is_empty(), "{:?}", f4.validity());
+        assert!(f4.history().is_some(), "f4 must keep rebased history over f3");
+        assert!(has_face_at(&f4, top_mitre_pt) && !has_face_at(&f4, top_swept_pt), "Corner B must remain Mitred after f4");
+        assert_eq!(f4.face_count(), oracle_mitre.face_count());
+        assert!((vol(&f4) - vol(&oracle_mitre)).abs() < 1e-6, "{} vs {}", vol(&f4), vol(&oracle_mitre));
+
+        // 2. Reverse direction: Fillet1 = Auto (Swept Corner B), then Fillet2..4 = Mitre.
+        let g1 = crate::blend_smlib::fillet(&block, &top_edges, 2.0, crate::FilletTurn::Auto).unwrap();
+        assert!(has_face_at(&g1, top_swept_pt) && !has_face_at(&g1, top_mitre_pt));
+        let g2 = crate::blend_smlib::fillet(&g1, &[corner_c], 3.0, crate::FilletTurn::Mitre).unwrap();
+        assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+        assert!(g2.history().is_some(), "g2 must keep rebased history over g1");
+        assert!(has_face_at(&g2, top_swept_pt) && !has_face_at(&g2, top_mitre_pt), "Corner B must stay Swept after g2");
+        let g3 = crate::blend_smlib::fillet(&g2, &[corner_d], 2.0, crate::FilletTurn::Mitre).unwrap();
+        assert!(g3.history().is_some(), "g3 must keep rebased history over g2");
+        assert!(has_face_at(&g3, top_swept_pt) && !has_face_at(&g3, top_mitre_pt), "Corner B must stay Swept after g3");
+        let g4 = crate::blend_smlib::fillet(&g3, &[corner_a], 2.0, crate::FilletTurn::Mitre).unwrap();
+        assert!(g4.validity().is_empty(), "{:?}", g4.validity());
+        assert!(g4.history().is_some(), "g4 must keep rebased history over g3");
+        assert!(has_face_at(&g4, top_swept_pt) && !has_face_at(&g4, top_mitre_pt), "Corner B must stay Swept after g4");
+        assert_eq!(g4.face_count(), oracle_auto.face_count());
+        assert!((vol(&g4) - vol(&oracle_auto)).abs() < 1e-6, "{} vs {}", vol(&g4), vol(&oracle_auto));
+
+        // 3. Mixed turns in one reblend: f1 (Mitre on top) followed by an Auto fillet that touches
+        //    Corner C AND adds a new Turn corner at bottom Corner B (l2|bottom, l3|bottom).
+        let bottom_b = [Vec3::new(7.5, -32.5, 0.0), Vec3::new(15.0, -32.5, 0.0)];
+        let h2 = crate::blend_smlib::fillet(&f1, &[corner_c, bottom_b[0], bottom_b[1]], 2.0, crate::FilletTurn::Auto).unwrap();
+        assert!(h2.validity().is_empty(), "{:?}", h2.validity());
+        assert!(h2.history().is_some(), "h2 must keep rebased history over f1");
+        assert!(has_face_at(&h2, top_mitre_pt) && !has_face_at(&h2, top_swept_pt), "top Corner B from f1 must remain Mitred");
+        assert!(has_face_at(&h2, bot_swept_pt), "new bottom Corner B from h2 must be Swept");
+
+        // 4. Two sequential unequal-radius Setback corners (Corner C R=3, then Corner D R=3)
+        //    followed by Corner A R=2: history composes and rebases cleanly across both Setbacks.
+        let s3 = crate::blend_smlib::fillet(&f2, &[corner_d], 3.0, crate::FilletTurn::Auto).unwrap();
+        assert!(s3.validity().is_empty(), "{:?}", s3.validity());
+        assert!(s3.history().is_some(), "s3 must keep rebased history across prior Setback corner");
+        assert!(has_face_at(&s3, top_mitre_pt) && !has_face_at(&s3, top_swept_pt));
+        let s4 = crate::blend_smlib::fillet(&s3, &[corner_a], 2.0, crate::FilletTurn::Auto).unwrap();
+        assert!(s4.validity().is_empty(), "{:?}", s4.validity());
+        assert!(s4.history().is_some(), "s4 must keep rebased history across two Setback corners");
+        assert!(has_face_at(&s4, top_mitre_pt) && !has_face_at(&s4, top_swept_pt));
     }
 }

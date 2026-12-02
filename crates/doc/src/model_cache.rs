@@ -578,7 +578,7 @@ impl Writer {
         self.body_index.entry(key(body)).or_insert(first);
         let (mut at, mut of) = (body.clone(), first);
         // Down the rounds, until a body made on one already written.
-        while let Some((before, edges)) = at.rounds().map(|(b, e)| (b.clone(), e.to_vec())) {
+        while let Some((before, edges, turn)) = at.rounds().map(|(b, e, t)| (b.clone(), e.to_vec(), t)) {
             let (i, new) = match self.body_index.get(&key(&before)) {
                 Some(i) => (*i, false),
                 None => {
@@ -587,7 +587,12 @@ impl Writer {
                     (self.bodies.len() - 1, true)
                 }
             };
-            self.rounds.push(json!({"body": of, "before": i, "edges": edges}));
+            let turn = match turn {
+                solidcraft_kernel::FilletTurn::Mitre => "mitre",
+                solidcraft_kernel::FilletTurn::Swept => "swept",
+                solidcraft_kernel::FilletTurn::Auto => "auto",
+            };
+            self.rounds.push(json!({"body": of, "before": i, "edges": edges, "turn": turn}));
             if !new {
                 break;
             }
@@ -1239,13 +1244,22 @@ impl SavedModel {
         let refused = || bad("saved model: rounds");
         let list = self.records.get("rounds").and_then(Json::as_array).filter(|l| l.len() <= self.bodies.len()).ok_or_else(refused)?;
         let place = |v: Option<&Json>| v.and_then(Json::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < self.bodies.len());
-        // Per body, the body its rounds were made on and their edges.
-        let mut made: Vec<Option<(usize, Vec<(usize, f64)>)>> = vec![None; self.bodies.len()];
+        // Per body, the body its rounds were made on, their edges, and their turn choice.
+        let mut made: Vec<Option<(usize, Vec<(usize, f64)>, solidcraft_kernel::FilletTurn)>> = vec![None; self.bodies.len()];
         for r in list {
             let (body, before) = (place(r.get("body")).ok_or_else(refused)?, place(r.get("before")).ok_or_else(refused)?);
             let edges: Vec<(usize, f64)> = serde_json::from_value(r.get("edges").cloned().ok_or_else(refused)?).map_err(|_| refused())?;
+            let turn = match r.get("turn") {
+                None => solidcraft_kernel::FilletTurn::Mitre,
+                Some(v) => match v.as_str() {
+                    Some("mitre") => solidcraft_kernel::FilletTurn::Mitre,
+                    Some("swept") => solidcraft_kernel::FilletTurn::Swept,
+                    Some("auto") => solidcraft_kernel::FilletTurn::Auto,
+                    _ => return Err(refused()),
+                },
+            };
             match made.get_mut(body) {
-                Some(slot @ None) => *slot = Some((before, edges)),
+                Some(slot @ None) => *slot = Some((before, edges, turn)),
                 _ => return Err(refused()),
             }
         }
@@ -1262,7 +1276,7 @@ impl SavedModel {
                     *on = true;
                 }
                 match made.get(at).and_then(Option::as_ref) {
-                    Some((before, _)) => at = *before,
+                    Some((before, _, _)) => at = *before,
                     None => break,
                 }
                 if on_chain.get(at).copied().unwrap_or(false) {
@@ -1273,10 +1287,10 @@ impl SavedModel {
                 if let Some(on) = on_chain.get_mut(k) {
                     *on = false;
                 }
-                let Some(Some((before, edges))) = made.get(k) else { continue };
+                let Some(Some((before, edges, turn))) = made.get(k) else { continue };
                 let before = bodies.get(*before).cloned().ok_or_else(refused)?;
                 let body = bodies.get(k).cloned().ok_or_else(refused)?;
-                *bodies.get_mut(k).ok_or_else(refused)? = body.with_rounds_of(&before, edges.clone())?;
+                *bodies.get_mut(k).ok_or_else(refused)? = body.with_rounds_of(&before, edges.clone(), *turn)?;
             }
         }
         Ok(bodies)
@@ -1947,5 +1961,64 @@ mod tests {
         assert_eq!(w.surface_sheets(&st_neg), Some(vec![1]), "-0.0 sheet must not reuse +0.0 index");
         assert_eq!(w.surface_sheets(&st_neg_again), Some(vec![1]), "bit-identical -0.0 sheet must reuse its index");
         assert_eq!(w.surface_sheets.len(), 2);
+    }
+
+    #[test]
+    fn saved_model_round_trips_rounds_turn_and_defaults_missing_turn_to_mitre() {
+        let mut doc = Document::new("rounds turn cache");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let orig = st.bodies.first().expect("filleted block");
+        let (_, orig_edges, orig_turn) = orig.body.rounds().expect("rounds recorded on filleted body");
+        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::Auto);
+
+        let saved = model.saved(&doc).expect("saved model");
+        let adopted = Model::adopt(&doc, &saved).expect("adopt with turn");
+        let st_restored = adopted.state();
+        let restored = st_restored.bodies.first().expect("restored block");
+        let (_, restored_edges, restored_turn) = restored.body.rounds().expect("restored rounds");
+        assert_eq!(restored_edges, orig_edges);
+        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::Auto);
+
+        // Older saved models without a `"turn"` key in `"rounds"` default cleanly to Mitre.
+        let mut legacy = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        for r in legacy.records["rounds"].as_array_mut().expect("rounds array") {
+            r.as_object_mut().expect("round object").remove("turn");
+        }
+        let legacy_adopted = Model::adopt(&doc, &legacy).expect("adopt legacy rounds without turn");
+        let st_legacy = legacy_adopted.state();
+        let legacy_block = st_legacy.bodies.first().expect("legacy block");
+        let (_, _, legacy_turn) = legacy_block.body.rounds().expect("legacy rounds");
+        assert_eq!(legacy_turn, solidcraft_kernel::FilletTurn::Mitre);
     }
 }

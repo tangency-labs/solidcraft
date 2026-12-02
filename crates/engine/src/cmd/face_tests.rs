@@ -613,7 +613,7 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     run(&mut s, "solid.fillet", json!({"body":"Block","edges":[[5,10,10]],"radius":1}));
     let rounded = s.model.state();
     let block = rounded.body("Block").unwrap();
-    let (before, edges) = block.body.rounds().expect("fillet over the box");
+    let (before, edges, turn) = block.body.rounds().expect("fillet over the box");
     let names = solidcraft_doc::naming::face_names(block);
     let cap = block.body.face_at_point(Vec3::new(5., 5., 10.)).unwrap().unwrap();
     let out = run(&mut s, "solid.transform_face", json!({"body":"Block","face":names[cap],"translate":[2,0,0]}));
@@ -629,9 +629,10 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     assert_eq!(solidcraft_doc::naming::face_names(after), names);
     // The evaluator passes the original fillet through on a no-op. Its rounds still have
     // the fillet history over the sharp box, not identity history over the rounded one.
-    let (sharp, restored_edges) = after.body.rounds().unwrap();
+    let (sharp, restored_edges, restored_turn) = after.body.rounds().unwrap();
     assert_eq!(sharp.record(), before.record());
     assert_eq!(restored_edges, edges);
+    assert_eq!(restored_turn, turn);
     assert_eq!(after.body.history(), block.body.history());
 }
 
