@@ -3,8 +3,9 @@
 //! are kept (and reported as redundant) or not added at all; only constraints that conflict
 //! with the sketch are refused.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;

@@ -30,9 +30,9 @@ pub(crate) fn thread_size_references(source: &str) -> Vec<String> {
     if is_literal_thread_size(source) { Vec::new() } else { crate::text_params::references(source) }
 }
 
+/// A designation the thread service reads is the size itself, not an expression to evaluate.
 fn is_literal_thread_size(source: &str) -> bool {
-    crate::parse_tapped_thread(source).is_some()
-        || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+    crate::read_thread(source).is_ok()
 }
 
 impl FeatureKind {
@@ -409,6 +409,11 @@ impl Document {
 
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
+        self.free_d_names().next().unwrap_or_else(|| "d1".into())
+    }
+
+    /// Available model parameter names in order, including when an edit adds several inputs.
+    pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
         let driven: Vec<&str> = self
@@ -422,8 +427,7 @@ impl Document {
             .map(String::as_str)
             .collect();
         let taken = numbers_after("d", self.taken_names().chain(driven));
-        let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
-        format!("d{n}")
+        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -1411,6 +1415,13 @@ impl Document {
                 }
             }
         }
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                    out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
+                }
+            }
+        }
         for c in &self.components {
             if c.metadata.bom_quantity().is_some_and(|e| expr::references(e).iter().any(|r| r == name)) {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
@@ -1649,6 +1660,22 @@ impl Document {
                 if r != *e {
                     *e = r;
                     n += 1;
+                }
+            }
+        }
+        for study in &mut self.assembly.studies {
+            for pk in &mut study.params {
+                let target_is_text = texts.contains(&pk.name);
+                if pk.name == old {
+                    pk.name = new.to_string();
+                    n += 1;
+                }
+                if !text && !target_is_text {
+                    let r = rename(&pk.value, old, new);
+                    if r != pk.value {
+                        pk.value = r;
+                        n += 1;
+                    }
                 }
             }
         }
@@ -2272,7 +2299,7 @@ pub(crate) mod param_rows_tests {
 
     fn cube(sizes: [&str; 3]) -> FeatureKind {
         let [length, width, height] = sizes.map(Expr::new);
-        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false }
+        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false, turn: None }
     }
 
     /// A feature as `add_feature` makes one, to give another id, name, kind and input names.
@@ -2553,5 +2580,28 @@ pub(crate) mod param_rows_tests {
         // `p0` lists every feature, in timeline order.
         let all: Vec<String> = (0..features).map(|i| format!("Feature:F{i}")).collect();
         assert_eq!(rows[0].used_by, all);
+    }
+
+    #[test]
+    fn renaming_numeric_param_keeps_text_study_param_values_unchanged() {
+        let mut doc = Document::new("rename-study-param");
+        doc.set_param("width", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "width", None).unwrap();
+        doc.set_param("height", "20 mm", None, None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![
+                crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "width".into() },
+                crate::motion::StudyParamKey { step: 0, name: "height".into(), value: "width * 2".into() },
+            ],
+        });
+        doc.rename_param("width", "span").unwrap();
+        let pks = &doc.assembly.studies[0].params;
+        assert_eq!(pks[0].value, "width");
+        assert_eq!(pks[1].value, "span * 2");
     }
 }

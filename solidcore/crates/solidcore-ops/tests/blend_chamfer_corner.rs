@@ -885,3 +885,74 @@ fn a_notched_loop_s_chamfer_wider_than_the_notch_s_side_edges_builds() {
         assert_eq!(body.counts().unwrap()[0], 18, "{a} x {b}");
     }
 }
+
+/// solidcore#3496 (SolidCraft T-3700): a 7 x 7 x 29 block whose foot is bevelled 4 x 4 on its
+/// +X and +Y sides, the bevels' corner cut by the facet `x + y - 2 z = 14 - 2 (4 + 0.612)`
+/// (its apex 0.612 above the bevels, on the block's vertical +X+Y edge), held at `tolerance`:
+/// the piece of an imported part's foot the issue's chamfer runs onto (its STEP gave 0.01).
+fn bevelled_foot(tolerance: f64) -> Body {
+    let cut = |b: &Body, origin: [f64; 3], u_axis: [f64; 3], v_axis: [f64; 3]| {
+        let tool = solidcore_ops::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        // the part behind the plane: its normal u x v points out of what is kept
+        solidcore_ops::split::split_body(b, &tool)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let b = make_box([0.0; 3], [7.0, 7.0, 29.0]).unwrap();
+    let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]);
+    let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
+    let b = cut(&b, [7.0, 7.0, 4.612], [1.0, 1.0, 1.0], [1.0, -1.0, 0.0]);
+    let (mut record, _) = b.to_record().unwrap();
+    record.tolerance = tolerance;
+    for e in &mut record.edges {
+        e.tolerance = e.tolerance.max(tolerance);
+    }
+    for v in &mut record.vertices {
+        v.tolerance = v.tolerance.max(tolerance);
+    }
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// The block's vertical +X+Y edge chamfered `d = 2`, wider than the facet's 1.224 on each wall,
+/// so the chamfer's foot runs past the facet onto both bevels. The chamfer takes off what lies
+/// past the plane `x + y = 14 - d`; with `s = x + y`, its section at height z is the corner's
+/// triangle `d^2 / 2 = 2` where the corner is whole (z >= 4.612), less what the facet
+/// (`s <= 4.776 + 2 z`) and below z = 4 the bevels (`x, y <= 3 + z`) took first: `2 - (9.224 -
+/// 2 z)^2 / 2` on [4, 4.612] and `(2 z - 6)^2 / 2 - 1.224^2 / 2` on [3.612, 4]. In all
+/// `2 x 24.388 + (1.224 - 1.224^3 / 12) + ((8 - 1.224^3) / 12 - 0.388 x 1.224^2 / 2)`, about
+/// 50.0704, and one face more. 0.52.0 built it at the imported part's 0.01; #23101's exact chamfer
+/// plane refused it from 0.53.0 ("a blend past its faces lies on the body's boundary away from
+/// its creases") once the part's tolerance reached about 0.0075.
+#[test]
+fn a_chamfer_past_a_bevelled_foot_s_corner_facet_builds_at_an_imported_tolerance() {
+    all_fixes();
+    let e3: f64 = 1.224 * 1.224 * 1.224;
+    let want =
+        2.0 * 24.388 + (1.224 - e3 / 12.0) + ((8.0 - e3) / 12.0 - 0.388 * 1.224 * 1.224 / 2.0);
+    for tolerance in [1e-5, 0.01, 0.02] {
+        let b = bevelled_foot(tolerance);
+        let before = b.volume(1e-10).unwrap();
+        let faces = b.counts().unwrap()[0];
+        let e = edge_at(&b, [7.0, 7.0, 16.5]);
+        let r = blend(&b, Blend::Chamfer, &[e], &[2.0], &[], Corners::Filled);
+        assert!(r.is_ok(), "tolerance {tolerance}: {r:?}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "tolerance {tolerance}"
+        );
+        let removed = before - b.volume(1e-10).unwrap();
+        assert!(
+            (removed - want).abs() <= 1e-6 * want,
+            "tolerance {tolerance}: {removed} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], faces + 1, "tolerance {tolerance}");
+    }
+}
