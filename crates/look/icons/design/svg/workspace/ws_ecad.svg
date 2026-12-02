@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>ECAD</title>
+  <path d="M12 21 L32 32 L32 54 L12 43 Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M52 21 L32 32 L32 54 L52 43 Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M32 10 L52 21 L32 32 L12 21 Z" fill="#e5d99b" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M26 19 L38 25 L32 28 L20 22 Z" fill="#34465b"/>
+  <path d="M16 18 L20 20 M44 25 L38 22 M28 26 L28 29 M36 15 L32 17" stroke="#a28200" stroke-width="1.5" stroke-linecap="round"/>
+  <circle cx="16" cy="18" r="1.5" fill="#a28200"/>
+  <circle cx="44" cy="25" r="1.5" fill="#a28200"/>
+  <circle cx="28" cy="29" r="1.5" fill="#a28200"/>
+  <circle cx="36" cy="15" r="1.5" fill="#a28200"/>
+</svg>

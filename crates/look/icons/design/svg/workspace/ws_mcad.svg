@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>MCAD</title>
+  <path d="M12 21 L32 32 L32 54 L12 43 Z" fill="#328bd3" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M52 21 L32 32 L32 54 L52 43 Z" fill="#236ead" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M32 10 L52 21 L32 32 L12 21 Z" fill="#b9ddf8" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M25 21 A 7 4 0 1 0 39 21 A 7 4 0 1 0 25 21 Z" fill="#34465b"/>
+</svg>

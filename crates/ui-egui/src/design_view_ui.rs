@@ -127,8 +127,8 @@ pub(crate) fn view_menu_rows(app: &SolveApp, window_rows: &[Item]) -> Vec<Item> 
 }
 
 /// The plus menu retains the original view glyphs and their theme-derived colours.
-pub fn plus_menu(dark: bool) -> Vec<Item> {
-    let kind = |id, label: &'static str, icon: &'static str| {
+pub fn plus_menu(app: &SolveApp, dark: bool) -> Vec<Item> {
+    let view_kind_item = |id: &'static str, label: &'static str, icon: &'static str| {
         let mut item = tab_menu_item(id, label, "", icon);
         let ink = crate::workspace::view_icon_colour(label, dark);
         item.icon = ui_kit::ItemIcon::paint_named(icon, move |p, r, opacity| {
@@ -138,12 +138,24 @@ pub fn plus_menu(dark: bool) -> Vec<Item> {
         });
         item
     };
+    let mode_item = |id: &'static str, label: &'static str, icon: &'static str, active: bool| {
+        let mut item = tab_menu_item(id, label, "", icon);
+        item.checked = Some(active);
+        item
+    };
     vec![
         Item::heading("Open as a view"),
-        kind("plus.model", "Model", "model"),
-        kind("plus.sheet", "Sheet", "sheet"),
-        kind("plus.render", "Render", "render"),
-        kind("plus.animation", "Animation", "animation"),
+        view_kind_item("plus.model", "Model", "model"),
+        view_kind_item("plus.sheet", "Sheet", "sheet"),
+        view_kind_item("plus.render", "Render", "render"),
+        view_kind_item("plus.animation", "Animation", "animation"),
+        Item::sep(),
+        mode_item("plus.mcad", "MCAD", "ws_mcad", app.ui.active_mode == crate::ActiveMode::Mcad),
+        mode_item("plus.sim", "SIM", "ws_sim", app.ui.active_mode == crate::ActiveMode::Sim),
+        mode_item("plus.ecad", "ECAD", "ws_ecad", app.ui.active_mode == crate::ActiveMode::Ecad),
+        mode_item("plus.cam", "CAM", "ws_cam", app.ui.active_mode == crate::ActiveMode::Cam),
+        mode_item("plus.data", "DATA", "ws_data", app.ui.active_mode == crate::ActiveMode::Data),
+        mode_item("plus.tree", "TREE", "ws_tree", app.ui.active_mode == crate::ActiveMode::Tree),
         Item::sep(),
         tab_menu_item(PLUS_BESIDE, "Another angle of this view", "", "tiles"),
         tab_menu_item(PLUS_DUPLICATE, "Duplicate this view", "", "duplicate"),
@@ -368,6 +380,15 @@ fn plus_row(app: &mut SolveApp, id: &str) -> bool {
     if crate::sheet_views::menu_action(app, id) {
         return true;
     }
+    match id {
+        "plus.mcad" => { app.ui.active_mode = crate::ActiveMode::Mcad; return true; }
+        "plus.sim" => { app.ui.active_mode = crate::ActiveMode::Sim; return true; }
+        "plus.ecad" => { app.ui.active_mode = crate::ActiveMode::Ecad; return true; }
+        "plus.cam" => { app.ui.active_mode = crate::ActiveMode::Cam; return true; }
+        "plus.data" => { app.ui.active_mode = crate::ActiveMode::Data; return true; }
+        "plus.tree" => { app.ui.active_mode = crate::ActiveMode::Tree; return true; }
+        _ => {}
+    }
     if let Some(kind) = id.strip_prefix("plus.").and_then(ViewKind::from_key) {
         // A Model view is another angle on the design, so "+ Model" always opens a new one; the
         // Render workspace is one place, so it is reused.
@@ -552,7 +573,8 @@ mod tests {
 
     #[test]
     fn menu_ids_are_unique_and_plus_rows_name_every_kind() {
-        let plus = plus_menu(false);
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Services::default());
+        let plus = plus_menu(&app, false);
         let layouts = layout_menu();
         let view = view_menu_definition();
         let ids: Vec<&str> = view.iter().chain(plus.iter()).chain(layouts.iter()).filter(|r| !r.is_sep()).map(|r| r.id.as_str()).collect();
@@ -578,7 +600,8 @@ mod tests {
     fn tab_and_view_menu_rows_name_their_keys_as_the_platform_names_them() {
         let close = view_menu_definition().into_iter().find(|item| item.id == VIEW_CLOSE).expect("the view menu closes a view");
         assert_eq!(close.shortcut, crate::ui_kit::chord_label("Ctrl+W"), "the row names its key for the platform");
-        let reopen = plus_menu(false).into_iter().find(|item| item.id == PLUS_REOPEN).expect("the plus menu reopens a view");
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Services::default());
+        let reopen = plus_menu(&app, false).into_iter().find(|item| item.id == PLUS_REOPEN).expect("the plus menu reopens a view");
         assert_eq!(reopen.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+T"), "and so does that one");
     }
 

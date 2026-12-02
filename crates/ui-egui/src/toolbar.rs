@@ -260,8 +260,9 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let version = format!("v{}", crate::update::current_version());
             let url = crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build());
             let file_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")).unwrap_or(false));
+            let quick_access = app.toolbar_custom.quick_access.clone();
             let quick_ids: Vec<_> =
-                app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
+                quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
             let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
             let palette_shortcut = crate::keymap::display_for(app, "ui.palette");
             // Narrow windows retain Save; Undo and Redo remain available from their shortcuts and menus.
@@ -1989,6 +1990,19 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let labels = app.preferences.ribbon_labels;
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
     let RibbonShape { floating, cards, r, ws, folded } = shape;
+    if app.ui.active_mode != crate::ActiveMode::Mcad {
+        let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };
+        if floating {
+            for card in [ws, cards.ribbon] {
+                let frame = host.frame(ui.ctx(), t.toolbar, crate::frame::Side::Left);
+                host.paint_background(ui.painter(), frame, card);
+                ui.interact(card, ui.scope_id().with(("shell_card", card.left().to_bits())), Sense::click_and_drag());
+            }
+        }
+        app.shell.cards = vec![ws, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max)];
+        crate::scenario::publish_rect("ribbon:empty", cards.ribbon);
+        return None;
+    }
     {
         let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };
         if floating {

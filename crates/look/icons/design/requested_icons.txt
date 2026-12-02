@@ -270,6 +270,7 @@ plane_two_edges	false
 plastic_assign	false
 plastic_rule	false
 play	false
+plugin:aluminum-extrusions:icons/extrusion.svg:ad84dc12db968c37	false
 plus	false
 point	false
 point_along_path	false

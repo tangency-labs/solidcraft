@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>DATA</title>
+  <path d="M12 21 L32 32 L32 54 L12 43 Z" fill="#f1d2af" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M52 21 L32 32 L32 54 L52 43 Z" fill="#c06f00" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M32 10 L52 21 L32 32 L12 21 Z" fill="#e5d99b" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M18 30 L22 32 L22 44 L18 42 Z" fill="#a45000"/>
+  <path d="M24 28 L28 30 L28 47 L24 45 Z" fill="#a45000"/>
+  <path d="M36 30 L40 28 L40 42 L36 44 Z" fill="#826700"/>
+  <path d="M42 27 L46 25 L46 45 L42 47 Z" fill="#826700"/>
+</svg>

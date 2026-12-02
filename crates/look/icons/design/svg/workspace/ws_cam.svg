@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>CAM</title>
+  <path d="M12 21 L32 32 L32 54 L12 43 Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M52 21 L32 32 L32 54 L52 43 Z" fill="#8e9faf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M32 10 L52 21 L32 32 L12 21 Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M20 22 L28 18 L36 22 L44 18" fill="none" stroke="#c06f00" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M42 6 L46 8 L46 19 L42 17 Z" fill="#b9ddf8" stroke="#34465b" stroke-width="1.5"/>
+  <circle cx="44" cy="18" r="2" fill="#a45000"/>
+</svg>

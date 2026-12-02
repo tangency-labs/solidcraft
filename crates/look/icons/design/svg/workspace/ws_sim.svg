@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>SIM</title>
+  <path d="M32 10 L52 21 L32 32 L12 21 Z" fill="#a45000" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M32 10 L42 15.5 L32 21 L22 15.5 Z" fill="#c06f00"/>
+  <path d="M32 10 L37 12.75 L32 15.5 L27 12.75 Z" fill="#f1d2af"/>
+  <path d="M12 21 L32 32 L32 54 L12 43 Z" fill="#328bd3" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M12 21 L32 43 M12 32 L32 54 M22 15.5 L22 48.5 M12 43 L32 32" stroke="#34465b" stroke-width="1.5" fill="none"/>
+  <path d="M52 21 L32 32 L32 54 L52 43 Z" fill="#236ead" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round"/>
+  <path d="M52 21 L32 43 M52 32 L32 54 M42 15.5 L42 48.5 M52 43 L32 32" stroke="#34465b" stroke-width="1.5" fill="none"/>
+</svg>
