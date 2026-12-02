@@ -490,7 +490,8 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
 /// `material.assign` takes its bodies and one of `material` and `entry`.
 fn bodies_and_material_required(schema: &mut Schema) {
     require_keys(schema, &["bodies"]);
-    schema.insert("oneOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
+    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
