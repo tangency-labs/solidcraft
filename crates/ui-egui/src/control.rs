@@ -5776,7 +5776,9 @@ pub(crate) mod tests {
         let edge = h.app.session.execute("model.edges", &json!({"body": "Body1"})).expect("edges")["edges"][0].clone();
         let face_name = face["name"].as_str().expect("face name").to_string();
         let edge_name = edge["name"].as_str().expect("edge name").to_string();
-        let vec3 = |v: &Value| solidcore_record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
+        let vec3 = |v: &Value| {
+            solidcraft_kernel::api::record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0))
+        };
         let face_sel = Sel::Face { body: "Body1".into(), index: face["index"].as_u64().unwrap_or(0) as usize, point: vec3(&face["centroid"]) };
         let edge_sel = Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: vec3(&edge["mid"]) };
         let body_sel = Sel::Body { name: "Body1".into() };
