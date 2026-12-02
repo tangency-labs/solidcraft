@@ -214,7 +214,23 @@ fn a_scale_reads_and_writes_as_paper_to_model() {
     }
 }
 
-/// The fitted scale is the largest ISO 5455 preset at which the view fits: W07's 100 x 20 front
+/// The presets are ISO 5455's recommended scales with 1.5:1, 1:3, 1:4, 1:6 and 1:8 added: between 2:1 and 1:10
+/// ISO 5455's steps halve or more, and a view would jump past the size that fits. Nothing else is added.
+#[test]
+fn the_presets_are_iso_5455s_with_steps_between_2_1_and_1_10() {
+    let texts: Vec<String> = PRESETS.iter().map(ToString::to_string).collect();
+    let expected = [
+        "50:1", "20:1", "10:1", "5:1", "2:1", "1.5:1", "1:1", "1:2", "1:3", "1:4", "1:5", "1:6", "1:8", "1:10", "1:20", "1:50", "1:100", "1:200", "1:500",
+        "1:1000", "1:2000", "1:5000", "1:10000",
+    ];
+    assert_eq!(texts, expected);
+    // A view that fits at 1.5:1 but not 2:1 takes 1.5:1, no longer 1:1; one that just misses 1:5 takes 1:6.
+    let a3 = Vec2::new(400.0, 277.0);
+    assert_eq!(Scale::fit(Vec2::new(250.0, 10.0), a3).map(|s| s.to_string()), Some("1.5:1".into()));
+    assert_eq!(Scale::fit(Vec2::new(2001.0, 10.0), a3).map(|s| s.to_string()), Some("1:6".into()));
+}
+
+/// The fitted scale is the largest preset at which the view fits: W07's 100 x 20 front
 /// view fits an A3 drawing area at 2:1 (5:1 would be 500 mm wide), exactly fitting counts, and a
 /// view too large for every preset gets none.
 #[test]
@@ -229,7 +245,7 @@ fn the_fitted_scale_is_the_largest_preset_that_fits() {
     // An exact fit at a reduction counts though its factor rounds: 1675.75 * 0.2 is 335.15000000000003.
     let room = Vec2::new(335.15, 1000.0);
     assert_eq!(Scale::fit(Vec2::new(1675.75, 1.0), room).map(|s| s.to_string()), Some("1:5".into()));
-    // The presets run largest first, each a 1, 2 or 5 step.
+    // The presets run largest first.
     assert!(PRESETS.windows(2).all(|w| w[0].factor() > w[1].factor()));
     // A size of 0 sets no limit that way: a line fits by its length, a point at the largest preset.
     assert_eq!(Scale::fit(Vec2::new(0.0, 20.0), a3).map(|s| s.to_string()), Some("10:1".into()));
