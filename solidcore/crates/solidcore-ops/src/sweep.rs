@@ -61,7 +61,7 @@ use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
 use solidcore::sweep::point_dome::dome_wall_net;
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
-    build_faces, line_placements, section_past_corner, sweep_along_segments,
+    build_faces, line_placements, section_past_corner, segments_square_to, sweep_along_segments,
     sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::SkinEnd;
@@ -1119,16 +1119,65 @@ fn past_corner_along(
     section: &[PathPiece],
     path: &[PathPiece],
 ) -> solidcore::Result<Option<Error>> {
+    past_corner_where(k, section, path, |_| true)
+}
+
+/// [`past_corner_along`] for a sweep kept upright about `up` ([`SweepFrame::Upright`]), along a
+/// path of lines and arcs lying square to `up` ([`segments_square_to`], to [`DRAFT`]'s parallel
+/// tolerance). There the upright frame turns the section about `up` as the path turns, as
+/// [`SweepFrame::Follow`] does, so the section carried round each arc is the same and passes
+/// its centre the same way (tangency-labs/solidcraft#23824). `None` for any other path: off that
+/// plane the upright section no longer turns with the path, and the test does not apply.
+fn past_corner_upright(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+    up: Vec3,
+) -> solidcore::Result<Option<Error>> {
+    past_corner_where(k, section, path, |segs| {
+        segments_square_to(segs, up, DRAFT.parallel)
+    })
+}
+
+/// [`past_corner`] along `path` as [`past_corner_along`] takes it, when its segments pass
+/// `keep`; `None` for any other path.
+fn past_corner_where(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+    keep: impl Fn(&[path::Segment]) -> bool,
+) -> solidcore::Result<Option<Error>> {
     if path::path_as_arc(k, path, &PATH)? != PathShape::Not {
         return Ok(None);
     }
-    if let PathShape::Is(segs) = path::path_as_segments(k, path, &PATH)? {
-        return past_corner(k, section, &segs);
+    let segs = match path::path_as_segments(k, path, &PATH)? {
+        PathShape::Is(segs) => segs,
+        _ => match path::path_as_closed_segments(k, path, &PATH)? {
+            PathShape::Is(segs) => segs,
+            _ => return Ok(None),
+        },
+    };
+    if !keep(&segs) {
+        return Ok(None);
     }
-    if let PathShape::Is(segs) = path::path_as_closed_segments(k, path, &PATH)? {
-        return past_corner(k, section, &segs);
+    past_corner(k, section, &segs)
+}
+
+/// [`past_corner_along`] for a sweep with `frame`: any such path turning with it
+/// ([`SweepFrame::Follow`]), one square to the up direction kept upright
+/// ([`past_corner_upright`]); `None` for a section that only moves along it
+/// ([`SweepFrame::Translate`]), which does not turn round the arcs.
+fn past_corner_framed(
+    k: &Kernel,
+    section: &[PathPiece],
+    path: &[PathPiece],
+    frame: SweepFrame,
+) -> solidcore::Result<Option<Error>> {
+    match frame {
+        SweepFrame::Follow => past_corner_along(k, section, path),
+        SweepFrame::Upright(u) => past_corner_upright(k, section, path, v3(u)),
+        SweepFrame::Translate => Ok(None),
     }
-    Ok(None)
 }
 
 /// `profile` swept round `path` turning with it ([`SweepFrame::Follow`]), when the path is one
@@ -1268,7 +1317,7 @@ fn round_closed_segments(
 /// or whose ends neither meet to the path gap nor are proved apart (the closing join, the last);
 /// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open or closed (not arcs
 /// about one axis), whose section, square to it where it starts, reaches past the centre of one
-/// of its arcs;
+/// of its arcs, and for such a path kept `Upright` when it lies square to the up direction;
 /// the kernel's status (an upright path running along its up direction: [`Error::Unsupported`]);
 /// [`Error::Empty`], [`Error::NotSolid`].
 pub fn sweep_placed(
@@ -1354,6 +1403,13 @@ pub fn sweep_placed(
                 if let Some(e) = past_corner(k, &made.pieces, &segs)? {
                     return Ok(Err(e));
                 }
+            }
+        }
+        // kept upright about the normal of a flat path, the curve sweep turns the section as
+        // Follow does (tangency-labs/solidcraft#23824)
+        if let SweepFrame::Upright(u) = frame {
+            if let Some(e) = past_corner_upright(k, &made.pieces, pieces, v3(u))? {
+                return Ok(Err(e));
             }
         }
         // The curve sweep joins the path into one curve, which would close gaps far wider than
@@ -1516,7 +1572,8 @@ pub const CURVE_SWEEP_CLOSED: f64 = 1e-6;
 /// `cap`: a result that is not a solid under `contract`, or round a closed path a tube left
 /// with a free edge); under [`Contract::Proved`], [`Error::NotSolidBecause`] too;
 /// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs (not arcs about one axis)
-/// whose section, square to it where it starts, reaches past the centre of one of its arcs.
+/// whose section, square to it where it starts, reaches past the centre of one of its arcs, and
+/// for such a path kept `Upright` when it lies square to the up direction.
 ///
 /// # Examples
 ///
@@ -1566,10 +1623,8 @@ pub fn curve_sweep(
             (Ok(c), Ok(p)) => (c, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
-        if frame == SweepFrame::Follow {
-            if let Some(e) = past_corner_along(k, &made.pieces, &along.pieces)? {
-                return Ok(Err(e));
-            }
+        if let Some(e) = past_corner_framed(k, &made.pieces, &along.pieces, frame)? {
+            return Ok(Err(e));
         }
         Ok(
             match curve_sweep_in(k, &made.curves, &along.curves, frame, cap) {
