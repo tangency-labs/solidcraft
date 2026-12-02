@@ -234,7 +234,8 @@ mod imp {
     /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
     /// polyline's middle.
     fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
-        let record = body.record();
+        // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
+        let record = body.kernel_record();
         let e = record.edges.get(i)?;
         let eval = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;

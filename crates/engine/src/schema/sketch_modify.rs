@@ -379,7 +379,8 @@ pub struct BreakParams {
     #[schemars(with = "String")]
     pub curve: Option<String>,
     /// A point on the piece to split out, in mm. Each side ends at the nearest crossing
-    /// or point constrained onto the curve. Used when `points` is not given.
+    /// or point constrained onto the curve. A drawn 3D line or arc splits at its point over
+    /// this place instead. Used when `points` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
