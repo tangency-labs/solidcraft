@@ -88,15 +88,12 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
-use crate::topology::brep::p5;
-use crate::topology::brep::seam_turn::{join_split_ends, turn_seam};
+use crate::topology::brep::seam_turn::{join_on_copy, turn_seam, SeamSplit};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
 use crate::topology::face::p4 as face4;
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
-
-const OP: &str = "offset::shell_seams";
 
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
@@ -237,21 +234,6 @@ pub(crate) fn seams_clear_of_loops(
     Ok(out)
 }
 
-/// Two faces of a body on one closed cone or cylinder that its seam splits apart, neither
-/// wrapping it ([`seam_split`]): the edge between them, its two vertices, and the surface
-/// the two faces are given, turned so that its seam lies in the middle of the widest gap
-/// they leave round the axis. A blend's chain takes such a split of a cone or a sphere off
-/// itself the same way, the gap the chain's arcs leave
-/// ([`crate::blend::seam_pieces::chain_off_short_seam_pieces`]).
-#[derive(Debug, Clone)]
-pub(crate) struct SeamSplit {
-    pub(crate) edge: EdgeId,
-    pub(crate) faces: [FaceId; 2],
-    pub(crate) ends: [VertexId; 2],
-    pub(crate) was: Surface,
-    pub(crate) turned: Surface,
-}
-
 /// Every seam split of `b` ([`seam_split`]) whose faces are not `open` joined into one face
 /// across its edge, on its surface turned clear of the face ([`join_on_copy`]): the turns
 /// made go to `out.turned`, so that [`seams_back`] splits again a face the shell keeps, and
@@ -381,46 +363,6 @@ fn seam_split(k: &Kernel, b: &mut Brep, e: EdgeId, open: &[FaceId]) -> Result<Op
         turned: turned_by(k, &surface, &position, by)?,
         was: surface,
     }))
-}
-
-/// The seam split `split` joined on a copy of `b`, which replaces `b` where the join
-/// builds: both faces given the turned surface ([`turn_seam`]), whose seam then crosses
-/// neither, the edge between them taken out, the faces merged ([`p5::remove_topological_joins`],
-/// which takes out only a join that needs no tolerance to grow), and the edge's two vertices
-/// taken out where they split one curve of the joined face's boundary ([`join_split_ends`]).
-/// `None` then; otherwise the cause, and `b` as it was.
-///
-/// # Errors
-///
-/// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
-pub(crate) fn join_on_copy(
-    k: &mut Kernel,
-    b: &mut Brep,
-    split: &SeamSplit,
-) -> Result<Option<SolidError>> {
-    let mut trial = b.clone_standing_for_self_keeping_definitions()?;
-    let mut join = || -> Result<()> {
-        for f in split.faces {
-            turn_seam(k, &mut trial, f, split.turned.clone())?;
-        }
-        p5::remove_topological_joins(k, &mut trial, &[split.edge], &split.ends)?;
-        let survivor = split.faces.into_iter().find(|&f| trial.face(f).is_ok());
-        let (true, Some(joined)) = (trial.edge(split.edge).is_err(), survivor) else {
-            return Err(SolidError::Unsupported {
-                operation: OP,
-                reason: "the two faces of a seam split do not join across it",
-            });
-        };
-        join_split_ends(k, &mut trial, joined, &split.ends)
-    };
-    match join() {
-        Ok(()) => {
-            *b = trial;
-            Ok(None)
-        }
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(cause) => Ok(Some(cause)),
-    }
 }
 
 /// The seams [`seams_clear_of_loops`] turned, put back on `b` (a shell's result): each face

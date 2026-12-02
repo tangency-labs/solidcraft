@@ -196,3 +196,59 @@ pub fn join_split_ends(k: &mut Kernel, b: &mut Brep, f: FaceId, ends: &[VertexId
         Ok(())
     })
 }
+
+/// Two faces of a body on one closed surface that its seam splits apart, neither wrapping it
+/// (the shell's `seam_split`, a blend's chain's `seam_pieces`): the edge between them, its two vertices, and the surface
+/// the two faces are given, turned so that its seam lies in the middle of the widest gap
+/// they leave round the axis.
+#[derive(Debug, Clone)]
+pub struct SeamSplit {
+    /// The edge between the two faces, on the seam.
+    pub edge: EdgeId,
+    /// The two faces the seam splits apart.
+    pub faces: [FaceId; 2],
+    /// The edge's two vertices.
+    pub ends: [VertexId; 2],
+    /// The faces' surface as it is.
+    pub was: Surface,
+    /// The surface both faces are given, its seam turned into the gap they leave.
+    pub turned: Surface,
+}
+
+/// The seam split `split` joined on a copy of `b`, which replaces `b` where the join
+/// builds: both faces given the turned surface ([`turn_seam`]), whose seam then crosses
+/// neither, the edge between them taken out, the faces merged ([`p5::remove_topological_joins`],
+/// which takes out only a join that needs no tolerance to grow), and the edge's two vertices
+/// taken out where they split one curve of the joined face's boundary ([`join_split_ends`]).
+/// `None` then; otherwise the cause, and `b` as it was.
+///
+/// # Errors
+///
+/// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
+pub fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Option<SolidError>> {
+    let mut trial = b.clone_standing_for_self_keeping_definitions()?;
+    let mut join = || -> Result<()> {
+        for f in split.faces {
+            turn_seam(k, &mut trial, f, split.turned.clone())?;
+        }
+        p5::remove_topological_joins(k, &mut trial, &[split.edge], &split.ends)?;
+        let survivor = split.faces.into_iter().find(|&f| trial.face(f).is_ok());
+        let (true, Some(joined)) = (trial.edge(split.edge).is_err(), survivor) else {
+            return Err(SolidError::Unsupported {
+                operation: OP_JOIN,
+                reason: "the two faces of a seam split do not join across it",
+            });
+        };
+        join_split_ends(k, &mut trial, joined, &split.ends)
+    };
+    match join() {
+        Ok(()) => {
+            *b = trial;
+            Ok(None)
+        }
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(cause) => Ok(Some(cause)),
+    }
+}
+
+const OP_JOIN: &str = "topology::brep::seam_turn::join_on_copy";

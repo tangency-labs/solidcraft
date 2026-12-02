@@ -83,9 +83,9 @@ use crate::blend::fillet_corner::p1::test_g1_continuity;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Point3;
-use crate::offset::shell_seams::{join_on_copy, SeamSplit};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::turn_seam;
+use crate::topology::brep::seam_turn::{join_on_copy, SeamSplit};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -484,7 +484,7 @@ fn one_closed_surface(b: &Brep, g: FaceId, h: FaceId) -> Result<bool> {
             let within = b.tolerance();
             (a.base.position().origin() - z.base.position().origin()).length() <= within
                 && (a.radius - z.radius).abs() <= within
-                && a.inside_out == z.inside_out
+                && a.inside_out() == z.inside_out()
         }
         _ => false,
     })
