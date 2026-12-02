@@ -849,3 +849,66 @@ fn a_repeated_click_adds_no_point_to_a_3d_curve() {
         assert!(end.is_some_and(|p| p.dist(Vec3::new(c[0], c[1], c[2])) < 1e-5), "{cmd}: {end:?}");
     }
 }
+
+/// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
+/// 10 mm apart, so the blend's inner control points are 10/3 mm beyond each end along +X.
+#[test]
+fn blend_curve3d_tool_joins_two_clicked_curve_ends() {
+    let (mut h, sketch) = box_and_3d_sketch("Blend3dPicks");
+    for points in [json!([[10, 0, 10], [20, 0, 10]]), json!([[10, 10, 10], [20, 10, 10]])] {
+        h.app.run("sketch.line3d", json!({ "points": points })).unwrap();
+    }
+    let wires = |h: &crate::scenario::Harness| crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().sketch.wires.clone();
+    let on = |h: &crate::scenario::Harness| h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.blend_curve3d");
+    h.app.start("sketch.blend_curve3d");
+    assert!(on(&h), "the 3D Blend Curve entry starts a tool: {:?}", h.app.status);
+    h.frames(2);
+    h.app.status = None;
+    // A click away from every curve end takes nothing and says what to click.
+    h.step(&json!({"click": {"world": [15, 0, 10]}})).unwrap();
+    assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("near an end")), "{:?}", h.app.status.as_ref().map(|s| &s.0));
+    // Esc lets go of an end already taken, and the tool stays.
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(on(&h), "the tool stays after Esc lets go of the first end");
+    assert_eq!(wires(&h).len(), 2);
+    h.app.status = None;
+    h.step(&json!({"click": {"world": [20, 10, 10]}})).unwrap();
+    assert_eq!(wires(&h).len(), 2, "one end is not a curve yet");
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    let all = wires(&h);
+    assert_eq!(all.len(), 3, "{:?}", h.app.status.as_ref().map(|s| &s.0));
+    let blend = all.iter().find(|w| w.control.is_some()).unwrap();
+    let reach = 10.0 / 3.0;
+    let want = [[20.0, 10.0, 10.0], [20.0 + reach, 10.0, 10.0], [20.0 + reach, 0.0, 10.0], [20.0, 0.0, 10.0]];
+    assert_eq!(blend.fit.len(), 4, "{:?}", blend.fit);
+    for (got, want) in blend.fit.iter().zip(want) {
+        assert!(got.dist(Vec3::new(want[0], want[1], want[2])) < 1e-6, "{:?}", blend.fit);
+    }
+    assert!(on(&h), "the tool stays for the next curve");
+}
+
+/// An end the tool took is let go when its curve is gone: after an undo removes the second line,
+/// a click on the first line's end takes that end first, instead of asking for a blend to a
+/// curve that is not there. Esc then lets go of it and the tool stays, as it does for a first end.
+#[test]
+fn blend_curve3d_tool_lets_go_of_an_end_whose_curve_is_gone() {
+    let (mut h, sketch) = box_and_3d_sketch("Blend3dGone");
+    for points in [json!([[10, 0, 10], [20, 0, 10]]), json!([[10, 10, 10], [20, 10, 10]])] {
+        h.app.run("sketch.line3d", json!({ "points": points })).unwrap();
+    }
+    let wires = |h: &crate::scenario::Harness| crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().sketch.wires.len();
+    let on = |h: &crate::scenario::Harness| h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.blend_curve3d");
+    h.app.start("sketch.blend_curve3d");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, 10, 10]}})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(wires(&h), 1, "the undo takes the second line away");
+    h.app.status = None;
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    assert_eq!(wires(&h), 1);
+    assert!(h.app.status.is_none(), "{:?}", h.app.status.as_ref().map(|s| &s.0));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(on(&h), "the click took a first end, which Esc lets go of");
+}

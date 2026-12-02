@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::fold::Axonometry;
@@ -69,7 +69,17 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
     let mut add = |d: &mut Drawing, kind: ViewKind, place: ViewPlace, settings: ViewOverrides| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let front_settings =
@@ -1552,9 +1562,8 @@ fn chords_and_accuracy_checks_out_of_range_are_refused() {
 
 /// A stadium of cubic segments, two straight sides and four quarter circles, extruded 20: seen from
 /// the front, its straight sides meet its round ends at tangent edges, drawn, and saying they are
-/// tangent, only when the view shows tangent edges. (The kernel marks a join smooth only between
-/// faces swept from cubic segments, and one between two pieces of one surface, as in the middle of
-/// a round end, is a seam, never drawn; a fillet's round keeps its edges, as the viewport draws it.)
+/// tangent, only when the view shows tangent edges. (One between two pieces of one surface, as in
+/// the middle of a round end, is a seam, never drawn.)
 #[test]
 fn tangent_edges_are_drawn_only_when_the_view_shows_them() {
     let mut s = Session::default();
@@ -1583,6 +1592,37 @@ fn tangent_edges_are_drawn_only_when_the_view_shows_them() {
         let upright = segments(&v, "visible").into_iter().filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6);
         let tall: f64 = upright.map(|(a, b)| a.dist(b)).sum();
         assert!((tall - 20.0).abs() < 1e-6, "{x}: {tall}: {v}");
+    }
+}
+
+/// A 40 x 20 rectangle with corners rounded 5, extruded 10 (#24560), from the front at 1:1: its
+/// flat front face meets the two front rounds at tangent edges, 5 mm in from either end (195 and
+/// 225 on the sheet, the view centred on 210), and the outline's upright sides are the rounds'
+/// silhouettes, at 190 and 230. A tangent edge only shares its tangent plane, its faces bending
+/// apart across it (flat on one side, radius 5 on the other), but it is still a tangent edge: left
+/// out when the view hides tangent edges, drawn 10 mm tall and flagged tangent when it shows them.
+/// The silhouettes are drawn either way.
+#[test]
+fn a_rounds_tangent_edges_are_left_out_when_the_view_hides_them() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [40, 20], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Rounded"}));
+    let upright = |v: &Value, x: f64| -> f64 {
+        let on = segments(v, "visible").into_iter().filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6);
+        on.map(|(a, b)| a.dist(b)).sum()
+    };
+    let tangent = |v: &Value| v["lines"].as_array().unwrap().iter().filter(|l| l["source"]["tangent"] == true).count();
+    for (setting, seams) in [("hide", 0.0), ("show", 10.0)] {
+        let v = snap(&mut s, json!({"scale": "1:1", "tangent_edges": setting}));
+        for x in [190.0, 230.0] {
+            assert!((upright(&v, x) - 10.0).abs() < 1e-6, "{setting}, silhouette at {x}: {}: {v}", upright(&v, x));
+        }
+        for x in [195.0, 225.0] {
+            assert!((upright(&v, x) - seams).abs() < 1e-6, "{setting}, tangent edge at {x}: {}: {v}", upright(&v, x));
+        }
+        assert_eq!(tangent(&v) > 0, setting == "show", "{setting}: {v}");
     }
 }
 
@@ -3901,6 +3941,7 @@ fn section_of(
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -4632,7 +4673,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
     let drawn = |dashes: &Option<Vec<f64>>| strokes.iter().filter(|(_, d)| d == dashes).map(|(path, _)| path).collect::<Vec<_>>();
     assert_eq!((drawn(&up).len(), drawn(&down).len()), (1, 1), "{strokes:?}");
     // Unturned at 1:1, the flat only moves onto the sheet: its box's corner goes to the boundary's.
-    let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, FLAT).unwrap().model;
+    let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap().model;
     let on_sheet = |p: &Value| point(p) - flat.min + point(&view["boundary_mm"]["min"]);
     for bend in bends {
         let dashes = if bend["direction"] == "up" { &up } else { &down };
@@ -4931,7 +4972,7 @@ fn an_auxiliary_view_inspects_lists_and_copies() {
 fn a_quarter_turn_turns_a_flat_view() {
     let mut s = sheet_plate();
     let reply = flat_pattern(&mut s);
-    let turned = |turn| crate::drawing_view::flat_from(&reply, turn, FLAT).unwrap().model;
+    let turned = |turn| crate::drawing_view::flat_from(&reply, turn, 0.0, FLAT).unwrap().model;
     let flat = turned(QuarterTurn::None);
     // A box centred on the plane's origin would turn to the same box at 90 and 270 degrees.
     assert!(flat.min.x != -flat.max.x || flat.min.y != -flat.max.y, "{flat:?}");
@@ -4955,6 +4996,37 @@ fn a_quarter_turn_turns_a_flat_view() {
     }
     let error = s.execute(FLAT, &json!({"sheet": "Sheet 1", "scale": "1:1", "turn": 45})).unwrap_err().to_string();
     assert!(error.contains("0, 90, 180 or 270"), "{error}");
+}
+
+/// A flat view turned on its sheet (#13044) turns its lines and its box, not only its label. Turned 90
+/// degrees, its box is the one its flat's own quarter turn gives; turned 30 degrees, it is the box of
+/// the flat's outline points turned 30 degrees anticlockwise, and its drawn lines fill that box. Turned
+/// back, it is as it was.
+#[test]
+fn a_turned_flat_view_turns_its_lines_and_its_box() {
+    let mut s = sheet_plate();
+    let reply = flat_pattern(&mut s);
+    let size = |s: &mut Session, view: u64| boundary(&inspect_view(s, view)).0;
+    let (quarter, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "turn": 90}));
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let unturned = size(&mut s, id);
+    edit_view(&mut s, id, json!({"rotation": 90}));
+    let (turned, want) = (size(&mut s, id), size(&mut s, quarter));
+    assert!((turned - want).len() < EPS, "{turned:?}, want {want:?}");
+
+    edit_view(&mut s, id, json!({"rotation": 30}));
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let points = reply["outline"].as_array().unwrap().iter().flat_map(|ring| ring.as_array().unwrap().iter().map(point));
+    let want: Aabb2 = points.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos)).collect();
+    let turned = size(&mut s, id);
+    assert!((turned - (want.max - want.min)).len() < EPS, "{turned:?}, want {want:?}");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let drawn = strokes.iter().flat_map(|(path, _)| path).fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
+    assert!(((drawn.max - drawn.min) - turned).len() < EPS, "{drawn:?}, want {turned:?}");
+
+    edit_view(&mut s, id, json!({"rotation": 0}));
+    assert!((size(&mut s, id) - unturned).len() < EPS);
 }
 
 /// A body that isn't sheet metal is refused in `sheet.flat_pattern`'s words, and so is a design with
@@ -5134,7 +5206,6 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
     for (kind, points, expected) in [
         ("half", json!([[-10.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "not supported yet: a half section"),
-        ("offset", json!([[-10.0, 5.0], [50.0, 5.0], [50.0, 15.0], [110.0, 15.0]]), "not supported yet: an offset section"),
         ("aligned", json!([[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]]), "not supported yet: an aligned section"),
     ] {
         let params = json!({
@@ -5333,7 +5404,7 @@ fn drawn_hatches(s: &Session, id: u64) -> (ShownSet, Vec<crate::drawing_view::Bo
     let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
     let shown = crate::drawing_view::shown(s);
     let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
-    let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
     let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
     assert_eq!(hatching.refused, vec![], "every cut body is hatched");
     assert_eq!(hatching.doubted, vec![], "no body is hatched in doubt");
@@ -5685,6 +5756,26 @@ fn a_sheet_draws_a_sections_hatching_and_says_so() {
     assert!(want.iter().all(|h| h["strokes"].as_u64().unwrap() > 0), "{want:?}");
 }
 
+/// A section view turned a quarter turn is still cut, and measured on its turned axes (#13044): each
+/// body's cut faces on paper are the unturned ones turned a quarter turn about the view's middle, and
+/// they are hatched inside, at the hatcher's 45° on paper.
+#[test]
+fn a_turned_section_view_is_cut_and_hatched_where_it_turns() {
+    let (mut s, _, cut) = drilled_with_tab();
+    let (set, flat) = drawn_hatches(&s, cut);
+    edit_view(&mut s, cut, json!({"rotation": 90}));
+    let (_, turned) = drawn_hatches(&s, cut);
+    assert_eq!(turned.len(), flat.len());
+    for (a, b) in flat.iter().zip(&turned) {
+        let (was, now) = (hatch_box(a), hatch_box(b));
+        let quarter = Aabb2 { min: Vec2::new(-was.max.y, was.min.x), max: Vec2::new(-was.min.y, was.max.x) };
+        let body = &set.bodies[a.shown].body;
+        assert!(now.min.dist(quarter.min) < 1e-6 && now.max.dist(quarter.max) < 1e-6, "{body}: {now:?}, not {quarter:?}");
+        assert!(!b.strokes.is_empty() && (b.angle - a.angle).abs() < 1e-12, "{body}");
+        assert_hatching_inside(b);
+    }
+}
+
 /// A flange `scale` times the size of a 100 mm one: a 30 mm bore and eight 10 mm holes on a 70 mm
 /// circle, 10 mm thick.
 fn flange(scale: f64) -> Session {
@@ -5738,6 +5829,134 @@ fn hatch_lines_end_on_the_true_outline_within_the_flattening() {
             assert!(off <= FLATTEN_MM + 1e-9, "a hatch line ends {off} mm off the outline at {p:?}");
         }
     }
+}
+
+/// A view turned on its sheet (#13044) turns its box about its centre: a quarter turn swaps the
+/// box's width and height. It saves its turn, inspect and the edit's reply say it, and it gets its
+/// letter, its label reading the angle. Turned while lined up with it, the right view is placed apart
+/// where it was, with its letter. Turned back with 0, the front view keeps its place. A turn is kept
+/// as 0 up to 360, and one that isn't a number is refused.
+#[test]
+fn a_turned_view_turns_its_box_and_what_lines_up_with_it_is_placed_apart() {
+    let (mut s, [front, right, top]) = three_views();
+    let (size, centre) = boundary(&inspect_view(&mut s, front));
+    let right_centre = boundary(&inspect_view(&mut s, right)).1;
+    let reply = edit_view(&mut s, front, json!({"rotation": 90}));
+    assert!(reply["changed"].as_array().unwrap().contains(&json!("rotation")), "{reply}");
+    let turned = inspect_view(&mut s, front);
+    assert_eq!((&turned["rotation"], &turned["label"]["text"]), (&json!(90.0), &json!("VIEW A 90°")), "{turned}");
+    let (turned_size, turned_centre) = boundary(&turned);
+    assert!((turned_size - Vec2::new(size.y, size.x)).len() < EPS && (turned_centre - centre).len() < EPS, "{turned}");
+    let apart = saved(&s, right);
+    let ViewPlace::At(at) = apart.place else { panic!("{:?}", apart.place) };
+    assert!((Vec2::from(at) - right_centre).len() < EPS && apart.label.is_some(), "{apart:?}");
+    assert_eq!(saved(&s, right).rotation, 0.0, "a turn isn't inherited");
+
+    edit_view(&mut s, front, json!({"rotation": 0}));
+    let back = inspect_view(&mut s, front);
+    assert_eq!(back["rotation"], json!(0.0));
+    let (back_size, back_centre) = boundary(&back);
+    assert!((back_size - size).len() < EPS && (back_centre - centre).len() < EPS, "{back}");
+    // Kept to 0.01°, as the label prints it: a turn too small to print is none, so no label says 0° or 360°.
+    let kept_cases = [(-90.0, 270.0), (720.5, 0.5), (360.0, 0.0), (30.004, 30.0), (12.346, 12.35), (0.004, 0.0), (359.996, 0.0), (-0.004, 0.0)];
+    for (given, kept) in kept_cases {
+        edit_view(&mut s, top, json!({"rotation": given}));
+        assert_eq!(saved(&s, top).rotation, kept, "{given}");
+        let text = s.drawing("test").unwrap().label_text(top).unwrap_or_default();
+        assert!(!text.contains(" 0°") && !text.contains("360°"), "{given}: {text}");
+    }
+    let why = edit_refused(&mut s, top, json!({"rotation": "30"}));
+    assert!(why.contains("rotation"), "{why}");
+}
+
+/// A turn changes a view's box, so the edit lists the view when the turn takes it off its sheet, as a
+/// new scale or place does. The top view, 25 mm wide and 50 mm high, fits by the right edge of the A3
+/// drawing space (x 410); turned 90 degrees it is 50 mm wide and reaches x 420. Turned back, it fits.
+#[test]
+fn a_turn_that_takes_a_view_off_its_sheet_lists_it() {
+    let (mut s, [_, _, top]) = three_views();
+    let placed = edit_view(&mut s, top, json!({"place": {"at": [395.0, 250.0]}}));
+    assert!(outside(&placed).1.is_empty(), "{placed}");
+    let turned = edit_view(&mut s, top, json!({"rotation": 90}));
+    let (listed, views) = outside(&turned);
+    assert_eq!(views, [top], "{turned}");
+    assert_box(&listed[0], [370.0, 237.5], [420.0, 262.5]);
+    let back = edit_view(&mut s, top, json!({"rotation": 0}));
+    assert!(outside(&back).1.is_empty(), "{back}");
+}
+
+/// A view's notes and balloons turn with it: their places are paper offsets from its centre, so a turn
+/// of 90 degrees takes one at (40, 25) to (-25, 40), turning back takes it home, and an edit that
+/// keeps the same turn (450 degrees is 90) moves nothing. A note on the sheet stays where it is.
+#[test]
+fn a_turned_views_notes_and_balloons_turn_with_it() {
+    let (mut s, view, [_, second], _) = exploded_pair();
+    let (on_view, edge) = (ids::encode(view), json!({"point": [35, 0, 0], "path": [second]}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    let note = json!({"anchor": {"edge": {"view": on_view, "edge": edge}}, "at": [40, 25], "content": "Deburr"});
+    let note = id(run(&mut s, "drawing.note.add", note), "note");
+    let on_sheet = id(run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [100, 100], "content": "Sheet"})), "note");
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        [d.balloons.by_id(balloon).unwrap().at, d.notes.by_id(note).unwrap().at, d.notes.by_id(on_sheet).unwrap().at]
+    };
+    for (rotation, want) in [(90, [-25.0, 40.0]), (450, [-25.0, 40.0]), (0, [40.0, 25.0])] {
+        edit_view(&mut s, view, json!({"rotation": rotation}));
+        assert_eq!(places(&s), [want, want, [100.0, 100.0]], "{rotation}");
+    }
+}
+
+/// A view that has an auxiliary view isn't turned, as its side is drawn on its paper: the edit is
+/// refused and the drawing is as it was.
+#[test]
+fn a_view_with_an_auxiliary_view_isnt_turned() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13044)).unwrap();
+    let kind = ViewKind::Auxiliary { parent: front, toward: [0.0, 1.0] };
+    let sheet = d.sheets[0].id;
+    let settings = ViewOverrides::default();
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place: ViewPlace::At([60.0, 250.0]),
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = edit_refused(&mut s, front, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a section, auxiliary or detail view of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A detail view's region is saved on its parent's unturned plane, so a detail and a turn don't meet
+/// yet: no detail of a turned view, no turn for a view with a detail, and no turned detail view. Each
+/// is refused and the drawing is as it was.
+#[test]
+fn a_detail_view_and_a_turned_view_are_kept_apart() {
+    let (mut s, [_, _, top]) = three_views();
+    let detail_of_top =
+        json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+    let refusal = "not supported yet: a section, auxiliary or detail view of a turned view";
+    run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 30}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = s.execute("drawing.view.detail", &detail_of_top).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains(refusal), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 0}}));
+    let detail = ids::decode(run(&mut s, "drawing.view.detail", detail_of_top)["view"].as_str().unwrap()).unwrap();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(edit_refused(&mut s, top, json!({"rotation": 30})).contains(refusal));
+    let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a turned detail view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's

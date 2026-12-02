@@ -352,6 +352,23 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
 }
 
+#[test]
+fn cancelling_step_import_interrupts_the_shell_volume_check() {
+    use solidcore_ops::cancel::{CancelToken, within};
+
+    let ex = cube(BoxStyle::default());
+    let solid = one_solid(&ex);
+    // Allow the initial check. The volume calculation must also poll the token.
+    let token = CancelToken::after_polls(2);
+    let sign = within(&token, || crate::kernel::shell_volume_positive(&solid.brep, 0));
+    let error = sign.expect_err("the shell check must stop the read");
+    assert!(error.contains("cancelled"), "{error}");
+
+    let read = within(&token, || read_solid(&ex, solid.item, units::Context::default()));
+    assert_eq!(read.unwrap_err(), "STEP import cancelled");
+    assert_eq!(counts(&one_solid(&ex).brep), [2, 1, 6, 12, 8]);
+}
+
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
 /// loop stays open and the solid is refused naming it, as before vertices could join.
 #[test]
@@ -1208,6 +1225,69 @@ fn a_cylinder_face_that_winds_150_turns_is_read() {
     assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
 }
 
+/// #17080: a cylinder strip that winds two and a half turns between two helices is read onto the
+/// form that runs on a quarter a span and laps over itself. Written as that spline, it did not
+/// read back: on a surface that passes through each point two or three times, the reader put
+/// both ends of a helix within one turn ("an edge lies 5.999999572564785 mm off the face's
+/// surface", the diameter of SolidCraft's thread_crest_band fixture). The writer now proves the
+/// form its cylinder a turn at a time and writes CYLINDRICAL_SURFACE, the surface the strip was
+/// read from, with no pcurves, from whichever quarter the strip starts in. The strip's own
+/// radius comes back to a rounding: read off control points that hold it to an ulp or two (the
+/// bound here is 16 ulps of it).
+#[test]
+fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
+    for from in [0.0, std::f64::consts::FRAC_PI_2, PI, 3.0 * std::f64::consts::FRAC_PI_2] {
+        let mut w = W::default();
+        let (radius, rise, pieces) = (3.0, 0.25, 10);
+        let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, from, 0.0, rise, pieces);
+        let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, from, 0.5, rise, pieces);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], cylinder, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+        let s = one_solid(&w.file(&[model]));
+        // The record holds the face on the form that winds: a rational spline, ten quarters long.
+        let [face] = s.brep.faces.as_slice() else { panic!("{} faces", s.brep.faces.len()) };
+        assert!(matches!(face.surface, BSurface::RationalSpline { .. }) && face.nurbs.is_none(), "from {from}");
+        assert_eq!(face.domain[0][1] - face.domain[0][0], 10.0, "from {from}");
+
+        let mut out = Writer::new();
+        crate::write::topology::brep(&mut GeomWriter::new(&mut out), &s.brep, "wound strip").unwrap();
+        let data = out.data();
+        assert!(!data.contains("B_SPLINE_SURFACE"), "from {from}: the face is still written as a spline surface");
+        assert!(!data.contains("PCURVE("), "from {from}");
+        let written: Vec<&str> = data.lines().filter(|l| l.contains("CYLINDRICAL_SURFACE(")).collect();
+        let [line] = written.as_slice() else { panic!("from {from}: {} cylinders", written.len()) };
+        let r: f64 = line.rsplit(',').next().unwrap().trim_end_matches([')', ';']).parse().unwrap();
+        assert!((r - radius).abs() <= 16.0 * f64::EPSILON * radius, "from {from}: radius {r}");
+
+        // The whole file reads back as the strip: one face on the form that winds as far, with as
+        // many edges and vertices (`one_solid` checks the record, each edge on its face too).
+        let body =
+            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+        let again = one_solid(&p21::parse(&text).unwrap());
+        assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");
+        let [back] = again.brep.faces.as_slice() else { panic!("from {from}: {} faces read back", again.brep.faces.len()) };
+        assert!(matches!(back.surface, BSurface::RationalSpline { .. }), "from {from}");
+        assert_eq!(back.domain[0][1] - back.domain[0][0], 10.0, "from {from}");
+        // Its area is the strip's: 0.5 high all along 2.5 turns of the cylinder, so
+        // 0.5 * radius * 5 pi (the helices' pieces are symmetric, see `rising_quarters`).
+        let area = 0.5 * radius * 5.0 * PI;
+        let (body, _) = solidcore_ops::body::Body::from_record(&again.brep, false).unwrap();
+        let mass = body.mass_properties(1e-6).unwrap();
+        assert!((mass.area - area).abs() < 1e-3 * area, "from {from}: area {} for {area}", mass.area);
+    }
+}
+
 /// A thread's crest in a bore: one cylinder face (radius 5) from a circle at z = 0 up to a rim at
 /// z = 8, less the thread's groove, 1 high, which starts at a wall along the axis from z = 2 to 3
 /// and winds a turn and a half up (4 a turn) to run out through the rim. The face's second loop
@@ -1339,20 +1419,14 @@ fn an_arc_of_points_not_finite_is_none() {
     assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)], 0.0).is_some());
 }
 
-/// A half torus between its rims (a fillet round a bore, `torus_ring` of the step-conformance
-/// set): its face winds around the axis between two circles about it, and gets a seam round the
-/// tube on the face's side, closing the solid with the annulus.
-#[test]
-fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
-    let mut w = W::default();
+/// A half torus between two circular rims, closed by a planar annulus.
+fn capped_torus_band(mut w: W, torus: u64) -> p21::Exchange {
     let ring = |w: &mut W, r: f64| {
         let v = w.vertex([r, 0.0, 0.0]);
         let k = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
         w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
     };
     let (inner, outer) = (ring(&mut w, 15.0), ring(&mut w, 25.0));
-    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
     let (x, y) = (w.oe(outer, true), w.oe(inner, false));
     let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
     let tube = w.face(&[bx, by], torus, true);
@@ -1362,7 +1436,15 @@ fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
     let annulus = w.face(&[bx, by], plane, false);
     let shell = closed_shell(&mut w, &[tube, annulus]);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('ring',#{shell})"));
-    let s = one_solid(&w.file(&[solid]));
+    w.file(&[solid])
+}
+
+#[test]
+fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
+    let mut w = W::default();
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
+    let s = one_solid(&capped_torus_band(w, torus));
     // The two rims and one seam, a tube half circle from the outer rim's vertex to the inner's.
     assert_eq!(counts(&s.brep), [2, 1, 2, 3, 2]);
     assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
@@ -1375,6 +1457,29 @@ fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
         let r = det::hypot(p[0], p[1]).max(1e-9);
         [20.0 * p[0] / r, 20.0 * p[1] / r, 1.0]
     });
+}
+
+#[test]
+fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
+    let torus = BSurface::Torus {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        major_radius: 20.0,
+        minor_radius: 5.0,
+        tube_start: 0.0,
+    };
+    let (form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    let (surface, _) = crate::write::topology::surface(&form).unwrap();
+    let mut writer = Writer::new();
+    let id = GeomWriter::new(&mut writer).surface(&surface);
+    let w = W { s: writer.data(), n: writer.len() as u64 };
+    let solid = one_solid(&capped_torus_band(w, id));
+    assert!(!solid.sheet);
+    assert_eq!(counts(&solid.brep), [2, 1, 2, 3, 2]);
+    // Both halves of the torus have these rims. The seam belongs to the upper half.
+    let seam = solid.brep.edges.iter().find(|e| e.vertices[0] != e.vertices[1]).unwrap();
+    let [a, b] = seam.interval;
+    let midpoint = CurveEval::new(&seam.curve).unwrap().point(0.5 * (a + b)).unwrap();
+    assert!((midpoint.z - 5.0).abs() < 1e-8, "{midpoint:?}");
 }
 
 /// A band round a spindle torus (`major` under `minor`: its tube crossing its axis, as the round
@@ -2615,6 +2720,23 @@ fn closed_spline_seam_mapping_preserves_sense_and_geometry() {
     }
 }
 
+/// An edge with one vertex runs round its curve the way its `same_sense` says, wherever on a
+/// closed curve the vertex is (#25088: it was always read as along the curve, so a rim written
+/// against its spline lost its solid).
+#[test]
+fn a_closed_edge_on_a_spline_keeps_its_sense() {
+    let points = vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 0.]];
+    let curve = BCurve::Spline { knots: vec![0., 0., 1., 2., 3., 4., 4.], points };
+    // At the curve's seam, and half way round it.
+    for vertex in [[0., 0., 0.], [1., 1., 0.]] {
+        for sense in [true, false] {
+            let mapped = open_or_closed(curve.clone(), vertex, vertex, sense, true, 1e-7).unwrap();
+            assert_eq!(mapped.with_step, sense, "vertex {vertex:?}");
+            assert!(!mapped.sense_mismatch);
+        }
+    }
+}
+
 #[test]
 fn vertex_parameters_on_lines_conics_and_splines() {
     let tol = 1e-7;
@@ -3306,10 +3428,6 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         ("#11=TOROIDAL_SURFACE('',#4,10.,2.);#10=OFFSET_SURFACE('',#11,9.,.F.);", "meets its axis"),
         ("#11=CYLINDRICAL_SURFACE('',#4,5.);#12=OFFSET_SURFACE('',#11,-6.,.F.);#10=OFFSET_SURFACE('',#12,6.,.F.);", "collapses"),
         ("#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#3,1.);#10=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);", "profile's plane"),
-        (
-            "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);#10=OFFSET_SURFACE('',#11,1.,.F.);",
-            "not supported yet",
-        ),
     ] {
         let exch = parse(&format!(
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
@@ -3317,6 +3435,68 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
         let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap_err();
         assert!(e.contains(why), "{data}: {e}");
+    }
+}
+
+/// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
+/// #15527, whose two offset faces were left out and the part came in open) is read as the
+/// kernel's certified offset over the spline's own (u, v): at each of the file's parameters
+/// within its uncertainty of the exact offset, with STEP's normal, either way along it. The
+/// offset of a sweep read as a rational spline (an ellipse extruded) is read the same way.
+#[test]
+fn offset_of_a_spline_is_its_certified_offset() {
+    const TOL: f64 = 1e-6;
+    // A bicubic sheet over [0, 30]² with a bump in the middle, as a loft between curves is
+    // (sampled inside its parameters: STEP's offset normal is a central difference).
+    let mut points = String::new();
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        let mut row = Vec::new();
+        for j in 0..4 {
+            let id = 20 + 4 * i + j;
+            let z = [0.0, 4.0, 3.0, 1.0][i] + [0.0, 2.0, 2.5, 0.5][j];
+            write!(points, "#{id}=CARTESIAN_POINT('',({},{},{}));", real(10.0 * i as f64), real(10.0 * j as f64), real(z)).unwrap();
+            row.push(format!("#{id}"));
+        }
+        rows.push(format!("({})", row.join(",")));
+    }
+    let sheet = format!(
+        "{points}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+        rows.join(",")
+    );
+    let ellipse = "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);";
+    for (basis, us, vs, same_parameters) in [(sheet.as_str(), (0.01, 0.99), (0.01, 0.99), true), (ellipse, (-1.0, 2.0), (0.0, 4.0), false)] {
+        for d in [2.5, -2.5] {
+            let data = format!(
+                "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\
+{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n",
+                real(d)
+            );
+            let exch = parse(&data);
+            let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+            let n = 8;
+            let grid: Vec<(f64, f64)> = (0..=n)
+                .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
+                .collect();
+            let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
+            let (record, reversed) = swept::map_surface(&s, &ext, TOL).unwrap_or_else(|e| panic!("offset {d}: {e}"));
+            assert!(matches!(record, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "offset {d}: {record:?}");
+            let eval = SurfaceEval::new(&record).unwrap();
+            for &(u, v) in &grid {
+                let p = v3(s.point(u, v).unwrap());
+                let (at, su, sv) = if same_parameters {
+                    eval.derivs(u, v).unwrap()
+                } else {
+                    let q = eval.project(p, None, f64::INFINITY).unwrap_or_else(|| panic!("offset {d}: no parameters at ({u}, {v})"));
+                    eval.derivs(q[0], q[1]).unwrap()
+                };
+                assert!(at.dist(p) <= TOL, "offset {d}: ({u}, {v}) is {} off", at.dist(p));
+                let mine = su.cross(sv).normalized().unwrap();
+                let theirs = v3(s.normal(u, v).unwrap());
+                let agree = mine.dot(theirs) * if reversed { -1.0 } else { 1.0 };
+                assert!(agree > 0.999, "offset {d}: ({u}, {v}) normal {mine:?} vs {theirs:?}");
+            }
+        }
     }
 }
 
@@ -5133,20 +5313,105 @@ fn a_rational_surface_is_closed_only_while_its_weights_move_it_within_the_tolera
 }
 
 /// An edge a few µm long across a closed spline's seam, both its vertices within the tolerance of
-/// the seam, is refused: taking both its ends to the seam would make it the whole curve.
+/// the seam, is those few µm, on the curve started anew at its start: taking both its ends to
+/// the seam would make it the whole curve.
 #[test]
-fn a_short_edge_across_a_closed_splines_seam_is_refused_not_made_the_whole_curve() {
+fn a_short_edge_across_a_closed_splines_seam_is_that_edge_not_the_whole_curve() {
     // A closed square of side 10, its last side split 1 µm before the seam (a short last knot
     // span, so a point there projects onto it rather than onto the seam's start).
     let square = || BCurve::Spline {
         knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.9999, 4.0, 4.0],
         points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 1e-3, 0.0], [0.0, 0.0, 0.0]],
     };
-    // From 0.5 µm before the seam to 0.5 µm after it, the curve's way: across the seam.
-    match open_or_closed(square(), [0.0, 5e-4, 0.0], [5e-4, 0.0, 0.0], true, false, 1e-3) {
-        Ok(m) => panic!("{:?}", m.interval),
-        Err(e) => assert!(e.contains("short edge across a closed spline's seam"), "{e}"),
+    // From 0.5 µm before the seam to 0.5 µm after it, the curve's way: across the seam. The last
+    // span is the last 1 µm of the side down x = 0 and the first span the 10 mm along y = 0, so
+    // the vertices are at parameters 3.99995 and 5e-5.
+    let (before, after) = ([0.0, 5e-4, 0.0], [5e-4, 0.0, 0.0]);
+    let m = open_or_closed(square(), before, after, true, false, 1e-3).unwrap();
+    let [t0, t1] = m.interval;
+    assert!((t0 - 3.99995).abs() < 1e-9 && (t1 - 4.00005).abs() < 1e-9, "{:?}", m.interval);
+    assert!(m.with_step && !m.sense_mismatch);
+    // The curve started anew at the edge's start: the edge's ends are its vertices, and it turns
+    // the square's corner at the old seam between them.
+    let c = CurveEval::new(&m.curve).unwrap();
+    for (t, p) in [(t0, before), (4.0, [0.0; 3]), (t1, after)] {
+        assert!(c.point(t).unwrap().dist(v3(p)) < 1e-9, "at {t}: {:?}", c.point(t));
     }
+}
+
+/// The same short edge where the knots are far from even: the last 1 µm of the square is the knot
+/// span from 4 to 100, 96 % of the parameter range. The edge from 0.75 µm before the seam to
+/// 0.5 µm after it is at parameters 4 + 96 × 0.25 = 28 and 5e-4 / 10 = 5e-5, so it takes 72 % of
+/// the range and is still the 1.25 µm across the seam, not the rest of the square.
+#[test]
+fn a_short_edge_across_a_seam_is_short_however_its_knots_are_spaced() {
+    let square = BCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 100.0, 100.0],
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 1e-3, 0.0], [0.0, 0.0, 0.0]],
+    };
+    let (before, after) = ([0.0, 7.5e-4, 0.0], [5e-4, 0.0, 0.0]);
+    let m = open_or_closed(square, before, after, true, false, 1e-3).unwrap();
+    let [t0, t1] = m.interval;
+    assert!((t0 - 28.0).abs() < 1e-6 && (t1 - 100.00005).abs() < 1e-6, "{:?}", m.interval);
+    let c = CurveEval::new(&m.curve).unwrap();
+    for (t, p) in [(t0, before), (100.0, [0.0; 3]), (t1, after)] {
+        assert!(c.point(t).unwrap().dist(v3(p)) < 1e-9, "at {t}: {:?}", c.point(t));
+    }
+}
+
+/// A closed square of side 10, a knot span a side: its seam at the origin, its last side coming
+/// down x = 0 to it. A point `y` up that side is at parameter 4 - y / 10.
+fn closed_square() -> BCurve {
+    BCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 0.0]],
+    }
+}
+
+/// A point of a closed curve a hair before its seam projects there. The seam is the nearest
+/// sample twice, the first and the last; the search went on beside the first alone, and the
+/// point came out at the curve's start, as far from it as the seam is.
+#[test]
+fn a_point_a_hair_before_a_closed_curves_seam_projects_before_the_seam() {
+    let square = closed_square();
+    let eval = CurveEval::new(&square).unwrap();
+    let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+    let at = |p: P3| project(&eval, 0.0, 4.0, &knots, v3(p), true).unwrap();
+    // 0.5 mm and 0.2 µm up the last side, and as far along the first.
+    for y in [0.5, 2e-4] {
+        assert!((at([0.0, y, 0.0]) - (4.0 - y / 10.0)).abs() < 1e-9, "{y} before the seam: {}", at([0.0, y, 0.0]));
+        assert!((at([y, 0.0, 0.0]) - y / 10.0).abs() < 1e-9, "{y} after the seam: {}", at([y, 0.0, 0.0]));
+    }
+    // On the seam: the curve's start.
+    assert_eq!(at([0.0; 3]), 0.0);
+    // Off the curve beside the seam, nearer the last side than the first.
+    assert!((at([-3e-4, 4e-4, 0.0]) - 3.99996).abs() < 1e-9, "{}", at([-3e-4, 4e-4, 0.0]));
+}
+
+/// An edge that runs all but a few µm of the way round a closed spline, between two vertices
+/// both within the tolerance of its seam (a rim written from a vertex a hair before the seam
+/// round to another a hair before that one, the few µm between them a second edge), is the
+/// whole curve, its two vertices at the seam. It was taken for a few µm across the seam and
+/// refused, so its faces were left out of the part.
+#[test]
+fn an_edge_round_a_closed_spline_between_two_vertices_at_its_seam_is_the_whole_curve() {
+    // 0.2 µm and 0.8 µm before the seam, at parameters 3.99998 and 3.99992.
+    let (near, far) = ([0.0, 2e-4, 0.0], [0.0, 8e-4, 0.0]);
+    // From the nearer to the farther, the curve's way: through the seam and round the square,
+    // 40 mm less the 0.6 µm between them.
+    let m = open_or_closed(closed_square(), near, far, true, false, 1e-3).unwrap();
+    assert_eq!(m.interval, [0.0, 4.0]);
+    assert!(m.with_step && !m.sense_mismatch);
+    assert_eq!(m.curve, closed_square(), "the curve as it is, not started anew");
+    // The same edge written against the curve.
+    let m = open_or_closed(closed_square(), far, near, false, false, 1e-3).unwrap();
+    assert_eq!(m.interval, [0.0, 4.0]);
+    assert!(!m.with_step);
+    // The other way between them is the 0.6 µm of the last side, not the whole curve.
+    let m = open_or_closed(closed_square(), far, near, true, false, 1e-3).unwrap();
+    assert!((m.interval[0] - 3.99992).abs() < 1e-9 && (m.interval[1] - 3.99998).abs() < 1e-9, "{:?}", m.interval);
+    assert!(m.with_step && !m.sense_mismatch);
+    assert_eq!(m.curve, closed_square());
 }
 
 /// Arcs whose last one reaches past a turn from the first start cover the start of the sweep:

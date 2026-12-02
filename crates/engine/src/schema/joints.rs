@@ -2099,6 +2099,10 @@ pub struct DriveJointResult {
     /// The occurrence joined to nothing grounded, when that is the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconnected: Option<String>,
+    /// A value asked for beyond its joint's limits is held at the limit: one warning for each such
+    /// value, saying how far past which limit it was. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

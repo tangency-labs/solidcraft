@@ -108,18 +108,6 @@ pub fn theme_file_in_effect<'a>(
     followed.or_else(|| crate::theme_files::find(active_id(settings, custom, system_dark), custom))
 }
 
-/// Whether the accent applies over the theme `file`: a theme file with `accepts_accent`, or the
-/// built-in Light and Dark (`None`).
-pub fn accent_accepted(file: Option<&ThemeFile>) -> bool {
-    file.is_none_or(|f| f.accepts_accent)
-}
-
-/// The accent over the theme `file`: the settings' when it reads as a colour and the theme takes
-/// one; `None` keeps the theme's. The setting is kept for a theme that does.
-pub fn accent_in_effect(settings: &AppearanceSettings, file: Option<&ThemeFile>) -> Option<egui::Color32> {
-    accent_accepted(file).then(|| settings.accent_colour()).flatten()
-}
-
 /// What [`apply_appearance`] put into effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppliedAppearance {
@@ -198,8 +186,7 @@ pub fn apply_appearance(
         );
         solidcraft_theme::Custom { dark: file.base.is_dark(), tokens }
     });
-    let mut changed = solidcraft_theme::set_custom(palette);
-    changed |= solidcraft_theme::set_accent(accent_in_effect(settings, file));
+    let changed = solidcraft_theme::set_custom(palette);
     let restyled = changed || solidcraft_theme::is_dark() != dark || solidcraft_theme::vision() != settings.color_vision;
     if restyled {
         solidcraft_theme::set_dark(dark);

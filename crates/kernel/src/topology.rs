@@ -363,6 +363,17 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// How many places round the faces' loops there are, over every face: each edge of an edge
+    /// loop, and one for a loop of one vertex.
+    pub fn loop_places(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => {
+                r.faces.iter().flat_map(|f| &f.loops).map(|l| if let brep::Loop::Edges { edges } = l { edges.len() } else { 1 }).sum()
+            }
+            BodyTopology::Held(t) => t.faces.iter().flatten().map(|l| if let TopoLoop::Edges(edges) = l { edges.len() } else { 1 }).sum(),
+        }
+    }
+
     /// Edge `e`'s uses: face, loop and position of each, the primary use first. `None` past the
     /// edges.
     pub fn edge_uses(self, e: usize) -> Option<Uses<'a>> {
@@ -415,6 +426,24 @@ impl<'a> BodyTopology<'a> {
                     })
                     .collect(),
             ),
+        }
+    }
+
+    /// Face `f`'s loops in stored order, a loop of one vertex included. `None` past the faces.
+    pub fn face_loops(self, f: usize) -> Option<Vec<TopoLoop>> {
+        match self {
+            BodyTopology::Record(r) => Some(
+                r.faces
+                    .get(f)?
+                    .loops
+                    .iter()
+                    .map(|l| match l {
+                        brep::Loop::Edges { edges } => TopoLoop::Edges(edges.iter().map(|u| (u.edge, u.forward)).collect()),
+                        brep::Loop::Vertex { vertex } => TopoLoop::Vertex(*vertex),
+                    })
+                    .collect(),
+            ),
+            BodyTopology::Held(t) => t.faces.get(f).cloned(),
         }
     }
 

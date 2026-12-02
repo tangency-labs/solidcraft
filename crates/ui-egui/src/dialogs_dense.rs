@@ -20,6 +20,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::PartSize(_) => Some("parts.resize"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
+        Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
@@ -604,6 +605,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, ui, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, ui, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(ui, f),
+        Kind::Package(f) => crate::dialogs_package::rows(ui, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, ui, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, ui, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, ui, p),
@@ -816,6 +818,17 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                 }
                 if *thin != was_thin {
                     set_thin(&mut d.inputs, *thin);
+                    if *thin {
+                        let curves = std::mem::take(&mut smart.thin_preselection);
+                        // An automatic profile is provisional. A profile the user picked or
+                        // cleared after opening takes priority over the opening curves.
+                        if !curves.is_empty()
+                            && !d.profile_selection_changed
+                            && let Some(input) = d.inputs.first_mut()
+                        {
+                            input.items = curves;
+                        }
+                    }
                 }
                 if *thin {
                     choice_row(ui, "Wall Location", "ex_wall", wall_side, &WALL_LABELS);
@@ -1042,13 +1055,14 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                 }
             }
             if opts.tapped {
-                enter |= crate::dialogs_thread::hole_rows(ui, &app.session.doc, &mut opts.thread, &mut opts.custom_thread, &mut opts.drill);
+                enter |= crate::dialogs_thread::hole_rows(ui, &app.session.doc, opts);
                 crate::dialogs_thread::hole_hand_row(ui, &mut opts.hand);
                 ui_kit::checkbox_grid(ui, &mut [("Full thread depth", &mut opts.thread_full_depth), ("Modeled", &mut opts.modeled)], 1);
                 // A modelled thread's inner end, towards the bottom, as the thread dialog's.
                 if opts.modeled {
                     enter |= crate::dialogs_thread::end_rows(ui, &mut opts.ease_out);
                 }
+                crate::dialogs_thread::hole_data_section(ui, &app.session.doc, opts);
             }
             // Through all, the tip lies past the part.
             if !opts.all {
@@ -1062,6 +1076,10 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             // floor; empty for none.
             if *kind == 1 {
                 enter |= hint_row(ui, "Bridge", &mut opts.bridge, tr("None"));
+            }
+            // Countersink only: cylindrical access pocket above the cone; empty for none.
+            if *kind == 2 {
+                enter |= hint_row(ui, "Head clearance", &mut opts.head_clearance, tr!("None"));
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
@@ -1686,10 +1704,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 }
             }
         }
-        Kind::Thread { designation, length, suggested, of, options, .. } => {
+        Kind::Thread { designation, length, suggested, of, options, side, .. } => {
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
             let before = modeled;
-            let (submitted, reset) = crate::dialogs_thread::rows(ui, &app.session.doc, designation, suggested, length, options, &mut modeled);
+            let (submitted, reset) = crate::dialogs_thread::rows(ui, &app.session.doc, designation, suggested, length, options, &mut modeled, side);
             if modeled != before {
                 d.extra.insert("modeled".into(), json!(modeled));
             }
@@ -1699,9 +1717,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc);
         }
-        Kind::Loft { operation, rail_fit } => {
+        Kind::Loft { operation, rail_fit, rail_type, tip } => {
             crate::op_auto::op_row(ui, "lf_op", operation);
-            crate::dialogs_sweep::rail_fit_row(ui, "lf", rail_fit);
+            // How the loft closes at a sketch point, once one is among the profiles (#12195).
+            if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
+                choice_row(ui, "ui.loft_tip", "lf_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"]);
+            }
+            crate::dialogs_sweep::rail_type_row(ui, "lf", rail_type);
+            // A centerline carries the sections as they are: it has no fit.
+            if !crate::dialogs_sweep::is_centerline(*rail_type) {
+                crate::dialogs_sweep::rail_fit_row(ui, "lf", rail_fit);
+            }
         }
         Kind::Sweep { operation, opts } => {
             enter |= crate::dialogs_sweep::rows_with(ui, opts, "sw", |ui| {
@@ -1873,17 +1899,31 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 ui.ctx().request_repaint();
             }
         }
-        Kind::Section { offset, flip, hatch, add, edit } => {
+        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
             enter |= expr_row(ui, "Distance", offset);
-            ui_kit::options(ui, "feature_options", &mut [("Flip", flip), ("Hatch", hatch)]);
+            enter |= expr_row(ui, "X Angle", rx);
+            enter |= expr_row(ui, "Y Angle", ry);
+            // What the plane keeps: one value, one choice; a slice has its thickness (0: the cut).
+            let mut keep = if *slice { 2 } else { usize::from(*flip) };
+            choice_row(ui, "Keep", "section_keep", &mut keep, &SECTION_KEEP);
+            (*flip, *slice) = (keep == 1, keep == 2);
+            if *slice {
+                enter |= expr_row(ui, "Thickness", thickness);
+            }
+            // Show Planes: the see-through squares where it cuts (only the view, not the cut).
+            let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
+            ui_kit::options(ui, "feature_options", &mut [(tr!("section.hatch_lines"), hatch), ("Show Planes", &mut planes)]);
+            if planes {
+                d.extra.remove("planes_hidden");
+            } else {
+                d.extra.insert("planes_hidden".into(), json!(true));
+            }
+            // One section: a new one joins those on show, one opened again moves in place.
             if edit.is_some() {
                 ui_kit::text(ui, tr!("section.edit_hint"), ui_kit::Text::Hint("section_edit"));
-            } else if *add {
+            } else if *add && !app.session.section.is_empty() {
                 ui_kit::text(ui, tr!("section.add_hint"), ui_kit::Text::Hint("section_add"));
-            } else if section_turns_off(&app.session, d.extra.contains_key("plane"), &d.inputs) {
-                ui_kit::text(ui, tr!("section.off_hint"), ui_kit::Text::Hint("section_off"));
             }
-            saved_section_rows(app, d, ui);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             form_row(ui, "Name", |ui| {
@@ -1895,90 +1935,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     // A Cut with bodies in several components lists the ones it may cut (#20647).
     crate::cut_bodies::rows(app, d, ui);
     enter
-}
-
-/// What the saved-sections list keeps between frames: the name being typed, the saved section
-/// being renamed, and what the last action said when it failed.
-#[derive(Clone, Default)]
-struct SavedSectionDraft {
-    name: String,
-    renaming: Option<String>,
-    error: String,
-}
-
-/// The design's saved Section Analyses (#20649): pick one to show it, save the section on show
-/// under a name, rename or delete one. Each action is a command.
-fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
-    let id = ui.scope_id().with("saved_sections");
-    let mut draft: SavedSectionDraft = ui.data(|data| data.get_temp(id)).unwrap_or_default();
-    let list = app.run("inspect.section.list", json!({})).unwrap_or(Value::Null);
-    let shown = list.get("shown").and_then(Value::as_str).map(str::to_string);
-    let names: Vec<String> = list
-        .get("sections")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x.get("name").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    let live = !app.session.section.is_empty() || !app.session.section_hidden.is_empty();
-    if names.is_empty() && !live {
-        return;
-    }
-    ui_kit::text(ui, tr!("section.saved_title"), ui_kit::Text::Hint("section_saved"));
-    let mut act: Option<(&'static str, Value)> = None;
-    for name in &names {
-        // A long name or a long translation wraps to the next line instead of widening the card.
-        ui.horizontal_wrapped(|ui| {
-            let on = shown.as_deref() == Some(name.as_str());
-            let look = if on { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-            if ui_kit::button(ui, name.as_str(), look).clicked() {
-                act = Some(("inspect.section.show", json!({"section": name})));
-            }
-            if ui_kit::button(ui, tr!("section.saved_rename"), ui_kit::Button::Small).clicked() {
-                draft.renaming = Some(name.clone());
-                draft.name = name.clone();
-            }
-            if ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("section.saved_delete")).clicked() {
-                act = Some(("inspect.section.delete", json!({"section": name})));
-            }
-        });
-    }
-    // The button takes its own width first and the name field the rest of the row, so a long
-    // translation ("Speichern als…") cannot push the row, and with it the card, past the window.
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let renaming = draft.renaming.clone();
-            let label = tr(if renaming.is_some() { "section.saved_rename" } else { "section.saved_save" });
-            let ok = !draft.name.trim().is_empty() && (renaming.is_some() || live);
-            let clicked = ui_kit::button(ui, label, ui_kit::Button::Enabled(ok)).clicked();
-            let (enter, _) = ui_kit::text_field(ui, &mut draft.name, tr!("section.saved_name"));
-            if (clicked || enter) && ok {
-                act = Some(match renaming {
-                    Some(old) => ("inspect.section.rename", json!({"section": old, "name": draft.name})),
-                    None => ("inspect.section.save", json!({"name": draft.name})),
-                });
-            }
-        });
-    });
-    if let Some((cmd, params)) = act {
-        match app.run(cmd, params) {
-            Ok(_) => {
-                draft.error.clear();
-                if cmd == "inspect.section.show" {
-                    // The dialog's preview and OK now stand for the section just shown.
-                    crate::dialogs::load_shown_section(app, d);
-                } else {
-                    draft.name.clear();
-                    draft.renaming = None;
-                }
-            }
-            Err(e) => draft.error = e,
-        }
-    }
-    if !draft.error.is_empty() {
-        ui_kit::text(ui, &draft.error, ui_kit::Text::Error("section_saved_error"));
-    }
-    ui.data_mut(|data| data.insert_temp(id, draft));
 }
 
 /// The spacing of three or more round items in the Measure panel (#10170): what their centres

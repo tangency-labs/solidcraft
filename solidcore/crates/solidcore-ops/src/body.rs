@@ -31,7 +31,9 @@ use solidcore::{Brep, EntityRef, Vec3};
 /// The faces a record's open shells use backward, which a body built from its data turns over
 /// ([`Body::turn_over_listed`]).
 pub use solidcore_convert::brep::backward_sheet_faces;
-use solidcore_convert::brep::{to_kernel, to_record, turn_to_record_side, Order, Unsupported};
+use solidcore_convert::brep::{
+    to_kernel_unchecked, to_record, turn_to_record_side, Order, Unsupported,
+};
 use solidcore_record::brep::Brep as Record;
 
 use crate::error::status;
@@ -155,7 +157,7 @@ pub(crate) struct Proof {
 /// beside; it stands for that B-rep only while it is unchanged ([`BodyGuard`]) and the
 /// kernel's settings are the same ([`Outward::holds`]).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Outward {
+pub struct Outward {
     settings: Box<Settings>,
 }
 
@@ -317,13 +319,13 @@ impl Body {
 impl Body {
     /// A body the kernel made.
     #[must_use]
-    pub(crate) fn new(b: Brep) -> Body {
+    pub fn new(b: Brep) -> Body {
         Body::held(b, None)
     }
 
     /// A body with the proof [`finish_proved`] made on it, if any.
     #[must_use]
-    pub(crate) fn held(brep: Brep, outward: Option<Outward>) -> Body {
+    pub fn held(brep: Brep, outward: Option<Outward>) -> Body {
         Body(Mutex::new(Held {
             brep,
             outward,
@@ -349,7 +351,7 @@ impl Body {
 
     /// The kernel's body, locked. A body an earlier panic left unfinished is still handed out;
     /// [`with_body`] refuses it first.
-    pub(crate) fn lock(&self) -> BodyGuard<'_> {
+    pub fn lock(&self) -> BodyGuard<'_> {
         BodyGuard(self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -738,17 +740,34 @@ impl Body {
     /// [`Error::Unsupported`] for what the conversion does not carry yet; the kernel's error by
     /// its type.
     pub fn from_record(record: &Record, trusted: bool) -> Result<(Body, Order)> {
+        Body::from_record_unchecked(record, trusted, &[])
+    }
+
+    /// [`Body::from_record`] of a record whose blend faces `unchecked` (record face indices,
+    /// sorted) were built with "Certify geometry" off: they are taken with their stated bounds
+    /// and marked, never refused for want of a proof ([`Body::unchecked_faces`],
+    /// [`Body::prove_unchecked`]).
+    ///
+    /// # Errors
+    /// As [`Body::from_record`]; [`Error::Record`] for `unchecked` not sorted.
+    pub fn from_record_unchecked(
+        record: &Record,
+        trusted: bool,
+        unchecked: &[usize],
+    ) -> Result<(Body, Order)> {
         let mut out = None;
         let mut refusal = None;
-        let made = run("brep::to_kernel", |k| match to_kernel(k, record, trusted) {
-            Ok((b, order)) => {
-                out = Some(order);
-                Ok(Some(b))
-            }
-            Err(Unsupported::Kernel(e)) => Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                Ok(None)
+        let made = run("brep::to_kernel", |k| {
+            match to_kernel_unchecked(k, record, trusted, unchecked) {
+                Ok((b, order)) => {
+                    out = Some(order);
+                    Ok(Some(b))
+                }
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => {
+                    refusal = Some(refused(e));
+                    Ok(None)
+                }
             }
         });
         if let Some(e) = refusal {
@@ -831,7 +850,7 @@ pub enum Contract {
 /// are an operation's own contract, stated by the operation: [`Expect::FACES`] for one with no
 /// solid input, [`Expect::SOLID`] for one that makes a solid from a sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Expect {
+pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
@@ -917,7 +936,7 @@ impl Expect {
     }
 
     /// A result that must be a solid (an operation whose every input is one).
-    pub(crate) const SOLID: Expect = Expect {
+    pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
     };
@@ -1007,7 +1026,7 @@ pub(crate) fn finish_proved(
 ///
 /// # Errors
 /// The kernel's error from the solid test.
-pub(crate) fn finish_under(
+pub fn finish_under(
     k: &mut Kernel,
     b: Brep,
     expect: Expect,
