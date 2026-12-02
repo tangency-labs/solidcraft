@@ -585,6 +585,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
         app.preview.reset();
+        crate::agent_chat::leave_hole_review(app);
         app.viewport.hover = None;
         crate::design_properties::close_object(app);
         crate::sketch_attachment_ui::clear(app);

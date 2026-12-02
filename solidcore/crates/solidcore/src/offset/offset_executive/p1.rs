@@ -3568,8 +3568,13 @@ pub fn certified_offset_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
-    let bound =
-        crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?;
+    // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
+    // not proved again on the sheet
+    let bound = if kernel.uncertified() {
+        made.bound
+    } else {
+        crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?
+    };
     let sheet = crate::surface::offset_definition::certified_sheet_surface(
         made.surface,
         base_surface,

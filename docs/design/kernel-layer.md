@@ -968,6 +968,28 @@ The rig lists every disagreement as a finding:
   is too strict (a solidcore issue);
 - the native check refuses and the shared check passes: a gap in the shared check.
 
+### Rigor and per-face certainty ("Certify geometry")
+
+A design's "Certify geometry" setting reaches the kernel as `solidcraft_kernel_api::Rigor`
+(`Fast`, or `Certified`, the default): a session setting of the calling thread, which the doc
+evaluation installs around a design's work (`solidcraft_kernel::rigor::with_rigor`, carried to
+the worker threads as the validation mode is) and the router tells each kernel through
+`Runtime::set_thread_rigor`. solidcore maps it onto its proofs (`Kernel::certify_geometry`); a
+kernel with nothing to prove ignores it. Until the application asks to follow each design's
+setting (`rigor::follow_designs`, called by the app, the web app and the CLI's design commands),
+every design's work is certified: tests, the rig and the naming corpus never run fast.
+
+A face a kernel built fast comes back `Certainty::Unchecked`. The application keeps that per
+face, beside the body's record (`Body::unchecked_faces`, the saved model's `unchecked_faces`),
+not in the record, and hands it back whenever the record goes into a kernel again, so the kernel
+takes those faces as built and never refuses them for want of a proof. One query proves them, the
+same one that checks a body: `HeldBody::check(faces, rigor)` gives the body's `Validity` and, with
+`Rigor::Certified`, each asked face's certainty after its proof (`Proved` within its stated bound,
+`Checked` within a looser one, `Unchecked` not proved). The router's `Body::prove` asks it of a
+held body and runs solidcore's proof for its own; an export, a check of the bodies on request
+(`diagnostics.validation` with `prove`) and a feature that fails fast and is run again certified
+call it. Nothing is refused for an unproved face: it is kept as built, and reported.
+
 ### The per-feature background check (#21689)
 
 #21689 lets the window show a feature's result before its check ends. If the check then refuses,
