@@ -1429,6 +1429,32 @@ fn extend_does_not_treat_a_line_end_inside_a_circle_as_lying_on_it() {
 }
 
 #[test]
+fn extend_lengthens_a_line_whose_end_is_only_held_on_a_circle() {
+    // #25266: a line from the centre ending coincident on a circle is itself lengthened to the
+    // outer circle, off the inner one, not given a second line.
+    let mut s = new_sketch();
+    let inner = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let outer = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":20}))["curves"])[0].clone();
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{l1}.end"), "b": inner}));
+    let before = sketch(&s).curves.len();
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9,0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), before, "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| (p.len() - 20.0).abs() < 1e-6), "{:?}", sk.point(end));
+    let held: Vec<usize> = sk
+        .constraints
+        .iter()
+        .filter_map(|c| match c.kind {
+            ConstraintKind::PointOnCurve { p, c } if p == end => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(held, vec![sk.curve_index(&outer).expect("outer")], "held on the outer circle only");
+}
+
+#[test]
 fn extend_from_a_held_end_is_pinned_to_the_curve_it_stops_on() {
     // The end being extended carries geometry (another line meets it there), so the extension is
     // a new line. It stops in the middle of a third curve: the new end point is held on that

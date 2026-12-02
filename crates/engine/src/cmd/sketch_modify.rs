@@ -1778,20 +1778,21 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         return add_line_extension(sk, end, q, stop, cutter);
     }
 
+    // An end that is only held on curves (a coincident to an edge) lets go of them, so the line
+    // itself runs on (#25266). When the solve can't put it there, nothing is released.
+    let on_curve = |c: &solidcraft_sketch::Constraint| matches!(c.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { p, .. } if p == end);
+    if sk.constraints.iter().any(on_curve) && !sk.constraints.iter().any(|c| !on_curve(c) && holds(&c.kind, end)) {
+        let mut released = sk.clone();
+        released.constraints.retain(|c| !on_curve(c));
+        if let Some(moved) = move_end(&mut released, end, q, stop, cutter)? {
+            *sk = released;
+            return Ok(moved);
+        }
+    }
+
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
     // extension is a new line from it.
-    let end_is_held = sk.constraints.iter().any(|c| {
-        use solidcraft_sketch::ConstraintKind::*;
-        match c.kind {
-            Coincident { p, q } => p == end || q == end,
-            Fix { p } => p == end,
-            PointOnCurve { p, .. } | PointAlong { p, .. } => p == end,
-            Midpoint { p, .. } => p == end,
-            HorizontalPoints { p, q } | VerticalPoints { p, q } => p == end || q == end,
-            Symmetric { p, q, .. } => p == end || q == end,
-            _ => false,
-        }
-    }) || {
+    let end_is_held = sk.constraints.iter().any(|c| holds(&c.kind, end)) || {
         // Geometric check: does the endpoint lie on any circle or arc?
         let ep = sk.point(end).unwrap_or_default();
         sk.curves.iter().any(|curve| match curve.kind {
@@ -1808,9 +1809,27 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         return add_line_extension(sk, end, q, stop, cutter);
     }
 
-    // A free end moves along instead, if the solver lets it. The attempt is made on a copy,
-    // so an end the solver cannot put where it belongs leaves the sketch as it was for the
-    // new line below.
+    // A free end moves along instead, if the solver lets it; else a new line.
+    match move_end(sk, end, q, stop, cutter)? {
+        Some(moved) => Ok(moved),
+        None => add_line_extension(sk, end, q, stop, cutter),
+    }
+}
+
+/// Whether constraint `kind` holds point `end` where Extend would have to move it.
+fn holds(kind: &ConstraintKind, end: usize) -> bool {
+    use solidcraft_sketch::ConstraintKind::*;
+    match *kind {
+        Coincident { p, q } | HorizontalPoints { p, q } | VerticalPoints { p, q } => p == end || q == end,
+        Fix { p } | PointOnCurve { p, .. } | PointAlong { p, .. } | Midpoint { p, .. } => p == end,
+        Symmetric { p, q, .. } => p == end || q == end,
+        _ => false,
+    }
+}
+
+/// Move point `end` to `q`, held to what stopped it. The attempt is made on a copy, so an end the
+/// solver cannot put there leaves the sketch as it was and gives `None`.
+fn move_end(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<Option<String>> {
     let mut attempt = sk.clone();
     if let Some(pt) = attempt.points.get_mut(end) {
         pt.pos = q;
@@ -1832,10 +1851,9 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         && attempt.points.iter().enumerate().all(|(i, point)| i == end || point.pos.dist(before[i]) <= TOL);
     if moved {
         *sk = attempt;
-        return Ok(sk.points.get(end).map(|x| x.id.clone()).unwrap_or_default());
+        return Ok(Some(sk.points.get(end).map(|x| x.id.clone()).unwrap_or_default()));
     }
-    // The solve could not put the end where it belongs: add a new line instead.
-    add_line_extension(sk, end, q, stop, cutter)
+    Ok(None)
 }
 
 /// The two-curve form of `sketch.extend`: `curves` names exactly two curves, `at` optionally one
