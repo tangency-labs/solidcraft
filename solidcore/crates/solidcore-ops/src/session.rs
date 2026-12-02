@@ -653,7 +653,7 @@ pub fn take_failure_code() -> Option<FailureCode> {
 }
 
 /// How a call's value reads: whether it is a refusal, for the calls whose answer can carry one.
-pub(crate) trait Answer {
+pub trait Answer {
     /// The refusal this value carries, if it is one.
     fn refusal(&self) -> Option<Error> {
         None
@@ -689,7 +689,7 @@ impl<T> Answer for Option<T> {}
 ///
 /// # Errors
 /// As [`run_on`].
-pub(crate) fn run<T: Answer>(
+pub fn run<T: Answer>(
     call: &'static str,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
 ) -> Result<T> {
@@ -711,7 +711,7 @@ fn message(p: &(dyn std::any::Any + Send)) -> String {
 /// # Errors
 /// [`Error::Reentered`] from inside a kernel call or the failure callback; the kernel's error
 /// as [`status`] types it; [`Error::Internal`] for a panic.
-pub(crate) fn run_on<T: Answer>(
+pub fn run_on<T: Answer>(
     call: &'static str,
     inputs: Inputs<'_>,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
@@ -975,7 +975,7 @@ pub(crate) fn answer<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>>
 /// [`Error::Unsupported`] up front, the body untouched, for a body the kernel cannot snapshot
 /// (its refusal, [`Brep::with_rollback`]); [`Error::Internal`] for a body an earlier panic left
 /// unfinished; those of [`run_on`].
-pub(crate) fn with_body<T: Answer>(
+pub fn with_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
@@ -1128,7 +1128,7 @@ pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard
 ///
 /// # Errors
 /// As [`with_body`]; those of the kernel's copy.
-pub(crate) fn measure_body<T: Answer>(
+pub fn measure_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
