@@ -73,6 +73,17 @@ const NO_READ_BACK: &[&str] = &["tests/step-regressions/thread_crest_band.step"]
 /// bit-for-bit identical; its eight polynomial cubic edges now enter SMLib as non-rational
 /// (`w = NOW`, #20422), shifting its eight SMLib-fitted 2D pcurves by at most 2.72e-15 in UV and
 /// line #8 uncertainty by 9e-15 (0.017508281886215407 -> 0.01750828188620642).
+/// `rod_cross_hole_rim_off_curve_start.step` writes its cross-hole cylinder starting at the
+/// file's own seam (#5727): the cylinder's reference direction is (0, -1, 1.8e-16) where it was
+/// (0, -1, 4.24e-12), a turn of 4.24e-12 rad to where a rim edge ended just past the seam; with it
+/// the radius is 10.0 where it was 9.999999999999998, and the placement point's y and z move by
+/// under 2e-15. These three lines are the whole difference.
+/// `cylinder_rim_two_edges_at_spline_seam.step` writes its wall cylinder and top rim from the
+/// rim spline's own seam the same way (#5727): the rim's knots start at 0.0 where they started at
+/// 7.2e-16, the cylinder's placement point is the origin where its y was -1.8e-15, and the rim's
+/// control points and the reference and axis directions move by under 1.6e-14. Topology is
+/// unchanged, and the body reads back with volume 6283.185307179586 (2 pi x 1000, exact) where it
+/// read 6283.185307179584.
 /// An edge whose pcurve gap is past half its tolerance is raised to three times that gap, not
 /// one and a half (solidcore#3388), so the record check's zone holds the gap: the fillet's
 /// line #8 doubles (0.0175 -> 0.0350, its widest such edge), and both `rod_doubled_edge.step`
@@ -165,11 +176,11 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "e07c2fdbef7cc0c6"),
-    ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "abc106021d615eb8"),
+    ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "8e2dc148e8c3557e"),
-    ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "908bb8af3062c6c0"),
+    ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "9a0a7306662bdff7"),
     ("tests/step-regressions/rod_doubled_edge.step", "fc69a5154f525f58"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "5dda1e626a95d58c"),
     ("tests/step-regressions/swept_tube_last_wall.step", "711d9a8df3f56e3a"),
@@ -177,6 +188,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "0909a2e6b030bd2c"),
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
+    ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "d4d26d8feb9acc2e"),
     ("(assembly)", "45b6ef6cf64529e2"),
 ];
