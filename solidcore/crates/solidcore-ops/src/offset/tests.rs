@@ -7643,3 +7643,83 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
         "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
     );
 }
+
+/// #24852: the inset circle no longer reaches the opening. The cavity boundary is
+/// the radius-t circle about the original edge followed by the circle of radius r-t.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent closed-form oracle
+fn a_round_ended_plate_shells_past_its_opening_mitre() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let c: f64 = 2.8125;
+    let r: f64 = 12.8125;
+    let theta = 12.5_f64.atan2(c);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [45.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [45.0, 0.0, 0.0],
+            end: [45.0, 25.0, 0.0],
+        },
+        Curve::Line {
+            start: [45.0, 25.0, 0.0],
+            end: [0.0, 25.0, 0.0],
+        },
+        Curve::Arc {
+            center: [c, 12.5, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: PI - theta,
+            end: PI + theta,
+        },
+    ];
+    let integral = |a: f64, y: f64| (y * (a * a - y * y).sqrt() + a * a * (y / a).asin()) / 2.0;
+    let section = 45.0 * 25.0 + r * r * (c / r).acos() - c * (r * r - c * c).sqrt();
+    // Below the loss of the mitre, retain the old result. Above it, both
+    // symmetric openings need the edge tube, including its two end-plane cuts.
+    for opening in [0.0_f64, 25.0] {
+        for t in [0.2, 0.375, 0.75, 1.5, 3.0] {
+            let body = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                27.5,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let o = order(&body);
+            let open = face(&body, &o, |b| {
+                (b.min().y - opening).abs() < 1e-8 && (b.max().y - opening).abs() < 1e-8
+            });
+            shell(&body, &o, &[open], -t)
+                .unwrap_or_else(|error| panic!("opening {opening}, wall {t}: {error:?}"));
+            assert!(body.is_manifold_solid().unwrap());
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "opening {opening}, wall {t}: {}",
+                report.text
+            );
+            let inner_r = r - t;
+            let cavity = if t < r - 12.5 {
+                (25.0 - t) * (45.0 - t - c) + integral(inner_r, 12.5 - t) - integral(inner_r, -12.5)
+            } else {
+                let join_y = 12.5 * t / r;
+                (45.0 - t) * join_y - integral(t, join_y)
+                    + (25.0 - t - join_y) * (45.0 - t - c)
+                    + integral(inner_r, 12.5 - t)
+                    - integral(inner_r, join_y - 12.5)
+            };
+            let expected = 27.5 * section - (27.5 - 2.0 * t) * cavity;
+            let got = volume(&body);
+            assert!(
+                rel(got, expected) < 1e-8,
+                "opening {opening}, wall {t}: {got} vs {expected}"
+            );
+        }
+    }
+}
