@@ -1729,6 +1729,9 @@ fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[R
     let pos = pos2(x, y);
     let area = ui_kit::Container::new(ctx, Surface::Viewport)
         .area(Id::unique("sc_agent_chat_quote_popup"))
+        .movable(false)
+        .default_size(size)
+        .constrain_to(bounds)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {

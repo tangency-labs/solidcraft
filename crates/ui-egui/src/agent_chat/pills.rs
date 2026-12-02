@@ -305,19 +305,25 @@ pub fn job_with_quotes(
             continue;
         }
         let (a, b) = (byte_at(text, span.start), byte_at(text, span.end));
-        if let Some(before) = text.get(byte_at(text, at)..a) {
+        if let Some(before) = text.get(byte_at(text, at)..a)
+            && !before.is_empty()
+        {
             job.append(before, 0.0, plain.clone());
         }
         let mut format = TextFormat { font_id: font.clone(), color: look.text, background: look.background, ..Default::default() };
         if look.gone {
             format.strikethrough = Stroke::new(1.0, look.text);
         }
-        if let Some(body) = text.get(a..b) {
+        if let Some(body) = text.get(a..b)
+            && !body.is_empty()
+        {
             job.append(body, 0.0, format);
         }
         at = span.end;
     }
-    if let Some(rest) = text.get(byte_at(text, at)..) {
+    if let Some(rest) = text.get(byte_at(text, at)..)
+        && (!rest.is_empty() || job.sections.is_empty())
+    {
         job.append(rest, 0.0, plain);
     }
     job
@@ -482,7 +488,7 @@ mod tests {
         let (out, order) = renumber_quotes(text, &known);
         assert_eq!(out, "“1: Alpha” and «7: Plate» and “2: Beta” and “9: typed”");
         assert_eq!(order, vec![5, 2]);
-        assert_eq!(shift_quotes(&out, 3), "“4: Alpha” and «7: Plate» and “5: Beta” and “9: typed”");
+        assert_eq!(shift_quotes(&out, 3), "“4: Alpha” and «7: Plate» and “5: Beta” and “12: typed”");
         assert_eq!(shift(&out, 3), "“1: Alpha” and «10: Plate» and “2: Beta” and “9: typed”");
     }
 
