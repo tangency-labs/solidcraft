@@ -45,13 +45,14 @@ mod tests {
         let k = Solidcore;
         let sq = square(1.0, 2.0, 4.0);
         let at = Vec2::new(0.0, 0.0);
-        assert_eq!(k.region_reach_lower(&sq, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), Some(1.0));
-        assert_eq!(k.region_reach_lower(&sq, at, PlaneDirection::Plane(Vec2::new(0.0, -1.0))), Some(-6.0));
+        // outward rounding: each bound is at most the exact reach and within rounding of it
+        let below = |r: Option<f64>, exact: f64| r.is_some_and(|r| r <= exact && r > exact - 1e-12);
+        assert!(below(k.region_reach_lower(&sq, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), 1.0));
+        assert!(below(k.region_reach_lower(&sq, at, PlaneDirection::Plane(Vec2::new(0.0, -1.0))), -6.0));
         let along_y = PlaneDirection::Projected { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], onto: [0.0, 1.0, 5.0] };
-        assert_eq!(k.region_reach_lower(&sq, at, along_y), Some(2.0));
+        assert!(below(k.region_reach_lower(&sq, at, along_y), 2.0));
         let disc = Region2 { outer: Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(3.0, 0.0), radius: 1.0, start: 0.0, sweep: 0.5 }] }, holes: Vec::new() };
-        let r = k.region_reach_lower(&disc, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))).unwrap();
-        assert!(r <= 2.0 && r > 2.0 - 1e-12, "{r}");
+        assert!(below(k.region_reach_lower(&disc, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), 2.0));
         let bad = Region2 { outer: Loop2::polygon(&[Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
         assert_eq!(k.region_reach_lower(&bad, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), None);
         assert_eq!(k.region_reach_lower(&Region2::default(), at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), None);
