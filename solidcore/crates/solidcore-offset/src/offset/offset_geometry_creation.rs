@@ -7372,6 +7372,25 @@ impl OffsetGeometryCreation {
             .edgeuse_edge(edgeuse)?
             .ok_or(dangling("edge use without edge"))?;
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
+        let thread_cap = if executive.refines_thread_corners() {
+            let supports = [surface_of(brep, surf1)?, surface_of(brep, surf2)?];
+            supports
+                .iter()
+                .any(|surface| matches!(surface.kind(), SurfaceKind::Plane(_)))
+                && supports.iter().any(|surface| {
+                    surface
+                        .kept_sweep()
+                        .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+                })
+        } else {
+            false
+        };
+        // A cap–flank rail can meet a land at a shallow angle. A fit
+        // within the usual surface tolerance can still displace that
+        // corner substantially along the rail. Reserve more of the error
+        // budget for the end trim. The edge tolerance and validity
+        // checks still apply to the result.
+        let march_tol = if thread_cap { ssi_tol / 64.0 } else { ssi_tol };
         let deg20_rad = 20.0_f64.to_radians();
         let use_surface_edges = [true, true];
 
@@ -7394,7 +7413,7 @@ impl OffsetGeometryCreation {
             other,
             &domain2,
             use_surface_edges,
-            Some(ssi_tol),
+            Some(march_tol),
             Some(deg20_rad),
         )?;
         // Not upstream: an extension kept exactly keeps its analytic kind, so the

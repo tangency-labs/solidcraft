@@ -1588,3 +1588,85 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
         }
     }
 }
+
+/// A normal offset of an M20 thread and its lands has shallow cap intersections.
+/// A coarse cap–flank rail can miss the land's corner even when its fit passes
+/// the face tolerance, leaving the exact attempt to fall back to spline faces.
+#[test]
+fn an_inward_offset_keeps_the_exact_flanks_at_the_m20_caps() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::tol::{brep_approx_tol_3d, SmallTopoType};
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::sweep::screw::verified_screw_definition;
+
+    let mut k = Kernel::default();
+    k.fixes = solidcore::kernel::UpstreamFixes::all();
+    let axis_origin = Point3::new(-1.0, -64.0, 0.0);
+    let pitch = 2.5;
+    let crest = 10.0;
+    let root = crest - 5.0 * pitch * 3.0_f64.sqrt() / 16.0;
+    let outer = crest + pitch / 20.0;
+    let root_half_width = pitch / 8.0;
+    let outer_half_width = root_half_width + (outer - root) / 3.0_f64.sqrt();
+    let profile = [
+        (root, -pitch - root_half_width),
+        (outer, -pitch - outer_half_width),
+        (outer, -pitch + outer_half_width),
+        (root, -pitch + root_half_width),
+    ]
+    .map(|(radius, z)| axis_origin + Vec3::new(radius, 0.0, z));
+    let curves = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
+        .collect::<Vec<_>>();
+    let stock = create_cylinder(&mut k, axis_origin, crest, 20.0).unwrap();
+    let tolerance = brep_approx_tol_3d(&k, &stock, SmallTopoType::NormalSize);
+    let tool = screw_sweep_with(
+        &mut k,
+        &curves,
+        axis_origin,
+        Z,
+        pitch,
+        10.0,
+        None,
+        tolerance,
+        Walls::Joined,
+    )
+    .unwrap();
+    let mut body = boolean_difference(&mut k, stock, tool).unwrap();
+    let mut flanks = 0;
+    let mut selected = Vec::new();
+    for (id, face) in body.faces().iter() {
+        let surface = face.surface.as_ref().unwrap();
+        if surface.kept_sweep().is_some() {
+            flanks += 1;
+            selected.push(id);
+        } else if matches!(surface.kind_with_nurb(&k).unwrap(), SurfaceKind::Cone(c) if c.is_cylinder())
+        {
+            selected.push(id);
+        }
+    }
+    assert_eq!(flanks, 2);
+    assert!(selected.len() > flanks);
+
+    OffsetFacesExecutive::new()
+        .offset_faces(&mut k, &mut body, &selected, -0.1)
+        .unwrap();
+    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    let moved = body
+        .faces()
+        .iter()
+        .filter(|(_, face)| {
+            let surface = face.surface.as_ref().unwrap();
+            surface
+                .kept_sweep()
+                .and_then(ProceduralSweep::normal_offset_source)
+                .is_some_and(|source| source.distance.abs() == 0.1)
+                && verified_screw_definition(&k, surface).unwrap().is_some()
+        })
+        .count();
+    assert_eq!(moved, flanks);
+}
