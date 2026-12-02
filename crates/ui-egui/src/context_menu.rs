@@ -287,6 +287,9 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
+    /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
+    pub(crate) title_cell: Option<(u64, String, bool)>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
@@ -1123,12 +1126,52 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
     }
+    // A title block text cell under the right-click takes a picture in place of its text (#19031).
+    if let Some((sheet, cell, logo)) = &app.menu.title_cell {
+        let at = json!({"sheet": encode(*sheet), "cell": cell});
+        v.push(act(TITLE_LOGO, "Logo\u{2026}", "drawing_image").with(at.clone()));
+        if *logo {
+            v.push(act(TITLE_LOGO_REMOVE, "Remove Logo", "delete").with(at));
+        }
+        v.push(Item::sep());
+    }
     v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
     v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
     v
 }
 
 const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
+const TITLE_LOGO: &str = "ui.drawingTitleLogo";
+const TITLE_LOGO_REMOVE: &str = "ui.drawingTitleLogoRemove";
+
+/// The title block text cell under screen point `at` on the sheet shown: its sheet, its name and
+/// whether it shows a logo.
+fn title_cell_under(app: &SolveApp, at: Pos2) -> Option<(u64, String, bool)> {
+    use solidcraft_engine::geom::title_block::CellKind;
+    let (sheet, point) = crate::drawing_sheet_page::paper_under(app, at)?;
+    let drawing = app.session.drawing("drawing.inspect").ok()?;
+    let cell = crate::drawing_workspace::title_cell_at(drawing, sheet, point)?;
+    Some((sheet, cell.name.clone(), matches!(&cell.kind, CellKind::Text(text) if text.image.is_some())))
+}
+
+/// Logo...: the app's file dialog asks for a PNG or JPEG, which cell `p["cell"]` of sheet `p["sheet"]`
+/// then shows in place of its text; Remove Logo shows its text again. One undo step each.
+fn title_logo(app: &mut SolveApp, remove: bool, p: Value) {
+    let set = move |app: &mut SolveApp, file: Option<String>| {
+        let params = json!({"cell": p["cell"], "file": file, "sheets": [p["sheet"]]});
+        if let Err(error) = app.run("drawing.title_block.logo", params) {
+            app.set_status(error, true);
+        }
+    };
+    if remove {
+        return set(app, None);
+    }
+    app.pick_file(tr!("ui.drawing_image_tool.files"), &["png", "jpg", "jpeg"], move |app, file| {
+        if file.is_some() {
+            set(app, file);
+        }
+    });
+}
 const COPY_TO_SHEET: &str = "drawing.view.copy_to_sheet";
 
 /// One row per sheet of the open drawing: a pick moves (or copies) view `view` there. A view lined
@@ -2664,6 +2707,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::drawing_workspace::edit(app, object, at);
             }
         }
+        TITLE_LOGO | TITLE_LOGO_REMOVE => title_logo(app, item.id == TITLE_LOGO_REMOVE, p),
         "ui.drawingHideBody" => {
             if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
                 && let Ok(body) =
@@ -3676,8 +3720,10 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             _ => false,
         };
         let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        let cell = title_cell_under(app, at);
         open_on_sheet(app, at, held, under);
         app.menu.drawing_line = line;
+        app.menu.title_cell = cell;
         return;
     }
     if crate::viewport::view_gizmo_at(app, at) {
@@ -3763,6 +3809,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.title_cell = None;
     crate::select_other::close(app);
     if let Some(sel) = under {
         let before = app.session.selection.clone();

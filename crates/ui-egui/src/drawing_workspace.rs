@@ -17,6 +17,7 @@ pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod edge_pick;
+pub(crate) mod insert_image;
 pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod note;
@@ -46,6 +47,8 @@ pub struct State {
     dimension_edit: Option<panels::DimensionEdit>,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
+    /// The picture Insert Image places next (#19031).
+    image: Option<insert_image::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
@@ -115,6 +118,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
+        app.drawing_workspace.image = None;
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
@@ -333,6 +337,10 @@ pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::RevisionTag(None))
 }
 
+pub(crate) fn placing_image(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Image)
+}
+
 pub(crate) fn placing_centre_mark(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::CentreMark)
 }
@@ -435,6 +443,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
+    app.drawing_workspace.image = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
@@ -541,6 +550,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.parts_list" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
         "drawing.centre_mark" => "drawing.center_mark.add",
+        "drawing.image" => "drawing.image.add",
         "drawing.revision.tag.add.planned" => "drawing.revision.tag.add",
         command => command,
     };
@@ -558,6 +568,10 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.view.pictorial" => {
             app.drawing_workspace.placement = placement::Placement::pictorial(app);
             app.drawing_workspace.options = Some(Tool::Base);
+        }
+        "drawing.image" => {
+            app.drawing_workspace.options = Some(Tool::Image);
+            insert_image::start(app);
         }
         _ if runs_for_the_sheet(id) => run_for_the_sheet(app, id),
         _ => app.drawing_workspace.options = Tool::for_command(id),
@@ -659,16 +673,8 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
 /// `point` is the pointer on paper. A cell that shows a logo or the projection symbol has no text.
 pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: egui::Pos2) -> bool {
     use solidcraft_engine::doc::ids::encode;
-    use solidcraft_engine::geom::title_block::CellKind;
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return false };
-    let Some(record) = drawing.sheets.iter().find(|record| record.id == sheet) else { return false };
-    let (Some(block), Ok(Some(placed))) = (&record.title_block, record.title_block_layout()) else { return false };
-    let Some(cell) = block.cells.iter().zip(&placed.cells).find(|(_, placed)| placed.rect.contains(point)).map(|(cell, _)| cell) else {
-        return false;
-    };
-    if !matches!(cell.kind, CellKind::Text(_)) {
-        return false;
-    }
+    let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
     let Ok(read) = app.run("drawing.inspect", serde_json::json!({})) else { return false };
     let text = read["sheets"]
         .as_array()
@@ -686,6 +692,22 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     close_panel(app);
     crate::dim_view::edit_sheet_text(crate::dim_view::SheetText::TitleCell { sheet, cell: cell.name.clone() }, &title, text, at);
     true
+}
+
+/// The text cell of sheet `sheet`'s title block at paper point `point`, if one is there: what a
+/// double-click edits and a right-click puts a logo in. A cell that shows the projection symbol is
+/// none.
+pub(crate) fn title_cell_at(
+    drawing: &solidcraft_engine::doc::drawing::Drawing,
+    sheet: u64,
+    point: Vec2,
+) -> Option<&solidcraft_engine::geom::title_block::Cell> {
+    use solidcraft_engine::geom::title_block::CellKind;
+    let record = drawing.sheets.iter().find(|record| record.id == sheet)?;
+    let placed = record.title_block_layout().ok()??;
+    let block = record.title_block.as_ref()?;
+    let (cell, _) = block.cells.iter().zip(&placed.cells).find(|(_, placed)| placed.rect.contains(point))?;
+    matches!(cell.kind, CellKind::Text(_)).then_some(cell)
 }
 
 /// What `object` of `drawing` is, as [`edit_object`] names it: one whose options the panel shows. A
@@ -1468,6 +1490,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
         }
+    } else if placing_image(app) {
+        insert_image::panel(app, ui);
     } else if placing_centre_mark(app) {
         centre_mark::panel(app, ui);
     } else if placing_balloon(app) {

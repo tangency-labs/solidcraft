@@ -54,6 +54,7 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
         && !drawing_workspace::placing_balloon(app)
         && !drawing_workspace::placing_revision_tag(app)
         && !drawing_workspace::placing_centre_mark(app)
+        && !drawing_workspace::placing_image(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
