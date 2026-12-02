@@ -778,7 +778,19 @@ fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
         if mine.is_empty() {
             return Err(bad(cmd, "no print bridge is found at the hole once its layers are taken out of the model: nothing was changed"));
         }
-        let mut left: Vec<&str> = mine.iter().filter(|e| !setup.target.includes(&e.body)).map(|e| e.body.as_str()).collect();
+        // The bodies the hole cut are the ones with a face it made, not only the ones detection
+        // named a bridge on: detection skips a finding whose faces have no name, and a body it
+        // skipped would lose its layers unseen.
+        let cut: Vec<String> = world
+            .bodies
+            .iter()
+            .filter(|b| {
+                !b.body.is_mesh() && solidcraft_doc::naming::face_names(b).iter().any(|n| solidcraft_doc::naming::strip_piece(n).starts_with(&prefix))
+            })
+            .map(|b| b.definition_name().to_string())
+            .collect();
+        let mut left: Vec<&str> =
+            mine.iter().map(|e| e.body.as_str()).chain(cut.iter().map(String::as_str)).filter(|b| !setup.target.includes(b)).collect();
         left.sort_unstable();
         left.dedup();
         if !left.is_empty() {

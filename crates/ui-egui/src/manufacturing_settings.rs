@@ -6,8 +6,8 @@
 //! `intent.setup.activate`, each an undo step); Cancel and the close button change nothing: edits
 //! to a setup stay drafts, kept by setup id while another is chosen, until OK.
 //! Adding, removing and exporting from a setup are actions that run at once
-//! (`intent.setup.add`, `intent.setup.remove`, `intent.setup.export`). Export from setup always
-//! applies its setup; File > Export includes the active setup's intent only while the view shows
+//! (`intent.setup.add`, `intent.setup.remove`, `intent.setup.export`). Export from setup applies
+//! its setup's edits once a file is chosen (cancelling keeps nothing); File > Export includes the active setup's intent only while the view shows
 //! it (`export_intent`).
 
 use std::collections::BTreeMap;
@@ -215,21 +215,44 @@ fn prepare(app: &SolveApp, id: &str, d: &Fields, bodies: &[String]) -> Result<Op
     Ok(changed.then_some(params))
 }
 
-/// Apply the edits to the setup being shown, now (an export writes the saved setup).
-fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
+/// Check the edits to the setup being shown without saving them: they stay its draft. A refused
+/// one is shown with its reason.
+fn check_fields(app: &SolveApp, d: &mut ManufacturingSettings) -> bool {
     stash(app, d);
     let Some(id) = loaded_id(app, d) else { return true };
     let Some(f) = d.drafts.get(&id).cloned() else { return true };
-    match commit(app, &id, &f, &d.bodies) {
-        Ok(()) => {
-            d.drafts.remove(&id);
-            true
-        }
+    match prepare(app, &id, &f, &d.bodies) {
+        Ok(_) => true,
         Err(e) => {
             d.error = Some(e);
             false
         }
     }
+}
+
+/// Save the draft of setup `id`, now: an export confirmed in the save dialog writes the saved
+/// setup. Without the window, or a draft, there is nothing to save.
+fn apply_draft(app: &mut SolveApp, id: &str) -> bool {
+    let Some(mut d) = app.manufacturing_settings.take() else { return true };
+    let ok = match d.drafts.get(id).cloned() {
+        None => true,
+        Some(f) => match commit(app, id, &f, &d.bodies) {
+            Ok(()) => {
+                d.drafts.remove(id);
+                true
+            }
+            Err(e) => {
+                d.error = Some(e);
+                false
+            }
+        },
+    };
+    // Showing the setup again takes its values from the design, not from the stale fields.
+    d.loaded = usize::MAX;
+    let at = d.active;
+    load(app, &mut d, at);
+    app.manufacturing_settings = Some(d);
+    ok
 }
 
 /// Apply the edits and the choice of the active setup, all or nothing; the window stays open with
@@ -328,7 +351,10 @@ fn export(app: &mut SolveApp, id: String) {
     let Some(setup) = app.session.doc.manufacturing_intent.setup(&id).cloned() else { return };
     let name = offered(app, &setup);
     app.pick_save(&name, &["3mf", "stl", "step", "stp"], move |app, path| {
-        if let Some(path) = path {
+        // Cancelling the dialog keeps nothing: the edits are saved only once a file is chosen.
+        if let Some(path) = path
+            && apply_draft(app, &id)
+        {
             run_export(app, id, path, false);
         }
     });
@@ -369,7 +395,7 @@ fn act(app: &mut SolveApp, d: &mut ManufacturingSettings, what: Act) {
         }
         Act::Export => {
             if let Some(id) = id
-                && apply_fields(app, d)
+                && check_fields(app, d)
             {
                 export(app, id);
             }
@@ -463,7 +489,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 mod tests {
     use serde_json::json;
 
-    use super::{apply, load, open};
+    use super::{Act, act, apply, load, open};
     use crate::scenario::Harness;
 
     /// An edit to a setup stays a draft while another is chosen and is applied by OK only: Cancel
@@ -511,5 +537,40 @@ mod tests {
         assert_eq!(h.app.session.doc.to_json(), saved);
         let names: Vec<_> = h.app.session.doc.manufacturing_intent.setups.iter().map(|s| s.name.clone()).collect();
         assert_eq!(names, ["A", "B"]);
+    }
+
+    /// Export from a setup saves its edits only once a file is chosen: cancelling the save dialog,
+    /// then Setups, leaves the setup as it was; choosing a file saves them.
+    #[test]
+    fn cancelling_an_export_from_setups_saves_nothing() {
+        let mut h = Harness::new();
+        h.app.run("intent.setup.add", json!({"name": "A", "process": "fdm"})).unwrap();
+        let saved = h.app.session.doc.to_json();
+        open(&mut h.app);
+        let mut d = h.app.manufacturing_settings.take().expect("the window is open");
+        load(&h.app, &mut d, 1);
+        d.name = "A renamed".to_string();
+        // The save dialog is cancelled.
+        h.app.services.pick_save = Some(Box::new(|_, _| Box::pin(std::future::ready(None))));
+        act(&mut h.app, &mut d, Act::Export);
+        assert!(d.error.is_none(), "{:?}", d.error);
+        h.app.manufacturing_settings = Some(d);
+        h.frames(3);
+        assert_eq!(h.app.session.doc.to_json(), saved, "nothing is saved by a cancelled export");
+        // Cancel on Setups drops the window: still nothing saved.
+        crate::manufacturing_settings::close(&mut h.app);
+        assert_eq!(h.app.session.doc.manufacturing_intent.setups[0].name, "A");
+
+        // A file chosen saves the edits.
+        open(&mut h.app);
+        let mut d = h.app.manufacturing_settings.take().expect("the window is open");
+        load(&h.app, &mut d, 1);
+        d.name = "A renamed".to_string();
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, _| Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))));
+        act(&mut h.app, &mut d, Act::Export);
+        h.app.manufacturing_settings = Some(d);
+        h.frames(3);
+        assert_eq!(h.app.session.doc.manufacturing_intent.setups[0].name, "A renamed");
     }
 }

@@ -942,6 +942,41 @@ fn move_from_hole_refuses_a_hole_that_cuts_a_covered_and_an_uncovered_body() {
     assert_eq!(s.doc.to_json(), before, "the design is as it was");
 }
 
+/// Coverage is read from every body the hole cuts, wherever it comes in the order: with many
+/// bodies cut, the setup covering the first and the uncovered ones last, the refusal still names
+/// the last (the report's item limit, 10,000, cannot be reached in a test; the check does not use
+/// the report, and also not the detection's findings, which skip a bridge whose faces have no name).
+#[test]
+fn move_from_hole_refuses_an_uncovered_body_late_in_a_long_list_of_bodies() {
+    let mut s = Session::default();
+    let names: Vec<String> = (0..12).map(|i| format!("B{i:02}")).collect();
+    for n in &names {
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": n}));
+    }
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}),
+    );
+    let mut v: Value = serde_json::from_str(&s.doc.to_json()).expect("the design's JSON");
+    for f in v["features"].as_array_mut().expect("features") {
+        if f["type"] == "hole" {
+            f["hole"]["bridge"] = json!("0.2 mm");
+        }
+    }
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&v.to_string()).expect("an old design opens"));
+    run(&mut s, "intent.setup.add", json!({"name": "First only", "process": "fdm", "body": "B00"}));
+    let id = hole_id(&s);
+    let before = s.doc.to_json();
+    let refused = s.execute("intent.move_from_hole", &json!({"feature": id})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not cover") && refused.contains("nothing was changed"), "{refused}");
+    for n in &names[1..] {
+        assert!(refused.contains(&format!("`{n}`")), "{n} is named: {refused}");
+    }
+    assert!(!refused.contains("`B00`"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "the design is as it was");
+}
+
 /// With an FDM setup already there, it takes the item (and is made active); a hole without a
 /// bridge is refused.
 #[test]

@@ -1055,6 +1055,57 @@ mod tests {
         solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
+    /// Send to Slicer through the real path (`run`, `file.send_to_slicer`): the file holds the intent
+    /// the view shows when Send is pressed, not what it showed when the dialog opened, and "export
+    /// the plain design instead" still wins.
+    #[cfg(unix)]
+    #[test]
+    fn send_to_slicer_sends_the_intent_the_view_shows_at_send_and_the_plain_override_wins() {
+        let (mut app, seen, _) = app_with_fake_slicer("intent");
+        app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        app.run(
+            "solid.hole",
+            json!({"diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "position": [15, 15, 0], "direction": [0, 0, 1]}),
+        )
+        .unwrap();
+        app.run("intent.setup.add", json!({"name": "FDM", "process": "fdm"})).unwrap();
+        app.session.path = Some("/designs/plate.solidcraft".into());
+        let key = app.preferences.custom_slicers[0].clone();
+        app.preferences.send_slicer = key.clone();
+        // The dialog opens while the view does not show the intent.
+        app.intent_shown.set(false);
+        let (Kind::SaveMesh(mut k), mut inputs) = start(&app, "file.send_to_slicer").unwrap() else { panic!("not the mesh dialog") };
+        assert!(!k.intent);
+        inputs[0].items = vec![Sel::Body { name: "Plate".into() }];
+        k.slicer = key;
+        k.send_format = "stl".into();
+        k.copy = true;
+        let root = seen.parent().unwrap().to_path_buf();
+        let send = |app: &mut SolveApp, k: &SaveMesh, folder: &str| -> u64 {
+            let keep = root.join(folder);
+            let k = SaveMesh { copy_folder: keep.to_string_lossy().into_owned(), ..k.clone() };
+            run(app, &k, &inputs).unwrap();
+            let mut sizes: Vec<u64> = std::fs::read_dir(&keep).unwrap().filter_map(|e| e.ok()?.metadata().ok().map(|m| m.len())).collect();
+            assert_eq!(sizes.len(), 1, "one file was sent");
+            sizes.remove(0)
+        };
+        let plain = send(&mut app, &k, "plain");
+        assert!(plain > 0);
+        // The view now shows the intent: the same open dialog sends it.
+        app.intent_shown.set(true);
+        let (_, now) = commands_now(&app, &k, &inputs).unwrap().remove(0);
+        assert_eq!(now["manufacturing_intent"], json!(true));
+        let with_intent = send(&mut app, &k, "intent");
+        assert_ne!(with_intent, plain, "the intent the view shows now is sent");
+        // "Export the plain design instead" is the per-send override, over the view.
+        let over = SaveMesh { plain: true, ..k.clone() };
+        let (_, p) = commands_now(&app, &over, &inputs).unwrap().remove(0);
+        assert!(p.get("manufacturing_intent").is_none());
+        assert_eq!(send(&mut app, &over, "override"), plain, "plain wins over the view");
+        let _ = std::fs::remove_dir_all(&root);
+        solidcraft_engine::slicers::set_chosen_programs(&[]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_for_the_file_is_asked_kept_per_design_and_forgotten_when_turned_off() {
