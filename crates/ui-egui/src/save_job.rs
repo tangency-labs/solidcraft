@@ -4,7 +4,7 @@
 //! a file picker, and the outcome is taken up as running the command here would have left it.
 
 use serde_json::Value;
-use solidcraft_engine::{EngineError, Session};
+use solidcraft_engine::Session;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::SolveApp;
@@ -483,7 +483,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
 fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previous_path: Option<String>) -> Option<String> {
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let label = crate::agent_label::name_in(language, "file.save");
-    let echo = tr!(language, "ui.command_done", command = label);
+    let echo = tr!(language, "ui.command_done", command = &label);
     let (is_active, path, disk) = {
         let (is_active, owner) = crate::documents::session_by_uid_mut(app, uid, document_id)?;
         owner.echo(echo);
@@ -579,13 +579,7 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
 /// without opening Save As prompts for untitled tabs or overwriting read-only or conflicting files.
 /// Returns true while asynchronous writes are under way.
 pub fn start_all(app: &mut SolveApp) -> bool {
-    if app.file_picker_busy()
-        || app.file_load_holds()
-        || app.docs.closing.is_some()
-        || app.docs.quitting.is_some()
-        || app.docs.batch.is_some()
-        || app.docs.group.is_some()
-    {
+    if app.file_picker_busy() || app.file_load_holds() || app.docs.save_prompt_busy() {
         return false;
     }
     let mut params = crate::toolbar::provenance_params(app);
@@ -671,7 +665,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
         return Err("invalid parameters for `file.save_all`: parameters must be a JSON object".into());
     }
     let SaveAllParams {} = serde_json::from_value(p_obj).map_err(|e| format!("invalid parameters for `file.save_all`: {e}"))?;
-    if app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() || app.docs.group.is_some() {
+    if app.docs.save_prompt_busy() {
         return Err("finish the save prompt before saving all designs".into());
     }
     if app.agent_chat.following_document && !app.preferences.agent_shared_session {
@@ -688,7 +682,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let params = crate::toolbar::provenance_params(app);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let label = crate::agent_label::name_in(language, "file.save");
-    let echo = tr!(language, "ui.command_done", command = label);
+    let echo = tr!(language, "ui.command_done", command = &label);
 
     let mut seen_paths = Vec::new();
     let mut saved: Vec<SaveResult> = Vec::new();
