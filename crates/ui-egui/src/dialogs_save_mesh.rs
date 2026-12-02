@@ -1081,6 +1081,8 @@ mod tests {
         k.send_format = "stl".into();
         k.copy = true;
         let root = seen.parent().unwrap().to_path_buf();
+        // The commands are read with a kept-copy folder, as the dialog sends them.
+        k.copy_folder = root.join("probe").to_string_lossy().into_owned();
         let send = |app: &mut SolveApp, k: &SaveMesh, folder: &str| -> u64 {
             let keep = root.join(folder);
             let k = SaveMesh { copy_folder: keep.to_string_lossy().into_owned(), ..k.clone() };
