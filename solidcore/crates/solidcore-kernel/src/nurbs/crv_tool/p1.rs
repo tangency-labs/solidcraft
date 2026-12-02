@@ -1153,6 +1153,20 @@ mod tests {
         assert_eq!(r.curve.knots(), &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
     }
 
+    /// With `tol` infinite the basis maximum is not searched for; the result is the one of the full
+    /// search under a tolerance no bound reaches (`f64::MAX`): every removal passes either way.
+    #[test]
+    fn remove_knot_infinite_tolerance_equals_the_full_search() {
+        let c = cubic().insert_knot(0.25, 2).unwrap();
+        for (u, nu) in [(0.25, 2), (0.5, 1), (0.25, 1)] {
+            let unbounded = c.remove_knot(u, nu, f64::INFINITY).unwrap();
+            let searched = c.remove_knot(u, nu, f64::MAX).unwrap();
+            assert_eq!(unbounded.removed, searched.removed, "u {u} nu {nu}");
+            assert_eq!(unbounded.curve, searched.curve, "u {u} nu {nu}");
+            assert_eq!(unbounded.removed, nu, "u {u} nu {nu}");
+        }
+    }
+
     #[test]
     fn remove_knot_rational_unit_weights() {
         let plain = cubic();

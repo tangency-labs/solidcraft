@@ -982,6 +982,9 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         // A trace with more control points than the record holds is reduced by knot removal, to
         // within half the edge's tolerance, which its tolerance then grows by. Its ends, at the
         // edge's interval, are kept where they are.
+        // Half is a chosen share, not a derived bound: the edge's tolerance (`reach`) is grown by the
+        // proved deviation (`grown`, at most `reach / 2`), so it ends at most 1.5 times what SMLib
+        // reported and the reduction can never double it.
         let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
         let long_spline::Reduced { curve, nurbs, bound: grown } = long_spline::within_cap(curve, nurbs, [a, z], reach / 2.0)?;
         edges.push(Edge {
