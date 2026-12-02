@@ -1787,6 +1787,14 @@ pub enum FeatureKind {
         /// next (#20229; `format/pending/loft-centerline.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         centerline: Option<SweepRail>,
+        /// Points the walls join on every section (#16528), each one point a section in the
+        /// order of `sections`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<LoftConnector>,
+        /// How the loft leaves its first section and arrives at its last (#16528); none: as the
+        /// loft without it.
+        #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
+        leave: [Option<LoftEndLeave>; 2],
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -3350,6 +3358,13 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Points the walls join on every section (#16528), as a solid loft's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<LoftConnector>,
+        /// How the loft leaves its first section and arrives at its last (#16528), as a solid
+        /// loft's; only where both ends are g0.
+        #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
+        leave: [Option<LoftEndLeave>; 2],
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4413,6 +4428,52 @@ pub struct SheetSection {
     pub body: Option<BodyName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<Position>,
+}
+
+/// A connector of a loft (#16528): one point on every section, in the feature's section order,
+/// where the loft's walls join. The vertices between two connectors pair as the loft pairs them
+/// without connectors.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftConnector {
+    pub points: Vec<LoftConnectorPoint>,
+}
+
+/// A loft connector's point on one section, following the design: on what the section is drawn
+/// with ([`LoftConnectorOn`]), at the fraction `at` of that curve's or edge's own parameter (0 at
+/// its start, 1 at its end). A sketch curve's parameter runs piece by piece through the pieces it
+/// is drawn as (a spline's spans, an ellipse's quarters), each piece an equal share of it, and
+/// along each piece by the piece's own parameter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftConnectorPoint {
+    #[serde(flatten)]
+    pub on: LoftConnectorOn,
+    pub at: f64,
+}
+
+/// What a loft connector's point is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoftConnectorOn {
+    /// A sketch curve of the section, by its id.
+    Curve(String),
+    /// An edge of a section picked from a body, by its place in the section's `edges`.
+    Edge(usize),
+}
+
+/// How a loft leaves its first section or arrives at its last (#16528), against the loft
+/// without it: the direction it leaves in turned by `angle` (degrees, within 85 either way;
+/// positive from the section plane's normal towards the outside of the section) and its pull
+/// scaled by `strength` (above 0, below 3). Angle 0 and strength 1 is the loft without it, which
+/// a feature saves as no value.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftEndLeave {
+    pub angle: f64,
+    pub strength: f64,
+}
+
+/// A loft's ends are plain when neither has a [`LoftEndLeave`].
+fn loft_leave_is_plain(l: &[Option<LoftEndLeave>; 2]) -> bool {
+    l.iter().all(Option::is_none)
 }
 
 /// A loft's continuity where a design does not say: both ends G0, the loft of old, which only
