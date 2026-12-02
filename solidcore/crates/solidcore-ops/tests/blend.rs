@@ -166,7 +166,7 @@ fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
 }
 
 /// Closed forms recorded in
-/// `plan/findings/blend.fillet_solver_p5--neighbouring-chamfers-closed-forms.md`.
+/// finding `blend.fillet_solver_p5--neighbouring-chamfers-closed-forms`.
 /// The overlap of the two removed triangular prisms is integrated over depth w.
 fn neighbouring_chamfer_measures(l: f64, a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
     let m = b.min(d);
@@ -6920,7 +6920,7 @@ fn both_flat_face_loops_of_a_notched_half_torus_round() {
         solidcore_ops::measure::PointClass::Inside
     );
     // Meridian-area and circle-intersection integration, independently derived in
-    // plan/findings/acid1-half-torus-flat-rim-round.md.
+    // finding `acid1-half-torus-flat-rim-round`.
     let expected = 18892.19338975647;
     let actual = body.volume(1e-10).unwrap();
     assert!(rel(actual, expected) < 1e-8, "{actual} vs {expected}");
