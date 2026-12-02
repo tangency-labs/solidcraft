@@ -1,0 +1,73 @@
+{
+  "id": "material-5083-h111",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "5083-H111",
+    "family": "metal",
+    "description": "Aluminium-magnesium-manganese alloy EN AW-5083 (AlMg4,5Mn0,7) in temper H111 (annealed, lightly strain hardened).\nValues are from Hydro's Njørdal H111 sheet; the sheet says the product conforms to AA 5083 and EN AW 5083. Its strengths are left off: the sheet says its guaranteed minimums equal those of alloy 5383-H111, so they are above a generic 5083-H111's. Specific heat is left off because the sheet prints no temperature for it.",
+    "designations": [
+      "EN AW-5083",
+      "AlMg4,5Mn0,7",
+      "AA 5083"
+    ],
+    "sources": [
+      {
+        "id": "HY-NJ",
+        "title": "Hydro Aluminium Rolled Products GmbH, \"Njørdal™ H111\" coil, sheet and plate data sheet, Version 0 / May 2020",
+        "kind": "public_reference",
+        "license": "Facts cited from Hydro Aluminium Rolled Products GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.hydro.com/globalassets/01-products--services/rolled-products/ge_h111_njordal_200514.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2660
+        },
+        "source_id": "HY-NJ",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Physical Properties (typical values)\", \"Density (g/cm3)\" 2.66; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 69200000000.0
+        },
+        "source_id": "HY-NJ",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Physical Properties (typical values)\", \"Elastic Modulus (GPa)\" 69.20; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            120.0,
+            120.0,
+            120.0
+          ],
+          "axes": "material123"
+        },
+        "source_id": "HY-NJ",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Physical Properties (typical values)\", thermal conductivity column \"+20°C\", printed 1.20 W cm-1 K-1"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

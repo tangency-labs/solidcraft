@@ -1,0 +1,112 @@
+{
+  "id": "material-white-oak",
+  "look": "appearance-wood-oak",
+  "card": {
+    "schema_version": 2,
+    "designation": "White oak",
+    "family": "wood",
+    "description": "White oak (Quercus alba), clear straight-grained wood.\nStrengths and the bending modulus are the Wood Handbook's average values for clear specimens at 12 % moisture content; the table prints no basis word. The bending modulus is along the grain and includes shear deflection. The handbook prints a specific gravity, not a density, so the density is Technical Note 218's weight per cubic foot at 15 % moisture content (and at 8 %), converted exactly; the note calls its weights approximate.\nValues across the grain, the Poisson's ratios and the side hardness are not on the card: the card cannot hold their directions or the Janka scale yet.",
+    "similar_to": [
+      "Oak"
+    ],
+    "sources": [
+      {
+        "id": "WH5",
+        "title": "USDA Forest Service, Forest Products Laboratory, \"Wood Handbook: Wood as an Engineering Material\", FPL-GTR-282 (2021), chapter 5 \"Mechanical Properties of Wood\"",
+        "kind": "public_reference",
+        "license": "US federal government work, not under US copyright (17 U.S.C. 105); facts cited.",
+        "reference": "https://research.fs.usda.gov/download/treesearch/62244.pdf"
+      },
+      {
+        "id": "TN218",
+        "title": "USDA Forest Service, Forest Products Laboratory, \"Weights of Various Woods Grown in the United States\", Technical Note 218, revised December 1953",
+        "kind": "public_reference",
+        "license": "US federal government work, not under US copyright (17 U.S.C. 105); facts cited.",
+        "reference": "https://research.fs.usda.gov/download/treesearch/32401.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 749.6640859013344
+        },
+        "source_id": "TN218",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": 0.15,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 1, weight and volume at 15 percent moisture content; printed 46.8 lb per cubic foot, converted exactly"
+        }
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 730.4419298525823
+        },
+        "source_id": "TN218",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": 0.08,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 1, weight and volume at 8 percent moisture content; printed 45.6 lb per cubic foot, converted exactly"
+        }
+      },
+      {
+        "data": {
+          "kind": "flexural_strength",
+          "pa": 105000000.0
+        },
+        "source_id": "WH5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": 0.12,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 5-3a, static bending, \"Modulus of rupture (kPa)\", 12 % line; printed 105,000",
+          "direction": "longitudinal"
+        }
+      },
+      {
+        "data": {
+          "kind": "flexural_modulus",
+          "pa": 12300000000.0
+        },
+        "source_id": "WH5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": 0.12,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 5-3a, static bending, \"Modulus of elasticity (MPa)\", 12 % line; printed 12,300; centre-loaded beam, span/depth 14, includes shear deflection",
+          "direction": "longitudinal"
+        }
+      },
+      {
+        "data": {
+          "kind": "compressive_strength",
+          "pa": 51300000.0
+        },
+        "source_id": "WH5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": 0.12,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 5-3a, \"Compression parallel to grain (kPa)\", 12 % line; printed 51,300; maximum crushing strength",
+          "direction": "longitudinal"
+        }
+      },
+      {
+        "data": {
+          "kind": "shear_strength",
+          "pa": 13800000.0
+        },
+        "source_id": "WH5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": 0.12,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 5-3a, \"Shear parallel to grain (kPa)\", 12 % line; printed 13,800; maximum shearing strength"
+        }
+      }
+    ]
+  }
+}

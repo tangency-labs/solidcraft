@@ -1,0 +1,203 @@
+{
+  "id": "material-birch-plywood",
+  "look": "starter.wood.birch-cream",
+  "card": {
+    "schema_version": 2,
+    "designation": "Birch plywood",
+    "family": "wood",
+    "description": "Sanded all-birch structural plywood with a phenolic bond: Metsä Wood's declared performance to EN 13986. Strengths and moduli are for the 18 mm panel, along and across the grain of the face veneer; other thicknesses differ.\nStrengths are characteristic values (a low fractile, for design); moduli and the first density are mean values, kept as typical. The second density is the characteristic one.",
+    "sources": [
+      {
+        "id": "MW-PF",
+        "title": "Metsä Wood, Declaration of Performance No. MW/PW/411-001/CPR/DOP, \"Metsä Wood structural birch plywood (PF)\", 2.12.2019",
+        "kind": "public_reference",
+        "license": "Facts cited from Metsä Wood's public page; the page is not copied or redistributed.",
+        "reference": "https://www.metsagroup.com/globalassets/metsa-wood/dop-documents/dop_metsa_wood_birch_plywood_pf_2019-12-2_en.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 680
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "row \"Water vapour permeability\", uncoated, printed \"Mean density 680 kg/m3\""
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 630
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "printed \"characteristic density (ρk) 630 kg/m3\", panels 4-50 mm"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "shear_strength",
+          "pa": 9500000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic panel shear strength (N/mm2)\"; all thicknesses, in-plane panel shear"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "flexural_strength",
+          "pa": 40200000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic bending strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "flexural_strength",
+          "pa": 34100000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic bending strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "flexural_modulus",
+          "pa": 10048000000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Mean modulus of elasticity in bending (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "flexural_modulus",
+          "pa": 7452000000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Mean modulus of elasticity in bending (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "compressive_strength",
+          "pa": 27200000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic compression strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "compressive_strength",
+          "pa": 24800000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic compression strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 39200000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic tension strength (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 35800000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Characteristic tension strength (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 9148000000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Mean modulus of elasticity in comp./tension (N/mm2)\"; nominal thickness 18 mm (13 plies); along the face veneer grain"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 8352000000.0
+        },
+        "source_id": "MW-PF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Mean modulus of elasticity in comp./tension (N/mm2)\"; nominal thickness 18 mm (13 plies); across the face veneer grain"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}
