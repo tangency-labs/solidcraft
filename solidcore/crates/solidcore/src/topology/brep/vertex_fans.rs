@@ -305,6 +305,11 @@ type MoveAtVertex<'a> = dyn FnMut(&Kernel, &Brep, VertexId) -> Result<f64> + 'a;
 /// vertex's tolerance of the point of the new surface nearest the vertex out.
 type WallsMeetAtVertex<'a> = dyn FnMut(&Kernel, &Brep, VertexId, &[FaceId]) -> Result<bool> + 'a;
 
+/// [`split_moved_face_pinches`]' `walls_meet`: [`WallsMeetAtVertex`] for the moved face it
+/// names.
+pub type WallsMeetOnFace<'a> =
+    dyn FnMut(&Kernel, &Brep, FaceId, VertexId, &[FaceId]) -> Result<bool> + 'a;
+
 /// [`split_pinched_loops`] on face `f`: each pinch of its loops cut and its vertex split
 /// where the two sectors' offsets by `distance(vertex)` part and `walls_meet` does not keep
 /// them at one point; the new vertices.
@@ -338,7 +343,7 @@ fn cut_pinches_of_face(
         budget -= 1;
         let reach = distance(k, b, pinch.vertex)?;
         if sectors_offset_apart(k, b, f, &pinch, reach)?
-            && !sides_meet(k, b, f, pinch.vertex, pinch_sides(&pinch)?, walls_meet)?
+            && !sides_meet(k, b, f, pinch.vertex, &pinch_sides(&pinch)?, walls_meet)?
             && cut_pinched_loop(k, b, f, fu, &pinch)?
         {
             b.refresh_cached_topology();
@@ -389,7 +394,7 @@ pub fn split_moved_face_pinches(
     b: &mut Brep,
     faces: &[FaceId],
     moves: &mut dyn FnMut(&Kernel, &Brep, FaceId, VertexId) -> Result<f64>,
-    walls_meet: &mut dyn FnMut(&Kernel, &Brep, FaceId, VertexId, &[FaceId]) -> Result<bool>,
+    walls_meet: &mut WallsMeetOnFace<'_>,
 ) -> Result<Vec<VertexId>> {
     let mut made = Vec::new();
     for &f in faces {
@@ -453,7 +458,7 @@ pub fn split_moved_face_pinches(
         for (v, [one, other]) in touches {
             let reach = moves(k, b, f, v)?;
             if sides_offset_apart(k, b, f, v, [&one, &other], reach)?
-                && !sides_meet(k, b, f, v, [&one, &other], &mut |k, b, v, walls| {
+                && !sides_meet(k, b, f, v, &[&one, &other], &mut |k, b, v, walls| {
                     walls_meet(k, b, f, v, walls)
                 })?
             {
@@ -651,11 +656,11 @@ fn sides_meet<S: AsRef<[EdgeuseId]>>(
     b: &Brep,
     f: FaceId,
     v: VertexId,
-    sides: [S; 2],
+    sides: &[S; 2],
     walls_meet: &mut WallsMeetAtVertex<'_>,
 ) -> Result<bool> {
     let mut walls: Vec<FaceId> = Vec::new();
-    for side in &sides {
+    for side in sides {
         across_ids(b, f, side.as_ref(), &mut walls)?;
     }
     if walls.is_empty() {
