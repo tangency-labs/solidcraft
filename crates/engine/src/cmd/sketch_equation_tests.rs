@@ -1,12 +1,12 @@
 //! Equation curves (#8352): a fit point spline from formulas over the design's parameters.
 
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
+use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, VariableUnit};
 
-use crate::Session;
+use crate::{Session, Vec3};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
