@@ -5765,8 +5765,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
     // Editors can consume Escape while dropping focus. Keep the press for the command's
     // late cancellation handler; escape_routed_here still gives overlays first refusal.
-    let escape_pressed =
-        ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
+    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
