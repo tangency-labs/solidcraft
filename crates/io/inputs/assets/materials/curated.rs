@@ -37,6 +37,7 @@ pub const CURATED: &[(&str, &str)] = &[
     ("material-brass-cuzn39pb3.json", include_str!("curated/material-brass-cuzn39pb3.json")),
     ("material-c45-n-normalised.json", include_str!("curated/material-c45-n-normalised.json")),
     ("material-c45-qt.json", include_str!("curated/material-c45-qt.json")),
+    ("material-concrete-c25-30.json", include_str!("curated/material-concrete-c25-30.json")),
     ("material-cr-60-shore-a.json", include_str!("curated/material-cr-60-shore-a.json")),
     ("material-cu-etp-half-hard-r290-h040.json", include_str!("curated/material-cu-etp-half-hard-r290-h040.json")),
     ("material-cu-of.json", include_str!("curated/material-cu-of.json")),

@@ -30,6 +30,7 @@
 | crates/io/inputs/assets/materials/curated/material-brass-cuzn39pb3.json | SolidCraft contributors | values cited from public producer pages named in the file (NEW-18); no dataset, table or page copied | MIT OR Apache-2.0 |
 | crates/io/inputs/assets/materials/curated/material-c45-n-normalised.json | SolidCraft contributors | values cited from public producer pages named in the file (S41); no dataset, table or page copied | MIT OR Apache-2.0 |
 | crates/io/inputs/assets/materials/curated/material-c45-qt.json | SolidCraft contributors | values cited from public producer pages named in the file (S41); no dataset, table or page copied | MIT OR Apache-2.0 |
+| crates/io/inputs/assets/materials/curated/material-concrete-c25-30.json | SolidCraft contributors | values cited from public producer pages named in the file (IZB-C2530); no dataset, table or page copied | MIT OR Apache-2.0 |
 | crates/io/inputs/assets/materials/curated/material-cr-60-shore-a.json | SolidCraft contributors | values cited from public producer pages named in the file (NEW-20); no dataset, table or page copied | MIT OR Apache-2.0 |
 | crates/io/inputs/assets/materials/curated/material-cu-etp-half-hard-r290-h040.json | SolidCraft contributors | values cited from public producer pages named in the file (NEW-13); no dataset, table or page copied | MIT OR Apache-2.0 |
 | crates/io/inputs/assets/materials/curated/material-cu-of.json | SolidCraft contributors | values cited from public producer pages named in the file (NEW-14); no dataset, table or page copied | MIT OR Apache-2.0 |

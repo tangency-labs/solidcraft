@@ -624,6 +624,7 @@ const CURATED_IDS: &[&str] = &[
     "material-brass-cuzn39pb3",
     "material-c45-n-normalised",
     "material-c45-qt",
+    "material-concrete-c25-30",
     "material-cr-60-shore-a",
     "material-cu-etp-half-hard-r290-h040",
     "material-cu-of",
