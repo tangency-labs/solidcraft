@@ -13,13 +13,13 @@
 //! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
 //! through the workspace's own Esc.
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{drawing::dimension::EdgePick, ids},
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
 };
+use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 

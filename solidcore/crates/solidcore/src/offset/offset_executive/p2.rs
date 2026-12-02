@@ -2501,12 +2501,33 @@ impl OffsetExecutive {
     /// face's loops touch split into one per fan of faces
     /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
     /// vertex the distance from it to the face's new surface (a point drop; a drop that
-    /// finds nothing reads as no move, which keeps the vertex).
+    /// finds nothing reads as no move, which keeps the vertex). (#24992) A touch whose walls
+    /// on both sides pass within the vertex's tolerance of the point of the new surface
+    /// nearest the vertex is kept whole, and noted (`kept_pinches`) for the edges' trims.
     ///
     /// # Errors
     ///
-    /// Those of the split and of the drops other than finding no point.
-    fn split_moved_face_pinches(&self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
+    /// Those of the split and of the drops and extensions other than finding no point or
+    /// an extension refused.
+    fn split_moved_face_pinches(&mut self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
+        // the point of `surface` nearest `p` (a drop over its natural domain); `None` where
+        // the drop finds none
+        fn nearest_on(
+            k: &Kernel,
+            surface: &crate::surface::surface::Surface,
+            p: crate::math::Point3,
+        ) -> Result<Option<crate::math::Point3>> {
+            use crate::surface::surface::p4::NoObject;
+            use crate::surface::surface::p5::DropPointOptions;
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            match surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
+                Ok(dropped) if dropped.success => {
+                    Ok(Some(surface.evaluate_point(k, dropped.result_uv)?))
+                }
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Ok(_) | Err(_) => Ok(None),
+            }
+        }
         use crate::surface::surface::p4::NoObject;
         use crate::surface::surface::p5::DropPointOptions;
         let moved: Vec<FaceId> = self
@@ -2536,9 +2557,56 @@ impl OffsetExecutive {
                 Ok(_) | Err(_) => Ok(0.0),
             }
         };
+        // (#24992) whether the point of the new surface nearest the vertex lies on every wall
+        // across the touch, each extended as the executive extends it far enough to reach
+        // that point (the walls stay; the face slides along them); the vertices where it does
+        let mut met: Vec<VertexId> = Vec::new();
+        let mut walls_meet =
+            |k: &Kernel, b: &Brep, f: FaceId, v: VertexId, walls: &[FaceId]| -> Result<bool> {
+                let Some(surface) = faces
+                    .iter()
+                    .position(|&g| g == f)
+                    .and_then(|i| surfaces.get(i))
+                else {
+                    return Ok(false);
+                };
+                let p = crate::topology::vertex::point(b, v)?;
+                let Some(foot) = nearest_on(k, surface, p)? else {
+                    return Ok(false);
+                };
+                let tolerance = b.vertex(v)?.tolerance;
+                let margin = 2.0 * foot.distance(p);
+                for &g in walls {
+                    let Some(wall) = crate::topology::face::p2::surface(b, g)? else {
+                        return Ok(false);
+                    };
+                    let extended = match super::reach::extended_by_margin(k, wall, margin) {
+                        Ok(extended) => extended,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => return Ok(false),
+                    };
+                    let Some(on) = nearest_on(k, &extended, foot)? else {
+                        return Ok(false);
+                    };
+                    if !crate::geom::tol::within_contact_tol(
+                        on.distance(foot),
+                        tolerance,
+                        foot.max_dimension(),
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                met.push(v);
+                Ok(true)
+            };
         crate::topology::brep::vertex_fans::split_moved_face_pinches(
-            kernel, original, &moved, &mut moves,
+            kernel,
+            original,
+            &moved,
+            &mut moves,
+            &mut walls_meet,
         )?;
+        self.kept_pinches.extend(met);
         Ok(())
     }
 
