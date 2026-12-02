@@ -272,10 +272,33 @@ fn spans_in(
             response.clone().backing_on_hover_text_at_pointer(format!("{} · {}", m.entity.name, m.entity.kind.label()));
             out.hovered = Some(m.entity.clone());
         }
-        let release_pos = response.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos())));
-        let press_origin = ui.input(|i| i.pointer.press_origin());
-        let primary_released = ui.input(|i| i.pointer.primary_released());
-        let small_move = press_origin.zip(release_pos).is_none_or(|(a, b)| (b - a).length() <= 6.0);
+        let press_key = egui::Id::unique(("agent_chat_link_press", ui.ctx().viewport_id()));
+        let pass = ui.ctx().cumulative_pass_nr();
+        let (primary_pressed, primary_down, primary_released, decidedly_dragging, event_press_origin, release_pos) = ui.input(|i| {
+            let event_press_origin = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            });
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.is_decidedly_dragging(),
+                i.pointer.press_origin().or(event_press_origin),
+                response.interact_pointer_pos().or_else(|| i.pointer.latest_pos().or_else(|| i.pointer.hover_pos())),
+            )
+        });
+        if primary_pressed && let Some(origin) = event_press_origin {
+            ui.ctx().data_mut(|d| d.insert_temp(press_key, (pass, origin)));
+        } else if !primary_down && !primary_released {
+            ui.ctx().data_mut(|d| {
+                if d.get_temp::<(u64, egui::Pos2)>(press_key).is_some_and(|(saved_pass, _)| saved_pass < pass) {
+                    d.remove::<(u64, egui::Pos2)>(press_key);
+                }
+            });
+        }
+        let press_origin = event_press_origin.or_else(|| ui.ctx().data(|d| d.get_temp::<(u64, egui::Pos2)>(press_key).map(|(_, p)| p)));
+        let small_move = !decidedly_dragging && press_origin.zip(release_pos).is_none_or(|(a, b)| (b - a).length() <= 6.0);
         let clicked_here = (response.clicked() || (primary_released && response.hovered())) && !response.double_clicked() && small_move;
         if clicked_here
             && let Some(click_pos) = release_pos
