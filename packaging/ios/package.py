@@ -91,7 +91,7 @@ def verify_bundle(bundle, sdk):
     require(info.get("CFBundleIcons~ipad", {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconName") == "SolidCraft", "Missing iPad app icon declaration")
     privacy = read(bundle / "PrivacyInfo.xcprivacy")
     require(privacy.get("NSPrivacyTracking") is False, "Unexpected tracking declaration")
-    require(privacy.get("NSPrivacyCollectedDataTypes") == [], "Unexpected collection declaration")
+    require(privacy == read(Path(__file__).with_name("PrivacyInfo.xcprivacy")), "Bundled privacy manifest differs from the audited source")
     reasons = {entry["NSPrivacyAccessedAPIType"]: entry["NSPrivacyAccessedAPITypeReasons"] for entry in privacy.get("NSPrivacyAccessedAPITypes", [])}
     require("C617.1" in reasons.get("NSPrivacyAccessedAPICategoryFileTimestamp", []), "Missing file timestamp reason")
     require("35F9.1" in reasons.get("NSPrivacyAccessedAPICategorySystemBootTime", []), "Missing elapsed-time reason")
