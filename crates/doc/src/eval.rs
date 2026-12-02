@@ -1114,9 +1114,12 @@ fn with_largest_fit(
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
             kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
         }
-        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
-            no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), m)
-        }
+        Ok(kernel::FitSearch {
+            found: None,
+            smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+            tried,
+            ..
+        }) => no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), e.failed_words().unwrap_or_default()),
         // The search samples sizes and building is not monotone in the size, so it says what it
         // tried, not that nothing smaller builds.
         Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => kernel::KernelError::TooLarge(format!(
@@ -9276,6 +9279,28 @@ mod largest_fit_tests {
         assert!(e.contains("a smaller radius fails otherwise: "), "{e}");
     }
 
+    /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
+    /// of refusing it as too large is refused naming the scale of its sizes that builds. The
+    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
+    /// boss reaches past the rails, and carrying the plate's face on does not change that.
+    #[test]
+    fn a_two_distance_chamfer_failed_inside_the_blend_is_refused_with_the_scale_that_fits() {
+        let plate = kernel::box_solid(Vec3::new(0.0, -10.5, -100.0), Vec3::new(48.5, 0.0, 0.0)).unwrap();
+        let plate = kernel::fillet(&plate, &[Vec3::new(48.5, -5.25, 0.0)], 16.0).unwrap();
+        let boss = kernel::cylinder(Vec3::new(14.388009991673611, -14.038301415494109, -24.0), Vec3::Z, 12.90348790056394, 24.0).unwrap();
+        let body = kernel::boolean(&plate, &boss, kernel::BoolOp::Union).unwrap().unwrap();
+        let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
+        let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
+        let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
+        let twelve = Some(crate::Expr::new("12 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
     /// dropped, and the rest of the refusal is kept. A size a round can have stays.
     #[test]
@@ -12440,7 +12465,7 @@ fn with_propagation_hint(e: DocError) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + HINT)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + HINT)),
-        DocError::Kernel(kernel::KernelError::Failed(m)) => DocError::Kernel(kernel::KernelError::Failed(m + HINT)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(HINT)),
         DocError::Invalid(m) => DocError::Invalid(m + HINT),
         e => e,
     }
@@ -12508,14 +12533,15 @@ fn bisect_failing_pick(
 }
 
 /// Matches a failing edge coordinate already reported by the kernel to the nearest pick in
-/// `picked_edges` (using resolved edge midpoints when available), formatting a pick-index hint.
+/// `picked_edges` (using resolved edge midpoints when available), formatting a pick-index hint
+/// to say after `msg`.
 fn annotate_failing_pick(msg: &str, body: &Body, picked_edges: &[Vec3]) -> Option<String> {
     let at = parse_edge_point(msg)?;
     let refs = kernel::blend_edge_middles(body, picked_edges).unwrap_or_else(|_| picked_edges.to_vec());
     let tol = (body.size() * 0.05 + 1e-3).max(1e-2);
     let (idx, _) = refs.iter().enumerate().map(|(i, p)| (i, p.dist(at))).filter(|(_, d)| *d <= tol).min_by(|a, b| a.1.total_cmp(&b.1))?;
     let p = *picked_edges.get(idx)?;
-    Some(format!("{msg} [pick #{}/{} at ({:.3}, {:.3}, {:.3})]", idx + 1, picked_edges.len(), p.x, p.y, p.z))
+    Some(format!(" [pick #{}/{} at ({:.3}, {:.3}, {:.3})]", idx + 1, picked_edges.len(), p.x, p.y, p.z))
 }
 
 /// On a failed multi-edge `Chamfer` or constant `Fillet`, identifies which picked edge failed so
@@ -12548,31 +12574,35 @@ fn with_failing_edge_hint(
     if picked_edges.len() < 2 {
         return e;
     }
-    let DocError::Kernel(kernel::KernelError::Failed(msg)) = e else {
+    // The operation's failure, also a failed wrapper call's, whose error a hint keeps whole.
+    let DocError::Kernel(failed) = e else {
         return e;
     };
-    if let Some(annotated) = annotate_failing_pick(&msg, body, picked_edges) {
-        return DocError::Kernel(kernel::KernelError::Failed(annotated));
+    let Some(msg) = failed.failed_words() else {
+        return DocError::Kernel(failed);
+    };
+    if let Some(pick) = annotate_failing_pick(&msg, body, picked_edges) {
+        return DocError::Kernel(failed.failed_and(&pick));
     }
     if msg.contains("at (") || has_each_r || initial_elapsed > FAILING_PICK_INITIAL_LIMIT {
-        return DocError::Kernel(kernel::KernelError::Failed(msg));
+        return DocError::Kernel(failed);
     }
     let probe_kind = match &f.kind {
         FeatureKind::Chamfer { distance2, angle, flip, .. } => match (distance2, angle) {
             (Some(expr), _) => match val(vals, expr, Kind::Length) {
                 Ok(d2) => ProbeKind::ChamferSides(kernel::ChamferSide::Distance(d2), *flip),
-                Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+                Err(_) => return DocError::Kernel(failed),
             },
             (None, Some(expr)) => match val(vals, expr, Kind::Angle) {
                 Ok(a) => ProbeKind::ChamferSides(kernel::ChamferSide::Angle(a), *flip),
-                Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+                Err(_) => return DocError::Kernel(failed),
             },
             (None, None) => ProbeKind::Chamfer,
         },
         FeatureKind::Fillet { style, corner, setbacks, turn, .. } if style.is_constant() && corner.is_rolling() && setbacks.is_empty() => {
             ProbeKind::Fillet(turn.kernel())
         }
-        _ => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+        _ => return DocError::Kernel(failed),
     };
     let deadline = now() + FAILING_PICK_BUDGET;
     let found = bisect_failing_pick(
@@ -12602,8 +12632,8 @@ fn with_failing_edge_hint(
     if let Some(idx) = found
         && let Some(p) = picked_edges.get(idx)
     {
-        return DocError::Kernel(kernel::KernelError::Failed(format!(
-            "{msg} (failing edge: pick #{}/{} at ({:.3}, {:.3}, {:.3}))",
+        return DocError::Kernel(failed.failed_and(&format!(
+            " (failing edge: pick #{}/{} at ({:.3}, {:.3}, {:.3}))",
             idx + 1,
             picked_edges.len(),
             p.x,
@@ -12611,7 +12641,7 @@ fn with_failing_edge_hint(
             p.z
         )));
     }
-    DocError::Kernel(kernel::KernelError::Failed(msg))
+    DocError::Kernel(failed)
 }
 
 /// How many points along each edge [`left_sharp_note`] checks.
@@ -22548,9 +22578,10 @@ fn chamfer_with(
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend (status 1001) instead of refusing it as too large (#18545): where a
-            // smaller scale of its sizes builds, it is refused naming that scale.
-            Err(kernel::KernelError::Failed(why)) if why.contains("(status 1001)") && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
+            // where a smaller scale of its sizes builds, it is refused naming that scale. The
+            // status is read from the wrapper's error, never from the words (#25053).
+            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
@@ -22562,7 +22593,7 @@ fn chamfer_with(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
                     }
-                    _ => return Err(kernel::KernelError::Failed(why).into()),
+                    _ => return Err(e.into()),
                 }
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
@@ -22573,9 +22604,14 @@ fn chamfer_with(
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
-                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+                    Ok(kernel::FitSearch {
+                        found: None,
+                        smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+                        tried,
+                        ..
+                    }) => {
                         let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
-                        return Err(no_size_builds(&tried, m).into());
+                        return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
                     }
                     Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",

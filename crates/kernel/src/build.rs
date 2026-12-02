@@ -381,6 +381,18 @@ fn revolved<T>(
     Ok(out)
 }
 
+/// The construction source of the face of the box from `lo` to `hi` square to `axis` (0 x, 1 y,
+/// 2 z) at its `high` end: its plane facing out of the box.
+pub(crate) fn box_face_source(axis: u8, high: bool, lo: Vec3, hi: Vec3) -> crate::FaceSource {
+    let sign = if high { 1. } else { -1. };
+    let plane = match axis {
+        0 => Plane { origin: Vec3::X * if high { hi.x } else { lo.x }, x: Vec3::Y, y: Vec3::Z * sign },
+        1 => Plane { origin: Vec3::Y * if high { hi.y } else { lo.y }, x: Vec3::X, y: -Vec3::Z * sign },
+        _ => Plane { origin: Vec3::Z * if high { hi.z } else { lo.z }, x: Vec3::X, y: Vec3::Y * sign },
+    };
+    crate::FaceSource::Box { producer: None, axis, high, plane }
+}
+
 /// Axis-aligned box between two corners.
 pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "box_solid");
@@ -412,13 +424,7 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
             return Err(KernelError::Failed("duplicate box role".into()));
         }
         let (axis, high) = role;
-        let sign = if high { 1. } else { -1. };
-        let plane = match axis {
-            0 => Plane { origin: Vec3::X * if high { hi.x } else { lo.x }, x: Vec3::Y, y: Vec3::Z * sign },
-            1 => Plane { origin: Vec3::Y * if high { hi.y } else { lo.y }, x: Vec3::X, y: -Vec3::Z * sign },
-            _ => Plane { origin: Vec3::Z * if high { hi.z } else { lo.z }, x: Vec3::X, y: Vec3::Y * sign },
-        };
-        certified.push(Some(crate::FaceSource::Box { producer: None, axis, high, plane }));
+        certified.push(Some(box_face_source(axis, high, lo, hi)));
     }
     if roles.len() != 6 {
         return Err(KernelError::Failed("box role count".into()));
