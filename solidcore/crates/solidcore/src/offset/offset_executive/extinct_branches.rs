@@ -18,6 +18,10 @@
 //! that cell, decided exactly from the actual offset definitions (each sheet's stored origin
 //! and axes), so a branch turned by a rotation whose cosines round is decided as it is
 //! unturned. An unproved certificate makes no topology decision.
+//! A branch that is not convex but is made of columns along one direction (every face, and
+//! the support, facing along it or running along it: a stepped pad) is certified the same way
+//! on the hull of its vertices, pairing only the faces that face along that direction
+//! (`columns_are_empty`).
 //! General infeasible cells without an opposite-plane certificate remain open work.
 //!
 //! Deviations: no recursion; component walks visit each source face at most once.
@@ -271,7 +275,7 @@ impl OffsetExecutive {
             facets.push((l, plane));
         }
         let Some(cell) = cell::convex(kernel, original, attachment, base, facets)? else {
-            return Ok(false);
+            return self.columns_are_empty(kernel, original, attachment, base, &planes);
         };
         // Use the actual offset definitions: each sheet's plane through its stored
         // origin and spanned by its stored axes, decided exactly. Source normals that
@@ -302,6 +306,116 @@ impl OffsetExecutive {
                 if cell.separates(&sa, &sb) {
                     return Ok(true);
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (#25010): the empty-cell event for a branch that is not convex but is
+    /// made of columns along one direction `n`, standing on its support (a protrusion, not a
+    /// recess): every face of the branch, and the support,
+    /// either faces along `±n` or runs along `n` (its normal square to `n`), within the
+    /// angular tolerance. A stepped pad (two pads side by side, one taller) is one: its
+    /// tops and step run along its sides' normal. The line along `n` through any point of
+    /// the branch runs along every face it meets but those facing `±n`, so it leaves the
+    /// branch through a face facing `+n` and one facing `-n`, each at the point's distance
+    /// from that face's plane. A point of the mitred inset lies at least the wall from every
+    /// face (the mitred inset lies inside the ball erosion: at a concave edge its corner is
+    /// sharp where the erosion's is round), so it lies in both those faces' material
+    /// halfspaces. Where every pair of a face facing `+n` and one facing `-n` is separated on
+    /// the hull of the branch's vertices ([`cell::Cell::separates`]: the same Farkas
+    /// certificate as a convex cell's, decided exactly from the offset sheets), no point of
+    /// the branch with any volume around it is in the inset: the branch is empty. Every such
+    /// pair must separate (whichever two faces a column leaves by), so where the faces facing
+    /// `+n` stand on different planes the widest pair decides.
+    fn columns_are_empty(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        attachment: LoopId,
+        base: Halfspace,
+        planes: &[(FaceId, Halfspace)],
+    ) -> Result<bool> {
+        let result = self
+            .offset_brep()
+            .ok_or_else(|| missing("no offset body"))?;
+        let sheet = |f: FaceId, outward: Vec3| -> Result<Option<cell::Sheet>> {
+            let f = self.single_offset_face(original, f)?;
+            let Some(SurfaceKind::Plane(p)) = result.face(f)?.surface.as_ref().map(Surface::kind)
+            else {
+                return Err(missing("planar branch lost its plane"));
+            };
+            Ok(offset_sheet(p, outward))
+        };
+        // the branch's vertices: its faces' and its attachment's
+        let mut vertices = BTreeSet::new();
+        let loops = planes
+            .iter()
+            .map(|&(f, _)| face::loops(original, f, false, None))
+            .collect::<Result<Vec<_>>>()?;
+        for l in loops
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(attachment))
+        {
+            for v in loopuse::loop_vertices(original, l)? {
+                vertices.insert(v.ok_or_else(|| missing("branch loop without vertex"))?);
+            }
+        }
+        let points = vertices
+            .into_iter()
+            .map(|v| crate::topology::vertex::point(original, v))
+            .collect::<Result<Vec<_>>>()?;
+        // a protrusion: the branch stands on the support's outward side (every vertex on or
+        // above its plane within the body's tolerance). A recess cut into the support bounds
+        // void, not material, and its columns are the cavity's own.
+        let tolerance = original.tolerance();
+        let above = |p: &Point3| (*p - base.origin).dot(base.outward) >= -tolerance;
+        if !points.iter().all(above) {
+            return Ok(false);
+        }
+        let Some(hull) = cell::Cell::hull_of(&points) else {
+            return Ok(false);
+        };
+        for &(_, axis) in planes {
+            kernel.check_cancelled(OP)?;
+            let n = axis.outward;
+            if !base.outward.is_perpendicular_to(n, EFF_ZERO_DEG) {
+                continue;
+            }
+            let (mut plus, mut minus) = (Vec::new(), Vec::new());
+            let mut columns = true;
+            for &(f, p) in planes {
+                match p.outward.parallel_sense(n, EFF_ZERO_DEG) {
+                    (true, Some(false)) => plus.push((f, p)),
+                    (true, Some(true)) => minus.push((f, p)),
+                    _ if p.outward.is_perpendicular_to(n, EFF_ZERO_DEG) => {}
+                    _ => {
+                        columns = false;
+                        break;
+                    }
+                }
+            }
+            if !columns || plus.is_empty() || minus.is_empty() {
+                continue;
+            }
+            let mut separated = true;
+            'pairs: for &(a, pa) in &plus {
+                for &(b, pb) in &minus {
+                    kernel.check_cancelled(OP)?;
+                    let (Some(sa), Some(sb)) = (sheet(a, pa.outward)?, sheet(b, pb.outward)?)
+                    else {
+                        separated = false;
+                        break 'pairs;
+                    };
+                    if !hull.separates(&sa, &sb) {
+                        separated = false;
+                        break 'pairs;
+                    }
+                }
+            }
+            if separated {
+                return Ok(true);
             }
         }
         Ok(false)
