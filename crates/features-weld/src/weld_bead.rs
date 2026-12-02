@@ -1041,21 +1041,22 @@ fn planar_and_foot(
             foot.push(i);
         }
     }
-    // the edges, sizes and face pairs of the joints `at`, in that order
+    // the edges, sizes and face pairs of the joints `at`, in that order, and those joints
     let pick = |at: &[usize]| {
-        let mut picked = (Vec::new(), Vec::new(), Vec::new());
+        let mut picked = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for &i in at {
             if let (Some(&e), Some(&size)) = (edges.get(i), sizes.get(i)) {
                 picked.0.push(e);
                 picked.1.push(size);
                 picked.2.push(pair_of(i));
+                picked.3.push(BeadJoint::Edge { body: 0, edge: e, pair: pair_of(i) });
             }
         }
         picked
     };
     let mut bodies = Vec::new();
     if !planar.is_empty() {
-        let (pe, ps, pp) = pick(&planar);
+        let (pe, ps, pp, _) = pick(&planar);
         match beads_apart(k, target, &pe, &ps, sagitta, &pp) {
             Ok(beads) => bodies.extend(beads),
             Err(refused) if matches!(refused.failure().map(|f| &f.reason), Some(Reason::Blend(BlendFailure::WeldNotBuilt(WeldGap::ObtuseToe)))) => {
@@ -1068,15 +1069,15 @@ fn planar_and_foot(
                 let last = planar.len().saturating_sub(1);
                 let mut all = planar.clone();
                 all.extend_from_slice(&foot);
-                let (ae, asz, ap) = pick(&all);
-                return Err(smallest_sagitta_fit(k, target, &ae, &asz, &ap, last, &[BeadSpan::WHOLE], sagitta, refused));
+                let (_, asz, _, aj) = pick(&all);
+                return Err(smallest_sagitta_fit(k, &[&mut *target], &aj, &asz, last, &[BeadSpan::WHOLE], sagitta, refused));
             }
         }
     }
     if !foot.is_empty() {
-        let (fe, fs, fp) = pick(&foot);
+        let (_, fs, _, fj) = pick(&foot);
         let square = [BeadEnd::Square; 2];
-        bodies.push(beads_together(k, target, &fe, &fs, sagitta, &fp, &[], square, &[])?);
+        bodies.push(beads_together(k, &mut [&mut *target], &fj, &fs, sagitta, &[], square, &[])?);
     }
     let mut body: Option<Brep> = None;
     for bead in bodies {
