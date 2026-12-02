@@ -157,8 +157,8 @@ impl<'a> GeodesicSolver<'a> {
         let (su_m, _) = at(u - hu, v)?;
         let (_, sv_p) = at(u, v + hv)?;
         let (_, sv_m) = at(u, v - hv)?;
-        let (_, suv_p) = at(u, v + hv)?;
-        let (_, suv_m) = at(u, v - hv)?;
+        let (suv_p, _) = at(u, v + hv)?;
+        let (suv_m, _) = at(u, v - hv)?;
         Ok((
             (su_p - su_m) * (0.5 / hu),
             (suv_p - suv_m) * (0.5 / hv),
