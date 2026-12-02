@@ -4778,7 +4778,7 @@ fn copies_of(s: &Session, feature: &Value) -> Vec<(String, solidcore_record::Vec
         .collect()
 }
 
-fn centre(min: solidcore_record::Vec3, max: solidcore_record::Vec3) -> solidcore_record::Vec3 {
+fn centre(min: crate::Vec3, max: crate::Vec3) -> crate::Vec3 {
     (min + max) * 0.5
 }
 
@@ -5094,18 +5094,15 @@ fn a_face_pattern_on_a_torus_stands_copies_on_its_surface() {
         // outline box is not tight.
         let m = run(&mut s, "inspect.measure", json!({"bodies": [name]}));
         let c = &m["bodies"][0]["center_of_mass"];
-        let c = solidcore_record::Vec3::new(c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
+        let c = crate::Vec3::new(c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
         let ring = ((c.x * c.x + c.y * c.y).sqrt() - 20.0).hypot(c.z);
         assert!((ring - 6.0).abs() < 1e-3, "{name} stands on the surface: {ring}");
     }
 }
 
 /// The heights of a pattern's copies of the 6 mm pin, by the centre of each copy's base.
-fn pin_heights(s: &Session, r: &Value) -> Vec<(solidcore_record::Vec3, f64)> {
-    copies_of(s, r)
-        .into_iter()
-        .map(|(_, min, max)| (solidcore_record::Vec3::new((min.x + max.x) / 2.0, (min.y + max.y) / 2.0, min.z), max.z - min.z))
-        .collect()
+fn pin_heights(s: &Session, r: &Value) -> Vec<(crate::Vec3, f64)> {
+    copies_of(s, r).into_iter().map(|(_, min, max)| (crate::Vec3::new((min.x + max.x) / 2.0, (min.y + max.y) / 2.0, min.z), max.z - min.z)).collect()
 }
 
 /// The height a pin scaled from 2 at t = 0 to 0.5 at t = 1 has.
@@ -5174,7 +5171,7 @@ fn face_pattern_attractors_blend_between_a_near_and_a_far_set() {
     );
     let pins = pin_heights(&s, &r);
     assert_eq!(pins.len(), 15);
-    let ball = solidcore_record::Vec3::new(20.0, 30.0, 30.0);
+    let ball = crate::Vec3::new(20.0, 30.0, 30.0);
     for (c, h) in &pins {
         let near = (*c - ball).len() - 5.0;
         // The right top edge of the plate: x = 100, z = 10, y from 0 to 60.
@@ -5298,13 +5295,13 @@ fn a_face_pattern_stands_a_body_modelled_anywhere_on_the_face() {
 }
 
 /// The places of a random face pattern's instances, by the centre of each one's base.
-fn random_places(s: &mut Session, random: Value, margin: f64) -> Vec<solidcore_record::Vec3> {
+fn random_places(s: &mut Session, random: Value, margin: f64) -> Vec<crate::Vec3> {
     let r =
         run(s, "solid.pattern.face", json!({"bodies": ["Pin"], "face": {"face": [50, 30, 10]}, "random": random, "margin": margin, "group": false}));
     pin_heights(s, &r).into_iter().map(|(c, _)| c).collect()
 }
 
-fn nearest_gaps(p: &[solidcore_record::Vec3]) -> Vec<f64> {
+fn nearest_gaps(p: &[crate::Vec3]) -> Vec<f64> {
     p.iter().enumerate().map(|(i, a)| p.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| a.dist(*b)).fold(f64::INFINITY, f64::min)).collect()
 }
 
@@ -5369,7 +5366,7 @@ fn ball_and_pin(s: &mut Session) {
     run(s, "solid.cylinder", json!({"radius": 1, "height": 2, "body_name": "Pin"}));
 }
 
-fn on_ball(s: &mut Session, extra: Value) -> Vec<solidcore_record::Vec3> {
+fn on_ball(s: &mut Session, extra: Value) -> Vec<crate::Vec3> {
     let mut p = json!({"bodies": ["Pin"], "face": {"face": [20, 0, 40]}, "group": false, "overhang": true});
     if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
         p.extend(extra.clone());
@@ -5379,7 +5376,7 @@ fn on_ball(s: &mut Session, extra: Value) -> Vec<solidcore_record::Vec3> {
 }
 
 /// The nearest of the copies' distances to their nearest neighbours, and the farthest.
-fn neighbours(points: &[solidcore_record::Vec3]) -> (f64, f64) {
+fn neighbours(points: &[crate::Vec3]) -> (f64, f64) {
     let each = points
         .iter()
         .enumerate()
@@ -5484,7 +5481,7 @@ fn top_centres(s: &mut Session, extra: Value) -> (Vec<i64>, Vec<i64>) {
     }
     let r = run(s, "solid.pattern.face", p);
     let centres: Vec<_> = copies_of(s, &r).iter().map(|(_, a, b)| centre(*a, *b)).collect();
-    let axis = |f: fn(&solidcore_record::Vec3) -> f64| {
+    let axis = |f: fn(&crate::Vec3) -> f64| {
         let mut v: Vec<i64> = centres.iter().map(|c| (f(c) * 1000.0).round() as i64).collect();
         v.sort_unstable();
         v.dedup();
@@ -6415,7 +6412,7 @@ fn body_patterns_without_templates_keep_legacy_names() {
 
 /// The pattern repeats the full cut, including the tapered bore, helical groove, and any lead-in.
 fn check_modelled_tapered_hole_patterns(circular: bool, lead_in: bool) {
-    use solidcore_record::Vec3;
+    use crate::Vec3;
     for designation in ["Rc 1/2", "1/2-14 NPT"] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 100, "width": 120, "height": 16, "body_name": "Plate"}));
@@ -6897,7 +6894,7 @@ fn planar_pipe_scene(nested: bool) -> (Session, u64) {
     (s, mover)
 }
 
-fn tube_box(m: &solidcraft_doc::Model) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+fn tube_box(m: &solidcraft_doc::Model) -> (crate::Vec3, crate::Vec3) {
     let b = solidcraft_kernel::measure(&m.state().body("Tube").unwrap().body).unwrap().bbox;
     (b.min, b.max)
 }
