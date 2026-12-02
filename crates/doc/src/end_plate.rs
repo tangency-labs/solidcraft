@@ -816,7 +816,11 @@ mod tests {
 
     /// An I-beam 100 deep and 50 wide (web 4.5, flanges 7), polylined as `end_frame` does.
     fn ibeam_section() -> Vec<Vec<[f64; 2]>> {
-        let r = frame::Profile::IBeam { height: 100.0, width: 50.0, web: 4.5, flange: 7.0, root_radius: Some(0.0) }.region().unwrap();
+        section_of(frame::Profile::IBeam { height: 100.0, width: 50.0, web: 4.5, flange: 7.0, root_radius: Some(0.0) })
+    }
+
+    fn section_of(profile: frame::Profile) -> Vec<Vec<[f64; 2]>> {
+        let r = profile.region().unwrap();
         std::iter::once(&r.outer).chain(&r.holes).map(|lp| lp.polyline(0.05).iter().map(|q| [q.x, q.y]).collect()).collect()
     }
 
@@ -841,12 +845,24 @@ mod tests {
         let sec = ibeam_section();
         let c = checks(&nums(0.0), None, &[at(0.0, 0.0, false)], 16.0, &sec);
         assert!(c.iter().any(|c| c.level == CheckLevel::Warn && c.text == "Hole 1 cuts into the profile's steel"), "{c:?}");
-        // Clear of the web and the flanges (inside the inner loops), and outside the section: no cut.
+        // Clear of the web and the flanges (in the notches beside the web), and outside the section: no cut.
         let c = checks(&nums(0.0), None, &[at(15.0, 0.0, false), at(-15.0, 0.0, false), at(0.0, -75.0, false)], 16.0, &sec);
         assert!(!c.iter().any(|c| c.text.contains("cuts into")), "{c:?}");
         // A slot along y from (15, 0) reaches the flange at y = 43 with its end only when long enough.
         let c = checks(&nums(80.0), None, &[at(15.0, 0.0, true)], 16.0, &sec);
         assert!(c.iter().any(|c| c.text == "Hole 1 cuts into the profile's steel"), "{c:?}");
+    }
+
+    #[test]
+    fn holes_in_a_tube_cut_steel_only_across_its_wall() {
+        let sec = section_of(frame::Profile::RectTube { width: 60.0, height: 60.0, wall: 4.0, outer_radius: None, inner_radius: None });
+        assert_eq!(sec.len(), 2, "outline and the tube's hole");
+        // Inside the void (the inner loop): no steel.
+        let c = checks(&nums(0.0), None, &[at(0.0, 0.0, false)], 16.0, &sec);
+        assert!(!c.iter().any(|c| c.text.contains("cuts into")), "{c:?}");
+        // Straddling the wall at x = 26..30.
+        let c = checks(&nums(0.0), None, &[at(28.0, 0.0, false)], 16.0, &sec);
+        assert!(c.iter().any(|c| c.level == CheckLevel::Warn && c.text == "Hole 1 cuts into the profile's steel"), "{c:?}");
     }
 
     #[test]
