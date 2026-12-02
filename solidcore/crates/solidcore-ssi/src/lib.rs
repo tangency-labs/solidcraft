@@ -49,7 +49,7 @@ pub enum Error {
     /// curve.
     Kernel(SolidError),
     /// `ssi` refused (a contact it has not built, named) or failed.
-    Ssi(crate::patches::Error),
+    Ssi(patches::Error),
 }
 
 impl fmt::Display for Error {
@@ -70,8 +70,8 @@ impl From<SolidError> for Error {
     }
 }
 
-impl From<crate::patches::Error> for Error {
-    fn from(e: crate::patches::Error) -> Self {
+impl From<patches::Error> for Error {
+    fn from(e: patches::Error) -> Self {
         Error::Ssi(e)
     }
 }

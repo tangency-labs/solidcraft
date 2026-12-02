@@ -1,5 +1,7 @@
 //! Rise of a curved face above a plane inside a cylinder, and re-entry of material along a ray.
 
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
+
 use crate::error::{EntityRef, Result};
 use crate::eval::spline::MAX_SPLINE_DEGREE;
 use crate::eval::vec::VecExt;
@@ -767,6 +769,35 @@ pub fn material_reentry_along(
     Ok(min_reentry)
 }
 
+fn golden_section_max(mut a: f64, mut b: f64, iters: usize, mut f: impl FnMut(f64) -> f64) -> f64 {
+    const PHI_INV: f64 = 0.618_033_988_749_894_9;
+    if a > b {
+        core::mem::swap(&mut a, &mut b);
+    }
+    if (b - a).abs() <= 1e-14 {
+        return f(0.5 * (a + b));
+    }
+    let mut c = b - PHI_INV * (b - a);
+    let mut d = a + PHI_INV * (b - a);
+    let (mut fc, mut fd) = (f(c), f(d));
+    for _ in 0..iters {
+        if fc < fd {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + PHI_INV * (b - a);
+            fd = f(d);
+        } else {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - PHI_INV * (b - a);
+            fc = f(c);
+        }
+    }
+    f(0.5 * (a + b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,32 +848,4 @@ mod tests {
         assert_eq!(bez.len(), pu + 1);
         assert!(nu_c == 17 && nv_c == 4 && vk_n.len() == 8 && foot.z >= 0.0);
     }
-}
-fn golden_section_max(mut a: f64, mut b: f64, iters: usize, mut f: impl FnMut(f64) -> f64) -> f64 {
-    const PHI_INV: f64 = 0.618_033_988_749_894_9;
-    if a > b {
-        core::mem::swap(&mut a, &mut b);
-    }
-    if (b - a).abs() <= 1e-14 {
-        return f(0.5 * (a + b));
-    }
-    let mut c = b - PHI_INV * (b - a);
-    let mut d = a + PHI_INV * (b - a);
-    let (mut fc, mut fd) = (f(c), f(d));
-    for _ in 0..iters {
-        if fc < fd {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + PHI_INV * (b - a);
-            fd = f(d);
-        } else {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - PHI_INV * (b - a);
-            fc = f(c);
-        }
-    }
-    f(0.5 * (a + b))
 }

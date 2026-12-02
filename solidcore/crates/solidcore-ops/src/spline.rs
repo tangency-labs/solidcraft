@@ -185,6 +185,13 @@ pub fn degree_reduced(spline: &Spline) -> Option<Spline> {
 /// do not agree, the diagonal has no positive number, or the matrix is not positive definite to
 /// within that share.
 #[must_use]
+// Moved in with the kernel's banded solve: its scaling and LU are the kernel's own arithmetic, and
+// `!(a >= b)` refuses a NaN pivot.
+#[allow(
+    clippy::disallowed_methods,
+    clippy::float_arithmetic,
+    clippy::neg_cmp_op_on_partial_ord
+)]
 pub fn solve_banded(
     size: usize,
     band: usize,
