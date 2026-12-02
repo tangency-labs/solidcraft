@@ -8,4 +8,16 @@ pub mod ops;
 pub mod paper_gaps;
 pub mod section_reach;
 pub mod stroke_runs;
-mod vec;
+
+/// Why a drawing helper refuses its input: the helper and the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}: {reason}")]
+pub struct Refused {
+    /// The helper that refuses.
+    pub operation: &'static str,
+    /// Why.
+    pub reason: &'static str,
+}
+
+/// A drawing helper's answer.
+pub type Result<T> = std::result::Result<T, Refused>;

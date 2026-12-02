@@ -4,9 +4,10 @@
 //! DOI 10.1016/0097-8493(78)90021-3. The union of excluded intervals is complemented.
 //! Coordinates are finite within ±100000; margins are finite within 0..=5000 paper units.
 
-use solidcraft_kernel_api::{Vec2, Vec3};
-
-use crate::vec::PaperVec;
+use crate::{Refused, Result};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
+use cad_values::Vec3;
 
 const LIMIT: f64 = 100_000.0;
 const MAX_MARGIN: f64 = 5_000.0;
@@ -32,32 +33,20 @@ fn cross(a: Vec2, b: Vec2) -> f64 {
 fn valid(p: [f64; 2]) -> bool {
     p.into_iter().all(|x| x.is_finite() && x.abs() <= LIMIT)
 }
-/// Paper gap geometry refused: what was asked and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{operation}: {reason}")]
-pub struct Refused {
-    /// The refused operation.
-    pub operation: &'static str,
-    /// Why it was refused.
-    pub reason: &'static str,
-}
-
-type Result<T> = std::result::Result<T, Refused>;
-
 fn bad() -> Refused {
     Refused { operation: "geom::paper_gaps::cut", reason: "invalid or excessive paper gap geometry" }
 }
 
 /// The length of the straight stroke from `a` to `b`.
 pub fn straight_length(a: [f64; 2], b: [f64; 2]) -> f64 {
-    (Vec2::from_array(b) - Vec2::from_array(a)).length()
+    (Vec2::from(b) - Vec2::from(a)).len()
 }
 
 /// Whether the endpoints of a model line project to distinct points in the given plane.
 pub fn projected_endpoints_are_distinct(origin: [f64; 3], axes: [[f64; 3]; 2], ends: [[f64; 3]; 2]) -> bool {
     let origin = Vec3::from(origin);
     let axes = axes.map(Vec3::from);
-    let [a, b] = ends.map(|point| axes.map(|axis| Vec3::from(point).distance_along(origin, axis)));
+    let [a, b] = ends.map(|point| axes.map(|axis| (Vec3::from(point) - origin).dot(axis)));
     extend(a, b, 0.0).is_ok()
 }
 
@@ -71,8 +60,8 @@ pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[
     if half <= EPS || centre.iter().any(|coordinate| coordinate.abs() + half > LIMIT) {
         return None;
     }
-    let centre = Vec2::from_array(centre);
-    Some([Vec2::new(half, 0.0), Vec2::new(0.0, half)].map(|delta| [(centre - delta).to_array(), (centre + delta).to_array()]))
+    let centre = Vec2::from(centre);
+    Some([Vec2::new(half, 0.0), Vec2::new(0.0, half)].map(|delta| [(centre - delta).into(), (centre + delta).into()]))
 }
 
 /// Cut a line around intersections and ordered convex quadrilaterals, expanding by `margin`.
@@ -89,9 +78,9 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     {
         return Err(bad());
     }
-    let (a, b) = (Vec2::from_array(a), Vec2::from_array(b));
+    let (a, b) = (Vec2::from(a), Vec2::from(b));
     let d = b - a;
-    let length = d.length();
+    let length = d.len();
     if length <= EPS {
         return Err(bad());
     }
@@ -100,16 +89,16 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         if !valid(p) || !valid(q) {
             return Err(bad());
         }
-        let (p, q) = (Vec2::from_array(p), Vec2::from_array(q));
+        let (p, q) = (Vec2::from(p), Vec2::from(q));
         let e = q - p;
-        if e.length() <= EPS {
+        if e.len() <= EPS {
             return Err(bad());
         }
         let denominator = cross(d, e);
-        if denominator.abs() <= ANGLE_EPS * length * e.length() {
+        if denominator.abs() <= ANGLE_EPS * length * e.len() {
             if cross(p - a, d).abs() <= EPS * length {
-                let first = (p - a).dot(d) / d.length_squared();
-                let second = (q - a).dot(d) / d.length_squared();
+                let first = (p - a).dot(d) / d.len2();
+                let second = (q - a).dot(d) / d.len2();
                 let lo = (first.min(second) - margin / length).max(0.0);
                 let hi = (first.max(second) + margin / length).min(1.0);
                 if lo < hi {
@@ -128,23 +117,23 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         if !corners.iter().copied().all(valid) {
             return Err(bad());
         }
-        let points = corners.map(Vec2::from_array);
+        let points = corners.map(Vec2::from);
         let [p0, p1, p2, p3] = points;
         let edges = [p1 - p0, p2 - p1, p3 - p2, p0 - p3];
-        if edges.iter().any(|edge| edge.length() <= EPS) {
+        if edges.iter().any(|edge| edge.len() <= EPS) {
             return Err(bad());
         }
         let [e0, e1, e2, e3] = edges;
         let sign = cross(e0, e1).signum();
         let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
-        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * cross(first, second) <= ANGLE_EPS * first.length() * second.length()) {
+        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * cross(first, second) <= ANGLE_EPS * first.len() * second.len()) {
             return Err(bad());
         }
         let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
         for (&p, &edge) in points.iter().zip(edges.iter()) {
-            let c = sign * cross(edge, a - p) + margin * edge.length();
+            let c = sign * cross(edge, a - p) + margin * edge.len();
             let slope = sign * cross(edge, d);
-            if slope.abs() <= ANGLE_EPS * edge.length() * length {
+            if slope.abs() <= ANGLE_EPS * edge.len() * length {
                 if c < 0.0 {
                     lo = 1.0;
                     hi = 0.0;
@@ -165,12 +154,12 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     let mut from: f64 = 0.0;
     for (lo, hi) in cuts {
         if lo > from && (lo - from) * length > EPS {
-            result.push(Piece { start: (a + d * from).to_array(), end: (a + d * lo).to_array(), distance: from * length });
+            result.push(Piece { start: (a + d * from).into(), end: (a + d * lo).into(), distance: from * length });
         }
         from = from.max(hi);
     }
     if (1.0 - from) * length > EPS {
-        result.push(Piece { start: (a + d * from).to_array(), end: b.to_array(), distance: from * length });
+        result.push(Piece { start: (a + d * from).into(), end: <[f64; 2]>::from(b), distance: from * length });
     }
     Ok(result)
 }
@@ -188,14 +177,14 @@ pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f6
     if !finite(a) || !finite(b) || !overshoot.is_finite() || !(0.0..=MAX_MARGIN).contains(&overshoot) {
         return Err(bad());
     }
-    let (a, b) = (Vec2::from_array(a), Vec2::from_array(b));
+    let (a, b) = (Vec2::from(a), Vec2::from(b));
     let d = b - a;
-    let length = d.length();
+    let length = d.len();
     if !length.is_finite() || length <= EPS {
         return Err(bad());
     }
     let along = d * (overshoot / length);
-    let (start, end) = ((a - along).to_array(), (b + along).to_array());
+    let (start, end) = ((a - along).into(), (b + along).into());
     if !finite(start) || !finite(end) {
         return Err(bad());
     }
