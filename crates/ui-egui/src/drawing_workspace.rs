@@ -1520,6 +1520,38 @@ mod tests {
         h.app.session.open_drawing
     }
 
+    /// A placed dimension that reads the view's foreshortened length can be switched to the
+    /// model's true length, and back, from its options (#23014).
+    #[test]
+    fn a_placed_dimension_switches_between_projected_and_true_readings() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let view =
+            h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"iso","scale":"1:1","position_mm":[300,150]})).unwrap()["view"].clone();
+        h.app.run("drawing.dimension.add", json!({"view":view,"kind":{"length":{"edge":[20,0,3]}}})).unwrap();
+        let id = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        let value = |h: &mut Harness| {
+            let dimension = solidcraft_engine::doc::ids::encode(id);
+            h.app.run("drawing.dimension.inspect", json!({"dimension": dimension})).unwrap()["value"].as_f64().unwrap()
+        };
+        let projected = value(&mut h);
+        assert!(projected < 39.0, "the isometric view foreshortens the 40 mm edge: {projected}");
+        edit_object(&mut h.app, "dimension", id);
+        h.frames(4);
+        for (option, expected) in [("True model", 40.0), ("Projected", projected)] {
+            crate::test_support::click(&mut h, "dialog:Value");
+            crate::test_support::click(&mut h, &format!("dialog:Value:{option}"));
+            crate::test_support::click(&mut h, "dialog:button::Apply");
+            assert!((value(&mut h) - expected).abs() < 1e-6, "{option}: {}", value(&mut h));
+        }
+        // Each Apply is one undo step.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!((value(&mut h) - 40.0).abs() < 1e-6, "undone: {}", value(&mut h));
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert!((value(&mut h) - projected).abs() < 1e-6, "redone: {}", value(&mut h));
+    }
+
     /// A design saved with a drawing and opened again shows that drawing when Drawing is entered,
     /// on its first sheet, not the page that starts a new drawing.
     #[test]
