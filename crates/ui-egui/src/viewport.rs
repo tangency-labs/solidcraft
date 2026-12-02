@@ -13629,6 +13629,134 @@ mod tests {
         assert!(!h.app.session.has_selection(), "{:?}", h.app.session.selection);
     }
 
+    /// Safari names its mirrored pen touch; Android can leave the same touch untyped.
+    fn pen_touch_drag(pencil: bool, named: bool) {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = pencil_box();
+        // Only the gesture may move the camera, not the setup's fit animation.
+        h.app.cancel_view_animation();
+        h.app.preferences.pencil_mode = pencil;
+        h.app.preferences.touchscreen_navigation = true;
+        let start = h.app.viewport.rect.unwrap().center();
+        let before = h.app.cam;
+        let id = egui::TouchId(7);
+        let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: Some(0.5) };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let stream = |phase, pos| {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent {
+                buttons: u16::from(phase != Phase::Up),
+                button: matches!(phase, Phase::Down | Phase::Up).then_some(0),
+                ..PointerEvent::new(Source::Pen, 1, phase, pos, 0.0)
+            });
+            input
+        };
+        h.frame_with_input(vec![egui::Event::PointerMoved(start), button(start, true)], stream(Phase::Down, start));
+        let mut source = PointerFrame::default();
+        if named {
+            source.note_touch_source(id, Source::Pen);
+        }
+        // The touch start can arrive in a later frame than the pen's pointer down.
+        h.frame_with_input(vec![button(start, true), touch(egui::TouchPhase::Start, start)], source);
+        let mut kept = h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        let mut at = start;
+        for _ in 0..12 {
+            at += egui::vec2(8.0, 3.0);
+            h.frame_with_input(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)], stream(Phase::Move, at));
+            kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        }
+        h.frame_with_input(vec![button(at, false)], stream(Phase::Up, at));
+        h.frame_with_input(vec![button(at, false), egui::Event::PointerGone, touch(egui::TouchPhase::End, at)], PointerFrame::default());
+        kept += h.ctx.input(|i| i.raw.events.iter().filter(|e| matches!(e, egui::Event::Touch { .. })).count());
+        h.frames(10);
+        assert_eq!(h.app.cam, before, "named {named}, Pencil mode {pencil}: the pen never moves the view");
+        assert_eq!(kept, 0, "named {named}, Pencil mode {pencil}: no pen touch reaches navigation");
+        assert!(!h.app.pointers.pen_down(), "the pen's pointer release still arrives");
+        assert!(!h.ctx.input(|i| i.pointer.primary_down()), "the pen's primary button is released too");
+    }
+
+    #[test]
+    fn pencil_stylus_touch_never_navigates_in_either_mode() {
+        for pencil in [false, true] {
+            pen_touch_drag(pencil, true);
+        }
+    }
+
+    #[test]
+    fn pencil_untyped_pen_touch_never_navigates_in_either_mode() {
+        for pencil in [false, true] {
+            pen_touch_drag(pencil, false);
+        }
+    }
+
+    #[test]
+    fn pencil_finger_touch_still_navigates_in_either_mode() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for pencil in [false, true] {
+            let mut h = pencil_box();
+            // Only the gesture may move the camera, not the setup's fit animation.
+            h.app.cancel_view_animation();
+            h.app.preferences.pencil_mode = pencil;
+            h.app.preferences.touchscreen_navigation = true;
+            let start = h.app.viewport.rect.unwrap().center();
+            let before = h.app.cam;
+            let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos, force: None };
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent::new(Source::Touch, 7, Phase::Down, start, 0.0));
+            input.note_touch_source(egui::TouchId(7), Source::Touch);
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with_input(vec![egui::Event::PointerMoved(start), button(start, true)], input);
+            h.frame_with_input(vec![touch(egui::TouchPhase::Start, start)], PointerFrame::default());
+            let mut at = start;
+            for _ in 0..12 {
+                at += egui::vec2(8.0, 3.0);
+                h.frame_with_input(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)], PointerFrame::default());
+            }
+            h.frame_with_input(vec![button(at, false), touch(egui::TouchPhase::End, at), egui::Event::PointerGone], PointerFrame::default());
+            h.frames(10);
+            assert_ne!(h.app.cam, before, "Pencil mode {pencil}: a finger still moves the view");
+        }
+    }
+
+    #[test]
+    fn pencil_off_pen_end_keeps_a_finger_start_with_the_same_id() {
+        use crate::input_sources::{PointerFrame, Source};
+        for end in [egui::TouchPhase::End, egui::TouchPhase::Cancel] {
+            let mut h = pencil_box();
+            // Only the gesture may move the camera, not the setup's fit animation.
+            h.app.cancel_view_animation();
+            h.app.preferences.pencil_mode = false;
+            h.app.preferences.touchscreen_navigation = true;
+            let old = h.app.viewport.rect.unwrap().center();
+            let start = old + egui::vec2(80.0, 0.0);
+            let id = egui::TouchId(77);
+            let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: None };
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let mut input = PointerFrame::default();
+            input.note_touch_source(id, Source::Pen);
+            h.frame_with_input(vec![egui::Event::PointerMoved(old), button(old, true), touch(egui::TouchPhase::Start, old)], input);
+            h.frame_with_input(
+                vec![button(old, false), egui::Event::PointerGone, touch(end, old), button(start, true), touch(egui::TouchPhase::Start, start)],
+                PointerFrame::default(),
+            );
+            h.ctx.input(|i| {
+                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if *pos == start)));
+                assert!(i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, pos, .. } if *pos == start)));
+                assert!(!i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { phase, .. } if *phase == end)));
+            });
+            let before = h.app.cam;
+            let mut at = start;
+            for _ in 0..12 {
+                at += egui::vec2(8.0, 3.0);
+                h.frame_with_input(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)], PointerFrame::default());
+            }
+            assert_ne!(h.app.cam, before, "{end:?}: the new finger still navigates");
+        }
+    }
+
     /// Pencil mode with the raw pointer stream (`input_sources`): one touch that lands while the
     /// pen tip is down is a palm and neither orbits the view nor selects; a second finger landing
     /// beside it makes a two-finger gesture that moves the view while the pen stays down. With
