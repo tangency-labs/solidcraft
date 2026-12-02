@@ -187,6 +187,37 @@ fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     None
 }
 
+/// Each Delete Face note of the faces it deleted beyond its pick (`GrownFaces::notice`) in `text`,
+/// wherever it stands (the Delete key on two bodies joins two).
+fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
+    const START: &str = "Delete Face: also removed ";
+    let (mut out, mut rest, mut changed) = (String::new(), text, false);
+    while let Some(at) = rest.find(START) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let after_start = from.strip_prefix(START).unwrap_or_default();
+        let count = after_start.split(' ').next().filter(|n| n.parse::<usize>().is_ok()).unwrap_or_default();
+        let args = [("count", count)];
+        let note = ["diagnostic.delete_face_grew_enclosed_one", "diagnostic.delete_face_grew_enclosed"].into_iter().find_map(|id| {
+            let english = Locale::new(&ENGLISH).format(id, &args);
+            Some((from.strip_prefix(english.as_str())?, locale.format(id, &args)))
+        });
+        match note {
+            Some((after, translated)) if !count.is_empty() => {
+                out.push_str(&translated);
+                rest = after;
+                changed = true;
+            }
+            _ => {
+                out.push_str(START);
+                rest = after_start;
+            }
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
@@ -225,6 +256,9 @@ impl LocaleNames for Locale {
         // the feature or command in front.
         if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
+        }
+        if let Some(message) = delete_face_grew(self, text) {
+            return message;
         }
         for id in ["diagnostic.pattern_circular_coordinate_range", "diagnostic.pattern_spacing_coordinate_range"] {
             let english = Locale::new(&ENGLISH).text(id);
@@ -797,6 +831,28 @@ mod tests {
                     assert!(translated.starts_with(before) && translated.ends_with(after), "{language}: {translated}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn delete_face_grown_note_is_translated_with_its_count() {
+        install();
+        let note = |faces: Vec<usize>| {
+            solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth: solidcraft_engine::kernel::Growth::Enclosed }.notice()
+        };
+        let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
+        let message = format!("deleted; a plane; {one} {three}");
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            let locale = Locale::for_language(language);
+            let expected = format!(
+                "deleted; a plane; {} {}",
+                locale.format("diagnostic.delete_face_grew_enclosed_one", &[("count", "1")]),
+                locale.format("diagnostic.delete_face_grew_enclosed", &[("count", "3")])
+            );
+            assert_eq!(translated, expected, "{language}");
+            assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
         }
     }
 

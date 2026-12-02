@@ -7281,11 +7281,12 @@ fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
     let faces = face_points(s, p, "face.delete")?;
     let picked = faces_body(s, p, &faces);
     let heal = bool_(p, "heal").unwrap_or(true);
+    let grow = bool_(p, "grow").unwrap_or(true);
     add_face_feature(
         &picked,
         s,
         p,
-        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal },
+        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal, grow },
     )
 }
 

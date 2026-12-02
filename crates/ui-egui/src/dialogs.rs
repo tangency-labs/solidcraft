@@ -12303,7 +12303,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::DeleteFace { faces, body, heal } => {
+        FeatureKind::DeleteFace { faces, body, heal, .. } => {
             let mut d = start("face.delete")?;
             d.kind = Kind::DeleteFaces { heal: *heal };
             if let Some(inp) = d.inputs.first_mut() {

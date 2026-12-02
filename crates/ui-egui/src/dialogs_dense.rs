@@ -1530,6 +1530,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::ReplaceFace | Kind::Remove | Kind::Midplane | Kind::ChatContext | Kind::PluginPick { .. } | Kind::Construct { t: None, .. } => {}
         Kind::DeleteFaces { heal } => {
             ui_kit::options(ui, "delete_face_options", &mut [("ui.delete_face_heal", heal)]);
+            // The faces the pick takes with it where the healer refused it alone, said before OK.
+            if let Some(grown) = &app.preview.grown {
+                ui_kit::status_line(ui, &crate::i18n::tr_diagnostic(&grown.notice()), ui_kit::StatusTone::Warning);
+            }
         }
         Kind::Rib { thickness, depth, flip, normal, extend, .. } => {
             form_row(ui, "Direction", |ui| {
