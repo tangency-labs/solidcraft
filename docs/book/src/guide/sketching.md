@@ -413,7 +413,7 @@ geometry right away.
 Extend finds intersections with exact ellipses, rational conics and spline spans. It keeps the
 original line or circular support and extends only beyond the selected endpoint; conflicting
 constraints or an ambiguous overlap leave the sketch unchanged.
-A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened.
+A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened. If the end cannot be moved there (a dimension holds the line's length, say), it stays on the curve and a second line is added from it.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
