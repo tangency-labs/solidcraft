@@ -6870,6 +6870,199 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
     }
 }
 
+/// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
+/// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
+/// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn issue_19680_outline() -> (Vec<[Vec2; 4]>, Curve) {
+    let p = [
+        (2.0, 0.0),
+        (1.51, 1.14),
+        (0.0, 1.35),
+        (-1.51, 1.14),
+        (-2.0, 0.0),
+        (-1.31, -0.986),
+        (0.0, -1.65),
+        (1.31, -0.986),
+        (2.0, 0.0),
+    ]
+    .map(|(x, y)| Vec2 { x, y });
+    let pieces = solidcore_ops::fit_projection::fit_beziers(&p, true).unwrap();
+    let (mut points, mut knots) = (Vec::<[f64; 4]>::new(), vec![0.0; 4]);
+    let (mut at, mut span) = (0.0, 1.0);
+    for (i, b) in pieces.iter().enumerate() {
+        let q = |v: Vec2| [v.x, v.y, 0.0, 1.0];
+        if i == 0 {
+            points.extend(b.iter().copied().map(q));
+            continue;
+        }
+        let (last, before) = (points[points.len() - 1], points[points.len() - 2]);
+        let ending = det::hypot(last[0] - before[0], last[1] - before[1]) / span;
+        let starting = det::hypot(b[1].x - b[0].x, b[1].y - b[0].y);
+        at += span;
+        span = starting / ending;
+        points.extend(b.iter().skip(1).copied().map(q));
+        knots.extend([at; 3]);
+    }
+    knots.extend([at + span; 4]);
+    let curve = Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    };
+    (pieces, curve)
+}
+
+/// The area inside the closed cubic Bézier `pieces` (counter-clockwise), by Green's theorem:
+/// the sum of (x y' - y x') / 2 over each piece, a quintic in its parameter, which the
+/// three-point Gauss-Legendre rule integrates exactly.
+fn bezier_loop_area(pieces: &[[Vec2; 4]]) -> f64 {
+    pieces.iter().map(|b| bezier_green(b, 0.0, 1.0)).sum()
+}
+
+/// The point and the derivative of the cubic Bézier `b` at `t`.
+fn bezier_at(b: &[Vec2; 4], t: f64) -> ([f64; 2], [f64; 2]) {
+    let s = 1.0 - t;
+    let w = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+    let dw = [
+        -3.0 * s * s,
+        3.0 * s * (s - 2.0 * t),
+        3.0 * t * (2.0 * s - t),
+        3.0 * t * t,
+    ];
+    let mut p = [0.0; 2];
+    let mut d = [0.0; 2];
+    for i in 0..4 {
+        p[0] += w[i] * b[i].x;
+        p[1] += w[i] * b[i].y;
+        d[0] += dw[i] * b[i].x;
+        d[1] += dw[i] * b[i].y;
+    }
+    (p, d)
+}
+
+/// ∫ (x y' - y x') / 2 dt over the Bézier `b` from `t0` to `t1` (three-point Gauss-Legendre,
+/// exact for the quintic integrand).
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn bezier_green(b: &[Vec2; 4], t0: f64, t1: f64) -> f64 {
+    let g = 0.6_f64.sqrt();
+    let (mid, half) = (0.5 * (t0 + t1), 0.5 * (t1 - t0));
+    [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)]
+        .iter()
+        .map(|&(x, w)| {
+            let (p, d) = bezier_at(b, mid + half * x);
+            w * half * 0.5 * (p[0] * d[1] - p[1] * d[0])
+        })
+        .sum()
+}
+
+/// The parameters in [0, 1] where the cubic Bézier `b` crosses the circle of radius `r`
+/// about `c`: the sign changes of |B(t) - c|² - r² on a grid of 2^17 steps, each bisected
+/// to the last bit.
+fn bezier_circle_crossings(b: &[Vec2; 4], c: [f64; 2], r: f64) -> Vec<f64> {
+    let f = |t: f64| {
+        let (p, _) = bezier_at(b, t);
+        let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+        dx * dx + dy * dy - r * r
+    };
+    let n = 1 << 17;
+    let mut roots = Vec::new();
+    for i in 0..n {
+        let (mut lo, mut hi) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
+        if f(lo).signum() == f(hi).signum() {
+            continue;
+        }
+        for _ in 0..80 {
+            let m = 0.5 * (lo + hi);
+            if f(m).signum() == f(lo).signum() {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        roots.push(0.5 * (lo + hi));
+    }
+    roots
+}
+
+/// #19680 (S8071): a 2 mm extrusion of the closed spline through (2, 0), (1.51, 1.14), ...
+/// closed at (2, 0), less a blind hole of radius 0.145 from z = 1 up through the top, its
+/// axis at x = 1.855 - d. The outline leans about 7° at (2, 0), so the hole's circle leaves
+/// the outline between y ≈ -0.0376 and y ≈ -7.7e-5 (at d = 1e-5), and passes d from the
+/// outline's seam: a wall at most d thick is left beside the seam. The line L1 where the
+/// hole's wall meets the spline wall lies 7.8e-5 from the seam (1.2e-4 at d = 1.5e-5), and
+/// the rims cross the seam at the same 7° as they cross the outline: the seam vertices
+/// took L1's ends, "One edge or two" kept L1 and the seam piece as two edges between them
+/// (the B-spline side has no proved reach, so the seam stands for L1 only within the band
+/// of both tolerances, 2e-5), and the check refused coincident edges (`SmFace` 33, 34, loop
+/// 2) from d = 5e-6 to 1.2e-5, and the merge an open loop at 1.5e-5 and 1.8e-5. A seam
+/// vertex now takes a curve's end only within the curve's reach of it, the reach at which
+/// "One edge or two" takes the seam for the curve (docs/booleans.md, "What a vertex stands
+/// for"), so L1 keeps its own two vertices.
+///
+/// Closed form: the profile's area A by Green's theorem over its eight cubic pieces
+/// (9.373966815733254 mm²), and the hole's cross-section, the disc less the lens of it
+/// outside the outline, the lens bounded by the last piece between its two crossings of
+/// the circle and the circle's arc back (Green's theorem again; on the arc,
+/// (x dy - y dx) / 2 = (r² + r (cx cos φ + cy sin φ)) dφ / 2). The hole runs 1 mm deep:
+/// V = 2 A - (π r² - lens), 18.681923069639971 mm³ at d = 1e-5. The wall left between L1
+/// and the seam is under d thick and within both tolerances of the hole, so the body may
+/// take it as the hole's wall: the volume is the closed form within that wall, d times
+/// L1's distance from the seam over the 1 mm height.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_hole_whose_wall_passes_a_hair_from_an_extruded_splines_seam_leaves_one_valid_body() {
+    all_fixes();
+    let (pieces, outline) = issue_19680_outline();
+    let area = bezier_loop_area(&pieces);
+    assert!((area - 9.373966815733254).abs() < 1e-12, "{area}");
+    let r = 0.145;
+    for d in [5e-6, 1e-5, 1.5e-5] {
+        let c = [1.855 - d, 0.0];
+        let last = pieces.last().unwrap();
+        let roots = bezier_circle_crossings(last, c, r);
+        assert_eq!(roots.len(), 2, "{d}: {roots:?}");
+        let (t1, t2) = (roots[0], roots[1]);
+        let angle = |t: f64| {
+            let (p, _) = bezier_at(last, t);
+            det::atan2(p[1] - c[1], p[0] - c[0])
+        };
+        let (phi1, phi2) = (angle(t1), angle(t2));
+        // the curve from t1 to t2, then the arc from phi2 back to phi1
+        let along_curve = bezier_green(last, t1, t2);
+        let along_arc = 0.5
+            * (r * r * (phi1 - phi2)
+                + r * (c[0] * (det::sin(phi1) - det::sin(phi2))
+                    - c[1] * (det::cos(phi1) - det::cos(phi2))));
+        let lens = (along_curve + along_arc).abs();
+        let want = 2.0 * area - (PI * r * r - lens);
+        let part = extrude(
+            std::slice::from_ref(&outline),
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let hole = cylinder_with_seam([c[0], 0.0, 1.0], r, 1.0, 0.6131_f64.to_degrees());
+        let cut = boolean(part, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{d}");
+        // the thin wall: d thick at most, from the seam (2, 0) to L1, 1 mm high
+        let (l1, _) = bezier_at(last, t2);
+        let wall = d * det::hypot(2.0 - l1[0], l1[1]);
+        let v = cut.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= wall,
+            "{d}: volume {v}, closed form {want}, wall {wall}"
+        );
+    }
+}
+
 /// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
 /// moves both operands to the origin and back, and each move bounds every trim of the plate
 /// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
