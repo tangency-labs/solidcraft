@@ -1779,7 +1779,17 @@ fn along_reference(
     let parent_centre = record.view_centre(parent).map_err(|e| bad(AUXILIARY, e.to_string()))?;
     let place = request.place.map_or(ViewPlace::At([parent_centre.x, parent_centre.y]), |place| place.0);
     let kind = ViewKind::Looking { parent, toward: [toward.x, toward.y], look };
-    let mut view = View { id, sheet, kind, place, settings: ViewOverrides::default(), reference_shown_percent: 0.0, centre_marks: None, label: None };
+    let mut view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    };
     let mut staged = Drawing::clone(record);
     staged.add_views([Arc::new(view.clone())]);
     staged.validate().map_err(|e| bad(AUXILIARY, e.to_string()))?;
