@@ -6,8 +6,6 @@
 //! public function is there that the list does not name (or the list names one that is gone), and
 //! the sweep records every function it calls and fails when one on the list was not called: a new
 //! public function fails this test until the sweep calls it.
-
-use solidcore::math::det;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
@@ -19,10 +17,11 @@ use crate::shaft_spline::{
     self, INVOLUTE_FIT, INVOLUTE_SHAFT, Numbers, Reasons, SERRATION_SHAFT, STRAIGHT_FIT, STRAIGHT_SHAFT, SplineCorner, SplineForm, SplineMake,
     SplineMaster, SplineNumbers, master_refused, refused,
 };
+use crate::round_face_body;
 use crate::straight::{self, SerratedHub, Serration, StraightHub, StraightSpline, TipCorner};
 use crate::{Motion, Outline, Pair, Part, Piece, Point, Role, bspline, fit, involute, mesh};
-use solidcore::error::ErrorKind;
-use solidcore::error::teeth::{CHORD, FILLET_SEPARATION, FIT_DISTANCE, PlanRefusal, SplineQuantity, TeethFailure, Why};
+use crate::teeth_error::ErrorKind;
+use crate::teeth_error::{CHORD, FILLET_SEPARATION, FIT_DISTANCE, PlanRefusal, SplineQuantity, TeethFailure, Why};
 
 /// Every public function and method of the tooth modules, as `module::Type::name` for a method and
 /// `module::name` for a function, in the order of the sources.
@@ -63,7 +62,6 @@ const PUBLIC: &[&str] = &[
     "mesh::Body::points",
     "mesh::Body::material",
     "mesh::gap",
-    "outline::Piece::role",
     "outline::Piece::start",
     "outline::Piece::end",
     "outline::rotated",
@@ -136,6 +134,19 @@ const PUBLIC: &[&str] = &[
     "straight::serration_hub_for",
     "straight::serration_pair",
     "straight::serration_play",
+    "lib::Refused::teeth",
+    "lib::Refused::teeth_failure",
+    "lib::Refused::operation",
+    "lib::Refused::kind",
+    "round_face_body::round_face_extent",
+    "round_face_body::round_face_past_end",
+    "round_face_body::round_face_stands_over",
+    "round_face_body::round_face_beside_clear",
+    "round_face_body::round_face_whole_band",
+    "round_face_body::round_face_grow_block",
+    "shaft_spline_data::PlanRefusal::quantity",
+    "shaft_spline_data::SplineRefusal::quantity",
+    "shaft_spline_data::OutlinePiece::role",
 ];
 
 /// The public functions the sources hold, found as the list names them: a line `pub fn name` at the
@@ -193,7 +204,7 @@ impl Sweep {
 
     /// Calls `f`, a public function that can refuse, as the function `name`: a refusal must be a
     /// tooth failure whose operation is that function's own path, `teeth::name`.
-    fn checked<T>(&mut self, name: &'static str, f: impl FnOnce() -> solidcore::Result<T>) -> solidcore::Result<T> {
+    fn checked<T>(&mut self, name: &'static str, f: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
         let out = self.call(name, f);
         if let Err(e) = &out {
             assert!(e.teeth_failure().is_some(), "{name}: not a tooth failure: {e}");
@@ -203,7 +214,7 @@ impl Sweep {
     }
 
     /// A call that gives a number: an accepted one must be finite.
-    fn number(&mut self, name: &'static str, f: impl FnOnce() -> solidcore::Result<f64>) -> solidcore::Result<f64> {
+    fn number(&mut self, name: &'static str, f: impl FnOnce() -> crate::Result<f64>) -> crate::Result<f64> {
         let out = self.checked(name, f);
         if let Ok(v) = out
             && !v.is_finite()
@@ -215,7 +226,7 @@ impl Sweep {
     }
 
     /// A call that gives an outline: an accepted one must be sound.
-    fn outline(&mut self, name: &'static str, f: impl FnOnce() -> solidcore::Result<Outline>) -> solidcore::Result<Outline> {
+    fn outline(&mut self, name: &'static str, f: impl FnOnce() -> crate::Result<Outline>) -> crate::Result<Outline> {
         let out = self.checked(name, f);
         if let Ok(o) = &out {
             sound(name, o);
@@ -224,7 +235,7 @@ impl Sweep {
     }
 
     /// A call that gives a pair: both outlines sound, the places and the cycle finite.
-    fn pair(&mut self, name: &'static str, f: impl FnOnce() -> solidcore::Result<Pair>) -> solidcore::Result<Pair> {
+    fn pair(&mut self, name: &'static str, f: impl FnOnce() -> crate::Result<Pair>) -> crate::Result<Pair> {
         let out = self.checked(name, f);
         if let Ok(p) = &out {
             sound(name, &p.first.outline);
@@ -563,7 +574,7 @@ fn sweep_outline_mesh_pair(s: &mut Sweep, dice: &mut Dice) {
             })
             .collect();
         for piece in &pieces {
-            let _ = s.call("outline::Piece::role", || piece.role());
+            let _ = s.call("shaft_spline_data::OutlinePiece::role", || piece.role());
             let _ = s.call("outline::Piece::start", || piece.start());
             let _ = s.call("outline::Piece::end", || piece.end());
         }
@@ -665,25 +676,25 @@ fn a_serration_with_all_but_parallel_flanks_has_no_sharp_tip_to_give() {
 fn sweep_round_face(s: &mut Sweep) {
     use crate::round_face::{self, BandEdge, BandFace, End, Extent, Met, Round};
     use crate::seat::SeatFrame;
-    use solidcore::Vec3;
-    use solidcore::eval::Frame;
+    use cad_values::{Plane, Vec3};
+    use crate::tests::common::plane_of;
 
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
-    let plain_frame = Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let plain_frame = plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let plain = SeatFrame { plane: plain_frame.clone(), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
     for k in 0..HOSTILE.len() {
-        let hostile_frame = Frame { origin: v(k).to_array(), x_axis: v(k + 3).to_array(), y_axis: v(k + 5).to_array() };
+        let hostile_frame = plane_of(v(k), v(k + 3), v(k + 5));
         let hostile = SeatFrame { plane: hostile_frame.clone(), inward: arg(k + 1), room: arg(k + 2), at: v(k + 4) };
         let extents = [Extent { low: -2.0, high: 30.0, across: 12.0 }, Extent { low: arg(k), high: arg(k + 1), across: arg(k + 2) }];
         let answers = [
             Met::Nothing,
             Met::Unread,
             Met::Piece { min: [-11.0, -11.0, -1.0], max: [11.0, 11.0, 0.0] },
-            Met::Piece { min: v(k).to_array(), max: v(k + 1).to_array() },
+            Met::Piece { min: [arg(k), arg(k + 1), arg(k + 2)], max: [arg(k + 1), arg(k + 2), arg(k + 3)] },
         ];
         for seat in [&plain, &hostile] {
             let _ = s.call("round_face::into_seat", || round_face::into_seat(seat));
-            let _ = s.call("round_face::extent", || round_face::extent(seat, v(k).to_array(), v(k + 2).to_array()));
+            let _ = s.call("round_face::extent", || round_face::extent(seat, [arg(k), arg(k + 1), arg(k + 2)], [arg(k + 2), arg(k + 3), arg(k + 4)]));
             let _ = s.call("round_face::far_end", || round_face::far_end(seat));
             for body in extents {
                 for answer in answers {
@@ -709,7 +720,7 @@ fn sweep_round_face(s: &mut Sweep) {
                 let _ = s.call("round_face::grow_block", || round_face::grow_block(seat, arg(k), body, arg(k + 1), arg(k + 2), arg(k + 3)));
                 let _ = s.call("round_face::grow_block", || round_face::grow_block(seat, 10.0, body, 1.0, 0.5, 0.5));
             }
-            let round = |frame: &Frame, radius: f64| Some(Round { frame: frame.clone(), radius });
+            let round = |frame: &Plane, radius: f64| Some(Round { frame: frame.clone(), radius });
             let faces = [
                 BandFace {
                     cylinder: round(&plain_frame, 10.0),
@@ -731,6 +742,46 @@ fn sweep_round_face(s: &mut Sweep) {
             let _ = s.call("round_face::whole_band", || round_face::whole_band(seat, 10.0, &faces));
         }
         let _ = s.call("round_face::End::shut", || End::shut(arg(k)));
+    }
+}
+
+/// The refusal of a tooth function, the data's readers of a refusal, and the round-face readings
+/// of a kernel body (a cylinder), on hostile seats and numbers: none panics.
+fn sweep_refusals_and_bodies(s: &mut Sweep) {
+    use crate::Refused;
+    use crate::shaft_spline_data::{PlanRefusal as DataPlanRefusal, SeatFrame, SplineRefusal};
+    use crate::tests::common::plane_of;
+    use cad_values::Vec3;
+
+    let body = solidcraft_kernel::route::cylinder(Vec3::ZERO.into(), Vec3::Z.into(), 10.0, 30.0).ok();
+    let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
+    let plain = SeatFrame { plane: plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
+    for k in 0..HOSTILE.len() {
+        let refused = s.call("lib::Refused::teeth", || {
+            Refused::teeth("hostile", TeethFailure::OutOfRange { what: "number", value: arg(k), above: arg(k + 1), up_to: arg(k + 2) })
+        });
+        let _ = s.call("lib::Refused::teeth_failure", || refused.teeth_failure().copied());
+        let _ = s.call("lib::Refused::operation", || refused.operation());
+        let _ = s.call("lib::Refused::kind", || refused.kind());
+        let seat = SeatFrame { plane: plane_of(v(k), v(k + 3), v(k + 5)), inward: arg(k + 1), room: arg(k + 2), at: v(k + 4) };
+        let Some(body) = &body else { continue };
+        for seat in [&plain, &seat] {
+            let _ = s.call("round_face_body::round_face_extent", || round_face_body::round_face_extent(body, seat));
+            let _ = s.call("round_face_body::round_face_past_end", || round_face_body::round_face_past_end(body, seat, arg(k), k % 2 == 0, arg(k + 1)));
+            let _ = s.call("round_face_body::round_face_stands_over", || {
+                round_face_body::round_face_stands_over(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
+            });
+            let _ = s.call("round_face_body::round_face_beside_clear", || round_face_body::round_face_beside_clear(body, seat, arg(k), arg(k + 1)));
+            let _ = s.call("round_face_body::round_face_whole_band", || round_face_body::round_face_whole_band(body, seat, arg(k)));
+            let _ = s.call("round_face_body::round_face_grow_block", || {
+                round_face_body::round_face_grow_block(body, seat, arg(k), arg(k + 1), arg(k + 2), arg(k + 3))
+            });
+        }
+    }
+    let plan = DataPlanRefusal::MasterToothOut;
+    let _ = s.call("shaft_spline_data::PlanRefusal::quantity", || plan.quantity());
+    for refusal in [SplineRefusal::Refused { refusal: plan }, SplineRefusal::Kernel { operation: String::new() }] {
+        let _ = s.call("shaft_spline_data::SplineRefusal::quantity", || refusal.quantity());
     }
 }
 
@@ -760,6 +811,7 @@ fn hostile_numbers_through_every_public_function_never_panic_or_hang() {
     sweep_shaft_spline(&mut s, &mut dice);
     sweep_seat_and_section(&mut s);
     sweep_round_face(&mut s);
+    sweep_refusals_and_bodies(&mut s);
     let not_called: Vec<&str> = PUBLIC.iter().copied().filter(|name| !s.called.contains(name)).collect();
     assert!(not_called.is_empty(), "the sweep did not call {not_called:?}");
     let strangers: Vec<&&str> = s.called.iter().filter(|name| !PUBLIC.contains(name)).collect();
@@ -774,22 +826,22 @@ fn hostile_numbers_through_every_public_function_never_panic_or_hang() {
 fn sweep_seat_and_section(s: &mut Sweep) {
     use crate::seat::{self, RoundFace};
     use crate::section::{self, EndChamfer};
-    use solidcore::Vec3;
-    use solidcore::eval::Frame;
+    use cad_values::Vec3;
+    use crate::tests::common::plane_of;
 
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
-    let plain_frame = Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let plain_frame = plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let plain_face = RoundFace { axis_point: Vec3::ZERO, axis: Vec3::Z, radius: 10.0, start: 0.0, end: 30.0 };
     let tooth = [
         Piece::Arc { centre: [0.0, 0.0], radius: 10.0, start: -0.2, sweep: 0.4, role: Role::Tip },
         Piece::Line {
-            from: [10.0 * det::cos(0.2_f64), 10.0 * det::sin(0.2_f64)],
-            to: [8.0 * det::cos(0.3_f64), 8.0 * det::sin(0.3_f64)],
+            from: [10.0 * 0.2_f64.cos(), 10.0 * 0.2_f64.sin()],
+            to: [8.0 * 0.3_f64.cos(), 8.0 * 0.3_f64.sin()],
             role: Role::Flank,
         },
     ];
     for k in 0..HOSTILE.len() {
-        let hostile_frame = Frame { origin: v(k).to_array(), x_axis: v(k + 3).to_array(), y_axis: v(k + 5).to_array() };
+        let hostile_frame = plane_of(v(k), v(k + 3), v(k + 5));
         let hostile_face = RoundFace { axis_point: v(k), axis: v(k + 1), radius: arg(k + 2), start: arg(k + 3), end: arg(k + 4) };
         for plane in [&plain_frame, &hostile_frame] {
             let _ = s.call("seat::normal", || seat::normal(plane));
@@ -1081,7 +1133,7 @@ fn involute_shaft_of(n: &SplineNumbers) -> Option<External> {
 }
 
 /// What every accepted outline of a splined shaft or hub must be. Returns whether one was accepted.
-fn sound_with_teeth(outline: solidcore::Result<Outline>) -> bool {
+fn sound_with_teeth(outline: crate::Result<Outline>) -> bool {
     let Ok(outline) = outline else { return false };
     assert!(outline.teeth() >= 2);
     for piece in outline.tooth() {
@@ -1665,7 +1717,7 @@ fn the_planner_names_the_numbers_it_named_before() {
         // The number is the one the words before named.
         assert_eq!(old_key(&before).as_deref(), Some(key), "{before}");
         assert_eq!(operation(&planned), Some("teeth::shaft_spline::plan"), "{words}");
-        let failure = planned.as_ref().err().and_then(solidcore::SolidError::teeth_failure);
+        let failure = planned.as_ref().err().and_then(crate::Refused::teeth_failure);
         assert!(matches!(failure, Some(TeethFailure::Refused(_))), "{words}: {failure:?}");
         assert_eq!(failure.map(TeethFailure::kind), Some(ErrorKind::InvalidInput), "{words}");
     }

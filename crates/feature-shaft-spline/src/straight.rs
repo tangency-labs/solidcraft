@@ -27,16 +27,14 @@
 //!
 //! Lengths are millimetres, the flank angle of a serration degrees, angles of an outline radians.
 //! No proportions here are taken from a standard.
-
-use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
 use crate::mesh::Material;
 use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, rotated};
 use crate::pair::{Motion, Pair, Part};
 use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
-use solidcore::SolidError;
-use solidcore::error::teeth::{TeethFailure, Why};
+use crate::Refused;
+use crate::teeth_error::{TeethFailure, Why};
 
 // -------------------------------------------------------------------------------------------------
 // Plane geometry
@@ -63,11 +61,11 @@ fn cross(a: Point, b: Point) -> f64 {
 }
 
 fn length(a: Point) -> f64 {
-    det::hypot(a[0], a[1])
+    a[0].hypot(a[1])
 }
 
 fn angle_of(a: Point) -> f64 {
-    det::atan2(a[1], a[0])
+    a[1].atan2(a[0])
 }
 
 fn mirrored(p: Point) -> Point {
@@ -134,7 +132,7 @@ fn turns_to(p: Point, sense: f64, towards: f64, ratio: f64) -> Vec<f64> {
     if !(ratio.abs() <= 1.0 + 1e-12) {
         return Vec::new();
     }
-    let half = det::acos(ratio.clamp(-1.0, 1.0));
+    let half = ratio.clamp(-1.0, 1.0).acos();
     let from = angle_of(p);
     [half, -half]
         .into_iter()
@@ -733,8 +731,8 @@ impl StraightSpline {
 
     /// The outline of the shaft, a tooth centred on the x axis: all exact lines and arcs. The
     /// `tolerance` (millimetres) only says how finely [`Outline::points`] cuts the arcs.
-    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
-        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::StraightSpline::outline", e))
+    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| Refused::teeth("teeth::straight::StraightSpline::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -785,8 +783,8 @@ impl StraightHub {
     }
 
     /// The outline of the hub's opening, a space centred on the x axis: all exact lines and arcs.
-    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
-        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::StraightHub::outline", e))
+    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| Refused::teeth("teeth::straight::StraightHub::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -802,8 +800,8 @@ impl StraightHub {
 ///
 /// Refused when the hub cannot be made (its spaces would meet, its rounds do not fit) or when its
 /// rounds would come closer to the shaft than the smallest of the three clearances.
-pub fn hub_for(shaft: &StraightSpline, fit: &Fit) -> solidcore::Result<StraightHub> {
-    hub_for_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::hub_for", e))
+pub fn hub_for(shaft: &StraightSpline, fit: &Fit) -> crate::Result<StraightHub> {
+    hub_for_typed(shaft, fit).map_err(|e| Refused::teeth("teeth::straight::hub_for", e))
 }
 
 /// [`hub_for`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -822,8 +820,8 @@ pub(crate) fn hub_for_typed(shaft: &StraightSpline, fit: &Fit) -> Result<Straigh
 /// A straight-sided spline and the hub that fits it ([`hub_for`]) as a pair on one axis. They turn
 /// as one; adding to [`Pair::second_start`] turns the hub on the shaft. The smallest gap between
 /// them is the smallest of the three clearances.
-pub fn spline_pair(shaft: &StraightSpline, fit: &Fit, tolerance: f64) -> solidcore::Result<Pair> {
-    spline_pair_typed(shaft, fit, tolerance).map_err(|e| SolidError::teeth("teeth::straight::spline_pair", e))
+pub fn spline_pair(shaft: &StraightSpline, fit: &Fit, tolerance: f64) -> crate::Result<Pair> {
+    spline_pair_typed(shaft, fit, tolerance).map_err(|e| Refused::teeth("teeth::straight::spline_pair", e))
 }
 
 /// [`spline_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -834,8 +832,8 @@ pub(crate) fn spline_pair_typed(shaft: &StraightSpline, fit: &Fit, tolerance: f6
 
 /// How far, in radians, the hub of [`spline_pair`] turns on its shaft either way from centred
 /// before a flank touches: found exactly from the lines and arcs of the two outlines.
-pub fn turning_play(shaft: &StraightSpline, fit: &Fit) -> solidcore::Result<f64> {
-    turning_play_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::turning_play", e))
+pub fn turning_play(shaft: &StraightSpline, fit: &Fit) -> crate::Result<f64> {
+    turning_play_typed(shaft, fit).map_err(|e| Refused::teeth("teeth::straight::turning_play", e))
 }
 
 /// [`turning_play`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -878,10 +876,10 @@ impl Serration {
         let half = in_range("flank angle", self.flank_angle, 0.0, 170.0)?.to_radians() / 2.0;
         // The flank turned by half the flank angle from the tooth's middle line, through the point
         // of the mean circle a quarter of a pitch from the middle of the tooth.
-        let normal = [det::sin(half), det::cos(half)];
+        let normal = [half.sin(), half.cos()];
         let quarter = PI / (2.0 * f64::from(teeth));
         let mean = (outer + inner) / 2.0;
-        let offset = dot(normal, [mean * det::cos(quarter), mean * det::sin(quarter)]);
+        let offset = dot(normal, [mean * quarter.cos(), mean * quarter.sin()]);
         let profile = Profile {
             teeth,
             normal,
@@ -898,8 +896,8 @@ impl Serration {
 
     /// The outline of the shaft, a tooth centred on the x axis: all exact lines and arcs. The
     /// `tolerance` (millimetres) only says how finely [`Outline::points`] cuts the arcs.
-    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
-        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::Serration::outline", e))
+    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| Refused::teeth("teeth::straight::Serration::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -910,8 +908,8 @@ impl Serration {
 
     /// Where the two flanks of a tooth, carried on, would meet: the radius of the sharp point of a
     /// tooth.
-    pub fn sharp_tip_radius(&self) -> solidcore::Result<f64> {
-        self.sharp_tip_radius_typed().map_err(|e| SolidError::teeth("teeth::straight::Serration::sharp_tip_radius", e))
+    pub fn sharp_tip_radius(&self) -> crate::Result<f64> {
+        self.sharp_tip_radius_typed().map_err(|e| Refused::teeth("teeth::straight::Serration::sharp_tip_radius", e))
     }
 
     /// [`Self::sharp_tip_radius`] with its failure as a [`TeethFailure`], for the tooth module's
@@ -942,8 +940,8 @@ pub struct SerratedHub {
 
 impl SerratedHub {
     /// The outline of the hub's opening, a space centred on the x axis: all exact lines and arcs.
-    pub fn outline(&self, tolerance: f64) -> solidcore::Result<Outline> {
-        self.outline_typed(tolerance).map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::outline", e))
+    pub fn outline(&self, tolerance: f64) -> crate::Result<Outline> {
+        self.outline_typed(tolerance).map_err(|e| Refused::teeth("teeth::straight::SerratedHub::outline", e))
     }
 
     /// [`Self::outline`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -953,8 +951,8 @@ impl SerratedHub {
     }
 
     /// The diameter at the bottom of the hub's spaces, in millimetres.
-    pub fn major_diameter(&self) -> solidcore::Result<f64> {
-        self.major_diameter_typed().map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::major_diameter", e))
+    pub fn major_diameter(&self) -> crate::Result<f64> {
+        self.major_diameter_typed().map_err(|e| Refused::teeth("teeth::straight::SerratedHub::major_diameter", e))
     }
 
     /// [`Self::major_diameter`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -964,8 +962,8 @@ impl SerratedHub {
     }
 
     /// The diameter over the tips of the hub's teeth, in millimetres.
-    pub fn minor_diameter(&self) -> solidcore::Result<f64> {
-        self.minor_diameter_typed().map_err(|e| SolidError::teeth("teeth::straight::SerratedHub::minor_diameter", e))
+    pub fn minor_diameter(&self) -> crate::Result<f64> {
+        self.minor_diameter_typed().map_err(|e| Refused::teeth("teeth::straight::SerratedHub::minor_diameter", e))
     }
 
     /// [`Self::minor_diameter`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -981,8 +979,8 @@ impl SerratedHub {
 ///
 /// Refused when the hub cannot be made or its rounds would come closer to the shaft than the
 /// smallest clearance.
-pub fn serration_hub_for(shaft: &Serration, fit: &Fit) -> solidcore::Result<SerratedHub> {
-    serration_hub_for_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::serration_hub_for", e))
+pub fn serration_hub_for(shaft: &Serration, fit: &Fit) -> crate::Result<SerratedHub> {
+    serration_hub_for_typed(shaft, fit).map_err(|e| Refused::teeth("teeth::straight::serration_hub_for", e))
 }
 
 /// [`serration_hub_for`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -993,8 +991,8 @@ pub(crate) fn serration_hub_for_typed(shaft: &Serration, fit: &Fit) -> Result<Se
 }
 
 /// A serrated shaft and the hub that fits it as a pair on one axis, turning as one.
-pub fn serration_pair(shaft: &Serration, fit: &Fit, tolerance: f64) -> solidcore::Result<Pair> {
-    serration_pair_typed(shaft, fit, tolerance).map_err(|e| SolidError::teeth("teeth::straight::serration_pair", e))
+pub fn serration_pair(shaft: &Serration, fit: &Fit, tolerance: f64) -> crate::Result<Pair> {
+    serration_pair_typed(shaft, fit, tolerance).map_err(|e| Refused::teeth("teeth::straight::serration_pair", e))
 }
 
 /// [`serration_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -1005,8 +1003,8 @@ pub(crate) fn serration_pair_typed(shaft: &Serration, fit: &Fit, tolerance: f64)
 
 /// How far, in radians, the hub of [`serration_pair`] turns on its shaft either way from centred
 /// before a flank touches: found exactly from the lines and arcs of the two outlines.
-pub fn serration_play(shaft: &Serration, fit: &Fit) -> solidcore::Result<f64> {
-    serration_play_typed(shaft, fit).map_err(|e| SolidError::teeth("teeth::straight::serration_play", e))
+pub fn serration_play(shaft: &Serration, fit: &Fit) -> crate::Result<f64> {
+    serration_play_typed(shaft, fit).map_err(|e| Refused::teeth("teeth::straight::serration_play", e))
 }
 
 /// [`serration_play`] with its failure as a [`TeethFailure`], for the tooth module's own callers.

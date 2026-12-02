@@ -5,26 +5,25 @@
 //! once it is turned (a copy turned about the axis, a quarter turn into the shaft).
 //!
 //! A round face is plain numbers ([`RoundFace`]): a point on its axis, the axis, the radius, and
-//! where the face starts and ends along the axis. The frame is a [`Frame`] whose x is angle 0 and
+//! where the face starts and ends along the axis. The frame is a [`Plane`] whose x is angle 0 and
 //! whose normal (x cross y) is the axis as the world axes orient it.
 //!
-//! The measures are the kernel's own: the frame is [`Transform::orthonormal_frame`], the map into
-//! it [`Transform::inverse`] of the frame's placement, a point's distance from a line
-//! [`line_point_distance`], a box's reach along a direction [`Extent3d::span_along`].
+//! The frame is the kernel's orthonormal frame ([`solidcraft_kernel::affine::orthonormal_axes`]),
+//! the map into it the kernel's inverse of the frame's placement
+//! ([`solidcraft_kernel::affine::inverse_unchecked`]: a nearly singular placement is inverted).
 //!
 //! Not upstream: SolidCraft's shaft spline, a kernel primitive because it computes geometry any
 //! client could use (docs/layers.md §1). No recursion. Inputs are hostile: a direction that has
 //! no length, a face of no size, numbers that are not finite give a refusal or a plain answer,
 //! never a panic.
-
-use solidcore::math::det;
 use std::f64::consts::FRAC_PI_2;
 
-use solidcore::eval::Frame;
-use solidcore::geom::extent3d::Extent3d;
-use solidcore::geom::geom_utility::p1::line_point_distance;
-use solidcore::math::Vec2;
-use solidcore::{Transform, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
+use solidcraft_kernel::affine;
+use solidcraft_math::prelude::*;
+use solidcraft_math::{line_point_distance, span_along};
+
+pub use crate::shaft_spline_data::{AxisGap, ChordGap, RoundFace, SeatFrame, SeatRefusal};
 
 /// The least length a direction has to be made a unit vector of.
 const LEAST_LENGTH: f64 = 1e-9;
@@ -33,69 +32,6 @@ const LEAST_LENGTH: f64 = 1e-9;
 /// by where the copy lies: a turn closer than this to none or to half a turn puts the copy nearly
 /// where either sense would.
 const TELLING_TURN: f64 = 1e-3;
-
-/// A round face of a part as numbers.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RoundFace {
-    /// A point on its axis.
-    pub axis_point: Vec3,
-    /// The axis, a unit vector.
-    pub axis: Vec3,
-    /// Its radius.
-    pub radius: f64,
-    /// Where the face starts along the axis, measured from the axis point.
-    pub start: f64,
-    /// Where the face ends along the axis, measured from the axis point.
-    pub end: f64,
-}
-
-/// Where a spline sits on a round face.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeatFrame {
-    /// The plane square to the axis at the free end: its x is angle 0, its normal (x cross y) the
-    /// axis as the world axes orient it.
-    pub plane: Frame,
-    /// 1.0 when the face runs on from the free end along the plane's normal, -1.0 when against it.
-    pub inward: f64,
-    /// The length of the face along its axis (`end - start`).
-    pub room: f64,
-    /// The pick, brought onto the face's cylinder along its radius.
-    pub at: Vec3,
-}
-
-/// Why a round face gives no seat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeatRefusal {
-    /// The axis has no direction.
-    NoDirection,
-    /// No plane square to the axis can be made.
-    NoPlane,
-    /// The face has no length or no radius.
-    NoSize,
-}
-
-/// How one line or axis lies to another.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AxisGap {
-    /// The length of the cross product of the two directions: 0 when they are parallel.
-    pub lean: f64,
-    /// The distance of the point from the axis line.
-    pub off: f64,
-}
-
-/// A chord against an axis.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ChordGap {
-    /// The length of the chord.
-    pub length: f64,
-    /// The length of the cross product of the chord with the axis.
-    pub lean: f64,
-}
-
-/// A vector of a frame's numbers.
-fn v(a: [f64; 3]) -> Vec3 {
-    Vec3::from_array(a)
-}
 
 /// The unit vector along `d`, where `d` is longer than [`LEAST_LENGTH`] and finite.
 fn normalized(d: Vec3) -> Option<Vec3> {
@@ -110,19 +46,20 @@ fn finite(p: Vec3) -> bool {
 
 /// The normal of a frame: its x cross its y.
 #[must_use]
-pub fn normal(plane: &Frame) -> Vec3 {
-    v(plane.x_axis).cross(v(plane.y_axis))
+pub fn normal(plane: &Plane) -> Vec3 {
+    plane.x.cross(plane.y)
 }
 
 /// The frame through `origin` with x along `x` and y square to it on the side of `y`: the
-/// kernel's orthonormal frame of the two ([`Transform::orthonormal_frame`]). None where a number
+/// kernel's orthonormal frame of the two ([`affine::orthonormal_axes`]). None where a number
 /// is not finite, or `y` has no length or no direction across `x`.
-fn frame_at(origin: Vec3, x: Vec3, y: Vec3) -> Option<Frame> {
+fn frame_at(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
     if !(finite(origin) && finite(x) && finite(y) && x.cross(y).length() > LEAST_LENGTH) {
         return None;
     }
-    let [x, y] = Transform::orthonormal_frame(x, y).ok()?;
-    (finite(x) && finite(y)).then(|| Frame { origin: origin.to_array(), x_axis: x.to_array(), y_axis: y.to_array() })
+    let [x, y] = affine::orthonormal_axes(x.into(), y.into()).ok()?;
+    let (x, y) = (Vec3::from(x), Vec3::from(y));
+    (finite(x) && finite(y)).then_some(Plane { origin, x, y })
 }
 
 /// Angle 0 about an axis and the axis as the world axes orient it: the world axis the axis is
@@ -202,29 +139,30 @@ pub fn start_candidates(face: &RoundFace, pick: Vec3, bore: bool) -> Option<[Vec
 /// `at` moved `by` straight out from the axis, the line through the plane's origin along its
 /// normal; `at` itself where it lies on the axis.
 #[must_use]
-pub fn moved_out(plane: &Frame, at: Vec3, by: f64) -> Vec3 {
-    let off = at - v(plane.origin);
+pub fn moved_out(plane: &Plane, at: Vec3, by: f64) -> Vec3 {
+    let off = at - plane.origin;
     let k = normal(plane);
     let across = off - k * off.dot(k);
     if across.length() > 0.0 { at + across * (by / across.length()) } else { at }
 }
 
 /// The map that takes world coordinates into the plane's frame (x, y, normal; the origin to
-/// zero), as the kernel's [`Transform`] matrix (rows the images of the world axes, then the
+/// zero), as a matrix (rows the images of the world axes, then the
 /// translation): the inverse of the frame's placement. None where the kernel proves no inverse
 /// (a number not finite, axes that do not span space).
 #[must_use]
-pub fn into_frame(plane: &Frame) -> Option<[[f64; 4]; 4]> {
-    let placed = Transform::from_axes(v(plane.x_axis), v(plane.y_axis), normal(plane), v(plane.origin));
-    placed.inverse().ok().map(|map| map.m)
+pub fn into_frame(plane: &Plane) -> Option<[[f64; 4]; 4]> {
+    let (x, y, z, o) = (plane.x, plane.y, normal(plane), plane.origin);
+    let placed = [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [z.x, z.y, z.z, 0.0], [o.x, o.y, o.z, 1.0]];
+    affine::inverse_unchecked(&placed).ok()
 }
 
 /// How the line through `point` along `dir` lies to the axis through `axis_point` along `axis`
-/// (unit vectors): the lean of the two directions, and the kernel's distance of `point` from the
+/// (unit vectors): the lean of the two directions, and the distance of `point` from the
 /// axis line ([`line_point_distance`]).
 #[must_use]
 pub fn axis_gap(axis_point: Vec3, axis: Vec3, point: Vec3, dir: Vec3) -> AxisGap {
-    AxisGap { lean: dir.cross(axis).length(), off: line_point_distance(axis_point, axis, point).0 }
+    AxisGap { lean: dir.cross(axis).length(), off: line_point_distance(axis_point, axis, point) }
 }
 
 /// The chord from `a` to `b` against the direction `axis` (a unit vector).
@@ -237,9 +175,9 @@ pub fn chord_gap(axis: Vec3, a: Vec3, b: Vec3) -> ChordGap {
 /// The angle about the plane's normal, from its x towards its y, of the middle of the box
 /// `min`..`max`.
 #[must_use]
-pub fn centre_angle(plane: &Frame, min: Vec3, max: Vec3) -> f64 {
-    let centre = (min + max) * 0.5 - v(plane.origin);
-    det::atan2(centre.dot(v(plane.y_axis)), centre.dot(v(plane.x_axis)))
+pub fn centre_angle(plane: &Plane, min: Vec3, max: Vec3) -> f64 {
+    let centre = (min + max) * 0.5 - plane.origin;
+    centre.dot(plane.y).atan2(centre.dot(plane.x))
 }
 
 /// The angle a tool made about the middle line at the angle `from` is turned by about the axis to
@@ -256,7 +194,7 @@ pub fn copy_turn(from: f64, to: f64, back: bool) -> f64 {
 /// sense puts the copy in nearly the same place (or the angles are not numbers).
 #[must_use]
 pub fn turn_tells_sense(from: f64, to: f64) -> bool {
-    det::sin(to - from).abs() > TELLING_TURN
+    (to - from).sin().abs() > TELLING_TURN
 }
 
 /// Whether a copy turned by [`copy_turn`] from `from` to `to` (not back) lies about the mirror of
@@ -264,11 +202,11 @@ pub fn turn_tells_sense(from: f64, to: f64) -> bool {
 /// its box `min`..`max` ([`centre_angle`] about the plane's normal) is nearer, the short way round,
 /// to that mirror than to `to`. Asked only where [`turn_tells_sense`].
 #[must_use]
-pub fn lies_turned_back(plane: &Frame, min: Vec3, max: Vec3, from: f64, to: f64) -> bool {
+pub fn lies_turned_back(plane: &Plane, min: Vec3, max: Vec3, from: f64, to: f64) -> bool {
     let lies = centre_angle(plane, min, max);
     let mirror = from - (to - from);
     // Nearer the short way round is a larger cosine of the angle between.
-    det::cos(lies - mirror) > det::cos(lies - to)
+    (lies - mirror).cos() > (lies - to).cos()
 }
 
 /// The quarter turn that takes a section on the plane into the shaft (radians): a quarter turn
@@ -283,13 +221,11 @@ pub fn quarter_turn_in(inward: f64, back: bool) -> f64 {
 
 /// Whether the box `min`..`max` of a turned tool lies past the plane into the shaft, along its
 /// normal times `inward`: it reaches at least as far that way as it reaches back out
-/// ([`Extent3d::span_along`] from the plane's origin). A box of numbers that are not numbers is
+/// (its corners' reach along the normal, from the plane's origin). A box of numbers that are not numbers is
 /// taken to lie inward, so nothing is turned again for it.
 #[must_use]
-pub fn lies_inward(plane: &Frame, inward: f64, min: Vec3, max: Vec3) -> bool {
-    let into = normal(plane) * inward;
-    let bounds = Extent3d::from_bounds(min.x, min.y, min.z, max.x, max.y, max.z);
-    let [low, high] = bounds.span_along(v(plane.origin), into);
+pub fn lies_inward(plane: &Plane, inward: f64, min: Vec3, max: Vec3) -> bool {
+    let [low, high] = span_along(min, max, plane.origin, normal(plane) * inward);
     !(high < -low)
 }
 

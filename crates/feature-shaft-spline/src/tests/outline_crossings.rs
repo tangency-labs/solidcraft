@@ -2,21 +2,19 @@
 //! or does not run counter-clockwise around an area, and accept every outline that only touches
 //! itself, quickly even when it is large. Each refusal and each acceptance is checked against the
 //! slow way: every chord against every other.
-
-use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
 use super::common::{Dice, why};
 use crate::mesh::{Body, Material};
 use crate::{Outline, Piece, Point, Role};
-use solidcore::error::teeth::Why;
+use crate::teeth_error::Why;
 
 fn line(from: Point, to: Point) -> Piece {
     Piece::Line { from, to, role: Role::Flank }
 }
 
 /// A closed polygon of lines as an outline of one tooth.
-fn polygon(points: &[Point]) -> solidcore::Result<Outline> {
+fn polygon(points: &[Point]) -> crate::Result<Outline> {
     let tooth = (0..points.len()).map(|i| line(points[i], points[(i + 1) % points.len()])).collect();
     Outline::new(1, tooth, 1e-3)
 }
@@ -44,14 +42,14 @@ fn crossings(points: &[Point]) -> usize {
     count
 }
 
-fn refused_as_crossing(outline: &solidcore::Result<Outline>) -> bool {
+fn refused_as_crossing(outline: &crate::Result<Outline>) -> bool {
     why(outline) == Some(Why::CrossesItself)
 }
 
 #[test]
 fn shapes_that_cross_themselves_or_run_the_wrong_way_are_refused() {
     // A pentagram: each point joined to the one two on.
-    let star: Vec<Point> = (0..5).map(|k| [10.0 * det::cos(TAU * f64::from(2 * k) / 5.0), 10.0 * det::sin(TAU * f64::from(2 * k) / 5.0)]).collect();
+    let star: Vec<Point> = (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).sin()]).collect();
     assert!(refused_as_crossing(&polygon(&star)));
     assert!(Body::new(star.clone(), Material::Inside).is_err());
     // A bow tie has no area to run around; a square run clockwise runs the wrong way.
@@ -77,7 +75,7 @@ fn shapes_that_cross_themselves_or_run_the_wrong_way_are_refused() {
 }
 
 #[test]
-fn shapes_that_only_touch_themselves_are_accepted() -> solidcore::Result<()> {
+fn shapes_that_only_touch_themselves_are_accepted() -> crate::Result<()> {
     // Two squares that touch at one corner, run as one chain through that corner twice.
     let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [2.0, 1.0], [2.0, 2.0], [1.0, 2.0], [1.0, 1.0], [0.0, 1.0]];
     polygon(&corners)?;
@@ -102,7 +100,7 @@ fn shapes_that_only_touch_themselves_are_accepted() -> solidcore::Result<()> {
     // point where the outline passes from one tooth to the next.
     for teeth in [2_u32, 3, 8, 40, 2000] {
         let pitch = TAU / f64::from(teeth);
-        let radius = 10.0 * det::sin(pitch / 2.0);
+        let radius = 10.0 * (pitch / 2.0).sin();
         let start = -(PI / 2.0 + pitch / 2.0);
         let tooth = vec![Piece::Arc { centre: [10.0, 0.0], radius, start, sweep: PI + pitch, role: Role::Tip }];
         let outline = Outline::new(teeth, tooth, 1e-4);
@@ -139,7 +137,7 @@ fn random_polygons_are_judged_as_the_slow_way_judges_them() {
                 .map(|k| {
                     let angle = TAU * (k as f64 + 0.4 * (dice.roll() % 1000) as f64 / 1000.0) / n as f64;
                     let radius = 1.0 + (dice.roll() % 1000) as f64 / 100.0;
-                    [radius * det::cos(angle), radius * det::sin(angle)]
+                    [radius * angle.cos(), radius * angle.sin()]
                 })
                 .collect()
         };
@@ -174,7 +172,7 @@ fn random_polygons_are_judged_as_the_slow_way_judges_them() {
 }
 
 #[test]
-fn large_outlines_are_checked_in_good_time() -> solidcore::Result<()> {
+fn large_outlines_are_checked_in_good_time() -> crate::Result<()> {
     // One tooth of eight million points: a circle as 160 curves of 50,000 points each.
     let pieces = 160;
     let each = 50_000;
@@ -183,7 +181,7 @@ fn large_outlines_are_checked_in_good_time() -> solidcore::Result<()> {
             let points = (0..each)
                 .map(|i| {
                     let a = TAU * (f64::from(k) + f64::from(i) / f64::from(each - 1)) / f64::from(pieces);
-                    [100.0 * det::cos(a), 100.0 * det::sin(a)]
+                    [100.0 * a.cos(), 100.0 * a.sin()]
                 })
                 .collect();
             Piece::Curve { points, role: Role::Tip }
@@ -197,8 +195,8 @@ fn large_outlines_are_checked_in_good_time() -> solidcore::Result<()> {
         .map(|i| {
             let t = f64::from(i) / 3999.0;
             let a = pitch * t;
-            let r = 1000.0 + 2.0 * det::sin(PI * t);
-            [r * det::cos(a), r * det::sin(a)]
+            let r = 1000.0 + 2.0 * (PI * t).sin();
+            [r * a.cos(), r * a.sin()]
         })
         .collect();
     let outline = Outline::new(2000, vec![Piece::Curve { points, role: Role::Tip }], 1e-3)?;

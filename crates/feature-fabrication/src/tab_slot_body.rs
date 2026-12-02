@@ -1,6 +1,6 @@
 //! Tab and Slot calls (tabs on one flat plate T that fit slots cut in another flat plate S where
-//! T meets S square): solidcore's plan and its cut ([`crate::ops::plate_contact`]), each inside
-//! [`guard`], with the bodies made back into this crate's [`Body`]. Computes nothing itself.
+//! T meets S square): the plan and its cut ([`crate::ops::plate_contact`]), each inside
+//! [`guard`], on the router's bodies. Computes nothing itself.
 
 pub use crate::ops::plate_contact::{
     Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotRelief, SlotSkip, StretchPlan, StretchSkip, TabPlan,
@@ -8,7 +8,9 @@ pub use crate::ops::plate_contact::{
 };
 
 use crate::ops::plate_contact::PlateBody as _;
+use crate::Refused;
 
+use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
@@ -26,32 +28,16 @@ pub struct TabSlotCut {
     pub plan: Vec<StretchPlan>,
 }
 
-fn kernel_error(e: solidcore_ops::Error) -> KernelError {
-    match e {
-        solidcore_ops::Error::Empty => KernelError::Invalid(format!("{WHAT}: a plate has no size")),
-        solidcore_ops::Error::Unsupported(m) => KernelError::Invalid(format!("{WHAT}: {m}")),
-        e @ (solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument) => KernelError::Invalid(format!("{WHAT}: {e}")),
-        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{WHAT}: {m}")),
-        e => KernelError::Failed(format!("{WHAT}: {e}")),
-    }
+fn kernel_error(e: Refused) -> KernelError {
+    e.into_kernel(WHAT)
 }
 
-/// One plate as solidcore-ops' body: refused for a mesh body or one the kernel cannot take.
-fn ops_of(b: &Body, name: &str) -> Result<solidcraft_kernel::body::OpsForm> {
+/// A plate that is a solid: refused for a mesh body.
+fn solid<'a>(b: &'a Body, name: &str) -> Result<&'a Body> {
     if b.is_mesh() {
         return Err(KernelError::Invalid(format!("{WHAT}: the {name} plate is a mesh body, not a solid")));
     }
-    b.ops_body().ok_or_else(|| KernelError::Failed(format!("{WHAT}: the kernel could not take the {name} plate")))
-}
-
-/// Both plates as solidcore-ops' bodies: refused for a mesh body or one the kernel cannot take.
-fn ops_pair(tab: &Body, slot: &Body) -> Result<(solidcraft_kernel::body::OpsForm, solidcraft_kernel::body::OpsForm)> {
-    Ok((ops_of(tab, "tab")?, ops_of(slot, "slot")?))
-}
-
-fn back(b: &solidcore_ops::Body) -> Result<Body> {
-    let (record, _) = b.to_record().map_err(kernel_error)?;
-    Body::from_record(record)
+    Ok(b)
 }
 
 /// The plan of the tab plate `tab` against the slot plate `slot` meeting on `p` (S's face T
@@ -63,8 +49,7 @@ fn back(b: &solidcore_ops::Body) -> Result<Body> {
 /// [`KernelError::Failed`] for a body the kernel cannot take; [`KernelError::Internal`] for a
 /// kernel panic.
 pub fn plan(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Result<TabSlotPlan> {
-    let (t, s) = ops_pair(tab, slot)?;
-    let (t, s) = (&t.0, &s.0);
+    let (t, s) = (solid(tab, "tab")?, solid(slot, "slot")?);
     guard(WHAT, || t.tab_slot_plan(s, p, spec, tol).map_err(kernel_error))
 }
 
@@ -75,11 +60,10 @@ pub fn plan(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> R
 /// Those of [`plan`], and [`KernelError::Failed`] for a failed boolean or a result the record
 /// cannot carry.
 pub fn cut(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Result<core::result::Result<TabSlotCut, PairSkip>> {
-    let (t, s) = ops_pair(tab, slot)?;
-    let (t, s) = (&t.0, &s.0);
+    let (t, s) = (solid(tab, "tab")?, solid(slot, "slot")?);
     guard(WHAT, || match t.tab_slot_cut(s, p, spec, tol).map_err(kernel_error)? {
         Err(skip) => Ok(Err(skip)),
-        Ok(c) => Ok(Ok(TabSlotCut { tab_plate: back(&c.tab_plate)?, slot_plate: back(&c.slot_plate)?, plan: c.plan })),
+        Ok(c) => Ok(Ok(TabSlotCut { tab_plate: c.tab_plate, slot_plate: c.slot_plate, plan: c.plan })),
     })
 }
 
@@ -93,18 +77,15 @@ pub fn slot_planes(slot: &Body, tol: f64) -> Vec<Plane> {
 
 /// The joint plane P of the tab plate `tab` on the slot plate `slot` (design 5.3): of `slot`'s
 /// planes ([`slot_planes`]), the one `tab` stands on, and its joint; of several, the face pick
-/// `near` chooses ([`solidcore_ops::Body::plate_pair_near`]), else
-/// [`PairSkip::SeveralContacts`]; no joint: why. Neither body changes.
+/// `near` chooses, else [`PairSkip::SeveralContacts`]; no joint: why. Neither body changes.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a mesh body, a slot plate with no planar face, or a refused
 /// tolerance; [`KernelError::Failed`] for a body the kernel cannot take;
 /// [`KernelError::Internal`] for a kernel panic.
-pub fn joint_plane(tab: &Body, slot: &Body, near: Option<solidcore_record::Vec3>, tol: f64) -> Result<NearPair> {
-    let (t, s) = ops_pair(tab, slot)?;
-    let (t, s) = (&t.0, &s.0);
+pub fn joint_plane(tab: &Body, slot: &Body, near: Option<Vec3>, tol: f64) -> Result<NearPair> {
+    let (t, s) = (solid(tab, "tab")?, solid(slot, "slot")?);
     let planes = slot_planes(slot, tol);
-    let near = near.map(|q| crate::ops::plate_contact::Point3::new(q.x, q.y, q.z));
     guard(WHAT, || t.plate_pair_near(s, &planes, near, tol).map_err(kernel_error))
 }
 
@@ -119,11 +100,8 @@ pub fn joint_plane(tab: &Body, slot: &Body, near: Option<solidcore_record::Vec3>
 /// tolerance; [`KernelError::Failed`] for a plate the kernel cannot take;
 /// [`KernelError::Internal`] for a kernel panic.
 pub fn joints(plates: &[&Body], joints: &[(usize, usize, Plane)], spec: TabSlotSpec, tol: f64) -> Result<(Vec<Option<JointSkip>>, Vec<usize>)> {
-    let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
-    guard(WHAT, || {
-        let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        crate::ops::plate_contact::tab_slot_tool_faces(&owned, joints, spec, tol).map_err(kernel_error)
-    })
+    let owned = plates.iter().map(|b| solid(b, "joint").cloned()).collect::<Result<Vec<_>>>()?;
+    guard(WHAT, || crate::ops::plate_contact::tab_slot_tool_faces(&owned, joints, spec, tol).map_err(kernel_error))
 }
 
 /// [`joints`] with a spec per joint (`specs[j]` lays out joint `j`): pairs of one feature differ
@@ -138,18 +116,16 @@ pub fn joints_each(
     specs: &[TabSlotSpec],
     tol: f64,
 ) -> Result<(Vec<Option<JointSkip>>, Vec<usize>)> {
-    let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
-    guard(WHAT, || {
-        let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        crate::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error)
-    })
+    let owned = plates.iter().map(|b| solid(b, "joint").cloned()).collect::<Result<Vec<_>>>()?;
+    guard(WHAT, || crate::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
+    use solidcraft_math::prelude::*;
 
     const TOL: f64 = 1.0e-3;
 
@@ -183,15 +159,12 @@ mod tests {
 
     fn one_lump_checked(b: &Body) {
         assert_eq!(b.lumps().unwrap().len(), 1);
-        let ops = b.ops_body().unwrap();
-        let o = &ops.0;
-        let r = o.check(solidcore_ops::CheckLevel::All).unwrap();
-        assert!(r.is_valid(), "{r:?}");
+        solidcraft_kernel::check_kept(b).unwrap();
     }
 
     /// 16.3, E1 laser on F with `box_solid` (count 3, W 20, e 10, c 0.1), planned and cut: the
     /// plan's three tabs are all made; Wall 45 360 and Bottom 93 745.68 mm³, 18 faces each, one
-    /// lump each, solidcore's check clean. Neither input changes.
+    /// lump each, the kernel's check clean. Neither input changes.
     #[test]
     fn e1_laser_planned_and_cut() {
         let (wall, bottom, p) = fixture_f();
@@ -212,7 +185,7 @@ mod tests {
     }
 
     /// 16.3, E1b defaults on F (auto layout, W = e = 18, c 0.1): two tabs, cut; Wall 44 496 and
-    /// Bottom 94 645.92 mm³, 14 faces each, one lump each, solidcore's check clean.
+    /// Bottom 94 645.92 mm³, 14 faces each, one lump each, the kernel's check clean.
     #[test]
     fn e1b_defaults_planned_and_cut() {
         let (wall, bottom, p) = fixture_f();

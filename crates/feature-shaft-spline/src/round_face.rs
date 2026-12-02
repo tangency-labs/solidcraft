@@ -22,31 +22,15 @@
 
 use std::fmt;
 
-use crate::seat::SeatFrame;
+pub use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
 use crate::shaft_spline::same_size;
-use solidcore::Vec3;
-use solidcore::eval::Frame;
-use solidcore::math::Transform;
+use crate::seat::into_frame;
+use crate::shaft_spline_data::SeatFrame;
+use cad_values::{Plane, Vec3};
+use solidcraft_math::prelude::*;
 
 /// The most probes one reading of [`past_end`] asks.
 pub const MOST_PROBES: usize = 7;
-
-/// What could not be read, or the number that rules a reading out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RoundFaceRefusal {
-    /// A number given is not finite, or a radius or a stretch is not above zero.
-    Number,
-    /// The seat gives no frame: its plane's axes are not finite or do not span a plane.
-    Seat,
-    /// The body's exact box in the seat's frame could not be read.
-    Extent,
-    /// What a probe over a stretch of the body met could not be read.
-    Probe,
-    /// No face of the body lies on the seat's cylinder.
-    NoBand,
-    /// The body's faces and edges could not be read.
-    Faces,
-}
 
 impl fmt::Display for RoundFaceRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,25 +47,12 @@ impl fmt::Display for RoundFaceRefusal {
 
 impl std::error::Error for RoundFaceRefusal {}
 
-/// How far a body reaches in a seat's frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Extent {
-    /// The least it reaches into the face from the free end: below zero where it runs on past the
-    /// free end.
-    pub low: f64,
-    /// The most it reaches into the face from the free end.
-    pub high: f64,
-    /// The most it reaches from the axis along the frame's two cross directions (a round body's
-    /// radius).
-    pub across: f64,
-}
-
 /// A plain ring (a disc where it has no hole) about a seat's axis, over a stretch along it: what a
 /// reading asks the body to be intersected with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Probe {
     /// The plane the ring lies in: the seat's plane.
-    pub plane: Frame,
+    pub plane: Plane,
     /// The radius of its hole; none for a disc.
     pub inner: Option<f64>,
     /// Its outer radius.
@@ -106,40 +77,6 @@ pub enum Met {
     },
     /// The intersection or its box could not be made.
     Unread,
-}
-
-/// One end of a round face, as the body has it: what lies past it. A shaft's end may carry a
-/// chamfer or a round, or step down to a neck; a bore's entry may carry a chamfer, or open into a
-/// counterbore.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // independent readings of one end
-pub struct End {
-    /// The body ends where the face ends: nothing of it lies past the end.
-    pub free: bool,
-    /// Nothing stands in the way past the end: no shoulder larger than a shaft, no narrowing of a
-    /// bore. A free end is open.
-    pub open: bool,
-    /// The cuts come out of the body past this end, as a cutter runs out of the work: the end is
-    /// open, and what the body has past it at the radius the cuts reach ends within the face's
-    /// radius of the end (a journal that runs on further is not cut into).
-    pub out: bool,
-    /// How far the cuts must run on past the end to come out: as far as the body has anything at
-    /// the radius the cuts reach. A chamfer on the end is cut right through; what lies deeper than
-    /// that radius is not reached.
-    pub through: f64,
-    /// The face stops at a step: past the end the body is smaller from the very end on (a shaft's
-    /// neck) or wider (a bore's counterbore).
-    pub step: bool,
-    /// At a shaft's step, the radius of the body just past the end.
-    pub neck: f64,
-    /// How far past the face's end the body's own end lies, where what lies between belongs to
-    /// the face's end: no longer than the face's radius and no more than twice as far across as
-    /// it is long (a chamfer, a round). Zero otherwise.
-    pub end: f64,
-    /// The radius at the body's own end: the rim of a shaft's end face, the mouth of a bore.
-    pub rim: f64,
-    /// What lies between is a plain chamfer: straight from the rim to the face.
-    pub cone: bool,
 }
 
 impl End {
@@ -188,26 +125,12 @@ impl End {
     }
 }
 
-/// The block a round face is grown on its own stretch of a body with: a round slab about the
-/// seat's axis, wider than the body and than the grown face, over the stretch the face runs along.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GrowBlock {
-    /// The plane the slab lies in: the seat's plane.
-    pub plane: Frame,
-    /// The slab's radius.
-    pub radius: f64,
-    /// Where it starts along the plane's normal, from the plane.
-    pub from: f64,
-    /// Where it ends along the plane's normal, from the plane: above `from`.
-    pub to: f64,
-}
-
 /// A circle or a cylinder as a record holds it: its frame (the origin on its axis, its axis the
 /// frame's x cross y) and its radius.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Round {
     /// The frame.
-    pub frame: Frame,
+    pub frame: Plane,
     /// The radius.
     pub radius: f64,
 }
@@ -237,14 +160,9 @@ pub struct BandFace {
     pub edges: Vec<BandEdge>,
 }
 
-/// A vector of a frame's numbers.
-fn v(a: [f64; 3]) -> Vec3 {
-    Vec3::from_array(a)
-}
-
 /// The normal of a frame: its x cross its y.
-fn normal(plane: &Frame) -> Vec3 {
-    v(plane.x_axis).cross(v(plane.y_axis))
+fn normal(plane: &Plane) -> Vec3 {
+    plane.x.cross(plane.y)
 }
 
 /// How far the body may stand off a radius or a plane and still be taken as on it, for a face of
@@ -266,15 +184,14 @@ fn span(seat: &SeatFrame, from: f64, to: f64) -> (f64, f64) {
 
 /// The map that takes world coordinates into the seat's frame: its plane's x, y and normal, its
 /// origin to zero (rows the images of the world axes, then the translation, as
-/// [`Transform::m`]). A rigid motion, so a body moved by it stays exact.
+/// [`into_frame`]). A rigid motion, so a body moved by it stays exact.
 ///
 /// # Errors
 ///
 /// [`RoundFaceRefusal::Seat`]: the plane's numbers are not finite, or its axes span no plane.
 pub fn into_seat(seat: &SeatFrame) -> Result<[[f64; 4]; 4], RoundFaceRefusal> {
     let plane = &seat.plane;
-    let (x, y, o) = (v(plane.x_axis), v(plane.y_axis), v(plane.origin));
-    Transform::from_axes(x, y, normal(plane), o).inverse().map(|t| t.m).map_err(|_| RoundFaceRefusal::Seat)
+    into_frame(plane).ok_or(RoundFaceRefusal::Seat)
 }
 
 /// How far a body reaches in the seat's frame, from its exact box there (`min`..`max`, as the body
@@ -300,9 +217,9 @@ pub fn extent(seat: &SeatFrame, min: [f64; 3], max: [f64; 3]) -> Result<Extent, 
 #[must_use]
 pub fn far_end(seat: &SeatFrame) -> SeatFrame {
     let plane = &seat.plane;
-    let origin = v(plane.origin) + normal(plane) * (seat.inward * seat.room);
+    let origin = plane.origin + normal(plane) * (seat.inward * seat.room);
     SeatFrame {
-        plane: Frame { origin: origin.to_array(), x_axis: plane.x_axis, y_axis: plane.y_axis },
+        plane: Plane { origin, x: plane.x, y: plane.y },
         inward: -seat.inward,
         room: seat.room,
         at: seat.at,
@@ -523,7 +440,7 @@ fn axis_gap(o: Vec3, k: Vec3, p: Vec3, dir: Vec3) -> (f64, f64) {
 
 /// The unit axis of a round's frame (its x cross y); none where it has no direction.
 fn round_axis(round: &Round) -> Option<Vec3> {
-    normal(&round.frame).unitize().ok()
+    normal(&round.frame).unitized()
 }
 
 /// Whether the round `round` lies about the axis through `o` along `k` with the radius `r`, its
@@ -532,7 +449,7 @@ fn round_on(round: &Round, o: Vec3, k: Vec3, r: f64, near: f64, lean: f64) -> bo
     let Some(axis) = round_axis(round) else {
         return false;
     };
-    let (leans, off) = axis_gap(o, k, v(round.frame.origin), axis);
+    let (leans, off) = axis_gap(o, k, round.frame.origin, axis);
     (round.radius - r).abs() <= near && leans <= lean && off <= near
 }
 
@@ -587,8 +504,8 @@ pub fn whole_band(seat: &SeatFrame, radius: f64, faces: &[BandFace]) -> Result<b
     if !a_radius(radius) {
         return Err(RoundFaceRefusal::Number);
     }
-    let k = normal(&seat.plane).unitize().map_err(|_| RoundFaceRefusal::Seat)?;
-    let o = v(seat.plane.origin);
+    let k = normal(&seat.plane).unitized().ok_or(RoundFaceRefusal::Seat)?;
+    let o = seat.plane.origin;
     if !(o.x.is_finite() && o.y.is_finite() && o.z.is_finite()) {
         return Err(RoundFaceRefusal::Seat);
     }

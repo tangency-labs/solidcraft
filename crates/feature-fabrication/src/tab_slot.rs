@@ -95,7 +95,7 @@ impl StretchSkip {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a clearance or land that is not finite and non-negative.
+/// invalid input for a clearance or land that is not finite and non-negative.
 pub fn laser_g_min(clearance: f64, min_land: f64) -> Result<f64> {
     if !(non_negative(clearance) && non_negative(min_land)) {
         return Err(invalid("clearance and land must be finite and non-negative"));
@@ -127,7 +127,7 @@ pub fn router_g_min(clearance: f64, min_land: f64, reach: f64) -> Result<f64> {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a stretch whose ends are not finite and ordered, a tab width
+/// invalid input for a stretch whose ends are not finite and ordered, a tab width
 /// or spacing that is not finite and positive, an end distance or `g_min` that is not finite and
 /// non-negative, or a count of 0.
 pub fn place(stretch: (f64, f64), layout: Layout, width: f64, end_distance: f64, g_min: f64) -> Result<std::result::Result<Vec<f64>, StretchSkip>> {
@@ -252,7 +252,7 @@ fn splitmix(x: u64) -> u64 {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a `jitter` that is not finite and non-negative, a `seed`
+/// invalid input for a `jitter` that is not finite and non-negative, a `seed`
 /// aside (any is fine), or a stretch, width, end distance or `g_min` as [`place`] refuses.
 pub fn vary(stretch: (f64, f64), starts: &[f64], width: f64, end_distance: f64, g_min: f64, seed: u64, jitter: f64) -> Result<Vec<(f64, f64)>> {
     if !non_negative(jitter) {
@@ -326,7 +326,7 @@ impl TabSkip {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a non-finite start, length or level, or a width that is not
+/// invalid input for a non-finite start, length or level, or a width that is not
 /// finite and positive.
 pub fn tab_outline(start: f64, width: f64, length: f64, level: f64) -> Result<std::result::Result<Region2, TabSkip>> {
     tab_outline_chamfered(start, width, length, level, 0.0)
@@ -338,7 +338,7 @@ pub fn tab_outline(start: f64, width: f64, length: f64, level: f64) -> Result<st
 ///
 /// # Errors
 ///
-/// Those of [`tab_outline`], and [`SolidError::InvalidInput`] for a chamfer that is negative or
+/// Those of [`tab_outline`], and invalid input for a chamfer that is negative or
 /// not finite, or that is not less than half the width or not less than the tab's length.
 pub fn tab_outline_chamfered(start: f64, width: f64, length: f64, level: f64, chamfer: f64) -> Result<std::result::Result<Region2, TabSkip>> {
     if !(start.is_finite() && length.is_finite() && level.is_finite()) {
@@ -361,12 +361,12 @@ pub fn tab_outline_chamfered(start: f64, width: f64, length: f64, level: f64, ch
     }
     let (x0, x1, z) = (start, start + width, -length);
     let p = [
-        Point2::new(x0 + chamfer, z),
-        Point2::new(x1 - chamfer, z),
-        Point2::new(x1, z + chamfer),
-        Point2::new(x1, level),
-        Point2::new(x0, level),
-        Point2::new(x0, z + chamfer),
+        Vec2::new(x0 + chamfer, z),
+        Vec2::new(x1 - chamfer, z),
+        Vec2::new(x1, z + chamfer),
+        Vec2::new(x1, level),
+        Vec2::new(x0, level),
+        Vec2::new(x0, z + chamfer),
     ];
     Ok(Ok(Region2 { outer: Loop2 { segs: p.iter().zip(p.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() }, holes: Vec::new() }))
 }
@@ -376,7 +376,7 @@ pub fn tab_outline_chamfered(start: f64, width: f64, length: f64, level: f64, ch
 ///
 /// # Errors
 ///
-/// Those of [`tab_outline`], and [`SolidError::InvalidInput`] when S has no face below P
+/// Those of [`tab_outline`], and invalid input when S has no face below P
 /// (`slot_thickness` `None`) or a non-finite protrusion.
 pub fn tab_outline_for(
     start: f64,
@@ -399,7 +399,7 @@ pub fn tab_outline_for(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a negative or non-finite clearance (refused before
+/// invalid input for a negative or non-finite clearance (refused before
 /// evaluation, design 7.2), a non-finite start, a width that is not finite and positive, or
 /// faces that are not finite and ordered.
 pub fn slot_outline(start: f64, width: f64, faces: (f64, f64), clearance: f64) -> Result<Region2> {
@@ -412,7 +412,7 @@ pub fn slot_outline(start: f64, width: f64, faces: (f64, f64), clearance: f64) -
 ///
 /// # Errors
 ///
-/// Those of [`slot_outline`], and [`SolidError::InvalidInput`] for a thickness clearance that is
+/// Those of [`slot_outline`], and invalid input for a thickness clearance that is
 /// not finite and non-negative.
 pub fn slot_outline_split(start: f64, width: f64, faces: (f64, f64), clearance: f64, thickness_clearance: f64) -> Result<Region2> {
     if !non_negative(thickness_clearance) {
@@ -438,7 +438,7 @@ pub fn slot_outline_split(start: f64, width: f64, faces: (f64, f64), clearance: 
 ///
 /// # Errors
 ///
-/// Those of [`slot_outline_split`], and [`SolidError::InvalidInput`] for a `d` that is not a finite
+/// Those of [`slot_outline_split`], and invalid input for a `d` that is not a finite
 /// unit vector.
 pub fn slot_outline_along(start: f64, width: f64, faces: (f64, f64), clearance: f64, thickness_clearance: f64, d: Vec2) -> Result<Region2> {
     check_unit(d)?;
@@ -849,7 +849,7 @@ impl SlotSkip {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a `tol` that is not finite and positive, a `min_land` not
+/// invalid input for a `tol` that is not finite and positive, a `min_land` not
 /// finite and greater than `tol`, or loops the placement cannot decide.
 pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Result<Option<SlotSkip>> {
     if !(tol.is_finite() && tol > 0.0) {
@@ -860,17 +860,17 @@ pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Re
     }
     let undecided = || invalid("the slot's place on S's face cannot be decided");
     let outline = &slot.outer;
-    match outline.placement(&face.outer, tol).ok_or_else(undecided)? {
+    match loop_placement(outline, &face.outer, tol).ok_or_else(undecided)? {
         LoopPlacement::Inside => {}
         _ => return Ok(Some(SlotSkip::AtEdge)),
     }
     for hole in &face.holes {
-        let web = outline.nearest(hole, tol).ok_or_else(undecided)?;
+        let web = loop_nearest(outline, hole, tol).ok_or_else(undecided)?;
         let probe = hole.segs.first().ok_or_else(undecided)?.start();
-        let holds = web > tol && outline.holds(probe).ok_or_else(undecided)?;
+        let holds = web > tol && loop_holds(outline, probe).ok_or_else(undecided)?;
         // A slot wholly inside the hole would cut where the plate has no material.
         let start = outline.segs.first().ok_or_else(undecided)?.start();
-        let held = web > tol && hole.holds(start).ok_or_else(undecided)?;
+        let held = web > tol && loop_holds(hole, start).ok_or_else(undecided)?;
         if web < min_land - tol || holds || held {
             return Ok(Some(SlotSkip::OverHole { web: if holds || held { 0.0 } else { web } }));
         }
@@ -884,7 +884,7 @@ pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Re
 /// plate's tools legal for `join_apart`.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a `tol` not finite and positive, a `min_land` not finite or
+/// invalid input for a `tol` not finite and positive, a `min_land` not finite or
 /// not more than `tol`, or a placement the loops do not decide.
 pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(usize, usize)>> {
     if !(tol.is_finite() && tol > 0.0) {
@@ -897,9 +897,9 @@ pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(us
     for (j, b) in outlines.iter().enumerate() {
         for (i, a) in outlines.iter().enumerate().take(j) {
             let (a, b) = (&a.outer, &b.outer);
-            let outside = a.placement(b, tol).ok_or_else(undecided)? == LoopPlacement::Outside
-                && b.placement(a, tol).ok_or_else(undecided)? == LoopPlacement::Outside;
-            if !outside || a.nearest(b, tol).ok_or_else(undecided)? < min_land - tol {
+            let outside = loop_placement(a, b, tol).ok_or_else(undecided)? == LoopPlacement::Outside
+                && loop_placement(b, a, tol).ok_or_else(undecided)? == LoopPlacement::Outside;
+            if !outside || loop_nearest(a, b, tol).ok_or_else(undecided)? < min_land - tol {
                 return Ok(Some((i, j)));
             }
         }
@@ -909,7 +909,7 @@ pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(us
 
 /// The counter-clockwise rectangle with corners `lo` and `hi` (`lo < hi` both ways).
 fn rectangle(lo: (f64, f64), hi: (f64, f64)) -> Region2 {
-    let p = [Point2::new(lo.0, lo.1), Point2::new(hi.0, lo.1), Point2::new(hi.0, hi.1), Point2::new(lo.0, hi.1)];
+    let p = [Vec2::new(lo.0, lo.1), Vec2::new(hi.0, lo.1), Vec2::new(hi.0, hi.1), Vec2::new(lo.0, hi.1)];
     Region2 { outer: Loop2 { segs: p.iter().zip(p.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() }, holes: Vec::new() }
 }
 
@@ -927,8 +927,14 @@ fn non_negative(x: f64) -> bool {
     x.is_finite() && x >= 0.0
 }
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput { operation: OP, reason }
+fn invalid(reason: &'static str) -> Refused {
+    Refused::invalid(OP, reason)
+}
+
+/// The least distance between the closed loops `a` and `b`, within `tol`: `None` where it is
+/// not decided. No router entry gives it yet.
+fn loop_nearest(a: &Loop2, b: &Loop2, tol: f64) -> Option<f64> {
+    solidcore_convert::loop2(a).nearest(&solidcore_convert::loop2(b), tol)
 }
 
 #[cfg(test)]

@@ -18,11 +18,7 @@ solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
-solidcore = { workspace = true }
-solidcore-convert = { workspace = true }
-solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
-solidcraft-feature-frames = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -1,5 +1,5 @@
 //! What a milling cutter can and cannot do to a body, read from the record's exact faces and
-//! edges (`solidcore::eval::query::Query`): the inside corners a round cutter leaves, the faces no setup
+//! edges (the router's [`solidcraft_kernel::query::Query`]): the inside corners a round cutter leaves, the faces no setup
 //! reaches, and the walls too thin to hold.
 //!
 //! A *setup* is a direction the cutter comes from, along its axis. A face is *reached* from a
@@ -28,7 +28,7 @@
 //!   parallel planes are judged.
 //!
 //! Every face is read as its label says (the surface, not its NURBS form): `forward` of a
-//! `solidcore::eval::query::Face` is whether the shell uses the face along the natural normal of that
+//! a record face's side is whether the shell uses the face along the natural normal of that
 //! label, and the caller turns it so when the record's NURBS form runs against its label. A
 //! round kept as a blend definition has no label here and is not seen.
 //!
@@ -36,12 +36,12 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::error::{Result, SolidError};
-use solidcore::eval::geometry::{Curve, Surface};
-use solidcore::eval::query::{Face, Loop, Query, Record};
-use solidcore::eval::vec::{VecExt, v3};
-use solidcore::math::Vec3;
+use crate::{Refused, Result};
+use cad_values::Vec3;
+use solidcore_record::brep::{Brep, Curve, Face, Loop, Shell, Surface};
 use solidcraft_feature_holes::hole_stacks::{edge_points, frame_axis};
+use solidcraft_kernel::query::{Query, face_form_turns};
+use solidcraft_math::prelude::*;
 
 /// What [`analyse`] names in its refusals.
 const OP: &str = "machinability";
@@ -213,6 +213,7 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64) -> Result<Report> 
         return Err(invalid("the wall limit must be from 0 to 10⁶ mm"));
     }
     let record = query.record();
+    let forward = label_forward(record);
     if record.faces.len() > MAX_FACES {
         return Err(invalid("a body of more than 20000 faces"));
     }
@@ -221,14 +222,14 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64) -> Result<Report> 
             query.edge_points(e, SAG).map(|pts| pts.into_iter().map(|(_, p)| p).filter(|p| p.is_finite()).collect::<Vec<Vec3>>()).unwrap_or_default()
         })
         .collect();
-    let bounds: Vec<Vec<Vec3>> = record.faces.iter().map(|f| boundary(f, &samples)).collect();
+    let bounds: Vec<Vec<Vec3>> = record.faces.iter().map(|f| boundary(record, f, &samples)).collect();
     let shadows = record.faces.len().saturating_mul(record.faces.len()).saturating_mul(units.len()) <= MAX_RAY_WORK;
     let failed = std::cell::Cell::new(false);
-    let reach = reachability(query, &bounds, &samples, &units, shadows, &failed);
-    let (thin_walls, thin_walls_checked) = thin_walls(query, &bounds, min_wall);
+    let reach = reachability(query, &forward, &bounds, &samples, &units, shadows, &failed);
+    let (thin_walls, thin_walls_checked) = thin_walls(query, &forward, &bounds, min_wall);
     Ok(Report {
-        rounds: rounds(record, &bounds, &units, &reach),
-        corners: corners(record, &units, &reach),
+        rounds: rounds(record, &forward, &bounds, &units, &reach),
+        corners: corners(record, &forward, &units, &reach),
         undercuts: undercuts(&reach, &bounds),
         thin_walls,
         thin_walls_checked,
@@ -238,29 +239,54 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64) -> Result<Report> 
 }
 
 /// The refusal for a call this module cannot read.
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput { operation: OP, reason }
+fn invalid(reason: &'static str) -> Refused {
+    Refused::invalid(OP, reason)
+}
+
+/// Each face's side as its label reads it: whether its shell uses the face along the natural
+/// normal of its surface. A shell's `forward` is about the face's NURBS form, and a mirrored
+/// body's form runs against its label, so it is turned to the label's. A face in no shell, or
+/// whose form does not evaluate, has no known side.
+fn label_forward(record: &Brep) -> Vec<Option<bool>> {
+    let mut forward = vec![None; record.faces.len()];
+    for shell in &record.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for of in faces {
+                if let Some(slot) = forward.get_mut(of.face as usize) {
+                    *slot = Some(of.forward);
+                }
+            }
+        }
+    }
+    for (i, slot) in forward.iter_mut().enumerate() {
+        *slot = match (*slot, face_form_turns(record, i)) {
+            (Some(forward), Some(turns)) => Some(forward != turns),
+            _ => None,
+        };
+    }
+    forward
 }
 
 /// The sampled points of a face's boundary: its edges' samples, and a vertex loop's point.
-fn boundary(face: &Face, samples: &[Vec<Vec3>]) -> Vec<Vec3> {
+fn boundary(record: &Brep, face: &Face, samples: &[Vec<Vec3>]) -> Vec<Vec3> {
     let mut out = Vec::new();
     for l in &face.loops {
         match l {
-            Loop::Edges(uses) => {
-                for u in uses {
-                    if let Some(points) = samples.get(u.edge) {
+            Loop::Edges { edges } => {
+                for u in edges {
+                    if let Some(points) = samples.get(u.edge as usize) {
                         out.extend(points.iter().copied());
                     }
                 }
             }
-            Loop::Vertex(Some(p)) => {
-                let p = v3(*p);
-                if p.is_finite() {
-                    out.push(p);
+            Loop::Vertex { vertex } => {
+                if let Some(v) = record.vertices.get(*vertex as usize) {
+                    let p = Vec3::from(v.point);
+                    if p.is_finite() {
+                        out.push(p);
+                    }
                 }
             }
-            Loop::Vertex(None) => {}
         }
     }
     out
@@ -302,10 +328,10 @@ fn representative(points: &[Vec3]) -> Option<Vec3> {
 
 /// Whether a face's loops use one edge twice: a cylinder closing round its axis.
 fn has_seam(face: &Face) -> bool {
-    let mut seen: Vec<usize> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
     for l in &face.loops {
-        if let Loop::Edges(uses) = l {
-            for u in uses {
+        if let Loop::Edges { edges } = l {
+            for u in edges {
                 if seen.contains(&u.edge) {
                     return true;
                 }
@@ -348,6 +374,7 @@ type Row = Vec<(bool, bool)>;
 /// boundary). Where `shadows` is off, no pair proves anything.
 fn reachability(
     query: &Query,
+    forward: &[Option<bool>],
     bounds: &[Vec<Vec3>],
     samples: &[Vec<Vec3>],
     setups: &[Vec3],
@@ -363,10 +390,10 @@ fn reachability(
         .enumerate()
         .map(|(f, face)| {
             let points = bounds.get(f).map_or(&[][..], Vec::as_slice);
-            let (Some(forward), Some(surface), Some(first)) = (face.forward, face.surface.as_ref(), points.first()) else {
+            let (Some(forward), Some(first)) = (forward.get(f).copied().flatten(), points.first()) else {
                 return None;
             };
-            let skin = skin_of(surface, forward)?;
+            let skin = skin_of(&face.surface, forward)?;
             // How far each setup runs along the face's normal at its least.
             let mut least = vec![f64::INFINITY; setups.len()];
             for p in points {
@@ -423,15 +450,15 @@ fn shaded(query: &Query, sight: Option<(Vec3, Vec3)>, d: Vec3, failed: &std::cel
 
 /// The concave cylinder faces whose axis runs along a setup, that do not close round it and
 /// that no other setup reaches.
-fn rounds(record: &Record, bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Round> {
+fn rounds(record: &Brep, forward: &[Option<bool>], bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Round> {
     let mut out = Vec::new();
     for (f, face) in record.faces.iter().enumerate() {
-        let Some(Surface::Cylinder { frame, radius }) = face.surface.as_ref() else {
+        let Surface::Cylinder { frame, radius } = &face.surface else {
             continue;
         };
         // Material outside the cylinder: the shell uses the face against its natural normal,
         // which points away from the axis.
-        if face.forward != Some(false) || !(radius.is_finite() && *radius > 0.0) {
+        if forward.get(f).copied().flatten() != Some(false) || !(radius.is_finite() && *radius > 0.0) {
             continue;
         }
         if has_seam(face) {
@@ -463,15 +490,15 @@ fn rounds(record: &Record, bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Optio
 /// normal, and the unit direction from the edge into the face (square to the edge, in the
 /// face's plane). `None` where the face is not planar, no shell uses it, or it uses `e` other
 /// than once.
-fn wall(record: &Record, f: usize, e: usize, edge: Vec3) -> Option<(Vec3, Vec3)> {
+fn wall(record: &Brep, forward: &[Option<bool>], f: usize, e: usize, edge: Vec3) -> Option<(Vec3, Vec3)> {
     let face = record.faces.get(f)?;
-    let forward = face.forward?;
-    let outward = crate::dogbone::outward(face.surface.as_ref()?, forward)?;
+    let forward = forward.get(f).copied().flatten()?;
+    let outward = crate::dogbone::outward(&face.surface, forward)?;
     let natural = if forward { outward } else { -outward };
     let mut found = None;
     for l in &face.loops {
-        if let Loop::Edges(uses) = l {
-            for u in uses.iter().filter(|u| u.edge == e) {
+        if let Loop::Edges { edges } = l {
+            for u in edges.iter().filter(|u| u.edge as usize == e) {
                 if found.is_some() {
                     return None;
                 }
@@ -486,17 +513,17 @@ fn wall(record: &Record, f: usize, e: usize, edge: Vec3) -> Option<(Vec3, Vec3)>
 
 /// The straight edges along a setup between two planar faces in an inside corner, that no
 /// other setup reaches both faces of.
-fn corners(record: &Record, setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Corner> {
+fn corners(record: &Brep, forward: &[Option<bool>], setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Corner> {
     let mut out = Vec::new();
     for (e, edge) in record.edges.iter().enumerate() {
-        let [a, b] = match edge.faces.as_slice() {
-            [a, b] if a != b => [*a, *b],
+        let [a, b] = match edge.uses.as_slice() {
+            [a, b] if a.face != b.face => [a.face as usize, b.face as usize],
             _ => continue,
         };
-        if !matches!(edge.curve, Some(Curve::Line { .. })) {
+        if !matches!(edge.parameters(), Curve::Line { .. }) {
             continue;
         }
-        let Some(([start, end], _)) = edge_points(edge.curve.as_ref(), edge.interval) else {
+        let Some(([start, end], _)) = edge_points(Some(edge.parameters()), edge.interval) else {
             continue;
         };
         let Some(direction) = (end - start).normalized() else {
@@ -505,7 +532,7 @@ fn corners(record: &Record, setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Corne
         let Some(setup) = along_setup(direction, setups) else {
             continue;
         };
-        let (Some((out_a, into_a)), Some((out_b, into_b))) = (wall(record, a, e, direction), wall(record, b, e, direction)) else {
+        let (Some((out_a, into_a)), Some((out_b, into_b))) = (wall(record, forward, a, e, direction), wall(record, forward, b, e, direction)) else {
             continue;
         };
         // Each face leans into the other's outside: an inside corner, of any angle but flat.
@@ -556,14 +583,14 @@ fn extent(points: &[Vec3], u: Vec3, v: Vec3) -> [[f64; 2]; 2] {
 ///
 /// The walls, and whether the pass ran to the end: past its budgets (pairs compared, points
 /// tested against faces) it gives up and says no walls were checked.
-fn thin_walls(query: &Query, bounds: &[Vec<Vec3>], min_wall: f64) -> (Vec<ThinWall>, bool) {
+fn thin_walls(query: &Query, forward: &[Option<bool>], bounds: &[Vec<Vec3>], min_wall: f64) -> (Vec<ThinWall>, bool) {
     let record = query.record();
     let mut slabs = Vec::new();
     for (f, face) in record.faces.iter().enumerate() {
-        let (Some(forward), Some(surface), Some(point)) = (face.forward, face.surface.as_ref(), bounds.get(f).and_then(|b| b.first())) else {
+        let (Some(forward), Some(point)) = (forward.get(f).copied().flatten(), bounds.get(f).and_then(|b| b.first())) else {
             continue;
         };
-        if let Some(normal) = crate::dogbone::outward(surface, forward) {
+        if let Some(normal) = crate::dogbone::outward(&face.surface, forward) {
             slabs.push(Slab { face: f, normal, point: *point });
         }
     }
@@ -615,7 +642,7 @@ struct Grid {
 
 /// A point in the middle of the wall between slabs `a` and `b`, where a grid over the overlap
 /// has a point lying on both faces. `checks` counts the points tried over the whole call.
-fn overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> Result<Option<Vec3>, ()> {
+fn overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> std::result::Result<Option<Vec3>, ()> {
     let [u, v] = grid.axes;
     for i in 0..GRID {
         for j in 0..GRID {

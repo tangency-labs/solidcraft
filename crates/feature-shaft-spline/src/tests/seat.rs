@@ -1,8 +1,6 @@
 //! Where a spline sits on a round face, and the measures of the face and the tools: each against
 //! numbers worked out by hand, and hostile numbers (not finite, no length) refused or answered
 //! plainly, never a panic.
-
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::common::HOSTILE;
@@ -10,8 +8,9 @@ use crate::seat::{
     RoundFace, SeatRefusal, angle_zero, axis_gap, centre_angle, chord_gap, copy_turn, into_frame, lies_inward, lies_turned_back, moved_out,
     nearer_start, normal, off_cylinder, points_apart, quarter_turn_in, seat_frame, start_candidates, turn_tells_sense,
 };
-use solidcore::Vec3;
-use solidcore::eval::Frame;
+use cad_values::{Plane, Vec3};
+use solidcraft_math::prelude::*;
+use super::common::{apply, plane_of};
 
 /// A round face along +Z: radius 10, from z = 0 to z = 30 about the axis through (1, 2, 0).
 fn face() -> RoundFace {
@@ -24,8 +23,8 @@ fn close(a: Vec3, b: Vec3) -> bool {
 }
 
 /// The plane z = 0 with x along +X.
-fn xy() -> Frame {
-    Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
+fn xy() -> Plane {
+    plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
 }
 
 #[test]
@@ -53,14 +52,14 @@ fn a_seat_has_its_free_end_its_plane_and_the_pick_on_the_face() {
     assert!(!nearer_start(&face, Vec3::new(0.0, 0.0, 16.0)));
     // Picked near the top: the free end is the top, and the face runs on against +Z.
     let seat = seat_frame(&face, Vec3::new(1.0, 14.0, 25.0), None).unwrap();
-    assert_eq!(seat.plane.origin, [1.0, 2.0, 30.0]);
-    assert_eq!(seat.plane.x_axis, [1.0, 0.0, 0.0]);
+    assert_eq!(seat.plane.origin, Vec3::new(1.0, 2.0, 30.0));
+    assert_eq!(seat.plane.x, Vec3::X);
     assert_eq!(normal(&seat.plane), Vec3::Z);
     assert_eq!((seat.inward, seat.room), (-1.0, 30.0));
     assert!(close(seat.at, Vec3::new(1.0, 12.0, 25.0)), "{:?}", seat.at);
     // A start near the bottom: the free end is the bottom.
     let seat = seat_frame(&face, Vec3::new(1.0, 14.0, 25.0), Some(Vec3::new(1.0, 2.0, 0.0))).unwrap();
-    assert_eq!((seat.plane.origin, seat.inward), ([1.0, 2.0, 0.0], 1.0));
+    assert_eq!((seat.plane.origin, seat.inward), (Vec3::new(1.0, 2.0, 0.0), 1.0));
     // A pick on the axis stays where it is.
     let on_axis = Vec3::new(1.0, 2.0, 5.0);
     assert_eq!(seat_frame(&face, on_axis, None).unwrap().at, on_axis);
@@ -102,7 +101,7 @@ fn the_start_is_looked_for_beside_the_rim_then_on_the_axis() {
 
 #[test]
 fn a_point_moves_out_from_the_axis_and_into_the_frame() {
-    let plane = Frame { origin: [1.0, 2.0, 30.0], ..xy() };
+    let plane = Plane { origin: Vec3::from([1.0, 2.0, 30.0]), ..xy() };
     assert!(close(moved_out(&plane, Vec3::new(1.0, 12.0, 25.0), 1.5), Vec3::new(1.0, 13.5, 25.0)));
     // On the axis it stays.
     let on_axis = Vec3::new(1.0, 2.0, 7.0);
@@ -111,17 +110,16 @@ fn a_point_moves_out_from_the_axis_and_into_the_frame() {
     assert_eq!(m[0], [1.0, 0.0, 0.0, 0.0]);
     assert_eq!(m[3], [-1.0, -2.0, -30.0, 1.0]);
     // A turned frame: its own axes go to the world's, its origin to zero.
-    let turned = Frame { origin: [3.0, 0.0, 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [-1.0, 0.0, 0.0] };
+    let turned = plane_of([3.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]);
     let m = into_frame(&turned).expect("the map into the turned frame");
-    let into = solidcore::Transform { m };
-    assert!(close(into.transform_point(Vec3::new(3.0, 2.0, 0.0)), Vec3::new(2.0, 0.0, 0.0)));
-    assert!(close(into.transform_point(Vec3::new(3.0, 0.0, 5.0)), Vec3::new(0.0, 0.0, 5.0)));
+    assert!(close(apply(&m, Vec3::new(3.0, 2.0, 0.0)), Vec3::new(2.0, 0.0, 0.0)));
+    assert!(close(apply(&m, Vec3::new(3.0, 0.0, 5.0)), Vec3::new(0.0, 0.0, 5.0)));
     // A frame whose axes do not span space has no map into it.
-    let flat = Frame { x_axis: [1.0, 0.0, 0.0], y_axis: [1.0, 0.0, 0.0], ..xy() };
+    let flat = Plane { x: Vec3::from([1.0, 0.0, 0.0]), y: Vec3::from([1.0, 0.0, 0.0]), ..xy() };
     assert_eq!(into_frame(&flat), None);
     // Hostile numbers: a plain answer, never a panic.
     for &h in &HOSTILE {
-        let odd = Frame { origin: [h, 0.0, 0.0], x_axis: [h, 1.0, 0.0], y_axis: [0.0, h, 1.0] };
+        let odd = plane_of([h, 0.0, 0.0], [h, 1.0, 0.0], [0.0, h, 1.0]);
         let _ = moved_out(&odd, Vec3::new(h, h, 0.0), h);
         let _ = into_frame(&odd);
         let _ = centre_angle(&odd, Vec3::new(h, 0.0, 0.0), Vec3::new(0.0, h, 0.0));
@@ -161,7 +159,7 @@ fn a_copy_turned_about_the_axis_shows_which_way_it_went() {
     // A tool about angle 0 turned to the space at a quarter turn: a box about +Y lies where it
     // should, a box about -Y (the quarter turn the other way) lies turned back.
     let about = |angle: f64| {
-        let (s, c) = det::sin_cos(angle);
+        let (s, c) = angle.sin_cos();
         let centre = Vec3::new(10.0 * c, 10.0 * s, 2.0);
         (centre - Vec3::new(1.0, 1.0, 1.0), centre + Vec3::new(1.0, 1.0, 1.0))
     };
@@ -188,7 +186,7 @@ fn a_quarter_turn_goes_into_the_shaft() {
     assert_eq!(quarter_turn_in(1.0, false), FRAC_PI_2);
     assert_eq!(quarter_turn_in(-1.0, false), -FRAC_PI_2);
     assert_eq!(quarter_turn_in(-1.0, true), FRAC_PI_2);
-    let plane = Frame { origin: [0.0, 0.0, 1.0], ..xy() };
+    let plane = Plane { origin: Vec3::from([0.0, 0.0, 1.0]), ..xy() };
     // Reaching 4 past the plane along +Z and 3 back: inward along +Z, not along -Z.
     let (min, max) = (Vec3::new(-1.0, -1.0, -2.0), Vec3::new(1.0, 1.0, 5.0));
     assert!(lies_inward(&plane, 1.0, min, max));

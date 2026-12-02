@@ -3,8 +3,20 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 
 use super::*;
-use solidcore_ops::boolean::{BooleanOp, boolean};
-use solidcore_ops::{Body, make_box, make_cylinder};
+use crate::RefusedKind;
+use solidcraft_kernel::ops::BoolOp;
+use solidcraft_kernel::{KernelError, SplitTool, boolean, split_faces};
+use solidcraft_math::prelude::*;
+
+/// The box of side lengths `size` from `origin`.
+fn make_box(origin: [f64; 3], size: [f64; 3]) -> std::result::Result<Body, KernelError> {
+    solidcraft_kernel::box_solid(Vec3::from(origin), Vec3::new(origin[0] + size[0], origin[1] + size[1], origin[2] + size[2]))
+}
+
+/// The cylinder along +z from `base`.
+fn make_cylinder(base: [f64; 3], radius: f64, height: f64) -> std::result::Result<Body, KernelError> {
+    solidcraft_kernel::cylinder(Vec3::from(base), Vec3::Z, radius, height)
+}
 
 const R: f64 = 1.5;
 
@@ -14,7 +26,7 @@ fn options(style: Style) -> BodyOptions {
 
 /// `a` less each of `tools`.
 fn cut(a: Body, tools: Vec<Body>) -> Body {
-    tools.into_iter().fold(a, |acc, t| boolean(acc, t, BooleanOp::Subtract).unwrap().unwrap())
+    tools.into_iter().fold(a, |acc, t| boolean(&acc, &t, BoolOp::Cut).unwrap().unwrap())
 }
 
 /// A 40 x 30 x 10 plate with a 20 x 14 pocket 6 deep from its top (floor at z = 4).
@@ -27,8 +39,12 @@ fn slotted() -> Body {
     cut(make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap(), vec![make_box([10.0, 12.0, -1.0], [20.0, 6.0, 12.0]).unwrap()])
 }
 
+fn volume(b: &Body) -> f64 {
+    solidcraft_kernel::measure_mass(b).unwrap().volume
+}
+
 fn record(b: &Body) -> Brep {
-    b.to_record().unwrap().0
+    b.record().clone()
 }
 
 fn point(r: &Brep, v: u32) -> [f64; 3] {
@@ -118,7 +134,7 @@ fn a_pockets_four_corners_get_blind_reliefs_from_the_floor_up() {
     }
     // Cut: the volume falls by four reliefs, (π/2 − 1) r² over the pocket's 6 mm depth each.
     let before = 40.0 * 30.0 * 10.0 - 20.0 * 14.0 * 6.0;
-    let after = relieved(body, &plan).volume(1e-9).unwrap();
+    let after = volume(&relieved(body, &plan));
     let want = before - 4.0 * (FRAC_PI_2 - 1.0) * R * R * 6.0;
     assert!((after - want).abs() < 1e-6 * before, "{after} vs {want}");
 }
@@ -179,7 +195,7 @@ fn a_slot_through_the_plate_is_relieved_past_both_faces() {
         assert!((c.height - (10.0 + 2.0 * R)).abs() < 1e-9, "{c:?}");
     }
     let before = 40.0 * 30.0 * 10.0 - 20.0 * 6.0 * 10.0;
-    let after = relieved(body, &plan).volume(1e-9).unwrap();
+    let after = volume(&relieved(body, &plan));
     let want = before - 4.0 * (FRAC_PI_2 - 1.0) * R * R * 10.0;
     assert!((after - want).abs() < 1e-6 * before, "{after} vs {want}");
 }
@@ -188,7 +204,7 @@ fn a_slot_through_the_plate_is_relieved_past_both_faces() {
 fn an_l_shaped_pocket_has_five_inside_corners_and_one_outside() {
     // An L: 20 x 6 along x and 6 x 16 along y from (10, 6), 5 deep.
     let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-    let l = boolean(make_box([10.0, 6.0, 5.0], [20.0, 6.0, 6.0]).unwrap(), make_box([10.0, 6.0, 5.0], [6.0, 16.0, 6.0]).unwrap(), BooleanOp::Union)
+    let l = boolean(&make_box([10.0, 6.0, 5.0], [20.0, 6.0, 6.0]).unwrap(), &make_box([10.0, 6.0, 5.0], [6.0, 16.0, 6.0]).unwrap(), BoolOp::Union)
         .unwrap()
         .unwrap();
     let body = cut(plate, vec![l]);
@@ -204,7 +220,7 @@ fn an_l_shaped_pocket_has_five_inside_corners_and_one_outside() {
     // The outside corner of the L at (16, 12).
     assert!((s.at[0] - 16.0).abs() < 1e-9 && (s.at[1] - 12.0).abs() < 1e-9, "{s:?}");
     let before = 40.0 * 30.0 * 10.0 - (20.0 * 6.0 + 6.0 * 10.0) * 5.0;
-    let after = relieved(body, &plan).volume(1e-9).unwrap();
+    let after = volume(&relieved(body, &plan));
     let want = before - 5.0 * (FRAC_PI_2 - 1.0) * R * R * 5.0;
     assert!((after - want).abs() < 1e-6 * before, "{after} vs {want}");
 }
@@ -291,7 +307,7 @@ fn a_curved_face_or_edge_is_skipped() {
 fn sloped() -> Body {
     let slope = make_box([-10.0, -30.0, 0.0], [60.0, 90.0, 60.0]).unwrap();
     // A turn about x taking z to (0, -0.6, 0.8), then up 2.
-    slope.transform(&[[1.0, 0.0, 0.0, 0.0], [0.0, 0.8, 0.6, 0.0], [0.0, -0.6, 0.8, 0.0], [0.0, 0.0, 2.0, 1.0]]).unwrap();
+    let slope = solidcraft_kernel::ops::transform_matrix(&slope, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.8, 0.6, 0.0], [0.0, -0.6, 0.8, 0.0], [0.0, 0.0, 2.0, 1.0]]).unwrap();
     cut(make_box([0.0; 3], [40.0, 30.0, 30.0]).unwrap(), vec![slope])
 }
 
@@ -323,11 +339,10 @@ fn a_picked_face_with_no_corner_is_skipped() {
 fn an_edge_between_two_faces_of_one_plane_is_smooth() {
     // A 20 mm cube imprinted across x = 10: its top, bottom, front and back are each split
     // there, by an edge between two faces of one plane.
-    solidcore_ops::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
-    let body =
-        solidcore_ops::boolean::imprint(make_box([0.0; 3], [20.0, 20.0, 20.0]).unwrap(), make_box([10.0, -10.0, -10.0], [40.0, 40.0, 40.0]).unwrap())
-            .unwrap()
-            .0;
+    let cube = make_box([0.0; 3], [20.0, 20.0, 20.0]).unwrap();
+    let sides: Vec<usize> = (0..cube.face_count()).filter(|&f| cube.planar_face(f).is_some_and(|p| p.x.cross(p.y).x == 0.0)).collect();
+    let across = SplitTool::Plane(cad_values::Plane { origin: Vec3::new(10.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z });
+    let body = split_faces(&cube, &sides, &across).unwrap();
     let r = record(&body);
     let across: Vec<usize> = (0..r.edges.len())
         .filter(|&i| {
@@ -479,12 +494,12 @@ fn a_relief_runs_past_a_sloped_open_end_by_more_than_the_radius() {
 #[test]
 fn hostile_plans_are_refused() {
     let r = record(&pocketed());
-    assert_eq!(plan(&r, &[r.edges.len()], &[], &options(Style::Normal)), Err(Error::Argument));
-    assert_eq!(plan(&r, &[], &[r.faces.len()], &options(Style::Normal)), Err(Error::Argument));
+    assert_eq!(plan(&r, &[r.edges.len()], &[], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
+    assert_eq!(plan(&r, &[], &[r.faces.len()], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
     for radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         let mut o = options(Style::Normal);
         o.relief.radius = radius;
-        assert_eq!(plan(&r, &[0], &[], &o), Err(Error::Argument));
+        assert_eq!(plan(&r, &[0], &[], &o).map_err(|e| e.kind), Err(RefusedKind::Argument));
     }
     let mut o = options(Style::Normal);
     o.along = Some([f64::NAN, 0.0, 0.0]);
@@ -492,7 +507,7 @@ fn hostile_plans_are_refused() {
     o.along = Some([0.0; 3]);
     assert!(plan(&r, &vertical_edges(&r, &POCKET), &[], &o).is_err());
     let many = vec![0usize; MAX_PICKS + 1];
-    assert_eq!(plan(&r, &many, &[], &options(Style::Normal)), Err(Error::Argument));
+    assert_eq!(plan(&r, &many, &[], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
     // Nothing picked: nothing to do.
     assert_eq!(plan(&r, &[], &[], &options(Style::Normal)).unwrap(), Plan::default());
 }
@@ -507,9 +522,9 @@ fn cylinder_face(r: &Brep) -> usize {
 #[test]
 fn a_pick_means_the_exact_face_nearest_it() {
     let body = pocketed();
-    let (r, order) = body.to_record().unwrap();
+    let r = body.record().clone();
     let floor = flat_face(&r, 4.0, [10.0, 8.0], [30.0, 22.0]);
-    let at = |p: [f64; 3]| faces_at(&body, &order, &[p], 2.0).unwrap()[0];
+    let at = |p: [f64; 3]| faces_at(&body, &[p], 2.0).unwrap()[0];
     assert_eq!(at([20.0, 15.0, 4.0]), Some(floor));
     // 0.2 above the floor and 0.5 from the wall at x = 10: the floor; 0.5 above it and 0.2 from
     // the wall: the wall, whose every vertex lies at x = 10.
@@ -531,10 +546,10 @@ fn a_pick_means_the_exact_face_nearest_it() {
     assert_eq!(at([100.0, 100.0, 100.0]), None);
     // Several points at once, in order.
     assert_eq!(
-        faces_at(&body, &order, &[[20.0, 15.0, 4.0], [100.0, 0.0, 0.0], [10.5, 15.0, 4.2]], 2.0).unwrap(),
+        faces_at(&body, &[[20.0, 15.0, 4.0], [100.0, 0.0, 0.0], [10.5, 15.0, 4.2]], 2.0).unwrap(),
         vec![Some(floor), None, Some(floor)]
     );
-    assert_eq!(faces_at(&body, &order, &[], 2.0).unwrap(), vec![]);
+    assert_eq!(faces_at(&body, &[], 2.0).unwrap(), vec![]);
 }
 
 #[test]
@@ -544,13 +559,13 @@ fn a_pick_beside_a_round_wall_is_decided_on_the_exact_wall() {
     // a point 0.1 in from it is 0.1 away, so 0.08 above the floor picks the floor and 0.12 above
     // it the wall, whatever a mesh would say.
     let body = cut(make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap(), vec![make_cylinder([20.0, 15.0, 4.0], 5.0, 7.0).unwrap()]);
-    let (r, order) = body.to_record().unwrap();
+    let r = body.record().clone();
     let floor = flat_face(&r, 4.0, [15.0, 10.0], [25.0, 20.0]);
     let wall = cylinder_face(&r);
     // Unit directions from the axis, given as numbers: ops calls no trigonometry.
     for (c, s) in [(1.0, 0.0), (0.0, 1.0), (0.6, 0.8), (-0.8, 0.6), (-0.6, -0.8), (0.28, -0.96)] {
         let (x, y) = (20.0 + 4.9 * c, 15.0 + 4.9 * s);
-        let at = |z: f64| faces_at(&body, &order, &[[x, y, z]], 2.0).unwrap()[0];
+        let at = |z: f64| faces_at(&body, &[[x, y, z]], 2.0).unwrap()[0];
         assert_eq!(at(4.08), Some(floor), "towards ({c}, {s})");
         assert_eq!(at(4.12), Some(wall), "towards ({c}, {s})");
     }
@@ -559,13 +574,13 @@ fn a_pick_beside_a_round_wall_is_decided_on_the_exact_wall() {
 #[test]
 fn hostile_face_picks_are_refused() {
     let body = pocketed();
-    let (_, order) = body.to_record().unwrap();
+    
     for reach in [-1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(faces_at(&body, &order, &[[20.0, 15.0, 4.0]], reach), Err(Error::Argument));
+        assert_eq!(faces_at(&body, &[[20.0, 15.0, 4.0]], reach).map_err(|e| e.kind), Err(RefusedKind::Argument));
     }
     for p in [[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0]] {
-        assert_eq!(faces_at(&body, &order, &[p], 1.0), Err(Error::Argument));
+        assert_eq!(faces_at(&body, &[p], 1.0).map_err(|e| e.kind), Err(RefusedKind::Argument));
     }
     let many = vec![[0.0; 3]; MAX_PICKS + 1];
-    assert_eq!(faces_at(&body, &order, &many, 1.0), Err(Error::Argument));
+    assert_eq!(faces_at(&body, &many, 1.0).map_err(|e| e.kind), Err(RefusedKind::Argument));
 }

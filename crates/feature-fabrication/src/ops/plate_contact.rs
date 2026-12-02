@@ -11,12 +11,12 @@ use solidcore::math::Vec2;
 use solidcore::prism::profile::{Loop2, Region2};
 pub use solidcore::{Point3, Vec3};
 
-use solidcore_ops::body::Body;
-use solidcore_ops::boolean::{BooleanOp, boolean, union_all};
-use solidcore_ops::contact::{copy_of, poisoned};
-use solidcore_ops::error::status;
-use solidcore_ops::session::{Answer, run, run_on};
-use solidcore_ops::{Error, Result};
+const OP: &str = "plate_contact";
+
+/// The router's error `e` as this module's.
+fn kernel(e: solidcraft_kernel::KernelError) -> Refused {
+    Refused::from_kernel(OP, e)
+}
 
 /// A pair's answer: the joint, or why there is none.
 pub type Pair = core::result::Result<PairJoint, PairSkip>;
@@ -29,16 +29,15 @@ pub type NearPair = core::result::Result<(Plane, PairJoint), PairSkip>;
 /// reads), its normal out of the material ([`Plane::spanned`]).
 ///
 /// # Errors
-/// [`solidcore_ops::Error::Refused`], in the kernel's words, for a non-finite origin or axes that are
+/// the `Refused` refusal, in the kernel's words, for a non-finite origin or axes that are
 /// parallel or not finite.
-pub fn face_plane(face: &solidcore_record::Plane) -> Result<Plane> {
-    use solidcore_convert::vec3;
-    Plane::spanned(vec3(face.origin), vec3(face.x), vec3(face.y)).map_err(status)
+pub fn face_plane(face: &cad_values::Plane) -> Result<Plane> {
+    Plane::spanned(face.origin, face.x, face.y)
 }
 
 /// The distinct planes of the planar faces `faces` ([`face_plane`]), in face order
 /// ([`pc::distinct_planes`]); a face [`face_plane`] refuses is skipped.
-pub fn distinct_face_planes(faces: impl IntoIterator<Item = solidcore_record::Plane>, tol: f64) -> Vec<Plane> {
+pub fn distinct_face_planes(faces: impl IntoIterator<Item = cad_values::Plane>, tol: f64) -> Vec<Plane> {
     pc::distinct_planes(faces.into_iter().filter_map(|f| face_plane(&f).ok()), tol)
 }
 
@@ -121,21 +120,6 @@ pub struct StretchPlan {
 /// The recipe's answer for a pair: the strip's run `d` in P's frame and its stretches, or why
 /// the pair has no joint.
 pub type TabSlotPlan = core::result::Result<(Vec2, Vec<StretchPlan>), PairSkip>;
-/// An answer of this crate's that carries no refusal, as ops' session reads it ([`Answer`] is
-/// ops' and the answers here are `Result`s and `Vec`s, which are not this crate's).
-struct Plain<T>(T);
-
-impl<T> Answer for Plain<T> {}
-
-/// [`run_on`] for an answer that carries no refusal.
-fn plain_on<T>(
-    call: &'static str,
-    inputs: &[(&'static str, &Body)],
-    f: impl FnOnce(&mut solidcore::kernel::Kernel) -> solidcore::Result<T>,
-) -> Result<T> {
-    run_on(call, inputs, |k| f(k).map(Plain)).map(|p| p.0)
-}
-
 /// What `Body` answers here (an extension trait: `Body` is not this crate's).
 pub trait PlateBody {
     /// This body as the tab plate T against `slot` (S) on `p`, a plane of one of S's outward
@@ -144,7 +128,7 @@ pub trait PlateBody {
     /// changes.
     ///
     /// # Errors
-    /// [`solidcore_ops::Error::Refused`], in the kernel's words, for a `tol` not positive and finite, a
+    /// the `Refused` refusal, in the kernel's words, for a `tol` not positive and finite, a
     /// bad plane, or a contact or overlap the kernel does not decide; those of the session.
     fn plate_pair(&self, slot: &Body, p: Plane, tol: f64) -> Result<Pair>;
 
@@ -165,15 +149,15 @@ pub trait PlateBody {
     /// are more than `tol` apart are `no_contact` before any plane is asked. Neither body changes.
     ///
     /// # Errors
-    /// Those of [`Body::plate_pair`]; [`solidcore_ops::Error::Argument`] for no planes.
-    fn plate_pair_near(&self, slot: &Body, planes: &[Plane], near: Option<Point3>, tol: f64) -> Result<NearPair>;
+    /// Those of [`Body::plate_pair`]; the `Argument` refusal for no planes.
+    fn plate_pair_near(&self, slot: &Body, planes: &[Plane], near: Option<Vec3>, tol: f64) -> Result<NearPair>;
 
     /// This body as the slot plate S: its face region in `p` ([`crate::plate_contact::slot_face`],
     /// in the `(u, w)` frame [`Body::plate_pair`] reads), what the slot checks of design 7.4
     /// test a slot outline against. Empty when the body has no face in `p`. It does not change.
     ///
     /// # Errors
-    /// [`solidcore_ops::Error::Refused`], in the kernel's words, for a `tol` not positive and finite or a
+    /// the `Refused` refusal, in the kernel's words, for a `tol` not positive and finite or a
     /// bad plane; those of the session.
     fn slot_face(&self, p: Plane, tol: f64) -> Result<Vec<Region2>>;
 
@@ -182,7 +166,7 @@ pub trait PlateBody {
     /// does not change.
     ///
     /// # Errors
-    /// [`solidcore_ops::Error::Refused`], in the kernel's words, for a `tol` not positive and finite or a
+    /// the `Refused` refusal, in the kernel's words, for a `tol` not positive and finite or a
     /// bad plane; those of the session.
     fn slot_thickness(&self, p: Plane, tol: f64) -> Result<Option<f64>>;
 
@@ -192,7 +176,7 @@ pub trait PlateBody {
     /// change.
     ///
     /// # Errors
-    /// [`solidcore_ops::Error::Refused`], in the kernel's words, for a `tol` not positive and finite, a
+    /// the `Refused` refusal, in the kernel's words, for a `tol` not positive and finite, a
     /// bad plane or loops the placement cannot decide; those of the session.
     fn slot_thickness_under(&self, p: Plane, outline: &Loop2, tol: f64) -> Result<FarSide>;
 
@@ -202,7 +186,7 @@ pub trait PlateBody {
     /// Neither body changes.
     ///
     /// # Errors
-    /// [`solidcore_ops::Error::Refused`], in the kernel's words, for a `tol` not positive and finite, a
+    /// the `Refused` refusal, in the kernel's words, for a `tol` not positive and finite, a
     /// bad plane, or an overlap the kernel does not decide; those of the session.
     fn strip(&self, slot: &Body, p: Plane, tol: f64) -> Result<Option<Region2>>;
 
@@ -249,99 +233,67 @@ pub trait PlateBody {
 
 impl PlateBody for Body {
     fn plate_pair(&self, slot: &Body, p: Plane, tol: f64) -> Result<Pair> {
-        poisoned(&[self, slot])?;
-        plain_on("plate_contact::pair", &[("t", self), ("s", slot)], |k| {
-            let t = copy_of(k, self)?;
-            let s = copy_of(k, slot)?;
-            pc::pair_at(k, &t, &s, p, tol)
-        })
+        pc::pair_at(self, slot, p, tol)
     }
 
     fn plate_pair_swapped(&self, slot: &Body, p: Plane, q: Plane, tol: f64) -> Result<Pair> {
-        poisoned(&[self, slot])?;
-        plain_on("plate_contact::pair_swapped", &[("t", self), ("s", slot)], |k| {
-            let t = copy_of(k, self)?;
-            let s = copy_of(k, slot)?;
-            let forward = pc::pair_at(k, &t, &s, p, tol)?;
-            pc::with_swap(|| Ok(forward), || pc::pair_at(k, &s, &t, q, tol))
-        })
+        let forward = pc::pair_at(self, slot, p, tol)?;
+        pc::with_swap(|| Ok(forward), || pc::pair_at(slot, self, q, tol))
     }
 
-    fn plate_pair_near(&self, slot: &Body, planes: &[Plane], near: Option<Point3>, tol: f64) -> Result<NearPair> {
-        poisoned(&[self, slot])?;
+    fn plate_pair_near(&self, slot: &Body, planes: &[Plane], near: Option<Vec3>, tol: f64) -> Result<NearPair> {
         if planes.is_empty() {
-            return Err(Error::Argument);
+            return Err(Refused::argument(OP));
         }
         if let Some(gap) = boxes_gap(self, slot, tol)? {
             // Quick reject (design v2 5.2, [m18]): exact boxes more than tol apart never meet on
             // any plane, and a far pair's distance need not be decided to say so.
-            let distance = self.boundary_distance(slot, tol).map_or(gap, |g| g.upper);
+            let distance = pc::plates_distance(self, slot).unwrap_or(gap);
             return Ok(Err(PairSkip::Contact(Contact::NoContact { distance })));
         }
-        plain_on("plate_contact::pair_near", &[("t", self), ("s", slot)], |k| {
-            let t = copy_of(k, self)?;
-            let s = copy_of(k, slot)?;
-            let mut joints = Vec::new();
-            let mut first = None;
-            for &p in planes {
-                match pc::pair_at(k, &t, &s, p, tol)? {
-                    Ok(j) => joints.push((p, j)),
-                    Err(why) => {
-                        first.get_or_insert(why);
-                    }
+        let mut joints = Vec::new();
+        let mut first = None;
+        for &p in planes {
+            match pc::pair_at(self, slot, p, tol)? {
+                Ok(j) => joints.push((p, j)),
+                Err(why) => {
+                    first.get_or_insert(why);
                 }
             }
-            match joints.as_slice() {
-                [] => Ok(Err(first.unwrap_or(PairSkip::SeveralContacts))),
-                [one] => Ok(Ok(*one)),
-                _ => {
-                    let Some(q) = near else {
-                        return Ok(Err(PairSkip::SeveralContacts));
-                    };
-                    let mut d = Vec::with_capacity(joints.len());
-                    for &(p, _) in &joints {
-                        d.push(pc::contact_distance(k, &t, &s, p, q, tol)?.unwrap_or(f64::INFINITY));
-                    }
-                    Ok(match pc::choose_contact(&d, tol) {
-                        Some(i) => joints.get(i).copied().ok_or(PairSkip::SeveralContacts),
-                        None => Err(PairSkip::SeveralContacts),
-                    })
+        }
+        match joints.as_slice() {
+            [] => Ok(Err(first.unwrap_or(PairSkip::SeveralContacts))),
+            [one] => Ok(Ok(*one)),
+            _ => {
+                let Some(q) = near else {
+                    return Ok(Err(PairSkip::SeveralContacts));
+                };
+                let mut d = Vec::with_capacity(joints.len());
+                for &(p, _) in &joints {
+                    d.push(pc::contact_distance(self, slot, p, q, tol)?.unwrap_or(f64::INFINITY));
                 }
+                Ok(match pc::choose_contact(&d, tol) {
+                    Some(i) => joints.get(i).copied().ok_or(PairSkip::SeveralContacts),
+                    None => Err(PairSkip::SeveralContacts),
+                })
             }
-        })
+        }
     }
 
     fn slot_face(&self, p: Plane, tol: f64) -> Result<Vec<Region2>> {
-        poisoned(&[self])?;
-        plain_on("plate_contact::slot_face", &[("s", self)], |k| {
-            let s = copy_of(k, self)?;
-            pc::slot_face(k, &s, p, tol)
-        })
+        pc::slot_face(self, p, tol)
     }
 
     fn slot_thickness(&self, p: Plane, tol: f64) -> Result<Option<f64>> {
-        poisoned(&[self])?;
-        plain_on("plate_contact::slot_thickness", &[("s", self)], |k| {
-            let s = copy_of(k, self)?;
-            pc::slot_thickness(k, &s, p, tol)
-        })
+        pc::slot_thickness(self, p, tol)
     }
 
     fn slot_thickness_under(&self, p: Plane, outline: &Loop2, tol: f64) -> Result<FarSide> {
-        poisoned(&[self])?;
-        plain_on("plate_contact::slot_thickness_under", &[("s", self)], |k| {
-            let s = copy_of(k, self)?;
-            pc::slot_thickness_under(k, &s, p, outline, tol)
-        })
+        pc::slot_thickness_under(self, p, outline, tol)
     }
 
     fn strip(&self, slot: &Body, p: Plane, tol: f64) -> Result<Option<Region2>> {
-        poisoned(&[self, slot])?;
-        plain_on("plate_contact::strip", &[("t", self), ("s", slot)], |k| {
-            let t = copy_of(k, self)?;
-            let s = copy_of(k, slot)?;
-            pc::strip(k, &t, &s, p, tol)
-        })
+        pc::strip(self, slot, p, tol)
     }
 
     fn tab_slot_plan(&self, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Result<TabSlotPlan> {
@@ -352,12 +304,12 @@ impl PlateBody for Body {
     }
 
     fn tab_slot_plan_for(&self, slot: &Body, p: Plane, joint: &PairJoint, spec: TabSlotSpec, tol: f64) -> Result<(Vec2, Vec<StretchPlan>)> {
-        let d = pc::strip_direction(p, joint.faces.a).map_err(status)?;
+        let d = pc::strip_direction(p, joint.faces.a)?;
         let Some(sigma) = self.strip(slot, p, tol)? else {
             return Ok((d, Vec::new()));
         };
-        let (band, defects) = pc::strip_defects(&sigma, d, tol).map_err(status)?;
-        let across = pc::strip_across(&sigma, d, tol).map_err(status)?;
+        let (band, defects) = pc::strip_defects(&sigma, d, tol)?;
+        let across = pc::strip_across(&sigma, d, tol)?;
         let face = slot.slot_face(p, tol)?;
         let t_s = slot.slot_thickness(p, tol)?;
         let level = level_of(joint.contact);
@@ -368,13 +320,13 @@ impl PlateBody for Body {
         }
         .map_err(status)?;
         let mut out = Vec::new();
-        for (index, stretch) in pc::stretches(band, &defects, tol).map_err(status)?.into_iter().enumerate() {
-            let starts = ts::place(stretch, spec.layout, spec.width, spec.end_distance, g_min).map_err(status)?;
+        for (index, stretch) in pc::stretches(band, &defects, tol)?.into_iter().enumerate() {
+            let starts = ts::place(stretch, spec.layout, spec.width, spec.end_distance, g_min)?;
             let tabs = match starts {
                 Err(skip) => Err(skip),
                 Ok(starts) => {
                     let sized = ts::vary(stretch, &starts, spec.width, spec.end_distance, g_min, stretch_seed(spec.seed, index), spec.width_jitter)
-                        .map_err(status)?;
+                        ?;
                     let mut tabs = Vec::with_capacity(sized.len());
                     // The lands beside each planned tab, for its root reliefs' check below.
                     let lands = ts::tab_lands(stretch, &sized).map_err(status)?;
@@ -530,47 +482,29 @@ const fn level_of(contact: Contact) -> f64 {
 /// by a slab ([`slot_prism`] of a square in `p`'s frame) that holds all of `t` behind `p`.
 ///
 /// # Errors
-/// Those of [`Body::bounds`], of the slab and of the boolean; [`solidcore_ops::Error::Empty`] when
+/// Those of [`bounds`], of the slab and of the boolean; the `Empty` refusal when
 /// nothing of `t` lies in front of `p`.
 #[allow(clippy::float_arithmetic, reason = "the slab's size: a bound on the body's reach from p's frame origin")]
 fn trim_to(t: &Body, p: Plane) -> Result<Body> {
-    let (lo, hi) = t.bounds()?;
+    let (lo, hi) = bounds(t)?;
     let reach = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs()));
     // Every point of t is within sqrt(3) * reach of the world origin, so within that plus
     // |offset| of p's frame origin: a half side and depth of 4 * (reach + |offset| + 1) hold it.
     let r = 4.0 * (reach + p.offset.abs() + 1.0);
-    let square = ts::slot_outline(-r, 2.0 * r, (-r, r), 0.0).map_err(status)?;
+    let square = ts::slot_outline(-r, 2.0 * r, (-r, r), 0.0)?;
     let slab = slot_prism(p, &square, 2.0 * r, 0.0)?;
-    boolean(t.copy()?, slab, BooleanOp::Subtract)?.ok_or(Error::Empty)
+    boolean(t, &slab, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))
 }
 
-/// Tab `k`'s prism ([`crate::plate_contact::tab_prism`]): `outline` (a [`TabPlan`]'s tab,
-/// in T's `(u, z)` frame on `p`, `u` along `d`) extruded across T from `faces.0` to `faces.1`.
-///
-/// # Errors
-/// [`solidcore_ops::Error::Refused`], in the kernel's words, for a bad plane, direction or faces; those of
-/// the session.
-pub fn tab_prism(p: Plane, d: Vec2, outline: &Region2, faces: (f64, f64)) -> Result<Body> {
-    run("plate_contact::tab_prism", |k| pc::tab_prism(k, p, d, outline, faces)).map(Body::new)
-}
-
-/// Slot `k`'s prism ([`crate::plate_contact::slot_prism`]): `outline` (a [`TabPlan`]'s
-/// slot, in `p`'s frame) extruded along `p`'s normal from `−t_s − over` to `over`.
-///
-/// # Errors
-/// [`solidcore_ops::Error::Refused`], in the kernel's words, for a bad plane, thickness or overshoot;
-/// those of the session.
-pub fn slot_prism(p: Plane, outline: &Region2, t_s: f64, over: f64) -> Result<Body> {
-    run("plate_contact::slot_prism", |k| pc::slot_prism(k, p, outline, t_s, over)).map(Body::new)
-}
+pub use crate::plate_contact::{slot_prism, tab_prism};
 
 /// `r` with every y turned (`y -> -y`), loops reversed to keep the outer counter-clockwise: a
 /// region in the frame of a plane read in the frame of the plane with the opposite normal
 /// (whose x is the same and whose y is turned).
 #[allow(clippy::float_arithmetic, reason = "a reflection: negation only, exact")]
 fn flip_y(r: &Region2) -> Region2 {
-    use solidcore::prism::profile::{Loop2, Seg2};
-    let pt = |q: solidcore::math::Point2| solidcore::math::Point2::new(q.x, -q.y);
+    use solidcraft_math::Seg2;
+    let pt = |q: Vec2| Vec2::new(q.x, -q.y);
     let flip = |l: &Loop2| {
         Loop2 {
             segs: l
@@ -627,16 +561,22 @@ impl JointSkip {
 /// compared in one frame; tab-plate cuts are not compared (a laser joint has none).
 ///
 /// # Errors
-/// [`solidcore_ops::Error::Argument`] for a plate index out of range; those of
+/// the `Argument` refusal for a plate index out of range; those of
 /// [`Body::tab_slot_plan`] and of the kernel's checks.
 pub fn tab_slot_joints(plates: &[Body], joints: &[(usize, usize, Plane)], spec: TabSlotSpec, tol: f64) -> Result<Vec<Option<JointSkip>>> {
     Ok(plan_joints(plates, joints, &vec![spec; joints.len()], tol)?.into_iter().map(|(skip, _)| skip).collect())
 }
 
-/// The gap between two bodies' exact boxes ([`Body::bounds`]) when it is more than `tol`
+/// The exact box of `b`: its least corner then its greatest.
+fn bounds(b: &Body) -> Result<([f64; 3], [f64; 3])> {
+    let bx = b.exact_bounds().map_err(kernel)?;
+    Ok((bx.min.into(), bx.max.into()))
+}
+
+/// The gap between two bodies' exact boxes ([`bounds`]) when it is more than `tol`
 /// ([`crate::plate_contact::boxes_gap`]), else `None`.
 fn boxes_gap(a: &Body, b: &Body, tol: f64) -> Result<Option<f64>> {
-    Ok(pc::boxes_gap(a.bounds()?, b.bounds()?, tol))
+    Ok(pc::boxes_gap(bounds(a)?, bounds(b)?, tol))
 }
 
 /// [`tab_slot_joints`] with each made joint's plan (empty for a skipped joint), joint `j` laid
@@ -648,7 +588,7 @@ fn plan_joints(
     tol: f64,
 ) -> Result<Vec<(Option<JointSkip>, Vec<StretchPlan>)>> {
     if specs.len() != joints.len() {
-        return Err(Error::Argument);
+        return Err(Refused::argument(OP));
     }
     // (joint, slot plate, P, slot outline) of every made joint's slots.
     let mut cuts: Vec<(usize, usize, Plane, Region2)> = Vec::new();
@@ -657,11 +597,11 @@ fn plan_joints(
     let mut out = Vec::with_capacity(joints.len());
     for (j, (&(t, s, p), &spec)) in joints.iter().zip(specs).enumerate() {
         let (Some(tab), Some(slot)) = (plates.get(t), plates.get(s)) else {
-            return Err(Error::Argument);
+            return Err(Refused::argument(OP));
         };
         if let Some(gap) = boxes_gap(tab, slot, tol)? {
             // Quick reject (design v2 5.2, [m18]): exact boxes more than tol apart.
-            let distance = tab.boundary_distance(slot, tol).map_or(gap, |g| g.upper);
+            let distance = pc::plates_distance(tab, slot).unwrap_or(gap);
             let skip = PairSkip::Contact(Contact::NoContact { distance });
             out.push((Some(JointSkip::Pair(skip)), Vec::new()));
             continue;
@@ -678,7 +618,7 @@ fn plan_joints(
         let mut other_direction = None;
         for (plate, dir) in [(s, p.normal), (t, m)] {
             if let Some(Some((had, by))) = dirs.get(plate)
-                && !matches!(pc::bearing(*had, dir).map_err(status)?, pc::Bearing::Same | pc::Bearing::Opposite)
+                && !matches!(pc::bearing(*had, dir)?, pc::Bearing::Same | pc::Bearing::Opposite)
             {
                 other_direction = Some(*by);
                 break;
@@ -702,14 +642,14 @@ fn plan_joints(
             let cut = if *q == p {
                 cut.clone()
             } else {
-                match pc::bearing(q.normal, p.normal).map_err(status)? {
+                match pc::bearing(q.normal, p.normal)? {
                     pc::Bearing::Same => cut.clone(),
                     pc::Bearing::Opposite => flip_y(cut),
                     _ => continue,
                 }
             };
             for o in &mine {
-                if ts::apart(&[cut.clone(), o.clone()], spec.min_land, tol).map_err(status)?.is_some() {
+                if ts::apart(&[cut.clone(), o.clone()], spec.min_land, tol)?.is_some() {
                     meets = Some(*other);
                     break 'earlier;
                 }
@@ -760,7 +700,7 @@ pub fn tab_slot_tool_faces(
 /// are decided on the tabs each joint will cut.
 ///
 /// # Errors
-/// [`solidcore_ops::Error::Argument`] when `specs` and `joints` differ in length; those of
+/// the `Argument` refusal when `specs` and `joints` differ in length; those of
 /// [`tab_slot_joints`].
 pub fn tab_slot_tool_faces_each(
     plates: &[Body],
@@ -834,8 +774,24 @@ pub fn check_tool_faces(per_plate: &[usize], max: usize, slow: usize) -> Option<
 mod tests {
     use super::*;
     use crate::tab_slot::{SlotSkip, check_slot, slot_outline};
-    use solidcore::Vec3;
-    use solidcore_ops::make_box;
+    use solidcraft_kernel::KernelError;
+
+    /// The box of side lengths `size` from `origin`.
+    fn make_box(origin: [f64; 3], size: [f64; 3]) -> std::result::Result<Body, KernelError> {
+        solidcraft_kernel::box_solid(Vec3::from(origin), Vec3::new(origin[0] + size[0], origin[1] + size[1], origin[2] + size[2]))
+    }
+
+    /// A body's volume and centroid.
+    #[derive(Debug)]
+    struct Mass {
+        volume: f64,
+        centroid: [f64; 3],
+    }
+
+    fn mass(b: &Body) -> Mass {
+        let m = solidcraft_kernel::measure_mass(b).unwrap();
+        Mass { volume: m.volume, centroid: m.centroid.into() }
+    }
 
     const TOL: f64 = 1.0e-3;
 
@@ -939,7 +895,7 @@ mod tests {
         // 10.2 x 6.2 through S with 0.5 past each face (z -0.5..6.5).
         let t = &tabs[0];
         let tab = tab_prism(p, d, t.tab.as_ref().expect("a tab"), t.faces).unwrap();
-        let m = tab.mass_properties(1e-9).unwrap();
+        let m = mass(&tab);
         assert!((m.volume - 420.0).abs() < 1e-6, "{m:?}");
         let cx = x(t.start) + 5.0 * d.x;
         let want = [cx, 33.0, 2.5];
@@ -947,7 +903,7 @@ mod tests {
             assert!((got - want).abs() < 1e-6, "{m:?} {want:?}");
         }
         let slot = slot_prism(p, &t.slot, 6.0, 0.5).unwrap();
-        let m = slot.mass_properties(1e-9).unwrap();
+        let m = mass(&slot);
         assert!((m.volume - 10.2 * 6.2 * 7.0).abs() < 1e-6, "{m:?}");
         let want = [cx, 33.0, 3.0];
         for (got, want) in m.centroid.iter().zip(want) {
@@ -998,7 +954,7 @@ mod tests {
         let (_, plan) = wall.tab_slot_plan(&s, p, spec, TOL).unwrap().unwrap();
         assert!(plan.iter().flat_map(|st| st.tabs.as_ref().unwrap()).all(|t| t.skip.is_none()));
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         let sum: f64 = a.iter().sum();
         assert!((v(&cut.tab_plate) - (43200.0 + sum * 6.0 * 7.0)).abs() < 1e-6);
         let slots: f64 = a.iter().map(|w| (w + 0.2) * 6.2 * 6.0).sum();
@@ -1062,7 +1018,7 @@ mod tests {
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let plain = wall.tab_slot_cut(&s, p, TabSlotSpec { tip_chamfer: 0.0, ..spec }, TOL).unwrap().expect("joint");
         let cham = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         assert!((v(&plain.tab_plate) - v(&cham.tab_plate) - 2.0 * 24.0).abs() < 1e-6);
         assert!((v(&plain.slot_plate) - v(&cham.slot_plate)).abs() < 1e-9);
         // Half the width (5) or more is refused.
@@ -1092,7 +1048,7 @@ mod tests {
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let want = 96000.0 - 2.0 * 10.2 * 6.2 * 6.0;
         assert!((v(&cut.slot_plate) - want).abs() < 1e-6, "{}", v(&cut.slot_plate));
@@ -1124,7 +1080,7 @@ mod tests {
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let want = 96000.0 - 2.0 * (10.0 + 2.0 * 0.1) * (6.0 + 2.0 * 0.4) * 6.0;
         assert!((v(&cut.slot_plate) - want).abs() < 1e-6, "{}", v(&cut.slot_plate));
@@ -1313,7 +1269,7 @@ mod tests {
             }
         }
         let cut = sunk.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
-        let v = cut.slot_plate.mass_properties(1e-9).unwrap().volume;
+        let v = mass(&cut.slot_plate).volume;
         assert!((v - (96000.0 - 2.0 * 10.2 * 6.2 * 6.0)).abs() < 1e-6, "{v}");
     }
 
@@ -1348,9 +1304,9 @@ mod tests {
         let (s, p) = bottom();
         let sunk = make_box([20.0, 30.0, 2.0], [120.0, 6.0, 64.0]).unwrap();
         let cut = sunk.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
-        let common = boolean(cut.tab_plate.copy().unwrap(), cut.slot_plate.copy().unwrap(), BooleanOp::Intersect).unwrap();
+        let common = boolean(&cut.tab_plate, &cut.slot_plate, BoolOp::Intersect).unwrap();
         let shared = common.map_or(0.0, |b| v(&b));
         assert!(shared.abs() < 1e-6, "{shared}");
         assert!((v(&sunk) - 120.0 * 6.0 * 64.0).abs() < 1e-6);
@@ -1407,7 +1363,7 @@ mod tests {
         let b = make_box([20.0, 60.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let first = a.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
         let second = b.tab_slot_cut(&first.slot_plate, p, spec2(), TOL).unwrap().expect("joint");
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         let slot = 10.2 * 6.2 * 6.0;
         assert!((v(&second.slot_plate) - (96000.0 - 4.0 * slot)).abs() < 1e-6);
         assert!((v(&first.tab_plate) - 44040.0).abs() < 1e-6);
@@ -1423,19 +1379,19 @@ mod tests {
     fn several_contacts_and_the_face_pick() {
         let (s, p) = bottom();
         let side = Plane { normal: Vec3::X, offset: 160.0 };
-        let t = union_all(vec![
+        let parts = [
             make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap(),
             make_box([140.0, 30.0, 26.0], [20.0, 6.0, 40.0]).unwrap(),
             make_box([160.0, 30.0, -20.0], [60.0, 6.0, 86.0]).unwrap(),
-        ])
-        .unwrap();
+        ];
+        let t = union_all(&parts.iter().collect::<Vec<_>>()).unwrap();
         let planes = [p, side];
         assert_eq!(t.plate_pair_near(&s, &planes, None, TOL).unwrap(), Err(PairSkip::SeveralContacts));
-        let pick = |q: [f64; 3]| t.plate_pair_near(&s, &planes, Some(Point3::new(q[0], q[1], q[2])), TOL).unwrap();
+        let pick = |q: [f64; 3]| t.plate_pair_near(&s, &planes, Some(Vec3::new(q[0], q[1], q[2])), TOL).unwrap();
         assert_eq!(pick([80.0, 33.0, 6.0]).unwrap().0, p);
         assert_eq!(pick([160.0, 33.0, 3.0]).unwrap().0, side);
         assert_eq!(pick([150.0, 33.0, 6.0]), Err(PairSkip::SeveralContacts));
-        assert_eq!(t.plate_pair_near(&s, &[], None, TOL), Err(Error::Argument));
+        assert_eq!(t.plate_pair_near(&s, &[], None, TOL), Err(Refused::argument(OP)));
     }
 
     /// 16.2 two joints on one S meeting (design 5.7 `meets_other_joint`): walls apart (y 30..36
@@ -1455,7 +1411,7 @@ mod tests {
         assert_eq!(run(&[(1, 0, p), (3, 0, p), (2, 0, p)]), vec![None, Some(JointSkip::MeetsOtherJoint(0)), None]);
         assert_eq!(run(&[(3, 0, p), (1, 0, p)]), vec![None, Some(JointSkip::MeetsOtherJoint(0))]);
         assert!(matches!(run(&[(4, 0, p)]).as_slice(), [Some(JointSkip::Pair(PairSkip::Contact(Contact::NoContact { .. })))]));
-        assert_eq!(tab_slot_joints(&plates, &[(9, 0, p)], spec2(), TOL), Err(Error::Argument));
+        assert_eq!(tab_slot_joints(&plates, &[(9, 0, p)], spec2(), TOL), Err(Refused::argument(OP)));
     }
 
     /// 16.2 another direction (design 5.7 `other_direction`): Bottom takes the wall's joint along
@@ -1572,7 +1528,7 @@ mod tests {
         let (skips, faces) = tab_slot_tool_faces(&plates, &[(1, 0, p), (3, 0, p)], spec2(), TOL).unwrap();
         assert_eq!(skips, vec![None, Some(JointSkip::MeetsOtherJoint(0))]);
         assert_eq!(faces, vec![12, 12, 0, 0]);
-        assert_eq!(tab_slot_tool_faces(&plates, &[(9, 0, p)], spec2(), TOL), Err(Error::Argument));
+        assert_eq!(tab_slot_tool_faces(&plates, &[(9, 0, p)], spec2(), TOL), Err(Refused::argument(OP)));
         assert_eq!(check_tool_faces(&[24, 12, 12], 2_000, 800), None);
         assert_eq!(check_tool_faces(&[], MAX_TOOL_FACES, SLOW_TOOL_FACES), None);
         assert_eq!(check_tool_faces(&[800, 2_000], 2_000, 800).map(|c| c.reason_id()), Some("slow"));
@@ -1589,14 +1545,17 @@ mod tests {
     /// under the first slot: that tab is `uneven_far_side` and only the other is made.
     #[test]
     fn each_tab_reads_the_slot_thickness_under_it() {
+        // Drawn in (z, x) and extruded along +y over [0, 100]: 12 thick under x < `x`, 6 beyond.
         let stepped = |x: f64| {
-            let whole = make_box([0.0, 0.0, 0.0], [160.0, 100.0, 12.0]).unwrap();
-            let step = make_box([x, 0.0, 0.0], [160.0 - x, 100.0, 6.0]).unwrap();
-            boolean(whole, step, BooleanOp::Subtract).unwrap().unwrap()
+            let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, x), Vec2::new(0.0, x)];
+            let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| solidcraft_math::Seg2::Line { a: *a, b: *b }).collect() };
+            let region = Region2 { outer, holes: Vec::new() };
+            let side = cad_values::Plane { origin: Vec3::ZERO, x: Vec3::Z, y: Vec3::X };
+            solidcraft_kernel::extrude(&side, &[region], 0.0, 100.0).unwrap().remove(0)
         };
         let p = Plane { normal: Vec3::Z, offset: 12.0 };
         let wall = make_box([20.0, 30.0, 12.0], [120.0, 6.0, 60.0]).unwrap();
-        let v = |b: &Body| b.mass_properties(1e-9).unwrap().volume;
+        let v = |b: &Body| mass(&b).volume;
         let s = stepped(80.0);
         let cut = wall.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
         let tabs: Vec<_> = cut.plan.iter().filter_map(|st| st.tabs.as_ref().ok()).flatten().collect();

@@ -14,42 +14,22 @@
 //! client could use (docs/layers.md §1). No recursion. Inputs are hostile: a count of teeth no
 //! outline has, a curve that is not a spline, numbers that are not finite give a refusal or a
 //! plain answer, never a panic.
-
-use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
-use crate::outline::{Piece, Point, Role};
+use crate::outline::{Piece, Point};
 use crate::seat::normal;
 use crate::{MAX_LENGTH, MAX_TEETH, fit};
-use solidcore::error::teeth::{PlanRefusal, ProfileWhy, TeethFailure, Why};
-use solidcore::eval::Frame;
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{MAX_BEZIER_CTRL, Seg2};
-use solidcore::{SolidError, Vec3};
+use crate::teeth_error::{PlanRefusal, ProfileWhy, TeethFailure, Why};
+use crate::Refused;
+pub use crate::shaft_spline_data::{ChamferRefusal, ChamferSection, CutterSection, EndChamfer, LoopPiece, OutlineLoop, SpaceRegion};
+use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2};
+use solidcraft_math::prelude::*;
 
 /// The widest tooth space (radians, 170 degrees) one cutter's section reaches round: the
 /// section's walls stand on the space's two corners along its middle line, which a space near
 /// half a turn wide has no room for. A wider space has no cutter's section; it ends square
 /// ([`space_region`]).
 pub const MOST_SPACE: f64 = 170.0 * PI / 180.0;
-
-/// A piece of an outline as it lies in the whole loop.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LoopPiece {
-    /// An arc about the axis on the outline's largest circle.
-    pub top: bool,
-    /// What the piece is.
-    pub role: Role,
-    /// The angle of its middle where it is a top; else 0, turned with its tooth.
-    pub middle: f64,
-    /// The angle of its start, where its first segment is a free-form curve that starts on the
-    /// largest circle.
-    pub corner: Option<f64>,
-    /// The first of the loop's segments that are its.
-    pub first: usize,
-    /// How many of the loop's segments are its.
-    pub segs: usize,
-}
 
 /// The number of the tooth whose top is nearest the angle `at` (radians), for a caller that
 /// numbers a loop's pieces by their teeth ([`LoopPiece::middle`], [`LoopPiece::corner`]):
@@ -70,95 +50,6 @@ pub fn tooth_at(teeth: u32, zero: f64, at: f64) -> u32 {
     } else {
         0
     }
-}
-
-/// A whole outline as one closed loop of profile segments.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutlineLoop {
-    /// The segments, counter-clockwise.
-    pub segs: Vec<Seg2>,
-    /// Where two segments of one curve meet.
-    pub joints: Vec<Vec2>,
-    /// The pieces of the outline, in the loop's order.
-    pub pieces: Vec<LoopPiece>,
-}
-
-/// The section a cutter takes out of one tooth space where it leaves the shaft.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CutterSection {
-    /// The floor's spans in the floor's order, then three lines: the wall above the tooth before
-    /// the space, the top, the wall above the tooth after it.
-    pub segs: Vec<Seg2>,
-    /// How many of `segs` each piece of the space's floor became, in the floor's order (0 for a
-    /// piece too short to draw).
-    pub spans: Vec<usize>,
-    /// The angle of the space's middle line.
-    pub middle: f64,
-    /// The corner of the tooth before the space, as it lies with the middle line on angle 0.
-    pub from: [f64; 2],
-    /// The corner of the tooth after the space, as it lies with the middle line on angle 0.
-    pub to: [f64; 2],
-    /// Where two spans of one curve meet.
-    pub joints: Vec<Vec2>,
-    /// A point of the cutter's axis in the section's plane.
-    pub axis_at: Vec2,
-    /// The direction of the cutter's axis in the section's plane.
-    pub axis_dir: Vec2,
-}
-
-/// The whole cross-section of one tooth space out to a circle about the axis, counter-clockwise.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpaceRegion {
-    /// The floor's spans in the floor's order, then three: the line out from the corner of the
-    /// tooth before the space, the arc of the circle, the line in to the corner of the tooth
-    /// after it.
-    pub segs: Vec<Seg2>,
-    /// How many of `segs` each piece of the space's floor became, in the floor's order (0 for a
-    /// piece too short to draw).
-    pub spans: Vec<usize>,
-    /// Where two spans of one curve meet.
-    pub joints: Vec<Vec2>,
-}
-
-/// A chamfer at an end of a round face: the corner it takes off lies at `radius`, `past` beyond
-/// the face's own end (the body's own end, where that lies further out).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct EndChamfer {
-    /// The radius of the round face: the tops of a shaft's teeth, of a hub's.
-    pub radius: f64,
-    /// How far the chamfer runs across the end.
-    pub radial: f64,
-    /// How far the chamfer runs along the face.
-    pub axial: f64,
-    /// How far past the face's end the body's own end lies.
-    pub past: f64,
-    /// At a step, where the body runs on past the end: the tool stops at the end, and at this
-    /// radius (a shaft's neck) where the chamfer would run deeper than the step.
-    pub flush: Option<f64>,
-}
-
-/// The section of a chamfer's tool in a plane through the axis, counter-clockwise, and which of
-/// its sides is the slope.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ChamferSection {
-    /// The corners of the section.
-    pub points: Vec<Vec2>,
-    /// The side from `points[slope]` to the next corner is the slope.
-    pub slope: usize,
-}
-
-/// Why a chamfer at the end of a round face has no tool's section.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChamferRefusal {
-    /// A number of the chamfer, or the margin, is not finite.
-    NotFinite,
-    /// The chamfer runs no distance across the end or along the face, or the face has no radius.
-    NoSize,
-    /// At a step, the body past the end stands as high as the face (a shaft's neck at or above
-    /// its radius, a bore's at or inside it): there is no corner to take off.
-    NoCorner,
-    /// The section would reach the axis or past it: the chamfer runs too far across the end.
-    ReachesAxis,
 }
 
 /// A refusal of a profile, in the planner's words.
@@ -198,7 +89,7 @@ fn bezier_seg(points: &[Point]) -> Result<Seg2, TeethFailure> {
 fn piece_segs(piece: &Piece, tolerance: f64, out: &mut Vec<Seg2>, joints: &mut Vec<Point>) -> Result<(), TeethFailure> {
     match piece {
         Piece::Line { from, to, .. } => {
-            if det::hypot(from[0] - to[0], from[1] - to[1]) > 1e-12 * (1.0 + from[0].abs() + from[1].abs()) {
+            if (from[0] - to[0]).hypot(from[1] - to[1]) > 1e-12 * (1.0 + from[0].abs() + from[1].abs()) {
                 out.push(Seg2::Line { a: v2(*from), b: v2(*to) });
             }
         }
@@ -233,7 +124,7 @@ fn turned_seg(seg: &Seg2, s: f64, c: f64) -> Seg2 {
     let t = |p: Vec2| Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c);
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: t(a), b: t(b) },
-        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: t(center), radius, start: start + det::atan2(s, c), sweep },
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: t(center), radius, start: start + s.atan2(c), sweep },
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: t(p0), p1: t(p1), p2: t(p2), p3: t(p3) },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: t(a), apex: t(apex), b: t(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(t) },
@@ -259,8 +150,8 @@ fn seg_start(s: &Seg2) -> Option<Vec2> {
 /// Refused: a count of teeth no outline has (none, or more than [`MAX_TEETH`]), a curve held
 /// only as points, a spline that is not a B-spline, and a tolerance its Bezier pieces cannot be
 /// brought within.
-pub fn outline_loop(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f64, tolerance: f64) -> solidcore::Result<OutlineLoop> {
-    outline_loop_typed(teeth, pitch, tooth, top, turn, tolerance).map_err(|e| SolidError::teeth("teeth::section::outline_loop", e))
+pub fn outline_loop(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f64, tolerance: f64) -> crate::Result<OutlineLoop> {
+    outline_loop_typed(teeth, pitch, tooth, top, turn, tolerance).map_err(|e| Refused::teeth("teeth::section::outline_loop", e))
 }
 
 /// [`outline_loop`] with its failure as a [`TeethFailure`].
@@ -277,7 +168,7 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
         let first = template.len();
         let arc_on_top = match piece {
             Piece::Arc { centre, radius, start, sweep, .. }
-                if det::hypot(centre[0], centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && sweep.abs() > 1e-12 =>
+                if centre[0].hypot(centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && sweep.abs() > 1e-12 =>
             {
                 Some((*start, *sweep))
             }
@@ -288,8 +179,8 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
         let corner = template
             .get(first)
             .and_then(seg_start)
-            .filter(|p| (det::hypot(p.x, p.y) - top).abs() <= 1e-6 * (1.0 + top))
-            .map(|p| det::atan2(p.y, p.x));
+            .filter(|p| (p.x.hypot(p.y) - top).abs() <= 1e-6 * (1.0 + top))
+            .map(|p| p.y.atan2(p.x));
         one.push(LoopPiece {
             top: arc_on_top.is_some(),
             role: piece.role(),
@@ -304,7 +195,7 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
     let mut joints = Vec::new();
     for k in 0..teeth {
         let by = turn + pitch * f64::from(k);
-        let (s, c) = det::sin_cos(by);
+        let (s, c) = by.sin_cos();
         let start = segs.len();
         segs.extend(template.iter().map(|g| turned_seg(g, s, c)));
         pieces.extend(one.iter().map(|p| LoopPiece {
@@ -345,8 +236,8 @@ fn floor_segs(floor: &[Piece], tolerance: f64) -> Result<Floor, TeethFailure> {
 /// corner `after`, counter-clockwise (0 up to a full turn). Refused: corners whose angles are not
 /// numbers, and a space of no width.
 fn space_width(after: Point, before: Point) -> Result<(f64, f64), TeethFailure> {
-    let from = det::atan2(before[1], before[0]);
-    let wide = (det::atan2(after[1], after[0]) - from).rem_euclid(TAU);
+    let from = before[1].atan2(before[0]);
+    let wide = (after[1].atan2(after[0]) - from).rem_euclid(TAU);
     if !(from.is_finite() && wide.is_finite()) {
         return Err(TeethFailure::Invalid(Why::OutlineNotFinite));
     }
@@ -380,9 +271,9 @@ pub fn cutter_section(
     cutter_radius: f64,
     out_to: f64,
     tolerance: f64,
-) -> solidcore::Result<Option<CutterSection>> {
+) -> crate::Result<Option<CutterSection>> {
     cutter_section_typed(floor, after, before, root, cutter_radius, out_to, tolerance)
-        .map_err(|e| SolidError::teeth("teeth::section::cutter_section", e))
+        .map_err(|e| Refused::teeth("teeth::section::cutter_section", e))
 }
 
 /// [`cutter_section`] with its failure as a [`TeethFailure`].
@@ -400,7 +291,7 @@ fn cutter_section_typed(
         return Ok(None);
     }
     let middle = from + 0.5 * wide;
-    let (s, c) = det::sin_cos(middle);
+    let (s, c) = middle.sin_cos();
     let (mut segs, spans, joints) = floor_segs(floor, tolerance)?;
     // Up from a corner along the middle line to `out_to` from the axis.
     let up = |p: Point| {
@@ -436,8 +327,8 @@ fn cutter_section_typed(
 /// Refused: corners whose angles are not numbers, a space of no width, a circle that does not lie
 /// outside both corners (or is larger than the largest length taken), and a floor that cannot be
 /// made into a profile.
-pub fn space_region(floor: &[Piece], after: Point, before: Point, out_to: f64, tolerance: f64) -> solidcore::Result<SpaceRegion> {
-    space_region_typed(floor, after, before, out_to, tolerance).map_err(|e| SolidError::teeth("teeth::section::space_region", e))
+pub fn space_region(floor: &[Piece], after: Point, before: Point, out_to: f64, tolerance: f64) -> crate::Result<SpaceRegion> {
+    space_region_typed(floor, after, before, out_to, tolerance).map_err(|e| Refused::teeth("teeth::section::space_region", e))
 }
 
 /// [`space_region`] with its failure as a [`TeethFailure`].
@@ -449,8 +340,8 @@ fn space_region_typed(floor: &[Piece], after: Point, before: Point, out_to: f64,
     }
     let (mut segs, spans, joints) = floor_segs(floor, tolerance)?;
     // The circle's points straight out from each corner: the arc starts and ends there.
-    let (s0, c0) = det::sin_cos(from);
-    let (s1, c1) = det::sin_cos(from + wide);
+    let (s0, c0) = from.sin_cos();
+    let (s1, c1) = (from + wide).sin_cos();
     let (out_before, out_after) = (Vec2::new(out_to * c0, out_to * s0), Vec2::new(out_to * c1, out_to * s1));
     segs.push(Seg2::Line { a: v2(before), b: out_before });
     segs.push(Seg2::Arc { center: Vec2::ZERO, radius: out_to, start: from, sweep: wide });
@@ -514,8 +405,7 @@ pub fn chamfer_section(c: &EndChamfer, margin: f64, outside: bool) -> Result<Cha
 /// square to the axis at the face's end), x across the shaft at the angle `seam` from the plane's
 /// x towards its y, y along the axis into the face (the plane's normal times `inward`).
 #[must_use]
-pub fn chamfer_plane(plane: &Frame, inward: f64, seam: f64) -> Frame {
-    let (s, c) = det::sin_cos(seam);
-    let (x, y) = (Vec3::from_array(plane.x_axis), Vec3::from_array(plane.y_axis));
-    Frame { origin: plane.origin, x_axis: (x * c + y * s).to_array(), y_axis: (normal(plane) * inward).to_array() }
+pub fn chamfer_plane(plane: &Plane, inward: f64, seam: f64) -> Plane {
+    let (s, c) = seam.sin_cos();
+    Plane { origin: plane.origin, x: plane.x * c + plane.y * s, y: normal(plane) * inward }
 }

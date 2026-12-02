@@ -5,18 +5,12 @@
 use crate as k;
 use crate::master_spline::Span;
 use crate::outline::SpaceSection as KernelSection;
-use crate::seat as kseat;
-use crate::section as ksection;
 use crate::shaft_spline as ks;
-use solidcore::SolidError;
-use solidcore::error::teeth as kt;
+use crate::Refused;
+use crate::teeth_error as kt;
 use crate::shaft_spline_data::{
-    AxisGap, ChamferRefusal, ChamferSection, ChamferSize, ChordGap, CutterSection, EndChamfer, LoopPiece, MasterArc, MasterPlaced, OutlineLoop,
-    OutlinePiece, PlanRefusal, ProfileWhy, RequiredUnit, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection, SpacedTooth, SplineCorner,
-    SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan, SplineQuantity, SplineRefusal, ToothOutline, ToothRole, ToothWhy,
+    ChamferSize, MasterArc, MasterPlaced, PlanRefusal, ProfileWhy, RequiredUnit, SpaceSection, SpacedTooth, SplineCorner, SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan, SplineQuantity, SplineRefusal, ToothOutline, ToothWhy,
 };
-
-use solidcore_convert::{record_plane, record_seg2, record_vec2, record_vec3, vec3};
 
 /// A record kind of teeth as the kernel's.
 #[must_use]
@@ -128,11 +122,10 @@ pub fn record_made(m: &ks::SplineMade) -> SplineMade {
     }
 }
 
-/// A refusal of the kernel's tooth functions as the record's: the tooth failure as data, or for
-/// another error of the kernel's, the routine that refused.
+/// A refusal of a tooth function as the record's: the tooth failure as data.
 #[must_use]
-pub fn record_refusal(e: &SolidError) -> SplineRefusal {
-    e.teeth_failure().map_or_else(|| SplineRefusal::Kernel { operation: e.operation().to_string() }, record_failure)
+pub fn record_refusal(e: &Refused) -> SplineRefusal {
+    record_failure(&e.failure)
 }
 
 /// A kernel tooth failure as the record's.
@@ -321,64 +314,6 @@ pub fn record_why(w: kt::Why) -> ToothWhy {
     }
 }
 
-/// A record role of an outline's piece as the kernel's.
-#[must_use]
-pub fn role(r: ToothRole) -> k::Role {
-    match r {
-        ToothRole::Flank => k::Role::Flank,
-        ToothRole::Fillet => k::Role::Fillet,
-        ToothRole::Tip => k::Role::Tip,
-        ToothRole::Root => k::Role::Root,
-    }
-}
-
-/// A kernel role of an outline's piece as the record's.
-#[must_use]
-pub fn record_role(r: k::Role) -> ToothRole {
-    match r {
-        k::Role::Flank => ToothRole::Flank,
-        k::Role::Fillet => ToothRole::Fillet,
-        k::Role::Tip => ToothRole::Tip,
-        k::Role::Root => ToothRole::Root,
-    }
-}
-
-/// A record piece of an outline as the kernel's.
-#[must_use]
-pub fn piece(p: &OutlinePiece) -> k::Piece {
-    match p {
-        OutlinePiece::Arc { centre, radius, start, sweep, role: r } => {
-            k::Piece::Arc { centre: *centre, radius: *radius, start: *start, sweep: *sweep, role: role(*r) }
-        }
-        OutlinePiece::Line { from, to, role: r } => k::Piece::Line { from: *from, to: *to, role: role(*r) },
-        OutlinePiece::Curve { points, role: r } => k::Piece::Curve { points: points.clone(), role: role(*r) },
-        OutlinePiece::Spline { degree, knots, control, role: r } => {
-            k::Piece::Spline { degree: *degree, knots: knots.clone(), control: control.clone(), role: role(*r) }
-        }
-    }
-}
-
-/// A kernel piece of an outline as the record's.
-#[must_use]
-pub fn record_piece(p: &k::Piece) -> OutlinePiece {
-    match p {
-        k::Piece::Arc { centre, radius, start, sweep, role } => {
-            OutlinePiece::Arc { centre: *centre, radius: *radius, start: *start, sweep: *sweep, role: record_role(*role) }
-        }
-        k::Piece::Line { from, to, role } => OutlinePiece::Line { from: *from, to: *to, role: record_role(*role) },
-        k::Piece::Curve { points, role } => OutlinePiece::Curve { points: points.clone(), role: record_role(*role) },
-        k::Piece::Spline { degree, knots, control, role } => {
-            OutlinePiece::Spline { degree: *degree, knots: knots.clone(), control: control.clone(), role: record_role(*role) }
-        }
-    }
-}
-
-/// The record's pieces of one tooth as the kernel's.
-#[must_use]
-pub fn tooth(pieces: &[OutlinePiece]) -> Vec<k::Piece> {
-    pieces.iter().map(piece).collect()
-}
-
 /// A kernel outline as the record's.
 #[must_use]
 pub fn record_outline(o: &k::Outline) -> ToothOutline {
@@ -386,7 +321,7 @@ pub fn record_outline(o: &k::Outline) -> ToothOutline {
     ToothOutline {
         teeth: o.teeth(),
         pitch_angle: o.pitch_angle(),
-        tooth: o.tooth().iter().map(record_piece).collect(),
+        tooth: o.tooth().to_vec(),
         tolerance: o.tolerance(),
         least_radius,
         most_radius,
@@ -437,107 +372,9 @@ pub fn record_chamfer_size(c: &ks::ChamferSize) -> ChamferSize {
     ChamferSize { axial: c.axial, radial: c.radial }
 }
 
-/// A record round face as the kernel's.
-#[must_use]
-pub fn round_face(f: &RoundFace) -> kseat::RoundFace {
-    kseat::RoundFace { axis_point: vec3(f.axis_point), axis: vec3(f.axis), radius: f.radius, start: f.start, end: f.end }
-}
-
-/// A kernel seat as the record's.
-#[must_use]
-pub fn record_seat_frame(s: &kseat::SeatFrame) -> SeatFrame {
-    SeatFrame { plane: record_plane(&s.plane), inward: s.inward, room: s.room, at: record_vec3(s.at) }
-}
-
-/// A kernel refusal of a seat as the record's.
-#[must_use]
-pub fn record_seat_refusal(r: kseat::SeatRefusal) -> SeatRefusal {
-    match r {
-        kseat::SeatRefusal::NoDirection => SeatRefusal::NoDirection,
-        kseat::SeatRefusal::NoPlane => SeatRefusal::NoPlane,
-        kseat::SeatRefusal::NoSize => SeatRefusal::NoSize,
-    }
-}
-
-/// A kernel axis gap as the record's.
-#[must_use]
-pub fn record_axis_gap(g: kseat::AxisGap) -> AxisGap {
-    AxisGap { lean: g.lean, off: g.off }
-}
-
-/// A kernel chord gap as the record's.
-#[must_use]
-pub fn record_chord_gap(g: kseat::ChordGap) -> ChordGap {
-    ChordGap { length: g.length, lean: g.lean }
-}
-
-/// A kernel piece of a whole outline's loop as the record's.
-#[must_use]
-pub fn record_loop_piece(p: &ksection::LoopPiece) -> LoopPiece {
-    LoopPiece { top: p.top, role: record_role(p.role), middle: p.middle, corner: p.corner, first: p.first, segs: p.segs }
-}
-
-/// A kernel outline's loop as the record's.
-#[must_use]
-pub fn record_outline_loop(l: &ksection::OutlineLoop) -> OutlineLoop {
-    OutlineLoop {
-        segs: l.segs.iter().map(record_seg2).collect(),
-        joints: l.joints.iter().copied().map(record_vec2).collect(),
-        pieces: l.pieces.iter().map(record_loop_piece).collect(),
-    }
-}
-
-/// A kernel cutter's section as the record's.
-#[must_use]
-pub fn record_cutter_section(s: &ksection::CutterSection) -> CutterSection {
-    CutterSection {
-        segs: s.segs.iter().map(record_seg2).collect(),
-        spans: s.spans.clone(),
-        middle: s.middle,
-        from: s.from,
-        to: s.to,
-        joints: s.joints.iter().copied().map(record_vec2).collect(),
-        axis_at: record_vec2(s.axis_at),
-        axis_dir: record_vec2(s.axis_dir),
-    }
-}
-
-/// A record chamfer at the end of a round face as the kernel's.
-#[must_use]
-pub fn end_chamfer(c: &EndChamfer) -> ksection::EndChamfer {
-    ksection::EndChamfer { radius: c.radius, radial: c.radial, axial: c.axial, past: c.past, flush: c.flush }
-}
-
-/// A kernel chamfer's section as the record's.
-#[must_use]
-pub fn record_chamfer_section(s: &ksection::ChamferSection) -> ChamferSection {
-    ChamferSection { points: s.points.iter().copied().map(record_vec2).collect(), slope: s.slope }
-}
-
-/// A kernel refusal of a chamfer's section as the record's.
-#[must_use]
-pub fn record_chamfer_refusal(r: ksection::ChamferRefusal) -> ChamferRefusal {
-    match r {
-        ksection::ChamferRefusal::NotFinite => ChamferRefusal::NotFinite,
-        ksection::ChamferRefusal::NoSize => ChamferRefusal::NoSize,
-        ksection::ChamferRefusal::NoCorner => ChamferRefusal::NoCorner,
-        ksection::ChamferRefusal::ReachesAxis => ChamferRefusal::ReachesAxis,
-    }
-}
-
-/// A kernel cross-section of a tooth space as the record's.
-#[must_use]
-pub fn record_space_region(r: &ksection::SpaceRegion) -> SpaceRegion {
-    SpaceRegion {
-        segs: r.segs.iter().map(record_seg2).collect(),
-        spans: r.spans.clone(),
-        joints: r.joints.iter().copied().map(record_vec2).collect(),
-    }
-}
-
 /// A kernel section of a tooth space as the record's, with the tolerance of the outline it was
 /// made from (`tolerance`), which its floor's splines are held to.
 #[must_use]
 pub fn record_section(s: &KernelSection, tolerance: f64) -> SpaceSection {
-    SpaceSection { floor: s.floor.iter().map(record_piece).collect(), start: s.corners.0, end: s.corners.1, apart: s.apart, tolerance }
+    SpaceSection { floor: s.floor.clone(), start: s.corners.0, end: s.corners.1, apart: s.apart, tolerance }
 }

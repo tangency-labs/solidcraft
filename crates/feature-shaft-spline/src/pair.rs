@@ -10,8 +10,8 @@ use std::f64::consts::TAU;
 use crate::mesh::{Body, Gap, Material, gap_typed, looked_from};
 use crate::outline::{Outline, Point};
 use crate::{MAX_LENGTH, in_range};
-use solidcore::SolidError;
-use solidcore::error::teeth::{TeethFailure, Why};
+use crate::Refused;
+use crate::teeth_error::{TeethFailure, Why};
 
 /// One part of a pair.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,8 +87,8 @@ impl Pair {
     }
 
     /// The two parts as bodies about their own axes, not yet placed.
-    pub fn bodies(&self) -> solidcore::Result<(Body, Body)> {
-        self.bodies_typed().map_err(|e| SolidError::teeth("teeth::pair::Pair::bodies", e))
+    pub fn bodies(&self) -> crate::Result<(Body, Body)> {
+        self.bodies_typed().map_err(|e| Refused::teeth("teeth::pair::Pair::bodies", e))
     }
 
     /// [`Self::bodies`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -98,8 +98,8 @@ impl Pair {
 
     /// The smallest gap between the two parts when the first is turned by `turn`, looking no
     /// farther than `reach`.
-    pub fn gap_at(&self, turn: f64, reach: f64) -> solidcore::Result<Option<Gap>> {
-        self.gap_at_typed(turn, reach).map_err(|e| SolidError::teeth("teeth::pair::Pair::gap_at", e))
+    pub fn gap_at(&self, turn: f64, reach: f64) -> crate::Result<Option<Gap>> {
+        self.gap_at_typed(turn, reach).map_err(|e| Refused::teeth("teeth::pair::Pair::gap_at", e))
     }
 
     /// [`Self::gap_at`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -125,8 +125,8 @@ impl Pair {
     ///
     /// Refused before the first step when the steps times the points each measurement looks from
     /// would be more than [`MOST_TURNING_WORK`].
-    pub fn through(&self, from: f64, to: f64, steps: u32, reach: f64) -> solidcore::Result<Gaps> {
-        self.through_typed(from, to, steps, reach).map_err(|e| SolidError::teeth("teeth::pair::Pair::through", e))
+    pub fn through(&self, from: f64, to: f64, steps: u32, reach: f64) -> crate::Result<Gaps> {
+        self.through_typed(from, to, steps, reach).map_err(|e| Refused::teeth("teeth::pair::Pair::through", e))
     }
 
     /// [`Self::through`] with its failure as a [`TeethFailure`], for the tooth module's own
@@ -160,8 +160,8 @@ impl Pair {
     }
 
     /// The gaps through one cycle of the pair, in `steps` equal steps.
-    pub fn through_a_cycle(&self, steps: u32, reach: f64) -> solidcore::Result<Gaps> {
-        self.through_a_cycle_typed(steps, reach).map_err(|e| SolidError::teeth("teeth::pair::Pair::through_a_cycle", e))
+    pub fn through_a_cycle(&self, steps: u32, reach: f64) -> crate::Result<Gaps> {
+        self.through_a_cycle_typed(steps, reach).map_err(|e| Refused::teeth("teeth::pair::Pair::through_a_cycle", e))
     }
 
     /// [`Self::through_a_cycle`] with its failure as a [`TeethFailure`], for the tooth module's own

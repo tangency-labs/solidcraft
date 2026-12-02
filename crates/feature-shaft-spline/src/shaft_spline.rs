@@ -4,9 +4,9 @@
 //! command or a cut.
 //!
 //! [`plan`] takes [`SplineNumbers`] (lengths in millimetres, angles in degrees) and gives a
-//! [`SplinePlan`], or refuses with a [`solidcore::error::teeth::PlanRefusal`] (a
-//! [`solidcore::SolidError`] whose `teeth_failure()` is `Refused`) that names the number to change as
-//! a [`solidcore::error::teeth::SplineQuantity`] and says why. A caller that draws the teeth, one that
+//! [`SplinePlan`], or refuses with a [`crate::teeth_error::PlanRefusal`] (a
+//! [`Refused`] whose failure is `TeethFailure::Refused`) that names the number to change as
+//! a [`crate::teeth_error::SplineQuantity`] and says why. A caller that draws the teeth, one that
 //! cuts them and one that reports them all ask [`plan`], so they cannot disagree about a value:
 //! the plan also holds every angle a caller turns its tools by (the seams, the spaced teeth).
 //!
@@ -21,9 +21,8 @@ use crate::involute::{self, External};
 use crate::master_spline::{self, Form};
 use crate::straight::{self, Serration, StraightSpline, TipCorner};
 use crate::{Pair, fit};
-use solidcore::SolidError;
-use solidcore::error::teeth::{FILLET_SEPARATION, PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why};
-use solidcore::math::det;
+use crate::Refused;
+use crate::teeth_error::{FILLET_SEPARATION, PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why};
 
 /// The kind of teeth of a shaft spline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -660,8 +659,8 @@ pub fn tool_margin(depth: f64) -> f64 {
 /// there is none. The cutter's section (the tooth space from `root` out to `out_to`) must lie on
 /// one side of the cutter's axis with `margin` to spare, so the radius must reach past the depth it
 /// cuts.
-pub fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) -> solidcore::Result<f64> {
-    cutter_radius_typed(diameter, root, out_to, margin).map_err(|e| SolidError::teeth("teeth::shaft_spline::cutter_radius", e))
+pub fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) -> crate::Result<f64> {
+    cutter_radius_typed(diameter, root, out_to, margin).map_err(|e| Refused::teeth("teeth::shaft_spline::cutter_radius", e))
 }
 
 /// [`cutter_radius`] with its failure as a [`TeethFailure`], for the tooth module's own callers:
@@ -722,7 +721,7 @@ fn chamfer_size(
     };
     let radial = match (distance2, angle) {
         (Some(across), _) => across,
-        (None, Some(degrees)) => size * det::tan(degrees.to_radians()),
+        (None, Some(degrees)) => size * degrees.to_radians().tan(),
         (None, None) => size,
     };
     Ok(Some(ChamferSize { axial: size, radial }))
@@ -750,8 +749,8 @@ fn seams_and_spaces(teeth: u32, master: Option<(u32, f64)>) -> (f64, f64, Vec<Sp
 
 /// What the numbers make, or why they make nothing: the checks of the values and the tooth modules'
 /// work. A number that does not apply to the chosen kind of teeth is not read.
-pub fn plan(n: &SplineNumbers) -> solidcore::Result<SplinePlan> {
-    plan_typed(n).map_err(|e| SolidError::teeth("teeth::shaft_spline::plan", e))
+pub fn plan(n: &SplineNumbers) -> crate::Result<SplinePlan> {
+    plan_typed(n).map_err(|e| Refused::teeth("teeth::shaft_spline::plan", e))
 }
 
 /// [`plan`] with its failure as a [`TeethFailure`], for the tooth module's own callers: always a

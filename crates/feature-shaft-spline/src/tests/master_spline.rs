@@ -1,7 +1,5 @@
 //! Master splines: one tooth left out or one wide tooth, so that the hub goes on its shaft one way
 //! only.
-
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
 use super::common::{HOSTILE, check_outline, operation, out_of_range, why};
@@ -9,7 +7,7 @@ use crate::involute::{self, External};
 use crate::master_spline::{self, Circle, Form, Placement, master_pair, master_spline, placement, replaced_period};
 use crate::straight::{self, Serration, StraightSpline, TipCorner};
 use crate::{Material, Motion, Outline, Pair, Piece, Point, Role};
-use solidcore::error::teeth::{TeethFailure, Why};
+use crate::teeth_error::{TeethFailure, Why};
 
 /// The three kinds of spline as the dialog's defaults make them: an involute shaft of 20 teeth, a
 /// straight-sided one of 6 and a serration of 36, each with its hub, the tolerance its outlines are
@@ -275,7 +273,7 @@ fn material_around(outline: &Outline, radius: f64, angle: f64, samples: u32) -> 
             // outline.
             let off = (f64::from(i) + 0.37) / f64::from(samples) * TAU;
             let a = angle + off;
-            (wrapped(off), inside(&points, [radius * det::cos(a), radius * det::sin(a)]))
+            (wrapped(off), inside(&points, [radius * a.cos(), radius * a.sin()]))
         })
         .collect()
 }
@@ -395,7 +393,7 @@ fn curved(teeth: u32, middle: f64, two: bool) -> Outline {
     let pitch = TAU / f64::from(teeth);
     let at = |share: f64| {
         let r = 10.0 + (middle - 10.0) * (1.0 - (2.0 * share - 1.0).abs());
-        [r * det::cos(share * pitch), r * det::sin(share * pitch)]
+        [r * (share * pitch).cos(), r * (share * pitch).sin()]
     };
     let up: Vec<Point> = (0..=8).map(|i| at(f64::from(i) / 16.0)).collect();
     let down: Vec<Point> = (8..=16).map(|i| at(f64::from(i) / 16.0)).collect();
@@ -466,7 +464,7 @@ fn a_tip_rounded_all_across_still_has_a_corner_on_the_major_circle_and_takes_a_w
             .outline
             .tooth()
             .iter()
-            .any(|p| matches!(p, Piece::Arc { centre, .. } if det::hypot(centre[0], centre[1]) < 1e-9 && p.role() == Role::Tip))
+            .any(|p| matches!(p, Piece::Arc { centre, .. } if centre[0].hypot(centre[1]) < 1e-9 && p.role() == Role::Tip))
     );
     let (keyed, shaft_arc, _) = master_pair(&pair, Form::WideTooth, 0).expect("a wide tooth");
     check_outline("rounded", &keyed.first.outline);

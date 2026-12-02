@@ -20,6 +20,5 @@ cad-values = { workspace = true }
 serde = { workspace = true }
 solidcore = { workspace = true }
 solidcore-convert = { workspace = true }
-solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-feature-holes = { workspace = true }

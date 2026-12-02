@@ -4,13 +4,12 @@
 
 use crate::outline::rotated;
 use crate::{Gaps, Outline, Pair, Piece, Point};
-use solidcore::SolidError;
-use solidcore::error::teeth::{TeethFailure, Why};
-use solidcore::math::det;
+use crate::Refused;
+use crate::teeth_error::{TeethFailure, Why};
 
 /// The distance between two points.
 pub fn dist(a: Point, b: Point) -> f64 {
-    det::hypot(a[0] - b[0], a[1] - b[1])
+    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// An outline's own promise, checked from outside: the pieces of the tooth join, the tooth closes
@@ -43,7 +42,7 @@ pub fn most(gaps: &Gaps) -> f64 {
 
 /// Asserts that a pair keeps the gap `expected` at every one of `steps` steps of a cycle, within
 /// `within`.
-pub fn assert_gap(name: &str, pair: &Pair, steps: u32, reach: f64, expected: f64, within: f64) -> solidcore::Result<()> {
+pub fn assert_gap(name: &str, pair: &Pair, steps: u32, reach: f64, expected: f64, within: f64) -> crate::Result<()> {
     let gaps = pair.through_a_cycle(steps, reach)?;
     let (least, most) = (least(&gaps), most(&gaps));
     assert!((least - expected).abs() < within, "{name}: least gap {least}, expected {expected} (at turn {})", gaps.least_at);
@@ -53,7 +52,7 @@ pub fn assert_gap(name: &str, pair: &Pair, steps: u32, reach: f64, expected: f64
 
 /// The angle between two directions, 0 to pi.
 pub fn angle_between(a: Point, b: Point) -> f64 {
-    det::atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]).abs()
+    (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).abs()
 }
 
 /// A small generator of the same numbers every run, for sweeps.
@@ -107,7 +106,7 @@ pub const HOSTILE: [f64; 30] = [
 pub const HOSTILE_COUNTS: [u32; 12] = [0, 1, 2, 3, 4, 5, 7, 20, 100, 2000, 2001, u32::MAX];
 
 /// What every accepted outline must be; whether one was accepted.
-pub fn sound(outline: solidcore::Result<Outline>) -> bool {
+pub fn sound(outline: crate::Result<Outline>) -> bool {
     let Ok(outline) = outline else { return false };
     for piece in outline.tooth() {
         let (start, end) = (piece.start().expect("a start"), piece.end().expect("an end"));
@@ -122,17 +121,17 @@ pub fn sound(outline: solidcore::Result<Outline>) -> bool {
 }
 
 /// The tooth failure of a refused public call (None for Ok or for another kind of error).
-pub fn failure<T>(r: &solidcore::Result<T>) -> Option<TeethFailure> {
-    r.as_ref().err().and_then(SolidError::teeth_failure).copied()
+pub fn failure<T>(r: &crate::Result<T>) -> Option<TeethFailure> {
+    r.as_ref().err().and_then(Refused::teeth_failure).copied()
 }
 
 /// The reason of a refused public call, for an Invalid.
-pub fn why<T>(r: &solidcore::Result<T>) -> Option<Why> {
+pub fn why<T>(r: &crate::Result<T>) -> Option<Why> {
     failure(r).as_ref().and_then(TeethFailure::why)
 }
 
 /// The `what` of an `OutOfRange` refusal.
-pub fn out_of_range<T>(r: &solidcore::Result<T>) -> Option<&'static str> {
+pub fn out_of_range<T>(r: &crate::Result<T>) -> Option<&'static str> {
     match failure(r) {
         Some(TeethFailure::OutOfRange { what, .. }) => Some(what),
         _ => None,
@@ -140,7 +139,7 @@ pub fn out_of_range<T>(r: &solidcore::Result<T>) -> Option<&'static str> {
 }
 
 /// The `what` of a `NotProved` refusal.
-pub fn not_proved<T>(r: &solidcore::Result<T>) -> Option<&'static str> {
+pub fn not_proved<T>(r: &crate::Result<T>) -> Option<&'static str> {
     match failure(r) {
         Some(TeethFailure::NotProved { what, .. }) => Some(what),
         _ => None,
@@ -148,16 +147,27 @@ pub fn not_proved<T>(r: &solidcore::Result<T>) -> Option<&'static str> {
 }
 
 /// The operation path of a refused public call.
-pub fn operation<T>(r: &solidcore::Result<T>) -> Option<&'static str> {
-    r.as_ref().err().map(SolidError::operation)
+pub fn operation<T>(r: &crate::Result<T>) -> Option<&'static str> {
+    r.as_ref().err().map(Refused::operation)
 }
 
 /// A crate-private result as a public one, for `?` in tests: operation `"teeth::tests"`.
-pub fn lift<T>(r: Result<T, TeethFailure>) -> solidcore::Result<T> {
-    r.map_err(|e| SolidError::teeth("teeth::tests", e))
+pub fn lift<T>(r: Result<T, TeethFailure>) -> crate::Result<T> {
+    r.map_err(|e| Refused::teeth("teeth::tests", e))
 }
 
 /// The reason of a crate-private result.
 pub fn typed_why<T>(r: &Result<T, TeethFailure>) -> Option<Why> {
     r.as_ref().err().and_then(TeethFailure::why)
+}
+
+/// The plane through `origin` with x along `x` and y along `y`, from plain numbers.
+pub fn plane_of(origin: impl Into<cad_values::Vec3>, x: impl Into<cad_values::Vec3>, y: impl Into<cad_values::Vec3>) -> cad_values::Plane {
+    cad_values::Plane { origin: origin.into(), x: x.into(), y: y.into() }
+}
+
+/// A point moved by a matrix of rows the images of the world axes, then the translation.
+pub fn apply(m: &[[f64; 4]; 4], p: cad_values::Vec3) -> cad_values::Vec3 {
+    let at = |c: usize| p.x * m[0][c] + p.y * m[1][c] + p.z * m[2][c] + m[3][c];
+    cad_values::Vec3::new(at(0), at(1), at(2))
 }
