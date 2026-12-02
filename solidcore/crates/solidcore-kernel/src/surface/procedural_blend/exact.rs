@@ -42,6 +42,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::knots::Side;
 use crate::surface::implicit::{
     check_exact_net, lies_on, AnalyticSupport, ClassSurface, ExactNetCheck, Implicit, LeaderMap,
 };
@@ -51,6 +52,34 @@ use crate::surface::surface::Surface;
 
 const OP_TRANSFORM: &str = "surface::procedural_blend::exact::ExactRound::transform";
 const OP_CIRCLE: &str = "surface::procedural_blend::exact::ExactRound::supports_distance";
+
+/// The class offsets follow the support normals. A chamfer's signed offsets instead
+/// follow the normals pointing towards the opposite foot. Recover that side from the
+/// two offset planes, independent of the requested sizes and of either plane's UV sense.
+fn chord_sizes_match(
+    k: &Kernel,
+    supports: [&Surface; 2],
+    chamfer: ChamferDefinition,
+    inputs: &ClassInputs,
+) -> Result<bool> {
+    let [h0, h1] = inputs.offsets;
+    let [a, b] = supports;
+    let [uv0, uv1] = inputs.uv;
+    let n0 = a
+        .evaluate_normal(k, uv0, Side::Left, Side::Left)?
+        .unitize()?;
+    let n1 = b
+        .evaluate_normal(k, uv1, Side::Left, Side::Left)?
+        .unitize()?;
+    // Foot i is centre - h_i * n_i. Subtract the feet in this local frame so a
+    // translation of the part does not change the side decision.
+    let chord = n0 * h0 - n1 * h1;
+    let directed = [
+        if chord.dot(n0) >= 0.0 { h0 } else { -h0 },
+        if chord.dot(n1) <= 0.0 { h1 } else { -h1 },
+    ];
+    Ok(chamfer.matches_offsets(chamfer.offsets()?, directed))
+}
 
 /// The torus a round of the circle class is: a surface of revolution's, about its
 /// placement's axis, of the circle its generating arc is on (the centre of a rational quadratic
@@ -279,7 +308,7 @@ impl ExactRound {
         leader: Option<&BSplineCurve>,
         inputs: ClassInputs,
     ) -> Result<Self> {
-        if !chamfer.holds(inputs.offsets.map(f64::abs)) {
+        if !chord_sizes_match(k, supports, chamfer, &inputs)? {
             return Err(SolidError::invalid_input(
                 "surface::procedural_blend::exact::ExactRound::chord",
                 "the chamfer's sizes do not give its offsets",
@@ -423,9 +452,10 @@ impl ExactRound {
         // the chord (#2486): a line spine between planes, of sizes that give its offsets
         let (reclassified, surface) = if self.class == ExactClass::Chord {
             let planes = blend.faces.iter().all(|f| f.kind == QuadricKind::Plane);
-            let sized = self
-                .chamfer
-                .is_some_and(|c| c.holds(self.inputs.offsets.map(f64::abs)));
+            let sized = match self.chamfer {
+                Some(c) if planes => chord_sizes_match(k, [a, b], c, &self.inputs)?,
+                _ => false,
+            };
             let chord = blend.spine == BlendSpine::Line && planes && sized;
             (
                 chord.then_some(ExactClass::Chord.name()),
@@ -559,5 +589,59 @@ impl ExactRound {
         self.chamfer = self.chamfer.map(|c| c.scaled(factor));
         self.sagitta *= factor;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::extent2d::Extent2d;
+    use crate::geom::vector2d::Point2;
+    use crate::math::Vec2;
+    use crate::surface::plane::Plane;
+    use crate::surface::procedural_blend::chamfer::ChamferSize;
+    use crate::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
+    use crate::surface::procedural_blend::record::ChamferSizeRecord;
+
+    #[test]
+    fn a_chamfer_record_retains_which_side_of_each_foot_its_centre_lies_on() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_points(Point2::new(-2.0, -2.0), Point2::new(2.0, 2.0));
+        let plane = |origin, along| {
+            let mut plane = Plane::new(origin, along, Vec3::Z, Vec2::new(1.0, 1.0), &domain);
+            plane.make_nurb().unwrap();
+            Surface::from(plane)
+        };
+        // The setback rays enclose a 3:4:5 angle. Their UV normals point out of the
+        // wedge on the first support and into it on the second.
+        let ray = Vec3::new(0.6, 0.8, 0.0);
+        let supports = [plane(Vec3::ZERO, Vec3::X), plane(Vec3::ZERO, ray)];
+        let wedge = 0.6_f64.acos();
+        let short = [1.0, 0.25];
+        let long = [1.65625, 1.34375];
+        // Both sections have normal offset lengths 7/16 and 17/16. Their first
+        // centres lie on opposite sides of the plane y=0.
+        for (distances, height, forged) in [(short, -0.4375, long), (long, 0.4375, short)] {
+            let [d0, d1] = distances;
+            let foot0 = Vec3::X * d0;
+            let foot1 = ray * d1;
+            let mut net = plane(foot0, (foot1 - foot0).unitize().unwrap());
+            let size = ChamferDefinition::new(ChamferSize::Distances(distances), wedge).unwrap();
+            let inputs = ClassInputs {
+                uv: [Point2::new(d0, 0.0), Point2::new(d1, 0.0)],
+                offsets: [-height, 1.0625],
+                centre: Point3::new(d0, height, 0.0),
+                tol: 1e-8,
+                ball_on_collapsed: false,
+                radii_can_change: false,
+            };
+            let def =
+                ExactRound::chord(&k, [&supports[0], &supports[1]], size, None, inputs).unwrap();
+            net.set_exact_round(Some(def));
+            let mut record = exact_to_record(&k, &net).unwrap();
+            exact_rebuild(&Kernel::default(), &record).unwrap();
+            record.chamfer.as_mut().unwrap().size = ChamferSizeRecord::Distances(forged);
+            assert!(exact_rebuild(&Kernel::default(), &record).is_err());
+        }
     }
 }

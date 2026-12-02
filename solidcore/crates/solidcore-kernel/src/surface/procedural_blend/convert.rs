@@ -90,7 +90,9 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
         {
             RadiusRecord::EqualSetback
         }
-        None => RadiusRecord::Constant { offsets: d.offsets },
+        None => RadiusRecord::Constant {
+            offsets: d.stored_offsets()?,
+        },
     };
     let [seed0, seed1] = &d.seeds;
     Ok(ProceduralBlendRecord {

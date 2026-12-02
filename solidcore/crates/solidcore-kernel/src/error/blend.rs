@@ -228,8 +228,8 @@ pub enum BlendFailure {
     ChamferFaceNotOfEdge,
     /// The chamfer size given for an edge is not one it can take: a distance, chord or angle
     /// that is not finite and positive, setbacks at the edge's wedge that are not finite and
-    /// positive (an angle so small the second underflows to 0), distances that fold at the
-    /// wedge (each must be more than the other's cosine of it), any size where the edge's
+    /// positive (an angle so small the second underflows to 0), offsets that overflow,
+    /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
     /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
@@ -2034,7 +2034,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, distances that do not fold, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
