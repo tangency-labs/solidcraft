@@ -2983,12 +2983,6 @@ fn blend_on_body(
     };
     // the body is a clean copy, whose edges are not the asked ones (the crossings below)
     let merged = through.is_some();
-    // some picks were joined into others: their places in `picked` are no longer those asked,
-    // which the overflowing rounds going first count by. Where the splits came out and every
-    // pick stayed (a corner three or more picks share stays a vertex, #23831), the places hold.
-    let joined = through
-        .as_ref()
-        .is_some_and(|(_, left, _)| left.len() < picked.len());
     // the asked edges, at their places in `edges`, for the crossings noted below
     let asked = picked.clone();
     let (picked, sizes): (Vec<EdgeId>, Vec<f64>) = match through {
@@ -3019,6 +3013,11 @@ fn blend_on_body(
         None => (picked, sizes, asked),
     };
     let each = sizes.as_slice();
+    // some picks were joined into others, by the splits taken out or a short seam piece joined
+    // to its neighbour: their places in `picked` are no longer those asked, which the overflowing
+    // rounds going first count `dropped` by (one flag per asked edge). Where every pick stayed (a
+    // corner three or more picks share stays a vertex, #23831), the places hold.
+    let joined = picked.len() < dropped.len();
     let may_go_first = OVERFLOW_GOES_FIRST
         && !joined
         && back.is_empty()
