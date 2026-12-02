@@ -568,12 +568,12 @@ fn cone_draft(
     }))
 }
 
-/// Maps a status failure of a net edit to the refusal [`DraftRefusal::ConeCloses`]; any
-/// other error is passed on.
+/// Maps a net edit that fails on its input (`SolidError::is_operation_failure`) to the
+/// refusal [`DraftRefusal::ConeCloses`]; any other error is passed on.
 fn cone_edit<T>(r: Result<T>) -> Result<std::result::Result<T, DraftRefusal>> {
     match r {
         Ok(v) => Ok(Ok(v)),
-        Err(e) if e.sm_status().is_some() => Ok(Err(DraftRefusal::ConeCloses)),
+        Err(e) if e.is_operation_failure() => Ok(Err(DraftRefusal::ConeCloses)),
         Err(e) => Err(e),
     }
 }
@@ -592,9 +592,10 @@ impl Cone {
     ///
     /// # Errors
     ///
-    /// Non-status errors of the evaluations, the edits and the rebuild. A pull not along the
-    /// axis, an axis in the neutral plane, a sense not proved, or a cone that would close
-    /// within the face's span is an `Ok(Err(refusal))`, as is a status failure of the edits.
+    /// The errors of the evaluations, the edits and the rebuild that are no operation failure
+    /// (`SolidError::is_operation_failure`). A pull not along the axis, an axis in the neutral
+    /// plane, a sense not proved, or a cone that would close within the face's span is an
+    /// `Ok(Err(refusal))`, as is an operation failure of the edits.
     pub fn drafted_about_plane(
         &self,
         k: &Kernel,

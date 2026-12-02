@@ -1899,6 +1899,38 @@ impl SolidError {
         }
     }
 
+    /// True for a failure the operation reports on its input: a typed failure
+    /// ([`SolidError::Failed`]), a status not typed yet ([`SolidError::Upstream`]) or a
+    /// refused blend ([`SolidError::FilletRefused`], [`SolidError::BlendRefused`],
+    /// [`SolidError::RoundRefused`]). The other variants check an argument or an id, stop
+    /// the call, or are also used for solidcore's own checks, so a caller that skips an
+    /// entity a call fails on passes them on. Written on the variants, not on the status:
+    /// these are exactly the variants [`SolidError::sm_status`] answers for.
+    #[must_use]
+    pub const fn is_operation_failure(&self) -> bool {
+        match self {
+            Self::Upstream { .. }
+            | Self::FilletRefused { .. }
+            | Self::BlendRefused { .. }
+            | Self::RoundRefused { .. }
+            | Self::Failed(_) => true,
+            Self::InvalidInput { .. }
+            | Self::NotFound { .. }
+            | Self::Degenerate { .. }
+            | Self::NotConverged { .. }
+            | Self::Unsupported { .. }
+            | Self::PortInvariant { .. }
+            | Self::PreparationRequired { .. }
+            | Self::Cancelled { .. }
+            | Self::OutOfFuel { .. }
+            | Self::FaceTrimsUnavailable { .. }
+            | Self::UnsureRegion { .. }
+            | Self::ExtendRefused { .. }
+            | Self::DefinitionNotCertified { .. }
+            | Self::Unported { .. } => false,
+        }
+    }
+
     /// The status of an error that answers with an `SmStatus` the way a
     /// [`SolidError::Upstream`] does: its `code`, or the status of a failure that replaced
     /// an `Upstream` site ([`nurbs::BSplineFailure`], [`intersect::IntersectFailure`],
@@ -3636,6 +3668,108 @@ mod tests {
             "mass/integrator.rs",
         ] {
             assert!(!library(rel).contains("nl_ser("), "nl_ser in {rel}");
+        }
+    }
+
+    /// `is_operation_failure` names the variants without reading a status, and answers as
+    /// `sm_status().is_some()` did for one error of every variant (RFC 0024 step 2d).
+    #[test]
+    fn an_operation_failure_is_one_of_the_variants_that_carried_a_status() {
+        use crate::blend::blend_refusal::BlendRefusal;
+        use crate::blend::fillet_executive::{FitKind, FitSize, NoRoomReason};
+        use crate::blend::round_room::RoundRefusal;
+        use crate::surface::extend::ExtendRefusal;
+
+        let (op, edge, face) = ("op", EdgeId::from_index(3), FaceId::from_index(4));
+        let failures = [
+            SolidError::Upstream {
+                operation: op,
+                code: SM_ERR,
+                entity: None,
+            },
+            SolidError::FilletRefused {
+                operation: op,
+                code: SM_ERR,
+                entity: Some(EntityRef::Edge(edge)),
+                reason: Some(NoRoomReason::RailLeavesFace),
+                fit: FitSize {
+                    size: 3.0,
+                    edge: Some(edge),
+                    kind: FitKind::Radius,
+                },
+            },
+            BlendRefusal::RoundTooSmall {
+                edge,
+                turn: 0.1,
+                tolerance: 1e-6,
+                smallest_radius: 1e-5,
+            }
+            .error(op, SM_ERR_INVALID_INPUT),
+            SolidError::RoundRefused {
+                operation: op,
+                code: SM_ERR,
+                refusal: RoundRefusal::LawRadiusUnusable {
+                    at: 2.0,
+                    radius: f64::INFINITY,
+                },
+            },
+            Failure::new(op, offset::OffsetFailure::Failed("x")).into_error(),
+            // an offset refusal that replaced no status
+            Failure::new(op, offset::OffsetFailure::LaminaEdgeOtherSide).into_error(),
+        ];
+        let others = [
+            SolidError::invalid_input(op, "x"),
+            SolidError::NotFound {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Degenerate {
+                operation: op,
+                entity: None,
+            },
+            SolidError::NotConverged {
+                operation: op,
+                iterations: 9,
+            },
+            SolidError::UnsureRegion {
+                operation: op,
+                region: RegionId::from_index(1),
+            },
+            SolidError::Unsupported {
+                operation: op,
+                reason: "x",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::port_invariant(op, "owner"),
+            SolidError::PreparationRequired { operation: op },
+            SolidError::cancelled(op),
+            SolidError::OutOfFuel {
+                operation: op,
+                spent: 11,
+                limit: 10,
+            },
+            SolidError::ExtendRefused {
+                operation: op,
+                refusal: ExtendRefusal::WeightVanishes,
+                distance: Some(1.0),
+            },
+            SolidError::DefinitionNotCertified {
+                operation: op,
+                face: EntityRef::Face(face),
+                eps: 1e-9,
+            },
+            SolidError::unported("X::y", "geom.x"),
+        ];
+        for e in &failures {
+            assert!(e.is_operation_failure(), "{e:?}");
+            assert!(e.sm_status().is_some(), "{e:?}");
+        }
+        for e in &others {
+            assert!(!e.is_operation_failure(), "{e:?}");
+            assert_eq!(e.sm_status(), None, "{e:?}");
         }
     }
 
