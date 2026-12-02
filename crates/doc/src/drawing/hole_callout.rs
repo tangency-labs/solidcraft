@@ -460,7 +460,7 @@ fn measure(
             let hc = match head_clearance {
                 Some(e) => {
                     let v = crate::eval::val(vals, e, Kind::Length)?;
-                    if !(v.is_finite() && v >= 0.0 && v < MAX_LENGTH_MM) {
+                    if !(v.is_finite() && (0.0..MAX_LENGTH_MM).contains(&v)) {
                         return Err(DocError::Invalid("the hole's countersink head clearance is not a non-negative length".into()));
                     }
                     v
