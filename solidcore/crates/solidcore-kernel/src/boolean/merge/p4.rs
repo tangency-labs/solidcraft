@@ -92,9 +92,7 @@ use crate::EntityRef;
 mod arena_pair;
 mod kernel_adapter;
 mod notification_keys;
-pub(crate) use kernel_adapter::{
-    adopt_namespace_owners, entity_of_notification_key, notification_key,
-};
+pub use kernel_adapter::{adopt_namespace_owners, entity_of_notification_key, notification_key};
 pub use kernel_adapter::{KernelManifoldIntersector, ManifoldKernelAdapter};
 pub use notification_keys::ManifoldNotificationKeys;
 

@@ -474,7 +474,7 @@ impl OffsetDefinition {
     /// The exact offset of the extrusion translates its section by the same sweep vector.
     /// Interpolate that section with its own one-sided derivatives at every knot and use
     /// the replacement only if the original offset certificate also covers it.
-    pub(crate) fn closed_chamfer_support(
+    pub fn closed_chamfer_support(
         &self,
         k: &Kernel,
         surface: &Surface,
@@ -686,7 +686,7 @@ fn proved_net_bound(
 /// # Errors
 ///
 /// Those of [`proved_net_bound`].
-pub(crate) fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> Result<f64> {
+pub fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> Result<f64> {
     proved_net_bound(k, base, net, &OffsetMap::default(), d)
 }
 

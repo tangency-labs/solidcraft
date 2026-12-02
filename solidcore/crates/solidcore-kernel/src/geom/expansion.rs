@@ -32,7 +32,7 @@ const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
 
 /// `a + b` as `(s, e)`: `s = fl(a + b)` and its rounding error (Knuth's `TwoSum`).
 #[inline]
-pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
@@ -168,7 +168,7 @@ pub(crate) fn add_mul_into(acc: &mut Vec<f64>, e: &[f64], f: &[f64]) -> Option<(
 }
 
 /// `e + f` as an expansion.
-pub(crate) fn add(e: &[f64], f: &[f64]) -> Vec<f64> {
+pub fn add(e: &[f64], f: &[f64]) -> Vec<f64> {
     let mut acc = Vec::new();
     let _ = acc.try_reserve(e.len().saturating_add(f.len()));
     for &c in e {
@@ -181,7 +181,7 @@ pub(crate) fn add(e: &[f64], f: &[f64]) -> Vec<f64> {
 }
 
 /// `e - f` as an expansion.
-pub(crate) fn sub(e: &[f64], f: &[f64]) -> Vec<f64> {
+pub fn sub(e: &[f64], f: &[f64]) -> Vec<f64> {
     let mut acc = Vec::new();
     let _ = acc.try_reserve(e.len().saturating_add(f.len()));
     for &c in e {
@@ -197,7 +197,7 @@ pub(crate) fn sub(e: &[f64], f: &[f64]) -> Vec<f64> {
 /// exactly when `a` or `b` is. `None` out of range: `a` or `b` subnormal or not
 /// finite, or the rounded product not finite or below [`LEAST_EXACT_PRODUCT`] (where
 /// the error, or the product itself, could underflow).
-pub(crate) fn product(a: f64, b: f64) -> Option<Vec<f64>> {
+pub fn product(a: f64, b: f64) -> Option<Vec<f64>> {
     if a == 0.0 || b == 0.0 {
         return (a.is_finite() && b.is_finite()).then(|| vec![0.0]);
     }
@@ -206,7 +206,7 @@ pub(crate) fn product(a: f64, b: f64) -> Option<Vec<f64>> {
 }
 
 /// `e b` as an expansion: each component's product, summed.
-pub(crate) fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
+pub fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
     if !b.is_finite() {
         return None;
     }
@@ -285,7 +285,7 @@ fn diff_products(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<Vec<f64>> {
 }
 
 /// `u × v`, each component an expansion.
-pub(crate) fn cross(u: Vec3, v: Vec3) -> Option<[Vec<f64>; 3]> {
+pub fn cross(u: Vec3, v: Vec3) -> Option<[Vec<f64>; 3]> {
     Some([
         diff_products(u.y, v.z, u.z, v.y)?,
         diff_products(u.z, v.x, u.x, v.z)?,
@@ -294,7 +294,7 @@ pub(crate) fn cross(u: Vec3, v: Vec3) -> Option<[Vec<f64>; 3]> {
 }
 
 /// `u · v` as an expansion.
-pub(crate) fn dot(u: Vec3, v: Vec3) -> Option<Vec<f64>> {
+pub fn dot(u: Vec3, v: Vec3) -> Option<Vec<f64>> {
     let (ex, px) = product_pair(u.x, v.x)?;
     let (ey, py) = product_pair(u.y, v.y)?;
     let (ez, pz) = product_pair(u.z, v.z)?;
@@ -310,7 +310,7 @@ pub(crate) fn dot(u: Vec3, v: Vec3) -> Option<Vec<f64>> {
 }
 
 /// `det(a, b, c) = (a × b) · c` as an expansion.
-pub(crate) fn det3(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec<f64>> {
+pub fn det3(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec<f64>> {
     let [x, y, z] = cross(a, b)?;
     let mut acc = Vec::new();
     acc.try_reserve(12).ok()?;
@@ -321,14 +321,14 @@ pub(crate) fn det3(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec<f64>> {
 }
 
 /// Whether the expansion is zero exactly.
-pub(crate) fn is_zero(e: &[f64]) -> bool {
+pub fn is_zero(e: &[f64]) -> bool {
     e.iter().all(|&c| c == 0.0)
 }
 
 /// The expansion's exact sign: `-1`, `0` or `1`. The components do not overlap and
 /// are stored least significant first, so the most significant non-zero one's sign
 /// is the value's.
-pub(crate) fn sign(e: &[f64]) -> i32 {
+pub fn sign(e: &[f64]) -> i32 {
     match e.iter().rev().find(|&&c| c != 0.0) {
         Some(c) if *c > 0.0 => 1,
         Some(_) => -1,
@@ -346,7 +346,7 @@ pub(crate) fn sign(e: &[f64]) -> i32 {
 /// subnormal underflow. Callers use it for a quotient or a displacement, a
 /// rounding-level estimate, and read exactness from [`is_zero`] and [`sign`], never
 /// from this value.
-pub(crate) fn to_f64(e: &[f64]) -> f64 {
+pub fn to_f64(e: &[f64]) -> f64 {
     e.iter().rev().fold(0.0, |sum, &c| sum + c)
 }
 
