@@ -273,6 +273,8 @@ pub struct Spec {
     pub rack_teeth: u32,
     /// Rack: its height below the pitch line (0: 3 modules).
     pub rack_height: f64,
+    /// Build a matching spur pinion with the rack, from these dimensions alone.
+    pub rack_pinion: bool,
     /// Cycloidal drive: the ring's pins.
     pub pins: u32,
     /// Cycloidal drive: the pins' circle diameter (mm).
@@ -462,6 +464,7 @@ impl Default for Spec {
             rim: 0.0,
             rack_teeth: 10,
             rack_height: 0.0,
+            rack_pinion: false,
             pins: 12,
             pin_circle: 60.0,
             pin_diameter: 6.0,
@@ -1591,6 +1594,14 @@ pub fn check(s: &Spec) -> Result<(), String> {
     if matches!(s.kind, Kind::SpiralBevel) && s.spiral_angle.abs() > 60.0 {
         return Err("spiral angle must be within ±60°".into());
     }
+    if s.rack_pinion {
+        if s.kind != Kind::Rack || s.helix != 0.0 || s.only != 0 {
+            return Err("rack_pinion needs a straight rack and builds both members".into());
+        }
+        if !(3..=2000).contains(&s.teeth) || s.rack_teeth < 3 {
+            return Err("the rack and the pinion each need at least 3 teeth, and the pinion at most 2000".into());
+        }
+    }
     if s.kind == Kind::Rack {
         if !(1..=2000).contains(&s.rack_teeth) {
             return Err("rack teeth must be between 1 and 2000".into());
@@ -1625,6 +1636,7 @@ pub fn plan(s: &Spec) -> Result<Plan, String> {
             None => single(s, &mut p),
         },
         Kind::Internal => internal(s, &mut p),
+        Kind::Rack if s.rack_pinion => p = system::rack_from_dimensions(s)?,
         Kind::Rack => rack(s, &mut p),
         Kind::Pair => pair(s, &mut p),
         Kind::Planetary => planetary(s, &mut p),
@@ -1673,6 +1685,12 @@ pub fn plan(s: &Spec) -> Result<Plan, String> {
         for b in &mut p.bodies {
             b.frame = place.compose(&b.frame);
         }
+        if s.rack_pinion {
+            for member in &mut p.assembly.members {
+                member.axis.origin = place.world(member.axis.origin);
+                member.axis.dir = place.dir(member.axis.dir);
+            }
+        }
         // A differential's keep-out body is planned with the set (in the set's frame).
         if let Some(c) = &mut p.clearance {
             c.frame = place.compose(&c.frame);
@@ -1685,7 +1703,9 @@ pub fn plan(s: &Spec) -> Result<Plan, String> {
         }
     }
     // How the bodies go together, where they are (a differential's is planned with it).
-    assembly::fill(s, &mut p);
+    if !s.rack_pinion {
+        assembly::fill(s, &mut p);
+    }
     // The clearance body, from the bodies where they are.
     if let Some(c) = s.clearance_body.as_ref().filter(|_| s.kind != Kind::Differential) {
         let body = crate::clearance::clearance_body(s, &mut p)?;

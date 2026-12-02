@@ -1287,6 +1287,30 @@ fn apart(a: &GearGeom, b: &GearGeom) -> f64 {
     len(sub(d, mul(b.axis, dot(d, b.axis))))
 }
 
+/// The same rack stage as a drawn drivetrain, with its tangent line and pitch circle derived
+/// from the supplied dimensions instead of references to sketch geometry.
+pub(super) fn rack_from_dimensions(s: &Spec) -> Result<Plan, String> {
+    use crate::items::{FaceSides, SizeBy, Thing};
+    let r = s.module * f64::from(s.teeth) / 2.0;
+    let half = PI * s.module * f64::from(s.rack_teeth) / 2.0;
+    let [x, y, z] = s.origin;
+    let mut item = GearItem::new("A", ItemKind::Rack)
+        .with(vec![Thing::line([x - half, y - r, z], [x + half, y - r, z]), Thing::circle(s.origin, [0.0, 0.0, 1.0], r)]);
+    let settings = GearSettings {
+        size_by: SizeBy::Teeth,
+        teeth: Some(s.teeth),
+        module: Some(s.module),
+        face: FaceSides { preset: FacePreset::AOnly, a: Some(s.face_width), b: None },
+        ..GearSettings::default()
+    };
+    item.gears = vec![GearSettings::default(), settings];
+    validate_item(&item)?;
+    let items = [item];
+    let stage = stages(&items, &[]).into_iter().find(|stage| stage.kind == StageKind::Rack).ok_or("could not place the rack and pinion")?;
+    let base = Spec { rack_pinion: false, ..s.clone() };
+    Ok(rack_unit(&items, &stage, &[], &base)?.plan)
+}
+
 /// A rack and its pinion (see the module docs).
 fn rack_unit(items: &[GearItem], s: &Stage, blocks: &[ModuleBlock], base: &Spec) -> Result<Unit, String> {
     let (Some(&rr), Some(&pr)) = (s.gears.first(), s.gears.get(1)) else {

@@ -107,3 +107,20 @@ fn front_and_rear_axles_turn_the_same_way_about_y() {
     assert!((front.abs() - rear.abs()).abs() < 1e-9, "{front} {rear}");
     assert!(front * rear > 0.0, "the front axle turns {front} about +y per turn of the prop shaft, the rear {rear}");
 }
+
+#[test]
+fn a_dimensioned_rack_pair_moves_one_tooth_pitch_per_pinion_tooth() {
+    use crate::plan::{AssemblyLink, Kind, Spec, plan};
+
+    let s = Spec { kind: Kind::Rack, rack_pinion: true, module: 2.0, teeth: 20, rack_teeth: 10, ..Spec::default() };
+    let p = plan(&s).unwrap();
+    assert_eq!(p.bodies.len(), 2);
+    assert!(matches!(
+        p.assembly.links.as_slice(),
+        [AssemblyLink::RackPinion { pinion: 0, rack: 1, pitch_radius }] if (*pitch_radius - 20.0).abs() < 1e-8
+    ));
+    let ratio = p.assembly.ratio(0, 1).unwrap();
+    let one_tooth = std::f64::consts::TAU / 20.0;
+    assert!((ratio.abs() * one_tooth - 2.0 * std::f64::consts::PI).abs() < 1e-8);
+    assert_eq!(plan(&Spec { rack_pinion: false, ..s }).unwrap().bodies.len(), 1);
+}
