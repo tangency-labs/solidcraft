@@ -1005,6 +1005,23 @@ A point or a curve in a sketch.
 - **Elsewhere:** sketch entity, sketch geometry, sketch element.
 - **For translators:** "entity" names both points and curves.
 
+### small icons
+
+Toolbar commands shown as unlabelled icon cells, up to three rows high, beside a panel's large
+buttons.
+
+- **In SolidCraft:** Preferences › Layout › Ribbon › Small icons (`ribbon_small_icons`) adds
+  them to the Sketch tab's panels; a command's Show Small and Show Large menu items and the Small
+  column of Customize Toolbar choose them per command, kept as `small` in the toolbar settings
+  (`DESIGN/<tab>/<command>`). The constraint gallery of the Constrain panel is shown this way by
+  default.
+- **Don't use:** compact (that is the docked workspace layout), gallery (except for the constraint
+  gallery), grid on its own.
+- **Elsewhere:** small buttons, small icons.
+- **For translators:** not the Toolbar › Icons only setting, which hides the labels of the large
+  buttons, not Menus › Large icons (`ribbon_icon_grid`), which lays out a panel's drop-down,
+  and not the interface scale.
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from
@@ -1219,6 +1236,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | Profile | a closed region of a sketch that a feature uses | profile | `solid.extrude`, `solid.revolve` |
 | | the cross-section a frame member follows | frame profile | `frame.profile.*` |
 | | a named set of preferences | *settings profile* | `settings.profile.*`, Preferences › General |
+| Grid | the grid drawn in the viewport and sketches | grid | "Grid follows the view" (`grid_follows_view`) |
+| | icon cells beside a panel's large buttons | *small icons* | Preferences › Layout › Ribbon |
 | | another CAD tool's keys on SolidCraft's commands | *keyboard profile* | `keyboard_profile`, Preferences › Shortcuts |
 | Gap | the space a hem leaves | hem gap | the Hem dialog's Gap row |
 | | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |
