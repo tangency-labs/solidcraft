@@ -7612,7 +7612,6 @@
   "ui.screen_keys": "{title}: as teclas vão para ela · Esc as devolve",
   "ui.screen_lost": "{title}: sua face desapareceu ({problem}); selecione uma face e escolha {title} na face",
   "ui.screen_on_face": "{title} na face",
-  "ui.screen_paused": "{title} pausado · {title} na face continua",
   "ui.screen_pick_face": "Selecione uma face onde exibir {title}",
   "ui.screen_shader_failed": "{title}: não é possível desenhar seu efeito ({error}); exibindo sem efeito",
   "ui.screen_shader_no_gpu": "Telas desenhadas por um shader precisam da placa de vídeo usada pela janela",
