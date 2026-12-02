@@ -1598,7 +1598,7 @@ const CONTENT_DIGEST_PREFIX: &str = "content-v1:";
 /// A design's content fingerprint: a SHA-256 of its authored parts, which a save that only
 /// changes caches, signatures or container metadata leaves as it was. `None` when the bytes
 /// are not a design that can be read.
-fn content_fingerprint(bytes: &[u8]) -> Option<String> {
+pub(super) fn content_fingerprint(bytes: &[u8]) -> Option<String> {
     solidcraft_io::design_content_sha256(bytes).ok().map(|digest| format!("{CONTENT_DIGEST_PREFIX}{digest}"))
 }
 

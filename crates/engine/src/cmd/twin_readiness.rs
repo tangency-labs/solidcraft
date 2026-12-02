@@ -24,7 +24,7 @@ use solidcraft_doc::joints::{Joint, JointKind, MAX_JOINTS};
 use solidcraft_doc::{DEFAULT_MATERIAL, DesignLink, Document, MAX_PLACEMENT_DEPTH, Occurrence};
 
 use super::CommandSpec;
-use super::component_link::{importer_file_refusal, left_out};
+use super::component_link::{content_fingerprint, importer_file_refusal, left_out};
 use super::design_link::{LinkProblem, LinkState, link_presence, link_target, read_linked_file, resolve, same_file};
 use crate::params::bad;
 use crate::schema::twin_readiness::{
@@ -240,10 +240,20 @@ fn some_names(names: &[String]) -> String {
     if more > 0 { format!("{} and {more} more", shown.join(", ")) } else { shown.join(", ") }
 }
 
-/// A linked file read once: its digest, and the design in it when it is one.
+/// A linked file read once: its digests, and the design in it when it is one.
 struct Child {
+    /// The whole file's digest, which older links keep.
     digest: String,
+    /// A design's content fingerprint, which links made now keep (`None` for an importer's file).
+    content: Option<String>,
     design: Option<Document>,
+}
+
+impl Child {
+    /// Whether `kept`, the digest a link saved, still names this file as it is.
+    fn matches(&self, kept: &str) -> bool {
+        kept == self.digest || self.content.as_deref() == Some(kept)
+    }
 }
 
 /// The caps a report works within (the tests give smaller ones).
@@ -752,6 +762,7 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                 }
                 let read = read_linked_file(&file, own, any).map(|bytes| Child {
                     digest: DesignLink::file_digest(&bytes),
+                    content: if any { None } else { content_fingerprint(&bytes) },
                     design: if !any && solidcraft_io::is_design_path(&shown) { solidcraft_io::read_design(&bytes).ok() } else { None },
                 });
                 cache.insert(key.clone(), read);
@@ -765,7 +776,7 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
                 }
                 None => continue,
             };
-            if left_out(doc, comp, link) || link.file_sha256.as_deref().is_some_and(|kept| kept != child.digest.as_str()) {
+            if left_out(doc, comp, link) || link.file_sha256.as_deref().is_some_and(|kept| !child.matches(kept)) {
                 accs.entry(level).or_default().links.stale += 1;
                 let mut f = ctx.found(
                     Category::Links,
