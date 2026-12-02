@@ -3049,6 +3049,33 @@ fn groups_send_the_frames_corners_and_finishing_once() {
     assert_eq!(body_names(&app).len(), 2);
 }
 
+/// A corner where a line of each group ends is taken as an override under Auto, as OK reads it
+/// over every group's lines, though only one group's lines are shown.
+#[test]
+fn a_corner_between_two_groups_is_taken_while_one_group_is_shown() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let frame = sketch_id(&app, "Frame");
+    // The rectangle's corner where its first two lines meet: the one a frame of just those two takes.
+    let both = dialog_on(&mut app, &lines[..2]);
+    let mut flat = both.clone();
+    let Kind::Frame(m) = &mut flat.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    let m = m.clone();
+    let corner = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0), (0.0, 400.0)]
+        .into_iter()
+        .map(|(x, y)| Sel::ExternalSketchPoint { sketch: frame, id: point_at(&app, x, y) })
+        .find(|c| refused_corner(&app.session, &m, &flat.inputs, c).is_none())
+        .expect("the two lines meet at a corner");
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let Kind::Frame(m) = &mut d.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    m.add_group(&mut d.inputs);
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: frame, id: lines[1].clone() }];
+    let Kind::Frame(m) = &d.kind else { panic!("not a frame member") };
+    assert_eq!(refused_corner(&app.session, m, &d.inputs, &corner), None, "the corner of a line of each group");
+}
+
 fn trim(d: &mut Dialog) -> &mut Trim {
     match &mut d.kind {
         Kind::FrameTrim(t) => t,
