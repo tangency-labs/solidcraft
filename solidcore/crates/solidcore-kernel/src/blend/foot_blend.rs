@@ -181,10 +181,10 @@ pub struct FootStation {
 /// Why a foot was not found.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MissKind {
-    /// No point of the face at the leg on its side. From a foot's solve this is only a
-    /// candidate (the solve ended on the other side, where the equations are singular, or
-    /// on the rim of the support's domain); a refusal names it only where the face's
-    /// section is proved not to reach the leg ([`FootBlend::decided`], #23874).
+    /// No point of the face at the leg on its side: the foot's solve ended on the other
+    /// side, where the equations are singular, or on the rim of the support's domain; or,
+    /// where it did not converge, the face's section is proved not to reach the leg
+    /// ([`FootBlend::decided`], #23874).
     NoToe,
     /// Newton did not converge, from either start.
     NotConverged {
@@ -3589,16 +3589,18 @@ impl FootBlend {
         })
     }
 
-    /// `miss` with "no toe at the leg" decided from the face's section (#23874): a foot not
-    /// found (its solve ended on the other side, where the equations are singular, on the rim
-    /// of the support's domain, or did not converge) is "no toe" only where some station of
+    /// `miss` with "no toe at the leg" decided from the face's section where the foot's
+    /// solve did not converge (#23874): such a miss is "no toe" where some station of
     /// `segments` (`miss`'s own first, then each segment's [`FootBlend::proof_stations`]) has
     /// every point of that side's face in its plane nearer the root than the leg
     /// ([`FootBlend::reach_below`]): the section leaves the root at distance 0 and is
     /// continuous, so it meets the leg's circle only where it reaches it. The miss then is
-    /// "no toe" at that station. A candidate "no toe" not so proved is a foot not found
-    /// (`MissKind::NotProved`, refused as a station that did not converge, no size); a solve
-    /// that did not converge stays one. Any other miss is as it is.
+    /// "no toe" at that station, refused with the leg that builds; otherwise it stays a
+    /// station that did not converge. A "no toe" the solve itself ended on (the other side,
+    /// where the equations are singular, the rim of the support's domain, a graze) is left as
+    /// it is: the bound takes every piece of the face's section in the plane, not only the
+    /// one from the root, so it does not prove those (a face cut by a hole, a rod's far side)
+    /// and they stay as the solve gave them. Any other miss is as it is.
     ///
     /// # Errors
     ///
@@ -3610,12 +3612,14 @@ impl FootBlend {
         segments: &[[f64; 2]],
         legs: [f64; 2],
     ) -> Result<Miss> {
-        let Miss::Foot { t, side, kind } = miss else {
+        let Miss::Foot {
+            t,
+            side,
+            kind: MissKind::NotConverged { .. },
+        } = miss
+        else {
             return Ok(miss);
         };
-        if !matches!(kind, MissKind::NoToe | MissKind::NotConverged { .. }) {
-            return Ok(miss);
-        }
         let Some(&z) = legs.get(side) else {
             return Ok(miss);
         };
@@ -3632,19 +3636,7 @@ impl FootBlend {
                 });
             }
         }
-        Ok(match kind {
-            MissKind::NoToe => {
-                let (root, _) = self.root_at(k, t)?;
-                Miss::Foot {
-                    t,
-                    side,
-                    kind: MissKind::NotProved {
-                        tolerance: 1e-11 * (1.0 + root.max_dimension() + z),
-                    },
-                }
-            }
-            _ => miss,
-        })
+        Ok(miss)
     }
 
     /// Whether every point of support `i`'s face in the station plane at the leader's

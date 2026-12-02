@@ -2921,7 +2921,6 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
 /// is not `NoToeAtLeg`. The tubes' file is unchanged.
 #[test]
 fn a_leg_both_faces_of_a_tee_reach_is_not_refused_for_no_toe() {
-    use solidcore::blend::fillet_executive::NoRoomReason;
     let mut k = kernel();
     let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
     let joint = joints[0];
@@ -2932,7 +2931,7 @@ fn a_leg_both_faces_of_a_tee_reach_is_not_refused_for_no_toe() {
         let got = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &along, &[], SQUARE);
         println!("a leg of 22 along {face:?}: {:?}", got.as_ref().err().map(|e| e.blend_failure()));
         if let Err(e) = got {
-            assert!(!matches!(e.blend_failure(), Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))), "along {face:?}: {e:?}");
+            assert!(!format!("{:?}", e.blend_failure()).contains("NoToeAtLeg"), "along {face:?}: {e:?}");
         }
     }
     assert!(smb(&k, &part) == before, "the tubes changed");
