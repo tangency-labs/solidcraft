@@ -59,6 +59,14 @@ impl Affine for Solidcore {
         ops::inverse(matrix).map_err(refused)
     }
 
+    fn inverse_unchecked(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused> {
+        ops::inverse_unchecked(matrix).map_err(refused)
+    }
+
+    fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>> {
+        solidcore_ops::spline::solve_banded(size, band, rows, right, least_pivot)
+    }
+
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
         ops::apply_point(matrix, point)
     }
@@ -115,6 +123,18 @@ impl Affine for Solidcore {
 
     fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
         ops::distance_along(origin, direction, point)
+    }
+
+    fn zone_tolerance_for_size(&self, size: f64) -> f64 {
+        ops::zone_tolerance_for_size(size)
+    }
+
+    fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused> {
+        solidcore_ops::region_bound::region_inward_bound(region, at, dx, dy).map_err(refused)
+    }
+
+    fn region_inward_bound_dotted(&self, region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused> {
+        solidcore_ops::region_bound::region_inward_bound_dotted(region, at, x, y, radial).map_err(refused)
     }
 
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused> {

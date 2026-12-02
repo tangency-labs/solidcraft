@@ -3,11 +3,11 @@
 //! classification of [`crate::region_place`].
 
 use solidcore_ops::prism;
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{BoolOp, PlaneDirection, RegionPlace, Regions};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::{BoolOp, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 
 use super::Solidcore;
-use crate::Result;
+use crate::{Body, Result};
 
 impl Regions for Solidcore {
     fn region_boolean(&self, a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<Region2>> {
@@ -27,12 +27,24 @@ impl Regions for Solidcore {
             PlaneDirection::Plane(d) => prism::region_reach_lower(region, from, d),
             PlaneDirection::Projected { x, y, onto } => prism::region_reach_lower_projected(region, from, x, y, onto),
         }
+
+    fn planar_faces_on(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
+        let faces = crate::planar_faces_on(body, plane, tolerance)?;
+        Ok(faces.into_iter().map(|f| PlanarFaceOn { face: f.face, outward: f.outward, regions: f.regions }).collect())
+    }
+
+    fn plane_section_regions(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
+        crate::plane_section_regions(body, plane, tolerance)
+    }
+
+    fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
+        crate::regions_overlap(a, b, eps)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
     use solidcraft_kernel_api::{BoolOp, PlaneDirection, RegionPlace, Regions};
 
     use crate::backend::Solidcore;
@@ -130,5 +142,21 @@ mod tests {
         assert_eq!(k.region_place(&r, Vec2::new(5.0, 1.0)).unwrap(), RegionPlace::Outside);
         assert_eq!(k.region_place(&r, Vec2::new(4.0, 2.0)).unwrap(), RegionPlace::Boundary);
         assert!(k.region_place(&r, Vec2::new(f64::INFINITY, 0.0)).is_err());
+    }
+
+    /// The top face of a box, found on the plane through its top, is the index `Body`'s own face
+    /// query gives for a point on it.
+    #[test]
+    fn planar_faces_on_gives_the_bodys_own_face_index() {
+        let k = Solidcore;
+        let body = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0)).unwrap();
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY };
+        let faces = k.planar_faces_on(&body, &plane, 1e-6).unwrap();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(body.face_at_point(Vec3::new(10.0, 5.0, 5.0)).unwrap(), Some(faces[0].face));
+        assert!((faces[0].outward.z - 1.0).abs() < 1e-12);
+        let section = k.plane_section_regions(&body, &Plane { origin: Vec3::new(0.0, 0.0, 2.0), ..Plane::XY }, 1e-6).unwrap();
+        assert!((section.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+        assert_eq!(k.regions_overlap(&square(0.0, 0.0, 4.0), &square(2.0, 2.0, 4.0), 1e-9), Some(true));
     }
 }

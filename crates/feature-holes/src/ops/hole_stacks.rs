@@ -1,16 +1,15 @@
 //! The hole stacks of bodies' records ([`hole_stacks`]): the places a rivet, bolt or pin can
-//! pass through two or more touching bodies. The kernel does the work on the records' exact
-//! faces ([`crate::hole_stacks`]); the records reach it through
-//! `solidcore-convert` once, the diameter and slot filters here only compare the numbers the
-//! kernel returned, and nothing here computes.
+//! pass through two or more touching bodies, read from the records' exact faces
+//! ([`crate::hole_stacks`]). The diameter and slot filters here only compare the numbers the
+//! bores came with.
 
+use crate::Refused;
 use crate::hole_stacks as k;
-use solidcore_convert::record_vec3;
+use crate::hole_stacks_api::HoleStacksRefused;
 use solidcore_record::brep::Brep;
 
-use solidcore_ops::error::Error;
-use solidcore_ops::query::kernel_record;
-
+/// What [`hole_stacks`] names in its refusals.
+const OP: &str = "hole_stacks";
 /// Most holes one call answers for; past them the caller narrows with fewer bodies or
 /// diameter ranges.
 const MAX_HOLES: usize = 100_000;
@@ -18,31 +17,22 @@ const MAX_HOLES: usize = 100_000;
 pub use crate::hole_stacks_data::{Layer, Lone, Options, Slot, Stack, Stacks};
 
 /// The hole stacks among bodies' records: every set of coaxial holes through two or more
-/// touching bodies, and the holes in no stack. Each record's bores — its round holes and
-/// obround slots — come from the kernel, read from the exact faces of the record, with the
-/// wall extents a countersink or chamfer extends; a bore outside every range in `diameters`,
-/// or a slot with `slots: false`, counts as not there.
+/// touching bodies, and the holes in no stack. Each record's bores (its round holes and
+/// obround slots) are read from the exact faces of the record, with the wall extents a
+/// countersink or chamfer extends; a bore outside every range in `diameters`, or a slot with
+/// `slots: false`, counts as not there.
 ///
 /// # Errors
-/// [`Error::Argument`] when the records hold more than [`MAX_HOLES`] holes between them, and
-/// the kernel's refusal when it meets too many nearly-coaxial holes to compare: narrow the
-/// call with fewer bodies or diameter ranges.
-pub fn hole_stacks(records: &[&Brep], o: &Options) -> solidcore_ops::Result<Stacks> {
+/// The refusal, in its words: the records hold more than [`MAX_HOLES`] holes between them, a
+/// body has too many faces to read, or there are too many nearly-coaxial holes to compare.
+/// Narrow the call with fewer bodies or diameter ranges.
+pub fn hole_stacks(records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksRefused> {
+    let refused = |e: Refused| HoleStacksRefused(e.to_string());
     let mut bodies: Vec<Vec<k::Bore>> = Vec::new();
     let mut count = 0usize;
     for r in records {
         let mut bores = Vec::new();
-        // A shell's `forward` is about each face's NURBS form, and a mirrored body's form runs
-        // against its label: turn it to the label's, as `machinability::analyse` does. A face
-        // whose form does not evaluate has no known side and gives no bore.
-        let mut record = kernel_record(r);
-        for (face, source) in record.faces.iter_mut().zip(&r.faces) {
-            face.forward = match (face.forward, solidcore_ops::label::form_turns(source)) {
-                (Some(forward), Some(turns)) => Some(forward != turns),
-                _ => None,
-            };
-        }
-        for b in k::bores(&record).map_err(solidcore_ops::error::status)? {
+        for b in k::bores(r).map_err(refused)? {
             if !o.slots && b.slot.is_some() {
                 continue;
             }
@@ -53,36 +43,10 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> solidcore_ops::Result<Stac
         }
         count += bores.len();
         if count > MAX_HOLES {
-            return Err(Error::Refused { operation: "hole_stacks", reason: "more than 100000 holes: pass fewer bodies or diameter ranges" });
+            return Err(refused(Refused { operation: OP, reason: "more than 100000 holes: pass fewer bodies or diameter ranges" }));
         }
         bodies.push(bores);
     }
     let slices: Vec<&[k::Bore]> = bodies.iter().map(Vec::as_slice).collect();
-    let out = k::stacks(&slices, &k::Options { touching: o.touching, axis_tolerance: o.axis_tolerance }).map_err(solidcore_ops::error::status)?;
-    let lone = out
-        .lone
-        .iter()
-        .map(|h| Lone { body: h.body, at: record_vec3(h.at), axis: record_vec3(h.axis), d: h.d, depth: h.depth, slot: h.slot.map(slot) })
-        .collect();
-    Ok(Stacks { stacks: out.stacks.iter().map(|s| one_stack(s, &bodies)).collect(), lone })
-}
-
-/// One kernel stack as this module's, with its layers' slot shapes mapped.
-fn one_stack(s: &k::Stack, bodies: &[Vec<k::Bore>]) -> Stack {
-    Stack {
-        axis: record_vec3(s.axis),
-        start: record_vec3(s.start),
-        grip: s.grip,
-        end: record_vec3(s.end),
-        layers: s
-            .layers
-            .iter()
-            .map(|l| Layer { body: l.body, d: l.d, t: l.t, slot: bodies.get(l.body).and_then(|bs| bs.get(l.bore)).and_then(|b| b.slot).map(slot) })
-            .collect(),
-    }
-}
-
-/// A kernel slot's shape as this module's.
-fn slot(s: k::Slot) -> Slot {
-    Slot { length: s.length, along: record_vec3(s.along) }
+    k::stacks(&slices, &k::Options { touching: o.touching, axis_tolerance: o.axis_tolerance }).map_err(refused)
 }

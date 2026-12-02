@@ -1,10 +1,11 @@
 //! Whether round bores of one feature are one hole or several, and how a hole's faces are bounded:
 //! what a hole callout reads of the copies a pattern or mirror makes. The relation of two bores is
-//! solidcore's ([`crate::bore_copies::relate`]); how a face is bounded is read from the
-//! record's loops ([`face_loops`]). Ops adapts plain numbers and walks the record.
+//! [`crate::bore_copies::relate`]'s; how a face is bounded is read from the record's loops
+//! ([`face_loops`]).
 
 use crate::bore_copies as k;
-use solidcore::Vec3;
+use cad_values::Vec3;
+use solidcraft_math::prelude::*;
 use solidcore_record::brep::{Brep, Loop};
 
 pub use k::{PARALLEL_DEG, Relation};
@@ -23,15 +24,11 @@ pub struct Bore {
     pub ends: Option<[[f64; 3]; 2]>,
 }
 
-fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
-    Vec3::new(x, y, z)
-}
-
 /// How `a` and `b` stand to each other ([`Relation`]).
 #[must_use]
 pub fn relate(a: &Bore, b: &Bore) -> Relation {
-    let kernel = |b: &Bore| k::Bore { origin: vec3(b.origin), axis: vec3(b.axis), radius: b.radius, ends: b.ends.map(|[f, s]| [vec3(f), vec3(s)]) };
-    k::relate(&kernel(a), &kernel(b))
+    let plain = |b: &Bore| k::Bore { origin: Vec3::from(b.origin), axis: Vec3::from(b.axis), radius: b.radius, ends: b.ends.map(|[f, s]| [Vec3::from(f), Vec3::from(s)]) };
+    k::relate(&plain(a), &plain(b))
 }
 
 /// `Some(1.0)` where the directions `a` and `b` are parallel to [`PARALLEL_DEG`] and point the
@@ -39,19 +36,19 @@ pub fn relate(a: &Bore, b: &Bore) -> Relation {
 /// or either is zero ([`k::along`]).
 #[must_use]
 pub fn along(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
-    k::along(vec3(a), vec3(b))
+    k::along(Vec3::from(a), Vec3::from(b))
 }
 
 /// How far `p` is from `origin` along the unit `axis`, signed.
 #[must_use]
 pub fn level(origin: [f64; 3], axis: [f64; 3], p: [f64; 3]) -> f64 {
-    vec3(p).distance_along(vec3(origin), vec3(axis))
+    (Vec3::from(p) - Vec3::from(origin)).dot(Vec3::from(axis))
 }
 
 /// How far `p` is from the line through `origin` along `axis` ([`k::across`]).
 #[must_use]
 pub fn across(origin: [f64; 3], axis: [f64; 3], p: [f64; 3]) -> f64 {
-    k::across(vec3(origin), vec3(axis), vec3(p))
+    k::across(Vec3::from(origin), Vec3::from(axis), Vec3::from(p))
 }
 
 /// How far along and out from an axis the vertices bounding some faces reach ([`extent`]).

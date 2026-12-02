@@ -12,7 +12,6 @@
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 // The outward-rounded interval of the bend-clearance bound: the kernel's, until the router
 // offers the bound.
-use solidcore::blend::fillet_section::interval::Ivl;
 use solidcraft_math::prelude::*;
 
 use crate::frame_data::Segment;
@@ -289,62 +288,6 @@ pub fn terminal_planes(path: &[Piece], at: Vec2, turn: f64) -> Result<[Plane; 2]
     Ok([start, end])
 }
 
-fn section_inward(region: &Region2, at: Vec2, dx: Ivl, dy: Ivl) -> Result<f64, Refusal> {
-    let mut lo = f64::INFINITY;
-    let project = |p: Vec2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
-    let extend = |p: Vec2| {
-        if !p.x.is_finite() || !p.y.is_finite() {
-            return Err(Refusal::Profile);
-        }
-        let bound = project(p);
-        if !bound.is_finite() {
-            return Err(Refusal::Profile);
-        }
-        Ok(bound.lo)
-    };
-    for seg in &region.outer.segs {
-        match *seg {
-            Seg2::Line { a, b } => {
-                lo = lo.min(extend(a)?).min(extend(b)?);
-            }
-            Seg2::Arc { center, radius, start, sweep } => {
-                if !radius.is_finite() || !start.is_finite() || !sweep.is_finite() {
-                    return Err(Refusal::Profile);
-                }
-                // The supporting circle's directional minimum is c.d - r|d|.
-                // This encloses every angle of an arc, is tight for a full circle,
-                // and does not grow when the section rotates as a box would.
-                extend(center)?;
-                let bound = project(center) - Ivl::from(radius.abs()) * (dx * dx + dy * dy).sqrt();
-                if !bound.is_finite() {
-                    return Err(Refusal::Profile);
-                }
-                lo = lo.min(bound.lo);
-            }
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                for p in [p0, p1, p2, p3] {
-                    lo = lo.min(extend(p)?);
-                }
-            }
-            Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => {
-                for p in [a, apex, b] {
-                    lo = lo.min(extend(p)?);
-                }
-            }
-            Seg2::Bezier { n, ref p } => {
-                for &p in p.get(..=usize::from(n)).ok_or(Refusal::Profile)? {
-                    lo = lo.min(extend(p)?);
-                }
-            }
-            Seg2::Conic { .. } => return Err(Refusal::Profile),
-        }
-    }
-    if !lo.is_finite() {
-        return Err(Refusal::Profile);
-    }
-    Ok(lo.min(0.0))
-}
-
 /// Prove the section stays clear of every bend axis using circular support bounds and
 /// projected control hulls, transporting its axes through preceding arcs. No display samples.
 ///
@@ -360,12 +303,12 @@ pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Vec2, turn: f6
     }
     let (mut x, mut y) = member_axes(first.t0, turn).ok_or(Refusal::Frame)?;
     // Validate the section even for a path without bends.
-    section_inward(region, at, Ivl::from(1.0), Ivl::from(0.0))?;
+    solidcraft_kernel::affine::region_inward_bound(region, at, 1.0, 0.0).map_err(|_| Refusal::Profile)?;
     for (i, p) in path.iter().enumerate() {
         if let Segment::Arc { center, axis, angle, .. } = p.segment {
             let radial = unit(p.a - center).ok_or(Refusal::Arc)?;
-            let dot = |v: Vec3| Ivl::from(v.x) * Ivl::from(radial.x) + Ivl::from(v.y) * Ivl::from(radial.y) + Ivl::from(v.z) * Ivl::from(radial.z);
-            let inward = section_inward(region, at, dot(x), dot(y))?;
+            let inward = solidcraft_kernel::affine::region_inward_bound_dotted(region, at, [x.x, x.y, x.z], [y.x, y.y, y.z], [radial.x, radial.y, radial.z])
+                .map_err(|_| Refusal::Profile)?;
             if p.a.distance(center) + inward <= MIN_LENGTH + 2e-3 {
                 return Err(Refusal::Bend(i));
             }

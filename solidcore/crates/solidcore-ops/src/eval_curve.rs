@@ -24,6 +24,12 @@ impl ExactCurve {
             || matches!(&self.0, CurveEval::Spline(c) if c.degree() == 1 && c.ctrl().len() == 2)
     }
 
+    /// The point at parameter `t`; `None` where `t` is not finite or the curve does not evaluate
+    /// there.
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        self.0.point(t).map(solidcore_convert::record_vec3)
+    }
+
     /// Position and derivative at a fraction of an oriented record interval.
     pub fn at(&self, range: [f64; 2], fraction: f64) -> Option<(Vec3, Vec3)> {
         self.0

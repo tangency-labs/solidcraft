@@ -5,8 +5,10 @@
 //! axes are parallel and nearer than their radii together over a shared stretch, and are two holes
 //! otherwise. Directions are compared as unit vectors; lengths in the model's units.
 
-use solidcore::geom::geom_utility::p1::line_point_distance;
-use solidcore::geom::vector3d::Vec3;
+use std::f64::consts::PI;
+
+use cad_values::Vec3;
+use solidcraft_math::prelude::*;
 
 /// How far apart, relative to `1 + radius`, two axes may be and still be one.
 const COAXIAL: f64 = 1.0e-4;
@@ -43,31 +45,90 @@ pub enum Relation {
 }
 
 /// How far from parallel, in degrees, two axes may be and still be one line: about the
-/// `1 - |cos|` of `1e-7` the bores' axes are compared to ([`Vec3::is_parallel_to`]).
+/// `1 - |cos|` of `1e-7` the bores' axes are compared to ([`parallel_sense`]).
 pub const PARALLEL_DEG: f64 = 0.0256;
+/// A squared length at or below this is no length: such a vector has no direction.
+const ZERO_SQ: f64 = 1.0e-24;
+
+/// The arc sine, held to a quarter turn for a value past one either way.
+fn arc_sine(x: f64) -> f64 {
+    if x >= 1.0 {
+        return PI / 2.0;
+    }
+    if x <= -1.0 {
+        return -PI / 2.0;
+    }
+    x.asin()
+}
+
+/// The arc cosine, held to zero and a half turn for a value past one either way.
+fn arc_cosine(x: f64) -> f64 {
+    if x >= 1.0 {
+        return 0.0;
+    }
+    if x <= -1.0 {
+        return PI;
+    }
+    x.acos()
+}
+
+/// The angle between `a` and `b` (neither zero), in radians: the arc cosine of the unit vectors'
+/// dot product where its square is below 0.81, else the arc sine of their cross product's
+/// length, which is the more accurate near zero and a half turn.
+fn angle_between(a: Vec3, b: Vec3) -> f64 {
+    let (a2, b2) = (a.len2(), b.len2());
+    let dot_prep = a.dot(b);
+    let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
+    let dot_squared = (dot_prep * dot_prep) / a2 / b2;
+    let dot = dot_sign * dot_squared.sqrt();
+    if dot_squared < 0.81 {
+        arc_cosine(dot)
+    } else {
+        let mag = (a.cross(b).len2() / a2 / b2).sqrt();
+        if dot < 0.0 { PI - arc_sine(mag) } else { arc_sine(mag) }
+    }
+}
+
+/// Whether `a` and `b` are parallel, either way round, to `tol_deg` degrees, and whether they
+/// point against each other (more than a right angle apart). A vector of no length is parallel
+/// to nothing and points no way: `(false, None)`.
+fn parallel_sense(a: Vec3, b: Vec3, tol_deg: f64) -> (bool, Option<bool>) {
+    if !(a.len2() > ZERO_SQ && b.len2() > ZERO_SQ) {
+        return (false, None);
+    }
+    let mut angle = angle_between(a, b);
+    let anti = angle > PI / 2.0;
+    if anti {
+        angle = PI - angle;
+    }
+    (angle < tol_deg * (PI / 180.0), Some(anti))
+}
 
 /// `Some(1.0)` where the directions `a` and `b` are parallel to [`PARALLEL_DEG`] and point the
 /// same way, `Some(-1.0)` where they point against each other, `None` where they are not parallel
-/// or either is zero ([`Vec3::parallel_sense`]).
+/// or either is zero.
 #[must_use]
 pub fn along(a: Vec3, b: Vec3) -> Option<f64> {
-    match a.parallel_sense(b, PARALLEL_DEG) {
+    match parallel_sense(a, b, PARALLEL_DEG) {
         (true, Some(anti)) => Some(if anti { -1.0 } else { 1.0 }),
         _ => None,
     }
 }
 
-/// How far `p` is from the line through `origin` along `axis` ([`line_point_distance`]).
+/// How far `p` is from the line through `origin` along `axis`: from its nearest point of the
+/// line (`origin` itself for an axis of no length).
 #[must_use]
 pub fn across(origin: Vec3, axis: Vec3, p: Vec3) -> f64 {
-    line_point_distance(origin, axis, p).0
+    let axis2 = axis.len2();
+    let t = if axis2 < ZERO_SQ { 0.0 } else { (p - origin).dot(axis) / axis2 };
+    (origin + axis * t).distance(p)
 }
 
 /// The range `[low, high]` of `bore`'s stretch along its own axis from its origin, `None` for a
 /// through bore (the whole axis).
 fn stretch(bore: &Bore, along: &Bore) -> Option<[f64; 2]> {
     let [floor, start] = bore.ends?;
-    let (p, q) = (floor.distance_along(along.origin, along.axis), start.distance_along(along.origin, along.axis));
+    let (p, q) = ((floor - along.origin).dot(along.axis), (start - along.origin).dot(along.axis));
     Some([p.min(q), p.max(q)])
 }
 
@@ -83,7 +144,7 @@ fn share_a_stretch(a: &Bore, b: &Bore) -> bool {
 /// How the bores `a` and `b` stand to each other.
 #[must_use]
 pub fn relate(a: &Bore, b: &Bore) -> Relation {
-    if !a.axis.is_parallel_to(b.axis, PARALLEL_DEG) {
+    if !parallel_sense(a.axis, b.axis, PARALLEL_DEG).0 {
         return Relation::Apart;
     }
     let apart = across(a.origin, a.axis, b.origin);
@@ -146,10 +207,10 @@ mod tests {
     #[test]
     fn bores_at_an_angle_are_apart() {
         let slanted =
-            Bore { origin: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, axis: Vec3 { x: 0.3, y: 0.0, z: -1.0 }.unitize_or_z(), radius: 3.0, ends: None };
+            Bore { origin: Vec3 { x: 1.0, y: 0.0, z: 0.0 }, axis: Vec3 { x: 0.3, y: 0.0, z: -1.0 }.unitized().unwrap(), radius: 3.0, ends: None };
         assert_eq!(relate(&bore(0.0, 3.0, None), &slanted), Relation::Apart);
-        assert!(Z.is_parallel_to(-Z, PARALLEL_DEG));
-        assert!(!Z.is_parallel_to(slanted.axis, PARALLEL_DEG));
-        assert_eq!(line_point_distance(slanted.origin, Z, Z * 5.0).0, 1.0);
+        assert!(parallel_sense(Z, -Z, PARALLEL_DEG).0);
+        assert!(!parallel_sense(Z, slanted.axis, PARALLEL_DEG).0);
+        assert_eq!(across(slanted.origin, Z, Z * 5.0), 1.0);
     }
 }

@@ -12,6 +12,7 @@
 
 mod aabb2;
 mod chain;
+pub mod interval;
 mod plane;
 pub mod planar;
 mod profile;

@@ -28,6 +28,39 @@ impl Queries for Solidcore {
             .map_err(|e| QueryRefused(e.to_string()))
     }
 
+    fn face_form_turns(&self, record: &Brep, face: usize) -> Option<bool> {
+        solidcore_ops::label::form_turns(record.faces.get(face)?)
+    }
+
+    fn face_rise_in_cylinder(
+        &self,
+        body: &crate::Body,
+        face: usize,
+        foot: [f64; 3],
+        face_normal: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        tolerance: f64,
+    ) -> Result<Option<f64>, QueryRefused> {
+        let form = body.ops_body().ok_or_else(|| QueryRefused("face rise: the body has no exact form".into()))?;
+        let (ops_body, order) = &*form;
+        solidcore_ops::face_rise::face_rise_in_cylinder(ops_body, order, body.record(), face, foot, face_normal, axis, radius, tolerance)
+            .map_err(|e| QueryRefused(e.to_string()))
+    }
+
+    fn material_reentry_along(
+        &self,
+        body: &crate::Body,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        reach: f64,
+        top: f64,
+        slack: f64,
+    ) -> Result<Option<f64>, QueryRefused> {
+        let form = body.ops_body().ok_or_else(|| QueryRefused("material re-entry: the body has no exact form".into()))?;
+        solidcore_ops::face_rise::material_reentry_along(&form.0, origin, direction, reach, top, slack).map_err(|e| QueryRefused(e.to_string()))
+    }
+
     fn query<'a>(&self, record: &'a Brep) -> Query<'a> {
         Query::new(record)
     }
