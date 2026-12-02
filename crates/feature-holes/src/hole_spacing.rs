@@ -10,14 +10,14 @@
 //!
 //! Coordinates are finite within ±1e9; a call takes 2..=[`MAX_ITEMS`] items. Distances are
 //! compared to the kernel's zone tolerance for a model of the pattern's size
-//! ([`size_estimate_to_zone_tol_3d`]).
+//! ([`solidcraft_kernel::affine::zone_tolerance_for_size`]).
 
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use solidcore::error::{Result, SolidError};
-use solidcore::geom::tol::size_estimate_to_zone_tol_3d;
-use solidcore::geom::vector3d::Vec3;
+use cad_values::Vec3;
+use solidcraft_math::prelude::*;
+
+use crate::{Refused, Result};
 
 /// The most items one call takes.
 pub const MAX_ITEMS: usize = 64;
@@ -75,8 +75,8 @@ pub struct Spacing {
     pub circle: Option<PitchCircle>,
 }
 
-fn refused(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput { operation: "geom::hole_spacing::spacing", reason }
+fn refused(reason: &'static str) -> Refused {
+    Refused { operation: "geom::hole_spacing::spacing", reason }
 }
 
 fn valid(p: [f64; 3]) -> bool {
@@ -138,14 +138,14 @@ fn gaps_of(points: &[Vec3], order: &[usize], closed: bool) -> (Vec<f64>, Vec<[[f
     if let (true, Some(first), Some(last)) = (closed, ordered.first(), ordered.last()) {
         pairs.push((*last, *first));
     }
-    (pairs.iter().map(|(a, b)| a.distance(*b)).collect(), pairs.iter().map(|(a, b)| [a.to_array(), b.to_array()]).collect())
+    (pairs.iter().map(|(a, b)| a.distance(*b)).collect(), pairs.iter().map(|(a, b)| [(*a).into(), (*b).into()]).collect())
 }
 
 /// The spacing of round items, each its centre and its axis direction (any length but zero).
 /// The axes must be parallel (either way round) and no two centres may project to one point.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for fewer than two or more than [`MAX_ITEMS`] items, a value
+/// [`Refused`] for fewer than two or more than [`MAX_ITEMS`] items, a value
 /// that is not finite or out of range, a zero axis, axes that are not parallel, and two items
 /// that share one centre.
 pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
@@ -158,8 +158,8 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     let mut axes = Vec::new();
     for (_, a) in items {
         // Any length but zero has a direction, however short.
-        let (_, unit) = Vec3::from_array(*a).length_and_unit().ok_or_else(|| refused("an axis has no direction"))?;
-        axes.push(unit);
+        let unit = solidcraft_kernel::affine::directed_unit(*a).ok_or_else(|| refused("an axis has no direction"))?;
+        axes.push(Vec3::from(unit));
     }
     let (Some(normal), Some((origin, _))) = (axes.first().copied(), items.first()) else {
         return Err(refused("the spacing takes 2 to 64 round items"));
@@ -167,8 +167,10 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     if axes.iter().any(|a| a.cross(normal).length() > PARALLEL) {
         return Err(refused("the round items must share one axis direction to measure their spacing"));
     }
-    let origin = Vec3::from_array(*origin);
-    let points: Vec<Vec3> = items.iter().map(|(c, _)| Vec3::from_array(*c).project_point_to_plane(origin, normal)).collect();
+    let origin = Vec3::from(*origin);
+    // Each centre moved along the axis onto the plane through the first.
+    let onto_plane = |c: Vec3| c - normal * (c - origin).dot(normal);
+    let points: Vec<Vec3> = items.iter().map(|(c, _)| onto_plane(Vec3::from(*c))).collect();
     let Some((i, j, size)) = farthest(&points) else {
         return Err(refused("the spacing takes 2 to 64 round items"));
     };
@@ -176,7 +178,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     // its zone tolerance (1e-5 for sizes from 0.5 to 500, growing with the square root of the
     // size, not with the size). Centres that close share one centre, and a centre that far from
     // a line or a circle is off it.
-    let tol = size_estimate_to_zone_tol_3d(size);
+    let tol = solidcraft_kernel::affine::zone_tolerance_for_size(size);
     let shared = points.iter().enumerate().any(|(k, a)| points.iter().skip(k + 1).any(|b| a.distance(*b) <= tol));
     if shared {
         return Err(refused("two of the round items share one centre"));
@@ -203,13 +205,13 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
         // The circumcircle of (0, 0), (size, 0) and the point farthest off their line.
         let x0 = 0.5 * size;
         let y0 = (cx * cx + cy * cy - size * cx) / (2.0 * cy);
-        let radius = det::hypot(x0, y0);
+        let radius = x0.hypot(y0);
         // The circle of centres within the limit can be larger than the limit.
-        let on_circle = radius.is_finite() && planar.iter().all(|(x, y)| (det::hypot(x - x0, y - y0) - radius).abs() <= tol);
+        let on_circle = radius.is_finite() && planar.iter().all(|(x, y)| ((x - x0).hypot(y - y0) - radius).abs() <= tol);
         if on_circle {
             pattern = Pattern::Circle;
             // Round the axis from the item given first.
-            let angle = |k: &usize| planar.get(*k).map_or(0.0, |(x, y)| det::atan2(y - y0, x - x0));
+            let angle = |k: &usize| planar.get(*k).map_or(0.0, |(x, y)| (y - y0).atan2(x - x0));
             let start = angle(&0);
             let turn = |k: &usize| (angle(k) - start).rem_euclid(TAU);
             order.sort_by(|p, q| turn(p).total_cmp(&turn(q)));
@@ -224,7 +226,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
             if let Some(last) = angles.last() {
                 angles_deg.push((TAU - last).to_degrees());
             }
-            centre = Some(PitchCircle { diameter: 2.0 * radius, centre: (a + u * x0 + v * y0).to_array(), angles_deg, angle_pitch_deg: None });
+            centre = Some(PitchCircle { diameter: 2.0 * radius, centre: (a + u * x0 + v * y0).into(), angles_deg, angle_pitch_deg: None });
         }
     }
 
@@ -302,7 +304,7 @@ mod tests {
         // Six holes on a 80 mm pitch circle about (10, -5), given out of order.
         let hole = |k: u32| {
             let t = (f64::from(k) * 60.0 + 15.0).to_radians();
-            ([10.0 + 40.0 * det::cos(t), -5.0 + 40.0 * det::sin(t), 3.0], Z)
+            ([10.0 + 40.0 * t.cos(), -5.0 + 40.0 * t.sin(), 3.0], Z)
         };
         let s = spacing(&[hole(0), hole(3), hole(1), hole(5), hole(2), hole(4)]).unwrap();
         assert_eq!(s.pattern, Pattern::Circle);
@@ -324,7 +326,7 @@ mod tests {
     fn part_of_a_bolt_circle_has_an_odd_closing_gap() {
         let hole = |deg: f64| {
             let t = deg.to_radians();
-            ([40.0 * det::cos(t), 40.0 * det::sin(t), 0.0], Z)
+            ([40.0 * t.cos(), 40.0 * t.sin(), 0.0], Z)
         };
         let s = spacing(&[hole(0.0), hole(60.0), hole(120.0), hole(180.0)]).unwrap();
         assert_eq!(s.pattern, Pattern::Circle);
@@ -375,7 +377,7 @@ mod tests {
     #[test]
     fn coincident_non_parallel_and_hostile_items_are_refused() {
         let reason = |items: &[([f64; 3], [f64; 3])]| match spacing(items) {
-            Err(SolidError::InvalidInput { reason, .. }) => reason,
+            Err(Refused { reason, .. }) => reason,
             other => panic!("expected a refusal, got {other:?}"),
         };
         // Two picks on one hole's axis, at different depths.

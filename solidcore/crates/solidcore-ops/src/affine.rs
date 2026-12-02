@@ -259,6 +259,11 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix> {
     taken(map.inverse())
 }
 
+/// The kernel's inverse of `matrix`, without [`inverse`]'s check that the map is regular first.
+pub fn inverse_unchecked(matrix: &Matrix) -> Result<Matrix> {
+    taken(Transform { m: *matrix }.inverse())
+}
+
 /// The rigid or affine map that takes every source point to its supplied target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fit {
@@ -546,6 +551,13 @@ pub fn span_along(
 /// The operation name of the refusals of [`extent_along`], [`along_own_axes`] and
 /// [`square_plane_offset`].
 const OP_AXIS: &str = "affine";
+
+/// The kernel's zone tolerance for a model of size `size` (mm): the distance below which two
+/// points of such a model are one.
+#[must_use]
+pub fn zone_tolerance_for_size(size: f64) -> f64 {
+    solidcore::geom::tol::size_estimate_to_zone_tol_3d(size)
+}
 
 /// The reason of [`Error::Refused`] for a number not finite.
 pub const REFUSED_NOT_FINITE: &str = "a number is not finite";
