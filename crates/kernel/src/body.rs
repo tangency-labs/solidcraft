@@ -1046,7 +1046,11 @@ impl Body {
     fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
-        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces)))
+        let numbering = match &self.record {
+            RecordCell::Held(cell) => cell.numbering(),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+        };
+        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
 
     /// Faces of a held body with no triangles at `t`, when its kernel gives its triangles and
@@ -1420,7 +1424,20 @@ impl Body {
     pub(crate) fn kernel_record(&self) -> &std::sync::Arc<Brep> {
         match self.own() {
             Some(own) => own.record.arc(),
-            None => self.record.arc(),
+            None => {
+                // Solidcore's operation on a body another kernel holds: its record is made and
+                // the operation runs on solidcore, a fallback counted by where it was asked.
+                if let RecordCell::Held(cell) = &self.record {
+                    let at = std::panic::Location::caller();
+                    crate::route::held_kernel::fell_back(&format!(
+                        "a solidcore operation on a body of {} ({}:{})",
+                        cell.body.backend(),
+                        at.file(),
+                        at.line()
+                    ));
+                }
+                self.record.arc()
+            }
         }
     }
 
@@ -2214,7 +2231,10 @@ impl Body {
             return own.require_brep(what);
         }
         if let RecordCell::Held(h) = &self.record {
-            let _ = h.record(std::panic::Location::caller());
+            // Solidcore's operation on a body another kernel holds: a fallback, counted.
+            let at = std::panic::Location::caller();
+            crate::route::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
+            let _ = h.record(at);
             if let Some(why) = h.failure() {
                 return Err(KernelError::Failed(format!("{what}: {why}")));
             }
@@ -3392,7 +3412,7 @@ impl Body {
     pub fn face_normal_at(&self, face_index: usize, point: Vec3) -> Result<Option<Vec3>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         match body.face_normal_at_point(order, face_index, [point.x, point.y, point.z]) {

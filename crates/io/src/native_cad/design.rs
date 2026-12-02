@@ -14,13 +14,13 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 /// Features read at most (a design with more is imported as solids).
 const MAX_FEATURES: usize = 2000;

@@ -508,6 +508,18 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
 
+### interleaved grooves
+
+The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
+of the thread then advancing that many pitches.
+
+- **In SolidCraft:** the Thread dialog's Interleaved Grooves row; `solid.thread`'s `starts`
+  parameter and the thread's `starts` design-file key.
+- **Don't use:** starts (as a label: it reads as where the thread starts).
+- **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
+- **For translators:** a count of grooves wound together; not the turns of one groove along the
+  thread, and not the end the thread starts from.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.

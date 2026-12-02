@@ -1200,6 +1200,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
+    // What the source placement hides, the copy hides (#25107).
+    let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    let (before, hidden) = (s.placed_body_names(), s.visibility.hidden_bodies.clone());
+    s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 

@@ -99,6 +99,12 @@ pub(super) fn value_and_gradient(q: &Implicit, x: I3) -> Option<(Ivl, I3)> {
     evaluate(q, enclosed(x)).map(|(f, g, _)| (f.v, values(g)))
 }
 
+/// The gradient of the implicit function of a cone, cylinder or sphere at `x`, with its rate
+/// (not unit); `None` for any other kind.
+pub(super) fn gradient(q: &Implicit, x: Dv) -> Option<Dv> {
+    evaluate(q, x).map(|(_, g, _)| g)
+}
+
 /// Whether every point of `x` is on the quadric's own nappe where it is on its implicit
 /// equation: a cone's radius `r + t z` there proved non-negative (the equation holds the
 /// other nappe too), as [`meet`] asks of its roots; a sphere's always.
