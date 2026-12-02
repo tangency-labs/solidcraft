@@ -30,9 +30,9 @@ pub(crate) fn thread_size_references(source: &str) -> Vec<String> {
     if is_literal_thread_size(source) { Vec::new() } else { crate::text_params::references(source) }
 }
 
+/// A designation the thread service reads is the size itself, not an expression to evaluate.
 fn is_literal_thread_size(source: &str) -> bool {
-    crate::parse_tapped_thread(source).is_some()
-        || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+    crate::read_thread(source).is_ok()
 }
 
 impl FeatureKind {
@@ -409,6 +409,11 @@ impl Document {
 
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
+        self.free_d_names().next().unwrap_or_else(|| "d1".into())
+    }
+
+    /// Available model parameter names in order, including when an edit adds several inputs.
+    pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
         let driven: Vec<&str> = self
@@ -422,8 +427,7 @@ impl Document {
             .map(String::as_str)
             .collect();
         let taken = numbers_after("d", self.taken_names().chain(driven));
-        let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
-        format!("d{n}")
+        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).

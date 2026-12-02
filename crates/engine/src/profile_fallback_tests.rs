@@ -424,3 +424,139 @@ fn a_region_a_change_makes_a_twin_of_another_keeps_building() {
         assert!(changed < before, "the bite grew into the right half: {before} to {changed}");
     }
 }
+
+/// The area (mm²) of the lens inside a circle of radius 20 and one of radius 10 whose centres are
+/// 25 mm apart, worked out once, to 1e-9, from the closed form for two circles of radii r1, r2 at
+/// distance d: r1² acos((d² + r1² - r2²) / (2 d r1)) + r2² acos((d² + r2² - r1²) / (2 d r2)) -
+/// sqrt((r1 + r2 - d)(d + r1 - r2)(d - r1 + r2)(d + r1 + r2)) / 2.
+const LENS: f64 = 52.241930206;
+
+/// A circle `c1` (radius 20 at the origin) crossed at its top by a circle `c2` (radius 10 at
+/// (0, 25)), and a circle `c3` (radius 3) whose centre lies 6.5 mm below `c2`'s and `d` to its
+/// right. On d = 20 mm `c3` stands apart; on d = 8 mm it covers the right corner of the lens inside
+/// both circles and cuts it into two pieces, both inside `c1` and inside `c2`.
+fn lens_and_moving_circle(d: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": d}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "s"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 25], "radius": 10}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c2", "fixed": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 18.5], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c3"], "type": "diameter", "value": "6 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2.center", "c3.center"], "type": "distance_x", "value": "d"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2.center", "c3.center"], "type": "distance_y", "value": "6.5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The lens of [`lens_and_moving_circle`], picked by its index, is saved by the sides of its
+/// curves (inside `c1`, inside `c2`: the regions beside it have the same curves). When `c3` moves
+/// in and cuts it, both pieces lie inside `c1` and inside `c2`: no profile lies so exactly, and
+/// neither piece is a better match than the other. Together they are the lens, so the extrude
+/// builds both, with a note, where it failed "unknown profile inside c1, inside c2".
+#[test]
+fn a_sided_pick_cut_into_pieces_builds_its_pieces() {
+    let mut s = lens_and_moving_circle("20 mm");
+    let lens = indices_at(&s, &[[0.0, 17.5]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": lens, "distance": 2, "name": "E"}));
+    assert_eq!(result(&s, "E"), (None, None));
+    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains("\"sided_curves\""), "the pick is saved by the sides of its curves: {saved}");
+    let expected = LENS * 2.0;
+    assert!((volume(&s) - expected).abs() < 0.05, "volume {} (expected {expected})", volume(&s));
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "8 mm"}));
+    let (error, warning) = result(&s, "E");
+    assert_eq!(error, None, "the extrude keeps its body");
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains("is cut by another curve now; using the 2 pieces inside it"), "{warning}");
+    assert!((volume(&s) - expected).abs() < 0.05, "volume {} (expected {expected})", volume(&s));
+}
+
+/// The lens of two circles (`c1` radius 20, `c2` radius 10, centres 25 mm apart along the
+/// direction (0.6, 0.8)) with a circle `c3` of radius 0.5 inside it, a hole of the lens; all three
+/// follow `c1`'s centre, which lies `t` right of the origin and 30 mm above it. Three fixed lines
+/// `l1`–`l3` stand near (50, 30): on t = 120 mm they cross only each other, far from the
+/// circles; on t = 50 mm all three run right across the lens and cross inside it, so they cut it
+/// into seven pieces, one of them a small triangle bounded by the three lines alone.
+fn lens_with_island_and_lines(t: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": t}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "s"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [120, 30], "radius": 20}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "40 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "distance_x", "value": "t"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "distance_y", "value": "30 mm"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [135, 50], "radius": 10}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "type": "diameter", "value": "20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "c2.center"], "type": "distance_x", "value": "15 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "c2.center"], "type": "distance_y", "value": "20 mm"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [131.52, 45.36], "radius": 0.5}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c3"], "type": "diameter", "value": "1 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "c3.center"], "type": "distance_x", "value": "11.52 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "c3.center"], "type": "distance_y", "value": "15.36 mm"}));
+    for (id, points) in [("l1", [[47.6, 51.8], [71.6, 33.8]]), ("l2", [[54.0, 42.0], [67.6, 46.8]]), ("l3", [[60.4, 37.2], [61.2, 51.6]])] {
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The lens of [`lens_with_island_and_lines`], picked by its index, is saved by the sides of its
+/// curves. When it moves onto the lines, they cut it into seven pieces; the middle triangle
+/// touches neither `c1` nor `c2` but shares its lines with the pieces around it, so it is taken
+/// too, and the extrude is the whole lens again, where it had a hole in the middle. The disc inside
+/// `c3`, a hole of the lens when it was picked, touches no curve of the pieces around it and stays
+/// a hole.
+#[test]
+fn a_sided_pick_cut_into_pieces_keeps_a_middle_piece_and_its_island_hole() {
+    let mut s = lens_with_island_and_lines("120 mm");
+    let lens = indices_at(&s, &[[129.9, 43.2]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": lens, "distance": 2, "name": "E"}));
+    assert_eq!(result(&s, "E"), (None, None));
+    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains("\"sided_curves\""), "the pick is saved by the sides of its curves: {saved}");
+    let expected = (LENS - std::f64::consts::PI * 0.25) * 2.0;
+    assert!((volume(&s) - expected).abs() < 0.05, "volume {} (expected {expected})", volume(&s));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "50 mm"}));
+    let (error, warning) = result(&s, "E");
+    assert_eq!(error, None, "the extrude keeps its body");
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains("is cut by another curve now; using the 7 pieces inside it (islands inside it stay holes)"), "{warning}");
+    assert!((volume(&s) - expected).abs() < 0.05, "volume {} (expected {expected})", volume(&s));
+}
+
+/// [`half_and_bite`] with a fixed line `l2` from (2, 5) to (12, 5): on r2 = 2 mm it ends inside the
+/// right half; on r2 = 5.5 mm its end lies inside `c2`, which crosses `l1`, so the line cuts the
+/// right half into a piece above it (bounded by `c1`, `c2` and `l2`, not `l1`) and one below.
+/// The right half, picked by its index, is saved by its curves and their sides; after the change
+/// those curves bound twins (the left half, and the pieces of `c2` inside `c1`), and none lies on
+/// the saved sides. The extrude builds both pieces, as an extrude of the right half made on
+/// 5.5 mm without the line does, where it failed "profiles of s are bounded by exactly the curves".
+#[test]
+fn a_curve_pick_with_sides_cut_into_pieces_builds_its_pieces() {
+    let built = {
+        let mut s = half_and_bite("5.5 mm");
+        run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": [{"point": [5, 0]}], "distance": 2, "name": "E"}));
+        volume(&s)
+    };
+    let mut s = half_and_bite("2 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "s"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 5], [12, 5]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l2", "fixed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let half = indices_at(&s, &[[5.0, 0.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": half, "distance": 2, "name": "E"}));
+    assert_eq!(result(&s, "E"), (None, None));
+    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains("\"curves\"") && saved.contains("\"sides\"") && !saved.contains("l2"), "saved by its curves and their sides: {saved}");
+    run(&mut s, "parameters.change", json!({"name": "r2", "expression": "5.5 mm"}));
+    let (error, warning) = result(&s, "E");
+    assert_eq!(error, None, "the extrude keeps its body");
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains("is cut by another curve now; using the 2 pieces inside it"), "{warning}");
+    let changed = volume(&s);
+    assert!((changed - built).abs() < 1e-3, "{changed} after the change, {built} built so");
+}

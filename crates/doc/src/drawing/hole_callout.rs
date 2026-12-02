@@ -19,10 +19,12 @@
 //!   feature made but not in the model as it is now was removed by a later feature, and reads as
 //!   failed with that reason. A bore whose wall is no longer of the feature's diameter, or whose
 //!   flat floor is no longer at its depth, was changed by a later feature that kept its faces'
-//!   names (an offset face, a scale), and reads as failed too; a drill point's cone and the
-//!   counterbore or countersink are not checked. The depth is the feature's, measured from the
-//!   face the hole starts on, which must still start it just outside its widest rim: a hole whose
-//!   start face a later cut, press-pull or boss moved or covered reads as failed. So does a
+//!   names (an offset face, a scale), and reads as failed too; a modelled tapped hole's wall may
+//!   be at its thread's own size instead, which the thread sets it to before cutting its groove
+//!   (`eval_thread.rs`); a drill point's cone and the counterbore or countersink are not checked.
+//!   The depth is the feature's, measured from the face the hole starts on, which must still
+//!   start it just outside its widest rim: a hole whose start face a later cut, press-pull or
+//!   boss moved or covered reads as failed. So does a
 //!   through hole with anything of its body on its axis as far as it drills (a later join that
 //!   closed it, or a plug across its mouth, which closes its start); a hole a later feature put
 //!   material in off its axis, which says where from exact levels along the hole (its start,
@@ -33,13 +35,15 @@
 //!   looked for where the move put it, and `start` and `direction` are in the frame of the model
 //!   as it is now (of the hole's own component, the same for every placement of it). A body
 //!   moved any other way reads as failed.
-//! - A tapped hole takes any thread the Hole feature takes (ISO metric, UNC/UNF, G, Rp), by its
-//!   standard designation however it was typed (`m8X1` is `M8x1`, the coarse `M8x1.25` is `M8`),
-//!   with the tolerance class and hand the feature keeps (`M22x1-6H-LH`, `1/4-20 UNC-2B-LH`). With
-//!   its own thread depth, the drill gets a line of its own and the thread line that depth, both
-//!   from the face the hole starts on: the feature counts its thread from below any counterbore
-//!   or countersink, so the callout adds that recess. A thread that reaches the floor of a blind
-//!   hole is one line.
+//! - A tapped hole takes any thread the Hole feature takes (a thread of any series with an
+//!   internal side, read by the kernel's thread service: [`crate::tapped_thread`]), by the
+//!   service's designation of its size however it was typed (`m8X1` is `M8x1`, the coarse
+//!   `M8x1.25` is `M8`), with the tolerance class and hand the feature keeps (`M22x1-6H-LH`,
+//!   `1/4-20 UNC-2B-LH`), left where the designation ends in `LH` (`M8x1-LH`), as the feature
+//!   cuts it. With its own thread depth, the drill gets a line of its own and the
+//!   thread line that depth, both from the face the hole starts on: the feature counts its thread
+//!   from below any counterbore or countersink, so the callout adds that recess. A thread that
+//!   reaches the floor of a blind hole is one line.
 //! - A hole in sheet metal reads as failed, not supported yet: the sheet is rebuilt from its own
 //!   record with the hole in it, so no face is named after the hole.
 //! - `count` is the feature's holes, and with them the copies that later Patterns and Mirrors of
@@ -143,7 +147,8 @@ pub struct HoleCallout {
     /// The tapped thread's tolerance class as the feature keeps it (`6H`, `2B`), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_class: Option<String>,
-    /// The tapped thread's hand, right or left: present with `thread`.
+    /// The tapped thread's hand, right or left, as the feature cuts it (left where its designation
+    /// ends in `LH`): present with `thread`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hand: Option<ThreadHand>,
     /// The thread's depth when the feature gives it one, from the face the hole starts on as the
@@ -455,7 +460,7 @@ fn measure(
     copying: bool,
     lumps: &[String],
 ) -> Result<Resolution> {
-    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, modeled, .. } = &f.kind else {
+    let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     // Measured as the evaluator drills it: a hole at sketch points in its sketch's frame, meeting
@@ -502,26 +507,37 @@ fn measure(
             Form::Countersink { diameter: length(cs_diameter, "countersink diameter")?, angle: angle(cs_angle, "countersink angle")? }
         }
     };
-    // Any thread the feature takes, by its standard designation however it was typed (ISO 965-1
-    // and ISO 261: `M8x1`, a coarse thread without its pitch, `M8`), with the class and hand the
-    // feature keeps. Eval refuses a class the thread doesn't take; a hand-edited file is checked
-    // again here, and a hole's thread is never both hands.
-    let tapped = match thread {
-        Some(t) => match crate::parse_tapped_thread(t).filter(|_| t.trim().len() <= 32) {
-            Some(tapped) => Some(tapped),
-            None => return Err(DocError::Invalid("the hole's thread is not one a tapped hole takes (ISO metric, UNC, UNF, G or Rp)".into())),
-        },
-        None => None,
-    };
+    // Any thread the feature takes, by the thread service's designation of its size however it was
+    // typed (ISO 965-1 and ISO 261: `M8x1`, a coarse thread without its pitch, `M8`), with the class
+    // and hand the feature keeps. Eval refuses a class the thread doesn't take; a hand-edited file
+    // is checked again here, and a hole's thread is never both hands.
+    let tapped = thread
+        .as_deref()
+        .map(crate::tapped_thread)
+        .transpose()
+        .map_err(|why| DocError::Invalid(format!("the hole's thread is not one a tapped hole takes: {why}")))?;
     let thread_class = match (thread_class, &tapped) {
         (Some(class), Some(tapped)) => {
-            tapped.check_class(class).map_err(DocError::Invalid)?;
+            tapped.check_tapped_class(class).map_err(DocError::Invalid)?;
             Some(class.clone())
         }
         _ => None,
     };
+    // A modelled tapped hole's thread sets the wall to the thread's own size before it cuts the
+    // groove (`eval_thread.rs`): to its minor diameter, the middle of the class's limits with a
+    // class, else the basic one; the wall left between the turns of the groove is there. A taper
+    // thread's hole keeps its drill, as does one of a design saved before then (`face_as_drawn`).
+    let sized = match &tapped {
+        Some(t) if *modeled && !*face_as_drawn && t.taper.is_none() => t.modelled_crest_diameter(true, thread_class.as_deref()).ok(),
+        _ => None,
+    }
+    .map(|d| d / 2.0);
+    // The hand the feature cuts its thread with (`eval_thread.rs`): the one it keeps, left where
+    // the designation ends in `LH` (`M8x1-LH`). The designation shown names the size alone, and
+    // the text writes the hand after it.
     let hand = match (&tapped, hand) {
         (Some(_), ThreadHand::Both) => return Ok(Resolution::Failed { reason: "a tapped hole's thread is right- or left-hand, never both".into() }),
+        (Some(t), _) if t.left_hand => Some(ThreadHand::Left),
         (Some(_), h) => Some(*h),
         (None, _) => None,
     };
@@ -547,7 +563,7 @@ fn measure(
     let thread_depth = thread_depth.map(|t| t + recess).filter(|t| t.is_finite());
     // The face it starts on, named in the model before it (where the feature drilled it).
     let start_face = crate::naming::face_names_at(before, &[at]).into_iter().next().unwrap_or_default();
-    let Some(made) = bore_floor(&own, &bore, at, dir, r, depth) else {
+    let Some(made) = bore_floor(&own, &bore, at, dir, (r, sized), depth) else {
         // A sheet is rebuilt from its own record with the hole in it, so the hole's faces aren't
         // named after it.
         let reason = if in_sheet(before, at, dir, r) {
@@ -562,9 +578,9 @@ fn measure(
     drop(frames);
     let m = crate::mat_mul(&motion(&made.body)?, &frame);
     let (start, direction) = (crate::apply_point(&m, at), crate::apply_vector(&m, dir));
-    let Some(now) = bore_floor(after, &bore, start, direction, r, depth) else {
+    let Some(now) = bore_floor(after, &bore, start, direction, (r, sized), depth) else {
         let holes: Vec<Vec3> = spots.iter().map(|p| crate::apply_point(&m, *p)).collect();
-        let reason = if stray_bore(after, f.id, &holes, direction, r) {
+        let reason = if stray_bore(after, f.id, &holes, direction, sized.map_or(r, |s| s.max(r))) {
             "a later feature removed or moved the hole (only a Move of its body is followed)"
         } else {
             "a later feature removed the hole"
@@ -1085,10 +1101,13 @@ fn cosine(a: Vec3, b: Vec3) -> f64 {
 
 /// The bore whose faces' names start with `prefix` ([`bore_prefix`]) at `at` (drilled along
 /// `dir`, of radius `r`, `depth` deep when blind) in `st`, and whether it keeps a floor: a face of
-/// the bore across its axis below the start, the flat bottom or the drill point. `None` when no face of that bore is there
-/// at all.
-fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth: Option<f64>) -> Option<Bore> {
+/// the bore across its axis below the start, the flat bottom or the drill point. Its wall is at `r`,
+/// or at `sized`, the radius a modelled tapped hole's thread set it to. `None` when no face of that
+/// bore is there at all.
+fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f64, Option<f64>), depth: Option<f64>) -> Option<Bore> {
     use solidcraft_kernel::FaceSurface;
+    // The widest and the narrowest radius the wall may be at.
+    let (widest, narrowest) = sized.map_or((r, r), |s| (s.max(r), s.min(r)));
     let (mut wall, mut floor, mut changed) = (false, false, false);
     let (mut body, mut outward) = (None, None);
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
@@ -1108,13 +1127,16 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
                 Some(FaceSurface::Cylinder { axis, radius, .. }) if cosine(Vec3::from(axis), dir).abs() > 1.0 - 1e-6 => Some(radius),
                 _ => None,
             };
-            changed |= cylinder.is_some_and(|radius| (radius - r).abs() > 1e-4 * (1.0 + r));
+            changed |= cylinder.is_some_and(|radius| {
+                let apart = |w: f64| (radius - w).abs() > 1e-4 * (1.0 + w);
+                apart(r) && sized.is_none_or(apart)
+            });
             let v = spot.point - at;
             let along = affine::distance_along(at.into(), dir.into(), spot.point.into());
             let off = (v - dir * along).len();
             // On this hole's axis and below its start (or above `at` on a coaxial cylindrical
             // bore wall whose slanted or curved entry face rises above the entry point).
-            if off > r * 1.001 + 1e-6 || (cylinder.is_none() && along <= 0.0) {
+            if off > widest * 1.001 + 1e-6 || (cylinder.is_none() && along <= 0.0) {
                 continue;
             }
             // A flat bottom or a drill point lies across the axis. Only a face of no known surface
@@ -1128,7 +1150,7 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
                     true
                 }
                 Some(FaceSurface::Cone { axis, .. }) if cosine(Vec3::from(axis), dir).abs() > 1.0 - 1e-6 => true,
-                _ => off < r * 0.999 - 1e-6,
+                _ => off < narrowest * 0.999 - 1e-6,
             };
             if across {
                 floor = true;
@@ -1818,7 +1840,7 @@ mod tests {
     /// BTUSALLC/solidcraft issue 20: the thread's designation is the catalogue's, however typed.
     #[test]
     fn a_metric_thread_is_shown_by_its_standard_designation() {
-        let shown = |t: &str| crate::parse_tapped_thread(t).map(|t| t.designation);
+        let shown = |t: &str| crate::tapped_thread(t).ok().map(|t| t.designation);
         assert_eq!(shown(" m8x1 ").as_deref(), Some("M8x1"));
         assert_eq!(shown("M8X1").as_deref(), Some("M8x1"));
         assert_eq!(shown("M8").as_deref(), Some("M8"));

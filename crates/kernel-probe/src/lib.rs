@@ -22,10 +22,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, Side};
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
+use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
-    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody,
-    UnitNormal, Validity,
+    BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind,
+    HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology,
+    Primitive, StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -284,8 +285,14 @@ impl HeldBody for ProbeBox {
         Some(Ok(std::sync::Arc::new(moved)))
     }
 
-    fn check(&self) -> Option<Result<Validity, BackendError>> {
+    fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<Validity, BackendError>> {
         Some(Ok(Validity::Valid))
+    }
+
+    fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        let [dx, dy, dz] = [0, 1, 2].map(|k| self.max[k] - self.min[k]);
+        let centroid = [0, 1, 2].map(|k| (self.min[k] + self.max[k]) / 2.0);
+        Some(Ok(HeldMass { volume: dx * dy * dz, area: 2.0 * (dx * dy + dy * dz + dz * dx), centroid }))
     }
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
@@ -427,6 +434,22 @@ impl HeldKernel for ProbeKernel {
         )
     }
 
+    fn extrude(
+        &self,
+        plane: &Plane,
+        regions: &[Region2],
+        start: f64,
+        end: f64,
+        _sides: ExtrudeSides<'_>,
+    ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        // Rectangles on a plane square to the axes extrude to boxes; the probe takes nothing else.
+        regions
+            .iter()
+            .map(|r| extruded_rectangle(plane, r, start, end).map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>))
+            .collect::<Option<Vec<_>>>()
+            .map(Ok)
+    }
+
     fn restore(&self, stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         if stored.version != VERSION {
             return Some(Err(BackendError::Invalid(format!("a body of {}, not {VERSION}", stored.version))));
@@ -446,6 +469,45 @@ impl HeldKernel for ProbeKernel {
         };
         Some(Ok(intersect(a, b).map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn HeldBody>)))
     }
+}
+
+/// The box `region` on `plane` makes extruded from `start` to `end` along the plane's normal,
+/// when the plane's axes are the world's and the region is a rectangle along them with no
+/// holes; `None` for anything else.
+fn extruded_rectangle(plane: &Plane, region: &Region2, start: f64, end: f64) -> Option<ProbeBox> {
+    let along_an_axis =
+        |v: Vec3| [v.x, v.y, v.z].iter().filter(|c| c.abs() == 1.0).count() == 1 && [v.x, v.y, v.z].iter().filter(|c| **c == 0.0).count() == 2;
+    if !region.holes.is_empty() || region.outer.segs.len() != 4 || !along_an_axis(plane.x) || !along_an_axis(plane.y) {
+        return None;
+    }
+    let normal = Vec3 {
+        x: plane.x.y * plane.y.z - plane.x.z * plane.y.y,
+        y: plane.x.z * plane.y.x - plane.x.x * plane.y.z,
+        z: plane.x.x * plane.y.y - plane.x.y * plane.y.x,
+    };
+    let mut corners = Vec::new();
+    for seg in &region.outer.segs {
+        let Seg2::Line { a, b } = *seg else { return None };
+        // Each side runs along one of the plane's axes.
+        if (a.x != b.x) == (a.y != b.y) {
+            return None;
+        }
+        for q in [a, b] {
+            for h in [start, end] {
+                let at = |o: f64, x: f64, y: f64, n: f64| o + q.x * x + q.y * y + h * n;
+                corners.push([
+                    at(plane.origin.x, plane.x.x, plane.y.x, normal.x),
+                    at(plane.origin.y, plane.x.y, plane.y.y, normal.y),
+                    at(plane.origin.z, plane.x.z, plane.y.z, normal.z),
+                ]);
+            }
+        }
+    }
+    let lo = |i: usize| corners.iter().map(|c| c[i]).fold(f64::INFINITY, f64::min);
+    let hi = |i: usize| corners.iter().map(|c| c[i]).fold(f64::NEG_INFINITY, f64::max);
+    // Four sides along the axes that close make a rectangle only if each corner is a box corner.
+    let on_box = corners.iter().all(|c| (0..3).all(|i| c[i] == lo(i) || c[i] == hi(i)));
+    on_box.then(|| ProbeBox::new([lo(0), lo(1), lo(2)], [hi(0), hi(1), hi(2)])).flatten()
 }
 
 #[cfg(test)]
