@@ -466,7 +466,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Physical material (and with it the appearance) of bodies.
             Material {
                 index: usize,
-                editor: crate::material_editor::Editor,
+                /// Boxed like the other large dialog forms (`refs`, `placement`): with a card's schema 2
+                /// draft it would make every dialog kind as large as this one.
+                editor: Box<crate::material_editor::Editor>,
             },
             /// Section Analysis: cut the view by a plane, moved along its normal.
             Section {
