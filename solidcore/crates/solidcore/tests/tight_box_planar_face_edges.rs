@@ -189,3 +189,135 @@ fn sphere_faces_keep_the_box_of_every_entity_without_re_solving_edges() {
     assert_box(&tight, corners(&every_entity_s_box(&k, &clipped)), 1e-12);
     assert_eq!(k.work_counters.face_extreme_control_points(), 0);
 }
+
+/// #25037: cutting successive holes into a plate reuses earlier holes' memoized face boxes
+/// across bodies and across kernels sharing `SharedMemos`, with zero edge solves on the
+/// plate's rims and bit-for-bit agreement with an uncached kernel (`memoize_curve_caches = false`).
+#[test]
+fn incremental_hole_bounds_reuses_face_memo_and_matches_uncached() {
+    let mut k = Kernel {
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    let mut k_off = Kernel {
+        memoize_curve_caches: false,
+        ..Kernel::default()
+    };
+
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 30.0, 10.0).unwrap();
+    let mut prev_hits = 0u64;
+    for i in 0..4 {
+        let centre = Point3::new(10.0 + 12.0 * f64::from(i), 15.0, -1.0);
+        let tool = create_cylinder(&mut k, centre, 2.5, 12.0).unwrap();
+        b = boolean_difference(&mut k, b, tool).unwrap();
+
+        let (tight, solves) = tight_box_and_solves(&k, &b);
+        let uncached = calculate_tight_bounding_box(&k_off, &b).unwrap();
+        assert_eq!(corners(&tight), corners(&uncached), "hole {i}");
+        assert_box(&tight, [0.0, 0.0, 0.0, 60.0, 30.0, 10.0], 1e-12);
+        assert_eq!(solves, 0, "hole {i}");
+
+        let (_, hits, _) = k.face_box_memo_stats();
+        if i > 0 {
+            assert!(
+                hits > prev_hits,
+                "hole {i}: expected face box memo hits to grow past {prev_hits}, got {hits}"
+            );
+        }
+        prev_hits = hits;
+    }
+
+    // A second kernel sharing `SharedMemos` hits every cached hole wall on the first call.
+    let mut k2 = Kernel {
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    k2.share_memos(&k.shared_memos());
+    let (_, hits_before, _) = k2.face_box_memo_stats();
+    let tight2 = calculate_tight_bounding_box(&k2, &b).unwrap();
+    let (_, hits_after, _) = k2.face_box_memo_stats();
+    assert_eq!(
+        corners(&tight2),
+        corners(&calculate_tight_bounding_box(&k_off, &b).unwrap())
+    );
+    assert!(
+        hits_after >= hits_before + 4,
+        "expected >= 4 shared face memo hits, got {hits_before} -> {hits_after}"
+    );
+
+    // Querying a standalone face upgrades a `Contained` entry to `Exact`, and matches uncached.
+    for f in bp1::faces(&b, None).unwrap() {
+        let exact = qf3::calculate_tight_bounding_box(&k, &b, f).unwrap();
+        let exact_off = qf3::calculate_tight_bounding_box(&k_off, &b, f).unwrap();
+        assert_eq!(corners(&exact), corners(&exact_off));
+    }
+    // Keep `k_off` strictly uncached (no memo entries populated).
+    k_off.memoize_curve_caches = false;
+    assert_eq!(k_off.face_box_memo_stats(), (0, 0, 0));
+    assert_eq!(k_off.curve_box_memo_stats(), (0, 0, 0));
+}
+
+/// #25037: curved edges (e.g. cylinder rims and tilted/general B-splines) and curved faces
+/// (e.g. a torus) reuse the shared curve/face tight-box memos across kernels and match the
+/// uncached tight box bit-for-bit, including when a planar curve skips perpendicular solves
+/// along its constant axis.
+#[test]
+fn curve_and_curved_face_tight_box_memos_hit_and_match_uncached() {
+    use solidcore::primitive::api_primitives::create_torus;
+
+    let mut k = Kernel {
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    let k_off = Kernel {
+        memoize_curve_caches: false,
+        ..Kernel::default()
+    };
+
+    // Cylinder has two planar rim circles in z = 3 and z = 23 (exercising both curve memo
+    // and the certified-loose-box constant-axis skip).
+    let cyl = create_cylinder(&mut k, Point3::new(1.0, 2.0, 3.0), 5.0, 20.0).unwrap();
+    let cyl_box_1 = calculate_tight_bounding_box(&k, &cyl).unwrap();
+    let cyl_box_off = calculate_tight_bounding_box(&k_off, &cyl).unwrap();
+    assert_eq!(corners(&cyl_box_1), corners(&cyl_box_off));
+    assert_box(&cyl_box_1, [-4.0, -3.0, 3.0, 6.0, 7.0, 23.0], 1e-9);
+
+    let (entries, _, misses) = k.curve_box_memo_stats();
+    assert!(
+        entries >= 2 && misses >= 2,
+        "entries={entries}, misses={misses}"
+    );
+
+    // A second kernel sharing `SharedMemos` hits the cached rim curves on a fresh body copy.
+    let mut k2 = Kernel {
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    k2.share_memos(&k.shared_memos());
+    let cyl_copy = create_cylinder(&mut k2, Point3::new(1.0, 2.0, 3.0), 5.0, 20.0).unwrap();
+    let (_, hits_before, _) = k2.curve_box_memo_stats();
+    let cyl_box_2 = calculate_tight_bounding_box(&k2, &cyl_copy).unwrap();
+    let (_, hits_after, _) = k2.curve_box_memo_stats();
+    assert_eq!(corners(&cyl_box_2), corners(&cyl_box_off));
+    assert!(
+        hits_after >= hits_before + 2,
+        "expected >= 2 shared curve memo hits, got {hits_before} -> {hits_after}"
+    );
+
+    // Torus exercises general `FaceBox::Exact` memoization in `brep::calculate_tight_bounding_box`.
+    let torus = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
+    let t_box_1 = calculate_tight_bounding_box(&k, &torus).unwrap();
+    let t_box_off = calculate_tight_bounding_box(&k_off, &torus).unwrap();
+    assert_eq!(corners(&t_box_1), corners(&t_box_off));
+    assert_box(&t_box_1, [-13.0, -13.0, -3.0, 13.0, 13.0, 3.0], 1e-9);
+
+    let (_, face_hits_before, _) = k2.face_box_memo_stats();
+    let torus_copy = create_torus(&mut k2, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
+    let t_box_2 = calculate_tight_bounding_box(&k2, &torus_copy).unwrap();
+    let (_, face_hits_after, _) = k2.face_box_memo_stats();
+    assert_eq!(corners(&t_box_2), corners(&t_box_off));
+    assert!(
+        face_hits_after > face_hits_before,
+        "expected shared face Exact memo hit on torus, got {face_hits_before} -> {face_hits_after}"
+    );
+}

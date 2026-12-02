@@ -668,6 +668,51 @@ pub fn calculate_bounding_box_in(
     Ok(face_box)
 }
 
+/// Loose face bounding box reusing edge loose boxes already computed by
+/// [`crate::query::brep::calculate_tight_bounding_box`].
+pub(crate) fn calculate_bounding_box_with_edges(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
+) -> Result<Extent3d> {
+    let mut face_box = Extent3d::new();
+
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
+    let u_deg = surface.degree_with_nurb(k, SurfParamType::U)?;
+    let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
+
+    if u_deg == 1 || v_deg == 1 {
+        for v in super::p2::face_vertices(b, f, false, None)? {
+            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+            v_box.expand_absolute(vertex::tolerance(b, v)?);
+            face_box = face_box.union(&v_box);
+        }
+
+        for e in topology_traverser::face_edges(b, f)? {
+            if let Some(&cached) = edge_boxes.get(&e) {
+                if b.edge(e)?.curve.is_some() {
+                    let mut e_box = cached;
+                    e_box.expand_absolute(edge::tolerance(b, e)?);
+                    face_box = face_box.union(&e_box);
+                }
+            } else if let Some(curve) = edge::curve(b, e)? {
+                let mut e_box = curve
+                    .calculate_bounding_box(k, &edge::interval(b, e)?, NORMAL_BOX, true)?
+                    .normal
+                    .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "missing edge box"))?;
+                e_box.expand_absolute(edge::tolerance(b, e)?);
+                face_box = face_box.union(&e_box);
+            }
+        }
+    } else {
+        face_box = surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?)?;
+    }
+
+    Ok(face_box)
+}
+
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
 /// pair out): `Some` on success, `None` on any failure but a cancellation, which gives up the
 /// proof rather than the operation ([`proved_bounding_box`], `boolean::apart`).
