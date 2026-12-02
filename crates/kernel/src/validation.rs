@@ -167,7 +167,7 @@ impl Operand {
     fn record(&self) -> &Arc<Record> {
         match self {
             Operand::Record(r) => r,
-            Operand::Held(h) => h.record(std::panic::Location::caller()),
+            Operand::Held(h) => &h.record(std::panic::Location::caller()).brep,
         }
     }
 }

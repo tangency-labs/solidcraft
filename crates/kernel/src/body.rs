@@ -33,7 +33,7 @@ pub(crate) enum RecordCell {
 /// A transformed record gets its own box even when the topology is unchanged.
 #[derive(Debug)]
 pub(crate) struct SharedRecord {
-    brep: std::sync::Arc<Brep>,
+    pub(crate) brep: std::sync::Arc<Brep>,
     loose_bounds: std::sync::OnceLock<Aabb3>,
 }
 
@@ -1398,7 +1398,7 @@ impl Body {
         match &self.record {
             RecordCell::Held(h) => match h.body.tolerance() {
                 Some(t) => t,
-                None => h.record(std::panic::Location::caller()).tolerance,
+                None => h.record(std::panic::Location::caller()).brep.tolerance,
             },
             RecordCell::Ready(_) | RecordCell::Moved(_) => self.record.arc().tolerance,
         }
@@ -1423,7 +1423,7 @@ impl Body {
         match &self.record {
             RecordCell::Held(h) => match h.topology() {
                 Some(t) => BodyTopology::Held(t),
-                None => BodyTopology::Record(h.record(std::panic::Location::caller())),
+                None => BodyTopology::Record(&h.record(std::panic::Location::caller()).brep),
             },
             RecordCell::Ready(_) | RecordCell::Moved(_) => BodyTopology::Record(self.record.topology()),
         }
