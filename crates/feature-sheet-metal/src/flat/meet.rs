@@ -10,7 +10,7 @@
 //! Deviations: none (no upstream counterpart). No recursion. [`shared_edge_ways`] reads each pair
 //! of its regions' lines once; [`overlap_across`] reads each segment of its regions' outer loops
 //! once, halving a curve's span until its reach is known to [`REACH`]
-//! ([`Region2::extent_along`], at most [`solidcore::prism::profile::MAX_EXTENT_PIECES`] pieces).
+//! ([`Region2::extent_along`], at most the kernel's piece limit).
 
 use super::Zone;
 use super::layout::loop_box;
