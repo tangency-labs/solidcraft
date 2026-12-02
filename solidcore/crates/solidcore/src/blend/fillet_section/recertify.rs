@@ -1086,6 +1086,7 @@ pub(crate) fn net_of_definition(
 /// One span of a definition's net, as [`net_of_definition`] makes it: its homogeneous rows
 /// `W P` and weights `W` (4 along s by `ld` across, `[i * ld + j]`, from the lower station
 /// to the higher), its certificate and `ld`.
+#[derive(Clone)]
 pub(crate) struct DefinitionSpan {
     pub(crate) homog: Vec<Vec3>,
     pub(crate) weights: Vec<f64>,

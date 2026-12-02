@@ -10,15 +10,17 @@
 //!
 //! [`wedge_at_middle`] is the angle between those two normals, evaluated the same way.
 //!
+//! [`sides_kept_along_chains`] keeps that choice on one side along a tangent chain of edges, so
+//! a chamfer's sizes never change sides where one of its edges runs on into the next.
+//!
 //! [`widest_wedge_bound`] is enclosed, not evaluated: an upper bound on the wedge between an
 //! edge's faces anywhere along it, by interval enclosures of the faces' normals along their
 //! trim curves, branch and bound over the edge's parameter. No recursion: the pieces are a
 //! list, at most [`MAX_WEDGE_PIECES`].
 
 use crate::math::det;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::BinaryHeap;
 
-use crate::blend::blend_refusal::runs_on_into;
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_over_box, NurbsCurve,
 };
@@ -29,18 +31,14 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
+use crate::query::edge_turn::turn_at;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2::outer_faceuse;
-use crate::topology::{edge, vertexuse, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{Brep, Kernel, Result, SolidError, Vec3};
 
 const OP: &str = "blend::chamfer_side::faces_along";
-/// The tangency angle (10 degrees, matching `fillet_executive::session::two_offsets::TANGENCY`)
-/// within which two edges in a chamfer pass form a tangent chain.
-const CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
-/// Minimum lean difference for an edge to break a tie when seeding a tangent chain's side.
-const LEAN_TIE: f64 = 1e-9;
 
 fn invalid(why: &'static str) -> SolidError {
     SolidError::invalid_input(OP, why)
@@ -90,195 +88,6 @@ pub fn faces_along(k: &Kernel, b: &mut Brep, e: EdgeId, dir: Vec3) -> Result<[(F
     Ok([(f0, n0.dot(dir)), (f1, n1.dot(dir))])
 }
 
-fn eu_start_vertex(b: &Brep, u: EdgeuseId) -> Result<Option<VertexId>> {
-    match eu1::vertexuse(b, u)? {
-        Some(vu) => vertexuse::vertex(b, vu),
-        None => Ok(None),
-    }
-}
-
-/// Given `e_a` with chosen chamfer side `fa`, return the face of its tangent neighbour `e_b`
-/// meeting it at smooth vertex `v` that lies on the same side of the chain.
-fn same_side_across_vertex(
-    k: &Kernel,
-    b: &mut Brep,
-    e_a: EdgeId,
-    fa: FaceId,
-    e_b: EdgeId,
-    v: VertexId,
-) -> Result<FaceId> {
-    let ua0 =
-        edge::blend_edgeuse(k, b, e_a)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
-    let ua1 = eu1::radial(b, ua0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
-    let fa0 =
-        eu1::face(b, ua0)?.ok_or_else(|| invalid("an edge use of the edge bounds no face"))?;
-    let ub0 =
-        edge::blend_edgeuse(k, b, e_b)?.ok_or_else(|| invalid("the edge has no blend edge use"))?;
-    let ub1 = eu1::radial(b, ub0)?.ok_or_else(|| invalid("the edge lies on one face only"))?;
-    let fb0 =
-        eu1::face(b, ub0)?.ok_or_else(|| invalid("an edge use of the edge bounds no face"))?;
-    let fb1 =
-        eu1::face(b, ub1)?.ok_or_else(|| invalid("an edge use of the edge bounds no face"))?;
-
-    if fb0 == fa && fb1 != fa {
-        return Ok(fb0);
-    }
-    if fb1 == fa && fb0 != fa {
-        return Ok(fb1);
-    }
-
-    let (ua, ua_mate) = if fa == fa0 { (ua0, ua1) } else { (ua1, ua0) };
-    let ua_starts = eu_start_vertex(b, ua)? == Some(v);
-    let ua_mate_starts = eu_start_vertex(b, ua_mate)? == Some(v);
-    let ub0_starts = eu_start_vertex(b, ub0)? == Some(v);
-    let ub1_starts = eu_start_vertex(b, ub1)? == Some(v);
-    if ua_starts != ua_mate_starts && ub0_starts != ub1_starts {
-        return Ok(if ub0_starts == ua_starts { fb1 } else { fb0 });
-    }
-
-    let param_at_v = |b: &Brep, e: EdgeId| -> Result<f64> {
-        let ivl = b.edge(e)?.interval;
-        if edge::end_vertex(b, e)? == Some(v) && edge::start_vertex(b, e)? != Some(v) {
-            Ok(ivl.max())
-        } else {
-            Ok(ivl.min())
-        }
-    };
-    let ta = param_at_v(b, e_a)?;
-    let tb = param_at_v(b, e_b)?;
-    let (_, na) = outward(k, b, ua, ta)?;
-    let (_, nb0) = outward(k, b, ub0, tb)?;
-    let (_, nb1) = outward(k, b, ub1, tb)?;
-    Ok(if na.dot(nb0) >= na.dot(nb1) { fb0 } else { fb1 })
-}
-
-/// Choose the face each edge's first chamfer size runs along for `edges` facing `dir`, keeping
-/// one coherent side across every tangent chain in `edges` (#24773).
-///
-/// For each tangent-connected component of `edges`, the first edge whose two faces lean clearly
-/// apart along `dir` (falling back to the component's first edge) chooses its side as
-/// [`faces_along`] does (`l1 > l0`), and that side is carried across every smooth vertex in the
-/// component so asymmetric chamfers never swap sides at a smooth Join.
-///
-/// # Errors
-/// Those of [`faces_along`] and [`runs_on_into`].
-pub fn faces_along_chains(
-    k: &Kernel,
-    b: &mut Brep,
-    edges: &[EdgeId],
-    dir: Vec3,
-) -> Result<Vec<FaceId>> {
-    if !(dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite()) {
-        return Err(invalid("the direction is finite"));
-    }
-    let mut leans = Vec::new();
-    let mut ends = Vec::new();
-    for &e in edges {
-        leans.push(faces_along(k, b, e, dir)?);
-        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
-    }
-
-    let mut adj: Vec<Vec<(VertexId, usize)>> = vec![Vec::new(); edges.len()];
-    for (i, &e) in edges.iter().enumerate() {
-        let meets = |(j, other): (usize, &[Option<VertexId>; 2])| {
-            let mine = ends.get(i).into_iter().flatten().flatten();
-            j != i && mine.into_iter().any(|v| other.contains(&Some(*v)))
-        };
-        if !ends.iter().enumerate().any(meets) {
-            continue;
-        }
-        for (v, f) in runs_on_into(k, b, e, CHAIN_TANGENCY, false)? {
-            let Some(j) = edges.iter().position(|&x| x == f) else {
-                continue;
-            };
-            if i == j {
-                continue;
-            }
-            if let Some(list) = adj.get_mut(i) {
-                if !list.iter().any(|&(_, nb)| nb == j) {
-                    list.push((v, j));
-                }
-            }
-            if let Some(list) = adj.get_mut(j) {
-                if !list.iter().any(|&(_, nb)| nb == i) {
-                    list.push((v, i));
-                }
-            }
-        }
-    }
-
-    let mut chosen: Vec<Option<FaceId>> = vec![None; edges.len()];
-    let mut seen = vec![false; edges.len()];
-    for start in 0..edges.len() {
-        if seen.get(start).copied().unwrap_or(true) {
-            continue;
-        }
-        // Collect this tangent-connected component.
-        let mut members = Vec::new();
-        let mut q = VecDeque::new();
-        if let Some(slot) = seen.get_mut(start) {
-            *slot = true;
-        }
-        q.push_back(start);
-        while let Some(u) = q.pop_front() {
-            members.push(u);
-            if let Some(nbs) = adj.get(u) {
-                for &(_, nb) in nbs {
-                    if !seen.get(nb).copied().unwrap_or(true) {
-                        if let Some(slot) = seen.get_mut(nb) {
-                            *slot = true;
-                        }
-                        q.push_back(nb);
-                    }
-                }
-            }
-        }
-        members.sort_unstable();
-        let seed = members
-            .iter()
-            .copied()
-            .find(|&idx| {
-                leans
-                    .get(idx)
-                    .is_some_and(|&[(_, l0), (_, l1)]| (l1 - l0).abs() > LEAN_TIE)
-            })
-            .unwrap_or(start);
-        let Some(&[(f0, l0), (f1, l1)]) = leans.get(seed) else {
-            return Err(invalid("missing face lean for chamfer chain seed"));
-        };
-        let seed_face = if l1 > l0 { f1 } else { f0 };
-        if let Some(slot) = chosen.get_mut(seed) {
-            *slot = Some(seed_face);
-        }
-        let mut walk = VecDeque::new();
-        walk.push_back(seed);
-        while let Some(u) = walk.pop_front() {
-            let (Some(&eu), Some(fu)) = (edges.get(u), chosen.get(u).copied().flatten()) else {
-                continue;
-            };
-            let nbs: Vec<(VertexId, usize)> = adj.get(u).cloned().unwrap_or_default();
-            for (v, nb) in nbs {
-                if chosen.get(nb).copied().flatten().is_some() {
-                    continue;
-                }
-                let Some(&enb) = edges.get(nb) else {
-                    continue;
-                };
-                let fnb = same_side_across_vertex(k, b, eu, fu, enb, v)?;
-                if let Some(slot) = chosen.get_mut(nb) {
-                    *slot = Some(fnb);
-                }
-                walk.push_back(nb);
-            }
-        }
-    }
-
-    chosen
-        .into_iter()
-        .map(|f| f.ok_or_else(|| invalid("unassigned chamfer chain side")))
-        .collect()
-}
-
 /// The wedge between the two faces of `e` at the middle of its interval: the angle, in radians
 /// from 0 to pi, between their outward unit normals there (the normals [`faces_along`] leans,
 /// at the binormal points of the edge's blend edge use and its radial mate). Evaluated, not
@@ -296,6 +105,126 @@ pub fn wedge_at_middle(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
     let (_, n0) = outward(k, b, u0, t)?;
     let (_, n1) = outward(k, b, u1, t)?;
     Ok(det::acos(n0.dot(n1).clamp(-1.0, 1.0)))
+}
+
+/// How far (radians) one of a chamfer's edges may turn from running straight on into another at
+/// a vertex they share for [`sides_kept_along_chains`] to take it as running on from it: 2
+/// degrees, the angle within which SolidCraft's tangent chain runs an edge on into the next.
+pub const SIDES_CHAIN_TURN: f64 = crate::math::PI / 90.0;
+
+/// How far apart an edge's two leans must be for [`sides_kept_along_chains`] to let that edge
+/// set its chain's side: far above the rounding of a unit normal, so that the face that leans
+/// more is the same on every copy of the body.
+pub const SIDES_LEAN_APART: f64 = 1e-9;
+
+/// The face of each of `edges` a two-sided chamfer's first size is along, `leans` each edge's
+/// two faces with how far each leans along the chooser's direction ([`faces_along`]), kept on
+/// one side along every tangent chain the edges make.
+///
+/// Each edge on its own takes the face that leans more (the first where both lean alike). But
+/// where an edge runs on into another (they share a vertex, one turns less than
+/// [`SIDES_CHAIN_TURN`] from running straight on into the other there) and they share a face,
+/// their chamfers are one chamfer, and its sizes cannot change sides at that vertex: the two
+/// bevels would not meet there at any size. So along such a chain the side is set once, by its
+/// first edge in `edges` whose leans differ by more than [`SIDES_LEAN_APART`] (its first edge
+/// where none does), and carried on from edge to edge: an edge whose faces include the face the
+/// previous one takes its first size on takes it on that face too, and one whose faces include
+/// the face the previous one takes its second size on takes its first on its other face. A notch
+/// cut through a rounded rim: its edge in the top face, on the round and down the side all share
+/// the notch's wall, which keeps the second size all along, though on the side both faces are
+/// vertical and lean alike (#24995).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for `leans` not one per edge; the topology's and the edge
+/// directions' errors ([`crate::query::edge_turn::turn_at`]).
+pub fn sides_kept_along_chains(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+) -> Result<Vec<FaceId>> {
+    if edges.len() != leans.len() {
+        return Err(invalid("one pair of leaning faces per edge"));
+    }
+    let mut first: Vec<FaceId> = leans
+        .iter()
+        .map(|&[(f0, l0), (f1, l1)]| if l1 > l0 { f1 } else { f0 })
+        .collect();
+    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::new();
+    for &e in edges {
+        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    }
+    let apart = |i: &usize| {
+        leans
+            .get(*i)
+            .is_some_and(|&[(_, l0), (_, l1)]| (l1 - l0).abs() > SIDES_LEAN_APART)
+    };
+    let roots = (0..edges.len())
+        .filter(apart)
+        .chain((0..edges.len()).filter(|i| !apart(i)));
+    let mut set = vec![false; edges.len()];
+    for root in roots {
+        match set.get_mut(root) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        let mut queue = vec![root];
+        let mut next = 0;
+        while let Some(&i) = queue.get(next) {
+            next += 1;
+            let (Some(&e), Some(&[(f0, _), (f1, _)]), Some(&fi), Some(at)) =
+                (edges.get(i), leans.get(i), first.get(i), ends.get(i))
+            else {
+                continue;
+            };
+            let second = if fi == f0 { f1 } else { f0 };
+            for (j, (&g, other)) in edges.iter().zip(&ends).enumerate() {
+                if j == i || set.get(j) != Some(&false) {
+                    continue;
+                }
+                let Some(&[(g0, _), (g1, _)]) = leans.get(j) else {
+                    continue;
+                };
+                let side = if g0 == fi || g1 == fi {
+                    fi
+                } else if g0 == second {
+                    g1
+                } else if g1 == second {
+                    g0
+                } else {
+                    continue;
+                };
+                if !runs_on(k, b, e, g, at, other)? {
+                    continue;
+                }
+                if let (Some(f), Some(s)) = (first.get_mut(j), set.get_mut(j)) {
+                    *f = side;
+                    *s = true;
+                }
+                queue.push(j);
+            }
+        }
+    }
+    Ok(first)
+}
+
+/// Whether edge `g` (ends `other`) runs on from edge `e` (ends `at`) at a vertex they share,
+/// turning less than [`SIDES_CHAIN_TURN`] from straight on there.
+fn runs_on(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    g: EdgeId,
+    at: &[Option<VertexId>; 2],
+    other: &[Option<VertexId>; 2],
+) -> Result<bool> {
+    for &v in at.iter().flatten() {
+        if other.contains(&Some(v)) && turn_at(k, b, e, g, v)?.is_some_and(|t| t < SIDES_CHAIN_TURN)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An upper bound on the widest wedge along an edge ([`widest_wedge_bound`]).
@@ -608,6 +537,38 @@ mod tests {
         assert!(faces_along(&k, &mut b, e, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
     }
 
+    /// [`sides_kept_along_chains`] carries a side on only where an edge runs on into the next:
+    /// the box's top front edge and its front right upright meet square, so the upright keeps
+    /// its own choice, the first of its faces where they lean alike (given here as the front,
+    /// which the top front edge takes its second size on, so a side carried on would be the
+    /// right). Leans not one per edge are refused.
+    #[test]
+    fn a_square_corner_carries_no_side_on() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let near = |b: &Brep, p: Vec3| {
+            b.edge_list()
+                .iter()
+                .copied()
+                .find(|&e| edge_closest_point(&k, b, e, p).unwrap().closest.distance < 1e-12)
+                .unwrap()
+        };
+        let top_front = near(&b, Vec3::new(0.5, 0.0, 1.0));
+        let upright = near(&b, Vec3::new(1.0, 0.0, 0.5));
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let top_leans = faces_along(&k, &mut b, top_front, up).unwrap();
+        let [(a, la), (c, lc)] = top_leans;
+        let (top, front) = if la > lc { (a, c) } else { (c, a) };
+        let [(u0, _), (u1, _)] = faces_along(&k, &mut b, upright, up).unwrap();
+        let right = if u0 == front { u1 } else { u0 };
+        let upright_leans = [(front, 0.0), (right, 0.0)];
+        let first =
+            sides_kept_along_chains(&k, &b, &[top_front, upright], &[top_leans, upright_leans])
+                .unwrap();
+        assert_eq!(first, vec![top, front]);
+        assert!(sides_kept_along_chains(&k, &b, &[top_front, upright], &[top_leans]).is_err());
+    }
+
     /// The faces of every edge of a box meet square: the wedge at its middle is a right angle.
     #[test]
     fn the_wedge_at_a_box_edge_s_middle_is_a_right_angle() {
@@ -719,29 +680,5 @@ mod tests {
             assert!(w.wedge >= right && w.wedge - right < 1e-6, "{e:?}: {w:?}");
         }
         assert_eq!(rims, 2);
-    }
-
-    /// `faces_along_chains` agrees with `faces_along` on isolated sharp edges, handles empty
-    /// input, and rejects a non-finite direction.
-    #[test]
-    fn faces_along_chains_matches_faces_along_on_box_edges() {
-        let mut k = Kernel::default();
-        let (mut b, e) = box_top_front(&mut k);
-        assert!(
-            faces_along_chains(&k, &mut b, &[], Vec3::new(0.0, 0.0, 1.0))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(faces_along_chains(&k, &mut b, &[e], Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
-
-        let dir = Vec3::new(0.0, 0.0, 1.0);
-        let all = b.edge_list().to_vec();
-        let chain_faces = faces_along_chains(&k, &mut b, &all, dir).unwrap();
-        assert_eq!(chain_faces.len(), all.len());
-        for (&edge, &chosen) in all.iter().zip(&chain_faces) {
-            let [(f0, l0), (f1, l1)] = faces_along(&k, &mut b, edge, dir).unwrap();
-            let expected = if l1 > l0 { f1 } else { f0 };
-            assert_eq!(chosen, expected);
-        }
     }
 }

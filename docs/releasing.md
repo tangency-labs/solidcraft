@@ -15,6 +15,12 @@ Every release asset, binary, installer product name and package uses the SolidCr
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
+because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
+the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
+`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
+that updater shipped (from 0.56), and say so in that release's notes.
+
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
 `solidcraft-linux-x86_64.AppImage`, and listed in `SHA256SUMS.txt`. The README's Download section
@@ -344,20 +350,21 @@ published while the secret was missing or expired, submit it afterwards with
 
 `release.yml`'s `python` job builds the Python client's one wheel (`python/`,
 [python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
-downloads on first use, with `packaging/python/wheels.sh`. The macOS, Linux and FreeBSD packages
-carry the launcher as `solidcraft-cli` (one engine binary per package), so those package jobs write
-the real CLI alone. Windows keeps the real CLI in its package: its archive is made from the portable
-zip's signed `solidcraft-cli.exe`.
+downloads on first use, with `packaging/python/wheels.sh`. Every desktop package carries the
+launcher as `solidcraft-cli` (one engine binary per package), so the package jobs write the real CLI
+alone. On Windows the launcher starts `solidcraft.exe --cli`, which delay-loads `opengl32.dll`, so it
+runs on Server Core too; the real CLI is signed with the other binaries as `solidcraft-cli-full.exe`
+and zipped alone as `solidcraft-cli.exe`.
 
 | Package job | CLI archive |
 |---|---|
 | `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
 | `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
-| `packaging/windows/package.ps1` (its portable zip) | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
 | the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
 
-`wheels.sh` copies the Linux and FreeBSD archives, rebuilds the Windows one from the portable zip's
-real CLI, and generates the bindings from the Linux x86_64 one.
+`wheels.sh` copies the Linux, FreeBSD and Windows archives and generates the bindings from the
+Linux x86_64 one.
 
 The client finds them by these names in the release `v<version>` and checks each against
 `SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the
@@ -442,8 +449,9 @@ and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSU
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release
 workflow's Windows jobs Authenticode-sign through [SignPath Foundation](https://signpath.org)
 (organization `fa603ff4-c702-404b-8588-a524371c7a4e`, project `solidcraft`). Each architecture
-sends two signing requests: `solidcraft.exe` and `solidcraft-cli.exe` first,
-so the MSI, the portable zip and the plain `.exe` are made from signed binaries, then the MSI. Each
+sends two signing requests: `solidcraft.exe`, `solidcraft-cli.exe` (the launcher) and
+`solidcraft-cli-full.exe` (the real CLI) first, so the MSI, the portable zip, the plain `.exe` and
+the CLI zip are made from signed binaries, then the MSI. Each
 request uploads the files as a workflow artifact, SignPath fetches and signs it, and the job checks
 that every file came back signed. Without the secret (forks) the jobs build unsigned as before.
 

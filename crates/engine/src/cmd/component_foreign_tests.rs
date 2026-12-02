@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used)]
 use crate::{ForeignCopy, Session};
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 

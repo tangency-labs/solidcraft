@@ -38,6 +38,7 @@
 //! | [`OffsetGeometryCreation::default_tangency_tol_radians`]    | the constructor's `m_dTangencyTolRadians` (half a degree in the fork's tangency-labs/smlib@2e1bb8c; opt-in) |
 //! | `first_cut_from_far_end` (private)                          | the fork's cut-first-from-the-far-end choice in `TrimExtendedEdge` (tangency-labs/smlib@2e1bb8c; opt-in) |
 //! | `offset_vertex_image` (private)                             | not upstream: a vertex's image on its face's offset (WR-736; opt-in) |
+//! | `grazing_end` (private)                                      | not upstream: an end where a neighbour's offset grazes the curve, on the three surfaces (solidcore#3495) |
 //! | `passages_on_one_turn`, `middle_passage` (private)          | not upstream: a vertex image the continued curve passes on several turns, taken on the edge's (WR-736) |
 //!
 //! Deviations:
@@ -92,6 +93,11 @@
 //!   angle that classed no neighbour tangent there), and `extend_trim_edges` gives an edge whose two uses are on one surface (a
 //!   seam), with UV curves a period apart, the extended UV curve moved onto the other use's
 //!   side instead of a drop (`same_surface_twin`). Solidcore-native, no fork commit.
+//! - **A grazing neighbour's end (solidcore#3495).** Where no neighbour's offset cuts an
+//!   offset edge's curve at its vertex but one meets it at a shallow angle (its cut taken
+//!   for a touch), `trim_extended_edge` ends the curve where its two surfaces and that
+//!   neighbour's offset meet, solved on the three surfaces (`grazing_end`), not at the old
+//!   vertex's drop onto the curve. Solidcore-native, no fork commit.
 //! - **Object handles.** Every `SmObject*` (topology, curves, surfaces) is a caller
 //!   handle `O` ([`ClassObject`] + [`SolutionObject`]), as in
 //!   [`proto_topology`](crate::topology::proto_topology) and the topology intersector.
@@ -758,7 +764,8 @@ pub trait OffsetExecutive<O> {
     /// Not upstream: whether the new surfaces of a local operation cross along original
     /// edge use `original`'s edge (certified on every normal section,
     /// `reach::LocalReach::crossing`), though its faces may have been tangent in the
-    /// input; `false` unless the adapter says so.
+    /// input, or an inset shell's wall offset crosses the open face it was tangent to
+    /// along that edge (`reach::opening_crossing`); `false` unless the adapter says so.
     fn crosses_at(&self, original: O) -> bool {
         let _ = original;
         false
@@ -5359,6 +5366,9 @@ impl OffsetGeometryCreation {
             let mut last_face: Option<O> = None;
             // (WR-666) each adjacent face's candidates in `solutions`
             let mut face_solutions: Vec<(usize, usize)> = Vec::new();
+            // (not upstream, #3495) the adjacent faces' extended surfaces that cut the curve
+            // nowhere
+            let mut uncut: Vec<(O, Extent2d)> = Vec::new();
             for &off_adj_eu in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
@@ -5390,6 +5400,7 @@ impl OffsetGeometryCreation {
                     tol_3d,
                 ))?
                 else {
+                    uncut.push((ext_surface, ext_domain));
                     continue;
                 };
 
@@ -5470,6 +5481,9 @@ impl OffsetGeometryCreation {
                         }
                     }
                 }
+                if face_solutions.last().is_some_and(|&(lo, hi)| lo == hi) {
+                    uncut.push((ext_surface, ext_domain));
+                }
             } // end iter every sOffAdjEU
 
             // Not upstream: beside an edge tangent in the input whose new surfaces cross
@@ -5511,6 +5525,21 @@ impl OffsetGeometryCreation {
                     None,
                     SolutionRequested::All,
                 )?;
+                // (not upstream, #3495) where a neighbour's offset meets the curve at so
+                // shallow an angle that its cut is taken for a touch, the end is where the
+                // three surfaces meet, not the vertex's drop
+                if let Some(met) = self.grazing_end(
+                    k,
+                    brep,
+                    executive,
+                    [Some(base_edgeuse), other_base_edgeuse],
+                    curve_3d,
+                    &uncut,
+                    &solutions,
+                    tol_3d,
+                )? {
+                    solutions = met;
+                }
             }
 
             // search every solution for the one closest to the BaseVertex to use as the trimPoint
@@ -5983,6 +6012,106 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(true)
+    }
+
+    /// Not upstream (#3495): the end of an offset edge's curve `curve_3d` at a vertex where
+    /// no neighbour's offset cuts it, but where a neighbour's offset meets it at a shallow
+    /// angle (`uncut`: the neighbours' extended surfaces and domains whose cuts were taken for
+    /// touches, or that gave none). `drops` are the vertex's drops onto the curve, the end
+    /// otherwise taken.
+    ///
+    /// The vertex lies where the curve's two offset surfaces (those of `edgeuses`' faces)
+    /// meet the neighbour's. Where the neighbour's offset is all but tangent to one of the
+    /// curve's own, the curve runs into it at a shallow angle: a cut found to the tolerance
+    /// is fixed along the curve only to the tolerance over that angle's sine, and the drop of
+    /// the old vertex is not the meeting at all. At a loft from a circle to a rectangle, the
+    /// faces either side of a ruling from a corner are tangent at the circle and cross along
+    /// the rest: the offsets of the two meet the floor's plane 3.2e-4 either side of their
+    /// meeting, and the loops gained slivers there that the validity check refused as
+    /// cusps. The three surfaces' common point, solved on the surfaces themselves
+    /// ([`Surface::local_surface_surface_intersect_xyz`]) from the drop nearest the
+    /// vertex, is fixed to rounding over that sine.
+    ///
+    /// Returns the curve's points nearest that common point, taken where the solve meets all
+    /// three surfaces within `tol` (the edge's tolerance), the point lies on the curve within
+    /// it, and it lies no farther from the drop than the offset distance (an offset vertex
+    /// moves no farther from its edge's offset); `None` otherwise (the drops stand), and
+    /// where the edge has no offset on both its faces.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and solves.
+    #[allow(clippy::too_many_arguments)]
+    fn grazing_end<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        edgeuses: [Option<O>; 2],
+        curve_3d: O,
+        uncut: &[(O, Extent2d)],
+        drops: &SolutionArray<O>,
+        tol: f64,
+    ) -> Result<Option<SolutionArray<O>>> {
+        if uncut.is_empty() {
+            return Ok(None);
+        }
+        let Some(drop) = drops
+            .as_slice()
+            .iter()
+            .min_by(|a, b| a.start.solution_value.total_cmp(&b.start.solution_value))
+        else {
+            return Ok(None);
+        };
+        let from = curve_of(brep, curve_3d)?.evaluate_point(k, drop.start.param(0)?)?;
+        // the curve's two offset surfaces, extended
+        let mut own: Vec<(Surface, Extent2d)> = Vec::with_capacity(2);
+        for eu in edgeuses {
+            let Some(off_eu) = eu.and_then(|eu| executive.offset_edgeuse(eu)) else {
+                return Ok(None);
+            };
+            let Some(face) = brep.edgeuse_face(off_eu)? else {
+                return Ok(None);
+            };
+            let Some(surface) = brep.face_surface(face)? else {
+                return Ok(None);
+            };
+            let (ext, domain) = executive.get_create_extended_surface(k, brep, surface)?;
+            own.push((surface_of(brep, ext)?.clone(), domain));
+        }
+        let [(s1, d1), (s2, d2)] = &own[..] else {
+            return Ok(None);
+        };
+        let reach = self.offset_distance().abs();
+        let mut best: Option<(f64, Point3)> = None;
+        for (ext, domain) in uncut {
+            let s3 = surface_of(brep, *ext)?.clone();
+            let (found, sss) = s1.local_surface_surface_intersect_xyz::<NoObject>(
+                k, d1, s2, d2, &s3, domain, from, None,
+            )?;
+            if !found || sss.start.solution_value.is_nan() || sss.start.solution_value > tol {
+                continue;
+            }
+            let at = s1.evaluate_point(k, Point2::new(sss.start.param(0)?, sss.start.param(1)?))?;
+            let moved = distance(at, from);
+            if moved <= reach && best.is_none_or(|(d, _)| moved < d) {
+                best = Some((moved, at));
+            }
+        }
+        let Some((_, at)) = best else {
+            return Ok(None);
+        };
+        let on_curve = Self::point_solve(
+            k,
+            brep,
+            curve_3d,
+            SolverOperation::Minimize,
+            at,
+            tol,
+            None,
+            SolutionRequested::All,
+        )?;
+        Ok((!on_curve.is_empty()).then_some(on_curve))
     }
 
     /// Not upstream: whether `vertex` is smooth and every face at it moves by the one
@@ -6942,9 +7071,34 @@ impl OffsetGeometryCreation {
         // `δ`), so the nearest midpoint decides nothing. The edge is the cut on the curved
         // face's own side, where the plane is extended past its edge; the other lies on the
         // curved surface's continuation past its old tangent line.
-        let curved_side = if executive.crosses_at(edgeuse)
-            && brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?
-        {
+        //
+        // Not upstream (solidcraft#13704): where a shell's wall offset crosses the open
+        // face it was tangent to, the edge is the cut on the open face's own side of the
+        // old edge, certified to exist there (`reach::opening_crossing`); a cut on the
+        // other side lies on the open face's continuation, inside the wall's own offset.
+        let crossing_tangent = executive.crosses_at(edgeuse)
+            && brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?;
+        let open_use = if crossing_tangent {
+            let shell_faces = executive.shell_faces();
+            let mut open_use = None;
+            for u in [edgeuse, other_edgeuse] {
+                if brep
+                    .edgeuse_face(u)?
+                    .is_some_and(|f| contains(&shell_faces, &f))
+                {
+                    open_use = Some(u);
+                }
+            }
+            open_use
+        } else {
+            None
+        };
+        let curved_side = if let Some(open_use) = open_use {
+            Some((
+                edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?,
+                brep.edgeuse_middle_binormal(k, open_use)?,
+            ))
+        } else if crossing_tangent {
             let plane = |h: O| -> Result<bool> {
                 Ok(matches!(surface_of(brep, h)?.kind(), SurfaceKind::Plane(_)))
             };
@@ -7702,14 +7856,18 @@ impl OffsetGeometryCreation {
             .ok_or(dangling("edge use without edge"))?;
 
         // A tangent edge between an offset face and a shell face can't be closed by
-        // extension: bridge it below.
+        // extension: bridge it below. Not upstream (solidcraft#13704): unless the offset,
+        // run straight on past the edge, is certified to cross the shell face
+        // (`OffsetExecutive::crosses_at`): that edge is mated, as one whose faces meet at
+        // an angle is.
         let shell_faces = executive.shell_faces();
         let gap_edgeuses = (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse);
         let shell_tangent_gap = match gap_edgeuses {
             (Some(other_orig), Some(off), Some(other_off)) => {
                 let on_shell = |face: Option<O>| face.is_some_and(|f| contains(&shell_faces, &f));
-                on_shell(brep.edgeuse_face(original_edgeuse)?)
-                    != on_shell(brep.edgeuse_face(other_orig)?)
+                !executive.crosses_at(original_edgeuse)
+                    && on_shell(brep.edgeuse_face(original_edgeuse)?)
+                        != on_shell(brep.edgeuse_face(other_orig)?)
                     && brep.edgeuse_is_tangent_sector(
                         k,
                         original_edgeuse,

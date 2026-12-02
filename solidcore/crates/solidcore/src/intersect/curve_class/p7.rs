@@ -782,13 +782,14 @@ impl<O: ClassObject> CurveClassification<O> {
             // The interval's own coincident edge keeps the relief it had unless its
             // control polygon provably leaves the strip beside the seam; a shared
             // boundary's other side is relieved only by the whole-definition proof.
-            let mut on_curve = match own {
+            let own_proof = match own {
                 Some(ivl) => {
                     self.coincident_span_lies_on_curve(k, geometry, ivl, near_miss_dist_3d)?
-                        != Some(false)
                 }
-                None => false,
+                None => None,
             };
+            let mut on_curve = own.is_some() && own_proof != Some(false);
+            let mut proved_span = own.filter(|_| own_proof == Some(true));
             if !on_curve && pc.object().is_some() {
                 for adjacent in self.intervals() {
                     let shared_start =
@@ -806,8 +807,14 @@ impl<O: ClassObject> CurveClassification<O> {
                         )? == Some(true)
                     {
                         on_curve = true;
+                        proved_span = Some(adjacent);
                         break;
                     }
+                }
+            }
+            if let Some(span) = proved_span {
+                if self.seam_ends_at_neighbor(k, geometry, pc, span, t, near_miss_dist_3d)? {
+                    return Ok(false);
                 }
             }
             let threshold = if on_curve && !self.edge_runs_beside(k, geometry, pc)? {
@@ -940,6 +947,69 @@ impl<O: ClassObject> CurveClassification<O> {
         Ok(native_curve_in_strip(
             other, domain, origin, across, threshold,
         ))
+    }
+
+    /// A tolerance classification at a seam's end may pick the nearby endpoint
+    /// of another face's seam. The short boundary edge joining the two splits
+    /// the same material boundary at both seams. Use the certified seam span's
+    /// actual endpoint if it lies at this parameter, the candidate does not
+    /// end that span, and their connecting edge bounds both seam faces.
+    #[allow(clippy::too_many_arguments)]
+    fn seam_ends_at_neighbor(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        pc: &PointClassification<O>,
+        span: &CurveInterval<O>,
+        t: f64,
+        threshold: f64,
+    ) -> Result<bool> {
+        let (Some((b, EntityRef::Vertex(v))), Some((other_b, EntityRef::Edge(seam))), Some(curve)) = (
+            pc.object().and_then(|o| geometry.topology_entity(o)),
+            span.mid.object().and_then(|o| geometry.topology_entity(o)),
+            self.curve().and_then(|o| geometry.curve(o)),
+        ) else {
+            return Ok(false);
+        };
+        if !std::ptr::eq(b, other_b) {
+            return Ok(false);
+        }
+        let [start, end] = [edge::start_vertex(b, seam)?, edge::end_vertex(b, seam)?];
+        if start == Some(v) || end == Some(v) {
+            return Ok(false);
+        }
+        let faces = edge::faces(b, seam, None)?;
+        let &[face] = faces.as_slice() else {
+            return Ok(false);
+        };
+        if !edge::face_on_both_sides(b, seam, face)? {
+            return Ok(false);
+        }
+        let Some(at) = ignored(curve.evaluate_point(k, t))? else {
+            return Ok(false);
+        };
+        let incident = vertex::edges(b, v, None)?;
+        for &bridge in &incident {
+            let Some(neighbor) = edge::other_vertex(b, bridge, Some(v))? else {
+                continue;
+            };
+            let on_seam = b.vertex(neighbor)?.point.distance(at) < threshold;
+            if !on_seam || ![start, end].contains(&Some(neighbor)) {
+                continue;
+            }
+            let bridge_faces = edge::faces(b, bridge, None)?;
+            let across = match *bridge_faces.as_slice() {
+                [first, second] if first == face => second,
+                [first, second] if second == face => first,
+                _ => continue,
+            };
+            for &e in &incident {
+                if edge::face_on_both_sides(b, e, across)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether an edge at the vertex end `pc` other than the curve's own edges runs beside

@@ -1,8 +1,9 @@
 //! Symmetry about a point (#1075): the origin (or any sketch point) picked as the third entity,
 //! or given as `point`. Each pair is joined by a construction line the point is the midpoint of.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, Sketch};
 

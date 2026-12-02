@@ -452,6 +452,10 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
     /// those crossings were the check's only refusal; empty otherwise.
     bands_crossing_past_ends: Vec<EdgeId>,
+    /// (not upstream, #24996) The pairs of blends one of whose rails lies on the other's
+    /// run-on past a free end of the other's edge, which the band check passed
+    /// ([`FilletSession::run_ons_along_rails`]): their target edges, two by two.
+    run_ons_along_rails: Vec<EdgeId>,
 }
 
 impl SessionObjects<'_> {
@@ -2090,6 +2094,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 bands_crossing_past_ends: Vec::new(),
+                run_ons_along_rails: Vec::new(),
             },
             _gn_scope: gn_scope,
         })
@@ -3545,6 +3550,18 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn bands_crossing_past_ends(&self) -> &[EdgeId] {
         &self.objects.bands_crossing_past_ends
+    }
+
+    /// Not upstream (#24996): the pairs of blends, two by two, one of whose rails lies on the
+    /// other's run-on (the part its trace extends past a free end of its edge, for the merge to
+    /// cut), as on collinear edges either side of a notch rounded at one radius: the two blends
+    /// are one surface there. The band check passes them, and most merge as one; where both
+    /// run-ons cut the faces at an end along one curve, the merge cannot relate it twice and
+    /// the session fails. Neither band reaches the other, so built one after the other they
+    /// take off what both together do.
+    #[must_use]
+    pub fn run_ons_along_rails(&self) -> &[EdgeId] {
+        &self.objects.run_ons_along_rails
     }
 
     /// Not upstream (#10876): the session is the blend corner's Roll-over's second pass, the
@@ -5091,7 +5108,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         k: &mut Kernel,
         solver: FilletObject,
         only: Option<FilletObject>,
-    ) -> Result<Option<(f64, crate::blend::fillet_executive::FitKind)>> {
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
@@ -5105,7 +5122,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             .get_mut(id.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("solver is not live in this session"))?;
-        fit_size::largest_size_on_its_faces(k, self.target, current, only)
+        Ok(
+            fit_size::largest_size_on_its_faces(k, self.target, current, only)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                }
+            }),
+        )
     }
 
     fn creation_corner_leaves_face(
@@ -7178,13 +7206,18 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         solvers: &[FilletObject],
     ) -> Result<bool> {
         use crate::geom::global_solver::SolverOperation;
+        // a band's run: the run's edges with which of their ends are its ends, and its box
+        type Run = (Vec<(usize, [bool; 2])>, Option<Extent3d>);
         self.bands_crossing_past_ends.clear();
+        self.run_ons_along_rails.clear();
         let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
         let apart = 10.0 * tol;
         // Not the fork's (#22798): the pairs whose bands cross only past a free end of the
         // band's own edge (below), two by two; refused only once every other test passed,
         // and noted for the caller, which can build such a pair one blend after the other
         let mut crossing: Vec<EdgeId> = Vec::new();
+        // (#24996) the pairs whose rails lie on each other's run-ons, noted for the caller
+        let mut run_ons: Vec<EdgeId> = Vec::new();
         // Not the fork's (#18823): a band lies beside its edge and, past the edge's ends, beside
         // the edges its edge runs on into tangentially, up to the sections its corners placed.
         // Where a tangent chain's blends meet, their shared section crosses the chain where a
@@ -7269,7 +7302,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .iter()
             .map(|own| {
                 own.iter()
-                    .map(|(_, curve, _)| control_hull_box(curve))
+                    .map(|(_, curve, _)| band_hull_box(k, curve))
                     .collect()
             })
             .collect();
@@ -7279,8 +7312,33 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         // candidate filtering across all pairs does O(1) stack arithmetic
         let mut prepared_straight: BTreeMap<(usize, FaceId), Option<planar_bands::PreparedBand>> =
             BTreeMap::new();
+        // (#13611) a pair is judged only through a face both blends' rails lie on, or one
+        // blend's rail on a face the other rolled off: the blends with a rail on, or rolled
+        // off, each face
+        let mut on_face: BTreeMap<FaceId, BTreeSet<usize>> = BTreeMap::new();
+        for (j, own) in rails.iter().enumerate() {
+            for (face, _, _) in own {
+                on_face.entry(*face).or_default().insert(j);
+            }
+        }
+        for (j, faces) in rolled_off.iter().enumerate() {
+            for face in faces {
+                on_face.entry(*face).or_default().insert(j);
+            }
+        }
+        // band `b`'s run's ends and box, found once per band, not once per pair (#13611)
+        let mut runs: Vec<Option<Run>> = vec![None; edges.len()];
         for (a, &(edge_a, ends_a)) in edges.iter().enumerate() {
-            for (b, &(edge_b, ends_b)) in edges.iter().enumerate() {
+            let mut candidates: BTreeSet<usize> = BTreeSet::new();
+            for (face, _, _) in rails.get(a).map_or(&[][..], Vec::as_slice) {
+                if let Some(on) = on_face.get(face) {
+                    candidates.extend(on);
+                }
+            }
+            for b in candidates {
+                let Some(&(edge_b, ends_b)) = edges.get(b) else {
+                    continue;
+                };
                 if a == b || edge_a == edge_b {
                     continue;
                 }
@@ -7327,49 +7385,57 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 }
                 // band `b`'s run: its edge and the edges of its tangent chain that it meets
                 // (its band reaches past its ends only as far as the sections its corners
-                // placed), not edge `a`; an end of an edge of the run that no other edge of
-                // the run shares is an end of the run
-                let run: Vec<usize> = (0..edges.len())
-                    .filter(|&j| {
-                        j == b
-                            || (j != a
-                                && chains.get(j).is_some()
-                                && chains.get(j) == chains.get(b)
-                                && edges.get(j).is_some_and(|&(_, ends_j)| {
-                                    ends_j.iter().flatten().any(|v| ends_b.contains(&Some(*v)))
-                                }))
-                    })
-                    .collect();
-                let mut run_ends: Vec<(usize, [bool; 2])> = Vec::new();
-                for &j in &run {
-                    let Some(&(_, ends_j)) = edges.get(j) else {
-                        continue;
-                    };
-                    let mut at_end = [true, true];
-                    for (slot, v) in at_end.iter_mut().zip(ends_j) {
-                        *slot = v.is_none()
-                            || !run.iter().any(|&o| {
-                                o != j
-                                    && edges.get(o).is_some_and(|&(_, ends_o)| ends_o.contains(&v))
-                            });
-                    }
-                    run_ends.push((j, at_end));
-                }
-                // the run's box, where every edge of it has one
-                let mut run_box: Option<Extent3d> = None;
-                let mut every_box = true;
-                for &j in &run {
-                    match edge_boxes.get(j).and_then(|x| x.as_ref()) {
-                        Some(bx) => {
-                            run_box = Some(match run_box {
-                                Some(acc) => acc.union(bx),
-                                None => *bx,
-                            });
+                // placed; edge `a`, sharing no vertex with it, is not one); an end of an edge
+                // of the run that no other edge of the run shares is an end of the run
+                if runs.get(b).is_some_and(Option::is_none) {
+                    let run: Vec<usize> = (0..edges.len())
+                        .filter(|&j| {
+                            j == b
+                                || (chains.get(j).is_some()
+                                    && chains.get(j) == chains.get(b)
+                                    && edges.get(j).is_some_and(|&(_, ends_j)| {
+                                        ends_j.iter().flatten().any(|v| ends_b.contains(&Some(*v)))
+                                    }))
+                        })
+                        .collect();
+                    let mut run_ends: Vec<(usize, [bool; 2])> = Vec::new();
+                    for &j in &run {
+                        let Some(&(_, ends_j)) = edges.get(j) else {
+                            continue;
+                        };
+                        let mut at_end = [true, true];
+                        for (slot, v) in at_end.iter_mut().zip(ends_j) {
+                            *slot = v.is_none()
+                                || !run.iter().any(|&o| {
+                                    o != j
+                                        && edges
+                                            .get(o)
+                                            .is_some_and(|&(_, ends_o)| ends_o.contains(&v))
+                                });
                         }
-                        None => every_box = false,
+                        run_ends.push((j, at_end));
+                    }
+                    // the run's box, where every edge of it has one
+                    let mut run_box: Option<Extent3d> = None;
+                    let mut every_box = true;
+                    for &j in &run {
+                        match edge_boxes.get(j).and_then(|x| x.as_ref()) {
+                            Some(bx) => {
+                                run_box = Some(match run_box {
+                                    Some(acc) => acc.union(bx),
+                                    None => *bx,
+                                });
+                            }
+                            None => every_box = false,
+                        }
+                    }
+                    if let Some(slot) = runs.get_mut(b) {
+                        *slot = Some((run_ends, if every_box { run_box } else { None }));
                     }
                 }
-                let edge_box_b = if every_box { run_box } else { None };
+                let Some((run_ends, edge_box_b)) = runs.get(b).and_then(Option::as_ref) else {
+                    continue;
+                };
                 let edge_box_b = edge_box_b.as_ref();
                 let corners_b = corner_ends.get(b).map_or(&[][..], Vec::as_slice);
                 for (ia, (face_a, curve_a, kept_a)) in rails_a.iter().enumerate() {
@@ -7452,6 +7518,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                 continue;
                             }
                         }
+                        k.work_counters.add_band_pair_sampled();
                         let ivl_a = *kept_a;
                         let ivl_b = curve_b.natural_interval();
                         // Not the fork's (#18823): rail `b`'s band ends where its kept part
@@ -7591,6 +7658,38 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                     || on_rail.parameter >= kept_b.max()
                                     || band_ends_b.iter().any(|&q| (r - q).length() <= tol))
                             {
+                                // Not the fork's (#24996): past a free end of edge `b`, rail
+                                // `a`'s kept part lies on rail `b`'s run-on, the part the trace
+                                // extends past the edge's end for the merge to cut. The two
+                                // blends are one surface there (two rounds of one radius on
+                                // collinear edges, as either side of a notch in one edge): in
+                                // one merge, blend `b`'s extended face overlaps blend `a`'s, and
+                                // both cut the faces at `a`'s end along one curve, which the
+                                // merge cannot relate twice. Neither band reaches the other, so
+                                // the two built one after the other take off what both together
+                                // do: noted for the caller, which builds them so where the merge
+                                // fails; not refused, as most such pairs merge as one.
+                                if past_end.is_some()
+                                    && (r - p).length() <= tol
+                                    && matches!(
+                                        past_free_end(
+                                            k,
+                                            edge_curves.get(b),
+                                            corner_ends.get(b).map_or(&[][..], Vec::as_slice),
+                                            p,
+                                            tol,
+                                        ),
+                                        Ok(true)
+                                    )
+                                {
+                                    let pair = [edge_a, edge_b];
+                                    let noted = run_ons
+                                        .chunks(2)
+                                        .any(|c| c == pair || c == [edge_b, edge_a]);
+                                    if !noted {
+                                        run_ons.extend(pair);
+                                    }
+                                }
                                 continue; // past the section that ends the band
                             }
                             if let Some([q0, q1]) = past_end {
@@ -7769,6 +7868,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
+        self.run_ons_along_rails = run_ons;
         if crossing.is_empty() {
             return Ok(true);
         }
@@ -8125,6 +8225,24 @@ fn control_hull_box(curve: &crate::curve::curve::Curve) -> Option<Extent3d> {
         CurveKind::Line(l) => l.base_with_nurb().ok()?.control_polygon().ok()?,
         _ => return None,
     };
+    hull_of(&points, &weights)
+}
+
+/// The band check's box of a curve: [`control_hull_box`]'s, and for an ellipse (a hole's
+/// rim, #13611) the box of its rational B-spline's control polygon, which holds it as a
+/// B-spline's does.
+fn band_hull_box(k: &Kernel, curve: &crate::curve::curve::Curve) -> Option<Extent3d> {
+    use crate::curve::curve::CurveKind;
+    if !matches!(curve.kind(), CurveKind::Ellipse(_)) {
+        return control_hull_box(curve);
+    }
+    let (points, weights) = curve.bspline_part(k).ok()??.control_polygon().ok()?;
+    hull_of(&points, &weights)
+}
+
+/// The box of control points `points` with `weights`: `None` where a weight is not positive
+/// or a point not finite.
+fn hull_of(points: &[crate::math::Point3], weights: &[f64]) -> Option<Extent3d> {
     if weights.iter().any(|w| !(*w > 0.0 && w.is_finite())) {
         return None;
     }
@@ -8141,20 +8259,20 @@ fn control_hull_box(curve: &crate::curve::curve::Curve) -> Option<Extent3d> {
 }
 
 /// The band check's box of an edge: a box holding the part of `curve` over the edge's
-/// `interval`, for the curves [`control_hull_box`] bounds: the box of the control points of the spans that part covers
+/// `interval`, for the curves [`band_hull_box`] bounds: the box of the control points of the spans that part covers
 /// ([`crate::curve::curve::Curve::calculate_bounding_box`]). Those control points hold the
 /// curve over those spans (the convex hull property, span by span), so the box is a
 /// guaranteed bound as [`control_hull_box`]'s is. It is the box of an edge's own part of a
 /// longer curve: the edges a loft leaves on one curve of many spans, each on its span, are
 /// boxed round that span, not round the whole curve (#22590, where every one of 426 rim
 /// edges had the 538 mm box of the whole rim and no pair was pruned). `None` where
-/// [`control_hull_box`] gives none, or the box cannot be computed: that edge is not pruned.
+/// [`band_hull_box`] gives none, or the box cannot be computed: that edge is not pruned.
 fn edge_hull_box(
     k: &Kernel,
     curve: &crate::curve::curve::Curve,
     interval: &crate::geom::extent1d::Extent1d,
 ) -> Option<Extent3d> {
-    control_hull_box(curve)?;
+    band_hull_box(k, curve)?;
     let req = crate::nurbs::b_spline_curve::BoundingBoxRequest {
         normal: true,
         pseudo: false,
