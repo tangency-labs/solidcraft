@@ -219,12 +219,6 @@ mod tests {
         value.as_object_mut().unwrap().remove("irregularity");
         let read: CellGridSpec = serde_json::from_value(value).unwrap();
         assert_eq!(read.irregularity, 0.7);
-        assert_eq!(
-            read,
-            CellGridSpec {
-                irregularity: 0.7,
-                ..spec
-            }
-        );
+        assert_eq!(read, CellGridSpec { irregularity: 0.7, ..spec });
     }
 }

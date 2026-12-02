@@ -18,8 +18,8 @@
 //! Not upstream: SolidCraft's tooth outlines (see [`crate`]). No recursion.
 
 use crate::outline::Point;
-use solidcraft_math::interval::{Ivl, round_down, round_up};
 use solidcraft_math::interval::next_up;
+use solidcraft_math::interval::{Ivl, round_down, round_up};
 
 /// The point interval `[x, x]` (`Ivl::new(x, x)`); the whole line if `x` is not finite. The only
 /// way a number enters an interval in the tooth module. Counts nothing: no operation is done.

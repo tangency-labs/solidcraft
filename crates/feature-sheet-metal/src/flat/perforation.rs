@@ -33,11 +33,11 @@ use std::f64::consts::PI;
 use super::fold::Bent;
 use super::holes::Circle;
 use super::layout::loop_box;
-use solidcraft_math::prelude::*;
-use solidcraft_math::Box2;
 use super::{Rigid2, Rigid3, Zone};
-use cad_values::{Vec2, Vec3};
 use cad_values::{Loop2, Region2, Seg2};
+use cad_values::{Vec2, Vec3};
+use solidcraft_math::Box2;
+use solidcraft_math::prelude::*;
 
 /// A 3 × 3 tensor, row by row.
 type Tensor3 = [[f64; 3]; 3];

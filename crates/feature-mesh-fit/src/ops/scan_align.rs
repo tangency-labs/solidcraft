@@ -172,8 +172,7 @@ pub fn build_frame(
     tol: f64,
 ) -> Result<(Frame3D, ProjectedOrigin)> {
     let plane = scan_frame::plane_from_origin_normal(to_pt(plane_origin), to_vec(plane_normal))?;
-    let (frame, origin) =
-        CoreFrame3D::from_plane_direction_origin(&plane, to_vec(direction), to_pt(raw_origin), flip_normal, flip_direction, tol)?;
+    let (frame, origin) = CoreFrame3D::from_plane_direction_origin(&plane, to_vec(direction), to_pt(raw_origin), flip_normal, flip_direction, tol)?;
     Ok((from_frame(frame), from_projected_origin(origin)))
 }
 
@@ -201,9 +200,7 @@ pub fn solve_alignment(
         PlaneInput::Explicit { origin, normal } => scan_frame::plane_from_origin_normal(to_pt(origin), to_vec(normal))?,
     };
     let dir_vec = match direction {
-        DirectionInput::Points { from, to } => {
-            scan_frame::project_points_direction_onto_plane(to_pt(from), to_pt(to), core_plane.normal, tol)?
-        }
+        DirectionInput::Points { from, to } => scan_frame::project_points_direction_onto_plane(to_pt(from), to_pt(to), core_plane.normal, tol)?,
         DirectionInput::Vector(v) => scan_frame::project_direction_onto_plane(to_vec(v), core_plane.normal, tol)?,
     };
     let (core_source, core_origin) =

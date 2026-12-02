@@ -4,6 +4,7 @@
 //! refused or answered plainly, never a panic.
 use std::cell::Cell;
 
+use super::common::{apply, plane_of};
 use crate::round_face::{
     BandEdge, BandFace, End, Extent, MOST_PROBES, Met, Probe, Round, RoundFaceRefusal, beside_clear, extent, far_end, grow_block, into_seat,
     past_end, stands_over, whole_band,
@@ -11,7 +12,6 @@ use crate::round_face::{
 use crate::seat::SeatFrame;
 use cad_values::{Plane, Vec3};
 use solidcraft_math::prelude::*;
-use super::common::{apply, plane_of};
 
 /// Numbers no reading may panic on.
 const HOSTILE: [f64; 10] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN, f64::MIN_POSITIVE, -1.0, 0.0, 1e-300, 1e300];

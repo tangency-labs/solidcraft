@@ -42,14 +42,16 @@
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;
-use solidcraft_math::prelude::*;
 use cad_values::{Loop2, Seg2};
+use solidcraft_math::prelude::*;
 
 use super::exact::ExactField;
 use super::free::{self, Cell as FreeCell};
 use super::gap;
 use super::region::{Bounds, EPS, Loop, Prim, Region, keepout_loops, poly_area, poly_centroid, rotate};
-use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, SketchCell, MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL, check_seg, lattice_loops, push};
+use super::{
+    CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL, SketchCell, check_seg, lattice_loops, push,
+};
 
 /// Most segments in a cell's profile.
 pub const MAX_CELL_SEGMENTS: usize = 256;

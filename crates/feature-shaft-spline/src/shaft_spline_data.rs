@@ -585,9 +585,7 @@ impl PlanRefusal {
     #[must_use]
     pub fn quantity(&self) -> Option<SplineQuantity> {
         match self {
-            Self::Number { quantity, .. }
-            | Self::Reason { quantity, .. }
-            | Self::Unproved { quantity, .. } => *quantity,
+            Self::Number { quantity, .. } | Self::Reason { quantity, .. } | Self::Unproved { quantity, .. } => *quantity,
             Self::MasterToothOut | Self::MasterWideTooth => Some(SplineQuantity::MasterSpline),
             Self::NotANumber { quantity }
             | Self::Required { quantity, .. }
@@ -597,16 +595,11 @@ impl PlanRefusal {
             | Self::ChamferAngleRange { quantity, .. } => Some(*quantity),
             Self::ChamferBothShapes { distance2, .. } => Some(*distance2),
             Self::LengthRange { .. } => Some(SplineQuantity::Length),
-            Self::HubDiameterWithoutHub
-            | Self::HubDiameterRequired
-            | Self::HubDiameterTooLarge { .. }
-            | Self::NoRim { .. } => Some(SplineQuantity::HubDiameter),
-            Self::MasterAngleWithoutMaster | Self::MasterAngleRange { .. } => {
-                Some(SplineQuantity::MasterAngle)
+            Self::HubDiameterWithoutHub | Self::HubDiameterRequired | Self::HubDiameterTooLarge { .. } | Self::NoRim { .. } => {
+                Some(SplineQuantity::HubDiameter)
             }
-            Self::CutterNotANumber { .. } | Self::CutterTooSmall { .. } => {
-                Some(SplineQuantity::CutterDiameter)
-            }
+            Self::MasterAngleWithoutMaster | Self::MasterAngleRange { .. } => Some(SplineQuantity::MasterAngle),
+            Self::CutterNotANumber { .. } | Self::CutterTooSmall { .. } => Some(SplineQuantity::CutterDiameter),
             Self::NotAProfile { .. } => None,
         }
     }
@@ -661,10 +654,7 @@ impl SplineRefusal {
     pub fn quantity(&self) -> Option<SplineQuantity> {
         match self {
             Self::Refused { refusal } => refusal.quantity(),
-            Self::OutOfRange { .. }
-            | Self::Invalid { .. }
-            | Self::NotProved { .. }
-            | Self::Kernel { .. } => None,
+            Self::OutOfRange { .. } | Self::Invalid { .. } | Self::NotProved { .. } | Self::Kernel { .. } => None,
         }
     }
 }

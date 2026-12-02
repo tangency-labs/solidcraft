@@ -106,7 +106,12 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(
         &records,
-        &solidcraft_feature_holes::hole_stacks_data::Options { touching: o.touching, axis_tolerance: o.axis_tolerance, slots: o.slots, diameters: o.diameters },
+        &solidcraft_feature_holes::hole_stacks_data::Options {
+            touching: o.touching,
+            axis_tolerance: o.axis_tolerance,
+            slots: o.slots,
+            diameters: o.diameters,
+        },
     )
     .map_err(|e| bad(cmd, e.to_string()))?;
     let name = |i: usize| names.get(i).map(String::as_str).unwrap_or_default();

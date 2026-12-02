@@ -730,8 +730,8 @@ mod smlib {
     #[test]
     fn a_shell_hint_names_the_kernels_own_cause() {
         use crate::offset_backend::thinner_shell_hint;
-        use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
         use solidcore_ops::isolated::Error as SmError;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),

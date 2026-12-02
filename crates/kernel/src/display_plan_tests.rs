@@ -593,8 +593,8 @@ fn a_thread_root_band_running_out_through_an_end_face_lies_on_its_surface() {
 /// halves measured 1.5% short of the whole). The cut grid now thins its lines to fit.
 #[test]
 fn the_halves_of_a_split_smlib_coil_measure_as_the_whole() {
-    use solidcore_record::{Loop2, Vec2};
     use solidcore_ops::isolated::{BooleanOp, Brep as S};
+    use solidcore_record::{Loop2, Vec2};
     let coil = smlib_screw(Loop2::circle(Vec2::new(20.0, 0.0), 1.0), 0.0, 4.0, 6.0);
     let Ok(top) = S::make_box([-30.0, -30.0, 12.5], [60.0, 60.0, 30.0]) else { panic!("box") };
     let (Ok(Some(upper)), Ok(Some(lower))) = (coil.boolean(&top, BooleanOp::Intersect), coil.boolean(&top, BooleanOp::Subtract)) else {

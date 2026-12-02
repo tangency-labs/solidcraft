@@ -71,15 +71,15 @@ pub(crate) mod voronoi;
 mod tests;
 
 use cad_values::Vec2;
-use solidcraft_math::prelude::*;
 use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use solidcraft_math::prelude::*;
 
 use free::Cell as FreeCell;
 use lattice::Lattice;
 use region::{Convex, Loop, MAX_LOOPS, MAX_PRIMS, Prim, Region, poly_area, poly_centroid, ring_next, rotate, union_tiles};
 
-pub use lattice::MAX_CELLS;
 pub use data::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
+pub use lattice::MAX_CELLS;
 pub use sketch::{MAX_CELL_REACH, MAX_CELL_SEGMENTS, plan_sketch, sketch_cell_center};
 
 /// Most sides of a polygon cell.
@@ -189,7 +189,8 @@ impl GridCell {
         let mut regions: Vec<Region2> = Vec::new();
         let mut holes: Vec<&Loop2> = Vec::new();
         for lp in &self.loops {
-            let area = solidcraft_kernel::affine::loop_signed_area(lp).map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
+            let area =
+                solidcraft_kernel::affine::loop_signed_area(lp).map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
             match area.sign() {
                 Some(true) => regions.push(Region2 { outer: lp.clone(), holes: Vec::new() }),
                 Some(false) => holes.push(lp),
@@ -205,7 +206,9 @@ impl GridCell {
                 if solidcraft_kernel::affine::loop_holds(&r.outer, probe) != Some(true) {
                     continue;
                 }
-                let area = solidcraft_kernel::affine::loop_signed_area(&r.outer).map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?.value;
+                let area = solidcraft_kernel::affine::loop_signed_area(&r.outer)
+                    .map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?
+                    .value;
                 if owner.as_ref().is_none_or(|(best, _)| area < *best) {
                     owner = Some((area, r));
                 }
@@ -633,8 +636,8 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     }
     Some(out)
 }
-pub mod ops;
-pub mod data;
 pub mod api;
 pub mod backend;
+pub mod data;
+pub mod ops;
 pub mod route;

@@ -10,8 +10,8 @@ pub use crate::tab_slot::{Layout, SlotRelief, SlotSkip, StretchSkip, TabSkip, st
 use crate::{Refused, Result};
 use solidcraft_kernel::ops::{BoolOp, union_all};
 use solidcraft_kernel::{Body, boolean};
-use solidcraft_math::prelude::*;
 pub use solidcraft_math::Vec3;
+use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Vec2};
 
 const OP: &str = "plate_contact";
@@ -327,8 +327,7 @@ impl PlateBody for Body {
             let tabs = match starts {
                 Err(skip) => Err(skip),
                 Ok(starts) => {
-                    let sized = ts::vary(stretch, &starts, spec.width, spec.end_distance, g_min, stretch_seed(spec.seed, index), spec.width_jitter)
-                        ?;
+                    let sized = ts::vary(stretch, &starts, spec.width, spec.end_distance, g_min, stretch_seed(spec.seed, index), spec.width_jitter)?;
                     let mut tabs = Vec::with_capacity(sized.len());
                     // The lands beside each planned tab, for its root reliefs' check below.
                     let lands = ts::tab_lands(stretch, &sized)?;
@@ -337,9 +336,7 @@ impl PlateBody for Body {
                         let (outline, relief_skip) = match &spec.relief {
                             None => (square()?, None),
                             Some(relief) => {
-                                match ts::relieved_slot_outline_along(start, width, across, spec.clearance, spec.thickness_clearance, relief, d)
-                                    ?
-                                {
+                                match ts::relieved_slot_outline_along(start, width, across, spec.clearance, spec.thickness_clearance, relief, d)? {
                                     Ok(relieved) => (relieved, None),
                                     Err(skip) => (square()?, Some(skip)),
                                 }
@@ -964,7 +961,7 @@ mod tests {
         let (_, plan) = wall.tab_slot_plan(&s, p, spec, TOL).unwrap().unwrap();
         assert!(plan.iter().flat_map(|st| st.tabs.as_ref().unwrap()).all(|t| t.skip.is_none()));
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         let sum: f64 = a.iter().sum();
         assert!((v(&cut.tab_plate) - (43200.0 + sum * 6.0 * 7.0)).abs() < 1e-6);
         let slots: f64 = a.iter().map(|w| (w + 0.2) * 6.2 * 6.0).sum();
@@ -1028,7 +1025,7 @@ mod tests {
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let plain = wall.tab_slot_cut(&s, p, TabSlotSpec { tip_chamfer: 0.0, ..spec }, TOL).unwrap().expect("joint");
         let cham = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         assert!((v(&plain.tab_plate) - v(&cham.tab_plate) - 2.0 * 24.0).abs() < 1e-6);
         assert!((v(&plain.slot_plate) - v(&cham.slot_plate)).abs() < 1e-9);
         // Half the width (5) or more is refused.
@@ -1058,7 +1055,7 @@ mod tests {
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let want = 96000.0 - 2.0 * 10.2 * 6.2 * 6.0;
         assert!((v(&cut.slot_plate) - want).abs() < 1e-6, "{}", v(&cut.slot_plate));
@@ -1090,7 +1087,7 @@ mod tests {
         };
         let wall = make_box([20.0, 30.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let cut = wall.tab_slot_cut(&s, p, spec, TOL).unwrap().expect("joint");
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let want = 96000.0 - 2.0 * (10.0 + 2.0 * 0.1) * (6.0 + 2.0 * 0.4) * 6.0;
         assert!((v(&cut.slot_plate) - want).abs() < 1e-6, "{}", v(&cut.slot_plate));
@@ -1314,7 +1311,7 @@ mod tests {
         let (s, p) = bottom();
         let sunk = make_box([20.0, 30.0, 2.0], [120.0, 6.0, 64.0]).unwrap();
         let cut = sunk.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         assert!((v(&cut.tab_plate) - 44040.0).abs() < 1e-6, "{}", v(&cut.tab_plate));
         let common = boolean(&cut.tab_plate, &cut.slot_plate, BoolOp::Intersect).unwrap();
         let shared = common.map_or(0.0, |b| v(&b));
@@ -1373,7 +1370,7 @@ mod tests {
         let b = make_box([20.0, 60.0, 6.0], [120.0, 6.0, 60.0]).unwrap();
         let first = a.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
         let second = b.tab_slot_cut(&first.slot_plate, p, spec2(), TOL).unwrap().expect("joint");
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         let slot = 10.2 * 6.2 * 6.0;
         assert!((v(&second.slot_plate) - (96000.0 - 4.0 * slot)).abs() < 1e-6);
         assert!((v(&first.tab_plate) - 44040.0).abs() < 1e-6);
@@ -1562,7 +1559,7 @@ mod tests {
         };
         let p = Plane { normal: Vec3::Z, offset: 12.0 };
         let wall = make_box([20.0, 30.0, 12.0], [120.0, 6.0, 60.0]).unwrap();
-        let v = |b: &Body| mass(&b).volume;
+        let v = |b: &Body| mass(b).volume;
         let s = stepped(80.0);
         let cut = wall.tab_slot_cut(&s, p, spec2(), TOL).unwrap().expect("joint");
         let tabs: Vec<_> = cut.plan.iter().filter_map(|st| st.tabs.as_ref().ok()).flatten().collect();

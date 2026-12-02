@@ -15,16 +15,16 @@
 
 use solidcraft_feature_shaft_spline::shaft_spline_data::{PlanRefusal, ProfileWhy, RequiredUnit, SplineQuantity, SplineRefusal as Refused, ToothWhy};
 
-pub use solidcraft_feature_shaft_spline::shaft_spline_data::{
-    MasterArc, MasterPlaced, OutlinePiece, SpaceSection, SplineCorner, SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan,
-    ToothOutline, ToothRole,
-};
 pub(crate) use solidcraft_feature_shaft_spline::route::{
     axis_gap, chamfer_plane, chamfer_section, copy_turn, lies_inward, lies_turned_back, moved_out, off_cylinder, points_apart, quarter_turn_in,
     seat_frame, start_candidates, tool_margin, tooth_at, turn_tells_sense,
 };
 pub(crate) use solidcraft_feature_shaft_spline::route::{end_carried, end_run_out, end_run_past, far_end, shut_end};
 pub use solidcraft_feature_shaft_spline::route::{fit_to_shaft_within, module_for_major_radius, same_size};
+pub use solidcraft_feature_shaft_spline::shaft_spline_data::{
+    MasterArc, MasterPlaced, OutlinePiece, SpaceSection, SplineCorner, SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan,
+    ToothOutline, ToothRole,
+};
 
 /// Why the numbers make nothing, as the app says it: the parameter to change, where the refusal names one, and the
 /// words.
@@ -380,7 +380,10 @@ pub(crate) fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) 
 /// # Errors
 ///
 /// The kernel's refusal of an outline that cannot be made into a profile.
-pub(crate) fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<solidcraft_feature_shaft_spline::shaft_spline_data::OutlineLoop, SplineRefusal> {
+pub(crate) fn outline_loop(
+    outline: &ToothOutline,
+    turn: f64,
+) -> Result<solidcraft_feature_shaft_spline::shaft_spline_data::OutlineLoop, SplineRefusal> {
     solidcraft_feature_shaft_spline::route::outline_loop(outline, turn).map_err(SplineRefusal::from)
 }
 
@@ -405,7 +408,10 @@ pub(crate) fn cutter_section(
 /// # Errors
 ///
 /// The kernel's refusal of a floor that cannot be made into a profile.
-pub(crate) fn space_region(space: &SpaceSection, out_to: f64) -> Result<solidcraft_feature_shaft_spline::shaft_spline_data::SpaceRegion, SplineRefusal> {
+pub(crate) fn space_region(
+    space: &SpaceSection,
+    out_to: f64,
+) -> Result<solidcraft_feature_shaft_spline::shaft_spline_data::SpaceRegion, SplineRefusal> {
     solidcraft_feature_shaft_spline::route::space_region(space, out_to).map_err(SplineRefusal::from)
 }
 

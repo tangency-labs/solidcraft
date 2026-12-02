@@ -15,9 +15,9 @@
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
-use solidcraft_math::prelude::*;
-use cad_values::Vec2;
 use cad_values::Seg2;
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
 /// Why a contour profile has no surfaces at the depth asked: an application words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

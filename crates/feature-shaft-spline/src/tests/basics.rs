@@ -14,8 +14,8 @@ use crate::involute::{External, Fit, hub_for, spline_pair};
 use crate::mesh::{Body, gap};
 use crate::outline::{arc_steps, break_rounding, curve_tolerance, distance, less_gap, on_circle, points_of, sampled, stretch_bends};
 use crate::pair::{MAX_STEPS, MOST_TURNING_WORK};
-use crate::{MAX_CURVE_POINTS, Material, Motion, Outline, Pair, Part, Piece, Point, Role, bspline};
 use crate::teeth_error::{CHORD, TeethFailure, Why};
+use crate::{MAX_CURVE_POINTS, Material, Motion, Outline, Pair, Part, Piece, Point, Role, bspline};
 use solidcraft_math::interval::{Ivl, UNIT, next_up};
 
 /// Today's `outline::sampled`, kept as the oracle of steps 4 and 5: three probes per stretch,

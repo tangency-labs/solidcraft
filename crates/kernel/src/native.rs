@@ -246,14 +246,18 @@ pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcore_ops::isolated
 /// [`solidcore_ops::isolated::Brep::boolean_tagged`] reads the operand to make the tagged copy it
 /// consumes (solidcore#3359). An export or a failed-boolean check can edit its argument:
 /// run either on a disposable copy, including the numbering fallback for an incomplete import.
-pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solidcore_ops::isolated::Brep>, Option<solidcore_ops::isolated::history::Order>)> {
+pub(crate) fn smlib_operand_ordered(
+    body: &Body,
+) -> Result<(std::sync::Arc<solidcore_ops::isolated::Brep>, Option<solidcore_ops::isolated::history::Order>)> {
     operand_ordered(body, body.smlib()?)
 }
 
 /// [`smlib_operand_ordered`] for a boolean that consumes its operands: where the body keeps no
 /// SMLib form yet, the one made for the operation is not kept, so the boolean takes it over
 /// rather than copying it ([`Body::smlib_to_consume`]).
-pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<solidcore_ops::isolated::Brep>, Option<solidcore_ops::isolated::history::Order>)> {
+pub(crate) fn smlib_operand_to_consume(
+    body: &Body,
+) -> Result<(std::sync::Arc<solidcore_ops::isolated::Brep>, Option<solidcore_ops::isolated::history::Order>)> {
     operand_ordered(body, body.smlib_to_consume()?)
 }
 
@@ -278,7 +282,9 @@ fn operand_ordered(
 /// body's one edge or vertex there could not be related to both, and the boolean failed
 /// (#14419). `None` where the record has no such copies, or SMLib refuses them shared (logged):
 /// [`smlib_body_ordered`] is then the operand.
-pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidcore_ops::isolated::Brep, Option<solidcore_ops::isolated::history::Order>)>> {
+pub(crate) fn smlib_shared_operand_ordered(
+    body: &Body,
+) -> Result<Option<(solidcore_ops::isolated::Brep, Option<solidcore_ops::isolated::history::Order>)>> {
     body.require_brep("a boolean")?;
     match solidcore_ops::isolated::Brep::from_record_touching(body.kernel_record(), true) {
         Ok(Some(brep)) => {

@@ -17,7 +17,6 @@
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_feature_sheet_metal::set_back_past;
 use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Datum, Development, Joint, JointKind, Lap, Panel, Relief, Rigid3, Rip, Sheet, Surface, Tail, ZoneEnds, develop,
@@ -653,9 +652,16 @@ impl SurfaceSheet {
                 let source = tail_origins(&result.outer, source, &mut history_work);
                 (result.region, source)
             } else {
-                let region =
-                    solidcraft_feature_sheet_metal::retarget_corner_tail(&target.region, [start, end], anchor.origin, anchor.dir, bend.length, old_cut, new_cut)
-                        .map_err(|reason| DocError::Invalid(corner_tail_message(reason).into()))?;
+                let region = solidcraft_feature_sheet_metal::retarget_corner_tail(
+                    &target.region,
+                    [start, end],
+                    anchor.origin,
+                    anchor.dir,
+                    bend.length,
+                    old_cut,
+                    new_cut,
+                )
+                .map_err(|reason| DocError::Invalid(corner_tail_message(reason).into()))?;
                 (region, RegionOrigins { outer: Vec::new(), holes: source.holes })
             };
             target.region = region;

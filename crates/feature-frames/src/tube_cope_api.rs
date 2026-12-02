@@ -2,8 +2,8 @@
 //! mating tubes, and the cut unwrapped as a 1:1 template. The values are the record's
 //! (`crate::tube_cope_data`); the refusals are the kernel's, as data.
 
-use cad_values::{Plane, Vec3};
 use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
+use cad_values::{Plane, Vec3};
 
 use solidcraft_kernel_api::Backend;
 

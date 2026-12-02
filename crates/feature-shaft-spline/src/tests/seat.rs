@@ -4,13 +4,13 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::common::HOSTILE;
+use super::common::{apply, plane_of};
 use crate::seat::{
     RoundFace, SeatRefusal, angle_zero, axis_gap, centre_angle, chord_gap, copy_turn, into_frame, lies_inward, lies_turned_back, moved_out,
     nearer_start, normal, off_cylinder, points_apart, quarter_turn_in, seat_frame, start_candidates, turn_tells_sense,
 };
 use cad_values::{Plane, Vec3};
 use solidcraft_math::prelude::*;
-use super::common::{apply, plane_of};
 
 /// A round face along +Z: radius 10, from z = 0 to z = 30 about the axis through (1, 2, 0).
 fn face() -> RoundFace {

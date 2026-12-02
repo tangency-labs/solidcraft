@@ -2,10 +2,10 @@
 
 #![allow(dead_code)]
 
-use crate::outline::rotated;
-use crate::{Gaps, Outline, Pair, Piece, Point};
 use crate::Refused;
+use crate::outline::rotated;
 use crate::teeth_error::{TeethFailure, Why};
+use crate::{Gaps, Outline, Pair, Piece, Point};
 
 /// The distance between two points.
 pub fn dist(a: Point, b: Point) -> f64 {

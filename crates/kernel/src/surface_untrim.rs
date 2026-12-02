@@ -10,8 +10,8 @@
 //! own edges. The body goes to SMLib tagged as operand 0, so the result's history comes from
 //! SMLib's tags: the untrimmed face is the face it was, trimmed differently.
 
-use solidcore_record::Vec3;
 use solidcore_ops::isolated::trim::Holes;
+use solidcore_record::Vec3;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin};

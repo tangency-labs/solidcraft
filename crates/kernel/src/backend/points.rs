@@ -14,7 +14,6 @@ fn refused(e: solidcore_ops::Error) -> PointsRefused {
 }
 
 impl Points for Solidcore {
-
     fn point_distance(&self, a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
         measure::point_distance(a, b).map(|d| Distance { value: d.value, bound: d.bound }).map_err(refused)
     }

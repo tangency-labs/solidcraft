@@ -277,12 +277,7 @@ pub fn template(
         }
         points.push([radius * TAU * i as f64 / n as f64, station]);
     }
-    Ok(Ok(Template {
-        points,
-        seam_direction: t.x * seam.cos() + t.y * seam.sin(),
-        circumference: TAU * radius,
-        outer_diameter: 2.0 * radius,
-    }))
+    Ok(Ok(Template { points, seam_direction: t.x * seam.cos() + t.y * seam.sin(), circumference: TAU * radius, outer_diameter: 2.0 * radius }))
 }
 
 /// Whether the two end cuts of one straight tube, reaching `start` and `end` mm in from its two

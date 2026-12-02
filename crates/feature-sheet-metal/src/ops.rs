@@ -158,7 +158,7 @@ impl Rigid3Ops for Rigid3 {
         self.inverse()
     }
     fn angle_to(&self, other: &Rigid3) -> f64 {
-        self.angle_to(&other)
+        self.angle_to(other)
     }
 }
 

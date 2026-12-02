@@ -12,8 +12,8 @@
 use std::cell::Cell;
 
 use crate::MAX_LENGTH;
-use crate::outline::{Outline, Point, Ring, rotated};
 use crate::Refused;
+use crate::outline::{Outline, Point, Ring, rotated};
 use crate::teeth_error::{TeethFailure, Why};
 
 /// On which side of its outline a part's material is.

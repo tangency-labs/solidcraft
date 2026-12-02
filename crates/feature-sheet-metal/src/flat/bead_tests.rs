@@ -3,14 +3,15 @@
 //! panel's faces lies in the chart, each against the section's closed form.
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
-use solidcraft_math::prelude::*;
 use super::super::{Panel, Rigid2, Rigid3, Sheet, Surface, develop, fold};
 use super::{
-    Bead, BeadAgainst, BeadPart, BeadRefusal, BeadSection, Fold, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline,
+    Bead, BeadAgainst, BeadPart, BeadRefusal, Fold, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note, bead_outline,
     line_in_chart, segment_in_region,
 };
-use cad_values::{Vec2, Vec3};
+use crate::data::BeadSection;
 use cad_values::{Loop2, Region2, Seg2};
+use cad_values::{Vec2, Vec3};
+use solidcraft_math::prelude::*;
 
 const T: f64 = 1.0;
 

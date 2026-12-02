@@ -1,11 +1,11 @@
 //! The outline of a toothed part: one tooth as a chain of pieces, repeated around the axis.
 use std::f64::consts::TAU;
 
-use crate::bound::{self, Bend};
-use crate::{MAX_CURVE_POINTS, MAX_LENGTH, MAX_OUTLINE_POINTS, bspline, in_range};
 use crate::Refused;
-use solidcraft_math::interval::{Ivl, UNIT, gamma, next_up};
+use crate::bound::{self, Bend};
 use crate::teeth_error::{CHORD, TeethFailure, Why};
+use crate::{MAX_CURVE_POINTS, MAX_LENGTH, MAX_OUTLINE_POINTS, bspline, in_range};
+use solidcraft_math::interval::{Ivl, UNIT, gamma, next_up};
 
 /// A point of the plane of the teeth, in millimetres. The part's axis is at the origin.
 pub type Point = [f64; 2];

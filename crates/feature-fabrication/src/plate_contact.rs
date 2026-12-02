@@ -28,7 +28,7 @@ use crate::{Refused, Result};
 use cad_values::Plane as SketchPlane;
 use solidcore_record::brep::Loop;
 use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along};
-use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, plane_section_regions, planar_faces_on, regions_overlap};
+use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, planar_faces_on, plane_section_regions, regions_overlap};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 
@@ -501,7 +501,8 @@ pub fn passes_through(s: &Body, t: &Body, frame: &SketchPlane, tol: f64) -> Resu
         if section.is_empty() {
             continue;
         }
-        let read: Vec<Region2> = planar_faces_on(s, &at, tol).map_err(kernel)?.into_iter().filter(|f| f.face == face).flat_map(|f| f.regions).collect();
+        let read: Vec<Region2> =
+            planar_faces_on(s, &at, tol).map_err(kernel)?.into_iter().filter(|f| f.face == face).flat_map(|f| f.regions).collect();
         for a in &section {
             for b in &read {
                 match regions_overlap(a, b, tol) {
@@ -514,7 +515,6 @@ pub fn passes_through(s: &Body, t: &Body, frame: &SketchPlane, tol: f64) -> Resu
     }
     Ok(false)
 }
-
 
 /// Why a pair of plates (T, S) at P gives no joint, as far as [`pair`] and [`with_swap`] decide.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1015,7 +1015,6 @@ pub fn pair_at(t: &Body, s: &Body, p: Plane, tol: f64) -> Result<core::result::R
     })
 }
 
-
 /// The gap between two exact axis-aligned boxes, each least corner then greatest, when it is
 /// more than `tol` (design v2 5.2 quick reject, [m18]): such a pair is `no_contact` before any
 /// plate reading. `None` when the boxes are within `tol` of each other.
@@ -1122,9 +1121,7 @@ fn clipped_distance(a: &Region2, b: &Region2, q: Vec2) -> f64 {
             }
             let mut ts = vec![0.0, 1.0];
             for h in y.loops().flat_map(|l| l.segs.iter()) {
-                ts.extend(
-                    seg_crossings(g, h).into_iter().filter_map(|c| param_on(g, c)).filter(|t| (0.0..=1.0).contains(t)),
-                );
+                ts.extend(seg_crossings(g, h).into_iter().filter_map(|c| param_on(g, c)).filter(|t| (0.0..=1.0).contains(t)));
             }
             ts.sort_by(f64::total_cmp);
             for (&t0, &t1) in ts.iter().zip(ts.iter().skip(1)) {
@@ -1271,5 +1268,8 @@ mod tests;
 
 /// The points where the lines or circles carrying `a` and `b` cross.
 fn seg_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
-    solidcore::prism::placement::crossings(&solidcore_convert::seg2(a), &solidcore_convert::seg2(b)).into_iter().map(|c| Vec2::new(c.x, c.y)).collect()
+    solidcore::prism::placement::crossings(&solidcore_convert::seg2(a), &solidcore_convert::seg2(b))
+        .into_iter()
+        .map(|c| Vec2::new(c.x, c.y))
+        .collect()
 }

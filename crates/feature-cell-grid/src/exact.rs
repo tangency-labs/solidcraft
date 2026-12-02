@@ -16,13 +16,13 @@
 //! their clearance.
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use cad_values::Seg2;
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
-use cad_values::Seg2;
 
 use super::gap;
-use super::region::{Bounds, Convex, EPS, Prim};
 use super::region::ring_next;
+use super::region::{Bounds, Convex, EPS, Prim};
 
 /// The room (mm) a cell is looked at with beyond its box: a curve is found in the buckets of its
 /// control points' box, and this keeps a boundary just outside a cell in view.

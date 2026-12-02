@@ -126,9 +126,7 @@ pub fn trim(m: &Member, ends: &[Option<Plane>; 2], end: End, targets: &[Target<'
             }
             Target::Plane(plane) => km::to_plane(&m.0, &axis, end, plane, gap),
             Target::Point(at) => km::to_point(&m.0, &axis, end, *at, gap),
-            Target::Line { at, along } => {
-                km::to_line(&m.0, &axis, end, *at, *along, gap).map_err(refused)?
-            }
+            Target::Line { at, along } => km::to_line(&m.0, &axis, end, *at, *along, gap).map_err(refused)?,
         };
         let Some((which, cut)) = cut else { continue };
         if let Some(first) = by.get(which).copied().flatten() {

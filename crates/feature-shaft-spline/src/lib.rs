@@ -124,10 +124,10 @@ pub mod teeth_error;
 #[cfg(test)]
 mod tests;
 
+pub use crate::teeth_error::{PlanRefusal, ProfileWhy, TeethFailure, Why};
 pub use mesh::Material;
 pub use outline::{Outline, Piece, Point, Role};
 pub use pair::{Gaps, Motion, Pair, Part};
-pub use crate::teeth_error::{PlanRefusal, ProfileWhy, TeethFailure, Why};
 
 /// A tooth function's refusal: the function and the typed failure it names.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
@@ -194,7 +194,7 @@ pub const MAX_TEETH: u32 = 2_000;
 pub const MAX_LENGTH: f64 = 100_000.0;
 pub mod convert;
 pub mod ops;
-pub mod shaft_spline_data;
+pub mod round_face_body;
 pub mod round_face_data;
 pub mod route;
-pub mod round_face_body;
+pub mod shaft_spline_data;

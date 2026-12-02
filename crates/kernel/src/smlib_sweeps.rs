@@ -128,10 +128,10 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 mod imp {
     use std::collections::BTreeSet;
 
-    use solidcore_ops::sweep::Curve as SkinCurve;
-    use solidcore_ops::sweep::railed::{RailFit as SkinFit, RailLoft, SpaceRailSection as SkinSection};
     use solidcore_ops::isolated::Brep;
     use solidcore_ops::isolated::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
+    use solidcore_ops::sweep::Curve as SkinCurve;
+    use solidcore_ops::sweep::railed::{RailFit as SkinFit, RailLoft, SpaceRailSection as SkinSection};
 
     use solidcore_record::{Loop2, Vec2};
 
@@ -1230,12 +1230,13 @@ mod imp {
             })
             .min_by(f64::total_cmp);
         match (&e, tightest) {
-            (solidcore_ops::isolated::Error::Status(1025) | solidcore_ops::isolated::Error::Refused(solidcore_ops::Error::Status(1025)), Some(radius)) => {
-                KernelError::Invalid(format!(
-                    "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
-                    crate::blend::trimmed_mm(radius)
-                ))
-            }
+            (
+                solidcore_ops::isolated::Error::Status(1025) | solidcore_ops::isolated::Error::Refused(solidcore_ops::Error::Status(1025)),
+                Some(radius),
+            ) => KernelError::Invalid(format!(
+                "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
+                crate::blend::trimmed_mm(radius)
+            )),
             _ => failed("sweep", e),
         }
     }
@@ -3110,8 +3111,11 @@ mod imp {
     ) -> Result<Body> {
         let c = curves(plane, pieces)?;
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let options =
-            solidcore_ops::isolated::sweeps::ScrewSweepOptions { law: (!law.is_empty()).then_some(law), join_spline_walls: continuous_flanks, tolerance };
+        let options = solidcore_ops::isolated::sweeps::ScrewSweepOptions {
+            law: (!law.is_empty()).then_some(law),
+            join_spline_walls: continuous_flanks,
+            tolerance,
+        };
         let brep =
             Brep::screw_sweep_with_options(&c, p(origin), p(axis), pitch, turns, options).map_err(|e| failed("screw sweep with a radial law", e))?;
         let body = body_of(brep, "screw sweep")?;

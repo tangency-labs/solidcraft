@@ -11,10 +11,10 @@
 use cad_values::{Loop2, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
 
-pub use crate::frame_data::{Dimensions, Placement};
 /// Exact material in the source face frame, and its placement in the author frame: the record's
 /// support ([`crate::frame_data::SupportData`]).
 pub use crate::frame_data::SupportData as Face;
+pub use crate::frame_data::{Dimensions, Placement};
 use crate::frames_api::GussetFailure;
 use solidcraft_kernel::KernelError;
 

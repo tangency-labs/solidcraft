@@ -6,9 +6,7 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::{OpKind, Points};
 
-pub use solidcraft_kernel_api::points::{
-    ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal,
-};
+pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
 
 use super::{Which, which};
 use crate::backend::Solidcore;

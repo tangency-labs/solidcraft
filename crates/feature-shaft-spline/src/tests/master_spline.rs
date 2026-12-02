@@ -6,8 +6,8 @@ use super::common::{HOSTILE, check_outline, operation, out_of_range, why};
 use crate::involute::{self, External};
 use crate::master_spline::{self, Circle, Form, Placement, master_pair, master_spline, placement, replaced_period};
 use crate::straight::{self, Serration, StraightSpline, TipCorner};
-use crate::{Material, Motion, Outline, Pair, Piece, Point, Role};
 use crate::teeth_error::{TeethFailure, Why};
+use crate::{Material, Motion, Outline, Pair, Piece, Point, Role};
 
 /// The three kinds of spline as the dialog's defaults make them: an involute shaft of 20 teeth, a
 /// straight-sided one of 6 and a serration of 36, each with its hub, the tolerance its outlines are

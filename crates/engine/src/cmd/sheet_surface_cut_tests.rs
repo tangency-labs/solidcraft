@@ -5,7 +5,6 @@
 //! sheet can't keep is refused, and the sheet stays as it was.
 
 use solidcraft_derive::json;
-use solidcraft_feature_sheet_metal::prelude::*;
 use std::f64::consts::{PI, SQRT_2};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};

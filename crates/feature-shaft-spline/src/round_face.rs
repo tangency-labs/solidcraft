@@ -23,8 +23,8 @@
 use std::fmt;
 
 pub use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
-use crate::shaft_spline::same_size;
 use crate::seat::into_frame;
+use crate::shaft_spline::same_size;
 use crate::shaft_spline_data::SeatFrame;
 use cad_values::{Plane, Vec3};
 use solidcraft_math::prelude::*;
@@ -218,12 +218,7 @@ pub fn extent(seat: &SeatFrame, min: [f64; 3], max: [f64; 3]) -> Result<Extent, 
 pub fn far_end(seat: &SeatFrame) -> SeatFrame {
     let plane = &seat.plane;
     let origin = plane.origin + normal(plane) * (seat.inward * seat.room);
-    SeatFrame {
-        plane: Plane { origin, x: plane.x, y: plane.y },
-        inward: -seat.inward,
-        room: seat.room,
-        at: seat.at,
-    }
+    SeatFrame { plane: Plane { origin, x: plane.x, y: plane.y }, inward: -seat.inward, room: seat.room, at: seat.at }
 }
 
 /// A body read through its probes: the seat, and the caller that answers each probe.
@@ -246,7 +241,7 @@ impl Reader<'_, '_> {
             return Met::Unread;
         }
         self.asked += 1;
-        (self.probe)(&Probe { plane: self.seat.plane.clone(), inner, outer, from: a, to: b })
+        (self.probe)(&Probe { plane: self.seat.plane, inner, outer, from: a, to: b })
     }
 
     /// The extent in the seat's frame of a piece a probe met; none where it is not read.
@@ -538,5 +533,5 @@ pub fn grow_block(seat: &SeatFrame, radius: f64, body: Extent, by: f64, before: 
     if !(a_radius(radius) && numbers.iter().all(|x| x.is_finite()) && slab > 0.0 && from < to) {
         return Err(RoundFaceRefusal::Number);
     }
-    Ok(GrowBlock { plane: seat.plane.clone(), radius: slab, from, to })
+    Ok(GrowBlock { plane: seat.plane, radius: slab, from, to })
 }

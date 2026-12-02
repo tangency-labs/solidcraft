@@ -67,7 +67,9 @@ fn slot() -> Brep {
         nurbs: None,
         surface: Surface::Cylinder { frame: frame(origin), radius: 3.0 },
         domain: [[0.0, std::f64::consts::PI * 3.0], [0.0, 3.0]],
-        loops: vec![Loop::Edges { edges: vec![use_of(uses[0], 0.0, 3.0), use_of(uses[1], 0.0, 3.0), use_of(uses[2], 0.0, 0.0), use_of(uses[3], 3.0, 3.0)] }],
+        loops: vec![Loop::Edges {
+            edges: vec![use_of(uses[0], 0.0, 3.0), use_of(uses[1], 0.0, 3.0), use_of(uses[2], 0.0, 0.0), use_of(uses[3], 3.0, 3.0)],
+        }],
     };
     shelled(
         vec![
@@ -147,12 +149,9 @@ fn split_hole() -> Brep {
             nurbs: None,
             surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 },
             domain: [[0.0, std::f64::consts::PI * 2.5], [0.0, 2.5]],
-            loops: vec![Loop::Edges { edges: vec![
-                use_of(base, 0.0, 2.5),
-                use_of(base + 1, 0.0, 2.5),
-                use_of(base + 2, 0.0, 0.0),
-                use_of(base + 3, 2.5, 2.5),
-            ] }],
+            loops: vec![Loop::Edges {
+                edges: vec![use_of(base, 0.0, 2.5), use_of(base + 1, 0.0, 2.5), use_of(base + 2, 0.0, 0.0), use_of(base + 3, 2.5, 2.5)],
+            }],
         }
     };
     shelled(

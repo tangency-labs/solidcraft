@@ -39,21 +39,13 @@ pub fn next_up(x: f64) -> f64 {
 /// The smaller of `a` and `b`, written `if b < a { b } else { a }`: a NaN `a` is kept.
 #[inline]
 pub fn cmin(a: f64, b: f64) -> f64 {
-    if b < a {
-        b
-    } else {
-        a
-    }
+    if b < a { b } else { a }
 }
 
 /// The larger of `a` and `b`, written `if a < b { b } else { a }`: a NaN `a` is kept.
 #[inline]
 pub fn cmax(a: f64, b: f64) -> f64 {
-    if a < b {
-        b
-    } else {
-        a
-    }
+    if a < b { b } else { a }
 }
 
 /// `x` moved down by twice the rounding error of an operation that gave `x`
@@ -108,11 +100,7 @@ fn significand_exponent(x: f64) -> (u64, u64) {
     let bits = x.to_bits();
     let e = (bits >> 52) & 0x7ff;
     let f = bits & ((1 << 52) - 1);
-    if e == 0 {
-        (f, 1)
-    } else {
-        (f | (1 << 52), e)
-    }
+    if e == 0 { (f, 1) } else { (f | (1 << 52), e) }
 }
 
 /// `a * b`, bit for bit. Where the product is
@@ -157,11 +145,7 @@ fn shift_rounded(q: u128, sh: u64, odd: impl Fn(u128) -> bool) -> u128 {
     let lo = q >> sh;
     let rest = q & ((1 << sh) - 1);
     let half = 1 << (sh - 1);
-    if rest > half || (rest == half && odd(lo)) {
-        lo + 1
-    } else {
-        lo
-    }
+    if rest > half || (rest == half && odd(lo)) { lo + 1 } else { lo }
 }
 
 /// [`widening`] for a positive finite `a` under [`WIDEN_TINY`], in integers; `None` where the
@@ -227,11 +211,7 @@ impl Ivl {
     #[must_use]
     #[inline]
     pub fn checked(a: f64, b: f64) -> Self {
-        if a.is_nan() || b.is_nan() {
-            Self::whole()
-        } else {
-            Self::new(round_down(a), round_up(b))
-        }
+        if a.is_nan() || b.is_nan() { Self::whole() } else { Self::new(round_down(a), round_up(b)) }
     }
 
     /// The square roots of its non-negative part (the whole line
@@ -243,10 +223,7 @@ impl Ivl {
         if !has_non_negative {
             return Self::whole();
         }
-        Self::checked(
-            cmax(self.lo, 0.0).sqrt(),
-            self.hi.sqrt(),
-        )
+        Self::checked(cmax(self.lo, 0.0).sqrt(), self.hi.sqrt())
     }
 
     /// The largest magnitude in it.
@@ -269,7 +246,6 @@ impl Ivl {
     pub fn hull(self, b: Self) -> Self {
         Self::new(cmin(self.lo, b.lo), cmax(self.hi, b.hi))
     }
-
 
     /// Both ends are finite and in order.
     #[must_use]
@@ -313,11 +289,7 @@ impl Mul for Ivl {
             return Self::checked(cmin(p0, p1), cmax(p0, p1));
         }
         let p0 = product(self.lo, b.lo);
-        let rest = [
-            product(self.lo, b.hi),
-            product(self.hi, b.lo),
-            product(self.hi, b.hi),
-        ];
+        let rest = [product(self.lo, b.hi), product(self.hi, b.lo), product(self.hi, b.hi)];
         let mut lo = p0;
         let mut hi = p0;
         for pi in rest {
@@ -343,7 +315,6 @@ impl Div for Ivl {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,11 +323,7 @@ mod tests {
     /// shortcut: the reference the shortcut must match bit for bit.
     fn four_products(a: Ivl, b: Ivl) -> Ivl {
         let p0 = product(a.lo, b.lo);
-        let rest = [
-            product(a.lo, b.hi),
-            product(a.hi, b.lo),
-            product(a.hi, b.hi),
-        ];
+        let rest = [product(a.lo, b.hi), product(a.hi, b.lo), product(a.hi, b.hi)];
         let (mut lo, mut hi) = (p0, p0);
         for pi in rest {
             if pi.is_nan() {
@@ -379,20 +346,7 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let specials = [
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            1e-300,
-            -1e-300,
-            2e-8,
-            f64::MIN_POSITIVE,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NAN,
-            1e300,
-        ];
+        let specials = [0.0, -0.0, 1.0, -1.0, 1e-300, -1e-300, 2e-8, f64::MIN_POSITIVE, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e300];
         let mut values: Vec<f64> = specials.to_vec();
         for _ in 0..400 {
             let x = f64::from_bits(next());
@@ -400,8 +354,7 @@ mod tests {
                 values.push(x);
             }
         }
-        let same =
-            |x: Ivl, y: Ivl| x.lo.to_bits() == y.lo.to_bits() && x.hi.to_bits() == y.hi.to_bits();
+        let same = |x: Ivl, y: Ivl| x.lo.to_bits() == y.lo.to_bits() && x.hi.to_bits() == y.hi.to_bits();
         for &p in &values {
             let point = Ivl::from(p);
             for &a in &values {
@@ -423,10 +376,7 @@ mod tests {
     fn the_product_is_the_floating_one_bit_for_bit() {
         let same = |a: f64, b: f64| {
             let (p, e) = (product(a, b), a * b);
-            assert!(
-                p.to_bits() == e.to_bits() || (p.is_nan() && e.is_nan()),
-                "{a:e} * {b:e}: {p:e} against {e:e}"
-            );
+            assert!(p.to_bits() == e.to_bits() || (p.is_nan() && e.is_nan()), "{a:e} * {b:e}: {p:e} against {e:e}");
         };
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
@@ -447,14 +397,8 @@ mod tests {
                 }
                 // exact powers of two and all-ones significands: the ties and the edges
                 same(f64::from_bits(ea << 52), f64::from_bits(eb << 52));
-                same(
-                    f64::from_bits((ea << 52) | ((1 << 52) - 1)),
-                    f64::from_bits((eb << 52) | ((1 << 52) - 1)),
-                );
-                same(
-                    f64::from_bits((ea << 52) | (1 << 51)),
-                    f64::from_bits((eb << 52) | 1),
-                );
+                same(f64::from_bits((ea << 52) | ((1 << 52) - 1)), f64::from_bits((eb << 52) | ((1 << 52) - 1)));
+                same(f64::from_bits((ea << 52) | (1 << 51)), f64::from_bits((eb << 52) | 1));
             }
         }
         for (a, b) in [
@@ -481,10 +425,7 @@ mod tests {
         let expr = |x: f64| x.abs() * WIDEN_REL + WIDEN_ABS;
         let same = |x: f64| {
             let (w, e) = (widening(x), expr(x));
-            assert!(
-                w.to_bits() == e.to_bits() || (w.is_nan() && e.is_nan()),
-                "{x:e}: {w:e} against {e:e}"
-            );
+            assert!(w.to_bits() == e.to_bits() || (w.is_nan() && e.is_nan()), "{x:e}: {w:e} against {e:e}");
         };
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         // biased exponents 1 (the least normal binade) to 60 (about 1e-290)
@@ -587,9 +528,6 @@ mod tests {
         assert!(r.lo < 0.0 && r.lo > -1e-299 && r.hi > 2.0 && r.hi < 2.0 + 1e-15);
         assert_eq!(Ivl::new(-3.0, 2.0).mag(), 3.0);
         assert_eq!(Ivl::new(-3.0, 2.0).mid(), -0.5);
-        assert_eq!(
-            Ivl::new(0.0, 1.0).hull(Ivl::new(-1.0, 0.5)),
-            Ivl::new(-1.0, 1.0)
-        );
+        assert_eq!(Ivl::new(0.0, 1.0).hull(Ivl::new(-1.0, 0.5)), Ivl::new(-1.0, 1.0));
     }
 }

@@ -223,7 +223,14 @@ pub fn face_rise_in_cylinder(
 ///
 /// # Errors
 /// The kernel's refusal: a body it cannot read, a failed ray or classification.
-pub fn material_reentry_along(body: &crate::Body, origin: [f64; 3], direction: [f64; 3], reach: f64, top: f64, slack: f64) -> Result<Option<f64>, QueryRefused> {
+pub fn material_reentry_along(
+    body: &crate::Body,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    reach: f64,
+    top: f64,
+    slack: f64,
+) -> Result<Option<f64>, QueryRefused> {
     kernel().material_reentry_along(body, origin, direction, reach, top, slack)
 }
 

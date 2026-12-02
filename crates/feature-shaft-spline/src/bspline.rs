@@ -10,13 +10,13 @@
 //! [`span_rounding`]).
 
 use crate::MAX_CURVE_POINTS;
+use crate::Refused;
 use crate::bound::{self, Bend};
 use crate::outline::Point;
-use crate::Refused;
-use solidcraft_math::interval::Ivl;
 use crate::teeth_error::{TeethFailure, Why};
-use solidcraft_math::interval::gamma;
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
+use solidcraft_math::interval::Ivl;
+use solidcraft_math::interval::gamma;
 
 /// The highest degree accepted.
 pub const MAX_DEGREE: usize = 9;

@@ -3,14 +3,15 @@
 //! both ways.
 
 use crate as k;
+use crate::Refused;
 use crate::master_spline::Span;
 use crate::outline::SpaceSection as KernelSection;
 use crate::shaft_spline as ks;
-use crate::Refused;
-use crate::teeth_error as kt;
 use crate::shaft_spline_data::{
-    ChamferSize, MasterArc, MasterPlaced, PlanRefusal, ProfileWhy, RequiredUnit, SpaceSection, SpacedTooth, SplineCorner, SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan, SplineQuantity, SplineRefusal, ToothOutline, ToothWhy,
+    ChamferSize, MasterArc, MasterPlaced, PlanRefusal, ProfileWhy, RequiredUnit, SpaceSection, SpacedTooth, SplineCorner, SplineForm, SplineMade,
+    SplineMake, SplineMaster, SplineNumbers, SplinePlan, SplineQuantity, SplineRefusal, ToothOutline, ToothWhy,
 };
+use crate::teeth_error as kt;
 
 /// A record kind of teeth as the kernel's.
 #[must_use]
@@ -318,14 +319,7 @@ pub fn record_why(w: kt::Why) -> ToothWhy {
 #[must_use]
 pub fn record_outline(o: &k::Outline) -> ToothOutline {
     let (least_radius, most_radius) = o.radii();
-    ToothOutline {
-        teeth: o.teeth(),
-        pitch_angle: o.pitch_angle(),
-        tooth: o.tooth().to_vec(),
-        tolerance: o.tolerance(),
-        least_radius,
-        most_radius,
-    }
+    ToothOutline { teeth: o.teeth(), pitch_angle: o.pitch_angle(), tooth: o.tooth().to_vec(), tolerance: o.tolerance(), least_radius, most_radius }
 }
 
 /// A kernel arc of a master spline as the record's.

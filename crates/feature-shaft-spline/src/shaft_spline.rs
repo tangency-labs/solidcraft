@@ -17,12 +17,12 @@
 //! any client could use (docs/layers.md §1). No recursion. Inputs are hostile: every number is
 //! checked before it is used.
 
+use crate::Refused;
 use crate::involute::{self, External};
 use crate::master_spline::{self, Form};
 use crate::straight::{self, Serration, StraightSpline, TipCorner};
-use crate::{Pair, fit};
-use crate::Refused;
 use crate::teeth_error::{FILLET_SEPARATION, PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why};
+use crate::{Pair, fit};
 
 /// The kind of teeth of a shaft spline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
