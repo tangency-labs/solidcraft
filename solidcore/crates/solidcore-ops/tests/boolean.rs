@@ -660,11 +660,7 @@ fn edge_contact_union_skips_face_intersections_but_not_face_or_volume_overlap() 
             solidcore_convert::brep::to_kernel(&mut k, &b.to_record().unwrap().0, true).unwrap();
         k.work_counters.reset();
         let result = union_if_apart_or_edge_contact(&mut k, a, b).unwrap();
-        assert_eq!(
-            matches!(result, Apart::United(_)),
-            shortcut,
-            "{origin:?}"
-        );
+        assert_eq!(matches!(result, Apart::United(_)), shortcut, "{origin:?}");
         assert_eq!(k.work_counters.face_pairs(), 0);
         if shortcut {
             let u = union_all_with(
