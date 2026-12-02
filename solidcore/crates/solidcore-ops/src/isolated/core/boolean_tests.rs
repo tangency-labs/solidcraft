@@ -3,6 +3,7 @@
 //!
 //! Curved operands are built on solidcore itself.
 
+use solidcore::math::det;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -322,7 +323,7 @@ fn a_failed_closest_point_counts_as_off_the_piece() {
     let at = [s, f, [0.5 * (s[0] + f[0]), 0.5 * (s[1] + f[1]), 0.5 * (s[2] + f[2])]];
     let tol = body.tolerance().unwrap();
     assert!(!super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol), "still where it lay");
-    super::with_body("moved", &body, |k, b| {
+    with_body("moved", &body, |k, b| {
         let e = b.edge_list()[0];
         b.edge_mut(e)?.curve = None;
         let q = solidcore::geom::vector3d::Point3::new(at[2][0], at[2][1], at[2][2]);
@@ -693,7 +694,7 @@ fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
                 make_cylinder([0.0, 0.0, -20.0], radius, 20.0).unwrap()
             } else {
                 let raw = make_cylinder([0.0, 0.0, -25.0], radius, 30.0).unwrap();
-                let (s, c) = tilt_deg.to_radians().sin_cos();
+                let (s, c) = det::sin_cos(tilt_deg.to_radians());
                 let tilted =
                     super::transform::transform(&raw, &[[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
                 let cut_halfspace = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();

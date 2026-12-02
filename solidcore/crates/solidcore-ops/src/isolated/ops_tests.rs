@@ -1,6 +1,7 @@
 //! The operations against analytic volumes and topology counts. `SMLIB_OPS_SHOTS=<dir>` also
 //! writes every result there as a native `.smb`, to render.
 
+use solidcore::math::det;
 use super::*;
 use crate::isolated::CheckLevel;
 
@@ -120,7 +121,7 @@ fn fillet_every_edge_of_a_cube() {
     // + 8·(π r³/6) (sphere octants at the corners) = 7804.6961… for a = 20, r = 2.
     let b = a - 2.0 * r;
     let pi = std::f64::consts::PI;
-    let want = b.powi(3) + 6.0 * b * b * r + 3.0 * pi * r * r * b + 4.0 / 3.0 * pi * r.powi(3);
+    let want = det::powi(b, 3) + 6.0 * b * b * r + 3.0 * pi * r * r * b + 4.0 / 3.0 * pi * det::powi(r, 3);
     let got = volume(&f);
     eprintln!("filleted cube: volume {got} (analytic {want}), counts {:?}", f.counts().unwrap());
     assert_close(got, want, 1e-6, "rounded cube volume");
@@ -157,7 +158,7 @@ fn shell_a_box_open_at_the_top() {
     assert_close(volume(&outward), 24.0 * 24.0 * 22.0 - 8000.0, 1e-9, "outward shell volume");
     let closed = c.shell(&[], 0.1, -2.0).unwrap();
     shot(&closed, "shell_closed");
-    assert_close(volume(&closed), 8000.0 - 16.0f64.powi(3), 1e-9, "closed hollow volume");
+    assert_close(volume(&closed), 8000.0 - det::powi(16.0f64, 3), 1e-9, "closed hollow volume");
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
@@ -209,7 +210,7 @@ fn offset_face_of_a_closed_hollow_keeps_the_hollow() {
     let hollow = c.shell(&[], 0.1, -2.0).unwrap();
     let raised = hollow.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 5.0).unwrap();
     shot(&raised, "offset_face_closed_hollow");
-    assert_close(volume(&raised), 20.0 * 20.0 * 25.0 - 16.0f64.powi(3), 1e-9, "raised hollow volume");
+    assert_close(volume(&raised), 20.0 * 20.0 * 25.0 - det::powi(16.0f64, 3), 1e-9, "raised hollow volume");
     // The outside's 6 faces and the cavity's 6.
     assert_eq!(raised.counts().unwrap()[0], 12);
 }
@@ -227,7 +228,7 @@ fn fillet_takes_exactly_the_picked_edges() {
     // all of its edges are picked.
     let one = round.fillet(&[[7.5, 20.0, 20.0]], 0.1, 1.0).unwrap();
     shot(&one, "fillet_one_of_a_chain");
-    let arc = [15.0 + 5.0 * (pi / 4.0).cos(), 15.0 + 5.0 * (pi / 4.0).sin(), 20.0];
+    let arc = [15.0 + 5.0 * det::cos(pi / 4.0), 15.0 + 5.0 * det::sin(pi / 4.0), 20.0];
     let all = round.fillet(&[[7.5, 20.0, 20.0], arc, [20.0, 7.5, 20.0]], 0.1, 1.0).unwrap();
     shot(&all, "fillet_chain_picked");
     assert_eq!(one.counts().unwrap()[0], round.counts().unwrap()[0] + 1, "one round on the picked edge");
@@ -263,7 +264,7 @@ fn hostile_inputs_are_errors() {
     // the part of the cube's 20 x 20 section inside it, from (0, 10) to (10, 0), along x: 20 x
     // that area, 20 (F(40) - F(30) - 300) with F(u) = (u sqrt(2500 - u^2) + 2500 asin(u / 50)) / 2.
     let over = c.fillet(&mid, 0.1, 50.0).unwrap();
-    let f = |u: f64| 0.5 * (u * (2500.0 - u * u).sqrt() + 2500.0 * (u / 50.0).asin());
+    let f = |u: f64| 0.5 * (u * (2500.0 - u * u).sqrt() + 2500.0 * det::asin(u / 50.0));
     let want = 20.0 * (f(40.0) - f(30.0) - 300.0);
     assert!((volume(&over) - want).abs() < 1e-6 * want, "radius larger than the cube: {} vs {want}", volume(&over));
     assert_eq!(over.counts().unwrap(), [5, 9, 6], "the two ends, the two far faces and the round");
@@ -301,9 +302,9 @@ fn a_shell_of_a_face_whose_outline_touches_itself_builds_its_hollow() {
     let top = [[0.15, -0.25, 10.0]];
     let d = 0.05 * (1.0f64 + 0.0625).sqrt();
     let (a, b, h) = (3.0 - 0.25 * 0.05 - d, 0.5 - d, 9.95);
-    let want = std::f64::consts::PI * 10.0 / 3.0 * (9.0 + 1.5 + 0.25) + 0.12f64.powi(3)
+    let want = std::f64::consts::PI * 10.0 / 3.0 * (9.0 + 1.5 + 0.25) + det::powi(0.12f64, 3)
         - std::f64::consts::PI * h / 3.0 * (a * a + a * b + b * b)
-        - 0.02f64.powi(2) * 0.07;
+        - det::powi(0.02f64, 2) * 0.07;
     for (inset, rel) in [(2e-5, 1e-6), (1e-4, 1e-7)] {
         let hollow = padded(inset).shell(&top, 0.01, -0.05).unwrap();
         assert_eq!(hollow.solid_count().unwrap(), 1, "inset {inset}");
@@ -460,7 +461,7 @@ fn chamfers_with_two_setbacks() {
     }
     let angle = c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(30f64.to_radians()), [0.0, 0.0, 1.0]).unwrap();
     shot(&angle, "chamfer-5-at-30");
-    assert_close(volume(&angle), 8000.0 - 5.0 * 5.0 * 30f64.to_radians().tan() / 2.0 * 20.0, 1e-9, "5 at 30 degrees");
+    assert_close(volume(&angle), 8000.0 - 5.0 * 5.0 * det::tan(30f64.to_radians()) / 2.0 * 20.0, 1e-9, "5 at 30 degrees");
     assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(4.0), [0.0, 0.0, 1.0]).unwrap_err(), Error::Argument);
     assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0; 3]).unwrap_err(), Error::Argument);
     assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(-2.0), [0.0, 0.0, 1.0]).unwrap_err(), Error::Argument);
@@ -488,8 +489,8 @@ fn chamfer_of_a_hollow_whose_notch_touches_the_void_keeps_the_void() {
     // over its 1.5 mm.
     let (big, small, d) = (1.5f64, 0.18f64, 1.5f64);
     let kite = ((-d + small + big) * (d + small - big) * (d - small + big) * (d + small + big)).sqrt() / 2.0;
-    let lens = small * small * ((d * d + small * small - big * big) / (2.0 * d * small)).acos()
-        + big * big * ((d * d + big * big - small * small) / (2.0 * d * big)).acos()
+    let lens = small * small * det::acos((d * d + small * small - big * big) / (2.0 * d * small))
+        + big * big * det::acos((d * d + big * big - small * small) / (2.0 * d * big))
         - kite;
     let solid = std::f64::consts::PI * (big * big * 4.0 - 1.32 * 1.32 * 3.64);
     assert_close(volume(&before), solid - 1.5 * lens, 1e-9, "notched hollow");
@@ -519,7 +520,7 @@ fn imprint_cuts_faces_where_a_tool_meets_them() {
 fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     let c = cube(20.0);
     let deg = std::f64::consts::PI / 180.0;
-    let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).tan() * 20.0;
+    let wedge = 0.5 * 20.0 * 20.0 * det::tan(5.0 * deg) * 20.0;
     let side = [[20.0, 10.0, 10.0]];
     let up = [0.0, 0.0, 1.0];
     let leaned = c.draft(&side, 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap();

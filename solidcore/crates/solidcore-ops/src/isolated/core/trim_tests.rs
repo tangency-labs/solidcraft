@@ -6,6 +6,7 @@
 //! its surface's whole parameter box: a 10 mm square, or a quarter of a cylinder of radius 10 and
 //! height 10.
 
+use solidcore::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::trim::{extend_sheet, untrim_face};
@@ -102,7 +103,7 @@ struct Measured {
     counts: [usize; 3],
 }
 
-type Got = std::result::Result<Measured, Error>;
+type Got = Result<Measured, Error>;
 
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()
@@ -375,7 +376,7 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
         assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");
         assert_eq!(super::classify_point(&p, pt).unwrap(), crate::isolated::measure::PointClass::OnBoundary, "{pt:?}");
         let [x, y, z] = pt;
-        let r = (x - 10.0).hypot(y - 10.0);
+        let r = det::hypot(x - 10.0, y - 10.0);
         let in_x = x > 1e-6 && x < 20.0 - 1e-6;
         let in_y = y > 1e-6 && y < 20.0 - 1e-6;
         let in_z = z > 1e-6 && z < 5.0 - 1e-6;

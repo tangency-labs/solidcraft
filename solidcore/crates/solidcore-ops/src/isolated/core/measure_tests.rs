@@ -1,6 +1,7 @@
 //! The Measure and Check families on solidcore's primitives: mass properties, area and bounds
 //! against their closed forms ([`crate::isolated::measure::closed`]), one solid each, edges on their faces.
 
+use solidcore::math::det;
 use super::{Body, area, bounds, check, edge_face_distance, is_manifold_solid, make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use super::{counts, mass_properties, solid_count};
 use crate::isolated::check::CheckLevel;
@@ -217,7 +218,7 @@ fn sealed_voids() -> [(&'static str, Body); 2] {
 fn a_sealed_void_measures_its_volume() {
     let want = 8000.0 - 1000.0;
     // Ixx of a cube of side s about its centre: s⁵ / 6.
-    let moment = (20.0f64.powi(5) - 10.0f64.powi(5)) / 6.0;
+    let moment = (det::powi(20.0f64, 5) - det::powi(10.0f64, 5)) / 6.0;
     for (at, b) in sealed_voids() {
         let m = mass_properties(&b, MEASURE_ACCURACY).unwrap();
         assert!(rel(m.volume, want) < TOL, "{at}: volume {}", m.volume);

@@ -8,7 +8,7 @@
 //! SSI_PARITY_RAW=<corpus>/results/raw/gsi_1e-6 \
 //! SSI_PARITY_SCORES=<corpus>/results/score_gsi_1e-6.json \
 //! SSI_PARITY_TOL=1e-6 SSI_SM_MESSAGES=<smlib>/source/SMLib/inc/SmMessages.h \
-//!   cargo test -p solidcraft-smlib --test ssi_corpus -- --ignored --nocapture
+//!   cargo test -p solidcore-ops --test ssi_corpus -- --ignored --nocapture
 //! ```
 //!
 //! [`solidcore_global_intersect_at_1e_6`] runs every case through solidcore's
@@ -202,10 +202,12 @@ fn python_json(s: &str) -> Value {
     let (mut in_str, mut esc) = (false, false);
     let mut rest = s;
     while let Some(c) = rest.chars().next() {
-        if !in_str && let Some(tok) = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| rest.starts_with(t)) {
-            out.push_str(&format!("\"{tok}\""));
-            rest = &rest[tok.len()..];
-            continue;
+        if !in_str {
+            if let Some(tok) = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| rest.starts_with(t)) {
+                out.push_str(&format!("\"{tok}\""));
+                rest = &rest[tok.len()..];
+                continue;
+            }
         }
         if in_str {
             if esc {
@@ -539,7 +541,7 @@ fn runner_output(
     ms: f64,
 ) -> Outcome {
     use solidcore_record::brep::Curve2;
-    use solidcraft_geom::brep::eval::CurveEval;
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::isolated::ssi::{CurveType, Surface};
     let r = match r {
         Ok(r) => r,
@@ -566,7 +568,7 @@ fn runner_output(
             CurveType::NearTangent => "NEAR_TANGENT",
             CurveType::RegionBoundary => "REGION_BOUNDARY",
         };
-        let xyz = match CurveEval::new(&c.curve) {
+        let xyz = match ExactCurve::new(&c.curve) {
             Ok(e) => params(c.interval).filter_map(|t| e.point(t)).map(|p| [p.x, p.y, p.z]).collect(),
             Err(e) => return Outcome::Crashed(format!("an intersection curve: {e}")),
         };

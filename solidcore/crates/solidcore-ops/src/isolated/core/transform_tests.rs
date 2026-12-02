@@ -2,6 +2,7 @@
 //! its volume scales by the matrix's |det|, its bounds are the moved box's, and it exports to a
 //! record that validates.
 
+use solidcore::math::det;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
@@ -66,7 +67,7 @@ fn det(m: &[[f64; 4]; 4]) -> f64 {
 }
 
 fn rotation_z(a: f64) -> [[f64; 4]; 4] {
-    let (s, c) = a.sin_cos();
+    let (s, c) = det::sin_cos(a);
     [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 
@@ -108,7 +109,7 @@ struct Measured {
     kinds: BTreeMap<String, usize>,
 }
 
-type Got = std::result::Result<Measured, Error>;
+type Got = Result<Measured, Error>;
 
 fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();

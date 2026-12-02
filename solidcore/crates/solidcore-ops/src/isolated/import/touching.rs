@@ -191,12 +191,12 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
             let edge = edge_at(e)?;
             let mut found = false;
             for class in &mut classes {
-                if let Some(&first) = class.first()
-                    && same_copy(edge_at(first)?, edge)
-                {
-                    class.push(e);
-                    found = true;
-                    break;
+                if let Some(&first) = class.first() {
+                    if same_copy(edge_at(first)?, edge) {
+                        class.push(e);
+                        found = true;
+                        break;
+                    }
                 }
             }
             if !found {

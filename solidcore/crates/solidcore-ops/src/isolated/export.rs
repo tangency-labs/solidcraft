@@ -1,4 +1,4 @@
-//! SMLib B-reps out to SolidCraft's schema 4 B-rep (`solidcraft_geom::brep`, docs/native-brep.md),
+//! SMLib B-reps out to SolidCraft's schema 4 B-rep (docs/native-brep.md),
 //! and the primitive solids beyond the box.
 //!
 //! The C API hands out SMLib's B-rep as flat arrays (`smlib_brep_export`, laid out like USD's
@@ -35,7 +35,8 @@
 //!   `VERTEX_TOLERANCE`), never below a floor of 10⁻⁶ of the body's size (at least 10⁻⁵ mm),
 //!   which is the body's; from a library without them, SMLib's intersection tolerance (or the
 //!   floor where larger) for the body, every edge and every vertex.
-use solidcraft_geom::prelude::*;
+use solidcore::math::det;
+use crate::isolated::vec::Vec3Geom as _;
 use std::f64::consts::TAU;
 
 use std::collections::{HashMap, HashSet};
@@ -272,7 +273,7 @@ fn idx(x: i64, n: usize, what: &str) -> Res<usize> {
 /// A count in the arrays: at most SMLib's longest array ([`flat::MAX_LEN`], checked on entry), as
 /// no block is longer than the array it lies in, so offsets worked out from counts cannot overflow.
 fn count(x: i64, what: &str) -> Res<usize> {
-    usize::try_from(x).ok().filter(|n| *n <= flat::MAX_LEN).ok_or_else(|| invalid(format!("{what}: count {x}")))
+    usize::try_from(x).ok().filter(|n| *n <= MAX_LEN).ok_or_else(|| invalid(format!("{what}: count {x}")))
 }
 fn index(i: usize) -> Res<u32> {
     u32::try_from(i).map_err(|_| invalid("index"))
@@ -327,7 +328,7 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
         let nv = count(at(flat.i(FACE_NURBS_V_VERTEX_COUNT), j, "NURBS face")?, "NURBS face")?;
         let ou = count(at(flat.i(FACE_NURBS_U_ORDER), j, "NURBS face")?, "NURBS face")?;
         let ov = count(at(flat.i(FACE_NURBS_V_ORDER), j, "NURBS face")?, "NURBS face")?;
-        let n = nu.checked_mul(nv).filter(|n| *n <= flat::MAX_LEN).ok_or_else(|| invalid("NURBS face size"))?;
+        let n = nu.checked_mul(nv).filter(|n| *n <= MAX_LEN).ok_or_else(|| invalid("NURBS face size"))?;
         let slice = |v: &[f64], from: usize, len: usize| v.get(from..from + len).map(<[f64]>::to_vec).ok_or_else(|| invalid("NURBS face arrays"));
         let pts = slice(flat.f(FACE_NURBS_CVS), 3 * at_.cv, 3 * n)?;
         let u_knots = slice(flat.f(FACE_NURBS_U_KNOTS), at_.uk, nu + ou)?;
@@ -448,12 +449,12 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
 /// `form`, the NURBS the edge runs on over `range`: what [`b::Edge::curve_interval`] reads (an
 /// ellipse's radii scale its axes, not the way its angle turns).
 fn along(f: b::Frame, form: &b::Curve, range: [f64; 2]) -> Res<b::Frame> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
+    let eval = crate::isolated::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
     let [t0, t1] = range;
     let (p, q) = (eval.point(t0), eval.point(t0 + 1e-3 * (t1 - t0)));
     let (Some(p), Some(q)) = (p, q) else { return Err(invalid("circle NURBS form")) };
     let (o, x, y) = (Vec3::from(f.origin), Vec3::from(f.x_axis), Vec3::from(f.y_axis));
-    let angle = |s: Vec3| (s - o).dot(y).atan2((s - o).dot(x));
+    let angle = |s: Vec3| det::atan2((s - o).dot(y), (s - o).dot(x));
     let step = (angle(q) - angle(p)).rem_euclid(TAU);
     Ok(if step > std::f64::consts::PI { b::Frame { y_axis: [-f.y_axis[0], -f.y_axis[1], -f.y_axis[2]], ..f } } else { f })
 }
@@ -824,7 +825,7 @@ fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&crate::pcur
         return false;
     };
     ts.iter().zip(&on_face).all(|(t, p)| match curve.point(*t) {
-        Some(q) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+        Some(q) => (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt() <= reach,
         None => false,
     })
 }
@@ -899,7 +900,7 @@ pub fn native(arrays: &Arrays) -> Res<(b::Brep, Report)> {
 fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     let flat = View(arrays);
     let mut report = Report::default();
-    if arrays.ints.values().map(Vec::len).chain(arrays.reals.values().map(Vec::len)).any(|n| n > flat::MAX_LEN) {
+    if arrays.ints.values().map(Vec::len).chain(arrays.reals.values().map(Vec::len)).any(|n| n > MAX_LEN) {
         return Err(invalid("array too long"));
     }
 
@@ -1023,7 +1024,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                         let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
                         let evaluator = crate::pcurve::EdgePointEval::new(curve);
                         let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
-                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+                            Some((p, q)) => (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt() <= reach,
                             _ => false,
                         };
                         let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);

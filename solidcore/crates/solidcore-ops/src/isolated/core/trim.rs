@@ -25,11 +25,11 @@ const MAX_HOLE_POINTS: usize = 10_000;
 pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, tol: f64) -> Option<usize> {
     let (mut best, mut d0) = (None, f64::INFINITY);
     for (i, d) in distances.into_iter().enumerate() {
-        if let Some(d) = d.filter(|d| d.is_finite())
-            && d < d0
-        {
-            d0 = d;
-            best = Some(i);
+        if let Some(d) = d.filter(|d| d.is_finite()) {
+            if d < d0 {
+                d0 = d;
+                best = Some(i);
+            }
         }
     }
     best.filter(|_| d0 <= tol)

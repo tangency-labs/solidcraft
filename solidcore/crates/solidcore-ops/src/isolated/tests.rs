@@ -1,3 +1,4 @@
+use solidcore::math::det;
 use super::*;
 
 /// A chamfer refused for room is told about its offset, not a fillet's rolling ball (#12128);
@@ -114,7 +115,7 @@ static DUMP_DIR_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `current_call` may return no snapshot while another test changes its process-wide registry.
 /// Tests that require a snapshot run alone, with only the worker calls they control.
 fn in_own_process(test: &str, f: impl FnOnce()) {
-    const CHILD: &str = "SOLIDCRAFT_SMLIB_TEST_CHILD";
+    const CHILD: &str = "SOLIDCORE_ISOLATED_TEST_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         f();
         return;
@@ -246,25 +247,25 @@ const ANSWERING: &[&str] = &[
 /// this crate's kernels run with, and no other. (Before, it ran with every fix off.)
 #[test]
 fn starting_names_this_crates_fixes_to_solidcore_ops() {
-    crate::isolated::start();
-    assert_eq!(crate::session::fixes(), crate::isolated::trace::fixes());
-    assert!(!crate::isolated::trace::fixes().is_empty());
+    start();
+    assert_eq!(crate::session::fixes(), trace::fixes());
+    assert!(!trace::fixes().is_empty());
 }
 
 /// This crate's first kernel call starts it: an application that never called [`crate::isolated::start`]
 /// has solidcore-ops on the same fixes by the time a body exists.
 #[test]
 fn a_kernel_call_names_the_fixes_to_solidcore_ops() {
-    let made = crate::isolated::Brep::make_box([0.0; 3], [1.0; 3]);
+    let made = Brep::make_box([0.0; 3], [1.0; 3]);
     assert!(made.is_ok());
-    assert_eq!(crate::session::fixes(), crate::isolated::trace::fixes());
+    assert_eq!(crate::session::fixes(), trace::fixes());
 }
 
 /// Every `pub fn` of the files that hold the crate's kernel entry points is accounted for.
 #[test]
 fn every_entry_point_is_in_the_guard() {
     let files = [
-        include_str!("lib.rs"),
+        include_str!("../isolated.rs"),
         include_str!("ops.rs"),
         include_str!("split.rs"),
         include_str!("trim.rs"),
@@ -337,7 +338,7 @@ fn every_entry_point_answers() {
     says("shell_faces", a.shell_faces(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
-    let lost_face = crate::isolated::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
+    let lost_face = PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
@@ -413,7 +414,7 @@ fn every_entry_point_answers() {
             p(0.0, 0.0, 1.0),
             12.0,
             1.0,
-            crate::isolated::sweeps::ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 0.01 },
+            sweeps::ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 0.01 },
         ),
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -446,7 +447,7 @@ fn only_a_failing_call_serialises_its_inputs() {
 /// the call in flight is named, and gone after. Its process has no unrelated registry writers.
 #[test]
 fn a_failing_solidcore_call_leaves_a_dump_and_names_itself() {
-    in_own_process("tests::a_failing_solidcore_call_leaves_a_dump_and_names_itself", || {
+    in_own_process("isolated::tests::a_failing_solidcore_call_leaves_a_dump_and_names_itself", || {
         let _dumps = DUMP_DIR_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("solidcraft-smlib-core-dump-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -484,22 +485,22 @@ fn a_pcurve_smlib_ends_within_the_edges_tolerance_is_mapped_onto_our_interval() 
     let edge = TrimEdge { curve: &line, nurbs: None, interval: [0.0, 1.0], vertices: [0, 1], tolerance: 1e-5 };
     let theirs = [0.0, 1.0 - 2e-8];
     let pc = Curve2::Spline { knots: vec![0.0, 0.0, theirs[1], theirs[1]], points: vec![[0.0, 0.0], [1.0, 0.0]] };
-    let mapped = crate::isolated::pcurves::on_our_interval(pc.clone(), &edge, theirs, edge.tolerance, [0.0; 2]).unwrap();
+    let mapped = pcurves::on_our_interval(pc.clone(), &edge, theirs, edge.tolerance, [0.0; 2]).unwrap();
     assert_eq!(mapped.interval(), Some([0.0, 1.0]));
     assert_eq!(crate::pcurve::eval(&mapped, 1.0), Some([1.0, 0.0]));
     // 0.02 mm along the edge is past its 1e-5 mm.
-    let err = crate::isolated::pcurves::on_our_interval(pc, &edge, [0.0, 0.99], edge.tolerance, [0.0; 2]).unwrap_err();
+    let err = pcurves::on_our_interval(pc, &edge, [0.0, 0.99], edge.tolerance, [0.0; 2]).unwrap_err();
     assert!(err.contains("SMLib moved an edge's interval") && err.contains("tolerance"), "{err}");
     // Held at 0.03 mm, as an edge 0.01 mm off its surface is, the same end is within it.
     let short = Curve2::Spline { knots: vec![0.0, 0.0, 0.99, 0.99], points: vec![[0.0, 0.0], [1.0, 0.0]] };
-    let held = crate::isolated::pcurves::on_our_interval(short.clone(), &edge, [0.0, 0.99], 0.03, [0.0; 2]).unwrap();
+    let held = pcurves::on_our_interval(short.clone(), &edge, [0.0, 0.99], 0.03, [0.0; 2]).unwrap();
     assert_eq!(held.interval(), Some([0.0, 1.0]));
     assert_eq!(crate::pcurve::eval(&held, 1.0), Some([1.0, 0.0]));
     // Within the tolerance of the vertex at that end (the caller covering the gap), the move is
     // mapped too; that of the vertex at the other end does not reach it.
-    let reached = crate::isolated::pcurves::on_our_interval(short.clone(), &edge, [0.0, 0.99], edge.tolerance, [0.0, 0.03]).unwrap();
+    let reached = pcurves::on_our_interval(short.clone(), &edge, [0.0, 0.99], edge.tolerance, [0.0, 0.03]).unwrap();
     assert_eq!(reached.interval(), Some([0.0, 1.0]));
-    let err = crate::isolated::pcurves::on_our_interval(short, &edge, [0.0, 0.99], edge.tolerance, [0.03, 0.0]).unwrap_err();
+    let err = pcurves::on_our_interval(short, &edge, [0.0, 0.99], edge.tolerance, [0.03, 0.0]).unwrap_err();
     assert!(err.contains("SMLib moved an edge's interval"), "{err}");
 }
 
@@ -556,9 +557,9 @@ fn an_edge_starting_a_hair_across_a_closed_patchs_seam_keeps_its_interval() {
         ]],
         tolerance: 1e-5,
     };
-    let err = crate::isolated::pcurves::SmlibTrims.trims(&face(Vec::new())).unwrap_err();
+    let err = pcurves::SmlibTrims.trims(&face(Vec::new())).unwrap_err();
     assert!(err.contains("SMLib moved an edge's interval"), "{err}");
-    let pcs = crate::isolated::pcurves::SmlibTrims.trims(&face(vec![1e-5, 1e-4, 1e-5])).unwrap();
+    let pcs = pcurves::SmlibTrims.trims(&face(vec![1e-5, 1e-4, 1e-5])).unwrap();
     let pc = &pcs[0][3];
     assert_eq!(pc.interval(), Some([0.0, 1.0]));
     // It starts on the seam, at the vertex's height.
@@ -603,7 +604,7 @@ fn an_edge_a_few_um_past_its_patch_keeps_its_interval() {
         loops: vec![(0..4).map(|k| TrimUse { edge: k, forward: true, pcurve: None }).collect()],
         tolerance: 1e-5,
     };
-    let pcs = crate::isolated::pcurves::SmlibTrims.trims(&face).unwrap();
+    let pcs = pcurves::SmlibTrims.trims(&face).unwrap();
     let pc = &pcs[0][0];
     assert_eq!(pc.interval(), Some([0.0, 1.0]));
     let [u, v] = crate::pcurve::eval(pc, 1.0).unwrap();
@@ -655,7 +656,7 @@ fn answered<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 /// or still open, blocked here on a channel, while another makes and measures a body of its own.
 #[test]
 fn a_kernel_call_that_does_not_end_holds_up_no_other_call() {
-    in_own_process("tests::a_kernel_call_that_does_not_end_holds_up_no_other_call", || {
+    in_own_process("isolated::tests::a_kernel_call_that_does_not_end_holds_up_no_other_call", || {
         let (release, held) = call_held_open("held_open_by_no_other_call");
         let volume = answered(|| {
             let a = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
@@ -702,7 +703,7 @@ fn bodies_move_between_kernels_and_calls_run_side_by_side() {
                     let cut = shared.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
                     let rounded = Brep::make_box([0.0; 3], [10.0; 3]).unwrap().fillet(&[[5.0, 0.0, 0.0]], 1e-6, 1.0).unwrap();
                     let lost = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
-                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.powi(3))).abs() < 1e-5);
+                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - det::powi(side, 3))).abs() < 1e-5);
                     assert!((rounded.volume(1e-7).unwrap() - (1000.0 - lost)).abs() < 1e-4);
                 }
             })
@@ -945,7 +946,7 @@ fn status_sites_only_shrink() {
             })
             .count()
     }
-    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, usize)>) {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, usize)>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         entries.sort();
         for p in entries {
@@ -970,7 +971,7 @@ fn status_sites_only_shrink() {
     assert_eq!(uses("        Err(Error::Status(1001))"), 1);
     let module = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() { Error::Status(1) }\n}\nfn c() {}\n#[cfg(test)]\nmod more_tests;\n#[cfg(test)]\nconst X: u8 = 0;";
     assert_eq!(code_lines(module), ["fn a() {}", "fn c() {}", "#[cfg(test)]", "mod more_tests;", "#[cfg(test)]", "const X: u8 = 0;"]);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/isolated");
     let mut found = Vec::new();
     walk(&root, &root, &mut found);
     let expected: Vec<(String, usize)> = SITES.iter().map(|&(f, n)| (f.to_owned(), n)).collect();
