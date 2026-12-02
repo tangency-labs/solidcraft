@@ -6,3 +6,6 @@
 pub mod mesh_reconstruction;
 pub mod ops;
 pub mod scan_frame;
+pub mod api;
+pub mod backend;
+pub mod route;
