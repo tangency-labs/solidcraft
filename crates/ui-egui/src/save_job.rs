@@ -29,9 +29,6 @@ enum SaveFinished {
 }
 
 struct SaveAllSkippedEntry {
-    document_id: String,
-    name: String,
-    path: Option<String>,
     reason: &'static str,
 }
 
@@ -459,8 +456,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
         };
         match eligibility {
             Err(reason) => {
-                let path = session.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok());
-                skipped.push(SaveAllSkippedEntry { document_id: session.document_id.clone(), name: session.doc.name.clone(), path, reason });
+                skipped.push(SaveAllSkippedEntry { reason });
             }
             Ok(()) => {
                 if let Some(p) = session.path.clone() {
@@ -550,7 +546,7 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
                     continue;
                 };
                 if host_path_pending(app, &path) {
-                    skipped.push(SaveAllSkippedEntry { document_id: target.document_id, name: target.name, path: Some(path), reason: "busy" });
+                    skipped.push(SaveAllSkippedEntry { reason: "busy" });
                     continue;
                 }
                 let done = persist(path, bytes);
@@ -714,12 +710,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
         match eligibility {
             Err(reason) => {
                 let path = session.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok());
-                skipped_entries.push(SaveAllSkippedEntry {
-                    document_id: session.document_id.clone(),
-                    name: session.doc.name.clone(),
-                    path: path.clone(),
-                    reason,
-                });
+                skipped_entries.push(SaveAllSkippedEntry { reason });
                 skipped.push(SaveAllSkipped {
                     document_id: session.document_id.clone(),
                     name: session.doc.name.clone(),
