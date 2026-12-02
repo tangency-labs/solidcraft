@@ -9,17 +9,16 @@
 
 use std::f64::consts::TAU;
 
-use solidcore::geom::vector3d::Vec3;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, Seg2};
+use solidcore_record::{Loop2, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 /// How much Normal to face lets a length change on a face that does not unroll (a sphere, cone,
 /// torus or freeform face): a tenth.
 pub const SIZE_TOLERANCE: f64 = 0.10;
 
-/// A point or vector as the kernel's.
+/// A point or vector as the record's.
 fn v(a: [f64; 3]) -> Vec3 {
-    Vec3::from_array(a)
+    Vec3::from(a)
 }
 
 /// Points of a profile loop to bound it by: each line's ends, and `per_curve + 1` points
@@ -64,31 +63,33 @@ pub fn bounds_middle(points: &[[f64; 2]]) -> Option<[f64; 2]> {
 /// How far the farthest of `points` is from `from`.
 #[must_use]
 pub fn reach(points: &[[f64; 2]], from: [f64; 2]) -> f64 {
-    points.iter().map(|p| det::hypot(p[0] - from[0], p[1] - from[1])).fold(0.0, f64::max)
+    points.iter().map(|p| (p[0] - from[0]).hypot(p[1] - from[1])).fold(0.0, f64::max)
 }
 
 /// The point `(u, v)` of the frame (`origin`, `x`, `y`).
 #[must_use]
 pub fn frame_point(origin: [f64; 3], x: [f64; 3], y: [f64; 3], [u, v_]: [f64; 2]) -> [f64; 3] {
-    (v(origin) + v(x) * u + v(y) * v_).to_array()
+    (v(origin) + v(x) * u + v(y) * v_).into()
 }
 
 /// The unit normal `x × y` of a frame; `None` where `x` and `y` are parallel or not finite.
 #[must_use]
 pub fn frame_normal(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
-    v(x).cross(v(y)).length_and_unit().map(|(_, n)| n.to_array())
+    let n = v(x).cross(v(y));
+    let l = n.len();
+    (l > 0.0 && l.is_finite()).then(|| (n / l).into())
 }
 
 /// The point `t` along `direction` from `p`.
 #[must_use]
 pub fn along(p: [f64; 3], direction: [f64; 3], t: f64) -> [f64; 3] {
-    (v(p) + v(direction) * t).to_array()
+    (v(p) + v(direction) * t).into()
 }
 
 /// `v` reversed.
 #[must_use]
 pub fn reversed(v: [f64; 3]) -> [f64; 3] {
-    (-Vec3::from_array(v)).to_array()
+    (-Vec3::from(v)).into()
 }
 
 /// How far the slab an emboss keeps over a face reaches past it, below and above (along its
@@ -120,14 +121,14 @@ pub fn offset_radii(radius: f64, (lo, hi): (f64, f64), convex: bool) -> (f64, f6
 pub fn cone_base(centre: [f64; 3], radius: f64, (lo, hi): (f64, f64), contact: [f64; 3]) -> Option<([f64; 3], f64)> {
     let k = (radius + lo.abs().max(hi.abs()) + 1.0) / radius;
     let origin = v(centre) + (v(contact) - v(centre)) * k;
-    let origin = origin.to_array();
+    let origin: [f64; 3] = origin.into();
     (k.is_finite() && k > 0.0 && origin.iter().all(|c| c.is_finite())).then_some((origin, k))
 }
 
 /// The profile loop `l` scaled by `k` about its frame's origin.
 #[must_use]
 pub fn scaled_loop(l: &Loop2, k: f64) -> Loop2 {
-    let s = |p: solidcore::math::Point2| p * k;
+    let s = |p: Vec2| p * k;
     Loop2 {
         segs: l
             .segs
@@ -149,7 +150,7 @@ pub fn scaled_loop(l: &Loop2, k: f64) -> Loop2 {
 /// slab `(lo, hi)` adds its own reach; `tol` pads it.
 #[must_use]
 pub fn sag_band(reach: f64, stretch: f64, (lo, hi): (f64, f64), tol: f64) -> f64 {
-    let lean = (det::powi(1.0 + stretch, 2) - 1.0).max(0.0).sqrt();
+    let lean = ((1.0 + stretch).powi(2) - 1.0).max(0.0).sqrt();
     reach * lean + lo.abs().max(hi.abs()) + tol * 1e3
 }
 
@@ -157,7 +158,7 @@ pub fn sag_band(reach: f64, stretch: f64, (lo, hi): (f64, f64), tol: f64) -> f64
 /// diagonal, the distance from `o` to `min`, and 1 more.
 #[must_use]
 pub fn past_reach(min: [f64; 3], max: [f64; 3], o: [f64; 3]) -> f64 {
-    v(max).distance(v(min)) + v(o).distance(v(min)) + 1.0
+    v(max).dist(v(min)) + v(o).dist(v(min)) + 1.0
 }
 
 /// The lowest and highest heights of `points` above `o` along `direction`; `None` for no points.
@@ -208,14 +209,14 @@ pub fn past_contact(points: &[[f64; 3]], contact: [f64; 3], tangent: [f64; 3], s
 /// the axis through `o` along unit `axis`, `height` along it.
 #[must_use]
 pub fn wall_point(o: [f64; 3], axis: [f64; 3], radius: f64, (radial, tangent): ([f64; 3], [f64; 3]), turn: f64, height: f64) -> [f64; 3] {
-    let (sin, cos) = det::sin_cos(turn);
-    (v(along(o, axis, height)) + (v(radial) * cos + v(tangent) * sin) * radius).to_array()
+    let (sin, cos) = turn.sin_cos();
+    (v(along(o, axis, height)) + (v(radial) * cos + v(tangent) * sin) * radius).into()
 }
 
 /// The point `p` as seen from `o`: `p - o`.
 #[must_use]
 pub fn from_point(o: [f64; 3], p: [f64; 3]) -> [f64; 3] {
-    (v(p) - v(o)).to_array()
+    (v(p) - v(o)).into()
 }
 
 /// The interval `lo ..= hi` padded by `margin` each way, as its start and length.
@@ -263,19 +264,59 @@ pub fn middle_of((lo, hi): (f64, f64)) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// Two unit axes square to `d`, `x × y` along `d`: a plane on them has `d` as its normal. These
+/// are the axes the kernel's `square_axes` gives (`Vec3::make_unit_ortho_vectors` with no
+/// reference, `x` and `y` being its second and third): the same operations in the same order, so
+/// the same bits, written here on the record's numbers. `None` for a `d` whose squared length is
+/// under 1e-24, or one so long that no axis square to it is left.
+#[must_use]
+pub fn square_axes(d: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    /// The kernel's `EFF_ZERO_SQ`: a squared length under it is no length.
+    const ZERO_SQ: f64 = 1.0e-24;
+    let len_sq = |a: [f64; 3]| (a[0] * a[0]) + (a[1] * a[1]) + (a[2] * a[2]);
+    let cross = |a: [f64; 3], b: [f64; 3]| [(a[1] * b[2]) - (a[2] * b[1]), (a[2] * b[0]) - (a[0] * b[2]), (a[0] * b[1]) - (a[1] * b[0])];
+    // A unit vector is kept as it is; any other is divided by its length.
+    let unit = |a: [f64; 3], l: f64| {
+        if (l - 1.0).abs() > ZERO_SQ {
+            let n = l.sqrt();
+            [a[0] / n, a[1] / n, a[2] / n]
+        } else {
+            a
+        }
+    };
+    let unit_or_z = |a: [f64; 3]| {
+        let l = len_sq(a);
+        if l < ZERO_SQ { [0.0, 0.0, 1.0] } else { unit(a, l) }
+    };
+    let l = len_sq(d);
+    if l < ZERO_SQ {
+        return None;
+    }
+    let along = unit(d, l);
+    let mut z = cross(along, [0.0, 1.0, 0.0]);
+    if len_sq(z) < ZERO_SQ {
+        z = cross(along, [0.0, 0.0, 1.0]);
+        if len_sq(z) < ZERO_SQ {
+            return None;
+        }
+    }
+    let z = unit_or_z(z);
+    let y = unit_or_z(cross(z, along));
+    Some((y, z))
+}
+
 /// The distance between two points.
 #[must_use]
 pub fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
-    v(a).distance(v(b))
+    v(a).dist(v(b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore::math::Point2;
 
     fn square(a: f64, b: f64) -> Loop2 {
-        let p = |x, y| Point2::new(x, y);
+        let p = |x, y| Vec2::new(x, y);
         let corners = [p(a, a), p(b, a), p(b, b), p(a, b)];
         Loop2 { segs: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect() }
     }
@@ -291,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_circle_is_bounded_by_its_points_and_scales_about_the_origin() {
-        let circle = Loop2 { segs: vec![Seg2::Arc { center: Point2::new(2.0, 0.0), radius: 1.0, start: 0.0, sweep: TAU }] };
+        let circle = Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(2.0, 0.0), radius: 1.0, start: 0.0, sweep: TAU }] };
         let points = loop_points(&circle, 4);
         assert_eq!(points.len(), 5);
         let mid = bounds_middle(&points).unwrap();
@@ -358,5 +399,22 @@ mod tests {
         assert_eq!(high, ([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]));
         assert_eq!(bore_reach(10.0, -1.0), 13.0);
         assert_eq!(frame_normal([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), Some([0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn square_axes_are_the_kernels() {
+        // What the kernel's square_axes gives for these directions; along y the second
+        // reference axis, z, is taken.
+        assert_eq!(square_axes([0.0, 0.0, 1.0]), Some(([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0])));
+        assert_eq!(square_axes([0.0, 0.0, -2.0]), Some(([0.0, 1.0, 0.0], [1.0, 0.0, 0.0])));
+        assert_eq!(square_axes([0.0, 3.0, 0.0]), Some(([0.0, 0.0, 1.0], [1.0, 0.0, 0.0])));
+        assert_eq!(square_axes([0.0; 3]), None);
+        assert_eq!(square_axes([1e-13, 0.0, 0.0]), None);
+        for d in [[1.0, 2.0, 3.0], [-0.3, 0.1, 5.0], [1e-3, -7.0, 2.5]] {
+            let (x, y) = square_axes(d).unwrap();
+            let n = frame_normal(x, y).unwrap();
+            let l = distance(d, [0.0; 3]);
+            assert!(distance(n, [d[0] / l, d[1] / l, d[2] / l]) < 1e-15, "{d:?}");
+        }
     }
 }

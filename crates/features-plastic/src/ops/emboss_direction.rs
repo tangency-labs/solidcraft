@@ -5,12 +5,10 @@
 //! the stop, before anything is built; each route then takes what it needs from the calls here
 //! and refuses with an [`EmbossRefusal`] that names the reason when it does not apply. Every
 //! quantity is computed in [`crate::emboss_direction`], [`crate::lay_frame`] or the kernel
-//! ([`solidcore::surface::cylinder_wall`]); this picks the samples, compares those numbers with
+//! ([`solidcore_ops::cylinder_wall`]); this picks the samples, compares those numbers with
 //! the tolerances and reports.
 
 use crate::emboss_direction as k;
-use solidcore::query::section_corners::square_axes;
-use solidcore_convert::{loop2, record_loop2, record_vec3, vec3};
 use solidcore_record::{Plane, Region2, Vec2, Vec3};
 
 use crate::ops::lay_frame::{
@@ -118,7 +116,7 @@ fn vec(a: [f64; 3]) -> Vec3 {
 
 /// Points along the profiles' outer loops to bound them by.
 fn outline_points(regions: &[Region2]) -> Vec<[f64; 2]> {
-    regions.iter().flat_map(|r| k::loop_points(&loop2(&r.outer), 256)).collect()
+    regions.iter().flat_map(|r| k::loop_points(&r.outer, 256)).collect()
 }
 
 /// A depth and a number of profiles an emboss takes: finite, not zero, at most 1e6, and 1 to
@@ -238,8 +236,7 @@ pub fn lay_on_normal(plane: &Plane, mid: Vec2, at: Vec3, normal: Vec3) -> Result
 /// segment's ends and points between, about 400 in all.
 #[must_use]
 pub fn outline_samples(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
-    let loops: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).map(loop2).collect();
-    let segs: Vec<_> = loops.iter().flat_map(|l| &l.segs).collect();
+    let segs: Vec<_> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).collect();
     let each = (400 / segs.len().max(1)).clamp(1, 4);
     let stride = segs.len() / 400 + 1;
     segs.iter().step_by(stride).flat_map(|s| k::segment_points(s, each)).map(|[u, v]| sketch_point(plane, Vec2::new(u, v))).collect()
@@ -331,7 +328,7 @@ pub fn sphere_cones(
         return Err(EmbossRefusal::ShrinksOnSphere { most: central_reach(radius, SIZE_TOLERANCE), reach: far });
     }
     let (origin, scale) = k::cone_base(arr(centre), radius, slab, arr(laid.origin)).ok_or(EmbossRefusal::BadSketchFrame)?;
-    let scaled = |l| record_loop2(&k::scaled_loop(&loop2(l), scale));
+    let scaled = |l| k::scaled_loop(l, scale);
     Ok(SphereCones {
         base: Plane { origin: vec(origin), x: laid.x, y: laid.y },
         profiles: regions.iter().map(|r| Region2 { outer: scaled(&r.outer), holes: r.holes.iter().map(scaled).collect() }).collect(),
@@ -354,8 +351,8 @@ pub fn kept_whole(kept: f64, full: f64) -> bool {
 /// [`EmbossRefusal::BadSketchFrame`] for a `side` of no length.
 pub fn half_space(min: Vec3, max: Vec3, o: Vec3, side: Vec3) -> Result<(Plane, f64), EmbossRefusal> {
     let reach = k::past_reach(arr(min), arr(max), arr(o));
-    let (x, y) = square_axes(vec3(side)).map_err(|_| EmbossRefusal::BadSketchFrame)?;
-    Ok((Plane { origin: o, x: record_vec3(x), y: record_vec3(y) }, reach))
+    let (x, y) = k::square_axes(arr(side)).ok_or(EmbossRefusal::BadSketchFrame)?;
+    Ok((Plane { origin: o, x: vec(x), y: vec(y) }, reach))
 }
 
 /// Normal to sketch, stopped, on a cylinder wall about `axis` through `o`: the half of the wall
@@ -411,7 +408,7 @@ pub fn onto_wall(laid: &Plane, regions: &[Region2], walls: &[TangentWall], tol: 
     let points: Vec<[f64; 3]> = regions
         .iter()
         .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
-        .flat_map(|l| k::loop_points(&loop2(l), 256))
+        .flat_map(|l| k::loop_points(l, 256))
         .map(|[u, v]| arr(sketch_point(laid, Vec2::new(u, v))))
         .collect();
     let onto: Vec<usize> = walls
@@ -512,7 +509,7 @@ pub fn through_body(min: Vec3, max: Vec3, plane: &Plane, depth: f64) -> Result<(
 /// Two unit axes square to each other and to `axis`, to measure angles round it by.
 #[must_use]
 pub fn axes_about(axis: Vec3) -> Option<(Vec3, Vec3)> {
-    square_axes(vec3(axis)).ok().map(|(x, y)| (record_vec3(x), record_vec3(y)))
+    k::square_axes(arr(axis)).map(|(x, y)| (vec(x), vec(y)))
 }
 
 /// The distance between two points.

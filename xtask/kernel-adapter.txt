@@ -25,7 +25,6 @@ crates/features-holes -> solidcore  stage A of the feature-maths move: the crate
 crates/features-holes -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-holes -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-plastic -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-plastic -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-plastic -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-shaft-spline -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-shaft-spline -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api

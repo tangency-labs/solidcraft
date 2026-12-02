@@ -6502,7 +6502,6 @@ name = "solidcraft-features-plastic"
 version = "0.54.0"
 dependencies = [
  "solidcore",
- "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-develop",

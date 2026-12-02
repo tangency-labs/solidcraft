@@ -6,12 +6,11 @@
 //! built ([`ops::route`], from the face's kind, the direction and the stop), every point, length
 //! and frame is computed in [`crate::emboss_direction`] and [`crate::ops::emboss_direction`],
 //! and a route that does not apply refuses with an [`EmbossRefusal`] that names the reason.
-//! Normal to face lays the
-//! sketch's frame on the face under the middle of the profiles, then builds what the face takes
-//! from that frame: the exact wrap on a cylinder, the projection on a plane (or, where the
-//! profiles run off it onto the one round tangent to it, the wrap carried on from it), the cones
-//! from a sphere's centre, or, on any other face, the projection along its normal within
-//! [`ops::SIZE_TOLERANCE`].
+//! Normal to face lays the sketch's frame on the face under the middle of the profiles, then
+//! builds what the face takes from that frame: the exact wrap on a cylinder, the projection on a
+//! plane (or, where the profiles run off it onto the one round tangent to it, the wrap carried on
+//! from it), the cones from a sphere's centre, or, on any other face, the projection along its
+//! normal within [`ops::SIZE_TOLERANCE`].
 //!
 //! Stop at face edge builds each profile's solid without the body's trims (the wrap on a whole
 //! cylinder of the wall's radius, or the profiles' prisms) and keeps what lies over the picked
