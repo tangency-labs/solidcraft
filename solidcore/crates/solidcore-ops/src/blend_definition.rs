@@ -4,7 +4,9 @@
 //! ([`adopt`]). The kernel reads and rebuilds; `solidcore-convert` copies the fields.
 
 use solidcore::kernel::Kernel;
-use solidcore::surface::procedural_blend::convert::{adopt_definitions, face_definition};
+use solidcore::surface::procedural_blend::convert::{
+    adopt_definitions, adopt_unchecked_definitions, face_definition,
+};
 use solidcore::{Brep, SolidError};
 use solidcore_record::brep::blend::BlendDefinition;
 
@@ -53,4 +55,108 @@ pub fn adopt(k: &Kernel, b: &mut Brep, faces: &[(usize, &BlendDefinition)]) -> R
         )?;
     }
     Ok(())
+}
+
+/// [`adopt`] for faces built with "Certify geometry" off: a procedural blend is given its
+/// definition with its stated bound, marked and never refused for want of a proof
+/// (`adopt_unchecked_definitions`); any other definition as [`adopt`] gives it.
+///
+/// # Errors
+///
+/// As [`adopt`].
+pub fn adopt_unchecked(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[(usize, &BlendDefinition)],
+) -> Result<()> {
+    let ids = b.face_list().to_vec();
+    for (i, d) in faces {
+        let f = *ids.get(*i).ok_or(Error::Argument)?;
+        let definition = [(f, solidcore_convert::blend::blend(d))];
+        adopt_unchecked_definitions(k, b, &solidcore::topology::loopuse::notify_ref, &definition)
+            .map_err(status)?;
+    }
+    Ok(())
+}
+
+/// What proving one blend face built with "Certify geometry" off gave
+/// ([`crate::body::Body::prove_unchecked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceProof {
+    /// Proved within its stated bound.
+    Proved,
+    /// Proved within a looser bound, which the face now carries.
+    Rebounded,
+    /// Not proved: it keeps its stated bound and stays unchecked.
+    NotProved,
+}
+
+impl crate::session::Answer for Vec<(usize, FaceProof)> {}
+
+/// Whether face `f` of `b` is a blend built with "Certify geometry" off.
+fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
+    Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
+        matches!(
+            s.kind(),
+            solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()
+        )
+    }))
+}
+
+impl crate::body::Body {
+    /// The body's faces (indices in its face order, which a record's import keeps) that are
+    /// blends built with "Certify geometry" off: their bounds sampled, not proved.
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the body.
+    pub fn unchecked_faces(&self) -> Result<Vec<usize>> {
+        crate::session::read_body("unchecked_faces", self, |_, b| {
+            let mut out = Vec::new();
+            for (i, &f) in b.face_list().iter().enumerate() {
+                if is_unchecked(b, f)? {
+                    out.push(i);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Proves the body's blends built with "Certify geometry" off, `faces` of them (indices in
+    /// the body's face order) or every one, certified whatever the calling thread's setting:
+    /// each within its stated bound, or failing that within a looser bound it then carries; a
+    /// face neither proves keeps its bound and its mark. The geometry is not changed, and
+    /// nothing is refused (docs/definitions-and-certificates.md §4.7). Gives each face looked at,
+    /// in order, with what its proof gave.
+    ///
+    /// # Errors
+    ///
+    /// A cancel; those of reading and editing the body.
+    pub fn prove_unchecked(&self, faces: Option<&[usize]>) -> Result<Vec<(usize, FaceProof)>> {
+        crate::session::with_body("prove_unchecked", self, |k, b| {
+            let mut out = Vec::new();
+            for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+                if faces.is_some_and(|asked| !asked.contains(&i)) || !is_unchecked(b, f)? {
+                    continue;
+                }
+                let Some(surface) = b.face_mut(f)?.surface.as_mut() else {
+                    continue;
+                };
+                let solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) =
+                    surface.kind_mut()
+                else {
+                    continue;
+                };
+                let proof = match pb.prove_in_place(k)? {
+                    solidcore::surface::procedural_blend::Proof::Proved(_) => FaceProof::Proved,
+                    solidcore::surface::procedural_blend::Proof::Rebounded(_) => {
+                        FaceProof::Rebounded
+                    }
+                    solidcore::surface::procedural_blend::Proof::NotProved => FaceProof::NotProved,
+                };
+                out.push((i, proof));
+            }
+            Ok(out)
+        })
+    }
 }

@@ -8,7 +8,7 @@
 //! [`crate::sheet_surface_fold::solid`]). In the flat the blank stays flat: the flat pattern lists
 //! the bead, and the DXF draws it.
 //!
-//! The bead's geometry is the kernel's (`solidcore::develop::bead`, through `solidcraft_develop`):
+//! The bead's geometry is the kernel's (`solidcraft_develop::flat::bead`, through `solidcraft_develop`):
 //! its section, its faces in space, its footprint and its outline in the flat. This module keeps
 //! the bead on its panel, finds the panel, checks what lies on it and words the kernel's refusals.
 //!
@@ -163,8 +163,7 @@ pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold)
     for (bead, b) in sk.beads.iter().enumerate() {
         sk.check_bead(b, pieces, fold, None, &mut Vec::new())?;
         let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why))?;
-        let [c0, c1, c2, c3] = form.open;
-        let open = vec![Seg2::Line { a: c0, b: c1 }, Seg2::Line { a: c1, b: c2 }, Seg2::Line { a: c2, b: c3 }, Seg2::Line { a: c3, b: c0 }];
+        let open = open_loop(form.open);
         let faces = form
             .faces
             .into_iter()
@@ -188,6 +187,25 @@ pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold)
         out.push(Form { bead, panel: b.panel, open, centre: form.centre, faces });
     }
     Ok(out)
+}
+
+/// The footprint in the flat of each of `sk`'s beads on `fold`, the sheet's fold (as its form
+/// leaves its panel's cell open, see [`Form::open`]): what the holes of a perforation cut into the
+/// solid keep clear of (#732), folded or laid flat.
+pub(crate) fn footprints(sk: &SurfaceSheet, fold: &Fold) -> Result<Vec<Region2>> {
+    let t = sk.sheet.thickness;
+    sk.beads
+        .iter()
+        .map(|b| {
+            let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why))?;
+            Ok(Region2 { outer: Loop2 { segs: open_loop(form.open) }, holes: Vec::new() })
+        })
+        .collect()
+}
+
+/// A footprint's four corners as the loop its cell's hole runs.
+fn open_loop([c0, c1, c2, c3]: [Vec2; 4]) -> Vec<Seg2> {
+    vec![Seg2::Line { a: c0, b: c1 }, Seg2::Line { a: c1, b: c2 }, Seg2::Line { a: c2, b: c3 }, Seg2::Line { a: c3, b: c0 }]
 }
 
 impl SurfaceSheet {

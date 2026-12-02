@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use solidcore_record::{Region2, Seg2, Vec3};

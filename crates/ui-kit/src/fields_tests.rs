@@ -395,6 +395,99 @@ fn multiline_text_retains_focus_id_and_three_line_geometry() {
 }
 
 #[test]
+fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
+    use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};
+
+    for multiline in [false, true] {
+        let ctx = context();
+        let id = egui::Id::unique("text_overflow");
+        let original = if multiline {
+            (1..=20).map(|i| format!("Line {i:02}")).collect::<Vec<_>>().join("\n")
+        } else {
+            format!("Start {} End", "0123456789 ".repeat(12))
+        };
+        let mut value = original.clone();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 1.0 / 30.0;
+            let mut field = Rect::NOTHING;
+            let mut next = Rect::NOTHING;
+            let output = raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let at = Rect::from_min_size(ui.cursor().min + vec2(600.0, 0.0), vec2(280.0, 300.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                    scope(ui, |ui| {
+                        if multiline {
+                            field = multiline_text_field(ui, "Text", id, &mut value).rect;
+                        } else {
+                            row(ui, "Text", |ui| {
+                                // Finish is drawn right-to-left to leave space for its picker.
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_space(row_height());
+                                    scrollable_text_field(ui, &mut value, "");
+                                });
+                            });
+                            field = registry::rect_of("dialog:widget:Text").unwrap();
+                        }
+                        row(ui, "Next", |_| {});
+                        next = registry::rect_of("dialog:row:Next").unwrap();
+                    })
+                });
+            });
+            let text = text_shapes(&output).find(|text| text.galley.text() == original).unwrap();
+            (field, next, text.pos, text.galley.rect.size())
+        };
+        let wheel = |delta| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta,
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        };
+        let (field, _, first, _) = draw(vec![]);
+        assert!(first.x >= field.left() && first.x - field.left() < row_height(), "the first text starts at the left of the field");
+        let at = field.center();
+        draw(pointer(at, true));
+        draw(pointer(at, false));
+        let (field, next, start, _) = draw(vec![]);
+        let axis = usize::from(multiline);
+        assert_eq!(field.height(), row_height() * if multiline { 3.0 } else { 1.0 });
+        assert!(next.top() >= field.bottom() && next.top() - field.bottom() < row_height(), "the next row follows the viewport, not the text");
+        let (along, across) = if multiline { (vec2(0.0, -60.0), vec2(-60.0, 0.0)) } else { (vec2(-60.0, 0.0), vec2(0.0, -60.0)) };
+        draw(vec![wheel(across)]);
+        assert_eq!(draw(vec![]).2, start, "the other axis must not scroll the field");
+        draw(vec![wheel(along)]);
+        let (scrolled_field, scrolled_next, scrolled, _) = draw(vec![]);
+        assert_eq!((scrolled_field, scrolled_next), (field, next));
+        assert!(scrolled[axis] < start[axis], "wheel moves the text inside its fixed viewport, multiline={multiline}");
+
+        let modifiers = if multiline { Modifiers::CTRL | Modifiers::COMMAND } else { Modifiers::NONE };
+        let boundary = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        draw(boundary(Key::End));
+        for _ in 0..15 {
+            draw(vec![]);
+        }
+        let (_, _, end, text_size) = draw(vec![]);
+        assert!(end[axis] < scrolled[axis], "End scrolls to the caret, multiline={multiline}");
+        let last = end[axis] + text_size[axis];
+        assert!(last > field.min[axis] && last <= field.max[axis] + 1.0, "the end of the text is visible, multiline={multiline}");
+
+        for (key, away, wanted) in [(Key::End, -along, end), (Key::Home, along, start)] {
+            draw(boundary(key));
+            draw(vec![wheel(away * 10.0)]);
+            for _ in 0..15 {
+                draw(vec![]);
+            }
+            let hidden = draw(vec![]).2;
+            assert!((hidden[axis] - wanted[axis]).abs() > field.size()[axis]);
+            draw(boundary(key));
+            let revealed = draw(vec![]).2;
+            assert!((revealed[axis] - wanted[axis]).abs() < row_height(), "{key:?} reveals the unchanged caret, multiline={multiline}");
+        }
+        assert_eq!(value, original, "scrolling and caret motion do not edit the text");
+    }
+}
+
+#[test]
 fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
     for custom in [false, true] {
         let ctx = crate::test_support::context();
@@ -1156,6 +1249,56 @@ fn canvas_value_fields_grow_with_an_expression_up_to_three_times_their_width() {
     }
 }
 
+/// #21922: a value on the canvas is shown whole while it is edited, not slid left by a few
+/// pixels so its first digit is cut in half. The field is as wide as its text plus its own side
+/// margins and the cursor's room; a field too narrow for that slides its text left to keep the
+/// cursor at the end in view.
+#[test]
+fn a_canvas_value_being_edited_is_not_cut_off_at_its_left_edge() {
+    for case in ["canvas", "placement"] {
+        // Around the field's narrowest width, where the text first needs more than it, and a
+        // formula well past it.
+        for value in ["41.00 mm", "1234.5678 mm", "123456.789 mm", "Width / 2 + Wall"] {
+            let ctx = crate::test_support::context();
+            let id = egui::Id::unique(("cut_off", case));
+            let mut text = value.to_owned();
+            let mut draw = |ui: &mut Ui| {
+                egui::Area::new(egui::Id::unique("cut_off_area")).fixed_pos(egui::pos2(10.0, 10.0)).show(ui.ctx(), |ui| {
+                    match case {
+                        "canvas" => canvas_value_field(ui, id, &mut text, false, ""),
+                        _ => placement_field(ui, id, &mut text, ""),
+                    };
+                });
+            };
+            let text_x = |output: &egui::FullOutput| {
+                let mut x = None;
+                for s in &output.shapes {
+                    each_shape(&s.shape, &mut |shape| {
+                        if let egui::Shape::Text(t) = shape
+                            && t.galley.text() == value
+                        {
+                            x = Some(t.pos.x);
+                        }
+                    });
+                }
+                x.unwrap_or_else(|| panic!("{case} {value:?}: the value is painted"))
+            };
+            // An area's first frame only measures it.
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let resting = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            ctx.memory_mut(|m| m.request_focus(id));
+            let end = value.chars().count();
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+            state.store(&ctx, id);
+            raw_frame(&ctx, egui::RawInput::default(), &mut draw);
+            let editing = text_x(&raw_frame(&ctx, egui::RawInput::default(), &mut draw));
+            assert!(ctx.memory(|m| m.has_focus(id)), "{case} {value:?}: the field is being edited");
+            assert!((editing - resting).abs() < 0.5, "{case} {value:?}: the text slid from x {resting} to {editing} while edited");
+        }
+    }
+}
+
 /// A canvas value field's hint is shown in the field while it is empty, and not beside a value.
 #[test]
 fn a_canvas_value_field_shows_its_hint_only_while_it_is_empty() {
@@ -1450,6 +1593,34 @@ fn a_right_click_on_every_kind_of_text_field_opens_its_menu() {
             assert!(registry::handle_at(&format!("menu:{row}")).is_some(), "{case}: the menu shows {row}");
         }
         assert_eq!(*value.borrow(), "12 mm", "{case}: opening the menu changes nothing");
+    }
+}
+
+/// The text menu names its four keys the way the platform names them, like every other menu:
+/// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
+#[test]
+fn the_text_menu_names_its_keys_as_the_platform_names_them() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("text_menu_chord_labels");
+    let value = RefCell::new("12 mm".to_owned());
+    let rect = Cell::new(egui::Rect::NOTHING);
+    let mut draw = |ui: &mut Ui| {
+        rect.set(cell_editor(ui, id, &mut value.borrow_mut(), "", false).rect);
+    };
+    menu_frame(&ctx, vec![], &mut draw);
+    right_click(&ctx, rect.get().center(), &mut draw);
+    let output = menu_frame(&ctx, vec![], &mut draw);
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    for chord in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"] {
+        let named = chord_label(chord);
+        assert!(texts.contains(&named), "the menu draws {chord} as {named}: {texts:?}");
     }
 }
 

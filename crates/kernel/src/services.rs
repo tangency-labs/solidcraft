@@ -7,6 +7,7 @@
 //!   move into solidcore.
 //! - `tess`, the display-format exception: the display plan and meshes
 //!   (`docs/design/kernel-layer.md` §10 and §13, question 2).
+//! - `p21`, the bounded ISO 10303-21 text parser used by exchange readers.
 //! - `Error`, `face_pair`, `mid_joint` and `mid_sheet`: the midsurface feature's helpers, until a
 //!   Midsurface family takes them.
 //!
@@ -20,14 +21,17 @@ pub mod form_affine;
 pub use solidcore_ops::Error;
 pub use solidcore_ops::constraint;
 pub use solidcore_ops::face_pair;
-pub use solidcore_ops::finger_joint;
+/// Source facets and swept profile descriptors, before the importer asks a backend to build bodies.
+pub use solidcore_ops::faceted_exchange;
 pub use solidcore_ops::form_guide_curves;
 pub use solidcore_ops::form_transform;
 pub use solidcore_ops::mesh_edit;
 pub use solidcore_ops::mid_joint;
 pub use solidcore_ops::mid_sheet;
 pub use solidcore_ops::morph;
-pub use solidcore_ops::scan_align;
+pub use solidcore_record::step::p21;
+pub use solidcraft_features_fabrication::ops::finger_joint;
+pub use solidcraft_mesh_fit::ops::scan_align;
 
 pub use solidcraft_kernel_services::form_cage;
 pub use solidcraft_kernel_services::form_curves;

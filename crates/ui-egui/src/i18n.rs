@@ -427,6 +427,17 @@ mod tests {
         assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
     }
 
+    #[test]
+    fn keymap_caption_uses_the_current_packed_catalog_and_uk_fallback() {
+        install();
+        let source: BTreeMap<String, String> = serde_json::from_str(include_str!("../../../assets/locales/en.json")).unwrap();
+        let id = "prefs.shortcuts_not_assigned";
+        assert_eq!(source.get(id).map(String::as_str), Some("Add Shortcut"));
+        for language in ["en", "en-GB"] {
+            assert_eq!(Locale::for_language(language).text(id), source[id], "{language}: the packed runtime catalog must match this worktree");
+        }
+    }
+
     /// The system's locale tags pick a catalog: exact tag, then base language, then English (#10138).
     #[test]
     fn panel_direction_follows_effective_catalog_including_missing_message_fallback() {
@@ -1427,15 +1438,19 @@ mod tests {
     }
 
     /// The mouse mapping picker shows its preset's help through `tr_label`, which the guard above
-    /// can't see: the text sits in a struct field, not in a call. Each one must be the English text
-    /// of its preset's catalog message, or it stays English in every locale.
+    /// can't see: the text sits in a struct field, not in a call. The picker also needs a
+    /// translated label for each preset.
     #[test]
     fn navigation_preset_help_reaches_the_catalog() {
         install();
         let english = Locale::for_language("en");
+        let mut labels = std::collections::BTreeSet::new();
         for preset in crate::prefs::NAV_PRESETS {
             let id = format!("nav.{}.help", preset.id);
             assert_eq!(english.text(&id), preset.help, "{id}");
+            let label = english.text(preset.label_id);
+            assert_ne!(label, preset.label_id, "missing label for {}", preset.id);
+            assert!(labels.insert(label), "duplicate preset label: {label}");
         }
     }
 

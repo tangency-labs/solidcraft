@@ -1,10 +1,11 @@
-//! General Trim/Extend on unjointed frame members. The parent owns all ordinary
-//! frame layout, including pairs, auto corners, crossings, fitting and coping.
-//! Rebuilding such modified members is refused explicitly until their full cuts
-//! can be retained; a planar face on them remains a valid plane target.
+//! General Trim/Extend on frame members. The parent owns all ordinary frame layout, including
+//! pairs, auto corners, crossings, fitting and coping. A trim rebuilds an unjointed member from its
+//! stock between its two end planes. A jointed member (a corner type, Fit Ends or Coped) is cut
+//! where it is instead, so its other end keeps its corner cut, cope or fit ([`recut`]).
 
 use super::*;
 use crate::frame::{MemberRecord, Side, TrimEnd, TrimMemberRef, TrimTarget};
+use crate::frame_corners::EndCut;
 use kernel::Body;
 use solidcore_record::frame::{self as data, MemberData};
 use solidcraft_kernel::{MemberRefusal, TrimRefusal, TrimTarget as Target};
@@ -71,30 +72,31 @@ fn side_choice(side: Side) -> data::Side {
     }
 }
 
-/// Whether the feature has only unjointed stock that general Trim can rebuild.
-/// These settings stay supported by the parent's ordinary frame evaluator.
-pub(super) fn can_rebuild(kind: &FeatureKind) -> bool {
-    matches!(kind, FeatureKind::FrameMember { corner, corners, fit_ends: false, coped: false, .. }
-        if corner.is_none() && corners.is_empty())
-}
-
-fn layout(f: &Feature) -> Result<Layout> {
-    if !can_rebuild(&f.kind) {
-        return Err(DocError::Invalid(format!(
-            "not supported yet: Trim/Extend on `{}` with corner overrides, Auto, Mitre, Butt, Fit Ends or Coped; its existing cuts must be kept (a planar face can still be a plane target)",
-            f.name
-        )));
-    }
-    Ok(Layout { members: Vec::new() })
+/// Whether the member on `line` of a feature of `kind` is stock with no corner cuts: its body is
+/// as [`build`] makes it. Anything else may be notched where its tubes overlap, and a piece of a
+/// line split where tubes cross (`L>X`) is only part of its line.
+fn unjointed(kind: &FeatureKind, line: &str) -> bool {
+    !line.contains('>')
+        && matches!(kind, FeatureKind::FrameMember { corner, corners, fit_ends: false, coped: false, .. }
+            if corner.is_none() && corners.is_empty())
 }
 
 /// Use the parent's actual section and orientation, including point pairs and
 /// per-member rotation. Its unmodified section avoids recursive Trim lookup.
 fn laid_member(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<Laid> {
-    layout(f)?;
     let (plane, _, region, _) = super::untrimmed_member_section(doc, vals, f, st, line)?;
     let (segments, ..) = super::segments(doc, vals, f, st)?;
-    let (_, a, b) = segments.iter().find(|s| s.0 == line).ok_or_else(|| DocError::Unknown(format!("line `{line}` of {}", f.name)))?;
+    // A piece of a line split where tubes cross (`L>X`) is laid along its line L.
+    let (_, a, b) = segments
+        .iter()
+        .filter(|s| line.strip_prefix(s.0.as_str()).is_some_and(|x| x.is_empty() || x.starts_with('>')))
+        .max_by_key(|s| s.0.len())
+        .ok_or_else(|| DocError::Unknown(format!("line `{line}` of {}", f.name)))?;
+    // A butt cut square to the line moves the section's plane to the cut: the member is laid from
+    // the line's start, its ends cut where they are.
+    let along = Plane::from_normal(*a, *b - *a).ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
+    let plane = Plane::new(plane.origin - along.normal() * along.height(plane.origin), plane.x, plane.y)
+        .ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
     // Reuse the PR's exact section-bound query; no sampled mesh decisions.
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -129,7 +131,7 @@ pub(super) fn section(
 
 /// Build a member: its section run along its line, each end square at the line's end or cut in
 /// its plane (`ends`, normals out of the member).
-fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
+fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, bool)) -> Result<Traced> {
     // The extrusion range, and which ends are then cut at a slant (the kernel's: the ends must
     // leave the whole section between them).
     let data::Extent { from, to, cut: [s_cut, e_cut] } = solidcraft_kernel::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
@@ -145,7 +147,19 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
             h.faces.iter().position(|face| face.origins.iter().any(|o| matches!(o, kernel::history::FaceOrigin::Cap { end } if *end == high)))
         })
     });
-    let mut body = crate::lineage::numbered_rebuilt(body, feature);
+    // Each face numbered by what it was built from, as Frame Member numbers it (#23812), where
+    // the history says so; else, and for a member without `Feature::section_face_order`, by the
+    // kernel's order.
+    let segments = std::iter::once(&m.region.outer).chain(&m.region.holes).map(|l| l.segs.len()).sum();
+    let numbers = if kernel_order { None } else { crate::lineage::section_numbers(&body, segments) };
+    let number = |k: usize| numbers.as_ref().and_then(|n| n.get(k).copied()).unwrap_or(k);
+    let caps = caps.map(|cap| cap.map(number));
+    // A marked member's faces are named after its line too, as Frame Member names them.
+    let role = |r: String| if kernel_order { r } else { format!("{}:{r}", m.id) };
+    let mut body = match &numbers {
+        Some(n) => crate::lineage::numbered_rebuilt_as(body, feature, &n.iter().map(|k| role(format!("face:{k}"))).collect::<Vec<_>>()),
+        None => crate::lineage::numbered_rebuilt(body, feature),
+    };
     for ((end, cut), cap) in ends.iter().zip([s_cut, e_cut]).zip(caps) {
         if let (Some(pl), true) = (end, cut) {
             // Keep the side the normal points away from. The half-space tool's end cap is
@@ -156,7 +170,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
             let roles = crate::lineage::ProfileRoles {
                 sketch: None,
                 region: None,
-                caps: [None, Some(format!("face:{cap}"))],
+                caps: [None, Some(role(format!("face:{cap}")))],
                 cap_synonyms: Default::default(),
                 thin: None,
             };
@@ -173,6 +187,72 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
 /// The record of a member just built.
 pub(super) fn record(feature: u64, line: &str, body: &str, ends: [Option<Plane>; 2], built: &Body) -> MemberRecord {
     MemberRecord { feature, line: line.to_string(), body: body.to_string(), ends, built: Some(built.clone()) }
+}
+
+/// Each end of the member `rec`, laid as `laid`, as a trim starts from it (normals out of the member):
+/// its record's plane, else as its Frame Member finished it ([`ModelState::member_ends`]): a corner's
+/// plane (a mitre, a butt), square at its line's end, or for an end that is no plane (coped or fitted
+/// to the tube it meets, or where a tube split the line into pieces) or a square end of a piece of a
+/// line (which may lie inside the line), square at the body's own tip.
+fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Plane>; 2] {
+    let finished = st.member_ends(rec.feature).iter().find(|e| e.body == rec.body).map(|e| e.ends);
+    // How far the body reaches along its line, from the line's start: measured only for an end that needs it.
+    let levels = std::cell::OnceCell::new();
+    let levels = || *levels.get_or_init(|| st.body(&rec.body).and_then(|b| kernel::levels_along(&b.body, &laid.plane).ok()));
+    let dir = laid.member.dir;
+    let mut ends = rec.ends;
+    for (k, (end, finished)) in ends.iter_mut().zip(finished.into_iter().flatten()).enumerate() {
+        if end.is_some() {
+            continue;
+        }
+        *end = match finished {
+            EndCut::Square if !rec.line.contains('>') => None,
+            EndCut::Plane { origin, normal } => Plane::from_normal(origin, -normal),
+            EndCut::Square | EndCut::Coped | EndCut::Fitted => levels().and_then(|[lo, hi]| {
+                let (level, out) = if k == 0 { (lo, -dir) } else { (hi, dir) };
+                Plane::from_normal(laid.plane.origin + dir * level, out)
+            }),
+        };
+    }
+    ends
+}
+
+/// `body`, a jointed member laid as `laid` with its ends now `current`, with its end `k` (0: the
+/// start, 1: the end) moved to `end` (normal out of the member), the rest of it as it is: cut in
+/// `end` where the member reaches past it, else the half nearer that end replaced by stock run out
+/// to it. ponytail: extending loses a notch in the half it replaces (where a tube overlaps it).
+fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: Traced, feature: (u64, bool), name: &str) -> Result<Traced> {
+    let keep = |t: Traced, what: &str| -> Result<Traced> {
+        if t.lineage.is_none() {
+            return Err(DocError::Invalid(format!("the trimmed member's face identities could not be preserved ({what})")));
+        }
+        Ok(t)
+    };
+    // Whether it reaches past the end decides between cutting and extending: no boolean where its box or vertices
+    // tell.
+    if kernel::reaches_past_plane(&body.body, &end, 1e-6)? {
+        let (part, tool) = kernel::half_space(&body.body, &end, false)?;
+        let part = part.ok_or_else(|| DocError::Invalid(format!("trimming leaves nothing of `{name}`")))?;
+        let tool = crate::lineage::numbered_tool(tool);
+        return keep(Traced::step(part, &[&body, &tool]), "cut");
+    }
+    let axis = laid.axis(current)?;
+    let dir = laid.member.dir;
+    let mid = axis.centre + dir * ((axis.t0 + axis.t1) / 2.0);
+    // Out of the half kept, towards the end that moves.
+    let out = if k == 0 { -dir } else { dir };
+    let degenerate = || DocError::Invalid("the member's middle plane is degenerate".into());
+    let towards = Plane::from_normal(mid, out).ok_or_else(degenerate)?;
+    let back = Plane::from_normal(mid, -out).ok_or_else(degenerate)?;
+    let (kept, tool) = kernel::half_space(&body.body, &towards, false)?;
+    let kept = kept.ok_or_else(|| DocError::Invalid(format!("`{name}` has nothing at its middle")))?;
+    let tool = crate::lineage::numbered_tool(tool);
+    let kept = keep(Traced::step(kept, &[&body, &tool]), "kept half")?;
+    let stock = build(laid, &if k == 0 { [Some(end), Some(back)] } else { [Some(back), Some(end)] }, feature)?;
+    let joined = kernel::boolean(&kept.body, &stock.body, BoolOp::Union)?
+        .filter(|b| b.lumps().is_ok_and(|l| l.len() == 1))
+        .ok_or_else(|| DocError::Invalid(format!("extending `{name}` doesn't give one solid")))?;
+    keep(Traced::step(joined, &[&kept, &stock]), "extended")
 }
 
 /// A member a trim reads: its record in the model, the feature that lays it out and its place there.
@@ -278,8 +358,21 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let rec = st.frame_members.get(m.record).cloned().ok_or_else(|| DocError::Invalid("member record".into()))?;
         let lay = layouts.get(&m.feature).ok_or_else(|| DocError::Invalid("member layout".into()))?;
         let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, r.feature)))?;
+        let current = current_ends(st, &rec, laid);
         // Its own ends are checked before its targets, as they always were.
-        laid.axis(&rec.ends)?;
+        laid.axis(&current)?;
+        // A member target's ends as they are now, as its own.
+        let target_ends: Vec<[Option<Plane>; 2]> = tools
+            .iter()
+            .map(|t| match t {
+                Tool::Member { at, .. } => st
+                    .frame_members
+                    .get(at.record)
+                    .and_then(|r| Some(current_ends(st, r, layouts.get(&at.feature)?.member(&r.line)?)))
+                    .unwrap_or([None, None]),
+                _ => [None, None],
+            })
+            .collect();
         // The targets as the trim workflow takes them: a member (its layout and its ends as they
         // are now) or a plane; copes are made after (`index`: each kernel target's tool).
         let mut targets = Vec::with_capacity(tools.len());
@@ -297,7 +390,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let tr = st.frame_members.get(at.record).ok_or_else(|| DocError::Invalid("member record".into()))?;
                     let tl = layouts.get(&at.feature).ok_or_else(|| DocError::Invalid("member layout".into()))?;
                     let tm = tl.member(&tr.line).ok_or_else(|| DocError::Unknown(format!("line `{}`", tr.line)))?;
-                    Target::Member { member: &tm.member, ends: &tr.ends, side: side.map(side_choice) }
+                    let ends = target_ends.get(k).ok_or_else(|| DocError::Invalid("member target".into()))?;
+                    Target::Member { member: &tm.member, ends, side: side.map(side_choice) }
                 }
                 Tool::Plane(pl) => Target::Plane(pl),
                 Tool::Point(at) => Target::Point(*at),
@@ -310,7 +404,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let cuts = if targets.is_empty() {
             [None, None]
         } else {
-            solidcraft_kernel::trim_member(&laid.member, &rec.ends, end_choice(*end), &targets, gap).map_err(|why| match why {
+            solidcraft_kernel::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(|why| match why {
                 TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
                 TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
                     (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
@@ -333,7 +427,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             })?
         };
         let mut moved = cuts.map(|c| c.is_some());
-        let mut ends = rec.ends;
+        let mut ends = current;
         for (e, cut) in ends.iter_mut().zip(cuts) {
             if let Some(cut) = cut {
                 *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
@@ -368,7 +462,20 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             runs.push((c, run));
         }
-        let mut body = build(laid, &ends, rec.feature)?;
+        let kernel_order = doc.feature(rec.feature).is_none_or(|f| !f.section_face_order);
+        // An unjointed member is its stock: rebuilt between its ends. A jointed one is cut where it
+        // is, end by end, so what its frame cut elsewhere stays.
+        let mut body = if doc.feature(rec.feature).is_some_and(|mf| unjointed(&mf.kind, &rec.line)) {
+            build(laid, &ends, (rec.feature, kernel_order))?
+        } else {
+            let mut body = st.body(&rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?.traced();
+            for (k, (moved, end)) in moved.iter().zip(ends).enumerate() {
+                if let (true, Some(end)) = (moved, end) {
+                    body = recut(laid, &current, end, k, body, (rec.feature, kernel_order), &m.name)?;
+                }
+            }
+            body
+        };
         for (c, run) in &runs {
             body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
         }
@@ -535,8 +642,6 @@ fn find(
     if mf.component != f.component {
         return Err(DocError::Invalid(format!("not supported yet: trimming members of another component (`{}`)", r.feature)));
     }
-    // Refuse before interpreting a modified member as pristine stock.
-    layout(mf)?;
     let record = st
         .frame_members
         .iter()
@@ -554,7 +659,7 @@ fn find(
         }
     }
     if let std::collections::btree_map::Entry::Vacant(slot) = layouts.entry(mf.id) {
-        slot.insert(layout(mf)?);
+        slot.insert(Layout { members: Vec::new() });
     }
     let lay = layouts.get_mut(&mf.id).ok_or_else(|| DocError::Invalid("member layout".into()))?;
     if lay.member(&r.line).is_none() {
