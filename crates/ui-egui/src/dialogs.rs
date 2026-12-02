@@ -1280,7 +1280,7 @@ impl Dialog {
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
                     Kind::SketchIntersect { bodies, projection_link: true, construction },
-                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true)],
+                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true).other_sketches()],
                 )
             }
             "sketch.project" => {
@@ -1289,9 +1289,9 @@ impl Dialog {
                 Dialog::new(
                     Kind::SketchProject { bodies, projection_link: true, construction },
                     vec![if bodies {
-                        SelInput::new("ui.sketch_project_geometry", BODIES, true)
+                        SelInput::new("ui.sketch_project_geometry", BODIES, true).other_sketches()
                     } else {
-                        SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains()
+                        SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains().other_sketches()
                     }],
                 )
             }

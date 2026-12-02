@@ -469,6 +469,41 @@ pub fn check_face_coordinates(
     Ok(())
 }
 
+pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    (0..3).any(|i| {
+        let (lo, hi) = (e.min_at(i), e.max_at(i));
+        lo <= hi && (beyond(lo) || beyond(hi))
+    })
+}
+
+pub(crate) fn check_face_coordinates_checked(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+    operation: &'static str,
+) -> Result<()> {
+    if !verts_and_edges_checked {
+        return check_face_coordinates(k, b, f, operation);
+    }
+    let Ok(face) = b.face(f) else {
+        return Ok(());
+    };
+    if let Some(s) = face.surface.as_ref() {
+        let uv_domain = face.uv_domain;
+        if surface_bounding_box(k, b, f, s, &uv_domain)
+            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
+        {
+            return Err(SolidError::invalid_input(
+                operation,
+                "face geometry coordinate above 1e150 (HANG-29)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ---- SmFace::CalculateTightBoundingBox --------------------------------------------------------
 
 /// `SmFace::CalculateTightBoundingBox`: the box of the face's vertices, grown by the
@@ -491,9 +526,51 @@ pub fn calculate_tight_bounding_box<'a>(
     b: impl Into<LazyBrep<'a>>,
     f: FaceId,
 ) -> Result<Extent3d> {
+    let mut lb = b.into();
+    let prepared_only = matches!(lb, LazyBrep::Prepared(_));
+    let salt = super::bounds_memo::salt(k, lb.get());
+    if !prepared_only {
+        if let Some(d) = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s)) {
+            if let Some(super::bounds_memo::FaceBox::Exact(exact)) =
+                super::bounds_memo::lookup(k, d)
+            {
+                return Ok(exact);
+            }
+        }
+    }
     let mut face_bbox = Extent3d::new();
-    calculate_tight_bounding_box_into(k, &mut b.into(), f, &mut face_bbox)?;
+    calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
+    if let Some(after) = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s)) {
+        super::bounds_memo::insert(k, after, super::bounds_memo::FaceBox::Exact(face_bbox));
+    }
     Ok(face_bbox)
+}
+
+/// Fast path for an analytic planar face (`SurfaceKind::Plane`) with at least one edge carrying a
+/// curve: its vertices and edges are already in the B-rep's tight box, so it adds nothing beyond
+/// them while still enforcing the HANG-29 coordinate bound on its surface.
+pub(crate) fn analytic_plane_adds_nothing(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+) -> Result<bool> {
+    let Ok(face) = b.face(f) else {
+        return Ok(false);
+    };
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(false);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
+    for e in face_edges(b, f)? {
+        if b.edge(e)?.curve.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether [`calculate_tight_bounding_box_into`] of `f` could add nothing to its B-rep's
@@ -506,12 +583,20 @@ pub fn calculate_tight_bounding_box<'a>(
 /// # Errors
 ///
 /// Those of the checks, the face's edges and the planarity test.
-pub(crate) fn adds_nothing_to_brep_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
-    check_face_coordinates(k, b, f, OP_TIGHT)?;
+pub(crate) fn adds_nothing_to_brep_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+) -> Result<bool> {
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
     let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
     let mut has_curve = false;
     for e in face_edges(b, f)? {
-        has_curve |= b.edge(e)?.curve.is_some();
+        if b.edge(e)?.curve.is_some() {
+            has_curve = true;
+            break;
+        }
     }
     Ok(has_curve && surface_is_planar(k, b, f, &surface, EFF_ZERO)?)
 }
@@ -548,20 +633,34 @@ const EDGE_LOOSE_BOX: crate::nurbs::b_spline_curve::BoundingBoxRequest =
 ///
 /// Those of [`check_face_coordinates`], the face's edges and vertices, the edges' loose
 /// boxes, and [`cone_tight_box_complete`]'s conversions and point classifications.
+/// Outcome of an analytic cone/sphere shortcut in [`crate::query::brep::calculate_tight_bounding_box`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AnalyticFaceBox {
+    /// Not applicable or fell back; caller should solve the face normally.
+    NotHandled,
+    /// Face handled and merged into `brep_bbox`; not memoized as a contained upper bound.
+    Handled,
+    /// Face handled and merged into `brep_bbox`, with certified upper bound `upper` (`face_tight_box ⊆ upper`)
+    /// suitable for [`super::bounds_memo::FaceBox::Contained`].
+    Contained(Extent3d),
+}
+
 pub(crate) fn cone_face_into_brep_box(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
     f: FaceId,
+    verts_and_edges_checked: bool,
+    edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
     brep_bbox: &mut Extent3d,
-) -> Result<bool> {
+) -> Result<AnalyticFaceBox> {
     let b = lb.get();
-    check_face_coordinates(k, b, f, OP_TIGHT)?;
     if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Cone(_)) {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     }
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
     let edges = face_edges(b, f)?;
     if edges.is_empty() {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     }
     let mut levels = Extent3d::new();
     for v in face_vertices(b, f, false, None)? {
@@ -569,19 +668,40 @@ pub(crate) fn cone_face_into_brep_box(
     }
     for e in edges {
         if b.edge(e)?.curve.is_none() {
-            return Ok(false);
+            return Ok(AnalyticFaceBox::NotHandled);
         }
-        if let Some(loose) = qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal {
+        if let Some(&cached) = edge_boxes.get(&e) {
+            levels = levels.union(&cached);
+        } else if let Some(loose) =
+            qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal
+        {
             levels = levels.union(&loose);
         }
     }
     // (a copy that keeps the owning face: the point classifications may edit the B-rep)
     let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
     let SurfaceKind::Cone(cone) = surface.kind() else {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     };
     let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
     let uv_domain = b.face(f)?.uv_domain;
+    if levels.is_contained_by(brep_bbox, 0.0) {
+        let mut own = levels;
+        if !cone_tight_box_complete(
+            k,
+            lb,
+            f,
+            cone,
+            &uv_domain,
+            face_zone_tol_3d,
+            &levels,
+            &mut own,
+        )? {
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        *brep_bbox = brep_bbox.union(&own);
+        return Ok(AnalyticFaceBox::Contained(own));
+    }
     let mut grown = *brep_bbox;
     if !cone_tight_box_complete(
         k,
@@ -593,10 +713,10 @@ pub(crate) fn cone_face_into_brep_box(
         &levels,
         &mut grown,
     )? {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     }
     *brep_bbox = grown;
-    Ok(true)
+    Ok(AnalyticFaceBox::Handled)
 }
 
 /// Grows `brep_bbox` by what the tight box of the sphere face `f` holds outside it, without
@@ -620,34 +740,55 @@ pub(crate) fn sphere_face_into_brep_box(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
     f: FaceId,
+    verts_and_edges_checked: bool,
+    edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
     brep_bbox: &mut Extent3d,
-) -> Result<bool> {
+) -> Result<AnalyticFaceBox> {
     let b = lb.get();
     if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Sphere(_)) {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     }
-    check_face_coordinates(k, b, f, OP_TIGHT)?;
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
     let edges = face_edges(b, f)?;
     if edges.is_empty() {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    let mut levels = Extent3d::new();
+    for v in face_vertices(b, f, false, None)? {
+        levels.add_point(b.vertex(v)?.point);
     }
     for e in edges {
         if b.edge(e)?.curve.is_none() {
-            return Ok(false);
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        if let Some(&cached) = edge_boxes.get(&e) {
+            levels = levels.union(&cached);
+        } else if let Some(loose) =
+            qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal
+        {
+            levels = levels.union(&loose);
         }
     }
     let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
     let SurfaceKind::Sphere(sphere) = surface.kind() else {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     };
     let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
     let uv_domain = b.face(f)?.uv_domain;
+    if levels.is_contained_by(brep_bbox, 0.0) {
+        let mut own = levels;
+        if !sphere_tight_box_complete(k, lb, f, sphere, &uv_domain, face_zone_tol_3d, &mut own)? {
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        *brep_bbox = brep_bbox.union(&own);
+        return Ok(AnalyticFaceBox::Contained(own));
+    }
     let mut grown = *brep_bbox;
     if !sphere_tight_box_complete(k, lb, f, sphere, &uv_domain, face_zone_tol_3d, &mut grown)? {
-        return Ok(false);
+        return Ok(AnalyticFaceBox::NotHandled);
     }
     *brep_bbox = grown;
-    Ok(true)
+    Ok(AnalyticFaceBox::Handled)
 }
 
 /// [`calculate_tight_bounding_box`] into the caller's `face_bbox` (`rFaceBBox`), for
