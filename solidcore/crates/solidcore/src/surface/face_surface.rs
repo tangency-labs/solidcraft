@@ -579,6 +579,140 @@ pub fn analytic_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Resu
     Ok(None)
 }
 
+/// The most knot spans along u of one piece of a form that winds ([`wound_label`]): the four
+/// quarters of a turn, which [`form::wound_surface`] gives one span each.
+const TURN_SPANS: usize = 4;
+
+/// The pieces of a spline record cut along u after every [`TURN_SPANS`] knot spans, each with
+/// its box (`v` as given): `None` for a record that is not a clamped rational spline, for one
+/// of [`TURN_SPANS`] spans or fewer, and where a cut falls on a knot the form is smooth across
+/// (a knot of fewer than its degree). At a knot of the degree's multiplicity the form is two
+/// forms that share one row of control points, so a piece is a slice of the knots and of the
+/// rows: nothing is computed, and every piece is the form itself over its spans.
+fn turn_pieces(nurbs: &Record, v: [f64; 2]) -> Option<Vec<(Record, [[f64; 2]; 2])>> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return None;
+    };
+    let degree = u_knots
+        .len()
+        .checked_sub(homogeneous.len())?
+        .checked_sub(1)?;
+    if degree == 0 {
+        return None;
+    }
+    // each distinct knot: its first index and how many times it stands
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, t) in u_knots.iter().enumerate() {
+        match (
+            runs.last_mut(),
+            i.checked_sub(1).and_then(|j| u_knots.get(j)),
+        ) {
+            (Some((_, n)), Some(before)) if before == t => *n += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    let spans = runs.len().checked_sub(1)?;
+    let clamped = |r: Option<&(usize, usize)>| r.is_some_and(|(_, n)| *n == degree + 1);
+    if spans <= TURN_SPANS || !clamped(runs.first()) || !clamped(runs.last()) {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    while from < spans {
+        let to = (from + TURN_SPANS).min(spans);
+        let (&(i0, n0), &(i1, n1)) = (runs.get(from)?, runs.get(to)?);
+        // an inner cut needs the knot `degree` times: the row both pieces end on
+        if n0 < degree || n1 < degree {
+            return None;
+        }
+        let (t0, t1) = (*u_knots.get(i0)?, *u_knots.get(i1)?);
+        // the knots from the last `degree` of `t0` to the first `degree` of `t1`, one more
+        // of each at the ends; the rows from the one at `t0` to the one at `t1`
+        let inner = u_knots.get(i0 + n0 - degree..i1 + degree)?;
+        let mut knots = Vec::new();
+        knots.push(t0);
+        knots.extend_from_slice(inner);
+        knots.push(t1);
+        let rows = homogeneous.get(i0 + n0 - degree - 1..i1)?;
+        pieces.push((
+            Record::RationalSpline {
+                u_knots: knots,
+                v_knots: v_knots.clone(),
+                homogeneous: rows.to_vec(),
+            },
+            [[t0, t1], v],
+        ));
+        from = to;
+    }
+    Some(pieces)
+}
+
+/// The label of the cylinder or cone a NURBS form that winds round its axis more than a turn
+/// proves (the form [`form::wound_surface`] makes for a thread's crest or flank: a quarter of a
+/// turn to each knot span along u, as many as the face winds), with the kernel's own numbers;
+/// `None` where it is not proved, and for a form of a turn or less, which is
+/// [`analytic_label`]'s. For a writer whose format has the surface: STEP's cylinder is one turn
+/// that a face's boundary may wind round, where the form laps over itself.
+///
+/// The proof is [`analytic_label`]'s, a turn at a time. The form is cut along u after every
+/// four spans ([`turn_pieces`]: slices of its knots and rows, nothing computed). One support is
+/// derived from the first piece ([`AnalyticSupport::derive`], which reads a form of one turn;
+/// read off a form that laps over itself, its axis came out turned over for some numbers of
+/// quarters), and every piece, the first too, must be that same support's
+/// ([`AnalyticSupport::build`]: the piece lies on the surface, and the surface with the
+/// support's own placement and radii evaluates as the piece). So every point of the form is
+/// the support's point at the form's own parameter, and no tolerance is added to those of that
+/// proof. A form whose spans are not quarters, or whose angle does not run along u, has a
+/// piece the proof refuses, and is not labelled.
+///
+/// # Errors
+///
+/// `InvalidInput` for a form that is not a spline; those of [`from_parameters`], and `Unported`
+/// or `Cancelled` from the proof.
+pub fn wound_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Result<Option<Record>> {
+    // the whole form is a spline the kernel takes, as `analytic_label` asks
+    spline(k, nurbs, domain)?;
+    let Some(pieces) = turn_pieces(nurbs, domain[1]) else {
+        return Ok(None);
+    };
+    let mut nets = Vec::new();
+    for (piece, piece_domain) in &pieces {
+        nets.push(spline(k, piece, *piece_domain)?.0);
+    }
+    let Some(first) = nets.first() else {
+        return Ok(None);
+    };
+    let stopped = |e: &SolidError| {
+        matches!(
+            e,
+            SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
+        )
+    };
+    'kinds: for kind in [SupportKind::Cylinder, SupportKind::Cone] {
+        let support = match AnalyticSupport::derive(k, kind, first) {
+            Ok(support) => support,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        for net in &nets {
+            match support.build(k, net.copy()) {
+                Ok(_) => {}
+                Err(e) if stopped(&e) => return Err(e),
+                Err(_) => continue 'kinds,
+            }
+        }
+        return support_record(support).map(Some);
+    }
+    Ok(None)
+}
+
 /// A B-spline surface's NURBS as the record's spline (every weight 1) or rational spline
 /// (homogeneous points copied as NLib holds them), rows along u.
 ///

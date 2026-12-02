@@ -375,9 +375,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "wait?: block|return|no (default block: a slicer that drops a file at a cold start is started alone and the call waits up to 10 s for it to be ready, then sends; return: start it and answer {starting}; no: send now); ",
             "single_instance?: bool (default true: PrusaSlicer, SuperSlicer and Cura load the file in the window that is open); ",
             "format?: 3mf|stl|3mf-tagged|step (default 3mf, in millimetres; a 3MF that can't be written goes as STL; step: the bodies as exact B-rep with their colours, which the slicer meshes itself, for slicers that read STEP); ",
-            "name?: the file's name without extension, as the slicer shows it (default: the design's name and a code that tells designs and body selections apart; a given name is used as it is, so two sends under one name share one file; not used with copy_to, whose file is named after the design; refused when it is blank, over 240 bytes, starts or ends with a space or a dot, holds / \\ : * ? \" < > | or a control character, or is a name Windows keeps for a device, such as CON or NUL); ",
-            "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design with the next free -v<N>, and the reply has `version` and `copy`; ",
-            "copy_overwrite?: bool (default false; with copy_to: one file named after the design, replaced each time) → saves the bodies in this user's slicer folder and opens the file in the slicer. The file name stays the same for the same design and bodies, so sending again replaces it (use the slicer's Reload from disk); with copy_to the slicer opens the file in that folder instead",
+            "name?: the file's name without extension, as the slicer shows it (default: the body's name when one body is sent, else the design's, and a code that tells designs and body selections apart; a given name is used as it is, so two sends under one name share one file; not used with copy_to, whose file is named the same way without the code; refused when it is blank, over 240 bytes, starts or ends with a space or a dot, holds / \\ : * ? \" < > | or a control character, or is a name Windows keeps for a device, such as CON or NUL); ",
+            "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design, or the body when one is sent, with the next free -v<N>, and the reply has `version` and `copy`; ",
+            "copy_overwrite?: bool (default false; with copy_to: one file named after the design or the one body, replaced each time) → saves the bodies in this user's slicer folder and opens the file in the slicer. The file name stays the same for the same design and bodies, so sending again replaces it (use the slicer's Reload from disk); with copy_to the slicer opens the file in that folder instead",
         )),
     CommandSpec::new("file.open_in_easyprint", "Open with EasyPrint", easyprint::open_in_easyprint)
         .icon("mesh_export")
@@ -714,11 +714,13 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
             solidcraft_io::StepNames::Product => "product",
             solidcraft_io::StepNames::Instance => "instance",
         };
+        let source_names = s.doc.feature(feature).map(|f| f.body_names.clone()).unwrap_or_default();
         s.doc_mut().links.insert(
             component,
             solidcraft_doc::DesignLink {
                 path: super::design_link::absolute(std::path::Path::new(path)).to_string_lossy().into_owned(),
                 feature,
+                source_names,
                 step_names: Some(names.into()),
                 file_sha256: Some(solidcraft_doc::DesignLink::file_digest(&bytes)),
                 ..Default::default()
@@ -1665,11 +1667,13 @@ fn add_kicad_with(
         features.push(import::add_step_in_component(s, placed.component, "board.step", step, &feature_name)?);
     }
     if keep_link {
+        let source_names = s.doc.feature(id).map(|f| f.body_names.clone()).unwrap_or_default();
         s.doc_mut().links.insert(
             placed.component,
             solidcraft_doc::DesignLink {
                 path: super::design_link::absolute(std::path::Path::new(&board_path)).to_string_lossy().into_owned(),
                 feature: id,
+                source_names,
                 file_sha256: Some(solidcraft_doc::DesignLink::file_digest(&bytes)),
                 importer: Some(solidcraft_doc::LinkImporter {
                     format: solidcraft_doc::LinkImporter::KICAD.into(),
@@ -1735,8 +1739,10 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
         if let Some(step) = imported.board_step {
             import::add_step_in_component(s, comp, "board.step", step, &feature_name)?;
         }
+        let source_names = s.doc.feature(id).map(|f| f.body_names.clone()).unwrap_or_default();
         if let Some(link) = s.doc_mut().links.get_mut(&comp) {
             link.feature = id;
+            link.source_names = source_names;
         }
         Ok(id)
     })();

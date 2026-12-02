@@ -25,6 +25,7 @@ can run it. People without administrator rights can install it just for themselv
 | Hours between update checks | `UpdateCheckInterval` | `REG_DWORD` | `1` to `168`: how many hours an open SolidCraft waits between automatic update checks (an hour to a week). The check at start stays. Not set, or a number outside that range: every 24 hours. After a failed check it still retries after an hour, and after a GitHub rate limit it still waits as long as GitHub says. GitHub allows 60 anonymous requests an hour per IP address, shared by every computer behind it. SolidCraft 0.54 or later. |
 | Anonymous usage statistics | `UsageStatistics` | `REG_DWORD` | `0`: SolidCraft sends no usage statistics, keeps none to send later and shows no notice about them, and people cannot turn them on. `1`: each person chooses. SolidCraft 0.46 or later; what is sent is in [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md). |
 | Organization name | `OrganizationName` | `REG_SZ` | The name shown as **Managed by** and the name, up to 64 characters on one line. It changes no setting. |
+| Update feed | `UpdateFeedUrl` | `REG_SZ` | An `https://` address, up to 2048 characters on one line, that SolidCraft asks for the latest release instead of GitHub. See [Your own update feed](#your-own-update-feed). An address that is not https, has a user name or password, or is too long counts as not configured. SolidCraft 0.54 or later. |
 | Units of new designs | `DefaultUnits` | `REG_SZ` | `mm`, `cm`, `m`, `in` or `ft` (Preferences, Design). Designs that already exist keep their units. SolidCraft 0.46 or later. |
 | Interface font | `InterfaceFont` | `REG_SZ` | the name of a font family installed on the computer, such as `Segoe UI`: the interface font, which people cannot change or replace with a font file; a family the computer does not have leaves the built-in font showing, and a file path counts as not configured. SolidCraft 0.51 or later. |
 | Interface language | `Language` | `REG_SZ` | `system` to follow the operating system, or the code of a language SolidCraft has, such as `en`, `de`, `fr`, `pt-BR` or `zh-TW` (Preferences, General, Language lists them). SolidCraft 0.46 or later. |
@@ -129,7 +130,7 @@ organization, and the policy that turns each off:
 
 | What leaves the computer | Where it goes | Policy |
 |---|---|---|
-| Update checks | SolidCraft's update feed | `CheckForUpdates` = `0` |
+| Update checks | GitHub's `api.github.com`, or your own update feed | `CheckForUpdates` = `0`, or `UpdateFeedUrl` to ask your own server |
 | Anonymous usage statistics | SolidCraft's metrics server (`metrics.solidcraft.io`, [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md)) | `UsageStatistics` = `0` |
 | What a person asks an AI agent, and what the agent sees | The AI provider the agent uses | `AiFeatures` = `0`, `AgentControl` = `0`, `ConnectAiApps` = `0` |
 | Problem reports, with what the person ticks | SolidCraft's ticket server, or GitHub | `AllowProblemReports` = `0` |
@@ -157,6 +158,53 @@ An agent or a script sees the same through the control channel: the reply of `ui
 `policy` object that lists the locked settings, their values in force (`settings`), the
 features turned off (`off`: `easyprint`, `problem_reports`) and the organization's name. The settings themselves report each person's own stored choice, and a
 request that changes a locked setting is refused ([control protocol](https://github.com/tangency-labs/solidcraft/blob/main/docs/control-protocol.md)).
+
+## Your own update feed
+
+`UpdateFeedUrl` points update checks at a server you run, for networks that block
+`api.github.com`, for organizations that approve each release before it is offered, and to keep
+a whole fleet off GitHub's shared rate limit. macOS takes the key `UpdateFeedUrl` as a `string`;
+Linux and FreeBSD take it in `policy.json` as a string.
+
+The address must answer a plain `GET` over https with JSON in the shape of GitHub's
+`releases/latest`. This is the least it needs:
+
+```json
+{
+  "tag_name": "v0.54.1",
+  "prerelease": false,
+  "draft": false,
+  "assets": [
+    { "name": "SHA256SUMS.txt", "browser_download_url": "https://updates.example.org/solidcraft/0.54.1/SHA256SUMS.txt" },
+    { "name": "solidcraft-linux-x86_64.AppImage", "browser_download_url": "https://updates.example.org/solidcraft/0.54.1/solidcraft-linux-x86_64.AppImage", "size": 41234567 }
+  ]
+}
+```
+
+- `tag_name` is a version, with or without the `v`. A release marked `prerelease` or `draft` is
+  not offered. `name`, `body` (the release notes, Markdown) and `html_url` are used when
+  present, and are optional.
+- Each asset has the file name SolidCraft's releases use (`solidcraft-windows-x64.msi`,
+  `solidcraft-linux-x86_64.AppImage`, ...) and an `https://` `browser_download_url`. The
+  packages may be on any https server, the feed's or another. Assets that are not https are
+  ignored.
+- The list must include `SHA256SUMS.txt`; a feed without it counts as failed. Builds that carry
+  an update signing key also need `SHA256SUMS.txt.minisig` in the list: a feed without it is
+  still accepted for the check, but **Update now** refuses to install from it.
+- Whatever server a package comes from, **Update now** checks it against that `SHA256SUMS.txt`,
+  and the signature where the build has a key, exactly as for GitHub: a package that does not
+  match is deleted and nothing changes.
+
+If the feed cannot be reached, answers with anything but `200`, is not JSON of this shape, or
+lacks assets, that check fails, the same as any other failed check, and SolidCraft's log has one
+line saying the feed failed. GitHub is never asked while `UpdateFeedUrl` is set. The next check
+tries the feed again. With `UpdateFeedUrl`
+not set, SolidCraft asks GitHub as before. `CheckForUpdates` = `0` still turns every check off,
+the feed's included.
+
+**Update now** asks the feed again. If the feed answers, its release is what gets installed (a
+rolled-back feed wins over the release the window showed). If the feed fails, the install fails
+with a plain message and nothing changes; GitHub is never asked.
 
 ## A theme for everyone
 
