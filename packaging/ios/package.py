@@ -190,7 +190,7 @@ def verify_signed(bundle, team, identity):
         require(signed.get(key) == value, "Signed entitlement mismatch: " + key)
     with tempfile.TemporaryDirectory(prefix="solidcraft-signature-") as directory:
         prefix = str(Path(directory) / "certificate")
-        subprocess.run(["codesign", "--display", "--extract-certificates", prefix, str(bundle)], check=True, stderr=subprocess.DEVNULL)
+        subprocess.run(["codesign", "--display", "--extract-certificates=" + prefix, str(bundle)], check=True)
         certificate = Path(prefix + "0").read_bytes()
         require(hashlib.sha1(certificate).hexdigest().upper() == identity.upper(), "Bundle was signed with a different certificate")
 
