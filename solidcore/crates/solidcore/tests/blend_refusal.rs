@@ -785,3 +785,49 @@ fn hole_rims_skip_the_search_between_their_stations() {
     let (sections, _) = blend(&mut k, b, &rims, 0.5, 1);
     assert_eq!(sections, 2 * 32 * rims.len() as u64);
 }
+
+/// #25320: a sharp notch corner's round crosses the cylinder/boss's G1 seam.
+/// Expected volumes are the issue's independent Green-theorem arc integrals,
+/// multiplied by the notch depth 2, rather than measurements of this construction.
+#[test]
+fn notch_round_crosses_tangent_boss_seam() {
+    let mut k = kernel(|_| {});
+    let cy = (24.0_f64 * 24.0 - 7.0 * 7.0).sqrt();
+    let t = cy.atan2(7.0);
+    let tx = 20.0 * 7.0 / 24.0;
+    let ty = 20.0 * cy / 24.0;
+    let curves = [
+        line((3.0, 24.0), (3.0, cy)),
+        arc((7.0, cy), 4.0, PI, PI + t),
+        line((tx, ty), (0.75 * tx, 0.75 * ty)),
+        arc((0.0, 0.0), 15.0, t, PI - t),
+        line((-0.75 * tx, 0.75 * ty), (-tx, ty)),
+        arc((-7.0, cy), 4.0, -t, 0.0),
+        line((-3.0, cy), (-3.0, 24.0)),
+        line((-3.0, 24.0), (3.0, 24.0)),
+    ];
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let boss = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, -1.0), 20.0, true).unwrap();
+    let cylinder = create_cylinder(&mut k, Point3::new(0.0, 0.0, -20.0), 20.0, 20.0).unwrap();
+    let body = boolean_union(&mut k, cylinder, boss).unwrap();
+    let notch = create_cylinder(
+        &mut k,
+        Point3::new(9.979977472256742, 18.47701408922037, -2.0),
+        4.0,
+        2.0,
+    )
+    .unwrap();
+    let mut body = boolean_difference(&mut k, body, notch).unwrap();
+    let before = volume(&k, &mut body);
+    assert!(
+        (before - 25663.610291635).abs() < 1e-5,
+        "unrounded volume {before}"
+    );
+    let e = pick(&k, &body, [6.024342485433893, 19.071111598913056, -1.0]);
+    fillet_edges(&mut k, &mut body, &[e], 0.5, 1, 1, 1.0).unwrap();
+    let after = volume(&k, &mut body);
+    assert!(
+        (after - 25663.549470859).abs() < 1e-5,
+        "rounded volume {after}"
+    );
+}
