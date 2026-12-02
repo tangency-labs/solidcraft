@@ -15,6 +15,8 @@
 //! | `circle_breaks` (private)  | (none; SolidCraft's `numbered::circle_breaks`) |
 //! | [`match_loft_section_runs`] | (none) |
 //! | [`SectionPoint`], [`ShownConnector`], [`LoftMatch`] | (none) |
+//! | [`open`]                   | (none; SolidCraft's open sections) |
+//! | [`points`]                 | (none) |
 //! | [`runs`]                   | (none) |
 //!
 //! **Winding.** Each section winds the way the section before it does about the normal they
@@ -73,6 +75,8 @@ use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, Seg2, H2};
 
+pub mod open;
+pub mod points;
 pub mod runs;
 
 /// The weight of the tangent terms against the distance between the points.
@@ -5277,5 +5281,57 @@ mod tests {
         off(&[vec![point(0, 0.0)]], 1);
         off(&[vec![point(9, 0.0), point(0, 0.5)]], 0);
         off(&[vec![point(0, 0.0), point(0, 1.5)]], 1);
+    }
+
+    /// Two open sections, a line cut by nothing into two pieces (z = 0) and one line (z = 40),
+    /// with one connector inside both: two strips, the first a run each, the second two runs
+    /// on the first section and one on the second, which is halved; the match shows the two
+    /// ends, the connector, and the joint the halving pairs with the first section's middle
+    /// vertex.
+    #[test]
+    fn open_sections_pair_strip_by_strip_at_a_connector() {
+        let first = vec![line((0.0, 0.0), (60.0, 0.0)), line((60.0, 0.0), (100.0, 0.0))];
+        let second = vec![line((0.0, 10.0), (80.0, 20.0))];
+        let given = [at(0.0, first), at(40.0, second)];
+        let point = |piece, fraction| SectionPoint { piece, fraction };
+        let connectors = [vec![point(0, 0.5), point(0, 0.25)]];
+        let m = open::match_open_loft_sections(&given, &[], &connectors, 100).unwrap();
+        sound(&m.sections);
+        // Three pieces each: [0, 30], [30, 60], [60, 100] and [0, 20], two halves of the rest.
+        assert_eq!(m.sections[0].segs.len(), 3);
+        assert_eq!(m.sections[1].segs.len(), 3);
+        assert!(near(m.sections[0].segs[1].start(), (30.0, 0.0)));
+        assert!(near(m.sections[1].segs[1].start(), (20.0, 12.5)));
+        assert!(near(m.sections[1].segs[2].start(), (50.0, 16.25)));
+        let at_point = |c: &ShownConnector, s: usize| {
+            given[s].segs[c.points[s].piece].point_at(c.points[s].fraction)
+        };
+        let has = |a: (f64, f64), b: (f64, f64), named: Option<usize>| {
+            m.shown.iter().any(|c| {
+                c.connector == named && near(at_point(c, 0), a) && near(at_point(c, 1), b)
+            })
+        };
+        assert!(has((0.0, 0.0), (0.0, 10.0), None), "{:?}", m.shown);
+        assert!(has((100.0, 0.0), (80.0, 20.0), None), "{:?}", m.shown);
+        assert!(has((30.0, 0.0), (20.0, 12.5), Some(0)), "{:?}", m.shown);
+        assert!(has((60.0, 0.0), (50.0, 16.25), None), "{:?}", m.shown);
+    }
+
+    /// The skin of a square (z = 0) lofted to a circle (z = 80) pairs the middle of a side with
+    /// the middle of the circle's arc over it: the cardinal point (30, 0).
+    #[test]
+    fn the_skin_pairs_a_sides_middle_with_the_circles_cardinal_point() {
+        let given = square_and_circle();
+        let middle = SectionPoint {
+            piece: 0,
+            fraction: 0.5,
+        };
+        let paired = points::paired_points(&given, &[], &[], &[], 0, middle, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0], middle);
+        let q = given[1].segs[paired[1].piece].point_at(paired[1].fraction);
+        assert!(dist(q, p(30.0, 0.0)) < 1e-6, "{q:?}");
     }
 }

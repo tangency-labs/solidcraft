@@ -1852,6 +1852,158 @@ pub enum LoftMatched {
     Refused(LoftPointRefusal),
 }
 
+/// The kernel's sections for a list of [`LoftSection`].
+fn kernel_sections(sections: &[LoftSection]) -> Vec<solidcore::sweep::loft_sections::LoftSection> {
+    sections.iter().map(kernel_section).collect()
+}
+
+/// The kernel's section for a [`LoftSection`].
+fn kernel_section(s: &LoftSection) -> solidcore::sweep::loft_sections::LoftSection {
+    solidcore::sweep::loft_sections::LoftSection {
+        origin: convert::vec3(s.plane.origin),
+        x: convert::vec3(s.plane.x),
+        y: convert::vec3(s.plane.y),
+        segs: s.segs.iter().map(convert::seg2).collect(),
+    }
+}
+
+/// A kernel match as ops' answer: the match, too large, or the connectors refused.
+fn matched_answer(
+    r: solidcore::Result<solidcore::sweep::loft_sections::LoftMatch>,
+) -> Result<LoftMatched> {
+    use solidcore::sweep::loft_sections as kl;
+    let matched = match r {
+        Err(e) if kl::too_large(&e) => return Ok(LoftMatched::TooLarge),
+        Err(e) => match LoftPointRefusal::of(&e) {
+            Some(r) => return Ok(LoftMatched::Refused(r)),
+            None => return Err(argument_or_status(e)),
+        },
+        Ok(m) => m,
+    };
+    Ok(LoftMatched::Matched(LoftMatch {
+        sections: matched
+            .sections
+            .into_iter()
+            .map(|m| MatchedSection {
+                segs: m.segs.iter().map(convert::record_seg2).collect(),
+                from: m.from,
+                joins: m.joins,
+            })
+            .collect(),
+        shown: matched.shown,
+    }))
+}
+
+/// Open loft sections matched as [`match_loft_section_runs`] matches closed ones (the kernel's
+/// `sweep::loft_sections::open::match_open_loft_sections`): each turned to run the way the one
+/// before it does, cut at the connectors (one point a section), and given the same number of
+/// runs in every strip between them (the connectors and the sections' ends bound the strips;
+/// runs break where `joins` says and at corners). Without connectors, a section of separately
+/// drawn pieces with fewer than another has its longest piece halved until the counts match and
+/// joined runs are left to [`loft_runs`]. The matched sections' pieces need not be as many on
+/// every section, their runs are; a shown connector's `vertex` is its run joint (0 the starts,
+/// the number of runs the ends), and the starts and the ends are shown too.
+///
+/// # Errors
+/// [`Error::Argument`] for a section refused (no pieces, a point not finite, axes not a frame).
+pub fn match_open_loft_sections(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    max_segments: usize,
+) -> Result<LoftMatched> {
+    matched_answer(
+        solidcore::sweep::loft_sections::open::match_open_loft_sections(
+            &kernel_sections(sections),
+            joins,
+            connectors,
+            max_segments,
+        ),
+    )
+}
+
+/// The point of `section` as given nearest `point` (in space): its piece and the fraction of
+/// that piece's own parameter, and the distance (off the plane included). `None` for a section
+/// with no pieces (the kernel's `sweep::loft_sections::points::section_point_nearest`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite.
+pub fn loft_section_point(
+    section: &LoftSection,
+    point: [f64; 3],
+) -> Result<Option<(LoftSectionPoint, f64)>> {
+    solidcore::sweep::loft_sections::points::section_point_nearest(
+        &kernel_section(section),
+        v3(point),
+    )
+    .map_err(argument_or_status)
+}
+
+/// The point at `fraction` (0 to 1) of a curve given as `pieces` of equal share (the kernel's
+/// `sweep::loft_sections::points::profile_point`).
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces or a fraction that is not a number in [0, 1].
+pub fn profile_curve_point(
+    pieces: &[solidcore_record::Seg2],
+    fraction: f64,
+) -> Result<solidcore_record::Vec2> {
+    let given: Vec<kp::Seg2> = pieces.iter().map(convert::seg2).collect();
+    solidcore::sweep::loft_sections::points::profile_point(&given, fraction)
+        .map(convert::record_vec2)
+        .map_err(argument_or_status)
+}
+
+/// The fraction (0 to 1) of a curve given as `pieces` of equal share nearest `point`, and the
+/// distance: on every piece, or on piece `hint` alone where it is one (the kernel's
+/// `sweep::loft_sections::points::profile_fraction`). `None` for no pieces.
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite.
+pub fn profile_curve_fraction(
+    pieces: &[solidcore_record::Seg2],
+    point: solidcore_record::Vec2,
+    hint: Option<usize>,
+) -> Result<Option<(f64, f64)>> {
+    let given: Vec<kp::Seg2> = pieces.iter().map(convert::seg2).collect();
+    solidcore::sweep::loft_sections::points::profile_fraction(&given, convert::vec2(point), hint)
+        .map_err(argument_or_status)
+}
+
+/// The points the loft's skin pairs with `point` on section `section`, one on every section as
+/// given (the kernel's `sweep::loft_sections::points::paired_points`): the sections matched as
+/// the loft matches them (closed with `connectors` and `guides`, open with `connectors`), their
+/// runs made as the skin takes them, and each section's point its run of the same column at the
+/// same parameter. `None` where that cannot be read (the point off its section's runs by more
+/// than the zone tolerance, runs refused, a section or point not on the sections).
+///
+/// # Errors
+/// [`Error::Argument`] for a section refused or a fraction not in [0, 1]; the kernel's status
+/// for connectors it refuses ([`match_loft_section_runs`] names them).
+pub fn loft_paired_points(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    guides: &[Vec<LoftSectionPoint>],
+    section: usize,
+    point: LoftSectionPoint,
+    max_segments: usize,
+) -> Result<Option<Vec<LoftSectionPoint>>> {
+    solidcore::sweep::loft_sections::points::paired_points(
+        &kernel_sections(sections),
+        joins,
+        connectors,
+        guides,
+        section,
+        point,
+        max_segments,
+    )
+    .map_err(|e| match e {
+        SolidError::InvalidInput { .. } => Error::Argument,
+        e => status(e),
+    })
+}
+
 /// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
 /// loft (the kernel's `sweep::loft_sections::match_loft_section_runs`): `joins[s][i]` says that
 /// segment `i` of section `s` comes from the drawn curve of the segment before it (segment 0 from
@@ -1879,37 +2031,13 @@ pub fn match_loft_section_runs(
     guides: &[Vec<LoftSectionPoint>],
     max_segments: usize,
 ) -> Result<LoftMatched> {
-    use solidcore::sweep::loft_sections as kl;
-    let given: Vec<kl::LoftSection> = sections
-        .iter()
-        .map(|s| kl::LoftSection {
-            origin: convert::vec3(s.plane.origin),
-            x: convert::vec3(s.plane.x),
-            y: convert::vec3(s.plane.y),
-            segs: s.segs.iter().map(convert::seg2).collect(),
-        })
-        .collect();
-    let matched =
-        match kl::match_loft_section_runs(&given, joins, connectors, guides, max_segments) {
-            Err(e) if kl::too_large(&e) => return Ok(LoftMatched::TooLarge),
-            Err(e) => match LoftPointRefusal::of(&e) {
-                Some(r) => return Ok(LoftMatched::Refused(r)),
-                None => return Err(argument_or_status(e)),
-            },
-            Ok(m) => m,
-        };
-    Ok(LoftMatched::Matched(LoftMatch {
-        sections: matched
-            .sections
-            .into_iter()
-            .map(|m| MatchedSection {
-                segs: m.segs.iter().map(convert::record_seg2).collect(),
-                from: m.from,
-                joins: m.joins,
-            })
-            .collect(),
-        shown: matched.shown,
-    }))
+    matched_answer(solidcore::sweep::loft_sections::match_loft_section_runs(
+        &kernel_sections(sections),
+        joins,
+        connectors,
+        guides,
+        max_segments,
+    ))
 }
 
 /// An exact curve of a loft section (degree, clamped knots, homogeneous control points), a
