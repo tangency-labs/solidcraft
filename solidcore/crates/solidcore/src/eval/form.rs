@@ -544,7 +544,8 @@ pub fn surface_within(
 /// close on itself, as many quarters as the face winds. `None` for any other surface, and for a
 /// domain of a turn or less ([`winds`]: use [`surface_within`]). Only the STEP reader's winding
 /// path takes this: [`surface`], [`surface_within`] and [`surface_on_own_arcs`] refuse more than
-/// a turn for every form.
+/// a turn for every form. The STEP writer reads the label back off such a form
+/// (`face_surface::wound_label`).
 pub fn wound_surface(
     s: &Surface,
     domain: [[f64; 2]; 2],

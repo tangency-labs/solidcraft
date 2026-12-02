@@ -1280,7 +1280,7 @@ impl Dialog {
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
                     Kind::SketchIntersect { bodies, projection_link: true, construction },
-                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true)],
+                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true).other_sketches()],
                 )
             }
             "sketch.project" => {
@@ -1289,9 +1289,9 @@ impl Dialog {
                 Dialog::new(
                     Kind::SketchProject { bodies, projection_link: true, construction },
                     vec![if bodies {
-                        SelInput::new("ui.sketch_project_geometry", BODIES, true)
+                        SelInput::new("ui.sketch_project_geometry", BODIES, true).other_sketches()
                     } else {
-                        SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains()
+                        SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains().other_sketches()
                     }],
                 )
             }
@@ -1608,9 +1608,11 @@ impl Dialog {
         };
         recall(app, &mut d);
         crate::op_auto::start_new_body(app, &mut d);
-        // Patterns of features picked in the timeline: the objects are features.
+        // Patterns of features picked in the timeline: the objects are features. Construction
+        // planes, axes and points stand for their geometry (e.g. a mirror plane or pattern axis),
+        // not features to repeat (#25338).
         if is_pattern(&d.kind)
-            && s.selection.iter().any(|x| matches!(x, Sel::Feature { .. }))
+            && s.selection.iter().any(|x| matches!(x, Sel::Feature { id } if s.doc.feature(*id).is_some_and(|f| !f.kind.is_construction())))
             && let Some(inp) = d.inputs.first_mut()
         {
             inp.accept = selection::FEATURES;
@@ -1648,6 +1650,16 @@ impl Dialog {
             if !matches!(d.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
                 continue;
             }
+            // Construction features picked in History or Browser Features stand for their plane,
+            // axis or point in every tool except ChatContext (#25338): e.g. Mirror takes a
+            // pre-selected construction plane as the mirror plane, never as a feature to mirror.
+            let as_construction = (!matches!(d.kind, Kind::ChatContext))
+                .then(|| match sel {
+                    Sel::Feature { id } => crate::timeline::viewport_sel_of_feature(&s.doc, *id),
+                    _ => None,
+                })
+                .flatten();
+            let sel = as_construction.as_ref().unwrap_or(sel);
             // A sketch line drawn over a body edge is what a click there picks; a command that
             // takes edges and no sketch curves takes it as that edge (#8927).
             let as_edge = (!d.inputs.iter().any(|i| fits(i.accept, sel)) && d.inputs.iter().any(|i| i.accept & EDGES != 0))
