@@ -1097,7 +1097,7 @@ impl Assembly<'_> {
             // only beside a sphere, so a torus beside a sphere would be completed alone and the
             // pair would close as the torus less the sphere; such a pair stays refused.
             let same = |s: &BSurface| matches!(s, BSurface::Torus { .. });
-            if !outside || !self.patch_beside(fi, &loops, &users, sides, same)? {
+            if !outside || !self.patch_beside(fi, &loops, &users, sides, same) {
                 continue;
             }
             // The seams go through the middle of the widest stretch of longitude and of tube
@@ -1239,14 +1239,14 @@ impl Assembly<'_> {
         users: &HashMap<u32, Vec<usize>>,
         sides: &HashMap<usize, bool>,
         same: impl Fn(&BSurface) -> bool,
-    ) -> R<bool> {
-        let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return Ok(false) };
+    ) -> bool {
+        let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
         let mut planes: Vec<usize> = Vec::new();
         for &(e, _) in loops.iter().flatten() {
             for &gi in users.get(&e).into_iter().flatten() {
                 let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
                 if g.forward == forward && same(&g.surface) {
-                    return Ok(true);
+                    return true;
                 }
                 if matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }) && !planes.contains(&gi) {
                     planes.push(gi);
@@ -1256,7 +1256,7 @@ impl Assembly<'_> {
         // A use's way in its shell: its way about the natural normal, turned where the shell
         // takes the face's other side.
         let side = |f: usize| sides.get(&f).copied().or_else(|| self.faces.get(f).map(|g| g.forward));
-        let Some(own) = side(fi) else { return Ok(false) };
+        let Some(own) = side(fi) else { return false };
         for gi in planes {
             let (Some(g), Some(theirs)) = (self.faces.get(gi), side(gi)) else { continue };
             let shared: Vec<bool> = g
@@ -1269,11 +1269,11 @@ impl Assembly<'_> {
                 .flatten()
                 .flat_map(|&(ge, gway)| loops.iter().flatten().filter(move |u| u.0 == ge).map(move |&(_, way)| (way == own) != (gway == theirs)))
                 .collect();
-            if !shared.is_empty() && shared.iter().all(|against| *against) && self.plane_settled(gi)? {
-                return Ok(true);
+            if !shared.is_empty() && shared.iter().all(|against| *against) && self.plane_settled(gi) {
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 
     /// Face `gi`, on a plane, has its loops the right way round: the loop that certainly encloses
@@ -1281,9 +1281,12 @@ impl Assembly<'_> {
     /// makes of every face's outer loop, [`super::largest_loop`]), runs counter-clockwise about
     /// the plane's natural normal. The pcurves are those of the edges' NURBS forms
     /// ([`nurbs_form`]), whose control points the plane's affine parameters map exactly (a circle
-    /// on a plane has no closed form of its own); a use with none settles nothing.
-    fn plane_settled(&self, gi: usize) -> R<bool> {
-        let Some(g) = self.faces.get(gi) else { return Ok(false) };
+    /// on a plane has no closed form of its own); a use with none settles nothing. The answer only
+    /// decides whether a face is completed, so pcurves that can't be made (an error of the pcurve
+    /// maker, such as a face past its limit on edge uses) settle nothing either, and the import
+    /// goes on with the face as read.
+    fn plane_settled(&self, gi: usize) -> bool {
+        let Some(g) = self.faces.get(gi) else { return false };
         let edge_loops: Vec<Vec<(u32, bool)>> = g
             .loops
             .iter()
@@ -1296,8 +1299,8 @@ impl Assembly<'_> {
         for l in &edge_loops {
             let mut loop_forms = Vec::new();
             for &(e, way) in l {
-                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-                let Some((curve, interval)) = nurbs_form(&edge.curve, edge.interval) else { return Ok(false) };
+                let Some(edge) = self.edges.get(e as usize) else { return false };
+                let Some((curve, interval)) = nurbs_form(&edge.curve, edge.interval) else { return false };
                 loop_forms.push((curve, interval, e, way, edge.pcurve_tolerance));
             }
             forms.push(loop_forms);
@@ -1317,16 +1320,16 @@ impl Assembly<'_> {
                     .collect()
             })
             .collect();
-        let exact = pcurve::exact_pcurves(&g.surface, &uses, self.pcurve_tolerance(), None).map_err(|e| e.to_string())?;
+        let Ok(exact) = pcurve::exact_pcurves(&g.surface, &uses, self.pcurve_tolerance(), None) else { return false };
         let Some(pcs) = exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<Curve2>>>()).collect::<Option<Vec<_>>>() else {
-            return Ok(false);
+            return false;
         };
         let sizes: Vec<Option<(f64, f64)>> = edge_loops
             .iter()
             .zip(&pcs)
             .map(|(l, pc)| super::loop_area(l, pc, [false, false]).and_then(|scale| super::loop_area_integrated(l, pc, scale.abs())))
             .collect();
-        Ok(super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0))
+        super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0)
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when it is the outside of its
@@ -1396,7 +1399,7 @@ impl Assembly<'_> {
         let tol = self.tol;
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
-        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same)? {
+        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same) {
             return Ok(false);
         }
         // The new axis, towards the loop's mean point, and the x axis through its first vertex.
