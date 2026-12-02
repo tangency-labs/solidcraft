@@ -111,10 +111,12 @@ fn orbit_turns_by_the_pens_motion_past_the_slop() {
 #[test]
 fn orbit_turns_the_view_in_the_app() {
     let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    h.app.home.open = false;
     h.frames(3);
     let before = h.app.cam.back();
+    let centre = h.app.viewport.rect.map_or(AT, |r| r.center());
     for x in [0.0, 30.0, 60.0, 90.0] {
-        let at = AT + egui::vec2(x, 0.0);
+        let at = centre + egui::vec2(x, 0.0);
         h.frame_with_input(vec![Event::PointerMoved(at)], stream(vec![pen(Phase::Move, at, 2)]));
     }
     assert_ne!(h.app.cam.back(), before, "the view turned");
@@ -156,10 +158,10 @@ fn pen_page_lists_only_the_buttons_the_pen_has() {
     h.app.pointers.begin_frame(stream(vec![pen(Phase::Move, AT, 2)]), &[]);
     h.frames(5);
     assert!(crate::scenario::rect_of("dialog:row:Barrel button").is_some());
-    assert!(crate::scenario::rect_of("dialog:row:Eraser").is_none());
+    assert!(crate::scenario::rect_of("dialog:row:Eraser (end or button)").is_none());
     h.app.preferences.pen_buttons.insert(PenButton::Eraser, PenJob::Nothing);
     h.frames(5);
-    assert!(crate::scenario::rect_of("dialog:row:Eraser").is_some());
+    assert!(crate::scenario::rect_of("dialog:row:Eraser (end or button)").is_some());
 }
 
 /// Clearing the last job while its button holds the synthetic right button lets go of it.
@@ -228,6 +230,7 @@ fn a_key_job_keeps_the_held_modifiers() {
 #[test]
 fn orbit_turns_only_the_view_the_hold_started_on() {
     let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    h.app.home.open = false;
     h.frames(3);
     let before = h.app.cam.back();
     for x in [0.0, 30.0, 60.0, 90.0] {
