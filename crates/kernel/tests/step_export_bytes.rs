@@ -53,19 +53,21 @@ fn fixtures(root: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// Fixtures whose export is written but does not read back: a face that winds round its axis more
-/// than a turn is written on its multi-turn spline form, and the reader makes no pcurves on a
-/// spline form that overlaps itself (its edge's pcurve comes out on another sheet, 6 mm off).
-/// The export's bytes are still pinned below. Tracked in #17080. Shrinks only.
-const NO_READ_BACK: &[&str] = &["tests/step-regressions/thread_crest_band.step"];
+/// Fixtures whose export is written but does not read back: none. The one there was, a face that
+/// winds round its axis more than a turn (`thread_crest_band.step`), was written on its
+/// multi-turn spline form, which laps over itself, and the reader put its helix's pcurve on
+/// another sheet, 6 mm off; it is now written as the cylinder its form proves, the surface it
+/// was read from (#17080). Shrinks only.
+const NO_READ_BACK: &[&str] = &[];
 
 /// (fixture, digest of its export) as written before the move, plus new fixtures; the torus-ring spline
 /// is now an exact torus (#16297), and an edge on a rational spline that is exactly a circular arc
 /// is written as that circle (#17929). Kernel-case 3208 differs only in its uncertainty (line #8,
 /// the largest edge tolerance): 1e-6 where main wrote 1.3356874714460462e-6, as the lazy UV trim
 /// no longer raises its edge past the trim's proved distance, which 1e-6 covers (#18166).
-/// The thread crest band's pcurve ends a rounding past its cylinder form's end height
-/// (v 3.0000000000000004) are written on it (v 3.0).
+/// The thread crest band's face, which winds 2.75 turns, is written as CYLINDRICAL_SURFACE with
+/// no pcurves, where it was a spline surface that laps over itself and did not read back
+/// (#17080): its row is the export that reads back as the same face.
 /// Kernel-case 3098 writes its spline knots scaled exactly by a power of two, as the reader now
 /// rescales a curve too fast to resolve its edges (#16441); the curves are the same point for point
 /// (see `the_tiny_knot_span_block_exports_its_knots_scaled_exactly_and_reads_back_as_the_block`).
@@ -113,7 +115,6 @@ const DIGESTS_MACOS: &[(&str, &str)] = &[
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "31fdfe6a34c0efbc"),
     ("tests/step-regressions/hole_round_revolved.step", "1749e03c3c2f194a"),
     ("tests/step-regressions/rod_doubled_edge.step", "ef5f1b70be16e528"),
-    ("tests/step-regressions/thread_crest_band.step", "2ed5caa31e66e216"),
     ("(assembly)", "4256f9f7676566de"),
 ];
 
@@ -184,7 +185,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/rod_doubled_edge.step", "fc69a5154f525f58"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "5dda1e626a95d58c"),
     ("tests/step-regressions/swept_tube_last_wall.step", "711d9a8df3f56e3a"),
-    ("tests/step-regressions/thread_crest_band.step", "2dfb86551d60a9f3"),
+    ("tests/step-regressions/thread_crest_band.step", "3a61cca531bd124b"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "0909a2e6b030bd2c"),
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),

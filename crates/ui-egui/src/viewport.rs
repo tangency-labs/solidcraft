@@ -10082,8 +10082,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             .tool
             .as_ref()
             .is_some_and(|t| t.pts.is_empty() && (matches!(t.kind, crate::tools::Kind::Draw(2)) || (line_drag && t.cmd == "sketch.line")));
+        // A finger touchscreen navigation has taken (with a pen in use, during a tool too) moves the
+        // view: its press is not the tool's, even before the drag has picked Orbit or Pan.
+        let finger_navigates = app.viewport.touch.owned();
         if two_point_start
             && !held
+            && !finger_navigates
             && primary_nav.is_none()
             && mode.is_none()
             && resp.drag_started_by(egui::PointerButton::Primary)
@@ -10096,6 +10100,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.trim_drag
             && !crate::dim_view::consumed_outside_press()
             && !held
+            && !finger_navigates
             && primary_nav.is_none()
             && mode.is_none()
             && resp.drag_started_by(egui::PointerButton::Primary)
@@ -13422,6 +13427,37 @@ mod tests {
     /// A finger tap at `pos` as eframe's web runner reports it: `pointerdown` makes a press and
     /// runs a frame at once (the platform reports a finger down), `touchstart` makes another
     /// press with the touch, and `touchend` the release, the pointer gone and the touch's end.
+    /// With a pen in use, a finger dragged over the view during the Line tool turns the view and
+    /// places no point: its press is touchscreen navigation's, before the drag picks Orbit or Pan.
+    #[test]
+    fn a_finger_drag_during_a_tool_places_no_point() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.pen_seen = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.frames(3);
+        h.app.tool = crate::tools::Tool::for_command("sketch.line");
+        h.frames(2);
+        let start = h.app.viewport.rect.unwrap().center();
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+        let before = h.app.cam;
+        h.frame_with(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        h.frame_with(vec![touch(egui::TouchPhase::Start, start)]);
+        let mut at = start;
+        for _ in 0..10 {
+            at += vec2(8.0, 4.0);
+            h.frame_with(vec![egui::Event::PointerMoved(at), touch(egui::TouchPhase::Move, at)]);
+        }
+        h.frame_with(vec![button(at, false), egui::Event::PointerGone, touch(egui::TouchPhase::End, at)]);
+        h.frames(2);
+        assert_ne!(h.app.cam, before, "the finger turned the view");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0), "and placed no point");
+        assert!(!h.app.viewport.tool_click);
+    }
+
     fn finger_tap(h: &mut crate::scenario::Harness, pos: Pos2, id: u64) {
         let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
