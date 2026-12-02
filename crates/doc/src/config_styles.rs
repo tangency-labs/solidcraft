@@ -238,9 +238,34 @@ impl Document {
             return self.lineage_face_indices(body, &target.name);
         }
         if let Some(super::FaceCertificate::ShellPlanar { source_producer, source, inner }) = &target.certificate {
-            let indices: Vec<_> = body.body.face_sources().into_iter().flatten().enumerate().filter_map(|(index, current)| {
-                matches!(current, Some(solidcraft_kernel::FaceSource::ShellPlanar { producer: Some(producer), source: current_source, inner: current_inner, .. }) if *producer == target.origin_feature && inner == current_inner && super::flat_source_matches(source, current_source, *source_producer)).then_some(index)
-            }).collect();
+            let indices: Vec<_> = body
+                .body
+                .face_sources()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(index, current)| {
+                    let matched = match current {
+                        Some(solidcraft_kernel::FaceSource::ShellPlanar {
+                            producer: Some(producer),
+                            source: current_source,
+                            inner: current_inner,
+                            ..
+                        }) => {
+                            *producer == target.origin_feature
+                                && inner == current_inner
+                                && super::flat_source_matches(source, current_source, *source_producer)
+                        }
+                        // The outer face is the original support, not an offset of it. A
+                        // timeline move can put its sketch before the shell: the exact source
+                        // certificate still identifies that support there. Inner faces exist
+                        // only after shelling and must retain their shell certificate.
+                        Some(current) if !*inner => super::flat_source_matches(source, current, *source_producer),
+                        _ => false,
+                    };
+                    matched.then_some(index)
+                })
+                .collect();
             // A shell can split one original support into several pieces. All pieces
             // must retain the same canonical frame, not merely lie on a common plane.
             if !shell_plane_family(indices.iter().map(|index| body.body.face_plane(*index))) {

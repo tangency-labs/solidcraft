@@ -526,3 +526,32 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
         }
     }
 }
+
+/// The shell's outer support is its source's original plane. Only the offset
+/// inner support depends on the shell having already run in the timeline.
+#[test]
+fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
+    let (mut doc, _, _) = shell_document();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let shelled = model.state();
+    let body = shelled.body("Case").unwrap();
+    let outer_index = face_index(body, false);
+    let outer = doc.strong_face_target(body, outer_index, Vec3::default()).unwrap();
+    let inner = doc.strong_face_target(body, face_index(body, true), Vec3::default()).unwrap();
+    let plane = body.body.face_plane(outer_index).unwrap();
+    doc.marker = Some(1);
+    model.evaluate(&doc);
+    let earlier = model.state();
+    let original = earlier.body("Case").unwrap();
+    let indices = doc.configuration_face_indices(original, &outer).unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(original.body.face_plane(indices[0]), Some(plane));
+    assert!(doc.configuration_face_indices(original, &inner).is_err());
+    let mut wrong = outer.clone();
+    if let Some(FaceCertificate::ShellPlanar { source, .. }) = &mut wrong.certificate {
+        *source = Box::new(FaceCertificate::Box { axis: 0, high: false });
+    }
+    // The saved role must agree with the certificate, rather than selecting another side.
+    assert!(doc.configuration_face_indices(original, &wrong).is_err());
+}
