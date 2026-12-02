@@ -519,10 +519,14 @@ fn a_revision_cloud_draws_on_its_sheet_and_moves_with_its_view() {
     run(&mut s, EDIT, json!({"row": row, "set": {"revision": "B"}}));
     assert_eq!(listed(&mut s)["clouds"][1]["shows"], "B", "it lists under revision B");
     assert_eq!(scene(&mut s)["clouds"][1], json!({"cloud": in_view, "drawn": true}));
+    // The start is worked out from the arc's centre, radius and angle, so it is compared within 1e-9, as above.
+    let near = |at: (f64, f64), want: (f64, f64)| (at.0 - want.0).abs() < 1e-9 && (at.1 - want.1).abs() < 1e-9;
     let first = |s: &mut Session| cloud_starts(&scene(s), &in_view)[0];
-    assert_eq!(first(&mut s), (180.0, 140.0), "from the view's centre");
+    let at = first(&mut s);
+    assert!(near(at, (180.0, 140.0)), "from the view's centre: {at:?}");
     s.execute("drawing.view.edit", &json!({"view": view, "set": {"place": {"at": [230.0, 150.0]}}})).unwrap();
-    assert_eq!(first(&mut s), (210.0, 140.0), "moved with its view by 30 mm");
+    let at = first(&mut s);
+    assert!(near(at, (210.0, 140.0)), "moved with its view by 30 mm: {at:?}");
 
     let d = s.drawing("test").unwrap().clone();
     let pick = json!({"type": "drawing", "drawing": ids::encode(d.id), "object": view});
