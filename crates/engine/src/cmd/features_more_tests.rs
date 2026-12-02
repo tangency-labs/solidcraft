@@ -6041,3 +6041,31 @@ fn emboss_and_deboss_wrap_onto_a_tube_with_slots_cut_across_its_end() {
     // The slot lies along X at the top (z 10 to 20): the wall at +Y is cut by it only above the badge.
     check_wrapped_badge(s, 20.0);
 }
+
+/// #25071: the raised cap's perimeter lies on radius 41, not the cup wall at 40.
+#[test]
+fn wrapped_text_emboss_top_edges_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":40,"height":100,"body_name":"Cup"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[40,0,50],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"Text"}));
+    run(&mut s, "sketch.text", json!({"text":"M","at":[0,-12],"height":24,"align":"center"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch":"Text","depth":1,"face":[40,0,50],"targets":["Cup"]}));
+    let picks = {
+        let state = s.model.state();
+        let body = &state.body("Cup").unwrap().body;
+        assert!(body.validity().is_empty());
+        body.record().edges.iter().filter_map(|edge| {
+            let curve = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).unwrap();
+            let samples: Vec<_> = [0., 0.5, 1.].into_iter().map(|t| {
+                curve.point(edge.interval[0] + t * (edge.interval[1] - edge.interval[0])).unwrap()
+            }).collect();
+            samples.iter().all(|p| (p.x.hypot(p.y) - 41.).abs() < 1e-5)
+                .then(|| vec![samples[1].x, samples[1].y, samples[1].z])
+        }).collect::<Vec<_>>()
+    };
+    assert!(!picks.is_empty());
+    run(&mut s, "solid.fillet", json!({"targets":["Cup"],"edges":picks,"radius":0.3}));
+    let state = s.model.state();
+    assert!(state.body("Cup").unwrap().body.validity().is_empty());
+}
