@@ -7257,6 +7257,17 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         use crate::geom::global_solver::SolverOperation;
         // a band's run: the run's edges with which of their ends are its ends, and its box
         type Run = (Vec<(usize, [bool; 2])>, Option<Extent3d>);
+        struct RailBounds {
+            ends: [crate::math::Point3; 2],
+            has_ends: bool,
+            kept_box: Option<Extent3d>,
+            full_box: Option<Extent3d>,
+            active_box: Option<Extent3d>,
+            /// `(rail_reach, w_end)` where any sample beside `run` lies within `rail_reach`
+            /// (`sqrt(2) * w_rail`) of `active_box`, and any sample past `edge_ends[i]` lies
+            /// within `w_end[i]` of `edge_ends[i]`.
+            active_reach: Option<(f64, [f64; 2])>,
+        }
         self.bands_crossing_past_ends.clear();
         self.run_ons_along_rails.clear();
         let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
@@ -7347,30 +7358,41 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                     .and_then(|curve| edge_hull_box(k, curve, &e.interval)),
             );
         }
-        let rail_boxes: Vec<Vec<Option<Extent3d>>> = rails
-            .iter()
-            .map(|own| {
-                own.iter()
-                    .map(|(_, curve, _)| band_hull_box(k, curve))
-                    .collect()
-            })
-            .collect();
-        // Guaranteed per-rail band reach bound: for any sample `p` inside band `b` (beside the
-        // run, past an end of edge `b`, or on a run-on within `tol`), `dist(p, box_b) <= reach`.
-        // Tighter than the full edge-union-rail diagonal (~band width instead of edge length).
-        let rail_reaches: Vec<Vec<Option<f64>>> = rails
-            .iter()
-            .enumerate()
-            .map(|(b, own)| {
-                let edge_entry = edge_curves.get(b);
-                own.iter()
-                    .map(|(_, curve, kept)| {
-                        let (e_curve, e_ivl, e_ends) = edge_entry?;
-                        band_reach_bound(k, curve, kept, e_curve, e_ivl, *e_ends)
-                    })
-                    .collect()
-            })
-            .collect();
+        // Precompute per-rail endpoints, kept/full/active convex-hull boxes, and guaranteed
+        // band reach bounds once before the quadratic pair loop. Open kept rails only match
+        // interior-band samples with `on_rail.parameter` strictly inside `kept`, so their
+        // active interval is `kept`; closed rails (`!has_ends`) may drop anywhere on their
+        // natural interval. `full_box` is kept separately to preserve `#24996` run-on checks
+        // past open ends.
+        let mut rail_bounds: Vec<Vec<RailBounds>> = Vec::new();
+        for (b, own) in rails.iter().enumerate() {
+            let edge_entry = edge_curves.get(b);
+            let mut row = Vec::new();
+            for (_, curve, kept) in own {
+                let ends = [
+                    curve.evaluate_point(k, kept.min())?,
+                    curve.evaluate_point(k, kept.max())?,
+                ];
+                let has_ends = (ends[0] - ends[1]).length() > tol;
+                let nat_ivl = curve.natural_interval();
+                let active_ivl = if has_ends { *kept } else { nat_ivl };
+                let full_box = piece_hull_box(curve, &nat_ivl).or_else(|| band_hull_box(k, curve));
+                let kept_box = piece_hull_box(curve, kept).or(full_box);
+                let active_box = if has_ends { kept_box } else { full_box };
+                let active_reach = edge_entry.and_then(|(e_curve, e_ivl, e_ends)| {
+                    band_reach_bound(k, curve, &active_ivl, kept, e_curve, e_ivl, *e_ends)
+                });
+                row.push(RailBounds {
+                    ends,
+                    has_ends,
+                    kept_box,
+                    full_box,
+                    active_box,
+                    active_reach,
+                });
+            }
+            rail_bounds.push(row);
+        }
         // faces whose guards main runs at their first sample, kept as it ran them
         let mut guarded: BTreeSet<FaceId> = BTreeSet::new();
         // straight planar bands prepared once per `(solver_index, face)` so
@@ -7569,15 +7591,40 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                 return Ok(false);
                             }
                         }
-                        let box_a_opt = rail_boxes.get(a).and_then(|r| r.get(ia)).and_then(|b| *b);
-                        let box_b_opt = rail_boxes.get(b).and_then(|r| r.get(ib)).and_then(|b| *b);
+                        let rb_a = rail_bounds.get(a).and_then(|r| r.get(ia));
+                        let rb_b = rail_bounds.get(b).and_then(|r| r.get(ib));
+                        let box_a_opt = rb_a.and_then(|r| r.kept_box);
+                        let box_b_opt = rb_b.and_then(|r| r.active_box);
+                        let box_b_kept_opt = rb_b.and_then(|r| r.kept_box);
+                        let box_b_full_opt = rb_b.and_then(|r| r.full_box);
                         if let (Some(box_a), Some(box_b)) = (box_a_opt, box_b_opt) {
-                            if let Some(tight) =
-                                rail_reaches.get(b).and_then(|r| r.get(ib)).and_then(|x| *x)
-                            {
-                                let mut grown_rail = box_b;
-                                grown_rail.expand_absolute(tight + margin);
-                                if box_a.are_disjoint(&grown_rail, 0.0) {
+                            if let Some((rail_reach, w_end)) = rb_b.and_then(|r| r.active_reach) {
+                                use crate::geom::certified::next_up;
+                                // Any sample `p` beside `run` satisfies `0 < (p - r)·chord < width`
+                                // and `|p - e| < width`, whence `|p - r| < sqrt(2) * width <= rail_reach`.
+                                // Any sample `p` past an open end `q_i` of `edge_b` satisfies either
+                                // `|p - q_i| < w_end[i] + 2 tol` (past-end band) or `|p - r| <= tol`
+                                // on the extended rail (`#24996` run-on). If `box_a` clears all
+                                // three in Euclidean distance, no sample of rail `a` can trigger
+                                // a band refusal, crossing, or run-on.
+                                let rail_clear = aabb_distance_lower(&box_a, &box_b)
+                                    > next_up(rail_reach + margin);
+                                let ends_clear = if !rb_b.is_some_and(|r| r.has_ends) {
+                                    true
+                                } else if let Some((_, _, [q0, q1])) = edge_curves.get(b) {
+                                    (*q0 - *q1).length() <= tol
+                                        || (aabb_point_distance_lower(&box_a, *q0)
+                                            > next_up(w_end[0] + margin)
+                                            && aabb_point_distance_lower(&box_a, *q1)
+                                                > next_up(w_end[1] + margin)
+                                            && box_b_full_opt.is_some_and(|fb| {
+                                                aabb_distance_lower(&box_a, &fb)
+                                                    > next_up(tol + margin)
+                                            }))
+                                } else {
+                                    false
+                                };
+                                if rail_clear && ends_clear {
                                     continue;
                                 }
                             }
@@ -7604,11 +7651,15 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                         // nearest point of rail `b` is an end of its kept part lies past that
                         // section, beside the band. A closed rail (both ends one point) has
                         // no such end.
-                        let band_ends_b = [
-                            curve_b.evaluate_point(k, kept_b.min())?,
-                            curve_b.evaluate_point(k, kept_b.max())?,
-                        ];
-                        let band_has_ends = (band_ends_b[0] - band_ends_b[1]).length() > tol;
+                        let (band_ends_b, band_has_ends) = if let Some(rb) = rb_b {
+                            (rb.ends, rb.has_ends)
+                        } else {
+                            let ends = [
+                                curve_b.evaluate_point(k, kept_b.min())?,
+                                curve_b.evaluate_point(k, kept_b.max())?,
+                            ];
+                            (ends, (ends[0] - ends[1]).length() > tol)
+                        };
                         // a rail whose kept part is one point (a round as wide as the
                         // corner it turns, its rail on the face collapsed onto the corner's
                         // centre) takes no band off this face
@@ -7630,7 +7681,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             .map(|s| ivl_a.evaluate(f64::from(s) / 16.0))
                             .collect();
                         let crossings = if box_a_opt
-                            .zip(box_b_opt)
+                            .zip(box_b_kept_opt)
                             .is_some_and(|(ba, bb)| ba.are_disjoint(&bb, tol + margin))
                         {
                             Vec::new()
@@ -8332,114 +8383,306 @@ fn band_hull_box(k: &Kernel, curve: &crate::curve::curve::Curve) -> Option<Exten
     hull_of(&points, &weights)
 }
 
-/// Guaranteed upper bound on the distance any sample `p` on another rail can lie from `rail`'s
-/// convex-hull box while still falling inside `edge`'s band (beside its run, past an end of
-/// `edge`, or on a run-on within `tol`). Uses the convex-hull property of each span of `rail`
-/// against exact samples on `edge`, plus exact samples of `rail` against `edge`'s endpoints.
+/// Outward-rounded upper bound on `|A - B|` given approximations `(a, b)` with per-coordinate
+/// error bounds `(ea, eb)` (`|A - a| <= sqrt(3) * ea < 2 * ea`), using Higham's `gamma` and
+/// `next_up` in the pair's own frame (`docs/definitions-and-certificates.md` §7).
+fn distance_upper(a: crate::math::Point3, b: crate::math::Point3, ea: f64, eb: f64) -> Option<f64> {
+    use crate::geom::certified::{distance, gamma, next_up, UNDERFLOW_ROOT};
+    if !(a.x.is_finite()
+        && a.y.is_finite()
+        && a.z.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && b.z.is_finite()
+        && ea.is_finite()
+        && eb.is_finite()
+        && ea >= 0.0
+        && eb >= 0.0)
+    {
+        return None;
+    }
+    let d = distance(a, b);
+    // `distance` rounds at most 5 times (`gamma(5) * |a - b| + UNDERFLOW_ROOT`); `gamma(6)`
+    // covers the `gamma(5) / (1 - gamma(5))` amplification of using `d.value` plus the
+    // multiplication's own rounding.
+    let d_err = next_up(next_up(gamma(6) * d.value) + UNDERFLOW_ROOT);
+    let pt_err = next_up(2.0 * ea + 2.0 * eb);
+    let hi = next_up(d.value + next_up(d_err + pt_err));
+    hi.is_finite().then_some(hi)
+}
+
+/// Certified outward-rounded box of the control hull of `curve` over `interval` using
+/// [`Curve::piece_hull_points`](crate::curve::curve::Curve::piece_hull_points) (exact de Boor
+/// split + derived `piece_slack` coordinate error bounds for lines, B-splines, and conics).
+fn piece_hull_box(
+    curve: &crate::curve::curve::Curve,
+    interval: &crate::geom::extent1d::Extent1d,
+) -> Option<Extent3d> {
+    use crate::geom::certified::{next_down, next_up};
+    let hull = curve.piece_hull_points(interval)?;
+    let mut it = hull.into_iter();
+    let (first, first_err) = it.next()?;
+    if !(first.x.is_finite()
+        && first.y.is_finite()
+        && first.z.is_finite()
+        && first_err.is_finite()
+        && first_err >= 0.0)
+    {
+        return None;
+    }
+    let mut min_x = next_down(first.x - first_err);
+    let mut min_y = next_down(first.y - first_err);
+    let mut min_z = next_down(first.z - first_err);
+    let mut max_x = next_up(first.x + first_err);
+    let mut max_y = next_up(first.y + first_err);
+    let mut max_z = next_up(first.z + first_err);
+    for (p, err) in it {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && err.is_finite() && err >= 0.0)
+        {
+            return None;
+        }
+        min_x = min_x.min(next_down(p.x - err));
+        min_y = min_y.min(next_down(p.y - err));
+        min_z = min_z.min(next_down(p.z - err));
+        max_x = max_x.max(next_up(p.x + err));
+        max_y = max_y.max(next_up(p.y + err));
+        max_z = max_z.max(next_up(p.z + err));
+    }
+    if !(min_x.is_finite()
+        && min_y.is_finite()
+        && min_z.is_finite()
+        && max_x.is_finite()
+        && max_y.is_finite()
+        && max_z.is_finite())
+    {
+        return None;
+    }
+    let mut bx = Extent3d::from_point(crate::math::Point3::new(min_x, min_y, min_z));
+    bx.add_point(crate::math::Point3::new(max_x, max_y, max_z));
+    Some(bx)
+}
+
+/// Guaranteed downward-rounded lower bound on the Euclidean distance between two axis-aligned
+/// bounding boxes `a` and `b` (`docs/definitions-and-certificates.md` §7).
+fn aabb_distance_lower(a: &Extent3d, b: &Extent3d) -> f64 {
+    use crate::geom::certified::next_down;
+    let axis_gap = |a_min: f64, a_max: f64, b_min: f64, b_max: f64| -> f64 {
+        if a_max < b_min {
+            next_down(b_min - a_max).max(0.0)
+        } else if b_max < a_min {
+            next_down(a_min - b_max).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let dx = axis_gap(a.min.x, a.max.x, b.min.x, b.max.x);
+    let dy = axis_gap(a.min.y, a.max.y, b.min.y, b.max.y);
+    let dz = axis_gap(a.min.z, a.max.z, b.min.z, b.max.z);
+    let sq = |v: f64| next_down(v * v).max(0.0);
+    let sum_sq = next_down(next_down(sq(dx) + sq(dy)) + sq(dz)).max(0.0);
+    if sum_sq == 0.0 {
+        0.0
+    } else {
+        next_down(sum_sq.sqrt()).max(0.0)
+    }
+}
+
+/// Guaranteed downward-rounded lower bound on the Euclidean distance from `a` to point `p`.
+fn aabb_point_distance_lower(a: &Extent3d, p: crate::math::Point3) -> f64 {
+    aabb_distance_lower(a, &Extent3d::from_point(p))
+}
+
+/// Whether `curve` is an exact mathematical straight line segment (a convex set):
+/// either `CurveKind::Line` or a degree-1 B-spline with 2 finite positive-weight control points.
+fn is_exact_line_segment(curve: &crate::curve::curve::Curve) -> bool {
+    use crate::curve::curve::CurveKind;
+    match curve.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(c) => {
+            if c.degree().ok() != Some(1) {
+                return false;
+            }
+            let Ok((pts, wts)) = c.control_polygon() else {
+                return false;
+            };
+            pts.len() == 2
+                && wts.iter().all(|w| *w > 0.0 && w.is_finite())
+                && pts
+                    .iter()
+                    .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        }
+        _ => false,
+    }
+}
+
+/// Guaranteed outward-rounded band reach bounds `(rail_reach, [w_end0, w_end1])` for `rail`
+/// alongside `edge`:
+/// - `rail_reach = sqrt(2) * w_rail` bounds `|p - r|` for any sample `p` inside the band
+///   beside `run` (`0 < (p - r)·chord < width` and `|p - e| < width` imply
+///   `|p - r| < sqrt(2) * width`).
+/// - `w_end[i]` bounds `dist(edge_ends[i], rail(kept))`, bounding `|p - edge_ends[i]|` for any
+///   sample `p` inside the band past an open end of `edge`.
+///
+/// Uses the certified de Boor piece hull of `rail` over `active_ivl` against certified samples
+/// on `edge`, plus certified samples of `rail` over `kept` against `edge`'s endpoints, with
+/// every rounding accounted for via `nurbs::math::gamma` and `next_up` in the rail/edge pair's
+/// own frame (`docs/definitions-and-certificates.md` §7).
 fn band_reach_bound(
     k: &Kernel,
     rail: &crate::curve::curve::Curve,
+    active_ivl: &crate::geom::extent1d::Extent1d,
     kept: &crate::geom::extent1d::Extent1d,
     edge: &crate::curve::curve::Curve,
     edge_ivl: &crate::geom::extent1d::Extent1d,
     edge_ends: [crate::math::Point3; 2],
-) -> Option<f64> {
-    use crate::curve::curve::CurveKind;
-    const EDGE_SAMPLES: u32 = 32;
-    const RAIL_SAMPLES: u32 = 16;
-    let (points, weights, deg) = match rail.kind() {
-        CurveKind::BSpline(c) => {
-            let (pts, wts) = c.control_polygon().ok()?;
-            (pts, wts, c.degree().ok()?.max(1))
-        }
-        CurveKind::Line(l) => {
-            let b = l.base_with_nurb().ok()?;
-            let (pts, wts) = b.control_polygon().ok()?;
-            (pts, wts, b.degree().ok()?.max(1))
-        }
-        CurveKind::Ellipse(_) => {
-            let b = rail.bspline_part(k).ok()??;
-            let (pts, wts) = b.control_polygon().ok()?;
-            (pts, wts, b.degree().ok()?.max(1))
-        }
-        _ => return None,
-    };
-    if points.is_empty()
-        || weights.iter().any(|w| !(*w > 0.0 && w.is_finite()))
-        || points
-            .iter()
-            .any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))
+) -> Option<(f64, [f64; 2])> {
+    const RAIL_SUBDIV: usize = 32;
+    const EDGE_SAMPLES: usize = 32;
+    const RAIL_SAMPLES: usize = 16;
+    let mut hull = rail.piece_hull_points(active_ivl)?;
+    let deg = rail.degree().ok()?.max(1);
+    if hull.is_empty()
+        || hull.iter().any(|(p, e)| {
+            !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && e.is_finite() && *e >= 0.0)
+        })
     {
         return None;
     }
-    // 1. Guaranteed upper bound W_rail on max_{r in rail} dist(r, edge):
-    //    every span of `rail` lies in the convex hull of `deg + 1` consecutive control points,
-    //    and x -> |x - q| is convex for any single point q on `edge`.
-    let mut e_pts = [crate::math::Point3::new(0.0, 0.0, 0.0); (EDGE_SAMPLES as usize) + 1];
+    let straight_edge = is_exact_line_segment(edge);
+    // If the rail is a straight line segment beside a curved edge, subdivide it into
+    // certified linear sub-segments along `active_ivl` so a single long chord does not
+    // force a huge half-length distance to one midpoint edge witness.
+    if !straight_edge && is_exact_line_segment(rail) && hull.len() == 2 {
+        let mut subdiv = Vec::new();
+        for idx in 0..=RAIL_SUBDIV {
+            let t = active_ivl.evaluate(idx as f64 / RAIL_SUBDIV as f64);
+            let p = rail.evaluate_point(k, t).ok()?;
+            let err = rail.point_error_bound(t)?;
+            if !(p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()
+                && err.is_finite()
+                && err >= 0.0)
+            {
+                return None;
+            }
+            subdiv.push((p, err));
+        }
+        hull = subdiv;
+    }
+    // 1. Guaranteed outward upper bound W_rail on max_{r in rail(active_ivl)} dist(r, edge):
+    //    - When `edge` is an exact straight segment (convex set), `x -> dist(x, edge)` is
+    //      convex on R^3, so every hull point `p` may pick its own nearest witness `q` on `edge`.
+    //    - For a curved `edge`, every span of the split piece lies in the convex hull of
+    //      `deg + 1` consecutive control points, and `x -> |x - Q|` is convex for any single
+    //      exact witness point `Q` on `edge`.
+    let mut e_pts = [(crate::math::Point3::new(0.0, 0.0, 0.0), 0.0_f64); EDGE_SAMPLES + 1];
     for (idx, slot) in e_pts.iter_mut().enumerate() {
-        let frac = f64::from(u32::try_from(idx).ok()?) / f64::from(EDGE_SAMPLES);
-        let q = edge.evaluate_point(k, edge_ivl.evaluate(frac)).ok()?;
-        if !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite()) {
+        let t = edge_ivl.evaluate(idx as f64 / EDGE_SAMPLES as f64);
+        let q = edge.evaluate_point(k, t).ok()?;
+        let q_err = edge.point_error_bound(t)?;
+        if !(q.x.is_finite()
+            && q.y.is_finite()
+            && q.z.is_finite()
+            && q_err.is_finite()
+            && q_err >= 0.0)
+        {
             return None;
         }
-        *slot = q;
+        *slot = (q, q_err);
     }
-    let span_len = (deg + 1).min(points.len());
-    let inv = 1.0 / f64::from(u32::try_from(span_len).ok()?);
+    let &(first_q, first_q_err) = e_pts.first()?;
     let mut w_rail = 0.0_f64;
-    for win in points.windows(span_len) {
-        let mut cx = 0.0;
-        let mut cy = 0.0;
-        let mut cz = 0.0;
-        for p in win {
-            cx += p.x;
-            cy += p.y;
-            cz += p.z;
-        }
-        let center = crate::math::Point3::new(cx * inv, cy * inv, cz * inv);
-        let mut best_q = *e_pts.first()?;
-        let mut best_d2 = (center - best_q).length_squared();
-        for &q in e_pts.get(1..)? {
-            let d2 = (center - q).length_squared();
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_q = q;
+    if straight_edge {
+        for &(p, p_err) in &hull {
+            let mut best_q = first_q;
+            let mut best_q_err = first_q_err;
+            let mut best_d2 = (p - best_q).length_squared();
+            for &(q, q_err) in e_pts.iter().skip(1) {
+                let d2 = (p - q).length_squared();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_q = q;
+                    best_q_err = q_err;
+                }
             }
-        }
-        for &p in win {
-            let d = (p - best_q).length();
+            let d = distance_upper(p, best_q, p_err, best_q_err)?;
             if d > w_rail {
                 w_rail = d;
             }
         }
+    } else {
+        let span_len = (deg + 1).min(hull.len());
+        let inv = 1.0 / f64::from(u32::try_from(span_len).ok()?);
+        for start in 0..=hull.len().saturating_sub(span_len) {
+            let Some(win) = hull.get(start..start + span_len) else {
+                continue;
+            };
+            let mut cx = 0.0;
+            let mut cy = 0.0;
+            let mut cz = 0.0;
+            for (p, _) in win {
+                cx += p.x;
+                cy += p.y;
+                cz += p.z;
+            }
+            let center = crate::math::Point3::new(cx * inv, cy * inv, cz * inv);
+            let mut best_q = first_q;
+            let mut best_q_err = first_q_err;
+            let mut best_d2 = (center - best_q).length_squared();
+            for &(q, q_err) in e_pts.iter().skip(1) {
+                let d2 = (center - q).length_squared();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_q = q;
+                    best_q_err = q_err;
+                }
+            }
+            for &(p, p_err) in win {
+                let d = distance_upper(p, best_q, p_err, best_q_err)?;
+                if d > w_rail {
+                    w_rail = d;
+                }
+            }
+        }
     }
-    // 2. Guaranteed upper bound W_edge on max_{end in edge_ends} dist(end, rail):
-    //    for any sampled point r on `rail`, dist(end, rail) <= |end - r|.
+    // 2. Guaranteed outward upper bound W_edge on max_{end in edge_ends} dist(end, rail(kept)):
+    //    for any sampled point r on `rail(kept)` with error bound r_err,
+    //    dist(end, rail) <= |end - R_true| <= distance_upper(end, r, 0, r_err).
     let mut w_end = [f64::INFINITY; 2];
     for idx in 0..=RAIL_SAMPLES {
-        let frac = f64::from(idx) / f64::from(RAIL_SAMPLES);
-        let r = rail.evaluate_point(k, kept.evaluate(frac)).ok()?;
-        if !(r.x.is_finite() && r.y.is_finite() && r.z.is_finite()) {
+        let t = kept.evaluate(idx as f64 / RAIL_SAMPLES as f64);
+        let r = rail.evaluate_point(k, t).ok()?;
+        let r_err = rail.point_error_bound(t)?;
+        if !(r.x.is_finite()
+            && r.y.is_finite()
+            && r.z.is_finite()
+            && r_err.is_finite()
+            && r_err >= 0.0)
+        {
             return None;
         }
         for (slot, &end) in w_end.iter_mut().zip(&edge_ends) {
-            let d = (end - r).length();
+            let d = distance_upper(end, r, 0.0, r_err)?;
             if d < *slot {
                 *slot = d;
             }
         }
     }
-    let w_edge = w_end[0].max(w_end[1]);
-    let reach = w_edge.max(2.0 * w_rail);
-    reach.is_finite().then_some(reach)
+    let sqrt2_hi = crate::geom::certified::next_up(std::f64::consts::SQRT_2);
+    let rail_reach = crate::geom::certified::next_up(sqrt2_hi * w_rail);
+    (rail_reach.is_finite() && w_end[0].is_finite() && w_end[1].is_finite())
+        .then_some((rail_reach, w_end))
 }
 
-/// The box of control points `points` with `weights`: `None` where a weight is not positive
-/// or a point not finite.
+/// The box of control points `points` with `weights`, widened by rational division rounding
+/// when rational: `None` where a weight is not positive or a point not finite.
 fn hull_of(points: &[crate::math::Point3], weights: &[f64]) -> Option<Extent3d> {
+    use crate::geom::certified::{gamma, next_down, next_up};
     if weights.iter().any(|w| !(*w > 0.0 && w.is_finite())) {
         return None;
     }
+    let rational = !weights.is_empty();
     let mut it = points.iter();
     let first = *it.next()?;
     let mut hull = Extent3d::from_point(first);
@@ -8447,7 +8690,21 @@ fn hull_of(points: &[crate::math::Point3], weights: &[f64]) -> Option<Extent3d> 
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return None;
         }
-        hull.add_point(p);
+        if rational {
+            let e = next_up(gamma(2) * p.x.abs().max(p.y.abs()).max(p.z.abs()));
+            hull.add_point(crate::math::Point3::new(
+                next_down(p.x - e),
+                next_down(p.y - e),
+                next_down(p.z - e),
+            ));
+            hull.add_point(crate::math::Point3::new(
+                next_up(p.x + e),
+                next_up(p.y + e),
+                next_up(p.z + e),
+            ));
+        } else {
+            hull.add_point(p);
+        }
     }
     Some(hull)
 }
@@ -10531,12 +10788,21 @@ mod tests {
             line_edge.evaluate_point(&k, le_ivl.min()).unwrap(),
             line_edge.evaluate_point(&k, le_ivl.max()).unwrap(),
         ];
-        let line_reach =
-            band_reach_bound(&k, &line_rail, &lr_ivl, &line_edge, &le_ivl, le_ends).unwrap();
+        let (line_reach, line_w_end) = band_reach_bound(
+            &k, &line_rail, &lr_ivl, &lr_ivl, &line_edge, &le_ivl, le_ends,
+        )
+        .unwrap();
+        let exact_line_reach = std::f64::consts::SQRT_2 * 1.5;
         assert!(
-            line_reach >= 3.0,
-            "line reach {line_reach} must cover 2 * 1.5 mm"
+            line_reach > exact_line_reach && line_reach < exact_line_reach + 1.0e-7,
+            "line reach {line_reach} must tightly exceed sqrt(2) * 1.5 mm ({exact_line_reach})"
         );
+        for (i, &w) in line_w_end.iter().enumerate() {
+            assert!(
+                w > 1.5 && w < 1.5 + 1.0e-7,
+                "line w_end[{i}] = {w} must tightly exceed 1.5 mm"
+            );
+        }
 
         // A 100 mm multi-span cubic B-spline rail offset 1.5 mm from a curved edge: each
         // span's convex hull is only a few mm wide, so the guaranteed upper bound tracks the
@@ -10570,16 +10836,24 @@ mod tests {
             outer.evaluate_point(&k, o_ivl.min()).unwrap(),
             outer.evaluate_point(&k, o_ivl.max()).unwrap(),
         ];
-        let reach = band_reach_bound(&k, &inner, &i_ivl, &outer, &o_ivl, o_ends).unwrap();
+        let (reach, w_end) =
+            band_reach_bound(&k, &inner, &i_ivl, &i_ivl, &outer, &o_ivl, o_ends).unwrap();
         let diag = edge_hull_box(&k, &outer, &o_ivl)
             .unwrap()
             .union(&band_hull_box(&k, &inner).unwrap())
             .size()
             .length();
-        assert!(reach >= 3.0, "spline reach {reach} must cover 2 * 1.5 mm");
+        assert!(
+            reach > exact_line_reach,
+            "spline reach {reach} must exceed sqrt(2) * 1.5 mm ({exact_line_reach})"
+        );
         assert!(
             reach < 0.25 * diag,
             "spline reach {reach} should be far tighter than diagonal {diag}"
+        );
+        assert!(
+            w_end[0] > 1.5 && w_end[1] > 1.5,
+            "spline w_end {w_end:?} must exceed 1.5 mm"
         );
     }
 
@@ -12072,5 +12346,54 @@ mod rails_fit_seam_tests {
             "unexpected fit radius: {}",
             s.executive.fit_radius
         );
+    }
+
+    #[test]
+    fn band_reach_bound_includes_outward_rounding_and_tightens_straight_rail() {
+        use crate::geom::extent1d::Extent1d;
+        use crate::primitive::api_curves::create_line_segment;
+        let k = Kernel::new(&KernelOptions::default());
+        // Offset by 1e6 so any origin-frame rounding term would be 1e6x larger than own-frame.
+        let shift = Vec3::new(1.0e6, -2.0e6, 5.0e5);
+        let width = 2.0_f64;
+        let len = 100.0_f64;
+        let e0 = Point3::new(0.0, 0.0, 0.0) + shift;
+        let e1 = Point3::new(len, 0.0, 0.0) + shift;
+        let r0 = Point3::new(0.0, width, 0.0) + shift;
+        let r1 = Point3::new(len, width, 0.0) + shift;
+        let edge = Curve::from(create_line_segment(e0, e1).unwrap());
+        let rail = Curve::from(create_line_segment(r0, r1).unwrap());
+        let e_ivl = edge.natural_interval();
+        let r_ivl = rail.natural_interval();
+        let (rail_reach, w_end) =
+            band_reach_bound(&k, &rail, &r_ivl, &r_ivl, &edge, &e_ivl, [e0, e1]).unwrap();
+        let exact_reach = std::f64::consts::SQRT_2 * width;
+        assert!(
+            rail_reach > exact_reach,
+            "rail_reach {rail_reach} must strictly exceed sqrt(2)*width {exact_reach} (outward rounding)"
+        );
+        assert!(
+            rail_reach < exact_reach + 1.0e-7,
+            "straight-edge reach {rail_reach} must stay near sqrt(2)*width {exact_reach}, not edge length {len}"
+        );
+        for (i, &w) in w_end.iter().enumerate() {
+            assert!(
+                w > width && w < width + 1.0e-7,
+                "w_end[{i}] = {w} must tightly bound {width} from above"
+            );
+        }
+        // Disjoint AABB distance lower bound must never exceed exact Euclidean distance.
+        let mut a = Extent3d::from_point(Point3::new(0.0, 0.0, 0.0));
+        a.add_point(Point3::new(1.0, 1.0, 1.0));
+        let mut b = Extent3d::from_point(Point3::new(4.0, 5.0, 1.0));
+        b.add_point(Point3::new(6.0, 7.0, 2.0));
+        let lo = aabb_distance_lower(&a, &b);
+        assert!(
+            lo <= 5.0 && lo > 5.0 - 1.0e-12,
+            "unexpected aabb_distance_lower: {lo}"
+        );
+        let mut ivl_bad = Extent1d::new();
+        let _ = ivl_bad.set_min_max(f64::NAN, 1.0);
+        assert!(distance_upper(e0, e1, f64::NAN, 0.0).is_none());
     }
 }
