@@ -253,8 +253,8 @@ pub struct Contact {
 #[derive(Clone, Debug, Default)]
 pub struct Pointers {
     contacts: Vec<Contact>,
-    /// The pen tip that pressed the primary button on the canvas, until it lifts.
-    pen_contact: Option<i64>,
+    /// The pen tip that pressed on the canvas, with every button held before its lift.
+    pen_contact: Option<(i64, u16)>,
     /// An eraser press, independent of the contact retained while a barrel button is held.
     eraser_contact: Option<i64>,
     /// The latest hovering or held pointer's source, for tools that change with it.
@@ -288,8 +288,10 @@ impl Pointers {
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
     pub fn begin_frame(&mut self, frame: PointerFrame, events: &[Event]) -> PlatformTaps {
-        let mut taps =
-            PlatformTaps { stylus: stylus_touches(&self.contacts, self.pen_contact, &mut self.eraser_contact, &frame, events), ..Default::default() };
+        let mut taps = PlatformTaps {
+            stylus: stylus_touches(&self.contacts, self.pen_contact.map(|(id, _)| id), &mut self.eraser_contact, &frame, events),
+            ..Default::default()
+        };
         let mut pen_lift = None;
         let mut pen_seen = false;
         for e in &frame.events {
@@ -297,14 +299,20 @@ impl Pointers {
             if e.phase != Phase::Leave {
                 self.latest = Some((e.source, pos));
             }
+            if let Some((id, held)) = &mut self.pen_contact
+                && e.is_pen()
+                && *id == e.id
+            {
+                *held |= e.buttons;
+            }
             pen_seen |= e.source == Source::Pen && e.phase == Phase::Down && e.button == Some(0) && e.on_canvas;
             match e.phase {
                 Phase::Down => {
                     if e.source == Source::Touch && e.on_canvas {
                         taps.finger_down = Some(pos);
                     }
-                    if e.source == Source::Pen && e.button == Some(0) && e.on_canvas {
-                        self.pen_contact = Some(e.id);
+                    if e.source == Source::Pen && e.button == Some(0) && e.on_canvas && self.pen_contact.is_none() {
+                        self.pen_contact = Some((e.id, e.buttons));
                         taps.pen_press = Some(pos);
                     }
                     let first_press = !self.contacts.iter().any(|c| same(c, e));
@@ -318,15 +326,17 @@ impl Pointers {
                     }
                     // The tip lifted while a barrel button stays held: browsers report a change
                     // within a chord as a move.
-                    if e.is_pen() && self.pen_contact == Some(e.id) && e.buttons & 1 == 0 {
+                    if e.is_pen() && self.pen_contact.is_some_and(|(id, _)| id == e.id) && e.buttons & 1 == 0 {
+                        let bare_tip = self.pen_contact.is_some_and(|(_, held)| held == 1);
                         self.pen_contact = None;
-                        pen_lift = Some(pos);
+                        pen_lift = bare_tip.then_some(pos);
                     }
                 }
                 Phase::Up => {
-                    if e.is_pen() && self.pen_contact == Some(e.id) && (e.button == Some(0) || e.buttons & 1 == 0) {
+                    if e.is_pen() && self.pen_contact.is_some_and(|(id, _)| id == e.id) && (e.button == Some(0) || e.buttons & 1 == 0) {
+                        let bare_tip = self.pen_contact.is_some_and(|(_, held)| held == 1);
                         self.pen_contact = None;
-                        pen_lift = Some(pos);
+                        pen_lift = bare_tip.then_some(pos);
                     }
                     // A mouse or pen lets go of one button of several: the contact stays while any is held.
                     if e.buttons == 0 || e.source == Source::Touch {
@@ -334,7 +344,7 @@ impl Pointers {
                     }
                 }
                 Phase::Cancel => {
-                    if self.pen_contact == Some(e.id) {
+                    if e.is_pen() && self.pen_contact.is_some_and(|(id, _)| id == e.id) {
                         self.pen_contact = None;
                         pen_lift = None;
                     }
@@ -421,18 +431,16 @@ fn same(c: &Contact, e: &PointerEvent) -> bool {
     c.id == e.id && kind(c.source) == kind(e.source)
 }
 
-/// The frame's last primary release when it is near the pen's lift at `at`: that release is the
-/// pen's. Safari reports an Apple Pencil's lift twice (`pointerup` and `touchend`), a few points
+/// The frame's last primary release near the pen's lift at `at`: that release is the pen's.
+/// Safari reports an Apple Pencil's lift twice (`pointerup` and `touchend`), a few points
 /// apart, and eframe makes a release of each.
 fn matched_release(at: Pos2, events: &[Event]) -> Option<Pos2> {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => Some(*pos),
-            _ => None,
-        })
-        .filter(|pos| crate::pencil::is_pen_release(Some(at), *pos))
+    events.iter().rev().find_map(|event| match event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } if crate::pencil::is_pen_release(Some(at), *pos) => {
+            Some(*pos)
+        }
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -639,6 +647,8 @@ mod tests {
         p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
         let taps = p.begin_frame(frame(vec![pen(8, Phase::Up, P, 0, true)]), &[release(P)]);
         assert_eq!(taps.pen_release, None);
+        let taps = p.begin_frame(frame(vec![PointerEvent::new(Source::Touch, 7, Phase::Cancel, P, 0.0)]), &[]);
+        assert!(taps.pen_down, "a touch id belongs to a different source");
         let taps = p.begin_frame(frame(vec![pen(7, Phase::Cancel, P, 0, true)]), &[release(P)]);
         assert_eq!(taps.pen_release, None);
         assert!(!p.pen_down());
@@ -663,10 +673,73 @@ mod tests {
         assert!(p.pen_down());
         let lifted = PointerEvent { buttons: 2, ..PointerEvent::new(Source::Pen, 7, Phase::Move, P, 0.0) };
         let taps = p.begin_frame(frame(vec![lifted]), &[release(P)]);
-        assert!(!taps.pen_down && taps.pen_release == Some(P));
+        assert!(!taps.pen_down && taps.pen_release.is_none());
         let up = PointerEvent { buttons: 0, button: Some(2), ..PointerEvent::new(Source::Pen, 7, Phase::Up, P, 0.0) };
         p.begin_frame(frame(vec![up]), &[]);
         assert!(!p.pen_down() && p.contacts().is_empty());
+    }
+
+    #[test]
+    fn a_chord_released_together_is_not_a_tip_tap() {
+        for (held, release_barrel_first) in [(3, false), (5, false), (33, false), (3, true)] {
+            let mut p = Pointers::default();
+            p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+            p.begin_frame(frame(vec![pen(7, Phase::Move, P, held, true)]), &[]);
+            if release_barrel_first {
+                p.begin_frame(frame(vec![pen(7, Phase::Move, P, 1, true)]), &[]);
+            }
+            let taps = p.begin_frame(frame(vec![pen(7, Phase::Up, P, 0, true)]), &[release(P)]);
+            assert_eq!(taps.pen_release, None);
+            assert!(!p.pen_down());
+        }
+    }
+
+    #[test]
+    fn a_second_pen_does_not_replace_the_first_contact() {
+        for same_frame in [false, true] {
+            for first_lifts_first in [false, true] {
+                let mut p = Pointers::default();
+                let at = |id| if id == 7 { P } else { P + vec2(50.0, 0.0) };
+                p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+                let taps = p.begin_frame(frame(vec![pen(8, Phase::Down, at(8), 1, true)]), &[]);
+                assert_eq!(taps.pen_press, None);
+                let ids = if first_lifts_first { [7, 8] } else { [8, 7] };
+                if same_frame {
+                    let lifts = ids.iter().map(|&id| pen(id, Phase::Up, at(id), 0, true)).collect();
+                    let releases: Vec<_> = ids.iter().map(|&id| release(at(id))).collect();
+                    let taps = p.begin_frame(frame(lifts), &releases);
+                    assert_eq!(taps.pen_release, Some(P));
+                } else {
+                    for id in ids {
+                        let taps = p.begin_frame(frame(vec![pen(id, Phase::Up, at(id), 0, true)]), &[release(at(id))]);
+                        assert_eq!(taps.pen_release, (id == 7).then_some(P));
+                    }
+                }
+                assert!(!p.pen_down());
+            }
+        }
+    }
+
+    #[test]
+    fn an_ignored_pen_needs_a_fresh_press_after_cancellation_or_loss() {
+        for lost in [false, true] {
+            let mut p = Pointers::default();
+            p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true), pen(8, Phase::Down, P, 1, true)]), &[]);
+            let end = if lost { PointerFrame { lost: true, ..Default::default() } } else { frame(vec![pen(7, Phase::Cancel, P, 0, true)]) };
+            let taps = p.begin_frame(end, &[release(P)]);
+            assert_eq!(taps.pen_release, None);
+            assert!(!taps.pen_down);
+            let taps = p.begin_frame(frame(vec![pen(8, Phase::Move, P, 1, true)]), &[]);
+            assert_eq!((taps.pen_press, taps.pen_release), (None, None));
+            assert!(!taps.pen_down);
+            let taps = p.begin_frame(frame(vec![pen(8, Phase::Up, P, 0, true)]), &[release(P)]);
+            assert_eq!((taps.pen_press, taps.pen_release), (None, None));
+            let taps = p.begin_frame(frame(vec![pen(8, Phase::Down, P, 1, true)]), &[]);
+            assert_eq!(taps.pen_press, Some(P));
+            assert!(taps.pen_down);
+            let taps = p.begin_frame(frame(vec![pen(8, Phase::Up, P, 0, true)]), &[release(P)]);
+            assert_eq!(taps.pen_release, Some(P));
+        }
     }
 
     /// A finger down on the canvas is reported once; stylus touches the platform named come

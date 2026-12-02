@@ -115,7 +115,7 @@ fn ball_joint_reports_preserve_negative_pitch_and_whole_turn_branches() {
 #[test]
 fn ball_reporting_refuses_degrees_that_would_overflow() {
     let (s, joint) = joint_at("ball", &[0.0; 3]);
-    let (model, mut map) = super::model_of(&s, solidcore_record::Vec3::ZERO).unwrap();
+    let (model, mut map) = super::model_of(&s, solidcraft_kernel::api::record::Vec3::ZERO).unwrap();
     let trajectory = solidcraft_dynamics::simulate(&model, &solidcraft_dynamics::Settings::rk4(0.001, 0.001, 0.001)).unwrap();
     let first = &trajectory.samples[0];
     // The reusable inverse can return finite radians whose degree representation overflows.
