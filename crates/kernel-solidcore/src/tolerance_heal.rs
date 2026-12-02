@@ -121,6 +121,10 @@ pub struct ToleranceHeal {
     pub re_ended_edges: usize,
     /// Sliver faces between two coincident edges removed.
     pub collapsed_faces: usize,
+    /// Consecutive coincident edge hairpins folded.
+    pub folded_hairpins: usize,
+    /// Valid-length edges whose degenerate UV trims were rebuilt.
+    pub rebuilt_trims: usize,
     /// Pieces of no length cut out of edge curves.
     pub cut_pieces: usize,
     /// The largest certified distance any of those edits moved the part's boundary, mm.
@@ -148,6 +152,12 @@ impl ToleranceHeal {
         }
         if self.collapsed_faces > 0 {
             done.push(format!("{} sliver faces between coincident edges removed", self.collapsed_faces));
+        }
+        if self.folded_hairpins > 0 {
+            done.push(format!("{} coincident edge hairpins folded", self.folded_hairpins));
+        }
+        if self.rebuilt_trims > 0 {
+            done.push(format!("{} degenerate UV trims rebuilt", self.rebuilt_trims));
         }
         if self.cut_pieces > 0 {
             done.push(format!("{} curve pieces of no length cut out", self.cut_pieces));
@@ -264,6 +274,8 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         squeezed_edges: report.squeezed_edges,
         re_ended_edges: report.re_ended_edges,
         collapsed_faces: report.collapsed_faces,
+        folded_hairpins: report.folded_hairpins,
+        rebuilt_trims: report.rebuilt_trims,
         cut_pieces: report.cut_pieces,
         largest_bound: report.largest_bound,
         failed: [before.failures, check.as_ref().map_or(0, |c| c.failures)],
