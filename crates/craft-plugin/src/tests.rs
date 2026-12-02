@@ -2287,7 +2287,7 @@ fn dialog_field_updates_are_bounded_and_preserve_types_conditions_and_directory_
 fn folder_read_annotations_are_explicit_bounded_and_only_on_top_level_directories() {
     let directory = json!({"type":"string","format":"directory","x-solidcraft-grant":"read"});
     let schema = json!({"type":"object","properties":{"library":directory}});
-    assert_eq!(directory_read_fields(&schema).unwrap(), BTreeSet::from(["library".into()]));
+    assert_eq!(directory_read_fields(&schema).unwrap(), BTreeMap::from([("library".into(), ReadGrant::Folder)]));
     let mut value = manifest();
     value["capabilities"] = json!(["commands@0.2", "folders@0.1"]);
     value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
@@ -2310,6 +2310,69 @@ fn folder_read_annotations_are_explicit_bounded_and_only_on_top_level_directorie
 }
 
 #[test]
+fn a_file_field_may_ask_to_read_the_one_file_chosen_and_its_extensions_only_filter_the_dialog() {
+    let file = json!({"type":"string","format":"file","x-solidcraft-extensions":["STL","obj"],"x-solidcraft-grant":"read"});
+    let folder = json!({"type":"string","format":"directory","x-solidcraft-grant":"read"});
+    let schema = json!({"type":"object","properties":{"mesh":file,"library":folder}});
+    assert_eq!(directory_read_fields(&schema).unwrap(), BTreeMap::from([("library".into(), ReadGrant::Folder), ("mesh".into(), ReadGrant::File)]));
+    assert_eq!(file_extensions(&file).unwrap(), ["stl", "obj"], "lower case, without the dot");
+    assert!(file_extensions(&folder).unwrap().is_empty());
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "folders@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
+    assert!(parse(&value).is_ok());
+    // A plain file field, with or without extensions, grants nothing and is allowed.
+    for property in [json!({"type":"string","format":"file"}), json!({"type":"string","format":"file","x-solidcraft-extensions":["step"]})] {
+        value["runtime"]["entries"][0]["input_schema"] = json!({"type":"object","properties":{"mesh":property}});
+        assert!(parse(&value).is_ok(), "{property}");
+        assert!(directory_read_fields(&value["runtime"]["entries"][0]["input_schema"]).unwrap().is_empty());
+    }
+    for property in [
+        json!({"type":"string","format":"file","x-solidcraft-grant":"write"}),
+        json!({"type":"integer","format":"file","x-solidcraft-grant":"read"}),
+        json!({"type":"string","format":"uri","x-solidcraft-grant":"read"}),
+        json!({"type":"string","format":"file-path","x-solidcraft-grant":"read"}),
+        json!({"type":"object","properties":{"nested":file}}),
+        json!({"type":"array","items":file}),
+    ] {
+        value["runtime"]["entries"][0]["input_schema"] = json!({"type":"object","properties":{"mesh":property}});
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })), "{property}");
+    }
+    let sixteen = "a".repeat(16);
+    let seventeen = "a".repeat(17);
+    let thirty_three: Vec<_> = (0..33).map(|i| format!("e{i}")).collect();
+    let thirty_two: Vec<_> = (0..32).map(|i| format!("e{i}")).collect();
+    assert_eq!(file_extensions(&json!({"type":"string","format":"file","x-solidcraft-extensions":thirty_two})).unwrap().len(), 32);
+    assert!(file_extensions(&json!({"type":"string","format":"file","x-solidcraft-extensions":[sixteen]})).is_ok());
+    for (format, extensions) in [
+        ("file", json!([])),
+        ("file", json!(thirty_three)),
+        ("file", json!([seventeen])),
+        ("file", json!([""])),
+        ("file", json!([".stl"])),
+        ("file", json!(["st l"])),
+        ("file", json!(["a/b"])),
+        ("file", json!(["é"])),
+        ("file", json!([3])),
+        ("file", json!("stl")),
+        ("directory", json!(["stl"])),
+        ("text", json!(["stl"])),
+    ] {
+        let property = json!({"type":"string","format":format,"x-solidcraft-extensions":extensions});
+        assert!(file_extensions(&property).is_err(), "{property}");
+        value["runtime"]["entries"][0]["input_schema"] = json!({"type":"object","properties":{"mesh":property}});
+        let error = parse(&value).unwrap_err();
+        assert!(matches!(error, HostError::InvalidManifest { ref field, .. } if field.ends_with(EXTENSIONS_KEY)), "{error}");
+    }
+    assert!(file_extensions(&json!({"type":"integer","format":"file","x-solidcraft-extensions":["stl"]})).is_err());
+    // A dialog hook may retitle a file field, but not turn it into a list of choices.
+    let update = json!({"fields":{"mesh":{"enum":["/etc/passwd"]}}});
+    assert!(dialog::apply_update(&json!({"type":"object","properties":{"mesh":file}}), &update).is_err());
+    let retitle = json!({"fields":{"mesh":{"title":"Mesh"}}});
+    assert!(dialog::apply_update(&json!({"type":"object","properties":{"mesh":file}}), &retitle).is_ok());
+}
+
+#[test]
 fn folder_read_annotations_under_other_schema_keywords_are_rejected_at_manifest_load() {
     let directory = json!({"type":"string","format":"directory","x-solidcraft-grant":"read"});
     let plain_directory = json!({"type":"string","format":"directory"});
@@ -2327,7 +2390,7 @@ fn folder_read_annotations_under_other_schema_keywords_are_rejected_at_manifest_
             assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })), "{keyword}: {top_level_grant}");
 
             schema[keyword] = if keyword == "dependencies" { json!({"mode":plain_directory}) } else { plain_directory.clone() };
-            let expected = if top_level_grant { BTreeSet::from(["library".into()]) } else { BTreeSet::new() };
+            let expected = if top_level_grant { BTreeMap::from([("library".into(), ReadGrant::Folder)]) } else { BTreeMap::new() };
             assert_eq!(directory_read_fields(&schema).unwrap(), expected, "{keyword}: {top_level_grant}");
             value["runtime"]["entries"][0]["input_schema"] = schema;
             assert!(parse(&value).is_ok(), "{keyword}: {top_level_grant}");

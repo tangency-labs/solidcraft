@@ -280,7 +280,7 @@ struct State<H> {
     user_storage: bool,
     design_tokens: bool,
     folders: BTreeMap<String, Folder>,
-    input_folders: BTreeMap<String, Folder>,
+    input_folders: BTreeMap<String, folder_access::InputFolder>,
     folder_files: BTreeSet<(String, PathBuf)>,
     staged: BTreeMap<(String, PathBuf), PendingWrite>,
     /// Folders `write-file` made inside a grant for a staged file, in the order they were made.
@@ -1190,7 +1190,7 @@ fn run_mode<H: PluginHost + 'static>(
         if host.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        let input_folders = folder_access::open(&host, manifest)?;
+        let input_folders = folder_access::open(&host, manifest, &entry.input_schema)?;
         host.begin_transaction()?;
         Ok((runtime, entry, params, (engine, component, stack), (commands, groups, design_tokens), (folders, input_folders)))
     })();
@@ -1254,7 +1254,7 @@ fn execute<H: PluginHost + 'static>(
     event: Option<&craft_plugin::ui::UiEvent>,
     (engine, component, stack): (Engine, Component, usize),
     (commands, groups, design_tokens): (BTreeMap<String, CommandSchema>, BTreeSet<String>, bool),
-    (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, Folder>),
+    (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, folder_access::InputFolder>),
     options: RuntimeOptions,
     granted_capabilities: Vec<String>,
     forms: bool,
@@ -2144,7 +2144,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
             scratch: Vec::new(),
             evaluating: false,
         };
-        let input_folders = if dialog { BTreeMap::new() } else { folder_access::open(&host, manifest)? };
+        let input_folders = if dialog { BTreeMap::new() } else { folder_access::open(&host, manifest, &entry.input_schema)? };
         Ok((runtime, entry, options, (engine, component, stack), import, source::FileInfo { name, size }, dialog_deadline, input_folders))
     })();
     let (runtime, entry, options, (engine, component, stack), import, file, dialog_deadline, input_folders) = match prepared {

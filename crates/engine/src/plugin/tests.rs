@@ -7327,6 +7327,85 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
 }
 
 #[test]
+fn an_annotated_file_needs_bound_ui_consent_or_a_read_approval_of_its_folder_and_names_only_that_file() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-entry-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("meshes")).unwrap();
+    std::fs::write(root.join("meshes/part.stl"), b"solid part").unwrap();
+    std::fs::write(root.join("meshes/notes.txt"), b"other").unwrap();
+    let meshes = std::fs::canonicalize(root.join("meshes")).unwrap();
+    let part = meshes.join("part.stl");
+    let notes = meshes.join("notes.txt");
+    let schema = json!({"type":"object","properties":{
+        "mesh":{"type":"string","format":"file","x-solidcraft-extensions":["stl"],"x-solidcraft-grant":"read"}
+    }});
+    let manifest = parse_manifest(
+        json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","folders@0.1"],
+        "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":schema}],
+            "permissions":{"files":[{"name":"work","read":true,"write":false}]}}})
+        .to_string()
+        .as_bytes(),
+        "sample",
+    )
+    .unwrap();
+    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
+    let mut s = Session::default();
+    let params = json!({"mesh":part});
+    let refused = folders::for_entry(&s, &package, "make", &params, None).unwrap_err();
+    assert!(refused.to_string().contains("the option mesh needs read approval for its folder"), "{refused}");
+    let grant = FileGrant { name: "mesh".into(), folder: part.clone(), read: true, write: false };
+    let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
+    assert_eq!(folders::for_entry(&s, &package, "make", &params, Some(&consent)).unwrap(), vec![grant.clone()]);
+    // The extensions only filter the dialog: a chosen file of another kind is still the one granted.
+    let other = FileGrant { folder: notes.clone(), ..grant.clone() };
+    let other_consent = folders::DialogFolders { folders: vec![other.clone()], ..consent.clone() };
+    assert_eq!(folders::for_entry(&s, &package, "make", &json!({"mesh":notes}), Some(&other_consent)).unwrap(), vec![other]);
+    // Consent for one file is not consent for its neighbour or its folder.
+    assert!(folders::for_entry(&s, &package, "make", &json!({"mesh":notes}), Some(&consent)).is_err());
+    let folder_consent = folders::DialogFolders { folders: vec![FileGrant { folder: meshes.clone(), ..grant.clone() }], ..consent.clone() };
+    assert!(folders::for_entry(&s, &package, "make", &params, Some(&folder_consent)).is_err());
+    // A file field takes a file, and a folder field a folder.
+    let error = folders::for_entry(&s, &package, "make", &json!({"mesh":meshes}), Some(&folder_consent)).unwrap_err();
+    assert!(error.to_string().contains("not a file"), "{error}");
+    assert!(folders::chosen(&part, ReadGrant::Folder).is_err());
+    assert!(folders::chosen(&meshes, ReadGrant::File).is_err());
+    assert_eq!(folders::chosen(&part, ReadGrant::File).unwrap(), part);
+    for path in [Path::new("relative.stl"), Path::new("/missing-file-for-plugin-test.stl")] {
+        assert!(folders::chosen(path, ReadGrant::File).is_err(), "{}", path.display());
+    }
+    assert!(folders::check_chosen_path(Path::new("relative.stl"), ReadGrant::File).unwrap_err().to_string().contains("file path"));
+    // The runtime asks again for each path it opens: only the chosen file is covered.
+    let host = SolidCraftHost {
+        messages: Vec::new(),
+        user_data: None,
+        session: Session::default(),
+        input_folders: vec![grant.clone()],
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+    assert!(host.authorize_input_file_path(&part).is_ok());
+    assert!(host.authorize_input_file_path(&notes).is_err(), "a neighbour is not covered");
+    assert!(host.authorize_file_path(&part, false).is_err(), "legacy file reads gain nothing");
+    assert!(s.plugin_state.grants.is_empty(), "one-run consent never persists");
+    // Scripts and agents: a read approval of the file's folder covers it, and nothing else does.
+    let approved = FileGrant { name: "work".into(), folder: meshes.clone(), read: true, write: false };
+    s.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some("reviewed".into()), folders: vec![approved], ..Default::default() });
+    assert_eq!(folders::for_entry(&s, &package, "make", &params, None).unwrap(), vec![grant]);
+    s.plugin_state.grants.get_mut("sample").unwrap().folders[0].read = false;
+    assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "write approval cannot imply read");
+    let scoped = solidcraft_io::vfs::PathScope::new([root.join("elsewhere")]);
+    solidcraft_io::vfs::scoped(Some(scoped), || assert!(folders::for_entry(&s, &package, "make", &params, Some(&consent)).is_err()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_settings_batch_conflict_publishes_none_of_its_records() {
     let root = solidcraft_io::vfs::temp_dir().join(format!("sc-settings-batch-{}", std::process::id()));
     // An earlier failed or interrupted run may have left records that would become the base.

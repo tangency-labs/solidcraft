@@ -870,8 +870,32 @@ reads share the import's 4,096-file budget with `source`, as well as its cancell
 limits; like `source`, they have no byte limit. Command entries use the same folder file limit and
 retain their command call limits.
 
-The annotation is supported only on top-level string properties with `"format": "directory"`.
-Other placements (including nested schemas and composition branches), modes other than `"read"`,
+### File fields and read access to one file
+
+A string property with `"format": "file"` works like a folder field, for one file. On a desktop
+host its **Browse…** button opens the system's file dialog. `"x-solidcraft-extensions"` lists the
+extensions that dialog offers, without the dot (1 to 32, each 1 to 16 letters or digits). It only
+filters the dialog: a typed or pasted path with another extension is passed as it is.
+
+```json
+"mesh": {
+  "type": "string", "title": "Input file", "format": "file",
+  "x-solidcraft-extensions": ["stl", "obj"], "x-solidcraft-grant": "read"
+}
+```
+
+With `"x-solidcraft-grant": "read"`, selecting or editing the path gives read access to that one
+file for this entry invocation, under the same consent rules as a folder field. The path must name
+an existing regular file. Without the annotation, or from scripts, the CLI and MCP, the file must lie
+in a folder that already has read approval. The field passes the full path, so the plugin can show
+the file's name.
+
+Read it with the `folders` functions, using the property key as `grant` and `""` as `path`:
+`folders.size("mesh", "")`, then `folders.read("mesh", "", offset, len)` in parts of up to 1 MiB.
+Any other path is refused, so a file grant never reaches the other files in its folder.
+
+The annotation is supported only on top-level string properties with `"format": "directory"` or
+`"format": "file"`. Other placements (including nested schemas and composition branches), modes other than `"read"`,
 malformed values, more than 32 grants, and non-printable or over-128-character property names are
 rejected at manifest load and by `plugin check`. Conditions on these properties use the rules below.
 

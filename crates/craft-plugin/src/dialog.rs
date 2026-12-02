@@ -242,7 +242,7 @@ pub fn apply_update(schema: &Value, update: &Value) -> Result<Value> {
         for key in ["enum", "oneOf"] {
             if let Some(choices) = patch.get(key) {
                 if original.get("type").and_then(Value::as_str) != Some("string")
-                    || original.get("format").and_then(Value::as_str) == Some("directory")
+                    || matches!(original.get("format").and_then(Value::as_str), Some("directory" | "file"))
                     || original
                         .get("oneOf")
                         .and_then(Value::as_array)

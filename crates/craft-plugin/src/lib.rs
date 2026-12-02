@@ -84,9 +84,11 @@ mod schema_order;
 mod schema_refs;
 pub mod swatches;
 pub mod ui;
+pub use input::EXTENSIONS_KEY;
 pub use input::FONT_KEY;
 pub use input::check_input;
 pub use input::check_input_field;
+pub use input::file_extensions;
 pub use input::font_field;
 pub use input::prepare_input;
 pub use input::strict_input_schema;
@@ -1310,9 +1312,17 @@ impl LossReport {
     }
 }
 
-/// Top-level directory properties that request read access for the entry's current run.
+/// What a read grant field names: a folder with everything under it, or one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadGrant {
+    Folder,
+    File,
+}
+
+/// Top-level folder and file properties that request read access for the entry's current run,
+/// with what each names (`format` `directory` or `file`, from the manifest, never the disk).
 /// Other placements and access modes are refused rather than silently ignored.
-pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
+pub fn directory_read_fields(schema: &Value) -> Result<BTreeMap<String, ReadGrant>> {
     // Keep discovery and placement validation in step across schema drafts.
     const SCHEMA_MAPS: &[&str] = &["$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties", "properties"];
     const SCHEMAS: &[&str] = &[
@@ -1357,7 +1367,7 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
         }
     }
     if !annotated {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
     fn visit(schema: &Value, field: &str, allowed: bool, depth: usize, steps: &mut usize) -> Result<()> {
         *steps += 1;
@@ -1368,9 +1378,9 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
             && (!allowed
                 || grant.as_str() != Some("read")
                 || schema.get("type").and_then(Value::as_str) != Some("string")
-                || schema.get("format").and_then(Value::as_str) != Some("directory"))
+                || !matches!(schema.get("format").and_then(Value::as_str), Some("directory" | "file")))
         {
-            return Err(invalid(field, "x-solidcraft-grant must be read on a top-level string property with format directory"));
+            return Err(invalid(field, "x-solidcraft-grant must be read on a top-level string property with format directory or file"));
         }
         for &key in SCHEMA_MAPS {
             if let Some(properties) = schema.get(key).and_then(Value::as_object) {
@@ -1393,16 +1403,19 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
         Ok(())
     }
     visit(schema, "input_schema", false, 0, &mut 0)?;
-    let fields: BTreeSet<_> = schema
+    let fields: BTreeMap<_, _> = schema
         .get("properties")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
         .filter(|(_, property)| property.get("x-solidcraft-grant").is_some())
-        .map(|(key, _)| key.clone())
+        .map(|(key, property)| {
+            let kind = if property.get("format").and_then(Value::as_str) == Some("file") { ReadGrant::File } else { ReadGrant::Folder };
+            (key.clone(), kind)
+        })
         .collect();
-    if fields.len() > 32 || fields.iter().any(|key| !plain(key, 128)) {
-        return Err(invalid("input_schema", "at most 32 folder grants, with printable property names of at most 128 characters"));
+    if fields.len() > 32 || fields.keys().any(|key| !plain(key, 128)) {
+        return Err(invalid("input_schema", "at most 32 folder and file grants, with printable property names of at most 128 characters"));
     }
     Ok(fields)
 }
@@ -1418,6 +1431,10 @@ fn validate_list_inputs(schema: &Value, field: &str) -> Result<()> {
                 return Err(invalid(&field, "selection and target inputs must be lists"));
             }
             font_field(property).map_err(|_| invalid(format!("{field}.{FONT_KEY}"), "must be true on a string property"))?;
+            file_extensions(property).map_err(|error| match error {
+                HostError::InvalidInput { reason, .. } => invalid(format!("{field}.{EXTENSIONS_KEY}"), reason),
+                other => other,
+            })?;
             validate_list_inputs(property, &field)?;
         }
     }

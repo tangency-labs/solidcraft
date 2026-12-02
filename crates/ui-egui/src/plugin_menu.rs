@@ -245,6 +245,9 @@ pub(crate) enum Kind {
         /// `format` is `directory`: when the host has a folder picker, a Browse button fills
         /// this field. Without one, including the browser build, the field stays a text box.
         directory: bool,
+        /// `format` is `file`: Browse opens a file dialog offering these extensions (any file
+        /// when empty), as `directory` does a folder picker.
+        file: Option<Vec<String>>,
     },
     /// Geometry picked in the viewport: what it takes, how many, and whether it sends body names
     /// (a `bodies` or `body_ids` list) rather than selection references.
@@ -254,6 +257,21 @@ pub(crate) enum Kind {
         max: Option<usize>,
         names: bool,
     },
+}
+
+impl Kind {
+    /// A folder or file field: Browse fills it, and a read grant covers what it names.
+    fn chooses_path(&self) -> bool {
+        matches!(self, Kind::Text { directory: true, .. } | Kind::Text { file: Some(_), .. })
+    }
+
+    /// What a read grant on this field names.
+    fn read_grant(&self) -> solidcraft_engine::plugin::ReadGrant {
+        match self {
+            Kind::Text { file: Some(_), .. } => solidcraft_engine::plugin::ReadGrant::File,
+            _ => solidcraft_engine::plugin::ReadGrant::Folder,
+        }
+    }
 }
 
 /// The annotation that makes an array property a selection field.
@@ -373,6 +391,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "x-solidcraft-enabled-when",
         "x-solidcraft-defaults",
         "x-solidcraft-grant",
+        solidcraft_engine::plugin::EXTENSIONS_KEY,
         craft_plugin::layout::SECTION,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
@@ -443,9 +462,9 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "boolean" => (Kind::Boolean, Input::Boolean(default.and_then(Value::as_bool).unwrap_or(false))),
         "string" if choice => {
             let (values, titles, listed) = choices(p)?;
-            // A finite choice still obeys the string's original bounds. Directory fields keep
-            // their text/picker path and grant checks rather than becoming dropdowns.
-            if text("format").as_deref() == Some("directory")
+            // A finite choice still obeys the string's original bounds. Folder and file fields
+            // keep their text/picker path and grant checks rather than becoming dropdowns.
+            if matches!(text("format").as_deref(), Some("directory" | "file"))
                 || values.iter().any(|value| {
                     let length = value.chars().count() as u64;
                     p.get("minLength").and_then(Value::as_u64).is_some_and(|min| length < min)
@@ -477,8 +496,13 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "string" => {
             let length = |k: &str| p.get(k).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
             let input = Input::Text(default.and_then(Value::as_str).unwrap_or_default().to_owned());
-            let directory = p.get("format").and_then(Value::as_str).is_some_and(|format| format.trim() == "directory");
-            (Kind::Text { min_length: length("minLength"), max_length: length("maxLength"), directory }, input)
+            let format = p.get("format").and_then(Value::as_str).map(str::trim);
+            let directory = format == Some("directory");
+            let file = match format == Some("file") {
+                true => Some(solidcraft_engine::plugin::file_extensions(&Value::Object(p.clone())).ok()?),
+                false => None,
+            };
+            (Kind::Text { min_length: length("minLength"), max_length: length("maxLength"), directory, file }, input)
         }
         _ => return None,
     };
@@ -2581,7 +2605,7 @@ impl EntryDialog {
                 && let Input::Text(path) = input
                 && !path.is_empty()
             {
-                let folder = solidcraft_engine::plugin::folders::directory(Path::new(path)).map_err(|e| e.to_string())?;
+                let folder = solidcraft_engine::plugin::folders::chosen(Path::new(path), field.kind.read_grant()).map_err(|e| e.to_string())?;
                 folders.push(solidcraft_engine::plugin::FileGrant { name: field.key.clone(), folder, read: true, write: false });
             }
         }
@@ -2599,13 +2623,15 @@ fn directories_allowed(app: &SolveApp, plugin_id: &str, fields: &[(Field, Input)
     let grants = app.session.plugin_state.grants.get(plugin_id).map(|grants| grants.folders.as_slice()).unwrap_or(&[]);
     let Some(object) = value.as_object() else { return Ok(()) };
     for (field, _) in fields {
-        let Kind::Text { directory: true, .. } = field.kind else { continue };
+        if !field.kind.chooses_path() {
+            continue;
+        }
         let Some(path) = object.get(&field.key).and_then(Value::as_str) else { continue };
         if field.grant_read {
             if path.is_empty() {
                 continue;
             }
-            solidcraft_engine::plugin::folders::check_directory_path(Path::new(path)).map_err(|e| e.to_string())?;
+            solidcraft_engine::plugin::folders::check_chosen_path(Path::new(path), field.kind.read_grant()).map_err(|e| e.to_string())?;
             if field.folder_chosen && field.enabled {
                 continue;
             }
@@ -3162,11 +3188,19 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     }
     if let Some(key) = browse {
         let id = dialog.id;
-        app.pick_folder("", move |app, path| {
+        let field = dialog.fields.iter().flatten().map(|(field, _)| field).find(|field| field.key == key);
+        let apply = move |app: &mut SolveApp, path: Option<String>| {
             if let Some(path) = path {
                 apply_browsed_folder(app, id, &key, path);
             }
-        });
+        };
+        match field.map(|field| (&field.kind, field.label.clone())) {
+            Some((Kind::Text { file: Some(extensions), .. }, label)) => {
+                let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                app.pick_file(&label, &extensions, apply);
+            }
+            _ => app.pick_folder("", apply),
+        }
     }
     let run = action == ui_kit::Action::Ok || (dialog.files_output && action == ui_kit::Action::Apply);
     if run && dialog.files_output {
@@ -3196,12 +3230,12 @@ fn restore_defaults(dialog: &mut EntryDialog) {
     }
 }
 
-/// Write a picked folder into that dialog's directory field. A missing picker answers nothing.
+/// Write a picked folder or file into that dialog's field. A missing picker answers nothing.
 fn apply_browsed_folder(app: &mut SolveApp, id: u64, key: &str, path: String) {
     let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|dialog| dialog.id == id) else { return };
     let Some(fields) = dialog.fields.as_mut() else { return };
     let Some((field, input)) = fields.iter_mut().find(|(field, _)| field.key == key) else { return };
-    if matches!(field.kind, Kind::Text { directory: true, .. })
+    if field.kind.chooses_path()
         && let Input::Text(text) = input
     {
         *text = path;
@@ -3210,7 +3244,7 @@ fn apply_browsed_folder(app: &mut SolveApp, id: u64, key: &str, path: String) {
     }
 }
 
-/// Draws the dialog. Returns the key of a directory field whose Browse button was pressed.
+/// Draws the dialog. Returns the key of a folder or file field whose Browse button was pressed.
 /// Give each field with `x-solidcraft-unit-from` the current value of the choice it names as
 /// its unit suffix, or its own unit while that choice has nothing chosen.
 fn follow_units(fields: &mut [(Field, Input)]) {
@@ -3340,7 +3374,9 @@ fn body(
                     if let Some(error) = field_errors.get(&field.key) {
                         ui_kit::status_line(ui, error, ui_kit::StatusTone::Error);
                     }
-                    if field.grant_read {
+                    if field.grant_read && field.kind.read_grant() == solidcraft_engine::plugin::ReadGrant::File {
+                        ui_kit::text(ui, tr!(app, "ui.plugin_dialog_file_read_once"), ui_kit::Text::Note("plugin_file_read_once"));
+                    } else if field.grant_read {
                         ui_kit::text(ui, tr!(app, "ui.plugin_dialog_folder_read_once"), ui_kit::Text::Note("plugin_folder_read_once"));
                     }
                     if let Some(url) = field.layout.help.as_deref() {
@@ -3558,10 +3594,14 @@ fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, 
             }
         }
         (Kind::Text { .. }, Input::Text(text)) if field.font => ui_kit::row(ui, &label, |ui| font_field_row(ui, field, text)),
-        (Kind::Text { directory: true, .. }, Input::Text(text)) => {
+        (kind @ Kind::Text { .. }, Input::Text(text)) if kind.chooses_path() => {
             let hint = if field.required { tr!(app, "ui.plugin_dialog_required_hint") } else { "" };
-            // The browser build has no folder picker, so Browse is not offered there.
-            let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
+            // The browser build has no folder or file picker, so Browse is not offered there.
+            let picker = match kind {
+                Kind::Text { file: Some(_), .. } => app.services.pick_file.is_some() || app.services.pick_open.is_some(),
+                _ => app.services.pick_folder.is_some(),
+            };
+            let can_browse = !cfg!(target_arch = "wasm32") && picker;
             ui_kit::row(ui, &label, |ui| {
                 if can_browse {
                     let browse_label = tr!(app, "ui.plugin_dialog_browse");

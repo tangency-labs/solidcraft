@@ -558,7 +558,7 @@ fn each_schema_type_becomes_its_field_with_limits_labels_and_defaults() {
     assert_eq!(fields[2].1, Input::Typed(String::new()), "a number without a default starts empty");
     assert_eq!((&fields[3].0.kind, &fields[3].1), (&Kind::Boolean, &Input::Boolean(false)));
     assert_eq!(fields[4].0.label, "name", "no title: the key");
-    assert_eq!(fields[4].0.kind, Kind::Text { min_length: None, max_length: Some(8), directory: false });
+    assert_eq!(fields[4].0.kind, Kind::Text { min_length: None, max_length: Some(8), directory: false, file: None });
     let angles: Vec<String> = vec!["14.5".into(), "20".into(), "25".into()];
     assert_eq!(fields[5].0.kind, Kind::Choice { values: angles.clone(), titles: angles }, "enum: each value shown as it is");
     assert_eq!(fields[5].1, Input::Choice(Some(1)), "the default");
@@ -4882,6 +4882,77 @@ fn annotated_folder_fields_grant_only_edited_visible_values_for_the_internal_req
     fields.iter_mut().find(|(f, _)| f.key == "use_library").unwrap().1 = Input::Boolean(false);
     refresh_conditions(fields);
     assert!(dialog.folder_consent().unwrap().folders.is_empty(), "a hidden value adds no grant");
+}
+
+#[test]
+fn an_annotated_file_field_browses_for_a_file_of_its_kinds_and_grants_only_that_file() {
+    let mut h = crate::scenario::Harness::new();
+    let meshes = h.dir.join("meshes");
+    std::fs::create_dir_all(&meshes).unwrap();
+    let part = meshes.join("part.stl");
+    std::fs::write(&part, b"solid part").unwrap();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "mesh":{"type":"string","title":"Input file","format":"file",
+            "x-solidcraft-extensions":["STL","obj"],"x-solidcraft-grant":"read"}
+    }});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    h.app.services.pick_file = Some(Box::new(move |label: &str, extensions: &[&str]| {
+        seen.borrow_mut().push((label.to_owned(), extensions.iter().map(|e| e.to_string()).collect::<Vec<_>>()));
+        Box::pin(std::future::pending())
+    }));
+    open_entry(&mut h.app, 0, 0);
+    h.frames(2);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let field = &dialog.fields.as_ref().unwrap()[0].0;
+    assert_eq!(field.kind, Kind::Text { min_length: None, max_length: None, directory: false, file: Some(vec!["stl".into(), "obj".into()]) });
+    let note = tr!(h.app, "ui.plugin_dialog_file_read_once").to_owned();
+    assert!(!h.widgets(&note).is_empty(), "the field explains the one-file, one-run read");
+    let folder_note = tr!(h.app, "ui.plugin_dialog_folder_read_once").to_owned();
+    assert!(h.widgets(&folder_note).is_empty(), "it does not promise a folder");
+    let editor = crate::scenario::handle_at("plugin_dialog:field:mesh").expect("the path's text editor is drawn");
+    let browse = crate::scenario::handle_at("plugin_dialog:browse:mesh").expect("a file field has Browse");
+    assert_ne!(editor, browse);
+    h.step(&json!({"click":{"handle":"plugin_dialog:browse:mesh"}})).unwrap();
+    h.frames(1);
+    assert_eq!(*asked.borrow(), vec![("Input file".to_owned(), vec!["stl".to_owned(), "obj".to_owned()])], "Browse asks for a file of its kinds");
+    h.app.file_picker = None;
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    // A folder in a file field is refused before anything runs.
+    apply_browsed_folder(&mut h.app, id, "mesh", meshes.to_string_lossy().into_owned());
+    assert!(h.app.plugin_menu.dialog().unwrap().folder_consent().is_err());
+    apply_browsed_folder(&mut h.app, id, "mesh", part.to_string_lossy().into_owned());
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert!(dialog.ready(&h.app).is_ok(), "browsing consents");
+    let consent = dialog.folder_consent().unwrap();
+    assert_eq!(consent.folders.len(), 1);
+    assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&part).unwrap(), "the grant names the file, not its folder");
+    run(&mut h.app).unwrap();
+    let request = h.app.control_held.back().unwrap();
+    assert_eq!(request.params["params"]["params"]["mesh"], part.to_string_lossy().as_ref(), "the plugin gets the path, so it can show the name");
+    assert!(h.app.session.plugin_state.grants.is_empty() && h.app.preferences.plugin_grants.is_empty());
+}
+
+#[test]
+fn a_file_field_without_a_file_picker_is_a_text_box_and_a_plain_one_needs_an_approved_folder() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.dir.join("part.stl");
+    std::fs::write(&part, b"solid part").unwrap();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"mesh":{"type":"string","format":"file"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    h.app.services.pick_file = None;
+    h.app.services.pick_open = None;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(2);
+    assert!(crate::scenario::handle_at("plugin_dialog:browse:mesh").is_none(), "no picker, no Browse");
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    apply_browsed_folder(&mut h.app, id, "mesh", part.to_string_lossy().into_owned());
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert!(dialog.folder_consent().unwrap().folders.is_empty(), "without the annotation nothing is granted");
+    assert!(dialog.ready(&h.app).is_err(), "and the file's folder needs an install approval");
 }
 
 #[test]

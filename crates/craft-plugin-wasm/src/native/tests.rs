@@ -2591,7 +2591,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
         let mut state = state(App::default());
         state.input_folders.insert(
             "library".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false },
+            folder_access::InputFolder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), file: None },
         );
         state
     };
@@ -2656,8 +2656,13 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
 }
 
 fn folder_import_component() -> Vec<u8> {
-    let (package, version) = API.split_once('@').unwrap();
     let source = folder_or_files_source(&[false], false, "i32.const 4 i32.load i32.const 8 i32.load i32.const 32 call $write", true);
+    wat::parse_str(folder_import_source(&source)).unwrap()
+}
+
+/// A folder-reading command's source turned into an importer that writes what it read.
+fn folder_import_source(source: &str) -> String {
+    let (package, version) = API.split_once('@').unwrap();
     let design = format!(
         r#"
 (type $design-type (instance
@@ -2670,7 +2675,7 @@ fn folder_import_component() -> Vec<u8> {
 (type $file-info (record (field "name" string) (field "size" u64)))
 "#
     );
-    let source = source
+    source
         .replace("  (core module $allocation", &format!("{design}  (core module $allocation"))
         .replace(
             "  (core instance $imports",
@@ -2681,8 +2686,7 @@ fn folder_import_component() -> Vec<u8> {
         .replace("(func (export \"execute\") (param i32 i32 i32 i32)", "(func (export \"execute\") (param i32 i32 i32 i32 i64 i32 i32)")
         .replace("(param \"params\" $json)", "(param \"file\" $file-info) (param \"options\" $json)")
         .replace("(export \"execute\" (func $execute))", "(export \"file-info\" (type $file-info)) (export \"import-file\" (func $execute))")
-        .replace(&format!("{package}/entry@{version}"), &format!("{package}/importer@{version}"));
-    wat::parse_str(source).unwrap()
+        .replace(&format!("{package}/entry@{version}"), &format!("{package}/importer@{version}"))
 }
 
 #[test]
@@ -2701,6 +2705,84 @@ fn an_importer_can_read_an_approved_external_library_without_widening_source() {
     let app = App { input_grants: vec![FileGrant { name: "project".into(), folder: library, read: true, write: false }], ..Default::default() };
     let (_, imported) = crate::run_import(app, &manifest, &component, "convert", &json!({}), &request);
     assert_eq!(imported.unwrap().design, b"{}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_chosen_file_is_read_by_the_empty_path_and_nothing_beside_it_is_reached() {
+    use folders::Host as _;
+    let root = import_folder(&[("Part.BIN", b"abcdef"), ("other.bin", b"other"), (".hidden.bin", b"hidden")]);
+    let make = |name: &str| {
+        let mut state = state(App::default());
+        state.input_folders.insert(
+            "mesh".into(),
+            folder_access::InputFolder {
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                file: Some(PathBuf::from(name)),
+            },
+        );
+        state
+    };
+    let mut chosen = make("Part.BIN");
+    assert_eq!(chosen.size("mesh".into(), "".into()).unwrap(), Some(6));
+    assert_eq!(chosen.read("mesh".into(), "".into(), 2, 3).unwrap(), b"cde");
+    assert_eq!(chosen.read("mesh".into(), "".into(), 6, 4).unwrap(), b"", "empty at the end of the file");
+    assert_eq!(chosen.resolve("mesh".into(), "".into()).unwrap(), Some("".into()));
+    for path in ["other.bin", "Part.BIN", "./Part.BIN", "../Part.BIN", "/Part.BIN", "sub/Part.BIN"] {
+        assert!(make("Part.BIN").read("mesh".into(), path.into(), 0, 1).is_err(), "{path}");
+        assert!(make("Part.BIN").size("mesh".into(), path.into()).is_err(), "{path}");
+        assert!(make("Part.BIN").resolve("mesh".into(), path.into()).is_err(), "{path}");
+    }
+    assert!(make("Part.BIN").read("mesh".into(), "".into(), 0, 0).is_err());
+    assert!(make("Part.BIN").read("mesh".into(), "".into(), 0, MAX_IMPORT_CHUNK_BYTES as u32 + 1).is_err());
+    // Whether a hidden file may be chosen is the host's decision, made on the full path.
+    assert!(make(".hidden.bin").read("mesh".into(), "".into(), 0, 16).is_err(), "this test host refuses hidden names");
+    assert!(files::Host::write_file(&mut make("Part.BIN"), "mesh".into(), "".into(), b"changed".to_vec()).is_err());
+    assert_eq!(std::fs::read(root.join("Part.BIN")).unwrap(), b"abcdef");
+    let mut cancelled = make("Part.BIN");
+    cancelled.host.cancelled = true;
+    assert!(matches!(cancelled.size("mesh".into(), "".into()), Err(PluginError::Cancelled)));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("other.bin"), root.join("linked.bin")).unwrap();
+        assert!(make("linked.bin").read("mesh".into(), "".into(), 0, 1).is_err(), "a link is not followed");
+    }
+    // Windows keeps a folder that a handle is open on.
+    drop((chosen, cancelled));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_importer_reads_a_file_field_by_its_grant_and_only_with_the_file_granted() {
+    let root = import_folder(&[("assembly.smp", b"source")]);
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("secret.txt"), b"{}").unwrap();
+    std::fs::write(library.join("chosen.txt"), b"{}").unwrap();
+    let mut manifest = importer_manifest(false);
+    manifest.capabilities = vec!["formats@0.2".into(), "folders@0.1".into()];
+    manifest.runtime.as_mut().unwrap().entries[0].input_schema = json!({"type":"object","properties":{
+        "project":{"type":"string","format":"file","x-solidcraft-grant":"read"}
+    }});
+    // The fixture reads grant `project` at path "secret.txt"; this one reads its path "".
+    let whole = folder_or_files_source(&[false], false, "i32.const 4 i32.load i32.const 8 i32.load i32.const 32 call $write", true);
+    let chosen =
+        wat::parse_str(folder_import_source(&whole).replace("i32.const 96 i32.const 10 i64.const 0", "i32.const 96 i32.const 0 i64.const 0"))
+            .unwrap();
+    let named = folder_import_component();
+    crate::check_component(&manifest, &chosen).unwrap();
+    let request = crate::ImportRequest { path: root.join("assembly.smp"), input_folder: false };
+    let grant =
+        |folder: PathBuf| App { input_grants: vec![FileGrant { name: "project".into(), folder, read: true, write: false }], ..Default::default() };
+    let (_, imported) = crate::run_import(grant(library.join("chosen.txt")), &manifest, &chosen, "convert", &json!({}), &request);
+    assert_eq!(imported.unwrap().design, b"{}");
+    let (_, denied) = crate::run_import(grant(library.join("chosen.txt")), &manifest, &named, "convert", &json!({}), &request);
+    assert!(matches!(denied, Err(HostError::PermissionDenied { .. })), "a file grant reaches no other file in its folder");
+    // The manifest, not the disk, says the grant is a file: a folder handed to a file field is not
+    // opened as a folder.
+    let (_, denied) = crate::run_import(grant(library.clone()), &manifest, &chosen, "convert", &json!({}), &request);
+    assert!(matches!(denied, Err(HostError::PermissionDenied { .. })), "{denied:?}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
