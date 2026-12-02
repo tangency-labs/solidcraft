@@ -8627,6 +8627,43 @@ fn a_piece_split_where_a_beam_crosses_trims_to_that_beam() {
 /// The bottom channel, which crosses it, is trimmed back to it at its end, against the side it
 /// meets; then the piece, trimmed at its end (the bottom) to a plane at y = 100, is cut there, its
 /// top kept where the diagonal split it.
+/// An L of box tube with a mitred corner at the origin: members on x = 0…`along_x` and y = 0…500.
+fn mitred_l(s: &mut Session, along_x: f64, size: f64, wall: f64) -> Vec<String> {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(s, "sketch.line", json!({"points": [[along_x, 0], [0, 0], [0, 500]]}));
+    run(s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "rect_tube", "width": size, "height": size, "wall": wall});
+    made(&run(s, "frame.member", json!({"sketch": "L", "profile": tube, "corner": "mitre", "body_name": "M"})))
+}
+
+/// The free end of a mitred member (square at x = 1000) trimmed to the slanted plane x + y = 1010: it lies past part
+/// of the end (y > 10) and short of the rest, so the end is both cut and extended to it. The section is symmetric
+/// about y = 0, so the member gains 10 mm of its section: 1% of its 1000 mm.
+#[test]
+fn a_jointed_members_end_trimmed_to_a_slanted_plane_is_cut_and_extended_to_it() {
+    let mut s = Session::default();
+    let m = mitred_l(&mut s, 1000.0, 40.0, 3.0);
+    let volume = |s: &mut Session| bodies(s).into_iter().find(|b| b.0 == m[0]).unwrap();
+    let before = volume(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"plane": {"origin": [1010, 0, 0], "normal": [1, 1, 0]}}}));
+    let after = volume(&mut s);
+    assert!((after.3[0] - 1030.0).abs() < 1e-6, "the end reaches x = 1030 at y = -20: {after:?}");
+    assert!((after.1 - before.1 * 1.01).abs() < 1e-6 * before.1, "{before:?} -> {after:?}");
+}
+
+/// A 60 mm member of 80 mm box tube, mitred at x = 0 (the mitre reaches x = 40, past its middle at x = 30), extended
+/// to x = 200: the stock run out to the new end keeps the mitre, so the member is its section times 200 mm.
+#[test]
+fn a_short_mitred_member_extended_keeps_its_mitre() {
+    let mut s = Session::default();
+    let m = mitred_l(&mut s, 60.0, 80.0, 5.0);
+    let volume = |s: &mut Session| bodies(s).into_iter().find(|b| b.0 == m[0]).unwrap().1;
+    let before = volume(&mut s);
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"plane": {"origin": [200, 0, 0], "normal": [1, 0, 0]}}}));
+    let after = volume(&mut s);
+    assert!((after - before * 200.0 / 60.0).abs() < 1e-6 * after, "{before} -> {after}");
+}
+
 #[test]
 fn a_piece_split_off_a_line_trims_and_is_trimmed_to() {
     let mut s = Session::default();
