@@ -1228,6 +1228,12 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
 - The most recently opened dialog on the design is previewed (the one picking in the viewport,
   when one is). While a native tool is open, its own preview is the one shown. Read entries, long jobs and
   importers are not previewed.
+- An entry whose result is not in the design, such as one that saves a setting to a file in a
+  folder it has a write grant for, can leave the box out. It sets `"x-solidcraft-preview": false`
+  on its root `input_schema`, beside `x-solidcraft-field-order`. Its dialog then has no
+  **Preview** box and runs nothing until Run, as a job's dialog does. `false` is the only valid
+  value. Scripts are unaffected: `plugin.run`'s `preview: true` still runs a preview when a script
+  asks for one.
 
 ## Long jobs
 
