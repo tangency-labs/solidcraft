@@ -1835,6 +1835,30 @@ pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str
         .or_else(|| numbered_level_face(st, body, name, p))
 }
 
+/// For a hole's start face saved under a name that several bodies' faces carry exactly at the
+/// saved point `p`: the one face the hole's `axis` enters, its outward normal against the
+/// drilling direction. A Combine that keeps its tool leaves such a pair (#25379): the cut body's
+/// new face and the tool's face it came from lie on each other and keep the tool face's name,
+/// facing opposite ways, so the point alone cannot tell them apart ([`locate_in`] refuses it).
+/// `None` without a finite point and axis, or when not exactly one such face is entered.
+pub fn hole_entry_face(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || !axis.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let axis = crate::unit_direction(axis)?;
+    let mut entered = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).flat_map(|(bi, b)| {
+        let names = naming::names(b);
+        (0..names.faces.len())
+            .filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly))
+            .filter_map(|f| on_face(b, f, p))
+            .filter(|&(face, point)| b.body.face_normal_at(face, point).ok().flatten().is_some_and(|n| n.dot(axis) < -1e-6))
+            .map(|(face, point)| FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true })
+            .collect::<Vec<_>>()
+    });
+    let hit = entered.next()?;
+    entered.next().is_none().then_some(hit)
+}
+
 /// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
 /// number told it from pieces nothing else told apart): the one face of that stem the saved point
 /// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks

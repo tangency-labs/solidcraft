@@ -285,7 +285,7 @@ pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
 }
 
 /// Bodies (apart from each other) as one body of several pieces, their face sources carried.
-pub(crate) fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
     match pieces.len() {
         0 => Ok(None),
         1 => Ok(pieces.into_iter().next()),
@@ -440,7 +440,14 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
-        return Ok((on_kept_side.then(|| body.clone()), tool));
+        if !on_kept_side {
+            return Ok((None, tool));
+        }
+        // Its history is the intersection's, over the body and the box: every face and edge the body's own, kept,
+        // and none of the box's (its own history describes the step that built it, not this one).
+        let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+        kept.operands = 2;
+        return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
     // Through the router, so a second kernel in the build makes the cut too (solidcore's own
     // boolean otherwise, as before).

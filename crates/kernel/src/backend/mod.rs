@@ -13,9 +13,9 @@ use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactEx
 mod affine;
 mod cell_grid;
 mod curves;
-mod develop;
 mod dxf;
 pub(crate) mod exchange;
+mod foot_blend;
 mod frames;
 mod hatch;
 mod hole_stacks;
@@ -25,6 +25,7 @@ mod modelling;
 mod occt;
 mod planar;
 mod points;
+mod probe;
 mod profiles;
 mod projection;
 mod query;
@@ -97,6 +98,7 @@ impl From<KernelError> for BackendError {
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) => BackendError::Failed(m),
+            KernelError::Wrapper { call, error, note } => BackendError::Failed(crate::wrapper_words(&call, &error, &note)),
             // The words after "the operation failed: ", so the way back reads the same.
             KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
