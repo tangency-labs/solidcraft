@@ -7994,7 +7994,13 @@ mod tests {
             buttons: 1,
             button: Some(0),
             on_canvas: true,
-            ..crate::input_sources::PointerEvent::new(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+            ..crate::input_sources::PointerEvent::new(
+                crate::input_sources::Source::Pen,
+                1,
+                crate::input_sources::Phase::Down,
+                egui::pos2(9.0, 9.0),
+                0.0,
+            )
         });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(4);
