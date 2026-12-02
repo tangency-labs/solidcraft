@@ -6441,7 +6441,6 @@ dependencies = [
 name = "solidcraft-features-cam"
 version = "0.54.0"
 dependencies = [
- "solidcore",
  "thiserror 2.0.21",
 ]
 
