@@ -313,7 +313,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                         surface_part(ex, *item, *units, refused)
                     })
                 };
-                let (part, read) = match solidcraft_smlib::stop::token() {
+                let (part, read) = match solidcore_ops::isolated::stop::token() {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
@@ -837,7 +837,7 @@ impl Queue {
         // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
         // away without exceeding the two-window memory bound (#25383).
         if !self.seeded {
-            let parent_stop = solidcraft_smlib::stop::current();
+            let parent_stop = solidcore_ops::isolated::stop::current();
             let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (idx, p) in reader.plan.iter().enumerate().skip(self.next) {
@@ -966,7 +966,7 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
     std::thread::scope(|scope| {
         struct ShutdownGuard<'a> {
             shared: &'a (Mutex<SharedQueue>, Condvar),
-            stop: &'a solidcraft_smlib::stop::Stop,
+            stop: &'a solidcore_ops::isolated::stop::Stop,
         }
         impl Drop for ShutdownGuard<'_> {
             fn drop(&mut self) {

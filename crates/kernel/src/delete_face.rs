@@ -1135,7 +1135,7 @@ mod tests {
             })
             .collect();
         assert_eq!(round.len(), 1, "{round:?}");
-        let stop = solidcraft_smlib::stop::Stop::new();
+        let stop = solidcore_ops::isolated::stop::Stop::new();
         stop.stop();
         let err = stop.within(|| delete_faces(&rounded, &round)).unwrap_err();
         assert!(matches!(&err, crate::KernelError::Failed(why) if why.contains("cancelled")), "{err}");
