@@ -2,7 +2,7 @@
 //! getting an end plate (and a face plate when the type has one) drilled with the type's holes.
 use crate::{DocError, Document, Expr, Feature, ModelState, PlaneRef, Result, frame};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -10,6 +10,9 @@ use std::f64::consts::{FRAC_PI_2, PI};
 pub const MAX_ENDS: usize = 256;
 /// Most holes one Endplate Connector has.
 pub const MAX_HOLES: usize = 64;
+/// Plate sizes closer than this (mm) are the same: points merge, and a corner chamfer or slot
+/// this near a limit snaps to it, so the kernel never gets a sub-micron edge.
+const TOL: f64 = 1e-6;
 
 /// One fitted end: the member's planar end face, the member, and its number in the plate names
 /// (`EP-1.3`), kept when other ends are removed.
@@ -141,7 +144,7 @@ fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
 /// A hole's clockwise loop: a circle of radius `r` round `a` when `a == b`, else the stadium
 /// round the centreline `a`–`b` (two lines and two half circles).
 fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
-    if a.dist(b) < 1e-9 {
+    if a.dist(b) < TOL {
         return Loop2::circle(a, r).reversed();
     }
     let along = (b - a).angle();
@@ -173,18 +176,24 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
     if w < 1.0 || h < 1.0 {
         return Err(invalid(format!("the plate must be at least 1 mm each way (it is {} × {} mm)", frame::short(w), frame::short(h))));
     }
-    let c = p.ch[0];
-    if !(0.0..=w.min(h) / 2.0).contains(&c) {
+    let half = w.min(h) / 2.0;
+    let c = match p.ch[0] {
+        c if c.abs() < TOL => 0.0,
+        c if (c - half).abs() < TOL => half,
+        c => c,
+    };
+    if !(0.0..=half).contains(&c) {
         return Err(invalid(format!(
             "the corner chamfer ({} mm) must be from 0 to half the plate's shorter side ({} mm)",
             frame::short(c),
-            frame::short(w.min(h) / 2.0)
+            frame::short(half)
         )));
     }
     if p.hole <= 0.0 {
         return Err(invalid("the hole diameter must be more than 0".into()));
     }
-    if p.slot < 0.0 {
+    let slot = if p.slot.abs() < TOL { 0.0 } else { p.slot };
+    if slot < 0.0 {
         return Err(invalid("the slot length can't be negative".into()));
     }
     if holes.len() > MAX_HOLES {
@@ -196,22 +205,21 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
         .map(|(x, y)| Vec2::new(x, y))
         .collect();
     // No chamfer, or one of half a side: corners that coincide become one.
-    pts.dedup_by(|a, b| a.dist(*b) < 1e-9);
+    pts.dedup_by(|a, b| a.dist(*b) < TOL);
     if let (Some(first), Some(last)) = (pts.first(), pts.last())
         && pts.len() > 1
-        && first.dist(*last) < 1e-9
+        && first.dist(*last) < TOL
     {
         pts.pop();
     }
     let outer = Loop2::polygon(&pts);
     let r = p.hole / 2.0;
-    const CLEAR: f64 = 1e-6;
-    let ends: Vec<(Vec2, Vec2)> = holes.iter().map(|h| slot_ends(h, p.slot)).collect();
+    let ends: Vec<(Vec2, Vec2)> = holes.iter().map(|h| slot_ends(h, slot)).collect();
     // The outline is convex, so a hole is inside it when both ends of its centreline are more
     // than `r` inside every edge (on its left: the outline runs counter-clockwise).
     for (i, (a, b)) in ends.iter().enumerate() {
         let inside = outer.segs.iter().all(|s| match *s {
-            Seg2::Line { a: s0, b: s1 } => [a, b].iter().all(|q| (s1 - s0).cross(**q - s0) > (r + CLEAR) * s0.dist(s1)),
+            Seg2::Line { a: s0, b: s1 } => [a, b].iter().all(|q| (s1 - s0).cross(**q - s0) > (r + TOL) * s0.dist(s1)),
             _ => true,
         });
         if !inside {
@@ -222,12 +230,49 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
     for (i, (a, b)) in ends.iter().enumerate() {
         for (j, (c, d)) in ends.iter().enumerate().skip(i + 1) {
             let (m, n) = solidcraft_geom::mesh_distance::closest_on_segments(to3(*a), to3(*b), to3(*c), to3(*d));
-            if m.dist(n) <= 2.0 * r + CLEAR {
+            if m.dist(n) <= 2.0 * r + TOL {
                 return Err(invalid(format!("Holes {} and {} overlap", i + 1, j + 1)));
             }
         }
     }
     Ok(Region2 { outer, holes: ends.iter().map(|(a, b)| hole_loop(*a, *b, r)).collect() })
+}
+
+/// The plate as a solid in plate coordinates: [`plate_region`] extruded from the face against
+/// the member (z = 0) to the outer face (z = `t`), with its edge chamfers (`ch[1]` on the
+/// outline at z = t, `ch[2]` at z = 0) and hole chamfers (`ch[3]`, `ch[4]` the same way). Refuses
+/// chamfers that are negative or add up to more than the plate's thickness.
+pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
+    let invalid = DocError::Invalid;
+    if !(p.t.is_finite() && p.t > 0.0 && p.t <= 1e6) {
+        return Err(invalid("the plate's thickness must be more than 0 and at most 1000000 mm".into()));
+    }
+    let [_, top, bottom, hole_top, hole_bottom] = p.ch;
+    if [top, bottom, hole_top, hole_bottom].iter().any(|v| !(v.is_finite() && *v >= 0.0)) {
+        return Err(invalid("Chamfers can't be negative".into()));
+    }
+    if top + bottom > p.t {
+        return Err(invalid("The top and bottom edge chamfers add up to more than the plate thickness".into()));
+    }
+    if hole_top + hole_bottom > p.t {
+        return Err(invalid("The top and bottom hole chamfers add up to more than the plate thickness".into()));
+    }
+    let region = plate_region(p, holes)?;
+    let mut bodies = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, p.t)?;
+    let mut body = bodies.pop().ok_or_else(|| invalid("the plate is not one solid".into()))?;
+    if !bodies.is_empty() {
+        return Err(invalid("the plate is not one solid".into()));
+    }
+    // An edge is picked by the middle of the segment it was swept from, at its face's height.
+    let picks =
+        |loops: &[Loop2], z: f64| -> Vec<Vec3> { loops.iter().flat_map(|l| &l.segs).map(|s| s.mid()).map(|m| Vec3::new(m.x, m.y, z)).collect() };
+    let outline = std::slice::from_ref(&region.outer);
+    for (loops, d, z) in [(outline, top, p.t), (outline, bottom, 0.0), (&region.holes[..], hole_top, p.t), (&region.holes[..], hole_bottom, 0.0)] {
+        if d > TOL && !loops.is_empty() {
+            body = solidcraft_kernel::chamfer(&body, &picks(loops, z), d)?;
+        }
+    }
+    Ok(body)
 }
 
 /// Builds the plates of a `FrameEndPlate` feature.
@@ -320,6 +365,69 @@ mod tests {
         let mut p = nums(0.0);
         p.ch[0] = 60.0;
         assert_eq!(plate_region(&p, &[]).unwrap().outer.segs.len(), 6);
+    }
+
+    #[test]
+    fn near_boundary_sizes_snap_instead_of_making_sub_micron_edges() {
+        let segs = |f: fn(&mut PlateNums), holes: &[HoleAt]| {
+            let mut p = nums(0.0);
+            f(&mut p);
+            let r = plate_region(&p, holes).unwrap();
+            (r.outer.segs.len(), r.holes.iter().map(|h| h.segs.len()).collect::<Vec<_>>())
+        };
+        assert_eq!(segs(|p| p.ch[0] = 1e-7, &[]).0, 4);
+        assert_eq!(segs(|p| p.ch[0] = -1e-7, &[]).0, 4);
+        assert_eq!(segs(|p| p.ch[0] = 60.0 - 1e-7, &[]).0, 6);
+        assert_eq!(segs(|p| p.ch[0] = 60.0 + 1e-7, &[]).0, 6);
+        assert_eq!(segs(|p| p.slot = 1e-7, &[at(0.0, 0.0, false)]).1, vec![1]);
+    }
+
+    fn square(top: f64, bottom: f64) -> PlateNums {
+        PlateNums { x0: -50.0, x1: 50.0, y0: -50.0, y1: 50.0, t: 10.0, hole: 18.0, slot: 0.0, ch: [0.0, top, bottom, 0.0, 0.0] }
+    }
+
+    fn volume(b: &solidcraft_kernel::Body) -> f64 {
+        b.volume_at(1e-6).unwrap()
+    }
+
+    #[test]
+    fn plate_solid_volume_is_region_area_times_thickness() {
+        let p = PlateNums { t: 10.0, ..nums(0.0) };
+        let holes = [at(-30.0, 50.0, false), at(30.0, -50.0, false)];
+        let want = plate_region(&p, &holes).unwrap().area() * 10.0;
+        let v = volume(&plate_solid(&p, &holes).unwrap());
+        assert!((v - want).abs() < 1e-6 * want, "volume {v} want {want}");
+    }
+
+    #[test]
+    fn edge_chamfers_take_their_triangles_off() {
+        let v = volume(&plate_solid(&square(2.0, 0.0), &[]).unwrap());
+        let want = 100.0 * 100.0 * 10.0 - 4.0 * 100.0 * 2.0 * 2.0 / 2.0;
+        assert!((v - want).abs() < 1e-3 * want, "volume {v} want {want}");
+        // 1 mm hole chamfers take a ring off each end of the Ø18 hole: a 1 × 1 / 2 triangle
+        // turned round the axis at its centroid's radius, 9 + 1/3 (Pappus).
+        let plain = volume(&plate_solid(&square(0.0, 0.0), &[at(0.0, 0.0, false)]).unwrap());
+        let p = PlateNums { ch: [0.0, 0.0, 0.0, 1.0, 1.0], ..square(0.0, 0.0) };
+        let v = volume(&plate_solid(&p, &[at(0.0, 0.0, false)]).unwrap());
+        let ring = 2.0 * (0.5 * 2.0 * std::f64::consts::PI * (9.0 + 1.0 / 3.0));
+        assert!((plain - v - ring).abs() < 1e-3 * ring, "removed {} want {ring}", plain - v);
+        // Every chamfer at once on a chamfered outline with slots both ways.
+        let p = PlateNums { ch: [10.0, 1.0, 1.0, 1.0, 1.0], ..nums(30.0) };
+        let holes = [at(-30.0, 50.0, true), at(30.0, -50.0, false)];
+        let full = plate_region(&p, &holes).unwrap().area() * 12.0;
+        let v = volume(&plate_solid(&p, &holes).unwrap());
+        assert!(v < full - 1.0, "volume {v} not less than {full}");
+    }
+
+    #[test]
+    fn chamfers_adding_past_the_thickness_are_refused() {
+        let err = plate_solid(&square(6.0, 6.0), &[]).unwrap_err().to_string();
+        assert!(err.contains("add up to more than the plate thickness"), "{err}");
+        let p = PlateNums { ch: [0.0, 0.0, 0.0, 6.0, 6.0], ..square(0.0, 0.0) };
+        let err = plate_solid(&p, &[at(0.0, 0.0, false)]).unwrap_err().to_string();
+        assert!(err.contains("hole chamfers add up to more than the plate thickness"), "{err}");
+        assert!(plate_solid(&PlateNums { t: f64::NAN, ..square(0.0, 0.0) }, &[]).is_err());
+        assert!(plate_solid(&square(-1.0, 0.0), &[]).is_err());
     }
 
     #[test]
