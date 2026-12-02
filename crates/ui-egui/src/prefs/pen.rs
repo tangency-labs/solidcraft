@@ -103,17 +103,22 @@ fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
     );
     let fingers = app.pointers.fingers_down().to_string();
     let rows = [
-        (tr!(app, "ui.pen_report_pointer"), pointer),
         (tr!(app, "ui.3d_mouse_buttons"), buttons),
         (tr!(app, "ui.pen_report_pressure"), pressure),
         (tr!(app, "ui.pen_report_tilt"), tilt.unwrap_or_else(|| none.clone())),
         (tr!(app, "ui.twist"), twist.unwrap_or_else(|| none.clone())),
         (tr!(app, "ui.pen_report_contact"), contact),
-        (tr!(app, "ui.pen_report_fingers"), fingers),
     ];
     ui_kit::settings_section(ui, "pen_reports", tr!(app, "prefs.pen.reports"), |ui| {
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
             hint_under_controls(ui, tr!(app, "prefs.pen.reports_hint"), "pen_reports");
+            ui_kit::row(ui, tr!(app, "ui.pen_report_pointer"), |ui| {
+                ui_kit::text(ui, &pointer, ui_kit::Text::Inline);
+            });
+            ui_kit::row(ui, tr!(app, "ui.pen_report_fingers"), |ui| {
+                ui_kit::text(ui, &fingers, ui_kit::Text::Inline);
+            });
+            ui_kit::text(ui, tr!(app, "ui.pen_report_last_sample"), ui_kit::Text::Heading("pen_last_sample"));
             for (label, value) in &rows {
                 ui_kit::row(ui, label, |ui| {
                     ui_kit::text(ui, value, ui_kit::Text::Inline);
@@ -131,6 +136,39 @@ fn button_bits(buttons: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mouse_pointer_leaves_readings_under_last_pen_sample() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        let mut pen = PointerEvent::new(Source::Pen, 3, Phase::Down, egui::pos2(10.0, 10.0), 0.0);
+        pen.buttons = 3;
+        pen.sample.pressure = Some(0.75);
+        let mut frame = PointerFrame::default();
+        frame.push(pen);
+        app.pointers.begin_frame(frame, &[]);
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent::new(Source::Mouse, 1, Phase::Move, egui::pos2(20.0, 20.0), 1.0));
+        app.pointers.begin_frame(frame, &[]);
+
+        let ctx = crate::fonts::test_context();
+        let output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let index = |text: &str| texts.iter().position(|drawn| drawn == text).unwrap_or_else(|| panic!("{text:?} missing from {texts:?}"));
+        assert!(index("Last pointer") < index("Mouse"));
+        assert!(index("Mouse") < index("Last pen sample"));
+        assert!(index("Fingers down") < index("Last pen sample"));
+        for text in ["Buttons", "3 = 1 + 2", "Pressure", "0.75", "Contact", "Touching"] {
+            assert!(index("Last pen sample") < index(text), "{text} belongs to the retained pen sample");
+        }
+    }
+
     #[test]
     fn button_bits_name_each_bit() {
         assert_eq!(super::button_bits(0), "0");
