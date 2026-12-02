@@ -36,6 +36,12 @@ fn in_sub(sub: &str, file: &str) -> String {
     format!("{sub}/{file}")
 }
 
+/// A link's `<gravity>` line: none while gravity pulls on it (SDFormat's default), else one that
+/// turns it off for the link.
+fn gravity_text(gravity: bool) -> &'static str {
+    if gravity { "" } else { "      <gravity>false</gravity>\n" }
+}
+
 /// Whether `file` is an image (a decal's PNG or JPEG), which goes in [`TEXTURES`].
 fn is_image(file: &str) -> bool {
     let ext = std::path::Path::new(file).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
@@ -103,6 +109,9 @@ pub(crate) fn decal_obj(name: &str, corners: &[Vec3; 4]) -> Option<String> {
 pub struct SdfOptions {
     /// The model's name, in `model.config` and `model.sdf`; also its folder's name.
     pub name: String,
+    /// Gravity pulls on the links, the default; false writes `<gravity>false</gravity>` on every
+    /// link, so a simulator leaves them where their joints hold them.
+    pub gravity: bool,
     /// Scenery Gazebo never moves (`<static>`), the default; false gives the link the bodies'
     /// mass and inertia.
     pub is_static: bool,
@@ -258,8 +267,9 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
         "<?xml version=\"1.0\"?>\n<model>\n  <name>{name_xml}</name>\n  <version>1.0</version>\n  <sdf version=\"{version}\">model.sdf</sdf>\n  <description>{}</description>\n</model>\n",
         attr(&options.description)
     );
+    let gravity = gravity_text(options.gravity);
     let sdf = format!(
-        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n    <link name=\"link\">\n{inertial_xml}{visuals}    </link>\n  </model>\n</sdf>\n",
+        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n    <link name=\"link\">\n{gravity}{inertial_xml}{visuals}    </link>\n  </model>\n</sdf>\n",
         options.is_static
     );
     out.files.push(("model.config".into(), config.into_bytes()));
@@ -432,6 +442,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     let (mut drawn, mut out_decals) = (0, 0);
     for ((l, frame), link_name) in walked.model.links.iter().zip(&frames).zip(&link_names) {
         links += &format!("    <link name=\"{}\">\n      <pose>{}</pose>\n", attr(link_name), pose_text(frame));
+        links += gravity_text(options.gravity);
         // A moving link with no `<inertial>` weighs 1 kg in SDF: the token mass every URDF link
         // without a body has stands in, as it does there.
         if !options.is_static {
@@ -600,6 +611,7 @@ mod tests {
     fn options(decals: Vec<SdfDecal>) -> SdfOptions {
         SdfOptions {
             name: "Panel".into(),
+            gravity: true,
             is_static: true,
             model_uris: false,
             folder: "Panel".into(),

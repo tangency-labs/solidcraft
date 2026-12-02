@@ -7,9 +7,10 @@ the files they name. Put the folder in a folder on `GZ_SIM_RESOURCE_PATH` (or a 
 **Insert → Decal**, PNG, JPEG or SVG) are written as textured visuals, so an ArUco marker, a label or a logo shows in the simulation where SolidCraft
 shows it.
 
-- **Desktop:** **File → Export SDF Model…**, then the model's name and where to put it: the
-  dialog offers the name with no ending, and that name is the folder made. The model has its
-  links and joints ([Kinematics](#kinematics)).
+- **Desktop:** **File → Export SDF Model…** asks whether gravity pulls on the links (**Gravity on
+  the links**, off unless ticked: Gazebo then leaves each link where its joints hold it), then the
+  model's name and where to put it: the dialog offers the name with no ending, and that name is
+  the folder made. The model has its links and joints ([Kinematics](#kinematics)).
 - **Commands:** `file.export_sdf {"path": "models/Panel"}`, or `file.export {"path":
   "models/Panel.sdf"}` (or `"format": "sdf"`)
 - **MCP:** the `export` tool with a `.sdf` path or `format: "sdf"`
@@ -57,6 +58,9 @@ or export into a new folder.
 - **`static`** (default true): scenery Gazebo never moves, as a landmark or a panel is.
   `static: false` gives the link the closed bodies' mass, centre of mass and inertia, from
   each body's material density; with none, a token mass of 1 mg and a warning.
+- **`gravity`** (default true): `false` writes `<gravity>false</gravity>` on every link, so
+  Gazebo does not pull the model's parts down; a part then stays where its joints, or a joint
+  controller, hold it. **File → Export SDF Model…** leaves gravity off unless you tick it.
 - **File names** are relative to `model.sdf` (`meshes/Body1.stl`, `textures/Aruco13.png`),
   which Gazebo Sim resolves against the file's folder. `model_uris: true` writes
   `model://<folder>/meshes/<file>` instead, for tools that resolve only model paths.
