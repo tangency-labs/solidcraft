@@ -99,6 +99,12 @@ pub(super) fn value_and_gradient(q: &Implicit, x: I3) -> Option<(Ivl, I3)> {
     evaluate(q, enclosed(x)).map(|(f, g, _)| (f.v, values(g)))
 }
 
+/// The gradient of the implicit function of a cone, cylinder or sphere at `x`, with its rate
+/// (not unit); `None` for any other kind.
+pub(super) fn gradient(q: &Implicit, x: Dv) -> Option<Dv> {
+    evaluate(q, x).map(|(_, g, _)| g)
+}
+
 /// Whether every point of `x` is on the quadric's own nappe where it is on its implicit
 /// equation: a cone's radius `r + t z` there proved non-negative (the equation holds the
 /// other nappe too), as [`meet`] asks of its roots; a sphere's always.
@@ -373,6 +379,72 @@ pub(super) fn apart_near(a: &Implicit, b: &Implicit, p: Vec3) -> Option<f64> {
         h *= 0.5;
     }
     None
+}
+
+/// (not in the fork, solidcraft#18252) How far from `p` the plane through `point` with normal
+/// `normal` and the cone or cylinder `q`, whose axis is of unit length exactly
+/// ([`norm_defect`] zero, as a cardinal axis), are proved to have no common point: `None`
+/// where that is not shown, or for any other surface.
+///
+/// A point `x` of `q` (origin `o`, axis `a`) is `o + z a + ρ w` with `w` a unit vector square
+/// to `a`, `z = a·(x − o)` and `ρ = |r + t z|` (the implicit surface's both nappes), so the
+/// plane's function there, `n·(x − point)`, is `n·(o − point) + z n·a + ρ n·w`, and
+/// `|n·w| <= |n − (n·a) a|`. A point within `h` of `p` has `z` within `h` of `a·(p − o)`
+/// (`a` unit). Taken over that band of heights in rounded interval arithmetic, the function
+/// excluding zero holds for every point of `q` within `h` of `p`. The band is halved from the
+/// pair's own size (the plane's distance from `q`'s origin, the radius there and `p`'s
+/// distance from it) until it holds, up to 64 times: the largest such `h` is returned.
+pub(super) fn plane_apart_near(point: Vec3, normal: Vec3, q: &Implicit, p: Vec3) -> Option<f64> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    if !norm_defect(axis).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0) {
+        return None;
+    }
+    let i = Ivl::from;
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
+    let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let length = |v: I3| dot(v, v).sqrt();
+    let (n, a) = (of(normal), of(axis));
+    let along = dot(n, a);
+    let across = length(less(n, a.map(|c| c * along))).hi;
+    let base = dot(n, less(of(origin), of(point)));
+    let zp = dot(a, less(of(p), of(origin)));
+    if !(base.is_finite() && zp.is_finite() && across.is_finite()) {
+        return None;
+    }
+    let apart = |h: f64| {
+        let z = zp + Ivl::new(-h, h);
+        let rho = (i(radius) + i(tan_angle) * z).mag();
+        let swing = (i(rho) * i(across)).hi;
+        let f = base + along * z + Ivl::new(-swing, swing);
+        f.lo > 0.0 || f.hi < 0.0
+    };
+    let far = length(less(of(p), of(origin))).hi;
+    let mut h = (base.mag() / length(n).lo.max(f64::MIN_POSITIVE)) + far + radius.abs();
+    for _ in 0..64 {
+        if !(h.is_finite() && h > 0.0) {
+            return None;
+        }
+        if apart(h) {
+            return Some(h);
+        }
+        h *= 0.5;
+    }
+    None
+}
+
+/// The gradient of `q`'s implicit function at `p`, enclosed (`None` for a surface
+/// [`evaluate`] does not take).
+pub(super) fn gradient_at(q: &Implicit, p: Vec3) -> Option<Dv> {
+    evaluate(q, Dv::constant(p)).map(|(_, g, _)| g)
 }
 
 /// A plane through a displacement `d`, `normal.d = height`, based at `point`.

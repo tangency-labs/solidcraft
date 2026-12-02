@@ -15,11 +15,21 @@ layer that needs another layer's job calls that layer; it never carries its own 
 | Layer | Crate | Its job | Examples | Never in it |
 |---|---|---|---|---|
 | Kernel | `solidcore` | Every geometric computation: build, evaluate, measure, intersect, fit | **build:** skin, sweep, blend, fillet, offset, booleans, trim, sew, curves and surfaces from control points and knots; **evaluate:** points, derivatives, normals, curvature, frames, normal sections, projection; **measure:** distance, angle, area, volume, mass properties, continuity across an edge (gap, normal angle, curvature difference); **intersect:** curve/surface, surface/surface, ray/body; **fit:** knot insertion and removal, degree elevation, Greville, interpolation, approximation, constrained fits (an edge row matched to a target at G0/G1/G2); **check** | anything app-specific: defaults, command shapes, UI |
+| Neutral values | `cad-values` | Plain values no kernel owns: `Vec2`, `Vec3`, `Plane`, `Seg2`, `Loop2`, `Region2` (the record re-exports them under its own paths) | points, sketch planes, profiles; serde | any maths; any kernel or record type |
 | Record | `solidcore-record` | Geometry as data | `Brep`, `Surface`, `Curve`; serde; structural validation (counts, indices, finite numbers); the neutral STEP model and its parser | any maths |
 | Convert | `solidcore-convert` | The one record ↔ kernel conversion, used by ops and tess | record `Surface`, `Curve`, `Curve2`, `Frame`, `Plane`, `Vec3` to the kernel's values and back, field by field | any maths |
 | Ops | `solidcore-ops` | The modelling API both apps call: every workflow operation as a sequence of kernel calls, converting through `solidcore-convert` | the align command (picks the edges and the order, calls the kernel's constrained fit); the edge-continuity check (picks sample parameters and tolerances, calls the kernel's continuity measure, compares and reports); CV-curve editing (defaults, calls the kernel's constructor); comb values (calls curvature and normal, scales for display); importing a file (parses into the record, then calls the kernel to build, sew and heal) | any geometric quantity computed itself (see below) |
 | Tess | `solidcore-tess` | Geometry made drawable | display meshes; isoparm and curve polylines | modelling or measurement decisions |
-| Apps | the applications built on solidcore (SolidCraft and others) | State, and mapping input to commands | document, selection, command ids, settings, construction history and replay; their own interface and drawing crates, which are not solidcore's | any geometry computation |
+| Apps | the applications built on solidcore (SolidCraft and others) | State, mapping input to commands, and each feature's own math | document, selection, command ids, settings, construction history and replay; their own interface and drawing crates, which are not solidcore's; feature crates (a cam profile, a flat pattern, shaft spline teeth), which call the kernel's operations | a kernel operation; geometry computed in the document, the engine or the UI |
+
+### Kernel operations, not features
+
+solidcore is a general kernel, usable by any CAD application the way OCCT is: B-rep, curves and surfaces, evaluation and measurement, intersections, booleans, blends, offsets, sweeps and lofts, sewing and healing, tessellation, exchange. Only kernel operations go in it. Before adding a job, ask: **would any CAD app need this operation, or is it one application's feature?**
+
+- **Kernel operation:** any CAD app would call it. It goes in the layer this page names. B-spline and NURBS curves and surfaces are kernel, including the fitting and evaluation of sketch splines; a shaft spline (the toothed shaft and its hub) is a feature.
+- **Feature or product math:** it serves one application's feature, such as a cam profile, dogbone reliefs, weld symbol marks, shaft spline teeth, a sheet-metal flat pattern, or gear and thread tables. It stays in that application, in a crate named for the feature, and builds on the kernel's operations. It is not added to the kernel, ops, record, convert or tess, however much geometry it computes. When it needs an operation any CAD app would need and the kernel lacks it, that operation is added to the kernel and the feature calls it.
+
+Feature math that landed here before this rule moves out to the application with `git mv`, one area per pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
 
 ### The line between kernel and ops
 
@@ -62,7 +72,8 @@ Which copy survives in each merge is decided per job, from measurements: the rig
 Allowed edges between workspace crates (a `cargo xtask layers` checker is not yet implemented):
 
 ```
-solidcore-record   -> (no geometry crate)
+cad-values         -> (none: serde only)
+solidcore-record   -> cad-values (no geometry crate)
 solidcore          -> (none of the others)
 solidcore-convert  -> solidcore, solidcore-record
 solidcore-ops      -> solidcore, solidcore-record, solidcore-convert
@@ -70,6 +81,7 @@ solidcore-tess     -> solidcore, solidcore-record, solidcore-convert
 apps               -> solidcore-ops, solidcore-record, solidcore-tess
 ```
 
+- **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
 - **Apps never depend on `solidcore` directly.** A modelling call goes through `solidcore-ops`. A number an app needs (a distance, an area, a nearest face) is an ops call.
 - **The kernel depends on no other layer.** Record ↔ kernel conversion is `solidcore-convert`'s job, so the kernel never sees the record.
 - **Tess calls the kernel's evaluator.** Its own fast evaluator is allowed only if it is private, display-only, and never reachable from ops or the apps. A display mesh never decides anything a model depends on.
@@ -79,7 +91,7 @@ apps               -> solidcore-ops, solidcore-record, solidcore-tess
 | Rule | Check |
 |---|---|
 | The dependency edges in §3 | Review for now; `cargo xtask layers` is not yet implemented |
-| The record, the conversion and ops compute no geometric quantity | clippy `disallowed-methods` in `solidcore-record`, `solidcore-convert` and `solidcore-ops`: `f64::{sqrt, cbrt, hypot, sin, cos, tan, asin, acos, atan, atan2, powi, powf, exp, ln, mul_add}`, and the kernel's vector and matrix methods (`dot`, `cross`, `normalize`, `length`, `transform`, …). None of them depends on a maths crate. Comparing a returned number with a tolerance, and scaling it for display, stay allowed |
+| The neutral values, the record, the conversion and ops compute no geometric quantity | clippy `disallowed-methods` in `cad-values`, `solidcore-record`, `solidcore-convert` and `solidcore-ops`: `f64::{sqrt, cbrt, hypot, sin, cos, tan, asin, acos, atan, atan2, powi, powf, exp, ln, mul_add}`, and the kernel's vector and matrix methods (`dot`, `cross`, `normalize`, `length`, `transform`, …). None of them depends on a maths crate. Comparing a returned number with a tolerance, and scaling it for display, stay allowed |
 | Apps compute no geometry | `cargo xtask app-geometry` in each app: a shrink-only allowlist of the remaining sites (as SolidCraft's `xtask/mesh-decisions.txt`). The list never grows; each refactor PR deletes its lines |
 | Display meshes decide nothing | SolidCraft's existing `cargo xtask mesh-decisions`, kept until the apps compute no geometry at all |
 | One implementation per job | `docs/jobs.toml`: each job names its one crate and module. `cargo xtask jobs` fails when a job's public entry point is defined anywhere else |

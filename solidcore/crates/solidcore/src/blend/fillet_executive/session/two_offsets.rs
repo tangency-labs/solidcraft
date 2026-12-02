@@ -408,6 +408,7 @@ impl FilletSession<'_> {
             };
             if chamfer.is_some() {
                 self.objects.solver_mut(solver)?.base_mut().chamfer = chamfer;
+                self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
             let generator = match shared {
@@ -417,6 +418,78 @@ impl FilletSession<'_> {
             self.set_solver_generator(solver, generator)?;
         }
         self.executive.initialized = true;
+        Ok(())
+    }
+
+    /// The rails of a closed edge return to the same vertex. An interpolation of a
+    /// smooth offset wall can give different normals on the two sides of its seam.
+    /// Recover its defining surface from the target face: the solver's evaluation
+    /// copy deliberately leaves construction definitions behind.
+    fn prepare_closed_chamfer_supports(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        solver_id: crate::blend::fillet_geom::p1::FilletSolverId,
+    ) -> Result<()> {
+        use crate::blend::fillet_custom_solver::SurfaceId;
+        use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+
+        let (start, end) = edge::start_end_vertices(self.target(), edge)?;
+        if start.is_none() || start != end {
+            return Ok(());
+        }
+        let tolerance = self.target().tolerance();
+        let solver = self
+            .objects
+            .solvers
+            .get_mut(solver_id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| defect(OP, "the solver was just constructed"))?
+            .base_mut();
+        let mut replacements = [None, None];
+        for (slot, replacement) in solver.surfaces.iter().zip(&mut replacements) {
+            let Some(slot) = slot else { continue };
+            let SurfaceId::Face(face) = slot.surface.base_id else {
+                continue;
+            };
+            let Some(original) = self.objects.target.face(face)?.surface.as_ref() else {
+                continue;
+            };
+            let Some(definition) = original.offset_definition() else {
+                continue;
+            };
+            let offset = &slot.surface.surface;
+            let Some(mut support) = definition.closed_chamfer_support(
+                k,
+                original,
+                offset.offset_distance(),
+                tolerance,
+            )?
+            else {
+                continue;
+            };
+            support.restore_owner_state(original);
+            let mut rebuilt = OffsetSurface::new(
+                k,
+                offset.offset_distance(),
+                support,
+                offset.owns_surface(),
+                SS_UNKNOWN,
+            )?;
+            rebuilt.set_allow_extension(offset.allow_extension());
+            *replacement = Some(rebuilt);
+        }
+        if replacements.iter().any(Option::is_some) {
+            for (slot, rebuilt) in solver.surfaces.iter_mut().zip(replacements) {
+                if let (Some(slot), Some(rebuilt)) = (slot, rebuilt) {
+                    slot.surface.surface = rebuilt;
+                }
+            }
+            // The selected edge's clearance admits its old trim. Fit the new
+            // rails and section at the accuracy required of the result body.
+            solver.approx_tol_3d = solver.approx_tol_3d.min(tolerance);
+            solver.finish_construction(k, &mut self.objects.pseudo)?;
+        }
         Ok(())
     }
 

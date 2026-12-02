@@ -95,6 +95,7 @@ doc.recover                       opening and recovering documents
 doc.recovery_discard              opening and recovering documents
 doc.recovery_list                 opening and recovering documents
 document.activate                 shows an open design: no geometry, tested in the UI's documents tests
+document.certify_geometry         how the design's blends are built, not what: the rig runs off with --certify=off (scripts/dev/certify-off-compare.py); tested in the engine's browser tests and the kernel's rigor tests
 document.close                    closes the active clean design: no geometry, tested in the engine's documents tests and the UI's documents, control, and agent_chat tests
 document.list                     lists the open designs: no geometry, tested in the engine's documents tests and the UI's documents tests
 document.metadata                 document metadata and revisions
@@ -217,6 +218,7 @@ file.insert_gerber                board import, tested in crates/engine/src/cmd/
 file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/src/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
+file.package                     one .sc with every linked design, with or without history: tested in crates/engine/src/cmd/component_extract.rs and crates/engine/src/cmd/edit_tests.rs
 file.revert_saved                 reads the open design again from its file: tested in crates/engine/src/cmd/file.rs tests
 file.save                         saving the design
 file.save_as                      saving the design
@@ -281,10 +283,14 @@ inspect.compare_picture           display analysis: a picture compared with the 
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
 inspect.fastener_rationalize      read-only query: tested in crates/engine/src/cmd/fastener_rationalize_tests.rs
+inspect.free_occurrences          read-only query: tested in crates/engine/src/cmd/free_occurrences_tests.rs
 inspect.hole_stacks               read-only query: tested in crates/engine/src/cmd/hole_stacks_tests.rs
+inspect.holes                     read-only query: tested in crates/engine/src/cmd/holes_tests.rs
+inspect.machinability             read-only query: tested in crates/engine/src/cmd/machinability_tests.rs (and solidcore's eval machinability unit tests)
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/src/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
+inspect.sweep_clearance           read-only query: tested in crates/engine/src/cmd/sweep_clearance_tests.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/src/cmd/tolerance_stack_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
@@ -717,6 +723,7 @@ view.shots_strip                  the view: camera, layout, display
 view.spin                         the view: camera, layout, display
 view.status_details               the view: camera, layout, display
 view.status_items                 the view: camera, layout, display
+view.timeline                     the view: camera, layout, display
 view.tool                         the view: camera, layout, display
 view.tool.zoom                    the view: camera, layout, display
 view.toolbar_reset_all            toolbar preferences: crates/ui-egui/src/toolbar_custom.rs::reset_tests::engine_execute_resets_every_tab_without_a_dialog

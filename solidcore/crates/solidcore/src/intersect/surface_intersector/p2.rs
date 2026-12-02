@@ -1287,9 +1287,27 @@ impl SurfaceIntersector<'_> {
         k: &Kernel,
         point: &TsectPnt,
     ) -> Result<bool> {
+        Ok(self.classify_boundary_point(k, point)?.degenerate)
+    }
+
+    /// [`SurfaceIntersector::classify_boundary_start_point_intersection`] with what the gap
+    /// walk also finds of a point on a seam ([`BoundaryPointClass::beside_seam`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`SurfaceIntersector::classify_boundary_start_point_intersection`].
+    pub(crate) fn classify_boundary_point(
+        &self,
+        k: &Kernel,
+        point: &TsectPnt,
+    ) -> Result<BoundaryPointClass> {
+        let class = |degenerate: bool| BoundaryPointClass {
+            degenerate,
+            beside_seam: false,
+        };
         // TangentPoints are always degenerate
         if point.point_type == IntersectionPointType::TangentPoint {
-            return Ok(true);
+            return Ok(class(true));
         }
 
         // Classify small Pos and Neg steps from the point in the curve direction
@@ -1309,7 +1327,7 @@ impl SurfaceIntersector<'_> {
 
         // both small steps leave a domain: no intersection curve is possible
         if !p_inside && !n_inside {
-            return Ok(true);
+            return Ok(class(true));
         }
 
         // tangent curve, singular and coincident points have intersection curves
@@ -1319,7 +1337,7 @@ impl SurfaceIntersector<'_> {
                 | IntersectionPointType::Singularity
                 | IntersectionPointType::Coincidence
         ) {
-            return Ok(false);
+            return Ok(class(false));
         }
 
         // additional checks on crossing points: find tangent boundary curve / surface
@@ -1331,7 +1349,7 @@ impl SurfaceIntersector<'_> {
 
         // not on a tangent natural boundary: the curve is not degenerate
         if !bounds.iter().any(|b| b.tangent_u() || b.tangent_v()) {
-            return Ok(false);
+            return Ok(class(false));
         }
 
         // test the gap function shape on both sides of the point
@@ -1346,6 +1364,7 @@ impl SurfaceIntersector<'_> {
             scaled_zero: EFF_ZERO * (1.0 + point.crv_pos().max_dimension()),
         };
 
+        let mut beside_seam = false;
         for (s, b) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&bounds) {
             if !b.tangent_u() && !b.tangent_v() {
                 continue;
@@ -1359,43 +1378,61 @@ impl SurfaceIntersector<'_> {
             } else {
                 (bi_norm_of(b.v), point.srf_du(s))
             };
+            // the tangent boundary is the seam of a closed direction
+            let seam = match (s, b.tangent_u()) {
+                (SrfIndex::First, true) => self.closed_u[0],
+                (SrfIndex::First, false) => self.closed_v[0],
+                (SrfIndex::Second, true) => self.closed_u[1],
+                (SrfIndex::Second, false) => self.closed_v[1],
+            };
             let mut stride = self.this_approx_tol_3d / tangent.length() / 2.0;
             stride *= 100.0;
 
             // test the gap function on both sides of the point
             let mut o_surf_pv = [[Vec3::UNDEF; 2]; 2];
-            let mut side_degenerate = [false; 2];
-            for (side, (degenerate, inside_dir)) in side_degenerate
-                .iter_mut()
-                .zip([p_inside, n_inside])
-                .enumerate()
+            let mut sides = [GapSide {
+                degenerate: false,
+                passes: false,
+            }; 2];
+            for (side, (class, inside_dir)) in
+                sides.iter_mut().zip([p_inside, n_inside]).enumerate()
             {
                 // skip directions which take us out of the surface domains
                 if !inside_dir {
-                    *degenerate = true;
+                    class.degenerate = true;
                     continue;
                 }
                 let delta = if side == 0 { stride } else { -stride };
-                *degenerate = self.walk_gap_side(
+                *class = self.walk_gap_side(
                     k,
                     point,
                     s,
                     bi_norm,
                     tangent,
                     delta,
+                    seam,
                     &mut o_surf_pv,
                     &mut walk,
                 )?;
             }
 
+            // Not upstream: the seam passes the other surface on both sides
+            beside_seam = beside_seam || sides.iter().all(|side| side.passes);
+
             // degenerate if both sides are degenerate
-            if side_degenerate[0] && side_degenerate[1] {
-                return Ok(true);
+            if sides.iter().all(|side| side.degenerate) {
+                return Ok(BoundaryPointClass {
+                    degenerate: true,
+                    beside_seam,
+                });
             }
         }
 
         // a crossing point on an actual intersection curve
-        Ok(false)
+        Ok(BoundaryPointClass {
+            degenerate: false,
+            beside_seam,
+        })
     }
 
     /// The natural boundaries of surface `s` the point is on and whether they are
@@ -1459,6 +1496,33 @@ impl SurfaceIntersector<'_> {
         BoundaryTangency { u, v }
     }
 
+    /// Not upstream: whether `uv` lies on the seam of a closed direction of surface `s`: at
+    /// an end of that direction's interval, as [`SurfaceIntersector::boundary_tangency`]
+    /// reads a point on a boundary.
+    pub(super) fn uv_on_seam(&self, s: SrfIndex, uv: Point2) -> bool {
+        let domain = self.domain(s);
+        let (closed_u, closed_v) = match s {
+            SrfIndex::First => (self.closed_u[0], self.closed_v[0]),
+            SrfIndex::Second => (self.closed_u[1], self.closed_v[1]),
+        };
+        (closed_u && (are_same(domain.min().x, uv.x) || are_same(domain.max().x, uv.x)))
+            || (closed_v && (are_same(domain.min().y, uv.y) || are_same(domain.max().y, uv.y)))
+    }
+
+    /// Not upstream: whether `point` lies on the seam of a closed direction of one of the
+    /// surfaces where that seam runs along the intersection curve
+    /// ([`SurfaceIntersector::boundary_tangency`]'s test of a seam).
+    pub(super) fn on_seam_along_curve(&self, point: &TsectPnt) -> bool {
+        [SrfIndex::First, SrfIndex::Second].into_iter().any(|s| {
+            let bounds = self.boundary_tangency(point, s);
+            let (closed_u, closed_v) = match s {
+                SrfIndex::First => (self.closed_u[0], self.closed_v[0]),
+                SrfIndex::Second => (self.closed_u[1], self.closed_v[1]),
+            };
+            (closed_u && bounds.tangent_u()) || (closed_v && bounds.tangent_v())
+        })
+    }
+
     /// `m_vUVDomain[srf]`.
     const fn domain(&self, s: SrfIndex) -> &Extent2d {
         match s {
@@ -1470,7 +1534,8 @@ impl SurfaceIntersector<'_> {
     /// Walks the gap function of surface `s`'s tangent boundary from the point in
     /// steps `delta, 5 delta, 25 delta, ..` until one side of the point is
     /// classified (the sampling loop of `ClassifyBoundaryStartPointIntersection`):
-    /// true when that side is degenerate.
+    /// whether that side is degenerate, and (not upstream, for a `seam`) whether the seam
+    /// passes the other surface on it ([`GapSide::passes`]).
     #[allow(clippy::too_many_arguments)]
     fn walk_gap_side(
         &self,
@@ -1480,10 +1545,21 @@ impl SurfaceIntersector<'_> {
         bi_norm: Vec3,
         tangent: Vec3,
         delta: f64,
+        seam: bool,
         o_surf_pv: &mut [[Vec3; 2]; 2],
         w: &mut GapWalk,
-    ) -> Result<bool> {
+    ) -> Result<GapSide> {
+        let side = |degenerate: bool| GapSide {
+            degenerate,
+            passes: false,
+        };
         let o = other(s);
+        // the point's own gap, from this surface's point to the other's
+        let own_gap = if s == SrfIndex::First {
+            w.xsect_gap
+        } else {
+            -w.xsect_gap
+        };
         let mut zero = true;
         let mut mono = true;
         let mut div = true;
@@ -1563,11 +1639,13 @@ impl SurfaceIntersector<'_> {
             if !get3(&w.inside, tgt) {
                 // stepped off the domain: too short to sample, or continuously
                 // diverging while shorter than 10 * approxTol, is degenerate
-                return Ok(ii < 3
-                    || (mono
-                        && div
-                        && bi_norm.dot(get3(&w.gap, tgt1)) > 0.0
-                        && w.sample_dist < self.this_approx_tol_3d * 10.0));
+                return Ok(side(
+                    ii < 3
+                        || (mono
+                            && div
+                            && bi_norm.dot(get3(&w.gap, tgt1)) > 0.0
+                            && w.sample_dist < self.this_approx_tol_3d * 10.0),
+                ));
             }
             if ii >= 2 {
                 let cp = get3(&w.curve_point, tgt);
@@ -1597,9 +1675,16 @@ impl SurfaceIntersector<'_> {
                     }
                 }
 
+                // Not upstream: the point's two surface points are apart, and from them the
+                // gap grows: the seam passes the other surface here without meeting it
+                let passes = seam && own_gap.length() > w.scaled_zero && own_gap.dot(g) > 0.0;
+
                 // classify this side
-                if !zero && mono && div && open {
-                    return Ok(true);
+                if !zero && mono && div && (open || passes) {
+                    return Ok(GapSide {
+                        degenerate: open,
+                        passes,
+                    });
                 } else if zero && mono && div {
                     // try another point: move the current sample to the last
                     w.curve_point[1] = w.curve_point[2];
@@ -1609,7 +1694,7 @@ impl SurfaceIntersector<'_> {
                     w.inside[1] = w.inside[2];
                 } else {
                     // no longer diverging monotonically: this side can intersect
-                    return Ok(false);
+                    return Ok(side(false));
                 }
             }
             ii += 1;
@@ -1669,6 +1754,36 @@ impl SurfaceIntersector<'_> {
             _ => Ok(true), // open for nonzero gaps
         }
     }
+}
+
+/// What [`SurfaceIntersector::classify_boundary_point`] finds of a boundary start point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundaryPointClass {
+    /// `ClassifyBoundaryStartPointIntersection`'s answer: the point is degenerate, not part
+    /// of an intersection curve because of tangency or boundary effects.
+    pub(crate) degenerate: bool,
+    /// Not upstream (solidcraft#19261): the point is where the seam of a closed direction
+    /// comes closest to the other surface without meeting it. Its two surface points are
+    /// apart by more than their rounding, and walking along the seam to either side the
+    /// gap grows from there, monotonically and faster than linearly, in the direction it
+    /// already has: a strict minimum of the seam's distance from the other surface that is
+    /// not zero. An intersection curve near it runs beside the seam and has no point on it.
+    /// The point is the solve's answer, within the approximation tolerance, to where this
+    /// boundary curve meets the other surface; across a seam, where the surface goes on,
+    /// only a crossing of the curve answers that. At an end of the domain the point stays
+    /// what upstream makes of it.
+    pub(crate) beside_seam: bool,
+}
+
+/// One side of the gap walk ([`SurfaceIntersector::walk_gap_side`]).
+#[derive(Debug, Clone, Copy)]
+struct GapSide {
+    /// Upstream's answer for the side: the gap diverges and is open, or the side is too
+    /// short to sample.
+    degenerate: bool,
+    /// Not upstream: the boundary is a seam, the point's own gap is not zero and the gap
+    /// diverges on this side in the own gap's direction.
+    passes: bool,
 }
 
 /// The boundary classification of one surface point in

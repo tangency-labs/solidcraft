@@ -97,7 +97,6 @@ crates/doc/src/eval.rs:bridge_tools atan2,cross,dot,normalized
 crates/doc/src/eval.rs:build_import_mesh triangles
 crates/doc/src/eval.rs:curved_face cross
 crates/doc/src/eval.rs:edge_dir normalized
-crates/doc/src/eval.rs:entry_face_rise dot
 crates/doc/src/eval.rs:face_plane closest_on_triangle,dot,triangles
 crates/doc/src/eval.rs:face_samples triangles
 crates/doc/src/eval.rs:face_through dot,normalized
@@ -107,12 +106,10 @@ crates/doc/src/eval.rs:feature_tools_with_constructor atan2,cross,dot,normalized
 crates/doc/src/eval.rs:flat_to_end dot
 crates/doc/src/eval.rs:hole_depth_to dot
 crates/doc/src/eval.rs:hole_dir_into_face dot,normalized
-crates/doc/src/eval.rs:hole_run_on cross,dot
 crates/doc/src/eval.rs:hole_spots normalized
 crates/doc/src/eval.rs:hole_spots_raw normalized
 crates/doc/src/eval.rs:hole_threads dot
 crates/doc/src/eval.rs:least_turn atan2,cross,dot
-crates/doc/src/eval.rs:leave_out_above dot
 crates/doc/src/eval.rs:level_along dot
 crates/doc/src/eval.rs:level_start_reason dot
 crates/doc/src/eval.rs:line_in_sketch_plane dot,normalized
@@ -1014,7 +1011,7 @@ crates/kernel/src/meshbody.rs:weld_mesh normalized,triangles
 crates/kernel/src/native/preview.rs:native_preview_mesh triangles
 crates/kernel/src/offset.rs:Surf::same dot
 crates/kernel/src/offset.rs:axes cross,normalized
-crates/kernel/src/offset.rs:surf_of cross,dot,normalized
+crates/kernel/src/offset.rs:surf_from cross,dot,normalized
 crates/kernel/src/offset_backend.rs:area cross
 crates/kernel/src/offset_backend.rs:draft dot,normalized
 crates/kernel/src/offset_backend.rs:face_points triangles
@@ -1296,6 +1293,8 @@ crates/ui-egui/src/inference.rs:Tracking::update distance
 crates/ui-egui/src/inference.rs:tangent dot,normalized
 crates/ui-egui/src/inference.rs:through_center cross,dot,normalized
 crates/ui-egui/src/inference.rs:track_and_show distance
+# Screen input only: matches a touch start to the pen's landing point in UI coordinates, not model geometry.
+crates/ui-egui/src/input_sources.rs:stylus_touches distance
 crates/ui-egui/src/insert_handles.rs:show normalized
 crates/ui-egui/src/joint_drag.rs:aim cross,dot,normalized
 crates/ui-egui/src/joint_drag.rs:end normalized
