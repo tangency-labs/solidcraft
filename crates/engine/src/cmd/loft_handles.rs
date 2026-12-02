@@ -23,7 +23,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<LoftHandles>)
         .params(concat!(
             "feature?: name (an existing loft) | params?: {…} (solid.loft's own parameters, as its window's preview has them): the loft's connector dots and end arrows ",
-            "→ sections: [{outline: [{at: [x,y,z], curve, fraction}]}]; connectors: [{stored: index | null (a vertex pair the loft finds by itself), points: [{at, curve, fraction}] (one a section)}]; ",
+            "→ sections: [{outline: [{at: [x,y,z], curve, fraction, before?: {curve, fraction} (at a joint between two curves: the same point as the end of the curve before; curve and fraction are the start of the one after)}]}]; connectors: [{stored: index | null (a vertex pair the loft finds by itself), points: [{at, curve, fraction}] (one a section)}]; ",
             "ends: [{foot: {at, curve, fraction}, leaving, speed, tangent, normal, outward (null where the kernel gives none), angle, strength}] (the first section's, then the last's); ",
             "problems: [why connectors are missing]. A point's curve is a sketch curve id and fraction the fraction of that curve's own parameter, as a connector point stores it. Nothing is made or changed",
         )),
@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<LoftHandles>)
         .params(concat!(
             "feature?: name (an existing surface loft) | params?: {…} (surface.loft's own parameters, as its window's preview has them): the loft's connector dots and end arrows ",
-            "→ sections: [{outline: [{at: [x,y,z], curve, fraction}]}]; connectors: [{stored: index | null (a vertex pair the loft finds by itself), points: [{at, curve, fraction}] (one a section)}]; ",
+            "→ sections: [{outline: [{at: [x,y,z], curve, fraction, before?: {curve, fraction} (at a joint between two curves: the same point as the end of the curve before; curve and fraction are the start of the one after)}]}]; connectors: [{stored: index | null (a vertex pair the loft finds by itself), points: [{at, curve, fraction}] (one a section)}]; ",
             "ends: [{foot: {at, curve, fraction}, leaving, speed, tangent, normal, outward (null where the kernel gives none), angle, strength}] (the first section's, then the last's); ",
             "problems: [why connectors are missing]. A point's curve is a sketch curve id and fraction the fraction of that curve's own parameter, as a connector point stores it. Nothing is made or changed",
         )),

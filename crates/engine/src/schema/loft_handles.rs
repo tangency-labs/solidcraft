@@ -26,14 +26,30 @@ fn loft_params_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// A point of a loft section: where it is, the sketch curve it lies on (`null` where its segment
-/// lies on no one curve) and the fraction of that curve's parameter there.
+/// lies on no one curve) and the fraction of that curve's parameter there; at a joint between two
+/// curves, the point as the start of the curve that follows, and `before` as the end of the curve
+/// before it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LoftHandlePoint {
     /// The point, in the frame the loft is built in, mm.
     pub at: [f64; 3],
     /// The id of the sketch curve it lies on.
     pub curve: Option<String>,
-    /// The fraction of that curve's own parameter, 0 to 1 (0 with no curve).
+    /// The fraction of that curve's own parameter in its drawn direction, 0 to 1 (0 with no
+    /// curve).
+    pub fraction: f64,
+    /// At a joint between two curves, the same point on the curve before it in the section's
+    /// order; left out elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<LoftHandleLabel>,
+}
+
+/// A point as a point of one sketch curve.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LoftHandleLabel {
+    /// The sketch curve's id.
+    pub curve: String,
+    /// The fraction of its own parameter in its drawn direction, 0 to 1.
     pub fraction: f64,
 }
 
@@ -90,8 +106,12 @@ pub struct LoftHandles {
 
 impl From<solidcraft_doc::LoftHandlePoint> for LoftHandlePoint {
     fn from(p: solidcraft_doc::LoftHandlePoint) -> Self {
-        let solidcraft_doc::LoftHandlePoint { at, curve, fraction } = p;
-        LoftHandlePoint { at, curve, fraction }
+        let solidcraft_doc::LoftHandlePoint { at, curve, fraction, before } = p;
+        let before = before.map(|b| {
+            let solidcraft_doc::LoftHandleLabel { curve, fraction } = b;
+            LoftHandleLabel { curve, fraction }
+        });
+        LoftHandlePoint { at, curve, fraction, before }
     }
 }
 

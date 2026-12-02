@@ -6044,9 +6044,24 @@ fn emboss_and_deboss_wrap_onto_a_tube_with_slots_cut_across_its_end() {
 /// A 20 mm square at z = 0 (lines `s1` to `s4`, `s1` along y = −10 from x = −10 to 10) and a
 /// circle `c` of radius 10 at z = 20: the sections of the loft shape control tests (#16528).
 fn square_and_circle() -> Session {
+    square_drawn_and_circle(&SQUARE)
+}
+
+/// The square's lines as drawn anticlockwise: id, start, end.
+const SQUARE: [(&str, [f64; 2], [f64; 2]); 4] =
+    [("s1", [-10.0, -10.0], [10.0, -10.0]), ("s2", [10.0, -10.0], [10.0, 10.0]), ("s3", [10.0, 10.0], [-10.0, 10.0]), ("s4", [-10.0, 10.0], [-10.0, -10.0])];
+
+/// The same square drawn clockwise.
+const SQUARE_CLOCKWISE: [(&str, [f64; 2], [f64; 2]); 4] =
+    [("s1", [-10.0, -10.0], [-10.0, 10.0]), ("s2", [-10.0, 10.0], [10.0, 10.0]), ("s3", [10.0, 10.0], [10.0, -10.0]), ("s4", [10.0, -10.0], [-10.0, -10.0])];
+
+/// [`square_and_circle`] with the square's `lines` drawn as given (id, start, end; closing).
+fn square_drawn_and_circle(lines: &[(&str, [f64; 2], [f64; 2]); 4]) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
-    run(&mut s, "sketch.line", json!({"points": [[-10, -10], [10, -10], [10, 10], [-10, 10]], "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+    let points: Vec<[f64; 2]> = lines.iter().map(|(_, a, _)| *a).collect();
+    let ids: Vec<&str> = lines.iter().map(|(id, ..)| *id).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "ids": ids}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Circle"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
@@ -6137,6 +6152,28 @@ fn the_square_to_circle_loft_shows_four_connectors_on_both_sections() {
         assert!(end.speed.is_some_and(|s| s > 0.0), "{end:?}");
     }
     assert!(h.ends[0].foot.at[2].abs() < 1e-9 && (h.ends[1].foot.at[2] - 20.0).abs() < 1e-9, "{:?}", h.ends);
+    // Each corner is a joint of two lines: its point as the start of one and, in `before`, as the
+    // end of the other, each at the fraction of that line's parameter in the direction it was
+    // drawn, whichever way round the square was drawn.
+    for lines in [&SQUARE, &SQUARE_CLOCKWISE] {
+        let s = square_drawn_and_circle(lines);
+        let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
+        let drawn = |curve: &str, f: f64| {
+            let (_, a, b) = lines.iter().find(|(id, ..)| *id == curve).unwrap();
+            [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]
+        };
+        assert_eq!(h.connectors.len(), 4, "{h:?}");
+        for c in &h.connectors {
+            let square = &c.points[0];
+            let before = square.before.as_ref().unwrap_or_else(|| panic!("a corner joins two lines: {square:?}"));
+            assert_ne!(square.curve.as_deref(), Some(before.curve.as_str()), "{square:?}");
+            for at in [drawn(square.curve.as_deref().unwrap(), square.fraction), drawn(&before.curve, before.fraction)] {
+                assert!((at[0] - square.at[0]).abs() < 1e-9 && (at[1] - square.at[1]).abs() < 1e-9, "{lines:?}: {square:?}");
+            }
+        }
+        let corners = h.sections[0].outline.iter().filter(|p| p.before.is_some()).count();
+        assert_eq!(corners, 5, "four corners, the first again where the outline closes: {:?}", h.sections[0]);
+    }
 }
 
 /// Through a smooth closed spline between the square and the circle (a three-section loft),

@@ -141,13 +141,26 @@ fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) 
 }
 
 /// A point of a loft section, for the app: where it is (in the frame the loft is built in), the
-/// sketch curve it lies on and the fraction of that curve's parameter there, as a connector point
-/// stores it. `curve` is `None` where the section's segment lies on no one curve; `fraction` is
-/// then 0.
+/// sketch curve it lies on and the fraction of that curve's own parameter there (in the curve's
+/// drawn direction, whichever way the section runs), as a connector point stores it. `curve` is
+/// `None` where the section's segment lies on no one curve; `fraction` is then 0. At a joint
+/// between two curves `curve` and `fraction` are the point as the start of the curve that
+/// follows (in the section's order) and `before` is the same point as the end of the curve before
+/// it; `before` is left out elsewhere, and where both are one curve.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoftHandlePoint {
     pub at: [f64; 3],
     pub curve: Option<String>,
+    pub fraction: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<LoftHandleLabel>,
+}
+
+/// A point of a section as a point of one sketch curve: the curve's id and the fraction of its own
+/// parameter there.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LoftHandleLabel {
+    pub curve: String,
     pub fraction: f64,
 }
 
@@ -210,6 +223,8 @@ pub struct LoftHandles {
 /// A section's lookups for its handles: each segment's curve, and each curve's pieces.
 struct Lookup<'a, 'b> {
     sec: &'a ShapeSection<'b>,
+    /// Whether the section closes: its last segment ends where its first starts.
+    closed: bool,
     seg_curves: Vec<Option<String>>,
     pieces: BTreeMap<String, Vec<Seg2>>,
 }
@@ -227,23 +242,64 @@ impl<'a, 'b> Lookup<'a, 'b> {
                 pieces.insert(id.clone(), curve_pieces(sec.ss, ci));
             }
         }
-        Lookup { sec, seg_curves, pieces }
+        let closed = sec.segs.first().zip(sec.segs.last()).is_some_and(|(a, b)| a.start().dist(b.end()) <= 1e-6);
+        Lookup { sec, closed, seg_curves, pieces }
     }
 
     /// The point `p` of segment `piece`, for the app.
     fn point(&self, piece: usize, p: Vec2) -> LoftHandlePoint {
         let curve = self.seg_curves.get(piece).cloned().flatten();
         let fraction = curve.as_ref().and_then(|id| self.pieces.get(id)).and_then(|pieces| curve_fraction(pieces, p)).map_or(0.0, |(f, _)| f);
-        LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.to_world(p)), curve, fraction }
+        LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.to_world(p)), curve, fraction, before: None }
+    }
+
+    /// The segment after `piece` in the section's order, round a closed section.
+    fn next(&self, piece: usize) -> Option<usize> {
+        let n = self.sec.segs.len();
+        if piece + 1 < n { Some(piece + 1) } else { self.closed.then_some(0).filter(|_| n > 0) }
+    }
+
+    /// The segment before `piece` in the section's order, round a closed section.
+    fn previous(&self, piece: usize) -> Option<usize> {
+        match piece.checked_sub(1) {
+            Some(before) => Some(before),
+            None => self.closed.then(|| self.sec.segs.len().checked_sub(1)).flatten(),
+        }
+    }
+
+    /// The point `p` where segment `piece` starts: the start of its curve, and the end of the
+    /// curve of the segment before it where that is another curve.
+    fn joint(&self, piece: usize, p: Vec2) -> LoftHandlePoint {
+        let mut point = self.point(piece, p);
+        let before = self.previous(piece).and_then(|b| self.seg_curves.get(b).cloned().flatten());
+        if let Some(id) = before
+            && point.curve.as_ref() != Some(&id)
+            && let Some((fraction, _)) = self.pieces.get(&id).and_then(|pieces| curve_fraction(pieces, p))
+        {
+            point.before = Some(LoftHandleLabel { curve: id, fraction });
+        }
+        point
     }
 
     /// The point of segment `piece` at the fraction `fraction` of its own parameter (a piece past
     /// the section's last is its last, so a point is never lost; `curve` says where it is).
     fn at(&self, piece: usize, fraction: f64) -> LoftHandlePoint {
         let piece = piece.min(self.sec.segs.len().saturating_sub(1));
-        match self.sec.segs.get(piece) {
-            Some(seg) => self.point(piece, seg.point_at(fraction.clamp(0.0, 1.0))),
-            None => LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.origin), curve: None, fraction: 0.0 },
+        let Some(seg) = self.sec.segs.get(piece) else {
+            return LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.origin), curve: None, fraction: 0.0, before: None };
+        };
+        let fraction = fraction.clamp(0.0, 1.0);
+        let p = seg.point_at(fraction);
+        // A point at a segment's end is a joint: the start of the segment that follows.
+        if fraction <= 1e-12 {
+            self.joint(piece, p)
+        } else if fraction >= 1.0 - 1e-12 {
+            match self.next(piece) {
+                Some(next) => self.joint(next, p),
+                None => self.point(piece, p),
+            }
+        } else {
+            self.point(piece, p)
         }
     }
 
@@ -251,12 +307,24 @@ impl<'a, 'b> Lookup<'a, 'b> {
     fn outline(&self) -> LoftHandleSection {
         let length: f64 = self.sec.segs.iter().map(|s| s.length()).sum();
         let tol = (length * 1e-3).max(1e-2);
+        let n = self.sec.segs.len();
         let mut outline = Vec::new();
         for (i, seg) in self.sec.segs.iter().enumerate() {
             let pts = seg.polyline(tol);
-            // Each segment starts where the one before it ends.
-            for p in pts.into_iter().skip(usize::from(i > 0)) {
-                outline.push(self.point(i, p));
+            let last = pts.len().saturating_sub(1);
+            for (k, p) in pts.into_iter().enumerate() {
+                if k == last && i + 1 < n {
+                    // The next segment starts here, and labels the joint.
+                    continue;
+                }
+                outline.push(if k == 0 {
+                    self.joint(i, p)
+                } else if k == last && self.closed {
+                    // The section closes where it started.
+                    self.joint(0, p)
+                } else {
+                    self.point(i, p)
+                });
             }
         }
         LoftHandleSection { outline }
