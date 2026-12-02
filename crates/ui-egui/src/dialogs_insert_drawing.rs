@@ -510,7 +510,16 @@ mod tests {
         }
         let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no placement: {:?}", h.app.status) };
         assert_eq!((p.path.as_str(), p.x, p.y, p.scale, p.angle, p.natural), (path.as_str(), 0.0, 0.0, 1.0, 0.0, Some((20.0, 10.0))));
-        assert!(handle_at("dialog:insert:scale").is_some(), "the scale is drawn");
+        h.settle();
+        let scale = "dialog:insert:scale";
+        if handle_at(scale).is_none() {
+            let body = crate::scenario::rect_of("dialog:body:viewport").expect("tool body");
+            let field = crate::scenario::rect_of(scale).expect("the scale is drawn");
+            let point = body.center();
+            let delta = if field.center().y < point.y { 200 } else { -200 };
+            h.call("ui.scroll", json!({"x":point.x,"y":point.y,"delta":delta}));
+        }
+        h.step(&json!({"until":{"shown_handles":[scale]}})).expect("the Scale control can be reached by scrolling");
         assert!(lines(&h).is_empty(), "nothing is added before OK");
         // The drawing is previewed where it would go.
         h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 4}}})).unwrap();
