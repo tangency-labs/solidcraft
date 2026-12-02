@@ -136,6 +136,9 @@ const MAX_VIEW_SHARE: f64 = 1.0 / 3.0;
 /// How far the standard views shrink, at most, for a row of room to dimension them: down to this share of the scale
 /// at which they fit packed together, never below. Chosen by eye from pictures of every sheet size.
 const ALLOWED_SHRINK: f64 = 2.0 / 3.0;
+/// The gap between the standard views on one axis is at most this many times the gap on the other, so neither
+/// looks much emptier; the room that frees goes to the outside gaps. Chosen by eye from pictures of every sheet size.
+const MAX_GAP_RATIO: f64 = 2.5;
 
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
 /// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
@@ -1862,7 +1865,20 @@ fn spread(grid: &Grid, room: Room, floor: f64) -> Option<([Vec2; 4], f64)> {
         return None;
     }
     let (gx, gy) = gaps_for(grid, room, fits)?;
+    let (gx, gy) = within_ratio(gx, gy, MAX_GAP_RATIO);
     Some((grid.middles(room.space.min, gx, gy), fits))
+}
+
+/// The gaps `gx` and `gy` (outside, between, outside) with the gap between the views on each axis at most `ratio`
+/// times the other's. The room that frees on an axis goes to its two outside gaps in their proportion (evenly when
+/// both are 0), so every view moves inward, away from the border and the title block.
+fn within_ratio(gx: [f64; 3], gy: [f64; 3], ratio: f64) -> ([f64; 3], [f64; 3]) {
+    let capped = |g: [f64; 3], between: f64| {
+        let (freed, outside) = ((g[1] - between).max(0.0), g[0] + g[2]);
+        let low = if outside > 0.0 { freed * g[0] / outside } else { freed / 2.0 };
+        [g[0] + low, g[1] - freed, g[2] + freed - low]
+    };
+    (capped(gx, ratio * gy[1]), capped(gy, ratio * gx[1]))
 }
 
 /// The scale the standard views pick for themselves, and what `place` makes of the views at it (it stages them:
