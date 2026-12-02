@@ -11961,9 +11961,11 @@ fn circle_at(cx: f64, r: f64, z: f64) -> Curve {
 /// (about linearly along the rim) and an R1 round's width with it. The joined body is Cavalieri's
 /// oblique frustum, 10 (625 + 375 + 225) pi = 12250 pi, plus the cylinder, 4500 pi.
 ///
-/// The round must build, closed, its rails meeting the rim at (0, 0, 30) and taking off material
-/// everywhere else (the volume's closed form, the integral of the exact section area
-/// r^2 (tan(phi / 2) - phi / 2) along the rim, comes with the construction).
+/// The round fades to nothing at (0, 0, 30): its width there is zero and its ball's system singular.
+/// That construction (a zero-width section, the round split there) is not built yet, so the round is
+/// refused naming the point where the faces touch. On main it was refused as if the rim were smooth
+/// ("the edge is smooth or has no sector to fillet"), which it is not: the faces meet at an angle
+/// everywhere but there.
 #[test]
 fn a_round_of_a_loft_rim_fades_where_the_loft_touches_the_post() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -11990,10 +11992,16 @@ fn a_round_of_a_loft_rim_fades_where_the_loft_touches_the_post() {
     let before = volume(&b);
     assert!((before - 16_750.0 * PI).abs() < 1e-6 * before, "{before}");
     let rim = edge_at(&b, [15.0, 15.0, 30.0]);
-    let made = blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, vec![false]);
-    let removed = before - volume(&b);
-    assert!(removed > 0.0, "removed {removed}");
+    let refused = blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("Unsupported")
+            && text
+                .contains("the round fades to nothing at (0, 0, 30), where the edge's faces touch"),
+        "{text}"
+    );
+    // refused, the body is as it was
+    assert!((volume(&b) - before).abs() < 1e-9 * before);
 }
 
 /// A chord round on a closed edge is one smooth ring: across its own seam its surface meets

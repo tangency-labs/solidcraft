@@ -472,9 +472,8 @@ fn edgeuse_orientations(
 /// returns a failure status: a smooth edge (tangent faces whose binormals point apart),
 /// osculating faces (the parting below `SM_EFF_ZERO_SQRT` at the blend's size
 /// `length`), a missing radial (`NER`) or a failing binormal or normal-section
-/// evaluation (`SER`). Not upstream (#22694): where the middle has no sector (the faces
-/// touch there, the round fading to nothing), the side is read at [`SIDE_SAMPLES`]; it
-/// must be the same wherever there is a sector, else `None`.
+/// evaluation (`SER`). Where the middle has no sector, [`sector_fades`] says whether the
+/// round fades there.
 ///
 /// # Errors
 ///
@@ -492,22 +491,46 @@ pub(super) fn sector_sides(
     };
     let e = edgeuse::edge(brep, eu0)?
         .ok_or_else(|| SolidError::invalid_input(op, "edge use without edge"))?;
-    let interval = edge::interval(brep, e)?;
-    let at = |k: &Kernel, brep: &mut Brep, t: f64| {
-        sides_at(k, brep, [eu0, eu1], interval.evaluate(t), length, op)
+    let param = edge::interval(brep, e)?.evaluate(0.5);
+    Ok(match sides_at(k, brep, [eu0, eu1], param, length, op)? {
+        SectorAt::Sides(sides) => Some(sides),
+        SectorAt::None | SectorAt::Failed => None,
+    })
+}
+
+/// Not upstream (#22694, #12047): where [`sector_sides`] finds no sector at the edge's
+/// middle, whether the round fades to nothing there: the faces touch at the middle (their
+/// normals agree) and meet at an angle at the eighths of the edge ([`FADE_SAMPLES`]), on one
+/// side wherever they do. The point of the edge at its middle where it fades; `None` where
+/// the edge is smooth or osculates along its length, changes side, or an evaluation fails, as
+/// [`sector_sides`] refuses it.
+///
+/// # Errors
+///
+/// As [`sector_sides`]; those of evaluating the edge's curve.
+pub(super) fn sector_fades(
+    k: &Kernel,
+    brep: &mut Brep,
+    eus: [Option<EdgeuseId>; 2],
+    length: f64,
+    op: &'static str,
+) -> Result<Option<Point3>> {
+    let [Some(eu0), Some(eu1)] = eus else {
+        return Ok(None);
     };
-    match at(k, brep, 0.5)? {
-        SectorAt::Sides(sides) => return Ok(Some(sides)),
-        SectorAt::Failed => return Ok(None),
-        SectorAt::None => {}
+    let e = edgeuse::edge(brep, eu0)?
+        .ok_or_else(|| SolidError::invalid_input(op, "edge use without edge"))?;
+    let interval = edge::interval(brep, e)?;
+    let middle = interval.evaluate(0.5);
+    if !matches!(
+        sides_at(k, brep, [eu0, eu1], middle, length, op)?,
+        SectorAt::None
+    ) {
+        return Ok(None);
     }
-    // Not upstream (#22694): no sector at the middle, where the faces touch (a round
-    // fading to nothing there, the faces tangent along a line the edge crosses). The
-    // side is read where there is a sector, at the samples below; it must be one side
-    // wherever there is one, else the edge changes side and no round follows it.
     let mut found: Option<[f64; 2]> = None;
-    for t in SIDE_SAMPLES {
-        match at(k, brep, t)? {
+    for t in FADE_SAMPLES {
+        match sides_at(k, brep, [eu0, eu1], interval.evaluate(t), length, op)? {
             SectorAt::Sides(sides) => match found {
                 Some(seen) if seen != sides => return Ok(None),
                 _ => found = Some(sides),
@@ -516,12 +539,18 @@ pub(super) fn sector_sides(
             SectorAt::None => {}
         }
     }
-    Ok(found)
+    if found.is_none() {
+        return Ok(None);
+    }
+    let Some(curve) = edge::curve(brep, e)? else {
+        return Ok(None);
+    };
+    Ok(Some(curve.evaluate_point(k, middle)?))
 }
 
-/// Where [`sector_sides`] reads the sector when the edge's middle has none: the eighths of
-/// the edge's interval, its ends left out.
-const SIDE_SAMPLES: [f64; 6] = [0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
+/// Where [`sector_fades`] reads the sector away from the edge's middle: the eighths of the
+/// edge's interval, its ends left out.
+const FADE_SAMPLES: [f64; 6] = [0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
 
 /// The sector of [`sector_sides`] at one point of the edge.
 enum SectorAt {
@@ -708,11 +737,15 @@ pub fn constant_radius_from_edgeuse(
             r1.abs()
         }; // smos_Max
         let Some(sides) = sector_sides(k, brep, [Some(edgeuse), radial], length, OP)? else {
-            // Smooth, or no sector: can't fillet this.
-            return Err(SolidError::blend_trace(
-                OP,
-                TraceFailure::EdgeFacesTangent { dot: None },
-            ));
+            // Smooth, or no sector: can't fillet this. A round fading to nothing where the
+            // faces touch is named (not built yet, #22694).
+            let cause = match sector_fades(k, brep, [Some(edgeuse), radial], length, OP)? {
+                Some(at) => TraceFailure::RoundFades {
+                    at: [at.x, at.y, at.z],
+                },
+                None => TraceFailure::EdgeFacesTangent { dot: None },
+            };
+            return Err(SolidError::blend_trace(OP, cause));
         };
         let eu1 = radial.ok_or_else(|| SolidError::invalid_input(OP, "edge use without radial"))?;
         ([edgeuse, eu1], sides)
