@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "position: [x,y,z] on a face of a body (numbers, or length expressions the hole follows; a position on no face is refused: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
-            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is mirrored into it; ignored with sketch points unless single); ",
+            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
             "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
@@ -338,7 +338,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
-            "cs_diameter?, cs_angle?; ",
+            "cs_diameter?, cs_angle?, head_clearance?: length (countersink: cylindrical access pocket above the cone, from where the hole starts; e.g. 1 mm); ",
             "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
@@ -347,7 +347,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the wall first set to the thread's minor diameter (the middle of thread_class's limits, else the basic one; a taper thread's wall stays as drilled), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited)",
+            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
+            "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
         )),
     CommandSpec::new("solid.pipe", "Pipe", crate::checked!("solid.pipe", pipe)).begins_edit()
         .at("SOLID", "CREATE")
@@ -1231,11 +1232,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             )
         }
         // Sheet metal edges are named by the sheet model.
-        FeatureKind::SheetFlange { edges, .. } => {
+        FeatureKind::SheetFlange { edges, body, .. } => {
             let points: Vec<_> = edges.iter().map(|e| e.point).collect();
-            (Vec::new(), solidcraft_doc::sheet::sheet_edge_names(&s.model.state(), &solidcraft_doc::plain(&points)))
+            (
+                Vec::new(),
+                solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
+            )
         }
-        FeatureKind::SheetHem { edges, .. } => (Vec::new(), solidcraft_doc::sheet::sheet_edge_names(&s.model.state(), &solidcraft_doc::plain(edges))),
+        FeatureKind::SheetHem { edges, body, .. } => (
+            Vec::new(),
+            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
+        ),
         // A hole's reference edges (#37) are edges of the body it is drilled into.
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
             let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
@@ -2391,6 +2398,18 @@ fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft
     dir_expr_now(s, d, "direction", cmd)
 }
 
+/// Whether a hole redefined with `given` as its `direction` points another way than the
+/// `stored` one, both as they evaluate now. Two directions are the same when their unit vectors
+/// point one way to within the kernel's `same_direction` (about 0.008 degrees): a direction sent
+/// back as stored is the same, one the user typed differently is not. No direction, or one that
+/// cannot be read (the command refuses it itself), is not a change.
+pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirExpr, given: Option<&Value>) -> bool {
+    let Some(given) = given.filter(|v| !v.is_null()) else { return false };
+    let Ok((_, new)) = hole_direction_param(s, given, "solid.hole") else { return false };
+    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return false };
+    !solidcraft_kernel::points::same_direction([new.x, new.y, new.z], [old.x, old.y, old.z])
+}
+
 /// The direction `d` gives with the parameters now, each component a number without a unit;
 /// `key` names it in a refusal. One that uses no parameter is kept as numbers, normalized.
 fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
@@ -2522,7 +2541,7 @@ struct PickRow {
 
 /// What one body's edges near a pick are: the point in its frame, its distance from the pick on
 /// the exact curves and the edge there, whether any edge within reach is not a seam, and the
-/// edges within reach (polyline distance, seam, the direction leaving).
+/// edges within reach (curve-refined distance, seam, the direction leaving).
 struct RowHit {
     row: usize,
     q: Vec3,
@@ -2538,7 +2557,7 @@ struct RowHit {
 pub(crate) const NAMED_BODIES: usize = 8;
 
 /// A body's size, its edges' polylines and which of them are seams.
-type EdgeShape = (f64, Vec<Vec<Vec3>>, Vec<bool>, Option<solidcraft_geom::Mesh>);
+type EdgeShape = (f64, Vec<Vec<Vec3>>, Vec<bool>, Option<std::sync::Arc<solidcraft_geom::Mesh>>);
 
 /// How far a polyline is from `q`.
 fn polyline_dist(points: &[Vec3], q: Vec3) -> f64 {
@@ -2614,19 +2633,22 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
         let Some(b) = st.bodies.get(i) else { return };
         let size = b.body.size();
-        let tol = (size * 2e-3).max(1e-3);
-        // The display mesh flags seams (a smooth surface meeting itself, as down the side
-        // of a cylinder), which nobody means by a pick where they end.
-        let shape = match b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tol)) {
-            // An edge where the faces meet tangentially (the spans of a spline wall
-            // meeting) can't be blended either: nobody means it by a pick.
-            Ok(m) => Some((
+        // Use the display mesh (chord tolerance + DISPLAY_ANGLE) that viewport picking and the
+        // Fillet/Chamfer dialogs read, so small curved blends keep their interior arc points.
+        let m = b.mesh();
+        let shape = if !m.edges.is_empty() || !m.triangles.is_empty() {
+            // The display mesh flags seams (a smooth surface meeting itself, as down the side
+            // of a cylinder) and edges where faces meet tangentially, neither of which is meant
+            // by a pick.
+            Some((
                 size,
                 Vec::new(),
                 m.seams.iter().zip(&m.smooth_edges).map(|(s, t)| *s || *t).chain(m.seams.iter().skip(m.smooth_edges.len()).copied()).collect(),
                 Some(m),
-            )),
-            Err(_) => b.body.edges(tol).ok().map(|edges| (size, edges.into_iter().map(|e| e.points).collect(), Vec::new(), None)),
+            ))
+        } else {
+            let tol = (size * 2e-3).max(1e-3);
+            b.body.edges(tol).ok().map(|edges| (size, edges.into_iter().map(|e| e.points).collect(), Vec::new(), None))
         };
         if let Some(shape) = shape {
             shapes.insert(i, shape);
@@ -2705,7 +2727,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     // Decided only for the edges near the pick: it reads the faces' normals.
                     let seam =
                         seams.get(i).copied().unwrap_or(false) || mesh.as_ref().is_some_and(|m| m.tangent_join(i, solidcraft_geom::TANGENT_CHAIN));
-                    near.push((d, seam, leaving(points, q), i));
+                    near.push((i, d, seam, leaving(points, q)));
                     candidates.push((i, d, seam));
                 }
             }
@@ -2715,11 +2737,24 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             // Seams count only where nothing else is near.
             let edge_like = candidates.iter().any(|(_, _, seam)| !seam);
             let candidates: Vec<(usize, f64)> = candidates.into_iter().filter(|(_, _, seam)| !edge_like || !seam).map(|(i, d, _)| (i, d)).collect();
+            let near_poly = near.iter().map(|(_, d, ..)| *d).fold(f64::INFINITY, f64::min);
             let polyline = candidates.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+            let foot_limit = if polyline.is_finite() { polyline.max(near_poly) } else { near_poly } + 2.0 * chord + 1e-3;
+            let mut foots: std::collections::BTreeMap<usize, (f64, Vec3)> = std::collections::BTreeMap::new();
+            for &(i, d, ..) in &near {
+                if d <= foot_limit
+                    && let Some(foot) = edge_foot(&b.body, i, q)
+                {
+                    foots.insert(i, foot);
+                }
+            }
+            // Refine near-pick distances to the exact curves so a small or shallow curved edge
+            // isn't tied with an adjacent tangent edge by chord sag.
+            let near = near.into_iter().map(|(i, d, seam, dir)| (foots.get(&i).map_or(d, |(exact, _)| *exact), seam, dir, i)).collect();
             let (d, edge) = candidates
                 .iter()
                 .filter(|(_, d)| *d <= polyline + 2.0 * chord)
-                .map(|(i, d)| (edge_foot(&b.body, *i, q).map_or(*d, |(_, foot)| solidcraft_doc::apply_point(&r.frame, foot).dist(w)), *i))
+                .map(|(i, d)| (foots.get(i).map_or(*d, |(_, foot)| solidcraft_doc::apply_point(&r.frame, *foot).dist(w)), *i))
                 .fold((f64::INFINITY, None), |best, (d, i)| if d < best.0 { (d, Some(i)) } else { best });
             hits.push(RowHit { row: k, q, d, edge, edge_like, near });
         }
@@ -5513,6 +5548,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         Some(_) => Some(req_expr(cmd, p, "thread_depth")?),
     };
     let old_surface_start = p.get("old_surface_start").and_then(Value::as_bool).unwrap_or(false);
+    let mirror_outward = p.get("mirror_outward").and_then(Value::as_bool).unwrap_or(false);
     let measure_from = match p.get("measure_from") {
         None | Some(Value::Null) => solidcraft_doc::HoleMeasure::EntryFace,
         Some(Value::String(m)) if m == "entry_face" => solidcraft_doc::HoleMeasure::EntryFace,
@@ -5674,6 +5710,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None | Some(Value::Null)) => None,
         (None, v) => return Err(bad(cmd, format!("`bridge` {}", expr_problem(v)))),
     };
+    // Given but unreadable (`true`, a list, an empty text): refused, never a plain countersink.
+    let head_clearance = match (expr(p, "head_clearance"), p.get("head_clearance")) {
+        (Some(hc), _) => Some(hc),
+        (None, None | Some(Value::Null)) => None,
+        (None, v) => return Err(bad(cmd, format!("`head_clearance` {}", expr_problem(v)))),
+    };
     // A counterbore or countersink sized to the screw's head: `head` with `clearance`.
     let head = head_recess(s, cmd, p)?;
     let head_type = match &head {
@@ -5721,12 +5763,23 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 Some(_) => req_expr(cmd, p, "cs_angle")?,
             },
             tip_angle: expr(p, "tip_angle"),
+            head_clearance: head_clearance.clone(),
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
     };
     match (&kind, &bridge) {
         (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
+        _ => {}
+    }
+    match (&kind, &head_clearance) {
+        (solidcraft_doc::HoleKind::Countersink { .. }, Some(hc)) => {
+            let v = s.doc.eval(hc, Kind::Length).map_err(|err| bad(cmd, format!("head_clearance: {err}")))?;
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err(bad(cmd, "`head_clearance` must be non-negative"));
+            }
+        }
+        (_, Some(_)) => return Err(bad(cmd, "head_clearance needs type: countersink")),
         _ => {}
     }
     let far = hole_far_seat(s, cmd, p, &kind)?;
@@ -5791,6 +5844,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            mirror_outward,
             measure_from,
             auto_thread_diameter,
             // Never given: a hole made now is drilled as the command decides. Only the format note
@@ -7407,6 +7461,72 @@ mod corner_tests {
         let e = s.execute("solid.fillet", &json!({"edges": picks, "radius": 1, "edge_radii": 1, "tangent_chain": false})).unwrap_err().to_string();
         assert!(e.contains("one per picked edge"), "{e}");
         assert!(s.execute("solid.fillet", &json!({"edges": picks, "radius": 1, "edge_radii": [1, "30 deg"], "tangent_chain": false})).is_err());
+    }
+
+    #[test]
+    fn small_fillet_arc_midpoint_on_a_large_stepped_block_is_accepted_for_fillet_and_chamfer() {
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::api::record::Vec3;
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"corner": [15, 0, -40], "length": 400, "width": 60, "height": 40, "body_name": "B"}));
+        run(&mut s, "solid.box", &json!({"corner": [0, 20, -20], "length": 30, "width": 40, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.chamfer", &json!({"body": "B", "edges": [[7.5, 20, 0]], "distance": 5, "tangent_chain": false}));
+        run(&mut s, "solid.fillet", &json!({"body": "B", "edges": [[7.5, 25, 0]], "radius": 2, "tangent_chain": false}));
+
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let want_mid = Vec3::new(15.0, y_mid, z_mid);
+
+        let st = s.world_state().unwrap();
+        let mb = st.body("B").unwrap();
+        let before = solidcraft_kernel::measure(&mb.body).unwrap().volume;
+        let mesh = mb.mesh();
+        let arc_mid =
+            mesh.edges.iter().map(|pts| crate::pick_pieces::polyline_mid(pts)).min_by(|a, b| a.dist(want_mid).total_cmp(&b.dist(want_mid))).unwrap();
+        assert!(arc_mid.dist(want_mid) < 1e-6, "arc_mid {arc_mid:?} vs {want_mid:?}");
+
+        let edges = json!([[15.0, 12.0, 0.0], [arc_mid.x, arc_mid.y, arc_mid.z], [15.0, 22.0, -2.5]]);
+        for (cmd, size_key, pick, chain) in
+            [("solid.fillet", "radius", edges.clone(), true), ("solid.chamfer", "distance", json!([[arc_mid.x, arc_mid.y, arc_mid.z]]), false)]
+        {
+            let mut copy = s.scratch();
+            let reply = run(&mut copy, cmd, &json!({"body": "B", "edges": pick, size_key: 0.3, "tangent_chain": chain}));
+            if chain {
+                assert_eq!(reply["warning"], json!(null), "{cmd}: {reply}");
+            }
+            let body = copy.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{cmd}: {:?}", body.validity());
+            let after = solidcraft_kernel::measure(&body).unwrap().volume;
+            assert!((after - before).abs() > 0.01, "{cmd}: {after} vs {before}");
+        }
+    }
+
+    #[test]
+    fn shallow_tangent_arc_midpoint_on_a_large_body_is_not_confused_with_its_tangent_edge() {
+        let end_x = 380.0 + 10.0 * 12f64.to_radians().sin();
+        let end_y = 10.0 - 10.0 * 12f64.to_radians().cos();
+        let mid_x = 380.0 + 10.0 * 6f64.to_radians().sin();
+        let mid_y = 10.0 - 10.0 * 6f64.to_radians().cos();
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", &json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", &json!({"points": [[0.0, 0.0], [380.0, 0.0]], "closed": false}));
+        run(&mut s, "sketch.arc.center_point", &json!({"center": [380.0, 10.0], "start": [380.0, 0.0], "end": [end_x, end_y]}));
+        run(&mut s, "sketch.line", &json!({"points": [[end_x, end_y], [end_x, 40.0], [0.0, 40.0], [0.0, 0.0]], "closed": false}));
+        run(&mut s, "sketch.finish", &json!({}));
+        run(&mut s, "solid.extrude", &json!({"distance": 10.0, "body_name": "B"}));
+
+        let before = solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().volume;
+        for (cmd, size_key) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            let mut copy = s.scratch();
+            let reply = run(&mut copy, cmd, &json!({"body": "B", "edges": [[mid_x, mid_y, 10.0]], size_key: 0.5, "tangent_chain": true}));
+            assert_eq!(reply["warning"], json!(null), "{cmd}: {reply}");
+            let body = copy.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{cmd}: {:?}", body.validity());
+            let after = solidcraft_kernel::measure(&body).unwrap().volume;
+            assert!((after - before).abs() > 0.01, "{cmd}: {after} vs {before}");
+        }
     }
 }
 #[cfg(test)]

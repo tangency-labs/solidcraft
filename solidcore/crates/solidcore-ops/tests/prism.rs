@@ -16,8 +16,8 @@ use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
-    FillOptions, FillSide, PrismSection,
+    planar_regions_boolean, prism_equivalent, prism_section, region_area, region_place, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -234,6 +234,63 @@ fn a_ledge_shorter_than_the_tolerance_reads_back_as_one_region() {
         "{top:?}"
     );
     assert!((area(top) - area(&ledged)).abs() < 1e-9, "{}", area(top));
+}
+
+/// A 10 × 1 block with a strip `w` wide standing on one end up to y = 30, the end face of a
+/// widened sheet-metal wall (SolidCraft #24489): the strip's end is an edge no longer than the
+/// tolerance where `w` is no wider than it. The outline intersected or united with itself, from
+/// each of its starts, reads back whole, strip and all.
+#[test]
+fn a_strip_no_wider_than_the_tolerance_reads_back_whole() {
+    all_fixes();
+    for w in [0.0002, 0.0005, 0.001] {
+        for tol in [1e-4, 2.6e-4, 1e-3] {
+            for right in [false, true] {
+                let at = |x: f64, y: f64| if right { v(10.0 - x, y) } else { v(x, y) };
+                let mut corners = vec![
+                    at(0.0, 0.0),
+                    at(10.0, 0.0),
+                    at(10.0, 1.0),
+                    at(w, 1.0),
+                    at(w, 30.0),
+                    at(0.0, 30.0),
+                ];
+                if right {
+                    corners.reverse();
+                }
+                let r = Region2 {
+                    outer: Loop2::polygon(&corners),
+                    holes: vec![],
+                };
+                for s in 0..corners.len() {
+                    let mut turned = corners.clone();
+                    turned.rotate_left(s);
+                    let other = Region2 {
+                        outer: Loop2::polygon(&turned),
+                        holes: vec![],
+                    };
+                    for op in [BooleanOp::Intersect, BooleanOp::Union] {
+                        let out = planar_regions_boolean(
+                            std::slice::from_ref(&r),
+                            std::slice::from_ref(&other),
+                            op,
+                            tol,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("w {w} tol {tol} right {right} start {s} {op:?}: {e:?}")
+                        });
+                        assert_eq!(out.len(), 1, "w {w} tol {tol} {op:?}: {out:?}");
+                        assert!(closed(&out[0].outer, 1e-12), "{out:?}");
+                        assert!(
+                            (area(&out[0]) - (10.0 + 29.0 * w)).abs() < 1e-9,
+                            "w {w} tol {tol} {op:?}: {}",
+                            area(&out[0])
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A rectangle with a vertex in line with its right edge a hair beside a strip's edge, the
@@ -3242,4 +3299,37 @@ fn regions_apart_are_made_at_once_not_united_one_by_one() {
     assert_eq!(out.len(), 16, "{out:?}");
     assert!((out.iter().map(area).sum::<f64>() - 16.0 * 24.0).abs() < 1e-6);
     assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// A square with a round hole: a point in the material is inside, one in the hole or past the
+/// square outside, one on the square's side or on the hole's rim on the boundary, whichever loop
+/// it lies on; a point that is no number is refused.
+#[test]
+fn region_place_tells_material_hole_outside_and_boundary() {
+    let r = Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
+        holes: vec![Loop2::circle(v(5.0, 5.0), 2.0)],
+    };
+    assert_eq!(region_place(&r, v(1.0, 1.0)).unwrap(), RegionPlace::Inside);
+    assert_eq!(region_place(&r, v(5.0, 5.0)).unwrap(), RegionPlace::Outside);
+    assert_eq!(
+        region_place(&r, v(11.0, 5.0)).unwrap(),
+        RegionPlace::Outside
+    );
+    assert_eq!(
+        region_place(&r, v(10.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(0.0, 0.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(7.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert!(matches!(
+        region_place(&r, v(f64::NAN, 1.0)),
+        Err(Error::Argument)
+    ));
 }
