@@ -545,7 +545,12 @@ fn loop_to_sketch(prims: &[Prim], spec: &CellGridSpec) -> Option<Loop2> {
 
 /// The field's loops in the lattice frame (the sketch frame moved to the anchor and turned by
 /// the angle), welded at their joints.
-fn lattice_loops<K: Affine>(kernel: &K, field: &[Loop2], spec: &CellGridSpec, warnings: &mut Vec<String>) -> Result<(Vec<Loop>, Vec<exact::Edge>, bool), CellGridError> {
+fn lattice_loops<K: Affine>(
+    kernel: &K,
+    field: &[Loop2],
+    spec: &CellGridSpec,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Loop>, Vec<exact::Edge>, bool), CellGridError> {
     if field.len() > MAX_LOOPS {
         return Err(CellGridError::Field(format!("{} loops, more than the {MAX_LOOPS} allowed", field.len())));
     }
@@ -565,7 +570,8 @@ fn lattice_loops<K: Affine>(kernel: &K, field: &[Loop2], spec: &CellGridSpec, wa
         for seg in &lp.segs {
             check_seg(seg, MAX_COORD).map_err(wrong)?;
             edges.push(
-                exact::Edge::of(kernel, &exact::moved_seg(seg, turn, shift)).ok_or_else(|| wrong("has a curve too complex to measure to within 0.001 mm"))?,
+                exact::Edge::of(kernel, &exact::moved_seg(seg, turn, shift))
+                    .ok_or_else(|| wrong("has a curve too complex to measure to within 0.001 mm"))?,
             );
             match *seg {
                 Seg2::Line { a, b } => prims.push(Prim::line(a, b)),

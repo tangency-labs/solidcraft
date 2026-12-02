@@ -563,7 +563,12 @@ fn hit_kinds(region: &Region, cell: &[Prim], pieces: &[(Vec<Prim>, f64)]) -> (bo
 /// [`CellGridError::Layout`] when a cell overlaps a neighbour or comes nearer than the web,
 /// [`CellGridError::Field`] for a field that is refused, [`CellGridError::TooManyCells`] when the
 /// field reaches more than [`MAX_CELLS`] lattice cells.
-pub fn plan_sketch<K: solidcraft_kernel_api::Affine>(kernel: &K, field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
+pub fn plan_sketch<K: solidcraft_kernel_api::Affine>(
+    kernel: &K,
+    field: &[Loop2],
+    cell: &SketchCell,
+    spec: &CellGridSpec,
+) -> Result<CellGridPlan, CellGridError> {
     let prep = prepare(cell, spec)?;
     let mut warnings = Vec::new();
     let (loops, edges, flattened) = lattice_loops(kernel, field, spec, &mut warnings)?;

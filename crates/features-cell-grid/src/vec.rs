@@ -147,6 +147,7 @@ pub(crate) mod det {
         y.atan2(x)
     }
     /// `acos x`.
+    #[cfg(test)]
     pub(crate) fn acos(x: f64) -> f64 {
         x.acos()
     }
@@ -155,6 +156,7 @@ pub(crate) mod det {
         x.hypot(y)
     }
     /// `x^y`.
+    #[cfg(test)]
     pub(crate) fn powf(x: f64, y: f64) -> f64 {
         x.powf(y)
     }

@@ -28,7 +28,11 @@ fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Resul
     crate::plan_sketch(&Solidcore, field, cell, spec)
 }
 
-fn lattice_loops(field: &[Loop2], spec: &CellGridSpec, warnings: &mut Vec<String>) -> Result<(Vec<Loop>, Vec<crate::exact::Edge>, bool), CellGridError> {
+fn lattice_loops(
+    field: &[Loop2],
+    spec: &CellGridSpec,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Loop>, Vec<crate::exact::Edge>, bool), CellGridError> {
     crate::lattice_loops(&Solidcore, field, spec, warnings)
 }
 
