@@ -1,7 +1,10 @@
 //! Endplate Connectors: a reusable end plate type applied to many frame member ends, each end
 //! getting an end plate (and a face plate when the type has one) drilled with the type's holes.
-use crate::{DocError, Document, Expr, Feature, ModelState, PlaneRef, Result};
+use crate::{DocError, Document, Expr, Feature, ModelState, PlaneRef, Result, frame};
 use serde::{Deserialize, Serialize};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 /// Most ends one Endplate Connector fits.
 pub const MAX_ENDS: usize = 256;
@@ -107,6 +110,126 @@ pub struct Variant {
 
 impl crate::walk::Walk for Variant {}
 
+/// A plate's numbers, evaluated (mm). `ch` = [corner, top, bottom, hole_top, hole_bottom].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlateNums {
+    pub x0: f64,
+    pub x1: f64,
+    pub y0: f64,
+    pub y1: f64,
+    pub t: f64,
+    pub hole: f64,
+    pub slot: f64,
+    pub ch: [f64; 5],
+}
+
+/// A hole's centre on the plate, evaluated, and whether its slot runs along y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoleAt {
+    pub x: f64,
+    pub y: f64,
+    pub vertical: bool,
+}
+
+/// The ends of a hole's slot centreline, `slot` apart (the same point twice for a round hole).
+fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
+    let half = if h.vertical { Vec2::new(0.0, slot / 2.0) } else { Vec2::new(slot / 2.0, 0.0) };
+    let c = Vec2::new(h.x, h.y);
+    (c - half, c + half)
+}
+
+/// A hole's clockwise loop: a circle of radius `r` round `a` when `a == b`, else the stadium
+/// round the centreline `a`–`b` (two lines and two half circles).
+fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
+    if a.dist(b) < 1e-9 {
+        return Loop2::circle(a, r).reversed();
+    }
+    let along = (b - a).angle();
+    let side = |c: Vec2, angle: f64| c + Vec2::new(angle.cos(), angle.sin()) * r;
+    let (right, left) = (along - FRAC_PI_2, along + FRAC_PI_2);
+    Loop2 {
+        segs: vec![
+            Seg2::Line { a: side(a, right), b: side(b, right) },
+            Seg2::Arc { center: b, radius: r, start: right, sweep: PI },
+            Seg2::Line { a: side(b, left), b: side(a, left) },
+            Seg2::Arc { center: a, radius: r, start: left, sweep: PI },
+        ],
+    }
+    .reversed()
+}
+
+/// The plate as a region in plate coordinates: its outline with 45° corner chamfers of `ch[0]`
+/// (counter-clockwise), less a round hole of diameter `hole` at each of `holes`, or a slot
+/// `slot` long centre to centre (clockwise). Refuses a plate under 1 mm across, a corner
+/// chamfer over half its shorter side, more than [`MAX_HOLES`] holes, and holes that cross the
+/// plate's edge or each other, naming them by number from 1.
+pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
+    let invalid = DocError::Invalid;
+    if [p.x0, p.x1, p.y0, p.y1, p.hole, p.slot, p.ch[0]].iter().any(|v| !v.is_finite()) || holes.iter().any(|h| !(h.x.is_finite() && h.y.is_finite()))
+    {
+        return Err(invalid("the plate's sizes and hole positions must be finite numbers".into()));
+    }
+    let (w, h) = (p.x1 - p.x0, p.y1 - p.y0);
+    if w < 1.0 || h < 1.0 {
+        return Err(invalid(format!("the plate must be at least 1 mm each way (it is {} × {} mm)", frame::short(w), frame::short(h))));
+    }
+    let c = p.ch[0];
+    if !(0.0..=w.min(h) / 2.0).contains(&c) {
+        return Err(invalid(format!(
+            "the corner chamfer ({} mm) must be from 0 to half the plate's shorter side ({} mm)",
+            frame::short(c),
+            frame::short(w.min(h) / 2.0)
+        )));
+    }
+    if p.hole <= 0.0 {
+        return Err(invalid("the hole diameter must be more than 0".into()));
+    }
+    if p.slot < 0.0 {
+        return Err(invalid("the slot length can't be negative".into()));
+    }
+    if holes.len() > MAX_HOLES {
+        return Err(invalid(format!("a plate has at most {MAX_HOLES} holes")));
+    }
+    let (x0, x1, y0, y1) = (p.x0, p.x1, p.y0, p.y1);
+    let mut pts: Vec<Vec2> = [(x0 + c, y0), (x1 - c, y0), (x1, y0 + c), (x1, y1 - c), (x1 - c, y1), (x0 + c, y1), (x0, y1 - c), (x0, y0 + c)]
+        .into_iter()
+        .map(|(x, y)| Vec2::new(x, y))
+        .collect();
+    // No chamfer, or one of half a side: corners that coincide become one.
+    pts.dedup_by(|a, b| a.dist(*b) < 1e-9);
+    if let (Some(first), Some(last)) = (pts.first(), pts.last())
+        && pts.len() > 1
+        && first.dist(*last) < 1e-9
+    {
+        pts.pop();
+    }
+    let outer = Loop2::polygon(&pts);
+    let r = p.hole / 2.0;
+    const CLEAR: f64 = 1e-6;
+    let ends: Vec<(Vec2, Vec2)> = holes.iter().map(|h| slot_ends(h, p.slot)).collect();
+    // The outline is convex, so a hole is inside it when both ends of its centreline are more
+    // than `r` inside every edge (on its left: the outline runs counter-clockwise).
+    for (i, (a, b)) in ends.iter().enumerate() {
+        let inside = outer.segs.iter().all(|s| match *s {
+            Seg2::Line { a: s0, b: s1 } => [a, b].iter().all(|q| (s1 - s0).cross(**q - s0) > (r + CLEAR) * s0.dist(s1)),
+            _ => true,
+        });
+        if !inside {
+            return Err(invalid(format!("Hole {} crosses the plate's edge", i + 1)));
+        }
+    }
+    let to3 = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
+    for (i, (a, b)) in ends.iter().enumerate() {
+        for (j, (c, d)) in ends.iter().enumerate().skip(i + 1) {
+            let (m, n) = solidcraft_geom::mesh_distance::closest_on_segments(to3(*a), to3(*b), to3(*c), to3(*d));
+            if m.dist(n) <= 2.0 * r + CLEAR {
+                return Err(invalid(format!("Holes {} and {} overlap", i + 1, j + 1)));
+            }
+        }
+    }
+    Ok(Region2 { outer, holes: ends.iter().map(|(a, b)| hole_loop(*a, *b, r)).collect() })
+}
+
 /// Builds the plates of a `FrameEndPlate` feature.
 pub(crate) fn evaluate(
     _doc: &Document,
@@ -123,7 +246,6 @@ mod tests {
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
     use solidcore_record::{Plane, Vec3};
-    use solidcraft_geom::prelude::*;
 
     fn e(s: &str) -> Expr {
         Expr::from(s)
@@ -139,6 +261,65 @@ mod tests {
             hole: None,
             chamfer: Chamfers { corner: e("5"), top: e("1"), bottom: e("0"), hole_top: e("0.5"), hole_bottom: e("0") },
         }
+    }
+
+    fn nums(slot: f64) -> PlateNums {
+        PlateNums { x0: -60.0, x1: 60.0, y0: -100.0, y1: 100.0, t: 12.0, hole: 18.0, slot, ch: [10.0, 0.0, 0.0, 0.0, 0.0] }
+    }
+
+    fn at(x: f64, y: f64, vertical: bool) -> HoleAt {
+        HoleAt { x, y, vertical }
+    }
+
+    #[test]
+    fn plate_region_area_is_rectangle_less_corners_and_holes() {
+        let r = plate_region(&nums(0.0), &[at(-30.0, 50.0, false), at(30.0, -50.0, false)]).unwrap();
+        let want = 120.0 * 200.0 - 4.0 * (10.0 * 10.0 / 2.0) - 2.0 * std::f64::consts::PI * 9.0 * 9.0;
+        assert!((r.area() - want).abs() < 1e-6 * want, "area {} want {want}", r.area());
+        assert!(r.outer.signed_area() > 0.0 && r.outer.segs.len() == 8);
+        assert!(r.holes.iter().all(|h| h.signed_area() < 0.0) && r.holes.len() == 2);
+    }
+
+    #[test]
+    fn slotted_holes_run_along_y_when_vertical() {
+        let size = |vertical| {
+            let r = plate_region(&nums(30.0), &[at(0.0, 0.0, vertical)]).unwrap();
+            let lp = r.holes.first().unwrap();
+            assert!(lp.signed_area() < 0.0 && lp.is_closed(1e-9));
+            let b = lp.polyline(1e-4).bounds();
+            (b.max.x - b.min.x, b.max.y - b.min.y)
+        };
+        let (w, h) = size(true);
+        assert!((w - 18.0).abs() < 1e-3 && (h - 48.0).abs() < 1e-3, "{w} x {h}");
+        let (w, h) = size(false);
+        assert!((w - 48.0).abs() < 1e-3 && (h - 18.0).abs() < 1e-3, "{w} x {h}");
+    }
+
+    #[test]
+    fn holes_crossing_the_edge_or_each_other_are_refused() {
+        let err = plate_region(&nums(0.0), &[at(55.0, 0.0, false)]).unwrap_err().to_string();
+        assert!(err.contains("Hole 1 crosses the plate's edge"), "{err}");
+        let err = plate_region(&nums(0.0), &[at(0.0, 0.0, false), at(10.0, 0.0, false)]).unwrap_err().to_string();
+        assert!(err.contains("Holes 1 and 2 overlap"), "{err}");
+        // A slot reaching the edge, and slots crossing at right angles, are refused too.
+        assert!(plate_region(&nums(30.0), &[at(0.0, 80.0, true)]).is_err());
+        assert!(plate_region(&nums(30.0), &[at(0.0, 0.0, true), at(0.0, 30.0, false)]).is_err());
+        // A corner chamfer cuts into a hole near the corner.
+        assert!(plate_region(&nums(0.0), &[at(-50.0, 90.0, false)]).is_err());
+        let bad = |f: fn(&mut PlateNums)| {
+            let mut p = nums(0.0);
+            f(&mut p);
+            plate_region(&p, &[]).is_err()
+        };
+        assert!(bad(|p| p.x1 = p.x0 + 0.5));
+        assert!(bad(|p| p.ch[0] = 61.0));
+        assert!(bad(|p| p.hole = 0.0));
+        assert!(bad(|p| p.y1 = f64::NAN));
+        assert!(plate_region(&nums(0.0), &vec![at(0.0, 0.0, false); MAX_HOLES + 1]).is_err());
+        // A chamfer of half the shorter side leaves a hexagon, not zero-length edges.
+        let mut p = nums(0.0);
+        p.ch[0] = 60.0;
+        assert_eq!(plate_region(&p, &[]).unwrap().outer.segs.len(), 6);
     }
 
     #[test]
