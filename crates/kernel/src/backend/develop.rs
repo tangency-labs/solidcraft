@@ -60,6 +60,7 @@ fn joint_refusal(r: ops::JointRefusal) -> JointRefusal {
         ops::JointRefusal::TornEnd => JointRefusal::TornEnd,
         ops::JointRefusal::OutlineEnd => JointRefusal::OutlineEnd,
         ops::JointRefusal::OutlineFit => JointRefusal::OutlineFit,
+        ops::JointRefusal::CutFit => JointRefusal::CutFit,
         ops::JointRefusal::NoFrame => JointRefusal::NoFrame,
     }
 }
