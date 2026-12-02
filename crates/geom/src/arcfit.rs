@@ -15,7 +15,8 @@
 use crate::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
+use crate::profile::MAX_BEZIER_DEGREE;
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
 /// Most pieces one segment is fitted with.
 pub const MAX_FIT_PIECES: usize = 2048;
@@ -164,7 +165,7 @@ impl Seg2ArcFit for Seg2 {
         let mut steps = 0usize;
         while let Some((t0, t1, depth)) = todo.pop() {
             steps += 1;
-            if cap.is_some_and(|cap| steps > 4 * cap) {
+            if cap.is_some_and(|cap| steps > cap.saturating_mul(4)) {
                 return None;
             }
             let (p0, p1) = (self.point_at(t0), self.point_at(t1));
