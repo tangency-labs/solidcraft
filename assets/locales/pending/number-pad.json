@@ -1,0 +1,9 @@
+{
+  "en": {
+    "ui.number_pad_backspace": "Delete",
+    "ui.number_pad_cancel": "Cancel",
+    "ui.number_pad_clear": "Clear",
+    "ui.number_pad_enter": "Enter",
+    "ui.number_pad_keyboard": "Keyboard"
+  }
+}

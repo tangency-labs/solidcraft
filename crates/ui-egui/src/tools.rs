@@ -526,7 +526,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     // A click away dismisses the inline editor; it must not also pick the first entity of
     // the next dimension before that cancellation has been processed. The type-first value
     // of the Dimension tool takes clicks itself (a second pick, or where its text goes).
-    if crate::dim_view::editing() && crate::dim_view::live().is_none() {
+    if crate::dim_view::editing() && (crate::dim_view::live().is_none() || crate::dim_view::on_pad(pos)) {
         return;
     }
     let Some(mut tool) = app.tool.take() else { return };
