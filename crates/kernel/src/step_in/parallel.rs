@@ -168,7 +168,18 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     if *m == IDENTITY {
         return Ok(body.clone());
     }
-    Ok(crate::ops::transform_matrix(body, *m)?.without_history())
+    let moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    // A move keeps which shell encloses the others: a part whose SMLib form has that order proven
+    // gives its copy the form at once, on this worker, rather than have it proven again by casting
+    // rays when the copy is first sent to SMLib.
+    let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
+    if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
+        let _span = solidcraft_profile::span("import", "step.place_form");
+        if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
+            moved.smlib.keep(form, moved.smlib.releases());
+        }
+    }
+    Ok(moved)
 }
 
 /// A solid item read with the STEP reader into its schema 4 record, then into SMLib as given,
@@ -190,12 +201,23 @@ pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result:
 /// turned over (exactly, on the record) and they are turned back on SMLib's body: the body faces
 /// as the file does, and each of its faces is known to be the record's face it was.
 pub(super) fn solid_part(solid: &solidcore_step::topology::Solid) -> std::result::Result<Part, Failure> {
-    record_part(&solid.brep, &solid.face_origin, solid.sheet)
+    record_part_with(&solid.brep, &solid.face_origin, solid.sheet, solid.enclosing_shell_first)
 }
 
 /// [`solid_part`] of a record given as plain data: the record, the file face each of its faces
 /// is, and whether it is a sheet.
 pub(super) fn record_part(record: &solidcore_record::brep::Brep, face_origin: &[u64], sheet: bool) -> std::result::Result<Part, Failure> {
+    record_part_with(record, face_origin, sheet, false)
+}
+
+/// [`record_part`] of a record whose regions list their enclosing shell first
+/// (`enclosing_first`, [`solidcore_step::topology::Solid::enclosing_shell_first`]).
+fn record_part_with(
+    record: &solidcore_record::brep::Brep,
+    face_origin: &[u64],
+    sheet: bool,
+    enclosing_first: bool,
+) -> std::result::Result<Part, Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
     let r = record;
     let mut reversed = vec![false; r.faces.len()];
@@ -223,13 +245,14 @@ pub(super) fn record_part(record: &solidcore_record::brep::Brep, face_origin: &[
         let (natural, to_record) = turn(&as_read, &|f| reversed.get(f).copied().unwrap_or(false)).map_err(failed)?;
         // SMLib names a face it refuses by its index in the record it was given, `natural`'s.
         let natural_origin: Vec<u64> = to_record.iter().map(|f| face_origin.get(*f).copied()).collect::<Option<_>>().unwrap_or_default();
-        let (smlib, of_natural, split) = smlib_body(natural.record()).map_err(|f| Failure { msg: name_record_face(&f.msg, &natural_origin), ..f })?;
+        let (smlib, of_natural, split) =
+            smlib_body(natural.record(), false).map_err(|f| Failure { msg: name_record_face(&f.msg, &natural_origin), ..f })?;
         let record_of = |k: usize| of_natural.get(k).and_then(|j| to_record.get(*j)).copied();
         let (back, from) = turn(&smlib, &|k| record_of(k).and_then(|f| reversed.get(f)).copied().unwrap_or(false)).map_err(failed)?;
         let of_record = from.iter().map(|k| record_of(*k)).collect::<Option<Vec<usize>>>().ok_or_else(renumbered)?;
         (back.without_history(), of_record, split)
     } else {
-        let (body, of_record, split) = smlib_body(r).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
+        let (body, of_record, split) = smlib_body(r, enclosing_first).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
         (body, of_record, split)
     };
     // The file's faces are the record's, however many faces SMLib's body has.
@@ -243,9 +266,9 @@ fn renumbered() -> Failure {
 }
 
 /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
-fn smlib_body(record: &solidcore_record::brep::Brep) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
+fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
-    let (brep, smlib_order) = crate::native::smlib_record_ordered(record).map_err(failed)?;
+    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
     let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {

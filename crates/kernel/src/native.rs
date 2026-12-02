@@ -298,8 +298,22 @@ pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidc
 pub(crate) fn smlib_record_ordered(
     record: &solidcore_record::brep::Brep,
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+    smlib_record_ordered_with(record, false)
+}
+
+/// [`smlib_record_ordered`], keeping the record's shell order as proven where `enclosing_first`
+/// ([`solidcraft_smlib::Brep::from_record_enclosing_first`]).
+pub(crate) fn smlib_record_ordered_with(
+    record: &solidcore_record::brep::Brep,
+    enclosing_first: bool,
+) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
-    let brep = solidcraft_smlib::Brep::from_record(record, true).map_err(|e| KernelError::smlib("SMLib", e))?;
+    let brep = if enclosing_first {
+        solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
+    } else {
+        solidcraft_smlib::Brep::from_record(record, true)
+    }
+    .map_err(|e| KernelError::smlib("SMLib", e))?;
     let order = numbering(record, &brep);
     Ok((brep, order))
 }

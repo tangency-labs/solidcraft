@@ -35,6 +35,38 @@ reply carries its own profile while recording.
 
 # Design loading
 
+## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
+
+SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
+(`BREP_WITH_VOIDS`) names its outer shell and its voids, and the reader lists the outer shell
+first. SMLib was not told so: making its body of the record, it proved the order again
+(`put_enclosing_shells_first`), one containment test per void, each casting rays from the void
+through the faces of the outer shell. The work grows with the voids times the outer shell's faces:
+in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
+
+The reader now says when the order is the file's and certain: a solid with voids whose outer
+shell was certified to face out and every void into its cavity
+(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
+with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+test, and the body says its order is proven. A copy of the part moved to another place keeps it
+too. Whether each void really lies inside the outer shell is still the modelling check's to say,
+as for any body.
+
+`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
+of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
+20 threads, `profiling` build):
+
+| SMLib's body made | Containment tests | Median | Range |
+|---|---:|---:|---:|
+| Proving the order | 100 | 1,706 ms | 1,689–1,851 ms |
+| Keeping the file's order | 0 | 21 ms | 19–22 ms |
+
+Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_order_proven`
+(`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
+order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
+3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 
 A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to
