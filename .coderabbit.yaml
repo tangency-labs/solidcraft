@@ -94,7 +94,7 @@ reviews:
         through a kernel call: per solidcore/docs/layers.md it becomes a kernel primitive with its
         own tests, and ops calls it.
 
-    - path: "solidcore/crates/solidcore/src/blend/**"
+    - path: "solidcore/crates/solidcore-kernel/src/blend/**"
       instructions: |
         Fillets, chamfers, corners and setbacks: docs/generic-blend.md. They are one rolling-ball
         construction (spine, rails, section, ends, corners, fold check, overflow); a failing case
@@ -107,7 +107,7 @@ reviews:
         the same two faces, or the blend refuses. A size that does not fit is refused naming the
         size that does.
 
-    - path: "solidcore/crates/solidcore/src/boolean/**"
+    - path: "solidcore/crates/solidcore-kernel/src/boolean/**"
       instructions: |
         Booleans: docs/booleans.md. The result is the regularized set operation decided on the
         exact surfaces, or a typed refusal. Every decision point (a ray hit, a step-off point, an
@@ -117,7 +117,7 @@ reviews:
         surface's definition. Angle cut-offs and sampled coincidence are open work in the doc;
         flag new ones standing in for a proof.
 
-    - path: "solidcore/crates/solidcore/src/offset/**"
+    - path: "solidcore/crates/solidcore-kernel/src/offset/**"
       instructions: |
         Offset, shell and thicken: docs/offset-and-shell.md. A face's offset is the offset of its
         definition S, never of its net B: exact for the analytic kinds, certified otherwise. Where
@@ -129,13 +129,13 @@ reviews:
         reach, arrangement, winding-number cavity rule, extraction) is the design; flag work that
         extends the old executive instead of it.
 
-    - path: "solidcore/crates/solidcore/src/sweep/**"
+    - path: "solidcore/crates/solidcore-kernel/src/sweep/**"
       instructions: |
         Swept surfaces and threads: docs/procedural-sweep.md. A sweep is its definition (profile,
         path, frame); its net is exact where the doc says so and certified otherwise. Check a
         change against the doc's invariants and its exact-net cases.
 
-    - path: "solidcore/crates/solidcore/src/intersect/**"
+    - path: "solidcore/crates/solidcore-kernel/src/intersect/**"
       instructions: &ssi |
         Surface/surface intersection: docs/ssi.md. Curves come from closed forms where they exist
         (line, circle, ellipse) and are traced otherwise; tangent contacts and branch points are
@@ -146,7 +146,7 @@ reviews:
     - path: "solidcore/crates/solidcore-ssi/**"
       instructions: *ssi
 
-    - path: "solidcore/crates/solidcore/src/topology/**"
+    - path: "solidcore/crates/solidcore-kernel/src/topology/**"
       instructions: &validity |
         B-rep validity, tolerances and healing: docs/validity-and-tolerances.md. A tolerance may
         grow only to a bound: for imported data, to an enclosed (not sampled) gap, recorded; for a
@@ -154,7 +154,7 @@ reviews:
         means the construction is wrong: refuse, or recompute the curve from its surfaces'
         intersection. No tube or ball may reach an entity it does not bound. A seam is an edge; a
         face crossing its surface's seam carries it.
-    - path: "solidcore/crates/solidcore/src/heal/**"
+    - path: "solidcore/crates/solidcore-kernel/src/heal/**"
       instructions: *validity
 
     - path: "solidcore/crates/solidcore-tess/**"
