@@ -2590,6 +2590,20 @@ impl SolveApp {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
+            // The History timeline bar is a panel of the layout: closing it from its host menu
+            // left no way back, so this command opens or closes it (#25216). If the layout refuses
+            // the reopen (e.g. dock full or panel unavailable), propagate the error so the caller
+            // and status bar see the failure instead of reporting success.
+            Ok(v) if id == "view.timeline" => {
+                let visible = v.get("visible").and_then(Value::as_bool).unwrap_or(!timeline::panel_open(self));
+                if visible {
+                    panel_runtime::reopen_history_panel(self).map(|()| v).map_err(solidcraft_engine::panels::commands::error_text)
+                } else {
+                    self.ui.show_timeline = false;
+                    browser::close_shared_panel(self, "history");
+                    Ok(v)
+                }
+            }
             r => r,
         };
         let r = r.and_then(|value| {
@@ -3231,6 +3245,7 @@ impl SolveApp {
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
+                | "view.timeline"
                 | "view.parts_library"
                 | "view.next_tab"
                 | "view.previous_tab"
