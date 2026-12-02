@@ -566,6 +566,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn family_line_normalization_large_pocket_plate() {
+        use solidcraft_kernel::api::Vec2;
+        use solidcraft_sketch::LinkGeom;
+        // A plate outline and 600 disjoint square pockets. Split every straight
+        // side at its midpoint to represent coplanar face subdivision: 4808
+        // input pieces exceed the former pairwise-work cap, and yield 2404 sides.
+        let mut geometry = Vec::new();
+        let mut expected = Vec::new();
+        let pockets = (0..600).map(|i| ((i % 30) as f64 * 4., (i / 30) as f64 * 4., 2.));
+        for (x, y, size) in std::iter::once((-2., -2., 130.)).chain(pockets) {
+            let corners = [Vec2::new(x, y), Vec2::new(x + size, y), Vec2::new(x + size, y + size), Vec2::new(x, y + size)];
+            for side in 0..4 {
+                let a = corners[side];
+                let b = corners[(side + 1) % 4];
+                let midpoint = (a + b) * 0.5;
+                geometry.extend([LinkGeom::Line(a, midpoint), LinkGeom::Line(midpoint, b)]);
+                expected.push(LinkGeom::Line(a, b));
+            }
+        }
+        assert_eq!(super::super::merge_family_lines(geometry).unwrap(), expected);
+
+        // Nearby endpoints in adjacent grid cells must still meet.
+        let epsilon = f64::EPSILON * 32.;
+        let a = Vec2::new(1. - epsilon, 0.);
+        let b = Vec2::new(1. + epsilon, 0.);
+        assert_eq!(
+            super::super::merge_family_lines(vec![LinkGeom::Line(Vec2::ZERO, a), LinkGeom::Line(b, Vec2::new(2., 0.))]).unwrap(),
+            vec![LinkGeom::Line(Vec2::ZERO, Vec2::new(2., 0.))]
+        );
+    }
+
     fn rectangles() -> Mesh {
         let mut mesh = Mesh::default();
         for (x, y) in [(40.0, 30.0), (38.0, 28.0), (4.0, 2.0)] {
