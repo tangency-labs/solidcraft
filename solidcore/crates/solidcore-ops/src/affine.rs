@@ -552,13 +552,6 @@ pub fn span_along(
 /// [`square_plane_offset`].
 const OP_AXIS: &str = "affine";
 
-/// The kernel's zone tolerance for a model of size `size` (mm): the distance below which two
-/// points of such a model are one.
-#[must_use]
-pub fn zone_tolerance_for_size(size: f64) -> f64 {
-    solidcore::geom::tol::size_estimate_to_zone_tol_3d(size)
-}
-
 /// The reason of [`Error::Refused`] for a number not finite.
 pub const REFUSED_NOT_FINITE: &str = "a number is not finite";
 /// The reason of [`Error::Refused`] for an axis with no direction.

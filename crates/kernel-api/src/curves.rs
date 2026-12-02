@@ -4,7 +4,7 @@
 //! values are the record's (`solidcore_record::brep`, `solidcore_record::curve_query`,
 //! `solidcore_record::projection`), so the application holds no kernel type.
 
-use cad_values::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
@@ -57,10 +57,6 @@ pub trait Curves: Backend {
     /// circle's angles, a line's fraction). `None` where the two forms cannot be matched.
     fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]>;
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused>;
-    /// The point of `curve` at parameter `t` in its own parameter, for every kind of curve
-    /// (including a traced intersection curve). `None` where `t` is not finite or the curve does
-    /// not evaluate there.
-    fn curve_point(&self, curve: &Curve, t: f64) -> Option<Vec3>;
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;

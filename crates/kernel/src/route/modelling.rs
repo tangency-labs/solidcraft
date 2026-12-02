@@ -2,7 +2,7 @@
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, FootBlendEdge, Helix, Modelling, OpKind, Primitive, RailFit, RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Helix, Modelling, OpKind, Primitive, RailFit, RevolveSides, Taper, TrimKeep,
 };
 
 use crate::{PathSeg, PointPath, SplitTool, SweepControl};
@@ -579,22 +579,6 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     }
     match which(OpKind::Chamfer) {
         Which::Solidcore => Solidcore.chamfer(body, edges, distance),
-    }
-}
-
-/// The blends along `edges` built as bodies of their own: one per body that has edges, in the
-/// order of `bodies`, each with section arc height `sagitta` over the chord between the toes
-/// (above 0 convex, below 0 concave, 0 flat).
-pub fn foot_blend_bodies(bodies: &[&Body], edges: &[FootBlendEdge], sagitta: f64) -> Result<Vec<Body>> {
-    match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.foot_blend_bodies(bodies, edges, sagitta),
-    }
-}
-
-/// The arc length of the blend along edge `edge` of `body` in each of `spans`.
-pub fn foot_blend_span_lengths(body: &Body, edge: usize, spans: &[(f64, f64)]) -> Result<Vec<f64>> {
-    match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.foot_blend_span_lengths(body, edge, spans),
     }
 }
 

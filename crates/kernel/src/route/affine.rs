@@ -3,7 +3,7 @@
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{Affine, OpKind};
+use solidcraft_kernel_api::{Affine, OpKind, Probes};
 
 pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad};
 
@@ -206,7 +206,7 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
 #[must_use]
 pub fn zone_tolerance_for_size(size: f64) -> f64 {
     match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.zone_tolerance_for_size(size),
+        Which::Solidcore => Probes::zone_tolerance_for_size(&Solidcore, size),
     }
 }
 

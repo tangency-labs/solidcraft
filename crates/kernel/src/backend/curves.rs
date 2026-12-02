@@ -5,7 +5,7 @@ use solidcore_ops::{curve, curve_fit, fit_projection, pcurve, point_identity, sp
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::{CurveRefused, CurveSample, Curves};
 
 use super::Solidcore;
@@ -54,10 +54,6 @@ impl Curves for Solidcore {
 
     fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
         solidcore_ops::label::curve_interval(curve, nurbs, interval)
-    }
-
-    fn curve_point(&self, curve: &Curve, t: f64) -> Option<Vec3> {
-        solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?.point(t).map(Vec3::from)
     }
 
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
