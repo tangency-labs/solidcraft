@@ -1929,6 +1929,7 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
     });
     if key == Some(crate::ui_kit::PadKey::Keyboard) {
         PAD_OFF.set(e.opened);
+        crate::touch_keyboard::allow(ui.ctx(), id);
     }
     let len = e.expr.chars().count();
     let selection = e.selection.map_or((len, len), |r| (r.primary.index.0, r.secondary.index.0));

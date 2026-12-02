@@ -2202,3 +2202,26 @@ fn number_pad_keys_are_finger_sized_and_report_their_key() {
     let _ = frame(pointer(eight, true));
     assert_eq!(frame(pointer(eight, false)).0, Some(PadKey::Insert("8")));
 }
+
+/// A value box holding the keyboard is a value field the number pad can type into; a plain text
+/// cell holding it is not.
+#[test]
+fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
+    let ctx = context();
+    let (value_id, text_id) = (egui::Id::unique("pad_value_box"), egui::Id::unique("pad_text_cell"));
+    let focused = |id: egui::Id| {
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (mut value, mut text) = ("10".to_owned(), "Bracket".to_owned());
+        let mut seen = None;
+        for _ in 0..2 {
+            let _ = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                canvas_value_field(ui, value_id, &mut value, false, "");
+                cell_editor(ui, text_id, &mut text, "", false);
+                seen = focused_value_field(ui.ctx());
+            });
+        }
+        seen
+    };
+    assert_eq!(focused(value_id), Some(value_id));
+    assert_eq!(focused(text_id), None);
+}

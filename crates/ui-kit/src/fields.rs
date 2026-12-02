@@ -1294,6 +1294,7 @@ fn editor_with(
     let completed = completion && expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, value));
     if completion {
         super::note_numeric_edit(ui, &response, Some(value), response.changed(), completed);
+        super::note_value_focus(ui.ctx(), &response);
     }
     (!completed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)), response.changed(), response)
 }
@@ -2789,6 +2790,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     let mut response = ui.add(edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     t.input_bevel(ui, &response);
+    super::note_value_focus(ui.ctx(), &response);
     let pass = ui.ctx().cumulative_pass_nr();
     let field = (response.id, value.chars().count());
     ui.ctx().data_mut(|data| {
