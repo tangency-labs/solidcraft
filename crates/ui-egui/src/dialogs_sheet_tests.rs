@@ -3097,3 +3097,37 @@ fn editing_hardware_refuses_a_selection_that_makes_more_than_one_command() {
     let error = apply_commands(&app, &e).expect_err("two commands in an edit");
     assert!(error.contains("edit changes one feature"), "{error}");
 }
+
+/// #25467: when multiple sheet bodies exist (such as a hidden parent component's sheet and an
+/// active child component's sheet projected from it), picking an edge in the Flange dialog sends
+/// the picked body explicitly and applies the flange to that sheet, never the hidden parent.
+#[test]
+fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.home.open = false;
+    app.run("component.create", json!({"name": "Parent", "activate": true})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "ParentSk"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"type": "base", "sketch": "ParentSk", "body_name": "ParentSheet"})).unwrap();
+
+    app.run("component.create", json!({"name": "Child", "parent": "root", "activate": true})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "ChildSk"})).unwrap();
+    app.run("sketch.project", json!({"refs": [{"body": "ParentSheet", "face": [50, 30, 0]}]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"type": "base", "sketch": "ChildSk", "body_name": "ChildSheet"})).unwrap();
+    app.session.visibility.hidden_bodies.push("ParentSheet".into());
+    app.session.doc_mut().visibility.hidden_bodies.push("ParentSheet".into());
+
+    app.start("sheet.flange");
+    let edge = crate::dialogs::edge_sel_on(&app.session, Some("ChildSheet"), Vec3::new(100.0, 30.0, 0.0)).expect("ChildSheet edge");
+    app.dialog.as_mut().unwrap().inputs[0].items.push(edge);
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "sheet.flange");
+    assert_eq!(cmds[0].1["body"], "ChildSheet", "dialog must pass picked body: {}", cmds[0].1);
+    run_all(&mut app, cmds);
+
+    let st = app.session.model.state();
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len(), 2);
+}

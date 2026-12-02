@@ -908,33 +908,56 @@ fn surface_sheet_for(st: &ModelState, body: &Option<crate::BodyName>, fits: impl
     }
 }
 
+fn sheet_in_exact_component(doc: &Document, st: &ModelState, s: &crate::SurfaceSheet, owner: u64) -> bool {
+    st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner)
+}
+
+fn sheet_within_component(doc: &Document, st: &ModelState, s: &crate::SurfaceSheet, owner: u64) -> bool {
+    st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner))
+}
+
 /// The sheet made from surfaces (#6748) a feature on its edge at `pick` works on: the named
 /// body's; else the one the edge's saved `name` finds an edge on (wherever the sheet has moved
 /// it since the pick, see [`surface_edge_pick`]); else the one with a free edge at the pick.
-fn surface_sheet_at(st: &ModelState, body: &Option<crate::BodyName>, name: Option<&str>, pick: Option<Vec3>) -> Option<usize> {
+/// Without an explicit body, only sheets owned by `owner` (exact component first, then any
+/// subcomponent within `owner`) participate: sibling or parent components are never picked (#25467).
+fn surface_sheet_at(
+    doc: &Document,
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    name: Option<&str>,
+    pick: Option<Vec3>,
+    owner: u64,
+) -> Option<usize> {
     if let Some(n) = body {
         return st.surface_sheets.iter().position(|s| &s.body == n);
     }
     let p = pick?;
-    if let Some(n) = name.filter(|n| !n.is_empty())
-        && let Some(i) = st.surface_sheets.iter().position(|s| named_free_edge(st, s, n, p).is_some())
-    {
-        return Some(i);
-    }
-    // A sheet that refuses the pick (a bend line, not a free edge) is the pick's, so its reason
-    // is the feature's.
-    st.surface_sheets.iter().position(|s| !matches!(s.free_edge_at(p), Ok(None)))
+    let find_in = |allowed: &dyn Fn(&crate::SurfaceSheet) -> bool| -> Option<usize> {
+        if let Some(n) = name.filter(|n| !n.is_empty())
+            && let Some(i) = st.surface_sheets.iter().position(|s| allowed(s) && named_free_edge(st, s, n, p).is_some())
+        {
+            return Some(i);
+        }
+        // A sheet that refuses the pick (a bend line, not a free edge) is the pick's, so its reason
+        // is the feature's.
+        st.surface_sheets.iter().position(|s| allowed(s) && !matches!(s.free_edge_at(p), Ok(None)))
+    };
+    find_in(&|s| sheet_in_exact_component(doc, st, s, owner)).or_else(|| find_in(&|s| sheet_within_component(doc, st, s, owner)))
 }
 
 /// The sheet made from surfaces an edge flange on `edges` works on: the one [`surface_sheet_at`]
 /// finds at its first pick; else, where no body is named and the first edge is split into
 /// segments, the one with a curved edge at that pick, so that the split is refused for what it
 /// is (a curved edge is no free edge, by which `surface_sheet_at` finds a sheet).
-fn surface_flange_sheet(st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, edges: &[crate::FlangeEdge]) -> Option<usize> {
+fn surface_flange_sheet(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, edges: &[crate::FlangeEdge]) -> Option<usize> {
     let first = edges.first();
-    surface_sheet_at(st, body, f.edge_names.first().map(String::as_str), first.map(|e| e.point.0)).or_else(|| {
+    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), first.map(|e| e.point.0), f.component).or_else(|| {
         let p = first.filter(|e| body.is_none() && !e.segments.is_empty())?.point.0;
-        st.surface_sheets.iter().position(|s| s.curved_edge_at(p))
+        st.surface_sheets
+            .iter()
+            .position(|s| sheet_in_exact_component(doc, st, s, f.component) && s.curved_edge_at(p))
+            .or_else(|| st.surface_sheets.iter().position(|s| sheet_within_component(doc, st, s, f.component) && s.curved_edge_at(p)))
     })
 }
 
@@ -1357,15 +1380,15 @@ pub(super) fn sheet_eval(
             end_setback,
             start_extension,
             end_extension,
-        } if surface_flange_sheet(st, body, f, edges).is_some() => {
+        } if surface_flange_sheet(doc, st, body, f, edges).is_some() => {
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
             }
             // The sheet with a free edge at the first pick; else, for an edge split into
             // segments, the one with a curved edge there, where the split is refused for what it
             // is (see `surface_flange_sheet`).
-            let at_free = surface_sheet_at(st, body, f.edge_names.first().map(String::as_str), edges.first().map(|e| e.point.0));
-            let i = at_free.or_else(|| surface_flange_sheet(st, body, f, edges)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
+            let at_free = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|e| e.point.0), f.component);
+            let i = at_free.or_else(|| surface_flange_sheet(doc, st, body, f, edges)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let (h, a) = (val(vals, height, Kind::Length)?, val(vals, angle, Kind::Angle)?);
             let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             if sk.unfolded {
@@ -1563,7 +1586,9 @@ pub(super) fn sheet_eval(
             Ok(())
         }
         FeatureKind::SheetFlange { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|e| e.point.0))),
-        FeatureKind::SheetPath { edge, sketch, curves, radius, body } if surface_sheet_at(st, body, None, Some(edge.0)).is_some() => {
+        FeatureKind::SheetPath { edge, sketch, curves, radius, body }
+            if surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).is_some() =>
+        {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {
                 return Err(DocError::Invalid(format!("a path flange's path must have 1…{} lines", sheet::MAX_PATH_LINES)));
@@ -1578,7 +1603,7 @@ pub(super) fn sheet_eval(
             let path: Vec<Vec3> = chain_points(&ss, &order)?.into_iter().map(|p| ss.plane.to_world(p)).collect();
             // The path's lines, in its order: each panel past the first is keyed by its own.
             let lines = drawn_lines(&ss, &order);
-            let i = surface_sheet_at(st, body, None, Some(edge.0)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
+            let i = surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             if sk.unfolded {
                 return Err(DocError::Invalid("refold the sheet before adding flanges".into()));
@@ -1663,9 +1688,9 @@ pub(super) fn sheet_eval(
             if model { rebuild_surface_sheet(st, i) } else { Ok(()) }
         }
         FeatureKind::SheetHem { edges, length, gap, flip, body }
-            if surface_sheet_at(st, body, f.edge_names.first().map(String::as_str), edges.first().map(|p| p.0)).is_some() =>
+            if surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|p| p.0), f.component).is_some() =>
         {
-            let i = surface_sheet_at(st, body, f.edge_names.first().map(String::as_str), edges.first().map(|p| p.0))
+            let i = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|p| p.0), f.component)
                 .ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let l = val(vals, length, Kind::Length)?;
             let mut sk = st.surface_sheets.get(i).cloned().ok_or_else(|| DocError::Invalid("sheet".into()))?;

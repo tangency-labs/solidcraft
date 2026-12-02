@@ -2018,13 +2018,19 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.
-    if let (FeatureKind::SheetFlange { edges: a, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
+    if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
         let points = |e: &[solidcraft_doc::FlangeEdge]| e.iter().map(|x| x.point).collect::<Vec<_>>();
         if points(a) != points(b) || sets_path(set, "edges") {
             if unbuilt_before {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
-            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(id), &solidcraft_doc::plain(&points(a)));
+            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
+                &s.doc,
+                &s.model.state_before(id),
+                body,
+                nf.component,
+                &solidcraft_doc::plain(&points(a)),
+            );
         }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
@@ -3393,9 +3399,9 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
         let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
         let mut resolved = match &f.kind {
-            FeatureKind::SheetFlange { edges, .. } if f.edge_names.is_empty() => {
+            FeatureKind::SheetFlange { edges, body, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
-                return solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(old.id), &points);
+                return solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
             }
             FeatureKind::Hole { references, position, .. } if missing(references) => {
                 let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
