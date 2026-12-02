@@ -78,13 +78,18 @@ pub(crate) struct AutoTargets {
     /// The box was cleared (or an edited feature stored no targets): it stays empty, All, until
     /// a body is picked into it.
     cleared: bool,
+    /// An edited feature takes part in every body (`*`, made where the active component had no
+    /// body of its own): its All. OK keeps it, so an edit from a component with bodies of its own
+    /// doesn't narrow it to that component's ([`put`]).
+    every_body: bool,
 }
 
 /// What the default targets depend on ([`default_targets`]).
 #[derive(Clone, Debug, PartialEq)]
 struct TargetsKey {
     operation: usize,
-    first: Option<Sel>,
+    /// Every pick of the first input: a Loft's sections all count ([`profile_body`]).
+    profiles: Vec<Sel>,
     to: [Option<Sel>; 2],
     shown: Option<Vec<String>>,
     revision: u64,
@@ -221,7 +226,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
     if !auto.by_hand {
         let key = TargetsKey {
             operation,
-            first: d.inputs.first().and_then(|i| i.items.first()).cloned(),
+            profiles: d.inputs.first().map(|i| i.items.clone()).unwrap_or_default(),
             to: join_to_picks(d),
             shown: solidcraft_engine::shown_scope(s),
             revision: s.revision,
@@ -408,6 +413,7 @@ pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
         input.items = names.iter().filter(|b| *b != "*").map(|name| Sel::Body { name: name.clone() }).collect();
     }
     d.auto_targets.by_hand = true;
+    d.auto_targets.every_body = targets.is_empty() && participants.iter().any(|b| b == "*");
     if to_body_apart {
         let join = operation == crate::op_auto::JOIN;
         d.auto_targets.to_key = to_picks(d).map(|pick| Some((pick, join)));
@@ -433,12 +439,14 @@ fn stored_targets(kind: &FeatureKind) -> (&[solidcraft_engine::doc::BodyName], b
 /// What OK sends for Target Bodies: the bodies in the box as `targets`, or with none
 /// `all_bodies_touched`, every body the feature meets. Either way `participants` is empty:
 /// Target Bodies alone say which bodies take part, so an edit drops the participants stored
-/// before (the bodies shown when it was made, #2464). Nothing while the window has no Target
-/// Bodies (New Body, or a window without them).
+/// before (the bodies shown when it was made, #2464). The one exception: an edited feature that
+/// took part in every body (`*`) and is left at All keeps `*`. Nothing while the window has no
+/// Target Bodies (New Body, or a window without them).
 pub(crate) fn put(d: &Dialog, params: &mut Value) {
     let Some(input) = input(d) else { return };
     let Some(map) = params.as_object_mut() else { return };
-    map.insert("participants".into(), json!([]));
+    let every_body = input.items.is_empty() && d.auto_targets.every_body;
+    map.insert("participants".into(), if every_body { json!(["*"]) } else { json!([]) });
     if input.items.is_empty() {
         map.remove("targets");
         map.insert("all_bodies_touched".into(), json!(true));

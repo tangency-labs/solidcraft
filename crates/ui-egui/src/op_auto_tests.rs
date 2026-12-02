@@ -584,6 +584,34 @@ fn cut_volume(h: &Harness, body: &str) -> f64 {
     h.app.session.world_state().unwrap().body(body).unwrap().measure().unwrap().volume
 }
 
+/// A Cut made from the root while it had no body of its own takes part in every body (`*`).
+/// Edited later, with a body of the root's own, it shows All, and OK unchanged keeps `*`: it
+/// still cuts the part's body, not only the root's.
+#[test]
+fn an_unchanged_ok_keeps_a_cut_that_takes_every_body() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [1, 1, -5], "body_name": "B", "operation": "new"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [4, 4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 3, "operation": "cut"})).unwrap();
+    let cut = h.app.session.doc.features.last().unwrap().name.clone();
+    assert_eq!(h.app.session.doc.features.last().unwrap().participants, ["*"]);
+    // The root now has a body of its own, away from the cut.
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [30, 30, 0], "body_name": "A", "operation": "new"})).unwrap();
+    assert!((cut_volume(&h, "B") - 988.0).abs() < 0.5, "B lost the 2x2x3 cut: {}", cut_volume(&h, "B"));
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": cut}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies), Some(vec![]), "All");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.find_feature(&cut).unwrap();
+    assert_eq!(f.participants, ["*"], "still every body");
+    assert!((cut_volume(&h, "B") - 988.0).abs() < 0.5, "B is still cut: {}", cut_volume(&h, "B"));
+}
+
 /// A Cut's Target Bodies take bodies of any component: picking both cubes cuts both, picking `A`
 /// leaves `B` in its other component alone (#20647).
 #[test]

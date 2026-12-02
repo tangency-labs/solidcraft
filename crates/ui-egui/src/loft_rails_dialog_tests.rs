@@ -650,6 +650,36 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
     assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
 }
 
+/// Target Bodies follow every section of a Loft, not only the first: a first section on no body
+/// leaves them at All, and a section added on a body's face then puts that body in.
+#[test]
+fn loft_target_bodies_follow_a_section_added_on_a_body() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":10,"corner":[-20,-20,30],"body_name":"Slab"})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Base", "plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let on_slab = h.app.run("sketch.create", json!({"plane": {"face": [0, 0, 40]}, "name": "OnSlab"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let base = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }];
+        let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        *operation = 1;
+    }
+    h.ctx.data_mut(|m| m.insert_temp(crate::op_auto::picked_id(), true));
+    h.frames(2);
+    let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+    assert_eq!(shown(&h), Some(vec![]), "a section on no body: All");
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Profile { sketch: on_slab, index: 0 });
+    h.frames(2);
+    assert_eq!(shown(&h), Some(vec!["Slab".to_string()]), "the body the added section is on");
+}
+
 /// The Loft window shows the bodies a Join joins, and joins the body picked there (#17895).
 /// With none picked (All), a Join takes every body the material meets. Target Bodies stays after
 /// the rail picks, however many there are, and its row sits under Operation, above Rail Type.
