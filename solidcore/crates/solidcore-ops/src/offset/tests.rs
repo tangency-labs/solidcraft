@@ -6658,6 +6658,30 @@ fn countersunk_block(base: f64) -> Body {
     )
 }
 
+/// [`countersunk_block`] with the cone cut turned `turn` degrees about the hole's axis before
+/// it is cut: the same body, the cone's seam at another angle than the cylinders'.
+#[allow(clippy::disallowed_methods)] // the turn places the test body, not ops geometry
+fn countersunk_block_turned(base: f64, turn: f64) -> Body {
+    let cut = |a: Body, tool: Body| {
+        crate::boolean::boolean(a, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let b = make_box([-20.0, -15.0, -3.0], [40.0, 30.0, 16.0]).unwrap();
+    let b = cut(b, make_cylinder([0.0, 0.0, -5.0], 2.0, 20.0).unwrap());
+    let b = cut(b, make_cylinder([0.0, 0.0, -3.0], 4.0, 4.5).unwrap());
+    let cone = crate::make_cone([0.0, 0.0, 1.5], base, 2.0, 2.0).unwrap();
+    let (s, c) = det::sin_cos(turn.to_radians());
+    cone.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    cut(b, cone)
+}
+
 /// The countersunk block's volume: the block less the hole, the well beside the hole and
 /// the frustum beside the hole, `19200 - 16 pi 4 - 4.5 pi (16 - 4) - (2 pi (R² + 2R + 4) / 3 - 8 pi)`.
 fn countersunk_volume(base: f64) -> f64 {
@@ -6705,7 +6729,10 @@ fn a_countersinks_cone_moves_into_the_material_over_the_well() {
 /// refused as unsound, though the well's wall is still a band 4.5 - δ√2 high, 0.26 at 3 and
 /// 0.0027 at 3.18 (#21188).
 /// Moved 3.5, past the foot, the well's wall between the cone and the block's underside
-/// closes at 4.5 / √2 and is refused, naming it.
+/// closes at 4.5 / √2 and is left out (#19904): the cone meets the underside z = -3 directly,
+/// at r = R = 8.5 - δ√2 = 3.55, and the hole at z = 3.5 - δ√2, so it is a frustum from R down
+/// to 2 over its height R - 2 (45°): `19200 - 64 pi - (pi (R - 2) / 3 (R² + 2R + 4) - 4 pi (R - 2))`,
+/// one face (the well's) fewer.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_countersinks_cone_moves_off_the_material_past_its_apex_over_the_hole() {
@@ -6738,68 +6765,95 @@ fn a_countersinks_cone_moves_off_the_material_past_its_apex_over_the_hole() {
         b.check_solid().unwrap();
     }
     // past the well's foot the well's wall, between the cone and the block's underside,
-    // closes: refused before anything changes, naming the well and 4.5 / √2
+    // closes at 4.5 / √2 and is left out: the cone breaks out through the underside
     let b = countersunk_block(4.0);
     let o = order(&b);
+    let faces = o.faces.len();
     let cone = countersink_cone(&b, &o, 4.0);
-    let well = through(&b, &o, [0.0, 4.0, 0.0]);
-    match offset_faces(&b, &o, &[cone], 3.5) {
-        Err(Error::OffsetRefused {
-            face: named,
-            why: crate::OffsetRefusal::FaceCloses { largest },
-        }) => {
-            assert_eq!(named, Some(well));
-            let room = 4.5 / 2.0_f64.sqrt();
-            assert!((largest - room).abs() < 1e-9, "{largest} vs {room}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(rel(volume(&b), countersunk_volume(4.0)) < 1e-12);
+    let delta = 3.5;
+    offset_faces(&b, &o, &[cone], delta).unwrap();
+    let r = 8.5 - delta * 2.0_f64.sqrt();
+    let h = r - 2.0;
+    let expected = 19200.0 - 64.0 * PI - (PI * h / 3.0 * (r * r + 2.0 * r + 4.0) - 4.0 * PI * h);
+    assert!(
+        rel(volume(&b), expected) < 1e-9,
+        "{} vs {expected}",
+        volume(&b)
+    );
+    b.check_solid().unwrap();
+    assert_eq!(order(&b).faces.len(), faces - 1);
 }
 
 /// With the cone's base r 3.99 a ring 0.01 wide lies at z = 1.5 between the cone (semi-angle
-/// θ, tan θ = 1.99 / 2) and the well r 4 (#19904). Moved into the material by δ, the cone meets
-/// the ring's plane at r = 3.99 + δ / cos θ: the ring closes at δ = 0.01 cos θ, and moved 2
-/// the cone meets that plane at r 6.81, past the well, where keeping the ring would turn it
-/// inside out. The move is refused before anything changes, naming the ring and 0.01 cos θ
-/// (it was refused late, as a body that fails its check). Moved the other way the cone meets
+/// θ, tan θ = 1.99 / 2) and the well r 4 (#19904). Moved off the material by δ the cone meets
 /// the hole r 2 at z = 3.5 - δ / sin θ and the ring's plane at r = 3.99 - δ / cos θ: the cone
-/// itself closes at δ = 2 sin θ, so +2 is refused naming the cone and 2 sin θ (it was refused
-/// for a reach with no certified bound). Moved +4 the same: the cone closes at the same
-/// 2 sin θ, at r 2, though by the end of the move its crossing with the ring's plane,
+/// itself closes at δ = 2 sin θ = 1.99 cos θ, so +2 is refused naming the cone and 2 sin θ: past
+/// it there is no face left to move. Moved +4 the same: the cone closes at the same 2 sin θ, at
+/// r 2, though by the end of the move its crossing with the ring's plane,
 /// r = 3.99 - 4 / cos θ = -1.65, has passed the axis.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn a_ring_beside_a_countersinks_cone_that_the_move_closes_is_refused_naming_it() {
+fn a_ringed_countersinks_cone_moved_past_its_own_closing_is_refused_naming_it() {
     all_fixes();
     let side = (1.99_f64 * 1.99 + 4.0).sqrt();
-    let (sin, cos) = (1.99 / side, 2.0 / side);
-    for (distance, closes, largest) in [
-        (-2.0, "ring", 0.01 * cos),
-        (2.0, "cone", 2.0 * sin),
-        (4.0, "cone", 2.0 * sin),
-    ] {
+    let sin = 1.99 / side;
+    for distance in [2.0, 4.0] {
         let b = countersunk_block(3.99);
         let o = order(&b);
         let cone = countersink_cone(&b, &o, 3.99);
-        let ring = through(&b, &o, [0.0, 3.995, 1.5]);
         let before = volume(&b);
         assert!(rel(before, countersunk_volume(3.99)) < 1e-12);
-        let face = if closes == "ring" { ring } else { cone };
         match offset_faces(&b, &o, &[cone], distance) {
             Err(Error::OffsetRefused {
                 face: named,
                 why: crate::OffsetRefusal::FaceCloses { largest: room },
             }) => {
-                assert_eq!(named, Some(face), "{closes}");
+                assert_eq!(named, Some(cone), "{distance}");
                 assert!(
-                    (room - largest).abs() < 1e-9,
-                    "{closes}: {room} vs {largest}"
+                    (room - 2.0 * sin).abs() < 1e-9,
+                    "{distance}: {room} vs {}",
+                    2.0 * sin
                 );
             }
-            other => panic!("{closes}: {other:?}"),
+            other => panic!("{distance}: {other:?}"),
         }
         assert!(rel(volume(&b), before) < 1e-12);
+    }
+}
+
+/// The ringed countersink's cone moved δ into the material past 0.01 cos θ, where the ring
+/// between it and the well closes (#19904): the ring is left out and the cone meets the well's
+/// wall directly, as a countersink without a ring does. The moved cone
+/// `r = 3.99 + δ / cos θ - tan θ (z - 1.5)` meets the well r 4 at
+/// `z_m = 1.5 + (δ / cos θ - 0.01) / tan θ` and the hole r 2 a height `2 / tan θ` above, so
+/// the block loses the hole, the annulus r 2 to 4 up to `z_m` and the frustum r 4 to 2 above it
+/// less its core: `19200 - 64 pi - 12 pi (z_m + 3) - (16 / 3) pi (2 / tan θ)`, one face (the
+/// ring) fewer. Before, every move past 0.01 cos θ = 0.0071 was refused naming the ring.
+/// The same with the cone cut turned 35° about the axis, so its seam meets the ring at
+/// another angle than the well's seam does (as SolidCraft's own countersink cut leaves them):
+/// the ring's two edges have their vertices at different angles, and the edge where the cone
+/// meets the well runs between both seams.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_ring_beside_a_countersinks_cone_that_the_move_closes_is_left_out() {
+    all_fixes();
+    let side = (1.99_f64 * 1.99 + 4.0).sqrt();
+    let (cos, tan) = (2.0 / side, 1.99 / 2.0);
+    for (delta, turn) in [(0.5, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 35.0), (1.0, 35.0)] {
+        let b = countersunk_block_turned(3.99, turn);
+        let o = order(&b);
+        let faces = o.faces.len();
+        let cone = countersink_cone(&b, &o, 3.99);
+        offset_faces(&b, &o, &[cone], -delta).unwrap();
+        let z_m = 1.5 + (delta / cos - 0.01) / tan;
+        let expected = 19200.0 - 64.0 * PI - 12.0 * PI * (z_m + 3.0) - 16.0 / 3.0 * PI * 2.0 / tan;
+        assert!(
+            rel(volume(&b), expected) < 1e-9,
+            "{delta}, {turn}°: {} vs {expected}",
+            volume(&b)
+        );
+        b.check_solid().unwrap();
+        assert_eq!(order(&b).faces.len(), faces - 1, "{delta}, {turn}°");
     }
 }
 

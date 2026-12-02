@@ -2748,6 +2748,11 @@ impl OffsetExecutive {
         extended: bool,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
+        // Not upstream (solidcraft#19904): a band the local operation's move closes
+        // (`set_eliminated_bands`) gets no offset face: its neighbours are mated across it
+        if self.operation() == OffsetOperation::LocalOperation && self.is_collapsed_face(id) {
+            return Ok(());
+        }
         let operation = if extended { OP_EXTENDED } else { OP_SOLID };
         let faceuse = select_offset_faceuse(original, id, extended, self.inset(), operation)?;
         // Not upstream: the margin this face's surface is extended by, from its edges'

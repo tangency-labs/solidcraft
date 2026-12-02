@@ -174,7 +174,7 @@ job (§5.1).
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
+| `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
 
 The loop-gap search's own failures are defects, not refusals (class `stage_failed`, status `SM_ERR`): the gaps are in the offset loops the kernel built, so the input is not what fails (#21059).
@@ -364,6 +364,24 @@ the edge they would have had without the chamfer
 (`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
 `solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
 edge, and that event is the walls meeting across the rib.
+
+The third shape is a band a local operation closes, a face between two faces whose three
+surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
+the well below it): in the half-plane through the axis each is a line, a moved face's line moves
+parallel to itself, and the band's length is linear in the move, so it closes at the fraction of
+the move found in closed form before the executive runs (`closing_band`,
+`topology/brep/local_operation.rs`, the same event as [14] in that section). A band that does
+not move itself is handed to the executive (`set_eliminated_bands`). Its edges on each
+neighbour are arcs of circles about the axis; each side is first split where the other has a
+vertex (each neighbour's seam meets the band at its own angle), so the arcs come in opposite
+pairs over the same angles (`band_pairs`). The band joins the collapsed faces with those arcs as
+its rails (across a rail is the opposite rail's use on the same face use, `other_band_rail`),
+none of its edges is kept, and a neighbour is extended as far as the other neighbour's new
+surface meets it across the band (`local_extension_reach_across`, `reach.rs`). The neighbours
+then meet directly, as if the band had never been there
+(`a_ring_beside_a_countersinks_cone_that_the_move_closes_is_left_out`). A moved face that closes
+itself, sides that do not come out in matching arcs, and a second event once a band is gone are
+still refused as `FaceCloses`.
 
 ### 5.2 Mitres and the reach, as they run today
 

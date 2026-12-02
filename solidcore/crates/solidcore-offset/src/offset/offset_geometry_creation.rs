@@ -818,6 +818,13 @@ pub trait OffsetExecutive<O> {
         let _ = face;
         None
     }
+    /// Not upstream (solidcraft#19904): the rail opposite original edge `edge` where it is a
+    /// rail of a band a local operation's move closes (`set_eliminated_bands`); `None` for
+    /// any other edge.
+    fn band_opposite(&self, edge: O) -> Option<O> {
+        let _ = edge;
+        None
+    }
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
     /// one is (`m_vEUToEU` is a many-to-many `SmRelation`; none or several give `None`).
     fn offset_edgeuse(&self, original: O) -> Option<O>;
@@ -6266,6 +6273,12 @@ impl OffsetGeometryCreation {
         edgeuse: O,
         tan_tol_deg: f64,
     ) -> Result<bool> {
+        if brep
+            .edgeuse_edge(edgeuse)?
+            .is_some_and(|e| executive.band_opposite(e).is_some())
+        {
+            return Ok(true);
+        }
         if let Some(rails) = brep
             .edgeuse_face(edgeuse)?
             .and_then(|f| executive.strip_rails(f))
@@ -6275,6 +6288,29 @@ impl OffsetGeometryCreation {
                 .is_some_and(|e| rails.contains(&e)));
         }
         brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)
+    }
+
+    /// Not upstream (solidcraft#19904): where original edge use `edgeuse` is a rail of a band
+    /// a local operation's move closes ([`OffsetExecutive::band_opposite`]), the opposite
+    /// rail's use on the same face use; `None` for any other edge use.
+    fn other_band_rail<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edgeuse: O,
+    ) -> Result<Option<O>> {
+        let Some(other) = brep
+            .edgeuse_edge(edgeuse)?
+            .and_then(|e| executive.band_opposite(e))
+        else {
+            return Ok(None);
+        };
+        let faceuse = brep.edgeuse_faceuse(edgeuse)?;
+        for u in brep.edge_edgeuses(other)? {
+            if brep.edgeuse_faceuse(u)? == faceuse {
+                return Ok(Some(u));
+            }
+        }
+        Ok(None)
     }
 
     /// Not upstream (WR-346, `SmOffsetExecutive::GetEdgeuseAcrossCollapsedFace`): the
@@ -6308,7 +6344,10 @@ impl OffsetGeometryCreation {
             _ => return Ok(None),
         }
         let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
+        let next = if let Some(other) = Self::other_band_rail(brep, executive, edgeuse)? {
+            // a band's rails lie on its two loops
+            Some(other)
+        } else if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
             // a four-sided loop (bounded walk: a fifth step means more sides)
             let mut sides = 1;
             let mut cur = brep
