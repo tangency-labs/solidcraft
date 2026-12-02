@@ -1199,6 +1199,7 @@ const PERSISTENT_COMMANDS: &[&str] = &[
     "inspect.draft",
     "inspect.environment_map",
     "inspect.section",
+    "inspect.thickness",
     "inspect.zebra",
 ];
 

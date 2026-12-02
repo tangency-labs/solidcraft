@@ -53,6 +53,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Zebra { .. } => "stripes",
         StatusSetting::Accessibility { .. } => "direction",
         StatusSetting::Curvature { .. } => "radius",
+        StatusSetting::Thickness { .. } => "min",
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
@@ -78,6 +79,13 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
         StatusSetting::Curvature { radius_mm } => {
             details.caption = Some(tr(msg!("ui.details_curvature_caption")));
             details.settings.push(field("radius", "ui.details_radius", length(app, radius_mm)));
+        }
+        StatusSetting::Thickness { min_mm, max_mm } => {
+            details.caption = Some(tr(msg!("ui.details_thickness_caption")));
+            details.settings = vec![
+                field("min", "ui.details_thinnest", length(app, min_mm)),
+                field("max", "ui.details_thickest", length(app, solidcraft_engine::thickness_far(min_mm, max_mm))),
+            ];
         }
         StatusSetting::Section { origin_mm, normal, hatch } => {
             if let Some((_, offset, n)) = crate::viewport_status::section_coordinates(origin_mm, normal) {
@@ -192,6 +200,16 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
+        // Lengths in mm, said so: a bare number would be read in the design's unit.
+        StatusSetting::Thickness { min_mm, max_mm } => {
+            let min = if id == "min" { scalar(value)? } else { min_mm };
+            let max = if id == "max" { Some(scalar(value)?) } else { max_mm };
+            let mut params = json!({ "min": format!("{min} mm") });
+            if let Some(max) = max {
+                params["max"] = json!(format!("{max} mm"));
+            }
+            Some(params)
+        }
         StatusSetting::Section { origin_mm, normal, hatch } => {
             let (_, old_offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;
             let mut base = origin_mm.into_iter().zip(n).map(|(o, n)| o - n * old_offset).collect::<Vec<_>>();

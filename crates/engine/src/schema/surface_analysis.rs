@@ -1,5 +1,6 @@
 //! Contracts and result types for the view-only surface analyses, the commands in
 //! `cmd/surface_analysis.rs`; the handlers validate domain ranges.
+use super::types::LengthExpr;
 use super::{AxisDir, Point3, present};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,19 @@ pub struct CurvatureParams {
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ThicknessParams {
+    /// The thinnest wall wanted: a number in the design's length unit, or an expression. More
+    /// than 0 and less than 1e6 mm. Default 1 mm.
+    #[serde(default)]
+    pub min: Option<LengthExpr>,
+    /// The thickest wall wanted: a number in the design's length unit, or an expression. More than
+    /// `min` and less than 1e6 mm. Default none.
+    #[serde(default)]
+    pub max: Option<LengthExpr>,
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EdgePick {
     Index { index: usize },
@@ -123,10 +137,68 @@ pub enum Analysis {
     Curvature { radius: f64 },
     Environment,
     Access { dir: [f64; 3] },
+    /// The thinnest and thickest wall wanted (mm), as given.
+    Thickness { min: f64, max: Option<f64> },
 }
 #[derive(Serialize, JsonSchema)]
 pub struct AnalysisResult {
     pub analysis: Option<Analysis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// A point a Thickness analysis measured at.
+#[derive(Serialize, JsonSchema)]
+pub struct ThicknessPlace {
+    /// The thickness there (mm).
+    pub thickness: f64,
+    /// The point on the body's surface, in world coordinates (mm).
+    pub point: [f64; 3],
+    /// The body face the point is on.
+    pub face: usize,
+}
+/// The thinnest place of every body measured.
+#[derive(Serialize, JsonSchema)]
+pub struct BodyPlace {
+    pub body: String,
+    /// The thickness there (mm).
+    pub thickness: f64,
+    /// The point on the body's surface, in world coordinates (mm).
+    pub point: [f64; 3],
+    /// The body face the point is on.
+    pub face: usize,
+}
+/// What a Thickness analysis measured on one body.
+#[derive(Serialize, JsonSchema)]
+pub struct BodyThickness {
+    pub body: String,
+    /// Points measured: the positions of the body's display mesh.
+    pub measured: usize,
+    /// Points that could not be measured.
+    pub unmeasured: usize,
+    /// Why nothing was measured on the body, if nothing was (a surface body, a mesh body, too
+    /// many points).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    /// The thinnest of the points measured.
+    pub thinnest: Option<ThicknessPlace>,
+    /// The thickest of the points measured.
+    pub thickest: Option<ThicknessPlace>,
+    /// How many of the points measured are thinner than `min`.
+    pub below_min: usize,
+    /// How many of the points measured are thicker than `max`, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub above_max: Option<usize>,
+}
+/// What `inspect.thickness` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct ThicknessResult {
+    pub analysis: Option<Analysis>,
+    /// Each shown body, as measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<BodyThickness>,
+    /// The thinnest place of all the bodies measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinnest: Option<BodyPlace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

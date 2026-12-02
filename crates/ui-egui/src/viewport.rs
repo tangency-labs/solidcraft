@@ -1802,6 +1802,16 @@ fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::syn
     }
 }
 
+/// What a Thickness analysis measured on body `b`, while one is on and the body has thicknesses
+/// to colour by ([`solidcraft_engine::Session::thickness_map`]): the mesh measured and its
+/// values. A body with none measured (a surface body, a mesh body) is drawn as it is.
+fn thickness_of(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> Option<std::sync::Arc<solidcraft_engine::ThicknessMap>> {
+    if !matches!(app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. })) || !b.is_closed() {
+        return None;
+    }
+    Some(app.session.thickness_map(b)).filter(|m| m.skipped.is_none())
+}
+
 /// The move a Move dialog's earlier types made to body `name`, if it is one they moved
 /// (`dialogs_move::chained`): its edges, faces and centres are shown where that move puts them.
 fn chain_of(chain: Option<&(Vec<String>, solidcraft_engine::doc::Mat)>, name: &str) -> Option<solidcraft_engine::doc::Mat> {
@@ -2427,6 +2437,9 @@ struct BodyDraw {
     /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
     /// which its vertex markers leave out; none unless markers are drawn.
     running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
+    /// A value at each of `mesh`'s positions that a surface analysis colours the faces by (a
+    /// Thickness analysis's, [`thickness_of`]); NaN where it has none.
+    values: Option<std::sync::Arc<Vec<f32>>>,
 }
 
 impl BodyDraw {
@@ -2454,6 +2467,7 @@ impl BodyDraw {
         self.no_edges.hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
+        self.values.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
         h.finish()
     }
 
@@ -2476,9 +2490,21 @@ impl BodyDraw {
             };
             // Exactly three vertices per triangle, in mesh order: a class change regenerates the
             // runs without touching the vertices (see `reindex_block`).
+            // A triangle takes its corners' values only when all three have one: a corner
+            // without (not measured) would spread into the others'.
+            let values = |t: &[u32; 3]| match (self.values.as_ref(), t.map(|k| k as usize)) {
+                (Some(v), [i, j, k]) => match (v.get(i), v.get(j), v.get(k)) {
+                    (Some(a), Some(b), Some(c)) if a.is_finite() && b.is_finite() && c.is_finite() => Some([*a, *b, *c]),
+                    _ => None,
+                },
+                _ => None,
+            };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let [a, b, c] = t.map(corner);
-                out.triangle([a.0, b.0, c.0], [a.1, b.1, c.1], color(ti), class(ti));
+                match values(t) {
+                    Some(v) => out.triangle_values([a.0, b.0, c.0], [a.1, b.1, c.1], v, color(ti), class(ti)),
+                    None => out.triangle([a.0, b.0, c.0], [a.1, b.1, c.1], color(ti), class(ti)),
+                }
             }
         }
         let placed = |p: Vec3| self.place.as_ref().map_or(p, |m| solidcraft_engine::doc::apply_point(m, p));
@@ -3597,8 +3623,12 @@ fn body_scene(
         };
         let closed = b.is_closed();
         let class = plan_class(app, &face_classes);
+        // A Thickness analysis colours the faces by a value at each position of the mesh it
+        // measured: the body is drawn from that mesh's triangles, not from a plan or an instance,
+        // which carry no values.
+        let thickness = if wire { None } else { thickness_of(app, b) };
         // The plan is built only for a body with a class.
-        let planned = class.filter(|_| !wire).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
+        let planned = class.filter(|_| !wire && thickness.is_none()).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
         let on_gpu = planned.is_some();
         if let Some((plan, class)) = planned {
             sc.planned.push(crate::gpu::PlannedBody { plan, face_colors: face_colors.to_vec(), class, closed });
@@ -3627,7 +3657,7 @@ fn body_scene(
         // It is drawn from its own triangles: an instance draws its mesh's shared edges, which
         // every copy of that mesh shares.
         let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
-        let instanced = if on_gpu || wire || no_edges {
+        let instanced = if on_gpu || wire || no_edges || thickness.is_some() {
             None
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
@@ -3673,11 +3703,12 @@ fn body_scene(
                 wire,
                 no_edges,
                 running_on: running_on.clone(),
+                values: None,
             },
             None => BodyDraw {
                 name,
                 id,
-                mesh: drawn_mesh(app, b),
+                mesh: thickness.as_ref().map_or_else(|| drawn_mesh(app, b), |m| m.mesh.clone()),
                 place: None,
                 face_colors,
                 body_color: slots.body,
@@ -3695,6 +3726,7 @@ fn body_scene(
                 wire,
                 no_edges,
                 running_on,
+                values: thickness.map(|m| m.values.clone()),
             },
         };
         let key = body.key(shaded, edges, hidden_edges, markers);
@@ -6862,7 +6894,7 @@ fn placement_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
     painter.text(pos2(rect.center().x, rect.bottom() - 24.0), Align2::CENTER_BOTTOM, text, FontId::proportional(t.font_button), t.error);
 }
 
-/// While Draft, Accessibility or Curvature Map analysis is on, what each of its colours means and
+/// While Draft, Accessibility, Curvature Map or Thickness analysis is on, what each of its colours means and
 /// the values it stands for, at the bottom left of the viewport (#973). The colours alone don't
 /// say, and with colour vision loss they can be hard to tell apart.
 pub(crate) type AnalysisLegend = (&'static str, Option<String>, Vec<(Color32, String, bool)>);
@@ -6903,6 +6935,21 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
                 (col(a.curvature[2]), format!("{} ≤ {}", tr("Radius"), crate::prefs::show_mm(app, radius, 1)), false),
             ],
         ),
+        // The values are the thickness negated (`SurfaceAnalysis::mode`): the thinnest reads as
+        // the curvature ramp's tight end, the thickest as its flat end.
+        Some(A::Thickness { min, max }) => {
+            let far = solidcraft_engine::thickness_far(min, max);
+            let mm = |v: f64| crate::prefs::show_mm(app, v, 1);
+            (
+                solidcraft_ui_text::tr_command("inspect.thickness", "Thickness Analysis"),
+                None,
+                vec![
+                    (col(a.curvature[2]), format!("≤ {}", mm(min)), false),
+                    (col(a.curvature[1]), mm(0.5 * (min + far)), false),
+                    (col(a.curvature[0]), format!("≥ {}", mm(far)), false),
+                ],
+            )
+        }
         _ => return None,
     };
     Some((title, along, rows))
@@ -16250,6 +16297,7 @@ mod tests {
             wire: false,
             no_edges: false,
             running_on: Default::default(),
+            values: None,
         };
         let lines = |d: &BodyDraw| {
             let block = build_block(std::slice::from_ref(d), true, &|d, out| d.build(out, true, true, false, false));
@@ -20160,7 +20208,9 @@ mod tests {
             crate::scenario::handle_at("analysis:legend").is_some()
         };
         assert!(!legend(&mut h));
-        for (cmd, shown) in [("inspect.draft", true), ("inspect.accessibility", true), ("inspect.curvature_map", true), ("inspect.zebra", false)] {
+        for (cmd, shown) in
+            [("inspect.draft", true), ("inspect.accessibility", true), ("inspect.curvature_map", true), ("inspect.thickness", true), ("inspect.zebra", false)]
+        {
             h.app.session.analysis = None;
             h.app.run(cmd, json!({})).unwrap();
             assert!(h.app.session.analysis.is_some(), "{cmd}");
