@@ -4559,12 +4559,18 @@ fn chamfer_sides_impl(
         // the seam moved off the chain first, the pieces joined (#19691)
         let reach = size.right_wedge_reach();
         // each edge's face across from the one the chamfer runs along, for a face a seam
-        // split's join takes out (#23833)
+        // split's join takes out (#23833); a face not of its edge is refused by the pass, on
+        // the body as it is
         let mut across = Vec::new();
         for (&e, &f) in picked.iter().zip(&faces) {
-            across.push(edge::faces(b, e, None)?.into_iter().find(|&x| x != f));
+            let on = edge::faces(b, e, None)?;
+            across.push(on.contains(&f).then(|| on.into_iter().find(|&x| x != f)));
         }
-        let off = chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach));
+        let off = if across.iter().all(Option::is_some) {
+            chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach))
+        } else {
+            Ok(None)
+        };
         let (picked, faces) = match off? {
             Some(kept) => {
                 let mut along = Vec::new();
@@ -4577,15 +4583,15 @@ fn chamfer_sides_impl(
                         continue;
                     }
                     // the face joined across the seam took its place on the edge
-                    let other = across.get(i).copied().flatten();
+                    let other = across.get(i).copied().flatten().flatten();
                     let Some(joined) = edge::faces(b, e, None)?
                         .into_iter()
                         .find(|&x| Some(x) != other)
                     else {
-                        return Err(SolidError::invalid_input(
-                            "chamfer_sides",
-                            "no face took the place of one a seam's join took out",
-                        ));
+                        return Err(SolidError::Unsupported {
+                            operation: "chamfer_sides",
+                            reason: "no face took the place of one a seam's join took out",
+                        });
                     };
                     along.push(joined);
                 }

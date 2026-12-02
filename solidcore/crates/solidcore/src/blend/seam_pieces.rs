@@ -87,14 +87,19 @@ const LENGTH_PIECES: usize = 256;
 /// edge that took its place, between the same two faces and through its middle (a closed edge
 /// of the chain on the face, a whole circle, split at the new seam and joined again at the old
 /// seam's vertex, may be another edge now). Of two pieces joined, one edge runs over both and
-/// is given once, at the place of the piece that is left. `None`, and `b` untouched, where no
-/// seam was moved.
+/// is given once, at the place of the piece that is left; an edge on a face a seam split's
+/// join took out is matched on the joined face. `None`, and `b` untouched, where no seam was
+/// moved. A seam split ([`seam_split`]) is read again on `b` as the joins before it left it and
+/// joined on a copy of `b`, which replaces `b` where the join builds; one that no longer reads
+/// or does not join is left as it is (a seam is only the surface's parameterisation: its
+/// pieces are blended across it as before).
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `reach` that is not finite or not positive, or that is
 /// neither one nor one an edge; those of the topology walks, the seam and tangency tests, the
-/// length enclosure, [`seam_into_widest_gap`] and [`turn_seam`]. After an error `b` may have a
-/// seam moved: the caller works on a copy.
+/// length enclosure, [`seam_into_widest_gap`] and [`turn_seam`]; a cancellation; those of
+/// copying `b` for a join. After an error `b` may have a seam moved: the caller works on a
+/// copy.
 ///
 /// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 pub fn chain_off_short_seam_pieces(
@@ -117,8 +122,33 @@ pub fn chain_off_short_seam_pieces(
     let mut moved = false;
     // each face a join took out, and the face it is part of now
     let mut joined: Vec<(FaceId, FaceId)> = Vec::new();
-    for split in splits {
-        let into = join_across_seam(k, b, split.edge, split.faces, split.ends, &split.turned)?;
+    for found in splits {
+        k.check_cancelled(OP)?;
+        // read again on `b` as the joins before left it: an edge or a face may be gone, the gap
+        // round the axis narrower
+        if b.edge(found.edge).is_err() {
+            continue;
+        }
+        let split = match seam_split(k, b, found.edge, &[]) {
+            Ok(Some(split)) => split,
+            Ok(None) => continue,
+            Err(c) if c.is_cancelled() => return Err(c),
+            Err(_) => continue,
+        };
+        let mut trial = b.clone_standing_for_self_keeping_definitions()?;
+        let into = match join_across_seam(
+            k,
+            &mut trial,
+            split.edge,
+            split.faces,
+            split.ends,
+            &split.turned,
+        ) {
+            Ok(into) => into,
+            Err(c) if c.is_cancelled() => return Err(c),
+            Err(_) => continue,
+        };
+        *b = trial;
         for f in split.faces {
             if f != into {
                 joined.push((f, into));
@@ -158,10 +188,7 @@ pub fn chain_off_short_seam_pieces(
         let Some((on, Some(at))) = marks.get(i) else {
             continue;
         };
-        let mut on: Vec<FaceId> = on
-            .iter()
-            .map(|&f| joined.iter().find(|&&(g, _)| g == f).map_or(f, |&(_, j)| j))
-            .collect();
+        let mut on: Vec<FaceId> = on.iter().map(|&f| joined_into(&joined, f)).collect();
         on.sort();
         for &x in &now {
             if left.iter().any(|&(_, y)| y == x) {
@@ -182,6 +209,20 @@ pub fn chain_off_short_seam_pieces(
     }
     left.sort_by_key(|&(i, _)| i);
     Ok(Some(left))
+}
+
+/// The face that face `f` is part of after the joins `joined` (each face a join took out and
+/// the face it joined), followed through later joins; `f` itself where none took it out.
+fn joined_into(joined: &[(FaceId, FaceId)], f: FaceId) -> FaceId {
+    let mut at = f;
+    // each join takes out one face, so the chain is at most as long as the list
+    for _ in 0..joined.len() {
+        match joined.iter().find(|&&(g, _)| g == at) {
+            Some(&(_, into)) => at = into,
+            None => break,
+        }
+    }
+    at
 }
 
 /// The point of edge `e` at the middle of its interval; `None` for an edge without curve.
@@ -273,7 +314,19 @@ fn pieces(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: &[f64]) -> Result<P
                 continue;
             }
             if let Some(split) = split {
-                if !out.splits.iter().any(|s| s.edge == split.edge) {
+                // the join makes one edge of the pieces at both of the split's ends: chain
+                // edges asked at different sizes there are left apart
+                let mut one_size = true;
+                for &v in &split.ends {
+                    let mut sizes = Vec::new();
+                    for x in vertex::edges(b, v, None)? {
+                        if let Some(r) = edges.iter().position(|&y| y == x).and_then(reach_of) {
+                            sizes.push(r.to_bits());
+                        }
+                    }
+                    one_size &= sizes.first().is_none_or(|q| sizes.iter().all(|r| r == q));
+                }
+                if one_size && !out.splits.iter().any(|s| s.edge == split.edge) {
                     out.splits.push(split);
                 }
                 continue;
@@ -324,6 +377,15 @@ fn across_seam_split(
         let Some(&n) = at_edges.iter().find(|&&y| y != e && y != x) else {
             continue;
         };
+        // a seam split lies between two faces on cones ([`seam_split`] reads the rest)
+        let mut on_cones = true;
+        for f in edge::faces(b, x, None)? {
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            on_cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
+        }
+        if !on_cones {
+            continue;
+        }
         let split = match seam_split(k, b, x, &[]) {
             Ok(Some(split)) => split,
             Ok(None) => continue,

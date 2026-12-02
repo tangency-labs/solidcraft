@@ -11832,21 +11832,28 @@ fn pocket_with_boss(wall: f64, seam: f64) -> (Body, Vec<usize>) {
     (b, picks)
 }
 
+/// A bound on the area of [`pocket_with_boss`]'s plate, rounded or chamfered along its floor:
+/// the plate's box, 2 (80 50 + 80 8 + 50 8) = 10080; the pocket's walls, 2 (30 5) + 2 (8 5) =
+/// 380 (its floor takes the top's place); the boss's side above the plate's bottom, at most
+/// 2 pi 6 6 = 226.2. A round or a chamfer takes off more area than it adds (an arc of r pi / 2,
+/// or a chord of at most the two sizes' sum, for two strips of the sizes).
+const POCKET_WITH_BOSS_AREA: f64 = 10687.0;
+
 /// #23833: the floor of a pocket with a round boss on its end wall, rounded r 1.5. With the
 /// boss's seam inside the pocket at 35.13 degrees (where solidcraft-cli puts it), 6.68 degrees
 /// short of the pocket's corner on the boss, the seam splits the boss's side face, its floor
 /// edge and its top edge in two, and the floor edge's piece between the seam and the corner is
-/// 6 (6.68 degrees) = 0.70 mm long, shorter than the round. The round failed there ("Fillet
-/// Surface Computation Failure"): the join section at the seam leaves the floor inside the side
-/// wall round's corner. The seam is only the cylinder's parameterisation, so the round turns it
+/// 6 (6.68 degrees) = 0.70 mm long, shorter than the round, and the round was refused (too
+/// large, its bands overlapping). The seam is only the cylinder's parameterisation, so the round turns it
 /// about the boss's axis into the middle of the gap the side face leaves (in the wall), and the
 /// two faces and the pieces of each edge are one again: it rounds the body as with the seam in
 /// the wall. With the seam in the middle of the boss's exposed arc (0) both pieces are 41.81
 /// degrees, 4.38 mm, longer than the round, and stay. Each case, the seam in the wall (180) and
 /// the mirror image (the boss on the other end wall, the seam in the wall) builds a valid solid
 /// and adds the same volume: each body's faces lie within the body's tolerance (1e-5) of the
-/// same exact surfaces, so the volumes differ by at most that tolerance times the body's area,
-/// under 2 (80 50 + 80 8 + 50 8) + 2 pi 6 6 = 10306.
+/// same exact surfaces, so each volume is within that tolerance times the body's area of the
+/// exact one, and each difference of two added volumes, made of four volumes, within four times
+/// that. [`POCKET_WITH_BOSS_AREA`] bounds the area.
 ///
 /// The counts: the plate and its pocket have 11 faces; the boss covers the pocket's near end
 /// wall (radius 6 against its half-width 4), so its side face takes that wall's place, and a
@@ -11862,7 +11869,7 @@ fn pocket_with_boss(wall: f64, seam: f64) -> (Body, Vec<usize>) {
 fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
     all_fixes();
     let r = 1.5;
-    let bound = 1e-5 * 10306.0;
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
     let mut added = Vec::new();
     // (the boss's wall, its seam, the floor loop's edges, the rounds)
     for (wall, seam, n, m) in [
@@ -11920,4 +11927,48 @@ fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
             added[0]
         );
     }
+}
+
+/// #23833's plate with its floor loop chamfered 1 along the walls and 0.5 along the floor
+/// (`chamfer_sides`, the first distance along each edge's wall, the face whose outward normal
+/// points least up; for the boss's two pieces, the two faces its seam splits). With the seam at
+/// 35.13 degrees the piece between it and the pocket's corner, 0.70 mm, is shorter than the
+/// chamfer reaches (its larger distance, 1): the two faces are joined, and a piece whose wall
+/// the join took out runs along the joined face, so the chamfer is the one with the seam in the
+/// wall. Both build a valid solid with the same counts and add the same volume (within the
+/// bound of the round's test above).
+#[test]
+fn a_pocket_floor_chamfer_past_a_boss_s_seam_builds_like_the_seam_in_the_wall() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
+    let mut seen = Vec::new();
+    for seam in [35.13, 180.0] {
+        let case = format!("the boss's seam at {seam} degrees");
+        let (b, picks) = pocket_with_boss(-15.0, seam);
+        let along: Vec<usize> = picks
+            .iter()
+            .map(|&e| {
+                let faces = edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+                if faces[0].1 < faces[1].1 {
+                    faces[0].0
+                } else {
+                    faces[1].0
+                }
+            })
+            .collect();
+        let before = b.volume(1e-10).unwrap();
+        chamfer_sides(&b, &picks, &along, 1.0, ChamferSecond::Distance(0.5))
+            .unwrap_or_else(|e| panic!("{case}: the floor does not chamfer: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        seen.push((b.counts().unwrap(), b.volume(1e-10).unwrap() - before));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the counts");
+    assert!(
+        (seen[0].1 - seen[1].1).abs() <= bound,
+        "added {} and {}",
+        seen[0].1,
+        seen[1].1
+    );
 }

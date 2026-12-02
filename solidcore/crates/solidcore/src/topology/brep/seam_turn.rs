@@ -24,6 +24,7 @@ use crate::topology::face::{p1 as face1, p3 as face3, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "topology::brep::seam_turn::turn_seam";
+const OP_JOIN: &str = "topology::brep::seam_turn::join_across_seam";
 
 /// Gives face `f` the surface `turned`, which is `f`'s own surface placed again about its axis
 /// (the same point set, its seam on another ruling), in one edit ([`p3::edit_brep`], so the
@@ -178,7 +179,7 @@ pub fn join_across_seam(
     let survivor = faces.into_iter().find(|&f| b.face(f).is_ok());
     let (true, Some(joined)) = (b.edge(e).is_err(), survivor) else {
         return Err(SolidError::Unsupported {
-            operation: OP,
+            operation: OP_JOIN,
             reason: "the two faces of a seam split do not join across it",
         });
     };
