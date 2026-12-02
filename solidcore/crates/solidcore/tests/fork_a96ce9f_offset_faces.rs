@@ -703,14 +703,15 @@ fn bottom_moved_past_two_pins(y: f64, d: f64) {
     let before = volume(&k, &mut b);
     let built = 16.0 + 0.14 * section;
     // the body built is the closed form (the check of the check)
-    assert!(near(before, built, 1e-9), "y {y}: built {before}, want {built}");
+    assert!(
+        near(before, built, 1e-9),
+        "y {y}: built {before}, want {built}"
+    );
     let bottom: Vec<FaceId> = b
         .face_list()
         .iter()
         .copied()
-        .filter(|&f| {
-            is_plane(&b, f) && face_points(&b, f).iter().all(|p| p.z.abs() < 1e-9)
-        })
+        .filter(|&f| is_plane(&b, f) && face_points(&b, f).iter().all(|p| p.z.abs() < 1e-9))
         .collect();
     assert_eq!(bottom.len(), 1, "y {y}: the block's bottom");
     let mut ex = OffsetFacesExecutive::new();
@@ -724,7 +725,10 @@ fn bottom_moved_past_two_pins(y: f64, d: f64) {
     assert!(brep_is_manifold_solid(&b).unwrap(), "y {y}, d {d}");
     let want = 16.0 * (1.0 + d) + (0.14 - d) * section;
     let got = volume(&k, &mut b);
-    assert!(near(got, want, 1e-9), "y {y}, d {d}: volume {got}, want {want}");
+    assert!(
+        near(got, want, 1e-9),
+        "y {y}, d {d}: volume {got}, want {want}"
+    );
 }
 
 /// #24992's script: the pins overlap by 0.00001 (y 0.069995) and by 0.000002 (y 0.069999),
