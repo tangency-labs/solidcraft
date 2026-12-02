@@ -8,36 +8,34 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion. Every span along a candidate axis is
 //! read off the regions' own curves (`Region2::extent_along` to [`REACH`], covering lines, circular
-//! arcs, conics and Béziers).
+//! arcs, conics and Béziers). For curved outlines, the global minimum-area orientation across
+//! `[0, π/2]` is enclosed by certified interval branch-and-bound using exact trigonometric
+//! convexity of width functions and Higham rounding bounds (`crate::nurbs::math::gamma`).
 
 use super::plane::{from_angle, Planar, X};
-use super::seg::SegMeasure;
+use crate::math::det::{cos, sin};
 use crate::math::Vec2;
+use crate::nurbs::math::gamma;
 use crate::prism::profile::{Region2, Seg2};
 use std::f64::consts::FRAC_PI_2;
 
 /// How closely (mm) a region's reach along a candidate axis is measured (`Region2::extent_along`).
-const REACH: f64 = 1e-9;
+const REACH: f64 = 1e-10;
 
-/// Chord tolerance (mm) used only to sample curved outer segments when building the convex hull
-/// that seeds candidate directions for `BlankAxes::MinArea`; every candidate's actual width and
-/// length are measured off the exact curves by [`Region2::extent_along`].
-const HULL_TOL: f64 = 1e-2;
+/// Initial uniform partition of `[0, π/2]` for certified curved branch-and-bound.
+const CURVE_INITIAL_SLICES: usize = 16;
 
-/// Uniform angular samples across `[0, π/2)` used when any outer segment is curved so every smooth
-/// local minimum of the enclosing rectangle's area is bracketed within `±1°` before golden-section
-/// refinement.
-const CURVE_GRID_STEPS: usize = 90;
+/// Target width (radians) of any surviving interval in curved branch-and-bound (`1e-6 rad ≈
+/// 5.7e-5°`, well inside the `0.01°` reported precision of [`BlankBounds::angle_deg`]).
+const REFINE_ANGLE_TOL: f64 = 1e-6;
 
-/// Angular bracket width (radians) at which golden-section refinement stops (`1e-7 rad ≈ 5.7e-6°`,
-/// well inside the `0.01°` reported precision of [`BlankBounds::angle_deg`]).
-const REFINE_ANGLE_TOL: f64 = 1e-7;
+/// Total surviving angular measure (radians) below which the global minimum orientation is
+/// already enclosed tightly enough to stop (`1e-5 rad ≈ 5.7e-4°`).
+const ENCLOSURE_WIDTH_TOL: f64 = 1e-5;
 
-/// Maximum golden-section steps per bracket (hard cap; `0.618^48 * (π/45) < 7e-12`).
-const MAX_REFINE_STEPS: usize = 48;
-
-/// Reciprocal golden ratio `(√5 - 1) / 2` for golden-section search.
-const INV_PHI: f64 = 0.618_033_988_749_894_9;
+/// Hard cap on frame evaluations during curved branch-and-bound (prevents unbounded splitting on
+/// constant-area curves such as circles, where every orientation ties `0.0°`).
+const MAX_CURVE_EVALS: usize = 2048;
 
 /// Sine/cosine tolerance below which two bend directions share the same orthogonal frame.
 const BEND_AXIS_TOL: f64 = 1e-6;
@@ -49,8 +47,8 @@ const DIR_DEDUP_TOL: f64 = 1e-9;
 /// picking the axis closest to horizontal.
 const SQUARE_REL_TOL: f64 = 1e-6;
 
-/// Relative tolerance below which two candidate areas are treated as equal, breaking ties by
-/// bend length (for bends) and smaller turn to horizontal.
+/// Relative tolerance below which two polygonal/bend candidate areas are treated as equal,
+/// breaking ties by bend length (for bends) and smaller turn to horizontal.
 const AREA_REL_TOL: f64 = 1e-7;
 
 /// How the blank's own axes were chosen.
@@ -95,10 +93,15 @@ pub fn blank_bounds(regions: &[Region2], bends: &[[Vec2; 2]]) -> Option<BlankBou
     let has_curves = regions
         .iter()
         .any(|r| r.outer.segs.iter().any(|s| !matches!(s, Seg2::Line { .. })));
-    let min_area_frames = collect_min_area_frames(regions, has_curves);
     if has_curves {
-        best_curved_frame(regions, &min_area_frames)
+        enclose_curved_min_area(regions).map(|enc| BlankBounds {
+            length: enc.best.length,
+            width: enc.best.width,
+            angle_deg: enc.best.angle_deg,
+            axes: BlankAxes::MinArea,
+        })
     } else {
+        let min_area_frames = collect_polygon_frames(regions);
         best_frame(regions, &min_area_frames, BlankAxes::MinArea)
     }
 }
@@ -124,34 +127,25 @@ fn collect_bend_frames(bends: &[[Vec2; 2]]) -> Vec<(Vec2, f64)> {
     frames
 }
 
-/// Unique candidate orthogonal frames `(unit_dir, weight)` for the minimum-area enclosing
-/// rectangle: starts with the flat's own X axis, every straight outer segment direction, every
-/// edge direction of the outer contours' convex hull, and (when any outer segment is curved) a
-/// uniform grid across `[0, π/2)` so smooth minima are tightly bracketed before refinement.
-fn collect_min_area_frames(regions: &[Region2], has_curves: bool) -> Vec<(Vec2, f64)> {
+/// Unique candidate orthogonal frames `(unit_dir, weight)` for a purely polygonal outline:
+/// the flat's own X axis, every straight outer segment direction, and every edge direction of the
+/// exact convex hull (Freeman & Shapira 1975: a polygon's minimum-area enclosing rectangle is
+/// flush with an edge of its convex hull).
+fn collect_polygon_frames(regions: &[Region2]) -> Vec<(Vec2, f64)> {
     let mut dirs: Vec<Vec2> = vec![X];
     let mut pts: Vec<Vec2> = Vec::new();
 
     for r in regions {
         for seg in &r.outer.segs {
-            match *seg {
-                Seg2::Line { a, b } => {
-                    if a.is_finite() {
-                        pts.push(a);
-                    }
-                    if b.is_finite() {
-                        pts.push(b);
-                    }
-                    if let Some(d) = (b - a).normalized() {
-                        push_unique_dir(&mut dirs, d);
-                    }
+            if let Seg2::Line { a, b } = *seg {
+                if a.is_finite() {
+                    pts.push(a);
                 }
-                _ => {
-                    for p in seg.polyline(HULL_TOL) {
-                        if p.is_finite() {
-                            pts.push(p);
-                        }
-                    }
+                if b.is_finite() {
+                    pts.push(b);
+                }
+                if let Some(d) = (b - a).normalized() {
+                    push_unique_dir(&mut dirs, d);
                 }
             }
         }
@@ -173,14 +167,24 @@ fn collect_min_area_frames(regions: &[Region2], has_curves: bool) -> Vec<(Vec2, 
         }
     }
 
-    if has_curves {
-        let step = FRAC_PI_2 / CURVE_GRID_STEPS as f64;
-        for i in 1..CURVE_GRID_STEPS {
-            push_unique_dir(&mut dirs, from_angle(step * i as f64));
+    dirs.into_iter().map(|d| (d, 0.0)).collect()
+}
+
+/// Straight outer segment directions used to tighten the initial certified upper bound before
+/// curved branch-and-bound starts (e.g. a stadium or rounded rectangle hits its exact minimum
+/// immediately).
+fn collect_straight_seed_dirs(regions: &[Region2]) -> Vec<Vec2> {
+    let mut dirs: Vec<Vec2> = Vec::new();
+    for r in regions {
+        for seg in &r.outer.segs {
+            if let Seg2::Line { a, b } = *seg {
+                if let Some(d) = (b - a).normalized() {
+                    push_unique_dir(&mut dirs, d);
+                }
+            }
         }
     }
-
-    dirs.into_iter().map(|d| (d, 0.0)).collect()
+    dirs
 }
 
 fn push_unique_dir(dirs: &mut Vec<Vec2>, d: Vec2) {
@@ -242,8 +246,9 @@ fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
     lower
 }
 
-/// Exact span `max(u · p) - min(u · p)` across all regions' outer loops along unit direction `u`.
-fn regions_span(regions: &[Region2], u: Vec2) -> Option<f64> {
+/// Exact span `max(u · p) - min(u · p)` and coordinate scale `max(|lo|, |hi|)` across all
+/// regions' outer loops along unit direction `u`.
+fn regions_span_with_scale(regions: &[Region2], u: Vec2) -> Option<(f64, f64)> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     for r in regions {
@@ -251,7 +256,10 @@ fn regions_span(regions: &[Region2], u: Vec2) -> Option<f64> {
         lo = lo.min(l);
         hi = hi.max(h);
     }
-    (lo.is_finite() && hi.is_finite()).then(|| (hi - lo).max(0.0))
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    Some(((hi - lo).max(0.0), lo.abs().max(hi.abs())))
 }
 
 /// Counter-clockwise turn in degrees `[0, 360)` (kept to 0.01°) that brings unoriented axis `d`
@@ -299,6 +307,9 @@ fn prefer_turn(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Measured orthogonal frame together with its certified span and area enclosures `[lo, hi]`
+/// accounting for [`Region2::extent_along`]'s `REACH` stopping tolerance and floating-point
+/// rounding (`gamma(64)`).
 #[derive(Clone, Copy)]
 struct Evaluated {
     length: f64,
@@ -306,12 +317,44 @@ struct Evaluated {
     area: f64,
     angle_deg: f64,
     weight: f64,
+    wu_lo: f64,
+    wu_hi: f64,
+    wv_lo: f64,
+    wv_hi: f64,
+    area_lo: f64,
+    area_hi: f64,
+}
+
+impl Evaluated {
+    /// The same orthogonal frame rotated by `+π/2` (`(u, v) -> (v, -u)`): swaps the `u` and `v`
+    /// span enclosures without changing the rectangle's size, area or orientation.
+    fn swapped_axes(self) -> Self {
+        Self {
+            wu_lo: self.wv_lo,
+            wu_hi: self.wv_hi,
+            wv_lo: self.wu_lo,
+            wv_hi: self.wu_hi,
+            ..self
+        }
+    }
 }
 
 fn evaluate_frame(regions: &[Region2], u: Vec2, weight: f64) -> Option<Evaluated> {
     let v = u.perp();
-    let su = regions_span(regions, u)?;
-    let sv = regions_span(regions, v)?;
+    let (su, mu) = regions_span_with_scale(regions, u)?;
+    let (sv, mv) = regions_span_with_scale(regions, v)?;
+    // Every point p satisfies |p · u| <= mu and |p · v| <= mv, so ||p|| <= mu + mv.
+    // `extent_along` stops within `REACH` at each end (`2 * REACH` total), and `gamma(64)`
+    // conservatively encloses `from_angle`, dot-product, subdivision and subtraction rounding.
+    let err = 2.0 * REACH + gamma(64) * (mu + mv + 1.0);
+    let wu_lo = (su - err).max(0.0);
+    let wu_hi = su + err;
+    let wv_lo = (sv - err).max(0.0);
+    let wv_hi = sv + err;
+    let g4 = gamma(4);
+    let area_lo = (wu_lo * wv_lo) * (1.0 - g4);
+    let area_hi = (wu_hi * wv_hi) * (1.0 + g4);
+
     let tol = SQUARE_REL_TOL * su.max(sv).max(1.0);
     let (length, width, angle_deg) = if su > sv + tol {
         (su, sv, turn_to_horizontal_deg(u))
@@ -328,6 +371,12 @@ fn evaluate_frame(regions: &[Region2], u: Vec2, weight: f64) -> Option<Evaluated
         area: length * width,
         angle_deg,
         weight,
+        wu_lo,
+        wu_hi,
+        wv_lo,
+        wv_hi,
+        area_lo,
+        area_hi,
     })
 }
 
@@ -339,18 +388,19 @@ fn is_better(cand: &Evaluated, cur: &Evaluated) -> bool {
         if (cand.weight - cur.weight).abs() > 1e-6 {
             cand.weight > cur.weight
         } else {
-            let (mc, mb) = (
-                turn_magnitude(cand.angle_deg),
-                turn_magnitude(cur.angle_deg),
-            );
-            if (mc - mb).abs() > 1e-6 {
-                mc < mb
-            } else {
-                cand.angle_deg < cur.angle_deg
-            }
+            prefer_angle(cand.angle_deg, cur.angle_deg)
         }
     } else {
         false
+    }
+}
+
+fn prefer_angle(cand_deg: f64, cur_deg: f64) -> bool {
+    let (mc, mb) = (turn_magnitude(cand_deg), turn_magnitude(cur_deg));
+    if (mc - mb).abs() > 1e-6 {
+        mc < mb
+    } else {
+        cand_deg < cur_deg
     }
 }
 
@@ -376,131 +426,225 @@ fn best_frame(regions: &[Region2], frames: &[(Vec2, f64)], axes: BlankAxes) -> O
     })
 }
 
-/// Minimum-area enclosing frame when at least one outer segment is curved: evaluate every seed
-/// direction across `[0, π/2)` and refine each local-minimum bracket with golden-section search so
-/// smooth curved outlines (such as tilted ellipses) converge well within `0.01°`.
-fn best_curved_frame(regions: &[Region2], frames: &[(Vec2, f64)]) -> Option<BlankBounds> {
-    let mut samples: Vec<(f64, Evaluated)> = Vec::new();
-    let mut min_area = f64::INFINITY;
-    let mut max_area = f64::NEG_INFINITY;
-    for &(u, weight) in frames {
-        let Some(cand) = evaluate_frame(regions, u, weight) else {
-            continue;
-        };
-        let mut theta = u.angle().rem_euclid(FRAC_PI_2);
-        if theta >= FRAC_PI_2 {
-            theta = 0.0;
-        }
-        min_area = min_area.min(cand.area);
-        max_area = max_area.max(cand.area);
-        samples.push((theta, cand));
+/// Certified lower bound on `A(θ) = W_u(θ) · W_v(θ)` for every `θ` within `±h` radians of the
+/// angle where `e` was evaluated (`0 <= h <= π/2`):
+///
+/// For `δ = θ - θ_0` with `|δ| <= h`, `u(θ) = cos(δ) u(θ_0) + sin(δ) v(θ_0)`, so
+/// `W_u(θ) >= cos(h) W_u(θ_0) - sin(h) W_v(θ_0)` and `W_v(θ) >= cos(h) W_v(θ_0) - sin(h) W_u(θ_0)`.
+fn endpoint_area_lb(e: &Evaluated, h: f64) -> f64 {
+    let g8 = gamma(8);
+    let g4 = gamma(4);
+    let cos_lo = (cos(h) - g8).max(0.0);
+    let sin_hi = sin(h) + g8;
+    let lu = (cos_lo * e.wu_lo * (1.0 - g4) - sin_hi * e.wv_hi * (1.0 + g4)).max(0.0);
+    let lv = (cos_lo * e.wv_lo * (1.0 - g4) - sin_hi * e.wu_hi * (1.0 + g4)).max(0.0);
+    (lu * lv) * (1.0 - g4)
+}
+
+/// Certified quadratic (`O(h^2)`) lower bound on `A(θ)` over an interval of width `h_self`
+/// adjacent to `m`, extrapolated from `m` and its neighbor `other` at distance `h_other` on the
+/// opposite side (`0 < h_self`, `0 < h_other`, `h_self + h_other < π/2`).
+///
+/// Proof: for `s ∈ [0, h_self]`, `u(m) sin(s + h_other) = u(m ∓ s) sin(h_other) + u(other) sin(s)`
+/// with all three sines non-negative. By sublinearity of the width function `W`,
+/// `W(m ∓ s) >= f(s) = (W_lo(m) sin(s + h_other) - W_hi(other) sin(s)) / sin(h_other)`.
+/// Since `f(s) = A sin(s + φ)` on `[0, h_self]` with `h_self < π`, whenever `f(0) >= 0` and
+/// `f(h_self) >= 0` it is non-negative and concave on `[0, h_self]`, hence bounded below by the
+/// chord `(1 - t) f(0) + t f(h_self)` (`t = s / h_self ∈ [0, 1]`). For any four non-negative
+/// values `u0, u1, v0, v1`, `min_{t ∈ [0, 1]} ((1 - t) u0 + t u1)((1 - t) v0 + t v1) = min(u0 v0, u1 v1)`.
+fn secant_area_lb(em: &Evaluated, e_other: &Evaluated, h_self: f64, h_other: f64) -> f64 {
+    if !(h_self > 0.0 && h_other > 0.0 && h_self + h_other < FRAC_PI_2) {
+        return 0.0;
     }
-    if samples.is_empty() {
-        return None;
+    let g4 = gamma(4);
+    let g8 = gamma(8);
+    let (u1, v1) = if h_self == h_other {
+        // Exact simplification sin(2h) / sin(h) = 2 cos(h) avoids dividing by small sin(h).
+        let cos_lo = (cos(h_self) - g8).max(0.0);
+        let u1 = (2.0 * cos_lo * em.wu_lo) * (1.0 - g4) - e_other.wu_hi * (1.0 + g4);
+        let v1 = (2.0 * cos_lo * em.wv_lo) * (1.0 - g4) - e_other.wv_hi * (1.0 + g4);
+        (u1, v1)
+    } else {
+        let sin_sum_lo = (sin(h_self + h_other) - g8).max(0.0);
+        let sin_self_hi = sin(h_self) + g8;
+        let sin_other_hi = sin(h_other) + g8;
+        let num_u =
+            (em.wu_lo * sin_sum_lo) * (1.0 - g4) - (e_other.wu_hi * sin_self_hi) * (1.0 + g4);
+        let num_v =
+            (em.wv_lo * sin_sum_lo) * (1.0 - g4) - (e_other.wv_hi * sin_self_hi) * (1.0 + g4);
+        if num_u < 0.0 || num_v < 0.0 {
+            return 0.0;
+        }
+        (
+            (num_u / sin_other_hi) * (1.0 - g4),
+            (num_v / sin_other_hi) * (1.0 - g4),
+        )
+    };
+    if u1 < 0.0 || v1 < 0.0 {
+        return 0.0;
+    }
+    let a0 = (em.wu_lo * em.wv_lo) * (1.0 - g4);
+    let a1 = (u1 * v1) * (1.0 - g4);
+    a0.min(a1)
+}
+
+#[derive(Clone, Copy)]
+struct AngleInterval {
+    a: f64,
+    b: f64,
+    ea: Evaluated,
+    eb: Evaluated,
+    lb: f64,
+}
+
+struct CurvedEnclosure {
+    best: Evaluated,
+    #[cfg(test)]
+    enclosed_width_rad: f64,
+    #[cfg(test)]
+    global_area_lb: f64,
+}
+
+/// Certified global minimum-area enclosing frame over all `θ ∈ [0, π/2]` for curved outlines.
+///
+/// Every discarded sub-interval `[a, b]` has a proved lower bound `lb > best_hi`, so every true
+/// global minimum lies in the surviving intervals. Within the certified optimal area band
+/// (`area_lo <= best_hi`), ties break by smaller turn to horizontal so constant-area shapes
+/// (such as circles) and symmetric shapes return a canonical angle (`0.0°`).
+fn enclose_curved_min_area(regions: &[Region2]) -> Option<CurvedEnclosure> {
+    let mut candidates: Vec<Evaluated> = Vec::new();
+    let mut best_hi = f64::INFINITY;
+    let mut evals = 0usize;
+
+    // Seed with straight outer segment directions so partly-straight curved blanks (e.g. a
+    // stadium or rounded rectangle) tighten `best_hi` immediately.
+    for dir in collect_straight_seed_dirs(regions) {
+        if let Some(ev) = evaluate_frame(regions, dir, 0.0) {
+            best_hi = best_hi.min(ev.area_hi);
+            candidates.push(ev);
+        }
     }
 
-    // Constant-area outlines (e.g. a circle) need no refinement: every orientation ties and the
-    // standard tie-breaker keeps the flat's own axes (`0.0°`).
-    if samples.len() < 3 || (max_area - min_area) <= AREA_REL_TOL * min_area.max(1.0) {
-        let mut best: Option<Evaluated> = None;
-        for &(_, cand) in &samples {
-            let replace = match &best {
-                None => true,
-                Some(cur) => is_better(&cand, cur),
-            };
-            if replace {
-                best = Some(cand);
+    // Initial uniform partition of [0, π/2].
+    let w0 = FRAC_PI_2 / CURVE_INITIAL_SLICES as f64;
+    let mut knots: Vec<Evaluated> = Vec::new();
+    for i in 0..CURVE_INITIAL_SLICES {
+        let ev = evaluate_frame(regions, from_angle(w0 * i as f64), 0.0)?;
+        evals += 1;
+        best_hi = best_hi.min(ev.area_hi);
+        candidates.push(ev);
+        knots.push(ev);
+    }
+    let first_knot = *knots.first()?;
+    knots.push(first_knot.swapped_axes());
+
+    let mut active: Vec<AngleInterval> = Vec::new();
+    for i in 0..CURVE_INITIAL_SLICES {
+        let (Some(&ea), Some(&eb)) = (knots.get(i), knots.get(i + 1)) else {
+            return None;
+        };
+        let a = w0 * i as f64;
+        let b = if i + 1 == CURVE_INITIAL_SLICES {
+            FRAC_PI_2
+        } else {
+            w0 * (i + 1) as f64
+        };
+        let half = 0.5 * (b - a);
+        // Every θ ∈ [a, b] lies within `half` of either `a` or `b`.
+        let lb = endpoint_area_lb(&ea, half).min(endpoint_area_lb(&eb, half));
+        if lb <= best_hi {
+            active.push(AngleInterval { a, b, ea, eb, lb });
+        }
+    }
+
+    while !active.is_empty() && evals < MAX_CURVE_EVALS {
+        let max_w = active.iter().map(|iv| iv.b - iv.a).fold(0.0_f64, f64::max);
+        let total_w: f64 = active.iter().map(|iv| iv.b - iv.a).sum();
+        if max_w <= REFINE_ANGLE_TOL || total_w <= ENCLOSURE_WIDTH_TOL {
+            break;
+        }
+
+        let mut next_active: Vec<AngleInterval> = Vec::new();
+        for iv in active {
+            if iv.lb > best_hi {
+                continue;
+            }
+            if iv.b - iv.a <= REFINE_ANGLE_TOL || evals >= MAX_CURVE_EVALS {
+                next_active.push(iv);
+                continue;
+            }
+            let m = 0.5 * (iv.a + iv.b);
+            let h_l = m - iv.a;
+            let h_r = iv.b - m;
+            if !(h_l > 0.0 && h_r > 0.0) {
+                next_active.push(iv);
+                continue;
+            }
+            let em = evaluate_frame(regions, from_angle(m), 0.0)?;
+            evals += 1;
+            best_hi = best_hi.min(em.area_hi);
+            candidates.push(em);
+
+            let lb_l = secant_area_lb(&em, &iv.eb, h_l, h_r)
+                .max(endpoint_area_lb(&iv.ea, 0.5 * h_l).min(endpoint_area_lb(&em, 0.5 * h_l)));
+            if lb_l <= best_hi {
+                next_active.push(AngleInterval {
+                    a: iv.a,
+                    b: m,
+                    ea: iv.ea,
+                    eb: em,
+                    lb: lb_l,
+                });
+            }
+
+            let lb_r = secant_area_lb(&em, &iv.ea, h_r, h_l)
+                .max(endpoint_area_lb(&em, 0.5 * h_r).min(endpoint_area_lb(&iv.eb, 0.5 * h_r)));
+            if lb_r <= best_hi {
+                next_active.push(AngleInterval {
+                    a: m,
+                    b: iv.b,
+                    ea: em,
+                    eb: iv.eb,
+                    lb: lb_r,
+                });
             }
         }
-        return best.map(|b| BlankBounds {
-            length: b.length,
-            width: b.width,
-            angle_deg: b.angle_deg,
-            axes: BlankAxes::MinArea,
-        });
+        next_active.retain(|iv| iv.lb <= best_hi);
+        active = next_active;
     }
 
-    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let n = samples.len();
     let mut best: Option<Evaluated> = None;
-    for i in 0..n {
-        let prev_i = if i == 0 { n - 1 } else { i - 1 };
-        let next_i = if i + 1 == n { 0 } else { i + 1 };
-        let (Some(&(theta_prev, prev)), Some(&(_, cur)), Some(&(theta_next, next))) =
-            (samples.get(prev_i), samples.get(i), samples.get(next_i))
-        else {
-            continue;
-        };
-        if cur.area > prev.area || cur.area > next.area {
+    for cand in candidates {
+        if cand.area_lo > best_hi {
             continue;
         }
-        let lo = if i == 0 {
-            theta_prev - FRAC_PI_2
-        } else {
-            theta_prev
-        };
-        let hi = if i + 1 == n {
-            theta_next + FRAC_PI_2
-        } else {
-            theta_next
-        };
-        let cand = match golden_section_min(regions, lo, hi) {
-            Some(refined) if refined.area < cur.area => refined,
-            _ => cur,
-        };
         let replace = match &best {
             None => true,
-            Some(cur_best) => is_better(&cand, cur_best),
+            Some(cur) => {
+                if (cand.angle_deg - cur.angle_deg).abs() > 1e-6 {
+                    prefer_angle(cand.angle_deg, cur.angle_deg)
+                } else {
+                    cand.area < cur.area
+                }
+            }
         };
         if replace {
             best = Some(cand);
         }
     }
 
-    best.map(|b| BlankBounds {
-        length: b.length,
-        width: b.width,
-        angle_deg: b.angle_deg,
-        axes: BlankAxes::MinArea,
+    #[cfg(test)]
+    let enclosed_width_rad: f64 = active.iter().map(|iv| iv.b - iv.a).sum();
+    #[cfg(test)]
+    let global_area_lb = active.iter().map(|iv| iv.lb).fold(best_hi, f64::min);
+
+    best.map(|best| CurvedEnclosure {
+        best,
+        #[cfg(test)]
+        enclosed_width_rad,
+        #[cfg(test)]
+        global_area_lb,
     })
-}
-
-/// Golden-section minimization of the enclosing rectangle's area over `theta ∈ [lo, hi]` (radians).
-fn golden_section_min(regions: &[Region2], mut lo: f64, mut hi: f64) -> Option<Evaluated> {
-    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-        return None;
-    }
-    let mut c = hi - INV_PHI * (hi - lo);
-    let mut d = lo + INV_PHI * (hi - lo);
-    let mut fc = evaluate_frame(regions, from_angle(c), 0.0)?;
-    let mut fd = evaluate_frame(regions, from_angle(d), 0.0)?;
-
-    for _ in 0..MAX_REFINE_STEPS {
-        if hi - lo <= REFINE_ANGLE_TOL {
-            break;
-        }
-        if fc.area <= fd.area {
-            hi = d;
-            d = c;
-            fd = fc;
-            c = hi - INV_PHI * (hi - lo);
-            fc = evaluate_frame(regions, from_angle(c), 0.0)?;
-        } else {
-            lo = c;
-            c = d;
-            fc = fd;
-            d = lo + INV_PHI * (hi - lo);
-            fd = evaluate_frame(regions, from_angle(d), 0.0)?;
-        }
-    }
-
-    let mid = evaluate_frame(regions, from_angle(0.5 * (lo + hi)), 0.0)?;
-    let mut best = if fc.area <= fd.area { fc } else { fd };
-    if mid.area < best.area {
-        best = mid;
-    }
-    Some(best)
 }
 
 #[cfg(test)]
@@ -653,20 +797,69 @@ mod tests {
 
     #[test]
     fn rotated_ellipse_reports_exact_blank_size_and_angle() {
-        // 120 × 20 mm ellipse tilted by 30°: exact [120, 20] and 330° CCW turn.
-        let e30 = ellipse_region(120.0, 20.0, 30.0);
-        let b30 = blank_bounds(&[e30], &[]).unwrap();
-        assert_eq!(b30.axes, BlankAxes::MinArea);
-        assert!((b30.length - 120.0).abs() < 1e-6, "{b30:?}");
-        assert!((b30.width - 20.0).abs() < 1e-6, "{b30:?}");
-        assert_eq!(b30.angle_deg, 330.0, "{b30:?}");
+        for &(tilt_deg, want_turn) in &[
+            (30.0, 330.0),
+            (23.47, 336.53),
+            (0.02, 359.98),
+            (89.98, 270.02),
+            (90.02, 89.98),
+        ] {
+            let e = ellipse_region(120.0, 20.0, tilt_deg);
+            let b = blank_bounds(std::slice::from_ref(&e), &[]).unwrap();
+            assert_eq!(b.axes, BlankAxes::MinArea);
+            assert!((b.length - 120.0).abs() < 1e-6, "tilt={tilt_deg}: {b:?}");
+            assert!((b.width - 20.0).abs() < 1e-6, "tilt={tilt_deg}: {b:?}");
+            assert_eq!(b.angle_deg, want_turn, "tilt={tilt_deg}: {b:?}");
 
-        // Off-grid angle (23.47°): must still refine past the 1° grid to the exact 0.01° turn.
-        let e_off = ellipse_region(120.0, 20.0, 23.47);
-        let b_off = blank_bounds(&[e_off], &[]).unwrap();
-        assert_eq!(b_off.axes, BlankAxes::MinArea);
-        assert!((b_off.length - 120.0).abs() < 1e-6, "{b_off:?}");
-        assert!((b_off.width - 20.0).abs() < 1e-6, "{b_off:?}");
-        assert_eq!(b_off.angle_deg, 336.53, "{b_off:?}");
+            let enc = enclose_curved_min_area(std::slice::from_ref(&e)).unwrap();
+            assert!(
+                enc.enclosed_width_rad.to_degrees() < 0.005,
+                "tilt={tilt_deg}: enclosure {}° not within 0.005°",
+                enc.enclosed_width_rad.to_degrees()
+            );
+            assert!(
+                enc.global_area_lb <= enc.best.area_hi,
+                "tilt={tilt_deg}: lb {} > hi {}",
+                enc.global_area_lb,
+                enc.best.area_hi
+            );
+        }
+
+        // Near-circular 120 × 110 mm ellipse tilted off-grid (23.47°): still enclosed within 0.01°.
+        let near_circle = ellipse_region(120.0, 110.0, 23.47);
+        let bn = blank_bounds(std::slice::from_ref(&near_circle), &[]).unwrap();
+        assert_eq!(bn.axes, BlankAxes::MinArea);
+        assert!((bn.length - 120.0).abs() < 1e-6, "{bn:?}");
+        assert!((bn.width - 110.0).abs() < 1e-6, "{bn:?}");
+        assert_eq!(bn.angle_deg, 336.53, "{bn:?}");
+        let enc_n = enclose_curved_min_area(std::slice::from_ref(&near_circle)).unwrap();
+        assert!(
+            enc_n.enclosed_width_rad.to_degrees() < 0.005,
+            "near-circle enclosure {}°",
+            enc_n.enclosed_width_rad.to_degrees()
+        );
+
+        // Multi-region crossed ellipses (non-unimodal area curve across [0, π/2]):
+        // certified global lower bound beats every dense reference angle.
+        let crossed = [
+            ellipse_region(100.0, 20.0, 15.0),
+            ellipse_region(95.0, 20.0, 65.0),
+        ];
+        let enc_c = enclose_curved_min_area(&crossed).unwrap();
+        assert!(
+            enc_c.enclosed_width_rad.to_degrees() < 0.005,
+            "crossed enclosure {}°",
+            enc_c.enclosed_width_rad.to_degrees()
+        );
+        for k in 0..360 {
+            let th = FRAC_PI_2 * f64::from(k) / 360.0;
+            let sample = evaluate_frame(&crossed, from_angle(th), 0.0).unwrap();
+            assert!(
+                enc_c.global_area_lb <= sample.area_hi,
+                "global lb {} exceeded sample area_hi {} at {k}/360",
+                enc_c.global_area_lb,
+                sample.area_hi
+            );
+        }
     }
 }
