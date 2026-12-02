@@ -10,5 +10,89 @@
     "ui.pen_in_use": "In use",
     "ui.pen_none": "Touch the view with a pen to see what it can do.",
     "ui.pen_side_button": "Side button"
+  },
+  "ar": {
+    "prefs.pen.touch": "اللمس",
+    "prefs.structure.pen": "القلم واللمس",
+    "prefs.structure.pen_note": "الأقلام وأقلام الشاشة وشاشات اللمس.",
+    "ui.pen": "القلم",
+    "ui.pen_barrel_button": "زر جسم القلم",
+    "ui.pen_eraser": "الممحاة",
+    "ui.pen_hover": "التحويم",
+    "ui.pen_in_use": "قيد الاستخدام",
+    "ui.pen_none": "المس العرض بقلم لترى ما يمكنه فعله.",
+    "ui.pen_side_button": "الزر الجانبي"
+  },
+  "he": {
+    "prefs.pen.touch": "מגע",
+    "prefs.structure.pen": "עט ומגע",
+    "prefs.structure.pen_note": "עטים, סטיילוסים ומסכי מגע.",
+    "ui.pen": "עט",
+    "ui.pen_barrel_button": "לחצן גוף העט",
+    "ui.pen_eraser": "מחק",
+    "ui.pen_hover": "ריחוף",
+    "ui.pen_in_use": "בשימוש",
+    "ui.pen_none": "גע בתצוגה עם עט כדי לראות מה הוא יודע לעשות.",
+    "ui.pen_side_button": "לחצן צד"
+  },
+  "ja": {
+    "prefs.pen.touch": "タッチ",
+    "prefs.structure.pen": "ペンとタッチ",
+    "prefs.structure.pen_note": "ペン、スタイラス、タッチスクリーン。",
+    "ui.pen": "ペン",
+    "ui.pen_barrel_button": "バレルボタン",
+    "ui.pen_eraser": "消しゴム",
+    "ui.pen_hover": "ホバー",
+    "ui.pen_in_use": "使用中",
+    "ui.pen_none": "ペンでビューに触れると、できることが表示されます。",
+    "ui.pen_side_button": "サイドボタン"
+  },
+  "vi": {
+    "prefs.pen.touch": "Cảm ứng",
+    "prefs.structure.pen": "Bút và cảm ứng",
+    "prefs.structure.pen_note": "Bút, bút cảm ứng và màn hình cảm ứng.",
+    "ui.pen": "Bút",
+    "ui.pen_barrel_button": "Nút thân bút",
+    "ui.pen_eraser": "Đầu tẩy",
+    "ui.pen_hover": "Di bút",
+    "ui.pen_in_use": "Đang dùng",
+    "ui.pen_none": "Chạm bút vào khung nhìn để xem bút làm được gì.",
+    "ui.pen_side_button": "Nút bên"
+  },
+  "zh": {
+    "prefs.pen.touch": "触摸",
+    "prefs.structure.pen": "触控笔和触摸",
+    "prefs.structure.pen_note": "笔、触控笔和触摸屏。",
+    "ui.pen": "笔",
+    "ui.pen_barrel_button": "笔杆按钮",
+    "ui.pen_eraser": "橡皮擦",
+    "ui.pen_hover": "悬停",
+    "ui.pen_in_use": "使用中",
+    "ui.pen_none": "用笔触碰视图，查看它能做什么。",
+    "ui.pen_side_button": "侧键"
+  },
+  "de": {
+    "prefs.pen.touch": "Touch",
+    "prefs.structure.pen": "Stift & Touch",
+    "prefs.structure.pen_note": "Stifte, Eingabestifte und Touchscreens.",
+    "ui.pen": "Stift",
+    "ui.pen_barrel_button": "Schafttaste",
+    "ui.pen_eraser": "Radierer",
+    "ui.pen_hover": "Schweben",
+    "ui.pen_in_use": "In Verwendung",
+    "ui.pen_none": "Berühren Sie die Ansicht mit einem Stift, um zu sehen, was er kann.",
+    "ui.pen_side_button": "Seitentaste"
+  },
+  "ko": {
+    "prefs.pen.touch": "터치",
+    "prefs.structure.pen": "펜 및 터치",
+    "prefs.structure.pen_note": "펜, 스타일러스 및 터치스크린.",
+    "ui.pen": "펜",
+    "ui.pen_barrel_button": "배럴 버튼",
+    "ui.pen_eraser": "지우개",
+    "ui.pen_hover": "호버",
+    "ui.pen_in_use": "사용 중",
+    "ui.pen_none": "펜으로 뷰를 터치하면 펜이 할 수 있는 기능을 볼 수 있습니다.",
+    "ui.pen_side_button": "사이드 버튼"
   }
 }
