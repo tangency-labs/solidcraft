@@ -4183,6 +4183,70 @@ fn circular_pattern_of_a_combine_cuts_a_slot_round_the_axis() {
     assert_eq!(m["body_count"], 2, "{m}");
 }
 
+/// A root mirror or pattern of a root Combine that cuts a part placed turned and lifted cuts the
+/// world copy of its tool, as a copy of a root cut does (#19451). Peg, a root 6 x 5 x 10 box at
+/// x 1..7, y 5..10, z 25..35, cuts a 6 x 5 x 5 pocket into BoxB where it is shown (z 20..30).
+/// Mirrored across x = 5, its image at x 3..9 widens that to one 8 x 5 pocket; patterned 10 along
+/// -x, it adds a second at x -9..-3. The copies were moved in BoxB's own frame, turned with it.
+#[test]
+fn a_copied_combine_into_a_turned_and_lifted_part_cuts_the_world_copy_of_its_tool() {
+    let mirror = json!({"features": ["PegCut"], "plane": "MirrorPlane"});
+    let pattern = json!({"features": ["PegCut"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 10});
+    for (command, params, want, ends) in [
+        ("solid.mirror", mirror, 16000.0 - 200.0, vec![(40.0, [5.0, 7.5, 25.0])]),
+        ("solid.pattern.rectangular", pattern, 16000.0 - 300.0, vec![(30.0, [-6.0, 7.5, 25.0]), (30.0, [4.0, 7.5, 25.0])]),
+    ] {
+        let mut s = placed_parts(180.0, 20.0);
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "MirrorPlane"}));
+        run(&mut s, "solid.box", json!({"corner": [1, 5, 25], "length": 6, "width": 5, "height": 10, "operation": "new", "body_name": "Peg"}));
+        run(&mut s, "solid.combine", json!({"target": "BoxB", "tools": ["Peg"], "operation": "cut", "keep_tools": true, "name": "PegCut"}));
+        let (one, _, _) = pockets(&mut s, "BoxB");
+        assert!(rel(one, 16000.0 - 150.0) < 1e-9, "{command}: the Combine alone leaves {one}");
+        let r = run(&mut s, command, params);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{command}: {r}");
+        let (v, _, got) = pockets(&mut s, "BoxB");
+        let case = format!("{command}: {v} {got:?}");
+        assert!(rel(v, want) < 1e-9, "{case}");
+        assert!(got.len() == ends.len() && got.iter().zip(&ends).all(|((a, at), (wa, wat))| rel(*a, *wa) < 1e-9 && near(*at, *wat)), "{case}");
+    }
+}
+
+/// A pattern of a Combine whose tool is a further placement of a component (`Bit (Drill:2)`,
+/// #20040) copies that placement's tool where it is shown. Drill's 10 x 10 x 5 bit is placed again
+/// at x, y 20..30, where the Combine cuts 500 from the board's top; the copy 40 along x another 500.
+#[test]
+fn pattern_of_a_combine_with_a_tool_of_a_further_placement_copies_it_where_it_is_shown() {
+    let board = |s: &Session| s.model.state().body("Board").map_or(f64::NAN, |b| b.measure().unwrap().volume);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "Board"}));
+    run(&mut s, "component.create", json!({"name": "Drill", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-50, -50, 5], "body_name": "Bit"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Drill", "translate": [70, 70, 0]}));
+    run(&mut s, "solid.combine", json!({"target": "Board", "tools": ["Bit (Drill:2)"], "operation": "cut", "name": "Drilled"}));
+    assert!(rel(board(&s), 100_000.0 - 500.0) < 1e-9, "the Combine: {}", board(&s));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Drilled"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(rel(board(&s), 100_000.0 - 1000.0) < 1e-9, "{}", board(&s));
+}
+
+/// A Combine whose tools' feature is suppressed leaves its target as it is (#13474), and so do the
+/// copies of a pattern of it, instead of failing with "Combine1 has no tool body to copy".
+#[test]
+fn pattern_of_a_combine_whose_tools_are_suppressed_changes_nothing() {
+    for operation in ["cut", "intersect"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 15, 5], "length": 10, "width": 10, "height": 10, "body_name": "Peg", "name": "PegBox"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": operation, "name": "Combine1"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "PegBox", "suppressed": true}));
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Combine1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+        let pattern = r["feature"].as_u64().unwrap();
+        assert_eq!(s.model.result(pattern).and_then(|r| r.error.clone()), None, "{operation}");
+        assert!(rel(volume(&mut s), 40000.0) < 1e-6, "{operation}: {}", volume(&mut s));
+    }
+}
+
 /// #18048: a pattern of a Draft drafts the copied face where the draft finds it now. The pad's
 /// side at x = 30 is drafted 5 deg about its bottom edge and the pad and draft are patterned
 /// 50 apart; making the pad 30 long moves that side to x = 40, so the copy's side is at x = 90,
