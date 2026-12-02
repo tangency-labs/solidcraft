@@ -1865,7 +1865,127 @@ fn dropped(ctx: &egui::Context) -> Option<Pos2> {
     ctx.data(|d| d.get_temp::<Option<Pos2>>(box_dropped_id())).flatten().filter(|p| p.is_finite())
 }
 
-fn box_grip(ui: &mut egui::Ui, area: egui::Id) {
+/// How near the navigation bar (px, edge to edge) a dropped value box docks to it (#25568).
+const DOCK_SNAP: f32 = 24.0;
+/// The gap between a docked value box and the navigation bar (px).
+const DOCK_GAP: f32 = 8.0;
+
+/// The side of the navigation bar the main value box is docked to (#25568), kept in the
+/// `value_box_dock` preference: every command's box opens there until it is dragged away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarDock {
+    Left,
+    Right,
+    /// Beside the bar on the view's side of it: above a bar at the bottom, below one at the top.
+    Inward,
+}
+
+impl BarDock {
+    pub(crate) fn from_pref(s: &str) -> Option<BarDock> {
+        match s {
+            "left" => Some(BarDock::Left),
+            "right" => Some(BarDock::Right),
+            "inward" => Some(BarDock::Inward),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pref(dock: Option<BarDock>) -> &'static str {
+        match dock {
+            Some(BarDock::Left) => "left",
+            Some(BarDock::Right) => "right",
+            Some(BarDock::Inward) => "inward",
+            None => "",
+        }
+    }
+
+    /// The side a box dropped at `rect` docks to, when it was dropped within [`DOCK_SNAP`] of `bar`.
+    fn near(bar: egui::Rect, rect: egui::Rect) -> Option<BarDock> {
+        if !bar.is_positive() || !rect.is_finite() {
+            return None;
+        }
+        let dx = (bar.left() - rect.right()).max(rect.left() - bar.right()).max(0.0);
+        let dy = (bar.top() - rect.bottom()).max(rect.top() - bar.bottom()).max(0.0);
+        if dx.hypot(dy) > DOCK_SNAP {
+            return None;
+        }
+        Some(if rect.center().x < bar.left() {
+            BarDock::Left
+        } else if rect.center().x > bar.right() {
+            BarDock::Right
+        } else {
+            BarDock::Inward
+        })
+    }
+
+    /// Where a box of `size` sits docked to `bar` on this side, inside `view`, with the point of
+    /// it that faces the bar: a value that grows keeps that edge in place.
+    fn place(self, bar: egui::Rect, size: egui::Vec2, view: egui::Rect) -> (egui::Rect, egui::Align2) {
+        let middle = bar.center().y - size.y / 2.0;
+        let (min, pivot) = match self {
+            BarDock::Left => (egui::pos2(bar.left() - DOCK_GAP - size.x, middle), egui::Align2::RIGHT_CENTER),
+            BarDock::Right => (egui::pos2(bar.right() + DOCK_GAP, middle), egui::Align2::LEFT_CENTER),
+            BarDock::Inward if bar.center().y < view.center().y => {
+                (egui::pos2(bar.center().x - size.x / 2.0, bar.bottom() + DOCK_GAP), egui::Align2::CENTER_TOP)
+            }
+            BarDock::Inward => (egui::pos2(bar.center().x - size.x / 2.0, bar.top() - DOCK_GAP - size.y), egui::Align2::CENTER_BOTTOM),
+        };
+        (keep_in_view(egui::Rect::from_min_size(min, size), Some(view)), pivot)
+    }
+
+    /// The docked place: this side, or another one when this side would cover the bar (a bar in
+    /// a corner, a narrow view), the command window or the manipulator's handles. None: no side
+    /// is clear, and the box takes its usual place this frame.
+    fn clear_place(self, bar: egui::Rect, size: egui::Vec2, view: egui::Rect, place: BoxPlace<'_>) -> Option<(egui::Rect, egui::Align2)> {
+        let blocked = |r: egui::Rect| {
+            r.intersects(bar)
+                || place.dialog.is_some_and(|d| r.intersects(d))
+                || place.handles.is_some_and(|h| r.intersects(h))
+                || place.handle_obstacles.iter().any(|h| r.intersects(*h))
+        };
+        [self, BarDock::Left, BarDock::Right, BarDock::Inward].into_iter().map(|side| side.place(bar, size, view)).find(|(r, _)| !blocked(*r))
+    }
+}
+
+fn box_dock_id() -> egui::Id {
+    egui::Id::unique("sc_canvas_box_dock")
+}
+
+/// The docked side from the preference (the app calls this every frame, like
+/// [`set_boxes_shown`]).
+pub(crate) fn set_box_dock(ctx: &egui::Context, dock: Option<BarDock>) {
+    ctx.data_mut(|d| d.insert_temp(box_dock_id(), dock));
+}
+
+fn box_dock(ctx: &egui::Context) -> Option<BarDock> {
+    ctx.data(|d| d.get_temp::<Option<BarDock>>(box_dock_id())).flatten()
+}
+
+/// A drop that docked or undocked the box, for the app to keep in the preference.
+pub(crate) fn take_box_dock_change(ctx: &egui::Context) -> Option<Option<BarDock>> {
+    ctx.data_mut(|d| d.remove_temp::<Option<BarDock>>(box_dock_id().with("changed")))
+}
+
+/// The navigation bar drawn at `rect` this frame: a value box dropped near it docks to it.
+pub(crate) fn note_nav_bar(ctx: &egui::Context, rect: egui::Rect) {
+    let frame = ctx.cumulative_frame_nr();
+    let id = box_dock_id().with(("bars", ctx.viewport_id()));
+    ctx.data_mut(|d| {
+        let bars = d.get_temp_mut_or_default::<Vec<(u64, egui::Rect)>>(id);
+        bars.retain(|(f, _)| f.saturating_add(1) >= frame);
+        bars.push((frame, rect));
+    });
+}
+
+/// The navigation bar in `view` drawn this frame or the last (the latest), if any. The bar is
+/// drawn after the value boxes, so mostly the last frame's.
+fn nav_bar_in(ctx: &egui::Context, view: egui::Rect) -> Option<egui::Rect> {
+    let frame = ctx.cumulative_frame_nr();
+    let bars = ctx.data(|d| d.get_temp::<Vec<(u64, egui::Rect)>>(box_dock_id().with(("bars", ctx.viewport_id())))).unwrap_or_default();
+    bars.into_iter().rev().find(|(f, r)| f.saturating_add(1) >= frame && r.is_positive() && view.intersects(*r)).map(|(_, r)| r)
+}
+
+fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
     let ctx = ui.ctx().clone();
     let shown = ctx.memory(|m| m.area_rect(area));
     // Registered before the label and field, so the field keeps its own presses. Inset: the box
@@ -1886,6 +2006,22 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id) {
         if let Some(to) = to {
             ctx.data_mut(|d| d.insert_temp(box_dropped_id(), Some(to)));
             ctx.request_repaint();
+        }
+        // With the bar hidden, a drop leaves the docked side as it was.
+        if grip.drag_stopped()
+            && let (Some(to), Some(r), Some(bar)) = (to, shown, nav_bar_in(&ctx, view))
+        {
+            let dock = BarDock::near(bar, egui::Rect::from_min_size(to, r.size()));
+            let changed = dock != box_dock(&ctx);
+            ctx.data_mut(|d| {
+                if dock.is_some() {
+                    d.insert_temp(box_dropped_id(), None::<Pos2>);
+                }
+                if changed {
+                    d.insert_temp(box_dock_id().with("changed"), dock);
+                }
+                d.insert_temp(box_dock_id(), dock);
+            });
         }
     }
 }
@@ -1928,9 +2064,15 @@ fn value_box_full(
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(box_dropped_id().with("shown"), frame));
     }
+    let view = place.view.unwrap_or_else(|| ui.clip_rect());
     let pinned = main.then(|| dropped(ui.ctx())).flatten().map(|p| {
-        let (size, view) = (box_size(ui, area, label, note), place.view.unwrap_or_else(|| ui.clip_rect()));
+        let size = box_size(ui, area, label, note);
         (p.clamp(view.min, (view.max - size).max(view.min)), egui::Align2::LEFT_TOP)
+    });
+    let pinned = pinned.or_else(|| {
+        let (dock, bar) = (main.then(|| box_dock(ui.ctx())).flatten()?, nav_bar_in(ui.ctx(), view)?);
+        let (r, pivot) = dock.clear_place(bar, box_size(ui, area, label, note), view, place)?;
+        Some((pivot.pos_in_rect(&r), pivot))
     });
     // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
@@ -1960,7 +2102,7 @@ fn value_box_full(
         Container::show_backing(ui, frame, |ui| {
             ui.horizontal(|ui| {
                 if main {
-                    box_grip(ui, area);
+                    box_grip(ui, area, view);
                 }
                 let caption =
                     egui::RichText::new(solidcraft_ui_text::tr_label(label)).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_caption);
@@ -4509,6 +4651,78 @@ mod tests {
         assert_eq!(nav_surface_alpha(&h.shapes), idle_alpha, "release frame must not flash the nav bar");
         assert_eq!(display_hovered_or_tipped(&h.shapes), (false, false));
         assert_ne!(h.output.cursor_icon, egui::CursorIcon::PointingHand);
+    }
+
+    /// #25568: a value box dropped near the navigation bar docks to it. The next command's box
+    /// opens there, it follows the bar when the window is resized, and dragged away it undocks.
+    #[test]
+    fn a_value_box_dropped_by_the_navigation_bar_docks_there_for_the_next_command() {
+        let mut h = moving_body();
+        let first = main_box(&h);
+        let bar = crate::scenario::rect_of("nav:outer").expect("the navigation bar");
+        let drag = |h: &mut crate::scenario::Harness, from: egui::Rect, to_min: egui::Pos2| {
+            let at = egui::pos2(from.left() + 4.0, from.center().y);
+            let to = at + (to_min - from.min);
+            h.step(&serde_json::json!({"drag": [[at.x, at.y], [to.x, to.y]], "steps": 8})).unwrap();
+            h.frames(10);
+        };
+        let docked_left =
+            |b: egui::Rect, bar: egui::Rect| (b.right() - (bar.left() - DOCK_GAP)).abs() < 1.0 && (b.center().y - bar.center().y).abs() < 1.0;
+        // Dropped a little left of the bar and above its middle: it snaps beside it.
+        drag(&mut h, first, egui::pos2(bar.left() - first.width() - 14.0, bar.top() - 20.0));
+        let docked = main_box(&h);
+        assert_eq!(h.app.preferences.value_box_dock, "left", "docked by the bar's left side");
+        assert!(docked_left(docked, bar), "beside the bar {bar:?}, level with it: {docked:?}");
+
+        // The next command's box opens docked: another Move, then a Fillet, whose box is wider.
+        let next = fresh_move_box(&mut h);
+        assert!(docked_left(next, bar), "the next box opens docked by the bar {bar:?}: {next:?}");
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(4);
+        let st = h.app.session.world_state().unwrap();
+        let p = solidcore_record::Vec3::new(20.0, 0.0, 20.0);
+        let index =
+            st.body("Body1").unwrap().mesh().edges.iter().position(|e| e.windows(2).any(|w| p.dist_to_segment(w[0], w[1]) < 1e-9)).expect("an edge");
+        h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index, point: p }];
+        h.app.start("solid.fillet");
+        h.frames(10);
+        let fillet = main_box(&h);
+        assert!(docked_left(fillet, bar) && !fillet.intersects(bar), "the Fillet box opens docked by the bar {bar:?}: {fillet:?}");
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(4);
+        let b = fresh_move_box(&mut h);
+        assert!(docked_left(b, bar), "and Move again: {b:?}");
+
+        // It follows the bar when the window changes size.
+        h.call("ui.resize", serde_json::json!({"width": 1100, "height": 650}));
+        h.frames(10);
+        let (bar, b) = (crate::scenario::rect_of("nav:outer").expect("the navigation bar"), main_box(&h));
+        assert!(docked_left(b, bar), "the docked box follows the bar {bar:?}: {b:?}");
+
+        // Dragged away from the bar, it undocks and stays where it was dropped, and the next opens
+        // by its handle again.
+        let away = b.min - egui::vec2(150.0, 200.0);
+        drag(&mut h, b, away);
+        assert_eq!(h.app.preferences.value_box_dock, "", "undocked");
+        assert!((main_box(&h).min - away).length() < 3.0, "where it was dropped: {:?}", main_box(&h));
+        let next = fresh_move_box(&mut h);
+        assert!(!docked_left(next, bar) && (next.min - away).length() > 3.0, "opens by its handle: {next:?}");
+    }
+
+    /// #25568: a docked side that would put the box over the bar (the bar in a corner of the
+    /// view) or over the command window gives way to a clear side.
+    #[test]
+    fn a_docked_box_never_covers_the_bar_or_the_command_window() {
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let size = egui::vec2(120.0, 30.0);
+        let in_corner = egui::Rect::from_min_size(egui::pos2(8.0, 650.0), egui::vec2(400.0, 40.0));
+        let (r, _) = BarDock::Left.clear_place(in_corner, size, view, BoxPlace::default()).expect("a clear side");
+        assert!(!r.intersects(in_corner) && view.contains_rect(r), "{r:?}");
+        let centred = egui::Rect::from_min_size(egui::pos2(300.0, 650.0), egui::vec2(400.0, 40.0));
+        let (left, _) = BarDock::Left.place(centred, size, view);
+        let dialog = left.expand(10.0);
+        let (r, _) = BarDock::Left.clear_place(centred, size, view, BoxPlace { dialog: Some(dialog), ..Default::default() }).expect("a clear side");
+        assert!(!r.intersects(dialog) && !r.intersects(centred), "{r:?}");
     }
 
     /// One frame in which `key` is pressed, with no frame of its own before or after it.

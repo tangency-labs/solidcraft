@@ -181,6 +181,11 @@ macro_rules! unpaged_preferences {
             /// the environment or the organization turns them off. A build without the `usage-stats`
             /// feature keeps the value and does nothing with it.
             usage_statistics: bool = true;
+            /// The side of the navigation bar a command's value box is docked to (#25568): "left",
+            /// "right" or "inward" (above a bar at the bottom, below one at the top); empty: not docked,
+            /// the box opens by its handle. Set by dropping the box near the bar or away from it; no
+            /// Preferences page shows or resets it, like a panel's place.
+            value_box_dock: String = String::new();
             /// A small dot at every vertex wherever edges are drawn (#7834). Off by default: the viewport
             /// draws edges only, as it always has.
             vertex_markers: bool = false;
