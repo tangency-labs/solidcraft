@@ -10729,3 +10729,166 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
         assert!(o < 1e-3, "angle {angle}, anchor {anchor:?}: the members overlap by {o} mm³");
     }
 }
+
+/// A V of I-beams (Fit Ends) whose point lies on the bottom channel's line of a 600 x 400 channel
+/// frame, its arms ending on the top channel's. Where the arms meet inside the channel, their
+/// corner builds them on through it and out; with Fit Ends nothing is left outside the frame
+/// (the channel's outer faces at y = -25 and 425), whatever the corner type.
+#[test]
+fn a_corner_inside_an_earlier_channel_leaves_nothing_outside_the_frame() {
+    for corner in ["butt", "mitre", "auto"] {
+        let mut s = Session::default();
+        rectangle_frame(&mut s);
+        let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
+        run(&mut s, "sketch.line", json!({"points": [[150, 400], [300, 0], [450, 400]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+        run(&mut s, "frame.member", json!({"sketch": "V", "profile": beam, "corner": corner, "fit_ends": true, "body_name": "Arm"}));
+        let bs = bodies(&mut s);
+        for b in &bs {
+            assert!(b.2[1] > -25.0 - 1e-6 && b.3[1] < 425.0 + 1e-6, "{corner}: {} sticks out of the frame: {bs:?}", b.0);
+        }
+        assert_eq!(bs.iter().filter(|b| b.0.starts_with("Arm")).count(), 2, "{corner}: {bs:?}");
+    }
+}
+
+/// In a channel frame (600 x 400), I-beams up x = 550 and along (400, 0)-(450, 400); a round tube
+/// (90 mm, Fit Ends, 5 mm gap) along y = 150 from the left channel to the post crosses the diagonal
+/// between its middle and its end, some 100 mm short of it. The diagonal is a crossing, not its end:
+/// the tube is split there, and the piece past it runs on to the post and is fitted to it.
+#[test]
+fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[550, 400], [550, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[400, 0], [450, 400]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 150], [550, 150]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 90, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Tube"}));
+    let bs = bodies(&mut s);
+    let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
+    assert_eq!(tubes.len(), 2, "{bs:?}");
+    // The piece past the diagonal reaches the post's face (x = 525), 5 mm short of it.
+    let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!(reach > 500.0 && reach < 550.0, "{bs:?}");
+}
+
+/// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
+/// they can't cut through it, so it is notched over them, and ends flush with their far sides (the
+/// left channel's outer face, x = -25, and the post's, x = 575), the gap counting only where it meets them.
+#[test]
+fn a_tube_deeper_than_the_tubes_its_ends_fit_stops_at_their_far_sides() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[550, 400], [550, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 150], [550, 150]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 120, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Tube"}));
+    let bs = bodies(&mut s);
+    let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
+    assert!(!tubes.is_empty(), "{bs:?}");
+    let lo = tubes.iter().map(|t| t.2[0]).fold(f64::INFINITY, f64::min);
+    let hi = tubes.iter().map(|t| t.3[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((lo + 25.0).abs() < 1e-6 && (hi - 575.0).abs() < 1e-6, "not flush with the frame: {bs:?}");
+}
+
+/// A channel leg (Auto, Fit Ends) coming down at a slant from (-300, 0, 1180) onto the corner at the
+/// origin of a 600 x 400 channel frame: it is notched over the corner and ends flush with the
+/// frame's underside (z = -50), nothing of it below.
+#[test]
+fn a_slanted_leg_fitted_onto_a_frame_corner_ends_flush_with_its_underside() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    // On XZ a sketch's y is -Z: (-300, -1180) is x = -300, z = 1180.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Leg"}));
+    run(&mut s, "sketch.line", json!({"points": [[-300, -1180], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Leg", "profile": channel, "corner": "auto", "fit_ends": true, "body_name": "Leg"}));
+    let bs = bodies(&mut s);
+    let leg: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Leg")).collect();
+    assert!(!leg.is_empty(), "{bs:?}");
+    let low = leg.iter().map(|b| b.2[2]).fold(f64::INFINITY, f64::min);
+    assert!((low + 50.0).abs() < 1e-6, "the leg reaches z = {low}: {bs:?}");
+}
+
+/// A 150 mm round tube (Auto, Fit Ends) coming down from (-700, 1300, 1180) onto the frame's corner
+/// at (600, 0), as much from the side as from above: nothing of it is left past the corner's
+/// underside (z = -50) or its outer faces (x = 625, y = -25), whichever it meets first.
+#[test]
+fn a_tube_coming_onto_a_frame_corner_from_the_side_stays_inside_its_outer_faces() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Brace"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[-700, 1300, 1180], [600, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 150, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Brace", "profile": tube, "corner": "auto", "fit_ends": true, "body_name": "Brace"}));
+    let bs = bodies(&mut s);
+    let brace: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Brace")).collect();
+    assert!(!brace.is_empty(), "{bs:?}");
+    for b in &brace {
+        assert!(b.2[2] > -50.0 - 1e-6 && b.3[0] < 625.0 + 1e-6 && b.2[1] > -25.0 - 1e-6, "{} runs out of the frame: {bs:?}", b.0);
+    }
+}
+
+/// A 1000 x 1000 channel frame round the origin, I-beams (Butt) from (500, 500) to (0, -500), up x = 0 and along
+/// the diagonal (-500, -500)-(500, 500), and a 120 mm round tube (Auto, 5 mm gap) along y = -243.54 from the left
+/// channel to the post, deeper than the I-beams: it is notched over the diagonal at its middle. A 40 mm box tube
+/// (Fit Ends, 2 mm gap) up x = -260.78, added after, is split where it crosses the round tube and fitted round it:
+/// the notch at its middle doesn't hide the round tube from the frames after it.
+#[test]
+fn a_tube_notched_at_its_middle_is_still_fitted_to_by_later_frames() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-500, -500], "p1": [500, 500]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let channel = json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": channel, "corner": "auto", "fit_ends": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beams"}));
+    run(&mut s, "sketch.line", json!({"points": [[500, 500], [0, -500]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 500], [0, -500]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-500, -500], [500, 500]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7});
+    run(&mut s, "frame.member", json!({"sketch": "Beams", "profile": beam, "corner": "butt", "fit_ends": true, "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[-500, -243.54], [0, -243.54]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "round_tube", "diameter": 120, "wall": 3.2});
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": tube, "corner": "auto", "fit_ends": true, "gap": 5, "body_name": "Rail"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post"}));
+    run(&mut s, "sketch.line", json!({"points": [[-260.78, 500], [-260.78, -500]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rect = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    run(&mut s, "frame.member", json!({"sketch": "Post", "profile": rect, "corner": "butt", "fit_ends": true, "gap": 2, "body_name": "Post"}));
+    let bs = bodies(&mut s);
+    let posts: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Post")).collect();
+    // Split by the rail (y -303.54…-183.54; it crosses the diagonal inside that span), each piece 2 mm off it.
+    assert_eq!(posts.len(), 2, "{bs:?}");
+    for p in &posts {
+        assert!(p.3[1] <= -301.0 || p.2[1] >= -186.0, "{} runs through the rail: {bs:?}", p.0);
+    }
+}

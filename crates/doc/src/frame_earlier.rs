@@ -202,8 +202,9 @@ pub fn earlier_tools(
                     // A copy: all three points.
                     None if points.iter().all(inside) => false,
                     None => continue,
-                    // A member's own body, whole: its middle, as before overlaps (#4003).
-                    Some(_) if !pieces.contains(&b.name) && points.get(1).is_some_and(inside) => false,
+                    // A member's own body, whole: its middle, as before overlaps (#4003), else a quarter of the way from
+                    // either end: a notch over a tube crossing it at its middle may have taken the middle away.
+                    Some(_) if !pieces.contains(&b.name) && (points.get(1).is_some_and(inside) || points.iter().any(inside)) => false,
                     // A piece of a tube an overlap split, or a body a cut or a notch left without its middle: the point
                     // at the middle of the body's own span along the member (points run linearly along it), and the
                     // tool cut to that span.
@@ -271,6 +272,7 @@ fn extent((a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to: &Mat) -> Opt
 fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_f: &Mat) -> Result<Traced> {
     let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("an earlier tube's line has no length".into()))?;
     let (from, to) = extent((a, b), piece, to_f).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
+    let _span = solidcraft_profile::span("doc", "earlier_span");
     let mut body = tool.body.clone();
     for (at, normal) in [(from, d), (to, -d)] {
         let plane =
