@@ -219,7 +219,7 @@ fn wedge_relief(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Option
 /// bites.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for options out of range, a direction or length that is not
+/// Invalid input for options out of range, a direction or length that is not
 /// finite, or walls in line.
 pub fn corner_centre(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Options) -> Result<std::result::Result<Vec3, Skip>> {
     Ok(wedge_relief(a, b, axis, la, lb, options)?.map(|w| w.centre))
