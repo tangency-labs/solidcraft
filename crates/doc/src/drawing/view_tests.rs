@@ -1146,6 +1146,31 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
 }
 
+/// A detail view saves its border only when it has one (#25423): an older drawing's detail has none,
+/// and reads back the same bytes; one with a border reads back as saved. Anything but true or false
+/// is refused.
+#[test]
+fn a_detail_views_border_is_saved_when_it_has_one() {
+    let (mut d, mut id_source, front) = front();
+    let boundary = DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 };
+    let kind = ViewKind::Detail { parent: front, boundary, border: false };
+    let detail = add(&mut d, &mut id_source, kind, ViewPlace::At([300.0, 100.0]), scaled("2:1"));
+    d.validate().unwrap();
+    let front_id = ids::encode(front);
+    let at = d.views.iter().position(|v| v.id == detail).unwrap();
+    let saved = |d: &Drawing| file(d)["views"][at]["kind"].clone();
+    let circle = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle}}));
+    view_mut(&mut d, detail).kind = ViewKind::Detail { parent: front, boundary, border: true };
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle, "border": true}}));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    for bad in [json!(1), json!("yes"), json!(null)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["kind"]["detail"]["border"] = bad.clone()), "read", "{bad}");
+    }
+}
+
 /// A pictorial view saves its axonometry only when it isn't isometric (an older drawing's pictorial
 /// view is isometric): `"dimetric"` and `{"scales": [x, y, depth]}` read back as saved, the same
 /// bytes, and resolve to `pictorial_basis` in that axonometry. An unknown axonometry, scales that

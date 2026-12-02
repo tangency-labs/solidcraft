@@ -1657,7 +1657,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
 /// for a font: none for any other view, or one whose letter isn't shown.
 fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
     let record = d.view(view)?;
-    let ViewKind::Detail { parent, boundary } = &record.kind else { return None };
+    let ViewKind::Detail { parent, boundary, .. } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
     let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);

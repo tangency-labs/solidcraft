@@ -264,6 +264,10 @@ pub enum ViewKind {
         #[serde(with = "crate::ids")]
         parent: u64,
         boundary: DetailBoundary,
+        /// Whether the region's outline is drawn round the detail itself, thin (#25423); saved only
+        /// when it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        border: bool,
     },
     /// The flat pattern of sheet-metal body `body` of the design of `source` (#13030), turned `turn`.
     Flat {
@@ -854,7 +858,7 @@ impl Drawing {
                 })?;
                 require(matches!(view.place, ViewPlace::At(_)), || "an auxiliary view is placed at a point: it isn't lined up with its parent".into())
             }
-            ViewKind::Detail { parent, boundary } => {
+            ViewKind::Detail { parent, boundary, .. } => {
                 self.chain_of(view.id)?;
                 self.can_detail(*parent)?;
                 self.drawn_on_unturned(*parent)?;

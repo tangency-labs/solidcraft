@@ -1465,8 +1465,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // A detail copied stays a detail of its parent, as a section does: its region is what
                 // it shows.
-                ViewKind::Detail { parent, boundary } => {
-                    view.kind = ViewKind::Detail { parent: copy_of(*parent).unwrap_or(*parent), boundary: *boundary }
+                ViewKind::Detail { parent, boundary, border } => {
+                    view.kind = ViewKind::Detail { parent: copy_of(*parent).unwrap_or(*parent), boundary: *boundary, border: *border }
                 }
                 ViewKind::Base { .. } | ViewKind::Flat { .. } => {}
             }
@@ -2118,7 +2118,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
         |place| place.0,
     );
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(DETAIL, e.to_string()))?;
-    let kind = ViewKind::Detail { parent, boundary };
+    let kind = ViewKind::Detail { parent, boundary, border: false };
     let settings = ViewOverrides { scale: Some(scale), ..ViewOverrides::default() };
     let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None, rotation: 0.0 };
     s.edit_drawing(DETAIL, |d| {

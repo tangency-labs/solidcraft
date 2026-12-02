@@ -5,7 +5,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper;
-use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::view::{DetailBoundary, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
@@ -8485,6 +8485,85 @@ fn a_detail_views_region_and_what_it_refuses() {
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(first), "set": {"visual_style": "shaded"}}));
     let status = built(&s, sheet).views.into_iter().find(|v| v.view == first).map(|v| v.status);
     assert_eq!(status, Some(Status::Failed("not supported yet: a shaded detail view".into())));
+}
+
+/// A placed detail view's region and border change with `drawing.view.edit` (#25423). The front's
+/// region (80, 10) to (100, 20) on its plane is (165, 150) to (175, 155) on the sheet, so `boundary`
+/// and `boundary_mm` give the same region. Each edit is one undo step and names what it changed;
+/// `drawing.view.inspect` reads both back; the detail draws from its new region and, with its border,
+/// a thin closed outline round itself. A view that isn't a detail, and a region that isn't one, are
+/// refused with nothing changed.
+#[test]
+fn a_detail_views_region_and_border_are_edited() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let kind = |s: &Session| s.drawing("test").unwrap().view(detail).unwrap().kind.clone();
+    let edit = |s: &mut Session, set: Value| run(s, "drawing.view.edit", json!({"view": ids::encode(detail), "set": set}));
+    let on_plane = json!({"rectangle": {"min": [80.0, 10.0], "max": [100.0, 20.0]}});
+    let reply = edit(&mut s, json!({"boundary": on_plane, "border": true}));
+    assert_eq!(reply["changed"], json!(["boundary", "border"]), "{reply}");
+    let rectangle = DetailBoundary::Rectangle { min: [80.0, 10.0], max: [100.0, 20.0] };
+    assert_eq!(kind(&s), ViewKind::Detail { parent: front, boundary: rectangle, border: true });
+    let inspected = run(&mut s, "drawing.view.inspect", json!({"view": ids::encode(detail)}));
+    assert_eq!(inspected["boundary"], json!({"rectangle": {"min": [80.0, 10.0], "max": [100.0, 20.0]}}), "{inspected}");
+    assert_eq!(inspected["border"], json!(true), "{inspected}");
+    // Its border: a thin closed outline of its window, 20 by 10 mm at 1:1 round (300, 100).
+    let scene = built(&s, sheet);
+    let border = scene.scene.groups.iter().filter(|g| g.object == detail && g.kind == ObjectKind::View).flat_map(|g| &g.items).find_map(|item| match item {
+        Item::Stroke { path, closed: true, width_mm, .. } => Some((path.clone(), *width_mm)),
+        _ => None,
+    });
+    let (path, width_mm) = border.expect("its border");
+    assert_eq!(width_mm, LineKind::Thin.width_mm(LineGroup::DEFAULT));
+    let ends: Vec<Vec2> = path.iter().map(|seg| seg.start()).collect();
+    let corners = [Vec2::new(290.0, 95.0), Vec2::new(310.0, 95.0), Vec2::new(310.0, 105.0), Vec2::new(290.0, 105.0)];
+    assert!(corners.iter().all(|c| ends.iter().any(|e| (*e - *c).len() < 1e-9)), "{ends:?}");
+    // One undo step puts the circle back with no border; the region on the sheet makes the same edit.
+    run(&mut s, "edit.undo", json!({}));
+    let circle = DetailBoundary::Circle { centre: [100.0, 20.0], radius: 10.0 };
+    assert_eq!(kind(&s), ViewKind::Detail { parent: front, boundary: circle, border: false });
+    let reply = edit(&mut s, json!({"boundary_mm": {"rectangle": {"min": [165.0, 150.0], "max": [175.0, 155.0]}}}));
+    assert_eq!(reply["changed"], json!(["boundary"]), "{reply}");
+    let ViewKind::Detail { boundary: DetailBoundary::Rectangle { min, max }, .. } = kind(&s) else { panic!("a rectangle") };
+    assert!([min[0] - 80.0, min[1] - 10.0, max[0] - 100.0, max[1] - 20.0].iter().all(|d| d.abs() < 1e-9), "{min:?} {max:?}");
+    // Refused, nothing changed.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (view, set, why) in [
+        (top, json!({"border": true}), "only a detail view"),
+        (top, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 1}}}), "only a detail view"),
+        (detail, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 0}}}), "radius"),
+        (detail, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 1}}, "boundary_mm": {"circle": {"centre": [0, 0], "radius": 1}}}), "not both"),
+        (detail, json!({"boundary": {"circle": {"centre": [1e300, 0], "radius": 1}}}), "boundary"),
+    ] {
+        let why_not = s.execute("drawing.view.edit", &json!({"view": ids::encode(view), "set": set})).unwrap_err().to_string();
+        assert!(why_not.contains(why), "{set}: {why_not}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A detail's outline on its parent is a sheet object of the detail's (#25423), its boundary the
+/// outline's box, (170, 150) to (180, 160) round the circle of 5 mm at (175, 155): a click on it picks
+/// the detail, not the parent round it, and the handles that reshape it sit on that box.
+#[test]
+fn a_detail_views_outline_on_its_parent_picks_the_detail() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let outline = scene.objects.iter().find(|o| o.object == detail && o.kind == ObjectKind::ViewLabel && o.boundary_mm.is_some());
+    let b = outline.and_then(|o| o.boundary_mm).expect("the outline's object");
+    assert!((b.min - Vec2::new(170.0, 150.0)).len() < 1e-9 && (b.max - Vec2::new(180.0, 160.0)).len() < 1e-9, "{b:?}");
+    let picked = hit(&scene.objects, Vec2::new(179.0, 155.0), 0.5).map(|hit| (hit.object, hit.kind));
+    assert_eq!(picked, Some((detail, ObjectKind::ViewLabel)));
 }
 
 /// One part with two bodies (#22107), the way woodwork makes a cabinet's boards: Carcass, 100 x 50 x
