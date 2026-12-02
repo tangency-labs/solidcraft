@@ -759,7 +759,89 @@ pub(crate) fn transform_through<'a>(component: u64, first: impl Fn(u64) -> Optio
     m
 }
 
+const MAX_COMPONENT_PATTERN_DEPTH: usize = 16;
+
 impl Document {
+    /// Classify whether `features` (on a `FeatureKind::Pattern` with empty `bodies` and
+    /// `components`) forms a chained component pattern.
+    ///
+    /// Returns `Ok(true)` when every referenced feature is an earlier component pattern (direct or
+    /// chained), `Ok(false)` when none is, and `Err(DocError::Invalid)` if component patterns are
+    /// mixed with solid/body features, reference themselves in a cycle, exceed the nesting bound,
+    /// or appear at/after `before_index`.
+    pub fn classify_pattern_features(&self, features: &[crate::FeatureId], before_index: Option<usize>) -> crate::Result<bool> {
+        let mut visiting = Vec::new();
+        self.classify_pattern_features_inner(features, before_index, &mut visiting, 0)
+    }
+
+    fn classify_pattern_features_inner(
+        &self,
+        features: &[crate::FeatureId],
+        before_index: Option<usize>,
+        visiting: &mut Vec<u64>,
+        depth: usize,
+    ) -> crate::Result<bool> {
+        if features.is_empty() {
+            return Ok(false);
+        }
+        if depth >= MAX_COMPONENT_PATTERN_DEPTH {
+            return Err(crate::DocError::Invalid(format!("component patterns nest at most {MAX_COMPONENT_PATTERN_DEPTH} deep")));
+        }
+        let mut any_comp = false;
+        let mut any_non_comp = false;
+        for id in features {
+            if visiting.contains(&id.0) {
+                return Err(crate::DocError::Invalid("component patterns cannot reference themselves in a cycle".into()));
+            }
+            let Some(idx) = self.features.iter().position(|f| f.id == id.0) else {
+                any_non_comp = true;
+                continue;
+            };
+            let is_comp = match &self.features[idx].kind {
+                crate::FeatureKind::Pattern { components, .. } if !components.is_empty() => true,
+                crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                    visiting.push(id.0);
+                    let res = self.classify_pattern_features_inner(inner, Some(idx), visiting, depth + 1);
+                    visiting.pop();
+                    res?
+                }
+                _ => false,
+            };
+            if is_comp {
+                if before_index.is_some_and(|limit| idx >= limit) {
+                    return Err(crate::DocError::Invalid("component pattern must reference earlier pattern features in the timeline".into()));
+                }
+                any_comp = true;
+            } else {
+                any_non_comp = true;
+            }
+        }
+        if any_comp && any_non_comp {
+            return Err(crate::DocError::Invalid("component pattern features cannot be mixed with solid or body features in `features`".into()));
+        }
+        Ok(any_comp)
+    }
+
+    /// Validate whether `feature_id` is a component pattern (direct or chained).
+    pub fn validate_component_pattern(&self, feature_id: u64) -> crate::Result<bool> {
+        let Some(idx) = self.features.iter().position(|f| f.id == feature_id) else {
+            return Ok(false);
+        };
+        match &self.features[idx].kind {
+            crate::FeatureKind::Pattern { components, .. } if !components.is_empty() => Ok(true),
+            crate::FeatureKind::Pattern { features, bodies, .. } if bodies.is_empty() && !features.is_empty() => {
+                let mut visiting = vec![feature_id];
+                self.classify_pattern_features_inner(features, Some(idx), &mut visiting, 0)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `feature_id` is a component pattern (direct or chained).
+    pub fn is_component_pattern(&self, feature_id: u64) -> bool {
+        self.validate_component_pattern(feature_id).unwrap_or(false)
+    }
+
     /// The occurrences of inactive component patterns. They remain in the design so their
     /// identity and assembly references survive suppression and history rollback.
     pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
@@ -799,10 +881,10 @@ impl Document {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { components, occurrences, .. } = &feature.kind else {
+            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else {
                 continue;
             };
-            if components.is_empty() {
+            if !self.is_component_pattern(feature.id) {
                 continue;
             }
             for &copy_id in occurrences {
