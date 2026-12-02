@@ -431,12 +431,12 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 }
 
 /// The active sketch supplies presentation while the host retains placement.
-/// A count of loose ends, quiet next to the constraint status: small, in the warning colour
-/// softened toward the dim text colour, so it reads as a note on the marks in the view rather
-/// than an alert.
+/// A count of loose ends, quiet next to the constraint status: small, in the theme's quiet
+/// warning ink (`warning_note`), so it reads as a note on the marks in the view rather than an
+/// alert.
 fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
     let t = Tokens::get();
-    ui.label(egui::RichText::new(text).size(t.font_small).color(t.text_dim.lerp_to_gamma(t.warning, 0.65)))
+    ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning_note))
 }
 
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
