@@ -5841,7 +5841,7 @@ impl SolveApp {
             // Held requests go first, in order, once nothing makes them wait.
             let held = if waits || shot_waits { None } else { self.control_held.pop_front() };
             let Some(mut req) = held.or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok())) else { break };
-            if req.refuse_cancelled_chat() {
+            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
             // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
@@ -5918,7 +5918,7 @@ impl SolveApp {
                 break;
             }
             let Some(mut req) = self.chat_jobs.held.pop_front() else { break };
-            if req.refuse_cancelled_chat() {
+            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
             if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
@@ -5956,7 +5956,7 @@ impl SolveApp {
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
     pub(crate) fn run_control(&mut self, ctx: &egui::Context, req: ControlRequest) {
-        if req.refuse_cancelled_chat() {
+        if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
         if req.method == control_joint_drive::METHOD {

@@ -81,19 +81,50 @@ fn active() -> Option<Arc<dyn HeldKernel>> {
     SCOPED.with(|s| s.borrow().clone()).or_else(|| REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone())
 }
 
-/// The active kernel's answer to `ask`, `what` naming the operation: `None` when no kernel is
-/// active, it does not take the operation, or it fails or panics (logged): the caller then runs
-/// solidcore's.
+/// The active kernel's name: the one [`with`] set on this thread, else the registered one.
+pub(crate) fn active_backend() -> Option<solidcraft_kernel_api::BackendId> {
+    active().map(|k| k.backend())
+}
+
+/// The active kernel's answer to `ask`, `what` naming the operation, asked only where the
+/// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
+/// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
+/// fallback is counted ([`fallbacks`]).
 pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
     let kernel = active()?;
     match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
         Ok(Some(made)) => Some(made),
-        Ok(None) => None,
+        Ok(None) => {
+            fell_back(&format!("{what}: {} does not take it", kernel.backend()));
+            None
+        }
         Err(e) => {
             log::warn!("{what}: the kernel {} failed ({e}); solidcore runs it", kernel.backend());
+            fell_back(&format!("{what}: {} failed", kernel.backend()));
             None
         }
     }
+}
+
+static FALLBACKS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Counts one fallback to solidcore, by what it was: an operation the active kernel did not
+/// take, or solidcore's own operation reading the record of a body another kernel holds
+/// ([`crate::Body`]'s op internals). The first of each kind is logged; [`fallbacks`] reports all.
+pub(crate) fn fell_back(what: &str) {
+    let mut all = FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = all.entry(what.to_owned()).or_insert(0);
+    if *count == 0 {
+        log::info!("fell back to solidcore: {what}");
+    }
+    *count += 1;
+}
+
+/// Every fallback to solidcore since the program started ([`fell_back`]), by kind, with how many
+/// times: what a run with another kernel registered reports, so no operation falls back
+/// unseen.
+pub fn fallbacks() -> Vec<(String, u64)> {
+    FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, &n)| (k.clone(), n)).collect()
 }
 
 #[cfg(test)]

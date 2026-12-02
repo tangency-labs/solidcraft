@@ -3,9 +3,9 @@
 //! outline's pieces tidied. The values are the record's (`solidcore_record::projection`), so the
 //! application holds no kernel type.
 
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::Backend;
 

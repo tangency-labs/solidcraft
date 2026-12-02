@@ -505,6 +505,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             points,
             thread: _,
             auto_thread_diameter: _,
+            saved_drill_for: _,
             thread_depth: _,
             hand: _,
             thread_class: _,
@@ -516,6 +517,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             mirror_outward: _,
             measure_from: _,
             hardware: _,
+            face_as_drawn: _,
             far: _,
         } => {
             no_edge_attachments(f)
@@ -766,6 +768,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         features,
@@ -826,6 +829,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
+        && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
         && features.len() == b.features.len()
