@@ -327,12 +327,19 @@ fn read_only_request_skips_settle_earlier_when_outstanding() {
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = channel::<ControlRequest>();
     let (gate_tx, gate_rx) = channel::<()>();
+    let mut gate = Some(gate_rx);
     std::thread::spawn(move || {
         for req in rx {
-            if req.method == "slow" {
-                let _ = gate_rx.recv();
+            if req.method == "slow"
+                && let Some(gate_rx) = gate.take()
+            {
+                std::thread::spawn(move || {
+                    let _ = gate_rx.recv();
+                    let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+                });
+            } else {
+                let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
             }
-            let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
         }
     });
     let waits = ServerWaits { short: Duration::from_millis(60), long: Duration::from_millis(60), token: Duration::from_secs(5) };

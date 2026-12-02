@@ -311,26 +311,26 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
             let Some(id) = spec_id(command) else {
                 return true;
             };
-            READ_ON_A_COPY.contains(&id)
-                || matches!(
-                    id,
-                    "document.list"
-                        | "document.revision"
-                        | "document.selection"
-                        | "doc.info"
-                        | "engine.commands"
-                        | "engine.describe"
-                        | "body.topology"
-                        | "component.list"
-                        | "component.links"
-                        | "feature.list"
-                        | "timeline.list"
-                        | "parameter.list"
-                        | "material.list"
-                        | "joint.list"
-                        | "configuration.list"
-                        | "view.list"
-                )
+            matches!(
+                id,
+                "document.inspect"
+                    | "document.list"
+                    | "document.revision"
+                    | "document.selection"
+                    | "doc.info"
+                    | "engine.commands"
+                    | "engine.describe"
+                    | "body.topology"
+                    | "component.list"
+                    | "component.links"
+                    | "feature.list"
+                    | "timeline.list"
+                    | "parameter.list"
+                    | "material.list"
+                    | "joint.list"
+                    | "configuration.list"
+                    | "view.list"
+            )
         }),
         _ => false,
     }
@@ -338,6 +338,7 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
 
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
 /// designs are open, so it answers while a file loads or a save is written.
+#[cfg(test)]
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
     matches!(req.method.as_str(), "engine.execute" | "command")
         && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")

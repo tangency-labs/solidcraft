@@ -64,10 +64,12 @@ pub struct Remote {
 /// behind an earlier pending/wedged request on the connection.
 fn is_read_only_query(method: &str, params: &Value) -> bool {
     match method {
-        "document.revision" | "document.selection" | "document.inspect" | "mcp.options" => true,
-        "engine.execute" | "command" => params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
-            matches!(c, "document.list" | "document.revision" | "document.inspect" | "document.selection" | "engine.commands" | "engine.describe")
-        }),
+        "document.revision" | "document.selection" | "mcp.options" => true,
+        "engine.execute" | "command" => params
+            .get("command")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")),
         "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
         _ => false,
     }

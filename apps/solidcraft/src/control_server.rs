@@ -89,10 +89,12 @@ impl Protocol for SolidCraft {
 
     fn is_read_only(&self, method: &str, params: &Value) -> bool {
         match method {
-            "document.revision" | "document.selection" | "document.inspect" | "mcp.options" => true,
-            "engine.execute" | "command" => params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
-                matches!(c, "document.list" | "document.revision" | "document.inspect" | "document.selection" | "engine.commands" | "engine.describe")
-            }),
+            "document.revision" | "document.selection" | "mcp.options" => true,
+            "engine.execute" | "command" => {
+                params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
+                    matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")
+                })
+            }
             "ui.documents" => params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
             _ => false,
         }
@@ -420,7 +422,8 @@ mod tests {
     fn solidcraft_protocol_marks_read_only_inspection_queries() {
         assert!(SolidCraft.is_read_only("engine.execute", &json!({"command": "document.list"})));
         assert!(SolidCraft.is_read_only("engine.execute", &json!({"command": "document.revision"})));
-        assert!(SolidCraft.is_read_only("document.inspect", &json!({})));
+        assert!(SolidCraft.is_read_only("document.selection", &json!({})));
+        assert!(!SolidCraft.is_read_only("document.inspect", &json!({})));
         assert!(SolidCraft.is_read_only("ui.documents", &json!({})));
         assert!(!SolidCraft.is_read_only("ui.documents", &json!({"action": "close"})));
         assert!(!SolidCraft.is_read_only("engine.execute", &json!({"command": "doc.open"})));

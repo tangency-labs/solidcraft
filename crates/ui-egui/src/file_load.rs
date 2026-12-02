@@ -2088,7 +2088,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         return Land::Now;
     }
     if app.preferences.file_operations_wait {
-        if (r.request.insert() || r.request.reads_again()) && !r.matches(&app.session) && r.request.tries < MAX_TRIES {
+        if r.request.reads_again() && !r.matches(&app.session) && r.request.tries < MAX_TRIES {
             return Land::Again;
         }
         return Land::Now;
@@ -4311,7 +4311,13 @@ M30
         );
         req.chat_turn = Some(turn.clone());
         assert!(control(&mut app, req).is_none());
-        let queued = app.file_load.queued.pop_front().expect("doc.open queued");
+        let queued = app
+            .file_load
+            .queued
+            .pop_front()
+            .or_else(|| app.file_load.running.take().map(|mut r| std::mem::replace(&mut r.request, Request::new("", Kind::Open))))
+            .expect("doc.open queued");
+        update_running_summary(&app.file_load);
         assert!(queued.opens_own_tab());
         assert_eq!(queued.tab, None, "new_tab opens must not pin the caller's origin tab");
 
@@ -4373,7 +4379,13 @@ M30
         let (req, _reply) =
             crate::control::ControlRequest::new("engine.execute", json!({"command": "component.update_links", "params": {"component": "arm"}}));
         assert!(control(&mut app, req).is_none());
-        let queued = app.file_load.queued.pop_front().expect("component.update_links queued");
+        let queued = app
+            .file_load
+            .queued
+            .pop_front()
+            .or_else(|| app.file_load.running.take().map(|mut r| std::mem::replace(&mut r.request, Request::new("", Kind::Open))))
+            .expect("component.update_links queued");
+        update_running_summary(&app.file_load);
         assert_eq!(queued.kind, Kind::UpdateLinks);
         assert!(queued.path.is_empty());
         assert_eq!(queued.options.get("component").and_then(Value::as_str), Some("arm"));

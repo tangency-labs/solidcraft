@@ -1003,6 +1003,8 @@ impl Hub {
                                 let r = json!({"ok": false, "running": true, "error": timeout_message(&what, effect, self.protocol.document())});
                                 if pending.is_none() {
                                     pending = Some(Pending { id: id.clone(), method, what, reply: watch(rrx, ticket), job });
+                                } else {
+                                    self.orphans.keep(rrx, ticket);
                                 }
                                 r
                             }
@@ -2063,12 +2065,19 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = channel::<ControlRequest>();
         let (gate_tx, gate_rx) = channel::<()>();
+        let mut gate = Some(gate_rx);
         std::thread::spawn(move || {
             for req in rx {
-                if req.method == "slow" {
-                    let _ = gate_rx.recv();
+                if req.method == "slow"
+                    && let Some(gate_rx) = gate.take()
+                {
+                    std::thread::spawn(move || {
+                        let _ = gate_rx.recv();
+                        let _ = req.reply.send(json!({"ok": true, "result": req.method}));
+                    });
+                } else {
+                    let _ = req.reply.send(json!({"ok": true, "result": req.method}));
                 }
-                let _ = req.reply.send(json!({"ok": true, "result": req.method}));
             }
         });
         let waits = Waits { short: Duration::from_millis(80), long: Duration::from_millis(80), token: TOKEN_WAIT };

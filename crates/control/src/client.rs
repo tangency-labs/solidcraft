@@ -707,6 +707,11 @@ impl Connection {
         let v = Self::parse(&reply)?;
         // Timed out in the app, still running: wait for its result on this connection.
         if v.get("running").and_then(Value::as_bool) == Some(true) {
+            if read_only && self.outstanding.is_some() {
+                return Err(CallError::StillRunning(format!(
+                    "{STILL_RUNNING} {what} is still running in the app; the earlier request remains pending"
+                )));
+            }
             self.outstanding = Some(Outstanding { what: what.clone(), effect: Some(effect), since: sent });
             let msg = format!(
                 "{what} is still running in the app after {} s; waiting up to {} s more for it",

@@ -7873,8 +7873,13 @@ fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
     replies.read_line(&mut line).unwrap();
     let open_reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(open_reply["id"], 1, "{open_reply}");
-    assert_eq!(open_reply["result"]["isError"], false, "{open_reply}");
-    assert!(seen.lock().unwrap().1.iter().any(|m| m == "engine.execute"));
+    assert_ne!(open_reply["result"]["isError"], true, "{open_reply}");
+    assert!(open_reply["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"opened\": true"), "{open_reply}");
+    let seen_log = seen.lock().unwrap();
+    assert!(seen_log.0 >= 2, "side call must use a separate connection: {:?}", seen_log);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute doc.open"), "{:?}", seen_log.1);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute document.list"), "{:?}", seen_log.1);
+    drop(seen_log);
 
     drop(to_server);
     server_thread.join().unwrap();

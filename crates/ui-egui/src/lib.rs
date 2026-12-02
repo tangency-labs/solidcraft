@@ -5889,7 +5889,8 @@ impl SolveApp {
     }
 
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
-        (!control_job::is_read_only_request(req) && (shot_waits || (waits && control_job::changes_the_design(&req.method))))
+        shot_waits
+            || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
@@ -5961,7 +5962,7 @@ impl SolveApp {
             let shot_waits = self.control_shot_waits();
             let older_held_waits = (!self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
                 && control_job::changes_the_design(&req.method)
-                && !control_job::lists_designs(&req);
+                && !control_job::is_read_only_request(&req);
             if older_held_waits || self.request_must_hold(&req, waits, shot_waits) {
                 if self.control_held.len() < MAX_HELD {
                     self.control_held.push_back(req);
