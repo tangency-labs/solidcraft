@@ -149,6 +149,10 @@ pub enum Target {
     },
     /// The browser's Analysis folder.
     Analysis,
+    /// A saved section in the browser's Analysis folder (its name).
+    SavedSection {
+        name: String,
+    },
     /// The tubes picked in the Frame Member dialog: Remove Tube (#15705).
     FrameTubes,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
@@ -320,6 +324,7 @@ pub enum RenameWhat {
     Canvas(u64),
     View(String),
     Joint(u64),
+    SavedSection(String),
 }
 
 #[derive(Clone, Debug)]
@@ -727,6 +732,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
+        Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::Link { index } => link_items(app, *index),
@@ -2734,6 +2740,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 RenameWhat::View(v.to_string())
             } else if let Some(j) = id_of(&p, "joint") {
                 RenameWhat::Joint(j)
+            } else if let Some(s) = p.get("section").and_then(Value::as_str) {
+                RenameWhat::SavedSection(s.to_string())
             } else {
                 return;
             };
@@ -2995,6 +3003,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.canvasVisible" | "ui.canvasLocked" => drop(app.run("canvas.edit", p)),
         "ui.toolbarPin"
         | "ui.toolbarRemove"
+        | "ui.toolbarSize"
         | "ui.toolbarReset"
         | "ui.toolbarCustomize"
         | "ui.toolbarTab"
@@ -3081,6 +3090,30 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         "ui.newView" => drop(crate::browser::save_view(app, None)),
+        // Saved sections (the browser's Analysis folder): a plane kept as one is named, then
+        // renamed in place.
+        "ui.saveSection" => {
+            if let Some(plane) = p.get("plane").and_then(Value::as_u64)
+                && let Some(name) = crate::browser::save_section_plane(app, plane)
+            {
+                start_rename(app, RenameWhat::SavedSection(name), at);
+            }
+        }
+        "ui.editSavedSection" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::dialogs::edit_saved_section(app, name);
+            }
+        }
+        "ui.savedSectionVisible" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::browser::set_saved_section_shown(app, name, p.get("visible").and_then(Value::as_bool).unwrap_or(true));
+            }
+        }
+        "ui.deleteSavedSection" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::browser::delete_saved_section(app, name);
+            }
+        }
         "ui.restoreView" => {
             if let Some(v) = p.get("view").and_then(Value::as_str) {
                 crate::browser::restore_view(app, v);
@@ -3318,7 +3351,8 @@ fn section_view(app: &mut SolveApp, face: Sel) {
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::Section { add, flip, hatch, .. } = &mut d.kind
     {
-        (*add, *flip) = (adding, false);
+        // A new section, beside any on show; it starts with their hatch.
+        (*add, *flip) = (true, false);
         if adding {
             *hatch = section_hatch;
         }
@@ -3514,6 +3548,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::View(v) => v.clone(),
+        RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
@@ -3551,6 +3586,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
         RenameWhat::View(v) => app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ()),
+        RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
@@ -3888,7 +3924,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.
         Target::Section { plane } => app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == *plane),
-        Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty(),
+        Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
+        Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
     };
     if found {

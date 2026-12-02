@@ -253,12 +253,12 @@ impl ModelBody {
     pub fn section_note(&self, line: &CuttingLine) -> Result<Option<String>> {
         let tolerance = self.section_closing()?;
         let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-        Ok(kernel::section::inner_segment_within(&points, tolerance).map(|step| {
+        Ok(solidcraft_features_drawing::ops::section_reach::inner_segment_within(&points, tolerance).map(|step| {
             let mut note = format!(
                 "the cutting line has a step of {step:.3e} mm, no longer than the body's tolerance ({tolerance:.3e} mm), so it was closed: the cut is made as if the step were not there"
             );
             // Closing is per step, so steps that are each within the tolerance can add up to a longer one.
-            if let Some(kept) = kernel::section::accumulated_step(&points, tolerance) {
+            if let Some(kept) = solidcraft_features_drawing::ops::section_reach::accumulated_step(&points, tolerance) {
                 note.push_str(&format!(
                     "; the steps closed add up to a step of {kept:.3e} mm, longer than the tolerance, so that one is kept and cut"
                 ));
@@ -276,7 +276,7 @@ impl ModelBody {
             let line = self.section_line(line)?;
             let bounds = self.body.exact_bounds()?;
             let half = bounds.size() * 0.5;
-            let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
+            let span = |axis: Vec3| solidcraft_features_drawing::ops::section_reach::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
             let center = parent.to_local(bounds.center());
             let reach = Vec2::new(span(parent.x), span(parent.y));
             let region = line.kept(solidcraft_geom::Aabb2 { min: center - reach, max: center + reach })?;
@@ -286,7 +286,7 @@ impl ModelBody {
                 // The kernel cannot hold a step this short, next to a part this large, as two ends
                 // apart: say that, in words, never with its own message. A cancelled cut says so.
                 let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-                let shortest = kernel::section::inner_segment_within(&points, f64::INFINITY);
+                let shortest = solidcraft_features_drawing::ops::section_reach::inner_segment_within(&points, f64::INFINITY);
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
@@ -1114,9 +1114,12 @@ fn with_largest_fit(
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
             kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
         }
-        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
-            no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), m)
-        }
+        Ok(kernel::FitSearch {
+            found: None,
+            smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+            tried,
+            ..
+        }) => no_size_builds(&format!("no {size} tried builds ({tried} tried, down to {} mm)", show_mm(at)), e.failed_words().unwrap_or_default()),
         // The search samples sizes and building is not monotone in the size, so it says what it
         // tried, not that nothing smaller builds.
         Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => kernel::KernelError::TooLarge(format!(
@@ -1482,6 +1485,21 @@ pub struct ModelState {
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
     cut_extents: BTreeMap<u64, (Plane, (f64, f64))>,
+    /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
+    /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
+    /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
+    pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+}
+
+/// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
+/// frame, for Pattern and Mirror replay (#25429).
+#[derive(Clone, Debug)]
+pub(crate) struct FoldRun {
+    pub(crate) body: String,
+    pub(crate) a: Vec3,
+    pub(crate) b: Vec3,
+    pub(crate) radius: f64,
+    pub(crate) markers: [Vec3; 3],
 }
 
 /// The model as it was before each feature ran (by feature id), for the features a pattern
@@ -1564,6 +1582,7 @@ impl ModelState {
             member_ends,
             legacy_picks,
             cut_extents,
+            fold_runs,
             dogbones,
             tab_slots,
         } = self;
@@ -1589,6 +1608,7 @@ impl ModelState {
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
             cut_extents: cut_extents.clone(),
+            fold_runs: fold_runs.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
         }
@@ -9276,6 +9296,28 @@ mod largest_fit_tests {
         assert!(e.contains("a smaller radius fails otherwise: "), "{e}");
     }
 
+    /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
+    /// of refusing it as too large is refused naming the scale of its sizes that builds. The
+    /// chamfer is 6 mm along the plate and 12 mm along the boss at the boss's base edge of a plate
+    /// with a 16 mm round and a boss (the kernel's `boss_on_rounded_plate`): its contact on the
+    /// boss reaches past the rails, and carrying the plate's face on does not change that.
+    #[test]
+    fn a_two_distance_chamfer_failed_inside_the_blend_is_refused_with_the_scale_that_fits() {
+        let plate = kernel::box_solid(Vec3::new(0.0, -10.5, -100.0), Vec3::new(48.5, 0.0, 0.0)).unwrap();
+        let plate = kernel::fillet(&plate, &[Vec3::new(48.5, -5.25, 0.0)], 16.0).unwrap();
+        let boss = kernel::cylinder(Vec3::new(14.388009991673611, -14.038301415494109, -24.0), Vec3::Z, 12.90348790056394, 24.0).unwrap();
+        let body = kernel::boolean(&plate, &boss, kernel::BoolOp::Union).unwrap().unwrap();
+        let cut = kernel::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
+        let body = kernel::boolean(&body, &cut, kernel::BoolOp::Cut).unwrap().unwrap();
+        let edge = Vec3::new(26.796894836538296, -10.5, -12.0);
+        let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 6.0, kernel::ChamferSide::Distance(12.0), false).unwrap_err();
+        assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
+        let twelve = Some(crate::Expr::new("12 mm"));
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 6.0, &twelve, &None, false).unwrap_err().to_string();
+        let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
     /// dropped, and the rest of the refusal is kept. A size a round can have stays.
     #[test]
@@ -11576,15 +11618,28 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
     first.filter(|(d, _, _)| *d <= reach).map(|(_, n, _)| -n)
 }
 
-/// A hole placed on a face drills into the material: when its direction leaves every face it
-/// starts on (as designs saved before format 18 can say: their direction was taken from any face
-/// whose plane passed near the point, such as the other side of a thin plate or a face of another
-/// body at the same height), it is mirrored in the face it starts on, so it goes in at the same
-/// angle. A direction that enters a face there, or a spot on no face, is kept. Where the faces of
-/// the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the spot, only they
-/// count: a hole that names the plate it drills, saved with the direction into a body touching
+/// Whether a hole mirrors a direction that leaves its face: only a design saved before an
+/// explicit direction was kept marks its holes so (`mirror_outward`, see
+/// `format/pending/hole-keeps-explicit-direction.rs`). In any other design the direction stands,
+/// and a hole it sends away from the part removes nothing and says so. The last release does not
+/// know the flag and mirrors every hole's direction, so it drills such a hole into the part.
+fn hole_mirrors_outward(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Hole { mirror_outward: true, .. })
+}
+
+/// The direction a hole drills in. With `mirror` (the hole is marked `mirror_outward`, saved before
+/// this change) it drills into the material: when its direction leaves every face it starts on
+/// (older builds took the direction from any face whose plane passed near the point, such as the
+/// other side of a thin plate or a face of another body at the same height), it is mirrored in the
+/// face it starts on, so it goes in at the same angle. Without `mirror` the direction is kept
+/// as given. With it, a direction that enters a face there, or a spot on no face, is kept too.
+/// Where the faces of the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the
+/// spot, only they count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
-fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
+fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mirror: bool) -> Result<Vec3> {
+    if !mirror {
+        return Ok(dir);
+    }
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // The face's own outward normal, not a display facet. A revolved face's mesh is a coarse
@@ -12440,7 +12495,7 @@ fn with_propagation_hint(e: DocError) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + HINT)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + HINT)),
-        DocError::Kernel(kernel::KernelError::Failed(m)) => DocError::Kernel(kernel::KernelError::Failed(m + HINT)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(HINT)),
         DocError::Invalid(m) => DocError::Invalid(m + HINT),
         e => e,
     }
@@ -12508,14 +12563,15 @@ fn bisect_failing_pick(
 }
 
 /// Matches a failing edge coordinate already reported by the kernel to the nearest pick in
-/// `picked_edges` (using resolved edge midpoints when available), formatting a pick-index hint.
+/// `picked_edges` (using resolved edge midpoints when available), formatting a pick-index hint
+/// to say after `msg`.
 fn annotate_failing_pick(msg: &str, body: &Body, picked_edges: &[Vec3]) -> Option<String> {
     let at = parse_edge_point(msg)?;
     let refs = kernel::blend_edge_middles(body, picked_edges).unwrap_or_else(|_| picked_edges.to_vec());
     let tol = (body.size() * 0.05 + 1e-3).max(1e-2);
     let (idx, _) = refs.iter().enumerate().map(|(i, p)| (i, p.dist(at))).filter(|(_, d)| *d <= tol).min_by(|a, b| a.1.total_cmp(&b.1))?;
     let p = *picked_edges.get(idx)?;
-    Some(format!("{msg} [pick #{}/{} at ({:.3}, {:.3}, {:.3})]", idx + 1, picked_edges.len(), p.x, p.y, p.z))
+    Some(format!(" [pick #{}/{} at ({:.3}, {:.3}, {:.3})]", idx + 1, picked_edges.len(), p.x, p.y, p.z))
 }
 
 /// On a failed multi-edge `Chamfer` or constant `Fillet`, identifies which picked edge failed so
@@ -12548,31 +12604,35 @@ fn with_failing_edge_hint(
     if picked_edges.len() < 2 {
         return e;
     }
-    let DocError::Kernel(kernel::KernelError::Failed(msg)) = e else {
+    // The operation's failure, also a failed wrapper call's, whose error a hint keeps whole.
+    let DocError::Kernel(failed) = e else {
         return e;
     };
-    if let Some(annotated) = annotate_failing_pick(&msg, body, picked_edges) {
-        return DocError::Kernel(kernel::KernelError::Failed(annotated));
+    let Some(msg) = failed.failed_words() else {
+        return DocError::Kernel(failed);
+    };
+    if let Some(pick) = annotate_failing_pick(&msg, body, picked_edges) {
+        return DocError::Kernel(failed.failed_and(&pick));
     }
     if msg.contains("at (") || has_each_r || initial_elapsed > FAILING_PICK_INITIAL_LIMIT {
-        return DocError::Kernel(kernel::KernelError::Failed(msg));
+        return DocError::Kernel(failed);
     }
     let probe_kind = match &f.kind {
         FeatureKind::Chamfer { distance2, angle, flip, .. } => match (distance2, angle) {
             (Some(expr), _) => match val(vals, expr, Kind::Length) {
                 Ok(d2) => ProbeKind::ChamferSides(kernel::ChamferSide::Distance(d2), *flip),
-                Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+                Err(_) => return DocError::Kernel(failed),
             },
             (None, Some(expr)) => match val(vals, expr, Kind::Angle) {
                 Ok(a) => ProbeKind::ChamferSides(kernel::ChamferSide::Angle(a), *flip),
-                Err(_) => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+                Err(_) => return DocError::Kernel(failed),
             },
             (None, None) => ProbeKind::Chamfer,
         },
         FeatureKind::Fillet { style, corner, setbacks, turn, .. } if style.is_constant() && corner.is_rolling() && setbacks.is_empty() => {
             ProbeKind::Fillet(turn.kernel())
         }
-        _ => return DocError::Kernel(kernel::KernelError::Failed(msg)),
+        _ => return DocError::Kernel(failed),
     };
     let deadline = now() + FAILING_PICK_BUDGET;
     let found = bisect_failing_pick(
@@ -12602,8 +12662,8 @@ fn with_failing_edge_hint(
     if let Some(idx) = found
         && let Some(p) = picked_edges.get(idx)
     {
-        return DocError::Kernel(kernel::KernelError::Failed(format!(
-            "{msg} (failing edge: pick #{}/{} at ({:.3}, {:.3}, {:.3}))",
+        return DocError::Kernel(failed.failed_and(&format!(
+            " (failing edge: pick #{}/{} at ({:.3}, {:.3}, {:.3}))",
             idx + 1,
             picked_edges.len(),
             p.x,
@@ -12611,7 +12671,7 @@ fn with_failing_edge_hint(
             p.z
         )));
     }
-    DocError::Kernel(kernel::KernelError::Failed(msg))
+    DocError::Kernel(failed)
 }
 
 /// How many points along each edge [`left_sharp_note`] checks.
@@ -13209,7 +13269,7 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
             let dir = self::direction(vals, direction, "direction")?;
             let at = hole_start(st, f, single_hole_position(vals, st, position, at, points)?, dir);
             let at = with_references(vals, st, f, at, dir, true)?;
-            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f))?;
+            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f), hole_mirrors_outward(f))?;
             return Ok((vec![HoleSpot { at: hole_start(st, f, at, dir), point: None }], dir));
         }
     };
@@ -13355,7 +13415,10 @@ fn hole_spots_raw<'a>(
                 Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
                 None => with_references(vals, st, f, p, dir, false)?,
             };
-            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))?))
+            Ok((
+                vec![HoleSpot { at: p, point: None }],
+                hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f), hole_mirrors_outward(f))?,
+            ))
         }
     }
 }
@@ -14141,8 +14204,12 @@ fn hole_tools_reaching(
             }
             tools.extend(bore(tip_angle.as_ref())?);
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle } => {
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => {
             let (rc, half) = (val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0);
+            let hc = match head_clearance {
+                Some(e) => val(vals, e, Kind::Length)?,
+                None => 0.0,
+            };
             // The angle and the width are told apart: an angle out of range is not a countersink
             // too narrow (#9625). The cone's length grows as 1 / tan(half), so a near-flat angle
             // is refused at a floor the message names, rather than built kilometres long.
@@ -14156,18 +14223,27 @@ fn hole_tools_reaching(
             if !(rc > r) {
                 return Err(DocError::Invalid("the countersink must be wider than the hole".into()));
             }
-            // One revolved tool: the cone from its rim on the face to just inside the hole
-            // radius, and above the face the rim's cylinder, as the bore's own cylinder runs on
-            // above it. The cone widening on above the face would cut what stands beside the rim
-            // (#5041). The cone is the profile's first segment (`csink:side:0`).
+            if !(hc >= 0.0 && hc.is_finite()) {
+                return Err(DocError::Invalid("the countersink head clearance must be non-negative".into()));
+            }
+            let hc = if hc == 0.0 { 0.0 } else { hc };
+            if hc > 0.0 && !(-hc > bottom) {
+                return Err(DocError::Invalid("the countersink head clearance must be shallower than the hole".into()));
+            }
+            // One revolved tool: the cylindrical head-clearance pocket from `+top` down to `-hc`
+            // (when `hc > 0`), then the cone from its rim at `-hc` to just inside the hole radius,
+            // and above the face the rim's cylinder, as the bore's own cylinder runs on above it.
+            // The cone widening on above the face would cut what stands beside the rim (#5041).
+            // The cone is the profile's first segment (`csink:side:0`).
             // The cone stops at the hole's depth when that comes first: a countersink deeper
             // than its hole is cut to the hole (#10697).
             let reach = (rc - r * 0.9) / half.tan();
-            let len = reach.min(-bottom);
+            let len = reach.min((-bottom - hc).max(0.0));
             let r_end = rc - len * half.tan();
+            let z_rim = 0.0 - hc;
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, top), Vec2::new(rc, top)];
+            let pts = [Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top), Vec2::new(rc, top)];
             let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
                 kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -19533,6 +19609,12 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
         };
+        // A hole's start face named on two bodies at its point (a cut that keeps its tool, #25379):
+        // the one the hole's axis enters.
+        let hit = match (hit, k, hole_axis) {
+            (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
+            (hit, ..) => hit,
+        };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
             // such points named none (#12968), stays where it is: the name would move it into the
@@ -20835,6 +20917,16 @@ fn replay_planned(
             }
             continue;
         }
+        // A sheet-metal Fold repeats on the copy of its bend line against the sheet, keeping its
+        // angle, radius, bend position, flip, and the side that stays (mirrored under a mirror,
+        // unchanged under a translation or rotation), in pattern order (#25429).
+        if matches!(src.kind, FeatureKind::SheetFold { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            more::replay_sheet_fold(doc, vals, f, src, own, mats, st, sources)?;
+            continue;
+        }
         // A component pattern places assembly occurrences rather than solid geometry.
         if doc.validate_component_pattern(src.id)? {
             return Err(DocError::Invalid(format!(
@@ -21162,6 +21254,10 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
             Some(position.0),
         ),
         FeatureKind::Thread { face, target_bodies, .. } => (target_bodies.first().map(|n| &**n), Some(face.0)),
+        FeatureKind::SheetFold { body, a, b, .. } => {
+            let run = st.fold_runs.get(&src.id);
+            (run.map(|r| r.body.as_str()).or(body.as_deref()), Some(run.map_or((a.0 + b.0) * 0.5, |r| (r.a + r.b) * 0.5)))
+        }
         _ => return None,
     };
     if let Some(n) = named {
@@ -22548,9 +22644,10 @@ fn chamfer_with(
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend (status 1001) instead of refusing it as too large (#18545): where a
-            // smaller scale of its sizes builds, it is refused naming that scale.
-            Err(kernel::KernelError::Failed(why)) if why.contains("(status 1001)") && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
+            // where a smaller scale of its sizes builds, it is refused naming that scale. The
+            // status is read from the wrapper's error, never from the words (#25053).
+            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
@@ -22562,7 +22659,7 @@ fn chamfer_with(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
                     }
-                    _ => return Err(kernel::KernelError::Failed(why).into()),
+                    _ => return Err(e.into()),
                 }
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
@@ -22573,9 +22670,14 @@ fn chamfer_with(
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
-                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, kernel::KernelError::Failed(m))), tried, .. }) => {
+                    Ok(kernel::FitSearch {
+                        found: None,
+                        smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+                        tried,
+                        ..
+                    }) => {
                         let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
-                        return Err(no_size_builds(&tried, m).into());
+                        return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
                     }
                     Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
@@ -23300,6 +23402,8 @@ fn eval_feature_kind(
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
             let tools: Vec<Traced> = tools.into_iter().map(|tool| tool.traced).collect();
+            // Whether the cut left every body as it was (read from the exact bodies, below).
+            let mut removed_nothing = false;
             if handled.is_empty() {
                 // A hole moved off the material (a changed position, parameter or sketch point)
                 // cuts nothing: it says so, as a pattern does of its copies (#10701). Also catch
@@ -23309,8 +23413,9 @@ fn eval_feature_kind(
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
                 apply_traced(doc, st, f, tools, Operation::Cut, &[])?;
+                removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
-                    (0, _) if cut_left_bodies_unchanged(&before, st) => {
+                    (0, _) if removed_nothing => {
                         let msg = if spots.len() <= 1 {
                             "the hole removes no material".into()
                         } else {
@@ -23331,7 +23436,11 @@ fn eval_feature_kind(
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
             }
-            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, false, None)?;
+            // A tapped hole that removed nothing (a direction pointing away from the part, a spot
+            // off the material) has no wall to thread: it is told so by the warning above, as the
+            // untapped hole is, and threads only the bore that is already there, as a copy does.
+            // When material was removed, a thread that cannot be placed still fails the hole.
+            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
@@ -23432,7 +23541,7 @@ fn eval_feature_kind(
                 crate::DomeShape::Elliptical => kernel::DomeShape::Elliptical,
                 crate::DomeShape::Spherical => kernel::DomeShape::Spherical,
             };
-            let nb = Traced::step(kernel::dome(&mb.body, index, h, shape, *reverse)?, &[&mb.traced()]);
+            let nb = Traced::step(solidcraft_features_plastic::dome_guard::dome(&mb.body, index, h, shape, *reverse)?, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }

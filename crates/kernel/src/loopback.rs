@@ -1068,6 +1068,42 @@ mod tests {
         }
     }
 
+    /// With the loopback registered, its extrusions carry the construction sources solidcore
+    /// gives its own (each wall's drawn segment, a line's wall plane, each cap's region), read
+    /// from the history it gives: a square with a round hole, a circle, and sides of collinear
+    /// lines swept whole.
+    #[test]
+    fn a_registered_kernels_extrusions_carry_construction_sources() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 3.0), ..Plane::XY };
+        let holed = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
+            holes: vec![Loop2::circle(Vec2::new(5.0, 5.0), 2.0)],
+        };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(30.0, 0.0), 3.0), holes: Vec::new() };
+        // A bottom side drawn as two lines in a row.
+        let split_side = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(50.0, 0.0), Vec2::new(53.0, 0.0), Vec2::new(56.0, 0.0), Vec2::new(56.0, 4.0), Vec2::new(50.0, 4.0)]),
+            holes: Vec::new(),
+        };
+        let regions = [holed, disc, split_side];
+        let make = || {
+            (
+                crate::extrude(&plane, &regions, 0.0, 5.0).unwrap(),
+                crate::extrude_whole_sides(&plane, &regions[2..], -1.0, 4.0, &|_, _| false).unwrap(),
+            )
+        };
+        let (want, want_whole) = make();
+        let (got, got_whole) = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        assert_eq!(got.len(), 3);
+        for (what, got, want) in got.iter().zip(&want).map(|(g, w)| ("extrude", g, w)).chain([("extrude whole sides", &got_whole[0], &want_whole[0])])
+        {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert!(want.face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "{what}: solidcore names every face");
+            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
+        }
+    }
+
     /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and
     /// with arcs joined) is made by it and held by it, with the faces and the history solidcore
     /// gives the same operation.
