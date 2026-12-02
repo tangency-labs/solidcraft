@@ -9613,7 +9613,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         crate::tool_modifiers::set_square_rectangle(square);
         let preview_held = crate::tool_modifiers::Held::for_preview(mods, platform);
-        let busy_dragging = manipulator_dragging || crate::ui_kit::is_scrubbing(ui.ctx());
+        // A drag that moves the view keeps the preview too: Ctrl+left orbits in every preset, and
+        // Ctrl is also the default key that hides the preview to pick what it covers (#22918).
+        // Only a held button counts: a preset that moves the view with a key and no button
+        // (Touchpad: Alt orbits) still hides the preview when that key is the reselect key.
+        let button_down = primary_down || middle || secondary_down || app.viewport.button_nav.is_some();
+        let moving_view = button_down && (primary_nav.is_some() || mode.is_some() || middle || secondary_down);
+        let busy_dragging = manipulator_dragging || crate::ui_kit::is_scrubbing(ui.ctx()) || moving_view;
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
