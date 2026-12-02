@@ -71,7 +71,7 @@ pub use held::{
 pub use lines::Lines;
 pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, FootBlendEdge, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
+    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
 };
 pub use planar::{Planar, PlanarRefused};

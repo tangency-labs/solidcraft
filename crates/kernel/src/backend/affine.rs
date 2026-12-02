@@ -125,10 +125,6 @@ impl Affine for Solidcore {
         ops::distance_along(origin, direction, point)
     }
 
-    fn zone_tolerance_for_size(&self, size: f64) -> f64 {
-        ops::zone_tolerance_for_size(size)
-    }
-
     fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused> {
         solidcore_ops::region_bound::region_inward_bound(region, at, dx, dy).map_err(refused)
     }

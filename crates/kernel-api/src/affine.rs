@@ -154,9 +154,6 @@ pub trait Affine: Backend {
     /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
     /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
     fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64;
-    /// The kernel's zone tolerance, in mm, for a model of size `size`: the distance below which
-    /// two points of such a model are one.
-    fn zone_tolerance_for_size(&self, size: f64) -> f64;
     /// A proved lower bound, at most 0, of `(p - at) . (dx, dy)` over the outer outline of
     /// `region`: the control hulls of its segments and the supporting circles of its arcs, in
     /// outward-rounded interval arithmetic.
