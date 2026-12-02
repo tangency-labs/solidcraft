@@ -1772,6 +1772,27 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_workspace_keeps_a_panel_declared_hidden_closed_until_the_plugin_shows_it() {
+        let mut h = crate::scenario::Harness::new();
+        let mut plugin = workspace_plugin();
+        plugin.declarations.panels[0].initially_visible = false;
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        let key = crate::plugin_workspaces::panel_instance(&plugin, "operations").unwrap();
+        let open = |h: &crate::scenario::Harness| {
+            h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&key).map(|instance| instance.requested_open)
+        };
+        assert_eq!(open(&h), Ok(false), "the workspace remembers the panel, closed");
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        assert!(layout.containing(&key).is_err(), "no section holds it");
+        // show-panel(true) reopens it where its memory says: the dock the workspace places it in.
+        assert_eq!(
+            layout.instance(&key).unwrap().memory.location,
+            solidcraft_engine::panels::SectionLocation::Dock { zone: solidcraft_engine::panels::Zone::Right }
+        );
+    }
+
+    #[test]
     fn plugin_workspaces_keep_builtin_panels_when_switching_between_plugins() {
         let mut h = crate::scenario::Harness::new();
         let mut plugin = workspace_plugin();

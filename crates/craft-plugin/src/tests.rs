@@ -1034,6 +1034,12 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     let mut bad_zones = valid.clone();
     bad_zones["runtime"]["ui"]["panels"][0]["zones"] = json!(["left", "left"]);
     assert!(parse(&bad_zones).is_err());
+    assert!(declarations.panels[0].initially_visible, "a panel starts visible unless it says otherwise");
+    let mut hidden = valid.clone();
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
+    assert!(parse(&hidden).is_err());
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});
