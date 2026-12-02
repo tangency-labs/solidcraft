@@ -651,6 +651,15 @@ fn ends_on_each_other(p: Vec2, pc: Carrier, q: Vec2, qc: Carrier) -> bool {
     distinct && qc.distance(p) <= ON_CARRIER_TOL && pc.distance(q) <= ON_CARRIER_TOL
 }
 
+/// Whether end `p` of curve `pci` and end `q` of curve `qci` are close enough that profile finding
+/// joins them where each lies on the other curve: within [`TANGENT_JOIN_TOL`], each on the other's
+/// line or circle ([`ends_on_each_other`]). Loose ends read this so that they agree with profiles.
+pub(crate) fn ends_join_on_each_other(sk: &Sketch, p: usize, pci: usize, q: usize, qci: usize) -> bool {
+    let (Some(pv), Some(qv)) = (sk.point(p).filter(|v| v.is_finite()), sk.point(q).filter(|v| v.is_finite())) else { return false };
+    let (Some(pc), Some(qc)) = (Carrier::of(sk, pci), Carrier::of(sk, qci)) else { return false };
+    pci != qci && pv.dist(qv) <= TANGENT_JOIN_TOL && ends_on_each_other(pv, pc, qv, qc)
+}
+
 /// Joins line and arc ends that lie close together: within [`ENDPOINT_JOIN_TOL`], or within
 /// [`TANGENT_JOIN_TOL`] where each end lies on the other curve ([`ends_on_each_other`]). Returns
 /// false when there were too many ends close together to look at them all (nothing is joined

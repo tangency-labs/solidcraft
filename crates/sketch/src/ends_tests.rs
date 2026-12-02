@@ -93,23 +93,30 @@ fn an_end_on_another_curve_is_untied_until_held() {
 /// other curve's end. Both constraints hold (the solver keeps a point on the whole circle and
 /// the whole line), yet 0.004 mm stays open and no profile closes. Both ends are open, so the
 /// sketch marks the gap instead of showing nothing.
-#[test]
-fn ends_held_only_past_each_others_ends_are_open() {
-    let mut sk = Sketch::new();
-    // A half disc of radius 10: an arc over the top, a U of three lines under it. The arc's left
-    // end sits 0.002 mm above the horizontal, the left line's top end 0.002 mm below it.
-    let r = 10.0;
-    let left = -(r * r - 0.002_f64.powi(2)).sqrt();
+/// A half disc of radius `r`: an arc over the top, a U of three lines under it. The arc's left end
+/// sits `h` mm above the horizontal, the left line's top end `h` mm below it, each held on the
+/// other curve, which meets it tangentially there. Returns the arc's and the line's end.
+fn half_disc_held_past(sk: &mut Sketch, r: f64, h: f64) -> (usize, usize) {
+    let left = -(r * r - h * h).sqrt();
     let right_top = sk.add_point(v(r, 0.0), None).unwrap();
-    let arc = sk.add_arc(v(0.0, 0.0), v(r, 0.0), v(left, 0.002), [None, Some(right_top), None], None).unwrap();
+    let arc = sk.add_arc(v(0.0, 0.0), v(r, 0.0), v(left, h), [None, Some(right_top), None], None).unwrap();
     let arc_end = sk.curves[arc].kind.ends().unwrap().1;
-    let corners: Vec<usize> = [v(left, -0.002), v(left, -r), v(r, -r)].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let corners: Vec<usize> = [v(left, -h), v(left, -r), v(r, -r)].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
     let left_line = sk.add_line_pts(corners[1], corners[0], None).unwrap();
     sk.add_line_pts(corners[1], corners[2], None).unwrap();
     sk.add_line_pts(corners[2], right_top, None).unwrap();
     let line_end = corners[0];
     sk.add_constraint(ConstraintKind::PointOnCurve { p: line_end, c: arc }, None).unwrap();
     sk.add_constraint(ConstraintKind::PointOnCurve { p: arc_end, c: left_line }, None).unwrap();
+    (arc_end, line_end)
+}
+
+#[test]
+fn ends_held_only_past_each_others_ends_are_open() {
+    let mut sk = Sketch::new();
+    let r = 10.0;
+    let left = -(r * r - 0.002_f64.powi(2)).sqrt();
+    let (arc_end, line_end) = half_disc_held_past(&mut sk, r, 0.002);
     // Each constraint holds: on the arc's circle, on the line's line.
     let at = |p: usize| sk.point(p).unwrap();
     assert!((at(line_end).dist(v(0.0, 0.0)) - r).abs() < 1e-9);
@@ -118,6 +125,17 @@ fn ends_held_only_past_each_others_ends_are_open() {
     let report = loose_ends(&sk);
     assert_eq!(report.open, vec![arc_end.min(line_end), arc_end.max(line_end)], "{report:?}");
     assert!(report.untied.is_empty(), "{report:?}");
+}
+
+/// The same ends 0.000035 mm apart, as dragging them together leaves them in the ticket's
+/// design: profile finding joins a line's and an arc's ends that each lie on the other curve that
+/// close (#14256), so the half disc closes and neither end is loose.
+#[test]
+fn ends_held_just_past_each_other_where_the_profile_closes_are_tied() {
+    let mut sk = Sketch::new();
+    half_disc_held_past(&mut sk, 10.0, 0.0000175);
+    assert_eq!(find_profiles(&sk).len(), 1, "the half disc closes");
+    assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
 }
 
 /// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.

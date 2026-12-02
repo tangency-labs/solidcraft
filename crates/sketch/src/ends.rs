@@ -67,6 +67,18 @@ fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
     sk.segs(ci).into_iter().any(|seg| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL)
 }
 
+/// Whether point `p`, an end of a profile curve, is joined to an end of curve `ci` the way profile
+/// finding joins a line's and an arc's ends that each lie on the other curve, a little apart where
+/// they meet tangentially (#14256). The point is held there though it lies just past `ci`'s end.
+fn joined_past_end(sk: &Sketch, p: usize, ci: usize) -> bool {
+    let Some((qa, qb)) = sk.curves.get(ci).and_then(|c| c.kind.ends()) else { return false };
+    sk.curves
+        .iter()
+        .enumerate()
+        .filter(|&(own, c)| own != ci && profile_curve(sk, own) && c.kind.ends().is_some_and(|(a, b)| a == p || b == p))
+        .any(|(own, _)| [qa, qb].into_iter().any(|q| crate::profiles::ends_join_on_each_other(sk, p, own, q, ci)))
+}
+
 /// A box around a segment (conservative for curved ones).
 fn seg_box(s: &Seg2) -> Aabb2 {
     let hull = |pts: &[Vec2]| pts.iter().copied().collect::<Aabb2>();
@@ -118,10 +130,11 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
     for c in &sk.constraints {
         // Held only where the point is on the curve as drawn. The solver keeps a point on a
         // line's or an arc's whole line or circle, so an end can sit just past the other curve's
-        // end: its constraint holds, but no profile closes there (T-2362).
+        // end: its constraint holds, but no profile closes there (T-2362). An end just past it
+        // that profile finding still joins to the curve's end is held, as the profile closes.
         let on = match c.kind {
             ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } | ConstraintKind::Midpoint { p, l: c }
-                if profile_curve(sk, c) && on_drawn_curve(sk, p, c) =>
+                if profile_curve(sk, c) && (on_drawn_curve(sk, p, c) || joined_past_end(sk, p, c)) =>
             {
                 Some(p)
             }
