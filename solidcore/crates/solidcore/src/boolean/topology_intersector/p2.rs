@@ -2189,6 +2189,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             edge_pairs.push((d.final_edge(1), d.final_edge(2)));
         }
 
+        // the proto vertices noted as taking in two points across a face's seam
+        let straddling: Vec<ProtoVertexId> = mgr.seam_straddles().iter().map(|s| s.pv).collect();
+
         // the vertex pairs related here, with their proto vertex
         let mut related: Vec<(O, O, ProtoVertexId)> = Vec::new();
         for (pv, t1, t2) in vertex_pairs {
@@ -2197,7 +2200,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 continue;
             };
             if let Some(pv) = pv {
-                if self.combine_images_of_one_vertex(k, brep, pv, v1, v2, &related)? {
+                let on_seam = straddling.contains(&pv);
+                if self.combine_images_of_one_vertex(k, brep, pv, v1, v2, &related, on_seam)? {
                     continue;
                 }
             }
@@ -2402,10 +2406,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// own vertex. The pair is combined only when each of the two relations would hold on
     /// its own (each vertex within the larger tolerance of it and `v1`, the distance a
     /// relation accepts once `Relate` gives both the larger tolerance). An edge the two
-    /// vertices share is squeezed away with any relation it has, and only when the whole of
-    /// it lies within the largest of the three tolerances of `v1`'s point (near a tangent
-    /// touch, an edge's crossing and a seam's definition of one proto vertex imprint two
-    /// vertices that far apart on that edge). Otherwise nothing changes and `Relate`
+    /// vertices share is squeezed away with any relation it has, and only when `pv` took in
+    /// two points across a face's seam (`on_seam`, the seam-straddle notes) and the whole of
+    /// the edge lies within the largest of the three tolerances of `v1`'s point: near a
+    /// tangent touch, an edge's crossing and a seam's definition of one proto vertex imprint
+    /// two vertices that far apart on that edge. Otherwise nothing changes and `Relate`
     /// refuses the pair as before.
     ///
     /// # Errors
@@ -2420,6 +2425,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         v1: O,
         v2: O,
         related: &[(O, O, ProtoVertexId)],
+        on_seam: bool,
     ) -> Result<bool> {
         let earlier_mate_of_v1 = related
             .iter()
@@ -2454,13 +2460,18 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
-        // A common edge is squeezed away, with any relation it has, only when the whole of
-        // it lies within that distance of the shared vertex (a bounding box of its curve
-        // over its interval): it is then a piece of the one point, as a proto edge between
-        // two combined proto vertices is a self-loop dropped within its ends' reach. A
-        // longer edge between the two keeps them two vertices.
+        // A common edge is squeezed away, with any relation it has, only for a proto vertex
+        // that straddles a seam, and only when the whole of the edge lies within that
+        // distance of the shared vertex (a bounding box of its curve over its interval): it
+        // is then a piece of the one point, as a proto edge between two combined proto
+        // vertices is a self-loop dropped within its ends' reach. A longer edge between the
+        // two, or any common edge elsewhere, keeps them two vertices.
+        let common = brep.vertex_common_edges(survivor, deleted)?;
+        if !common.is_empty() && !on_seam {
+            return Ok(false);
+        }
         let reach = max3(shared_tol, tol_of(brep, survivor)?, tol_of(brep, deleted)?);
-        for e in brep.vertex_common_edges(survivor, deleted)? {
+        for e in common {
             if !edge_within(k, &*brep, e, at, reach) {
                 return Ok(false);
             }

@@ -386,13 +386,14 @@ Each face pair through the vertex gives its proto vertex a definition, and each 
 its own vertex in the thin operand, the two a few tolerances apart. `set_relationships`
 (`topology_intersector/p2.rs`, `combine_images_of_one_vertex`) combines the second image into the
 first (`CombineCoincidentVertices`) when each relation would hold on its own, so the mate maps stay
-one-to-one; upstream dropped the second relation and left its vertex without a mate. An edge the
-two images share is squeezed away with them, and only when the whole of it (a bounding box of its
-curve) lies within the largest of the three vertices' tolerances of the shared vertex: it is then a
-piece of the one point, as a proto edge between two combined proto vertices is a self-loop dropped
-within its ends' reach. A longer shared edge keeps the two images apart and `Relate` refuses. Near a
-tangent touch on a seam (below) an edge's crossing and the seam's definition of one proto vertex
-imprint two vertices that close on that edge. A face of the other operand lying in that stretch can then be coincident,
+one-to-one; upstream dropped the second relation and left its vertex without a mate. An edge the two
+images share is squeezed away with them only for a proto vertex that straddles a seam (below), where
+an edge's crossing and the seam's definition of the one proto vertex imprint two vertices that close
+on that edge, and only when the whole of the edge (a bounding box of its curve) lies within the
+largest of the three vertices' tolerances of the shared vertex: it is then a piece of the one point,
+as a proto edge between two combined proto vertices is a self-loop dropped within its ends' reach.
+Any other shared edge keeps the two images apart and `Relate` refuses. A face of the other operand
+lying in that stretch can then be coincident,
 within the tolerance, with a face of the thin operand that was already classified at another edge,
 or that the coincidence repair (`FixFoundFaceCoincidence`) will not pair with it. When the two
 surfaces are of different analytic kinds, they coincide only over such a tangent patch, whose
