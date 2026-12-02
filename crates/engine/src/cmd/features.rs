@@ -7443,6 +7443,7 @@ mod corner_tests {
     #[test]
     fn small_fillet_arc_midpoint_on_a_large_stepped_block_is_accepted_for_fillet_and_chamfer() {
         use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::api::record::Vec3;
 
         let mut s = Session::default();
         run(&mut s, "solid.box", &json!({"corner": [15, 0, -40], "length": 400, "width": 60, "height": 40, "body_name": "B"}));
