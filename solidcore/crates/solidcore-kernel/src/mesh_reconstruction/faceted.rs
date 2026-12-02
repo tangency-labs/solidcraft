@@ -2,17 +2,19 @@
 //! Directed source edges retain their subdivisions and material strands at shared vertices.
 //!
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
+
+use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::curve::curve::Curve;
-use solidcore::curve::line::Line;
-use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::no_unsure_region;
-use solidcore::math::Vec3;
-use solidcore::query::poly::{PolyBrep, PolyEdgeId};
-use solidcore::query::poly_properties::poly_brep_compute_volume;
-use solidcore::topology::brep::{is_manifold_solid, validation::CheckLevel, validation::check_brep};
-use solidcore::{Brep, Result};
+use crate::curve::curve::Curve;
+use crate::curve::line::Line;
+use crate::kernel::Kernel;
+use crate::mass::integrator::properties::no_unsure_region;
+use crate::math::Vec3;
+use crate::query::poly::{PolyBrep, PolyEdgeId};
+use crate::query::poly_properties::poly_brep_compute_volume;
+use crate::topology::brep::{is_manifold_solid, validation::CheckLevel, validation::check_brep};
+use crate::{Brep, Result};
 
 use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
@@ -149,7 +151,7 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
     let mut body = topology::build(k, faces, &shells, &regions)?;
     let check = check_brep(k, &mut body, CheckLevel::Level0)?;
     if !is_manifold_solid(&body)?
-        || !matches!(check.pointers, solidcore::topology::brep::validation::PointerCheck::Passed)
+        || !matches!(check.pointers, crate::topology::brep::validation::PointerCheck::Passed)
         || check.assert_valid != Some(true)
     {
         return Err(invalid("faceted solid did not pass validity checks"));
@@ -160,7 +162,7 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
         || original <= 0.
         || !rebuilt.is_finite()
         || rebuilt <= 0.
-        || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * mesh.size().powi(2)
+        || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * det::powi(mesh.size(), 2)
     {
         return Err(invalid("faceted volume differs from the source mesh"));
     }
@@ -248,14 +250,12 @@ fn shells(mesh: &TriMesh, touching: &BTreeMap<(u32, u32), Vec<usize>>, groups: &
 /// The exact solid-angle integral of each planar source triangle, divided by a full sphere.
 /// Only shell nesting reads it; the reconstructed faces remain the source's own facets.
 fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
-    let mut angle = 0.;
+    let mut corners = Vec::new();
     for &i in triangles {
         let [a, b, c] = triangle(mesh, i)?;
-        let (a, b, c) = (point(mesh, a)? - q, point(mesh, b)? - q, point(mesh, c)? - q);
-        let (la, lb, lc) = (a.length(), b.length(), c.length());
-        angle += 2. * a.dot(b.cross(c)).atan2(la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb);
+        corners.push([point(mesh, a)?, point(mesh, b)?, point(mesh, c)?]);
     }
-    Ok(angle / (4. * std::f64::consts::PI))
+    Ok(crate::mesh_reduce::volume::winding_number(corners, q))
 }
 
 /// Follow the strand reached by rotating through this group's incident source triangles.

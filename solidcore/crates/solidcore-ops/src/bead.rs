@@ -8,15 +8,16 @@
 //! A joint is an edge of one body, sized by its two legs, on a solid or a sheet; one sagitta
 //! gives every bead of a call its profile (one call, one weld).
 
-use crate::weld_bead::{BeadEnd, bead_body};
+use solidcore::blend::weld_bead::{BeadEnd, bead_body, span_lengths as span_lengths_on};
+use solidcore::surface::procedural_blend::bead::BeadSpan;
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::{Brep, Kernel, SolidError};
 
-use solidcore_ops::blend::{MAX_SIZE, sized_on};
-use solidcore_ops::body::{Body, Contract, Expect, finish_under};
-use solidcore_ops::session::measure_body;
-use solidcore_ops::{Error, FitKind, Result};
+use crate::blend::{MAX_SIZE, sized_on};
+use crate::body::{Body, Contract, Expect, finish_under};
+use crate::session::measure_body;
+use crate::{Error, FitKind, Result};
 
 /// A joint a bead is laid along, on one of the bodies of a [`beads`] call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +103,21 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
     Ok(made)
 }
 
+/// The length of the bead along edge `edge` (its index in the body's native edge list) of
+/// `body` in each of `spans` (`(from, to)`, fractions of the edge's length from its start), in
+/// their order.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge past the list or spans out of order, overlapping or outside
+/// `0..=1`; the kernel's other errors.
+pub fn span_lengths(body: &Body, edge: usize, spans: &[(f64, f64)]) -> Result<Vec<f64>> {
+    let spans: Vec<BeadSpan> = spans.iter().map(|&(from, to)| BeadSpan { from, to }).collect();
+    measure_body("span_lengths", body, |k, b| match b.edge_list().get(edge) {
+        Some(&e) => span_lengths_on(k, b, e, &spans).map(Ok),
+        None => Ok(Err(Error::Argument)),
+    })?
+}
+
 /// The beads along `on` (each joint with its place in the call), all on `b`, in one body.
 fn on_body(k: &mut Kernel, b: &mut Brep, on: &[(usize, Joint)], sagitta: f64) -> solidcore::Result<Result<Body>> {
     let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
@@ -129,7 +145,7 @@ fn on_body(k: &mut Kernel, b: &mut Brep, on: &[(usize, Joint)], sagitta: f64) ->
 
 /// The kernel's refusal `e` of the beads on `b` as ops': a leg or a sagitta too large with
 /// the size that builds, its edge's middle and the point the kernel names on the limiting
-/// face; a failure the kernel states in words with its statement ([`solidcore_ops::blend::failure`]);
+/// face; a failure the kernel states in words with its statement ([`crate::blend::failure`]);
 /// any other error as it is.
 fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
     if let Some(fit) = e.fit() {
@@ -150,7 +166,7 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }
     }
-    solidcore_ops::blend::failure(&e).ok_or(e)
+    crate::blend::failure(&e).ok_or(e)
 }
 
 #[cfg(test)]

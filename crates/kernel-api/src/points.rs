@@ -91,6 +91,9 @@ pub trait Points: Backend {
     fn simplify_polyline(&self, points: &[cad_values::Vec3], tolerance: f64, min_step: f64) -> Vec<cad_values::Vec3>;
     /// Whether `a` and `b` meet: their rounded distance is not more than `tol`.
     fn points_meet(&self, a: [f64; 3], b: [f64; 3], tol: f64) -> Result<bool, PointsRefused>;
+    /// The least-squares plane through `points` within `tolerance`: a point on it and its unit
+    /// normal, `None` for a set that is a point or a line.
+    fn best_fit_plane(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused>;
     /// The vector from `from` to `to`.
     fn point_displacement(&self, from: [f64; 2], to: [f64; 2]) -> Result<[f64; 2], PointsRefused>;
     /// The centroid and mean radial distance of a non-empty planar point set.

@@ -50,7 +50,7 @@ use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::edge;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId};
-use solidcraft_feature_weld::weld_bead::{BeadEnd, bead_body as weld_bead_body, beads_apart, span_lengths};
+use solidcore::blend::weld_bead::{BeadEnd, bead_body as weld_bead_body, beads_apart, span_lengths};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
 /// Square ends at both ends of a span.
@@ -130,10 +130,10 @@ fn pick(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
     let q = Point3::new(p[0], p[1], p[2]);
     let mut best = (f64::INFINITY, None);
     for &e in b.edge_list() {
-        if let Ok(c) = edge_closest_point(k, b, e, q)
-            && c.closest.distance < best.0
-        {
-            best = (c.closest.distance, Some(e));
+        if let Ok(c) = edge_closest_point(k, b, e, q) {
+            if c.closest.distance < best.0 {
+                best = (c.closest.distance, Some(e));
+            }
         }
     }
     best.1.unwrap()
