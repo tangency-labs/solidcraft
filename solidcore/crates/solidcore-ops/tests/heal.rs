@@ -1460,8 +1460,9 @@ fn an_imported_edge_tightens_only_when_its_whole_gap_fits() {
 #[test]
 fn tightening_an_edge_keeps_a_vertex_that_still_covers_a_neighbours_trim() {
     let limit = TOLS.body * 500.0;
+    let bow = 0.25 * limit;
     for longer_support in [false, true] {
-        let mut rec = box_with_a_bowed_top_edge(0.25 * limit, TOLS);
+        let mut rec = box_with_a_bowed_top_edge(bow, TOLS);
         let e = rec
             .edges
             .iter_mut()
@@ -1472,6 +1473,8 @@ fn tightening_an_edge_keeps_a_vertex_that_still_covers_a_neighbours_trim() {
             rec.vertices[v as usize].tolerance = e.tolerance;
         }
         let v = e.vertices[0];
+        let [guarded, clear] = e.vertices.map(|i| rec.vertices[i as usize].point);
+        let original_radius = rec.vertices[v as usize].tolerance / 2.0;
         let other = rec
             .edges
             .iter_mut()
@@ -1520,7 +1523,29 @@ fn tightening_an_edge_keeps_a_vertex_that_still_covers_a_neighbours_trim() {
             }
         }
         let (body, order) = Body::from_record(&rec, true).unwrap();
-        let (_, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        let (out, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        let Some(out) = out else {
+            panic!("expected the healed body, longer_support={longer_support}: {report:?}");
+        };
+        let radius_at = |point| {
+            out.record
+                .vertices
+                .iter()
+                .find(|v| v.point == point)
+                .unwrap()
+                .tolerance
+                / 2.0
+        };
+        let guarded_radius = radius_at(guarded);
+        let clear_radius = radius_at(clear);
+        assert_eq!(
+            guarded_radius, original_radius,
+            "longer_support={longer_support}"
+        );
+        assert!(
+            (bow..limit).contains(&clear_radius),
+            "clear endpoint radius {clear_radius}, longer_support={longer_support}"
+        );
         assert_eq!(
             (report.tightened_edges, report.tightened_vertices),
             (1, 1),
