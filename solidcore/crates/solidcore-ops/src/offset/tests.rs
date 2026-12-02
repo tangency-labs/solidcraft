@@ -2977,9 +2977,10 @@ fn a_picked_fillet_and_the_end_it_ends_on_move_together() {
     );
 }
 
-/// A picked round whose new radius would be zero is refused as a plain offset by the radius
-/// is: the fillet of [`l_prism_with_a_concave_fillet`] (radius 10) by +10 has the radius
-/// 10 - 10 = 0, and the body is left as it was.
+/// A picked round whose new radius would be zero is refused as an offset that collapses,
+/// naming the face, the distance and the radius it reaches: the fillet of
+/// [`l_prism_with_a_concave_fillet`] (radius 10) by +10 has the radius 10 - 10 = 0, and the
+/// body is left as it was.
 #[test]
 fn a_picked_fillet_moved_by_its_radius_is_refused() {
     all_fixes();
@@ -2988,13 +2989,64 @@ fn a_picked_fillet_moved_by_its_radius_is_refused() {
     let f = through(&b, &o, on_the_concave_fillet());
     match offset_faces(&b, &o, &[f], 10.0) {
         Err(Error::OffsetRefused {
-            why: crate::OffsetRefusal::Phrase { class, .. },
-            ..
-        }) => assert_eq!(class, solidcore::error::ErrorKind::OffsetCollapses),
+            face: Some(named),
+            why: crate::OffsetRefusal::Collapses { distance, radius },
+        }) => {
+            assert_eq!(named, f);
+            assert_eq!(distance, 10.0);
+            assert!((radius - 10.0).abs() < 1e-9, "{radius}");
+        }
         other => panic!("{other:?}"),
     }
     assert!(rel(volume(&b), l_prism_volume(100.0, 10.0)) < 1e-9);
     assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+}
+
+/// [`l_prism_with_a_concave_fillet`] with its top edge at y = 0 (between the top z = 40 and
+/// the side y = 0) rounded 4, and a pad 20 x 9, 5 high (x 40 to 60, y 1 to 10, z 40 to 45)
+/// standing on the top across the round's contact line y = 4, its underside overhanging the
+/// round from y = 1 to 4. Counts: the L-prism's 9, 21, 14 with the round (a face, two rails
+/// and an arc on each end for the edge, each end's corner vertex two: 10, 24, 16); the pad
+/// adds its top, its four walls and its underside, 6 faces, and 10 vertices (4 on its top, 2
+/// at the underside's outer corners, 2 where its walls x = 40, 60 meet the top at y = 10 and
+/// 2 where they cut the contact line), so 16 faces, 26 vertices and, by Euler's formula for
+/// faces that are discs, 26 + 16 - 2 = 40 edges.
+fn l_prism_with_a_pad_on_its_top_round() -> Body {
+    let b = l_prism_with_a_concave_fillet();
+    let edge = edge_at(&b, [50.0, 0.0, 40.0]);
+    blend(&b, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).unwrap();
+    let pad = make_box([40.0, 1.0, 40.0], [20.0, 9.0, 5.0]).unwrap();
+    crate::boolean::boolean(b, pad, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A pick of a round beside a moved face that a pad stands on: the pad comes off before the
+/// top's round follows the top and goes back on after, as without a picked round, and the
+/// picked fillet changes its radius. [`l_prism_with_a_pad_on_its_top_round`], its top and
+/// its fillet (radius 10) by +2: the top at z = 42 with the round of 4 along y = 0, the pad
+/// standing on z = 42 with its top where it was, 3 high, and the fillet of radius 8. Its
+/// section is 60 x 42 less 30 x 22, plus the fillet's (1 - pi/4) 8², less the round's
+/// (1 - pi/4) 4², along 100; the pad adds 20 x 9 x 3. The same 16 faces, 40 edges and 26
+/// vertices.
+#[test]
+fn a_picked_fillet_moves_with_a_top_a_pad_stands_on_over_its_round() {
+    all_fixes();
+    let top = [20.0, 20.0, 40.0];
+    let before =
+        100.0 * (60.0 * 40.0 - 30.0 * 20.0 + (1.0 - PI / 4.0) * (100.0 - 16.0)) + 20.0 * 9.0 * 5.0;
+    let b = l_prism_with_a_pad_on_its_top_round();
+    assert!(rel(volume(&b), before) < 1e-9, "{} vs {before}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [16, 40, 26]);
+    let after =
+        100.0 * (60.0 * 42.0 - 30.0 * 22.0 + (1.0 - PI / 4.0) * (64.0 - 16.0)) + 20.0 * 9.0 * 3.0;
+    moved_to(
+        &b,
+        &[top, on_the_concave_fillet()],
+        2.0,
+        after,
+        [16, 40, 26],
+    );
 }
 
 /// A cylinder's side split along its rulings (a round stored as two halves, the half at

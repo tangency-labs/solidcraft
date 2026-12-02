@@ -232,6 +232,10 @@ pub const MARK_ONTO: i64 = -16;
 /// across a blend that follows a moved face, while the feature is off
 /// ([`OffsetFacesExecutive::move_onto`]).
 const MARK_STANDS: i64 = -4;
+/// Not in the fork (solidcraft#23043): a picked round, to be put back at a new radius
+/// ([`OffsetFacesExecutive::picked_rounds`]), while the features standing beside the moved
+/// faces are off.
+const MARK_PICKED: i64 = -5;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -2127,7 +2131,7 @@ impl OffsetFacesExecutive {
         }
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let r = self.move_without_features(k, b, features, Move::Onto(surfaces), tol);
+        let r = self.move_without_features(k, b, features, Move::Onto(surfaces), None, tol);
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         r
@@ -2186,16 +2190,37 @@ impl OffsetFacesExecutive {
         };
 
         // (not in the fork, #22810) features standing on the blends come off first, and
-        // back on after
-        if picked.is_empty() {
-            let features = self.standing_features(k, b, faces, tol, StandsOn::Moved)?;
-            if !features.is_empty() {
-                return self.move_without_features(k, b, &features, how, tol);
+        // back on after; the picked rounds marked, as taking a feature off can replace a
+        // face, and found again once the features are off
+        let features = self.standing_features(k, b, faces, tol, StandsOn::Moved)?;
+        if !features.is_empty() {
+            for round in &picked {
+                FollowedBlendMark::add(b, round.blend.map(EntityRef::Face), MARK_PICKED)?;
             }
+            let rounds = (!picked.is_empty()).then_some(distance);
+            return self.move_without_features(k, b, &features, how, rounds, tol);
         }
+        self.follow_with_picked(k, b, faces, picked, how, tol)
+    }
 
-        // 1. The blends that follow, and the picked rounds at their new radii (a picked
-        // round beside a moved face follows it too, at its new radius).
+    /// Steps 1 to 6 for the moved `faces` and the `picked` rounds
+    /// ([`Self::picked_rounds`]): the blends that follow the faces, and the picked rounds at
+    /// their new radii (a picked round beside a moved face follows it too, at its new
+    /// radius) with the rounds at their ends ([`Self::with_rounds_at_their_ends`]), taken off
+    /// and put back about the move `how`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::collect`], [`Self::with_rounds_at_their_ends`] and [`Self::follow`].
+    fn follow_with_picked(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        picked: Vec<Followed>,
+        how: Move<'_>,
+        tol: f64,
+    ) -> Result<()> {
         let mut blends = self.collect(k, b, faces, tol)?;
         blends.retain(|x| !picked.iter().any(|p| p.blend == x.blend));
         let first_picked = blends.len();
@@ -2220,7 +2245,8 @@ impl OffsetFacesExecutive {
     ///
     /// # Errors
     ///
-    /// [`OffsetFailure::MoveCollapses`] for a round whose new radius is not above zero;
+    /// [`OffsetFailure::Collapses`] for a round whose new radius is not above zero, naming
+    /// the face, the distance and its radius, which the distance reaches;
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a picked blend of constant
     /// chord (its offset has no radius), one that cannot be taken off and put back
     /// ([`Self::recognised`]), or a new radius too small to put back; those of
@@ -2279,7 +2305,11 @@ impl OffsetFacesExecutive {
             };
             let positive = radius > 0.0;
             if !positive {
-                return Err(failed(OffsetFailure::MoveCollapses { face: f, distance }));
+                return Err(failed(OffsetFailure::Collapses {
+                    face: f,
+                    distance,
+                    radius: round.size,
+                }));
             }
             if !is_radius_supported(radius, tol) {
                 return Err(self.refuse(
@@ -2650,19 +2680,24 @@ impl OffsetFacesExecutive {
     /// face it stands on when that face moved, where it was when the face stays (#24990). That
     /// is the body as modelled with the blends before the features: a blend put back by the
     /// fillet with a feature standing in its band would have the feature's wall cut it, where
-    /// the feature overhangs it.
+    /// the feature overhangs it. With `rounds`, the distance of [`Self::offset_faces`], the
+    /// faces marked [`MARK_PICKED`] are the picked rounds (solidcraft#23043): found again
+    /// once the features are off ([`Self::picked_rounds`]) and put back at their new radii
+    /// with the blends that follow.
     ///
     /// # Errors
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
     /// off, whose cap does not run into the face it stands on, whose underside does not move
-    /// or that does not join back on; the refusals and errors of the move.
+    /// or that does not join back on, or for picked rounds no longer found rounds with the
+    /// features off; the refusals and errors of the move.
     fn move_without_features(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         features: &[(Vec<FaceId>, Standing)],
         how: Move<'_>,
+        rounds: Option<f64>,
         tol: f64,
     ) -> Result<()> {
         // the faces that stay with a feature on them, marked: taking a feature off can
@@ -2720,10 +2755,28 @@ impl OffsetFacesExecutive {
             taken.push((made, *standing));
         }
 
-        // the faces moved, their blends following, as without the features
+        // the faces moved, their blends following, and the picked rounds put back at their
+        // new radii, as without the features
         let moved = marked_moved(b)?;
-        let blends = self.collect(k, b, &moved, tol)?;
-        self.follow(k, b, blends, how)?;
+        let picked = match rounds {
+            Some(distance) => {
+                let marked: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)?
+                    .into_iter()
+                    .filter(|&f| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_PICKED))
+                    .collect();
+                let (picked, others) = self.picked_rounds(k, b, &marked, distance, tol)?;
+                if marked.is_empty() || !others.is_empty() {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a picked round is no round once the features standing beside the moved faces are off",
+                        None,
+                    ));
+                }
+                picked
+            }
+            None => Vec::new(),
+        };
+        self.follow_with_picked(k, b, &moved, picked, how, tol)?;
 
         for (mut made, standing) in taken {
             FollowedBlendMark::remove_from_topology(&mut made)?;
