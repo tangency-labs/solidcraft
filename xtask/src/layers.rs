@@ -69,6 +69,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("features-frames", Class::Layer(1)),
     ("features-holes", Class::Layer(1)),
     ("features-shaft-spline", Class::Layer(1)),
+    // gear geometry: tooth profiles, meshing, strength and the planning of a gear set, on the shaft-spline crate's teeth
+    ("gear", Class::Layer(1)),
     ("mesh-fit", Class::Layer(1)),
     // emboss, lip and dome: built through the kernel adapter, so above it in the same layer
     ("features-plastic", Class::Layer(1)),
@@ -175,6 +177,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["mesh-fit", "kernel"],
     &["features-holes", "features-fabrication"],
     &["features-frames", "features-shaft-spline"],
+    &["features-shaft-spline", "gear"],
     &["kernel", "features-plastic"],
     &["develop", "features-plastic"],
 ];

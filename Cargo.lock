@@ -6542,6 +6542,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-gear"
+version = "0.54.0"
+dependencies = [
+ "solidcraft-features-shaft-spline",
+]
+
+[[package]]
 name = "solidcraft-geom"
 version = "0.54.0"
 dependencies = [
