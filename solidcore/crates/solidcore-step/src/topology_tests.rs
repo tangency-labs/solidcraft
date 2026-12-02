@@ -1086,7 +1086,7 @@ fn wall_seam(s: &Solid) -> (f64, Vec<[f64; 2]>) {
     let mut rulings: Vec<[V; 2]> = Vec::new();
     for e in &s.brep.edges {
         let [a, b] = e.vertices.map(|v| s.brep.vertices[v as usize].point);
-        if (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 && (a[2] - b[2]).abs() > 1e-9 {
+        if det::hypot(a[0] - b[0], a[1] - b[1]) < 1e-9 && (a[2] - b[2]).abs() > 1e-9 {
             rulings.push(if a[2] < b[2] { [a, b] } else { [b, a] });
         }
     }

@@ -2463,7 +2463,7 @@ impl Assembly<'_> {
             let n = crossings.len();
             let loop_at = |k: usize| crossings.get(k).map(|c| c.1);
             let mut others: Vec<usize> = Vec::new();
-            let mut ordered = n >= 4 && n % 2 == 0 && loop_at(0) == Some(la) && n.checked_sub(1).and_then(loop_at) == Some(lb);
+            let mut ordered = n >= 4 && n.is_multiple_of(2) && loop_at(0) == Some(la) && n.checked_sub(1).and_then(loop_at) == Some(lb);
             for k in (1..n.saturating_sub(1)).step_by(2) {
                 let (Some(a), Some(b)) = (loop_at(k), loop_at(k + 1)) else { break };
                 ordered &= a == b && a != la && a != lb && !others.contains(&a);
