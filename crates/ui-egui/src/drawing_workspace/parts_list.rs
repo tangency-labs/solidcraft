@@ -27,10 +27,6 @@ use crate::{
     ui_kit::{self, BackingTooltipExt as _, Button},
 };
 
-fn tr(key: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(key)
-}
-
 /// The panel's fields for one list, as typed.
 pub(super) struct Draft {
     table: u64,
@@ -100,7 +96,7 @@ impl Draft {
 fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
     let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr("ui.drawing_parts_list.number").to_owned())
+    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The panel: while placing, how to place a list; for list `selected`, its fields, ending with
@@ -114,10 +110,10 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
         // Placing, or an undo took the list away: nothing to edit.
         let cancel = super::inset(ui, |ui| {
             if selected.is_none() {
-                ui_kit::text(ui, tr("ui.drawing_parts_list.place"), ui_kit::Text::Note("drawing_parts_list_place"));
+                ui_kit::text(ui, tr!("ui.drawing_parts_list.place"), ui_kit::Text::Note("drawing_parts_list_place"));
             }
             ui.separator();
-            ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked()
+            ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked()
         });
         if cancel {
             close_panel(app);
@@ -128,22 +124,22 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
     let model = app.session.doc.name.clone();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         let mut changed = false;
-        ui_kit::value_row(ui, tr("ui.drawing_panel.model"), &model);
-        ui_kit::row(ui, tr("ui.drawing_panel.heading"), |ui| {
+        ui_kit::value_row(ui, tr!("ui.drawing_panel.model"), &model);
+        ui_kit::row(ui, tr!("ui.drawing_panel.heading"), |ui| {
             let targets = ["drawing:parts_list:heading:top", "drawing:parts_list:heading:bottom"];
             let segments = ui_kit::Segments { workspace_accent: true, targets: &targets, ..Default::default() };
-            changed |= ui_kit::segmented(ui, &mut draft.heading, &[tr("ui.top"), tr("ui.bottom")], segments);
+            changed |= ui_kit::segmented(ui, &mut draft.heading, &[tr!("ui.top"), tr!("ui.bottom")], segments);
         });
-        let (_, height) = ui_kit::row(ui, tr("ui.drawing_panel.row_height"), |ui| super::panels::unit_field(ui, &mut draft.row_height, "", "mm"));
+        let (_, height) = ui_kit::row(ui, tr!("ui.drawing_panel.row_height"), |ui| super::panels::unit_field(ui, &mut draft.row_height, "", "mm"));
         crate::scenario::publish_target("drawing:parts_list:row_height", height.rect);
         changed |= height.changed();
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.columns"));
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.columns"));
         for (column, field) in saved.columns.iter().zip(&mut draft.columns).filter(|(column, _)| column.name != BALLOONED) {
             ui_kit::row(ui, &column.heading, |ui| {
                 ui.horizontal(|ui| {
                     let shown = ui_kit::checkbox(ui, "", &mut field.shown);
                     crate::scenario::publish_target(&format!("drawing:parts_list:column:{}:shown", column.name), shown.rect);
-                    let (_, width) = super::panels::unit_field(ui, &mut field.width, tr("ui.drawing_panel.auto"), "mm");
+                    let (_, width) = super::panels::unit_field(ui, &mut field.width, tr!("ui.drawing_panel.auto"), "mm");
                     crate::scenario::publish_target(&format!("drawing:parts_list:column:{}:width", column.name), width.rect);
                     changed |= shown.changed() || width.changed();
                 });
@@ -155,15 +151,15 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
         if let Err(why) = &draft.checked {
             ui_kit::text(ui, why, ui_kit::Text::Error("drawing_parts_list_refused"));
         }
-        ui_kit::section_heading(ui, tr("ui.drawing_panel.items"));
-        ui_kit::button(ui, tr("ui.drawing_panel.renumber"), ui_kit::Button::Enabled(false))
-            .backing_on_disabled_hover_text(tr("ui.drawing_parts_list.renumber"));
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
+        ui_kit::button(ui, tr!("ui.drawing_panel.renumber"), ui_kit::Button::Enabled(false))
+            .backing_on_disabled_hover_text(tr!("ui.drawing_parts_list.renumber"));
         ui.separator();
         let valid = draft.checked.is_ok();
         ui.horizontal(|ui| {
-            let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
-            let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr("ui.apply"), Button::Normal)).inner.clicked();
-            let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr("ui.heading_ok"), Button::Normal)).inner.clicked();
+            let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
+            let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.apply"), Button::Normal)).inner.clicked();
+            let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal)).inner.clicked();
             (cancel, apply, ok)
         })
         .inner
