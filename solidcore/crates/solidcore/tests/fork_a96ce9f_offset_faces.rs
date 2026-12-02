@@ -773,8 +773,14 @@ fn a_bottom_moves_out_past_two_pins_overlapping_or_apart() {
 #[test]
 fn a_bottom_moves_past_two_pins_that_touch() {
     let want = 17.12 + 0.07 * 2.0 * PI * 0.0049;
-    assert!((want - 17.122_155_132_6).abs() < 1e-9, "the closed form {want}");
-    assert!(lens(0.07, 0.07).abs() < 1e-18, "touching pins share no area");
+    assert!(
+        (want - 17.122_155_132_6).abs() < 1e-9,
+        "the closed form {want}"
+    );
+    assert!(
+        lens(0.07, 0.07).abs() < 1e-18,
+        "touching pins share no area"
+    );
     bottom_moved_past_two_pins(0.07, 0.07);
     bottom_moved_past_two_pins(0.07, -0.05);
 }
