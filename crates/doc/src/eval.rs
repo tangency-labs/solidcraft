@@ -19533,6 +19533,12 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
         };
+        // A hole's start face named on two bodies at its point (a cut that keeps its tool, #25379):
+        // the one the hole's axis enters.
+        let hit = match (hit, k, hole_axis) {
+            (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
+            (hit, ..) => hit,
+        };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
             // such points named none (#12968), stays where it is: the name would move it into the
