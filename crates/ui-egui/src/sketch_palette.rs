@@ -436,10 +436,23 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 /// alert.
 fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
     let t = Tokens::get();
-    ui.label(egui::RichText::new(text).size(t.font_small).color(count_ink(&t)))
+    ui.label(egui::RichText::new(text).size(t.font_small).color(t.loose_end_count_ink_on(&count_grounds(ui.ctx(), &t))))
 }
 
-/// The loose end counts' ink ([`Tokens::loose_end_count_ink`]).
+/// What the loose end counts are drawn on: `panel`, and the fill the panel host paints, docked and
+/// floating. The host's fill comes from `toolbar`, raised to the alpha that keeps the panel's text
+/// readable, as the host raises it (`panel_surface_fill`); a fill that cannot be made readable is
+/// taken opaque, as the host's fallback is.
+fn count_grounds(ctx: &egui::Context, t: &Tokens) -> [egui::Color32; 3] {
+    let painted = |floating: bool| {
+        let raw = crate::ui_kit::panel_host_frame(ctx, floating).fill;
+        solidcraft_theme::panel_surface_fill(raw, t, f32::from(raw.a()) / 255.0).unwrap_or_else(|| raw.to_opaque())
+    };
+    [t.panel, painted(false), painted(true)]
+}
+
+/// The loose end counts' ink on the panel ([`Tokens::loose_end_count_ink`]).
+#[cfg(test)]
 fn count_ink(t: &Tokens) -> egui::Color32 {
     t.loose_end_count_ink()
 }
@@ -1463,6 +1476,41 @@ mod tests {
         let ink = count_ink(&t);
         let best = candidates.iter().map(|i| ink_worst_contrast(*i, t.panel)).fold(0.0, f64::max);
         assert_eq!(ink_worst_contrast(ink, t.panel), best, "{ink:?}");
+    }
+
+    /// The panel host paints the sketch panel with its own fill, from `toolbar`, docked and
+    /// floating. With a toolbar distinct from the panel and a count ink that cannot read (the
+    /// fallback forced), on both bases and at every whole panel opacity from 40% to 100%, the
+    /// count's ink reads at 4.5:1 under both blends on the panel and on the fills the host paints
+    /// (`HostSurfaceStyle::capture`, docked and floating).
+    #[test]
+    fn the_count_reads_on_the_fill_the_panel_host_paints() {
+        use crate::ui_kit::panel_runtime::HostSurfaceStyle;
+        use egui::Color32;
+        use solidcraft_engine::panels::PanelSurface;
+        use solidcraft_theme::ink_reads_on;
+        let ctx = egui::Context::default();
+        let mut distinct = 0;
+        for base in [Tokens::light(), Tokens::dark()] {
+            for percent in 40..=100 {
+                let mut t = base;
+                t.toolbar = t.toolbar.lerp_to_gamma(t.accent, 0.3);
+                t.warning_note = Color32::from_rgb(128, 128, 128);
+                t.apply_panel_opacity(percent as f32);
+                let _scope = solidcraft_theme::scoped_panel_tokens(t);
+                let ink = t.loose_end_count_ink_on(&count_grounds(&ctx, &t));
+                assert!(ink_reads_on(ink, t.panel), "{percent}%: {ink:?} on the panel {:?}", t.panel);
+                let style = HostSurfaceStyle::capture(&ctx, false, Some(percent as f32 / 100.0), None);
+                for floating in [false, true] {
+                    let fill = style.appearance(PanelSurface::Translucent, floating).fill;
+                    if fill.to_opaque() != t.panel.to_opaque() {
+                        distinct += 1;
+                    }
+                    assert!(ink_reads_on(ink, fill), "{percent}% floating {floating}: {ink:?} on the host's {fill:?}");
+                }
+            }
+        }
+        assert_eq!(distinct, 244, "the host paints the toolbar's fill, not the panel's");
     }
 
     /// The loose end counts and the Tie button fit the panel in every language: each ends within

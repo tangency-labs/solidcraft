@@ -1525,10 +1525,20 @@ impl Tokens {
     /// panel where nothing reads over both a black and a white view does it take the ink that reads
     /// best ([`ink_worst_contrast`]).
     pub fn loose_end_count_ink(&self) -> Color32 {
+        self.loose_end_count_ink_on(&[self.panel])
+    }
+
+    /// [`Tokens::loose_end_count_ink`] read on each of `grounds` (the fills a count can be drawn
+    /// on: the panel host paints its own, from `toolbar`): the first ink that reads on all of them,
+    /// and where none does, the one whose lowest contrast on them is highest. A host that raises a
+    /// fill's alpha only narrows what lies behind the count, so an ink that reads on the raw fill
+    /// reads on the raised one too.
+    pub fn loose_end_count_ink_on(&self, grounds: &[Color32]) -> Color32 {
+        let worst = |ink: Color32| grounds.iter().map(|g| ink_worst_contrast(ink, *g)).fold(f64::INFINITY, f64::min);
         let inks = [self.warning_note, self.derived_warning_note(), self.text_dim, self.text, Color32::BLACK, Color32::WHITE];
-        inks.into_iter().find(|ink| ink_reads_on(*ink, self.panel)).unwrap_or_else(|| {
-            inks.into_iter().max_by(|a, b| ink_worst_contrast(*a, self.panel).total_cmp(&ink_worst_contrast(*b, self.panel))).unwrap_or(self.text)
-        })
+        inks.into_iter()
+            .find(|ink| grounds.iter().all(|g| ink_reads_on(*ink, *g)))
+            .unwrap_or_else(|| inks.into_iter().max_by(|a, b| worst(*a).total_cmp(&worst(*b))).unwrap_or(self.text))
     }
 
     /// An expanded outline follows its fill, including a theme's deliberately square corners.
