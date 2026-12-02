@@ -57,7 +57,10 @@
 //! `unified` with `1/4-28 UNF`: UNF), else the form's own (`metric`: ISO metric coarse, `unified`:
 //! UNC, `trapezoidal`, `acme`, `buttress`: the metric buttress, `buttress_asme`: the inch buttress,
 //! `square`, `bspp`: G, `rp` and `bspt`: R, Rp and Rc, `npt`), so an automatic size is picked from
-//! that series' catalogue sizes. A Thread with no form takes the series its designation names,
+//! that series' catalogue sizes. The last release's `custom` form is the Custom series, and its
+//! designation `C10x1.5x90` is written as the service reads it, `Custom 10x1.5x90`; so is a tapped
+//! Hole's, which the last release read as a custom thread too (`renew_custom_designation`). A design
+//! with a custom thread failed to open before this was read (#25449). A Thread with no form takes the series its designation names,
 //! else ISO metric coarse, but never a Unified one (`crate::thread_forms::formless_series`): an
 //! older release refused an inch callout with no form as metric (v69's `unified-thread-form`), and
 //! opening the design does not opt it in, so it stays ISO metric coarse and is refused as before
@@ -100,7 +103,7 @@ use serde_json::{Map, Value};
 use crate::DocError;
 use crate::text_params::Show;
 use crate::thread_forms::{
-    FitRule, ScrewThread, ThreadItem, UNIFIED_FORM_SERIES, default_series, fit, formless_series, is_default_series, read_thread, series_key,
+    CustomProfile, FitRule, ScrewThread, ThreadItem, UNIFIED_FORM_SERIES, custom_designation, default_series, fit, formless_series, is_default_series, read_thread, series_key,
     series_of, tapped_thread,
 };
 
@@ -108,8 +111,8 @@ use crate::thread_forms::{
 /// of the designation's thread when the form held it (`metric` with `M10x1`: ISO metric fine;
 /// `unified` with `1/4-28 UNF`: UNF), else the form's own, the first it held (`metric`: ISO metric
 /// coarse, `unified`: UNC, `trapezoidal`, `acme`, `buttress`: the metric buttress,
-/// `buttress_asme`: the inch buttress, `square`, `bspp`: G, `rp` and `bspt`: R, Rp and Rc, `npt`).
-/// None for a name that was no form.
+/// `buttress_asme`: the inch buttress, `square`, `bspp`: G, `rp` and `bspt`: R, Rp and Rc, `npt`,
+/// `custom`: Custom). None for a name that was no form.
 fn series_of_form(form: &str, designation: Option<&str>) -> Option<ThreadItem> {
     use ThreadItem as I;
     let members: &[ThreadItem] = match form.trim().to_ascii_lowercase().as_str() {
@@ -123,6 +126,7 @@ fn series_of_form(form: &str, designation: Option<&str>) -> Option<ThreadItem> {
         "bspp" => &[I::BsppG],
         "rp" | "bspt" => &[I::BsptR],
         "npt" => &[I::Npt],
+        "custom" => &[I::Custom],
         _ => return None,
     };
     let own = *members.first()?;
@@ -142,6 +146,9 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             if from_designation {
                 f.insert("series_from_designation".into(), Value::Bool(true));
             }
+        }
+        if f.get("type").and_then(Value::as_str) == Some("hole") {
+            renew_custom_designation(f, "thread");
         }
         if modelled_thread(f) {
             f.insert("face_as_drawn".into(), Value::Bool(true));
@@ -227,6 +234,31 @@ fn takes_series_from_designation(f: &Map<String, Value>) -> bool {
         && f.get("designation").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty() && read_thread(d).is_err())
 }
 
+/// A custom thread's designation as the last release wrote it, `C<major diameter>x<pitch>x<included
+/// angle>` (`C10x1.5x90`: plain decimals in mm and degrees, in any case and spacing, `×` for `x`),
+/// written as the thread service reads a custom thread now (`Custom 10x1.5x90`), in `field` of
+/// `f`. Anything else in `field` (a designation of another series, a text parameter or expression)
+/// is left as it is. The numbers are the service's to accept: one it refuses keeps the words the
+/// last release read, `Custom ` and the numbers as written, so the feature fails on rebuild with
+/// the service's reason, and the design still opens.
+fn renew_custom_designation(f: &mut Map<String, Value>, field: &str) {
+    let Some(old) = f.get(field).and_then(Value::as_str) else { return };
+    if old.len() > 128 {
+        return;
+    }
+    let t: String = old.trim().to_ascii_uppercase().replace('×', "X").split_whitespace().collect();
+    let Some(body) = t.strip_prefix('C') else { return };
+    let plain = |part: &str| -> Option<f64> {
+        let ok = !part.is_empty() && part.chars().all(|c| c.is_ascii_digit() || c == '.') && part.matches('.').count() <= 1 && part != ".";
+        ok.then(|| part.parse::<f64>().ok()).flatten().filter(|v| v.is_finite())
+    };
+    let parts: Vec<&str> = body.split('X').collect();
+    let [d, p, a] = parts.as_slice() else { return };
+    let (Some(major), Some(pitch), Some(angle)) = (plain(d), plain(p), plain(a)) else { return };
+    let renewed = custom_designation(CustomProfile::V(angle), major, pitch).unwrap_or_else(|_| format!("Custom {d}x{p}x{a}"));
+    f.insert(field.into(), Value::String(renewed));
+}
+
 /// The design's text parameters, by name (`text_params`: `name` and `text`), which a Thread's
 /// designation may be built from: the first of a name, the one the evaluation finds.
 fn texts_of(v: &Value) -> BTreeMap<String, String> {
@@ -269,6 +301,9 @@ fn read_series(thread: &mut Map<String, Value>, record: bool, texts: &BTreeMap<S
         Some(Value::String(form)) => Some(form),
         Some(_) => return Err(DocError::Invalid("a thread's `form` must be the name of a thread form".into())),
     };
+    if form.as_deref().is_some_and(|form| form.trim().eq_ignore_ascii_case("custom")) {
+        renew_custom_designation(thread, "designation");
+    }
     let designation = thread.get("designation").and_then(Value::as_str).map(str::to_string);
     let words = if record { designation.clone() } else { designation.as_deref().and_then(|d| words_of(d, texts)) };
     let series = match form.as_deref() {
@@ -320,6 +355,8 @@ mod tests {
             ("rp", None, ThreadItem::BsptR),
             ("bspt", Some("R 1/2"), ThreadItem::BsptR),
             ("npt", Some("1/2-14 NPT"), ThreadItem::Npt),
+            ("custom", Some("C10x1.5x90"), ThreadItem::Custom),
+            ("Custom", None, ThreadItem::Custom),
         ] {
             assert_eq!(super::series_of_form(form, designation), Some(series), "{form} {designation:?}");
         }
@@ -398,6 +435,44 @@ mod tests {
         for bad in [json!("hexagonal"), json!(7)] {
             let mut v = json!({"features": [{"type": "thread", "form": bad}]});
             assert!(super::step(&mut v).is_err());
+        }
+    }
+
+    /// A design the last release saved with a custom thread opens (#25449): a Thread or cosmetic
+    /// record of the `custom` form becomes the Custom series, and its `C<d>x<P>x<angle>`
+    /// designation, and a tapped Hole's, is written as the thread service reads it, which it then
+    /// reads as that custom thread. A designation that is no old custom one is left as it is.
+    #[test]
+    fn an_older_designs_custom_thread_opens_as_the_custom_series() {
+        let mut v = json!({"features": [
+            {"type": "thread", "form": "custom", "designation": "C10x1.5x90", "modeled": true},
+            {"type": "thread", "form": "custom", "designation": " c 20 × 2.5 × 60 "},
+            {"type": "thread", "form": "custom", "designation": "Size"},
+            {"type": "thread", "form": "custom", "designation": "C10x1.5x10"},
+            {"type": "thread", "designation": "C10x1.5x90"},
+            {"type": "hole", "thread": "C12x1.75x60", "modeled": true},
+            {"type": "hole", "thread": "M8"},
+            {"type": "import", "link_threads": [[{"designation": "C10x1.5x90", "form": "custom"}]]}
+        ]});
+        super::step(&mut v).unwrap();
+        let f = v["features"].as_array().unwrap();
+        for (i, thread) in f.iter().take(4).enumerate() {
+            assert_eq!(thread["series"], json!("custom"), "{i}");
+            assert!(thread.get("form").is_none(), "{i}");
+        }
+        assert_eq!(f[0]["designation"], json!("Custom 10x1.5x90"));
+        assert_eq!(f[1]["designation"], json!("Custom 20x2.5x60"));
+        assert_eq!(f[2]["designation"], json!("Size"));
+        // An angle the service refuses keeps its numbers, to fail on rebuild with its reason.
+        assert_eq!(f[3]["designation"], json!("Custom 10x1.5x10"));
+        // With no form the last release read `C...` as metric, and so does this one.
+        assert_eq!(f[4]["designation"], json!("C10x1.5x90"));
+        assert_eq!(f[5]["thread"], json!("Custom 12x1.75x60"));
+        assert_eq!(f[6]["thread"], json!("M8"));
+        let record = &f[7]["link_threads"][0][0];
+        assert_eq!((&record["series"], &record["designation"]), (&json!("custom"), &json!("Custom 10x1.5x90")));
+        for d in ["Custom 10x1.5x90", "Custom 20x2.5x60", "Custom 12x1.75x60"] {
+            assert_eq!(crate::thread_forms::custom_parts(d).map(|(_, major, _)| major > 0.0), Some(true), "{d}");
         }
     }
 
