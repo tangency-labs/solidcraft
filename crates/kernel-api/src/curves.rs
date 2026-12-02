@@ -97,6 +97,11 @@ pub trait Curves: Backend {
     fn ordered_nearby_points(&self, old: &[Vec2], new: &[Vec2], within: f64, work: usize) -> Result<bool, CurveRefused>;
     /// The point of pcurve `c` at `t`; `None` outside its interval or for a malformed record.
     fn pcurve_eval(&self, c: &Curve2, t: f64) -> Option<[f64; 2]>;
+    /// The points of `curve` at each of the parameters `ts`, exactly, on the curve's own
+    /// parameter (a traced intersection curve's included); `None` in a place whose parameter is
+    /// not finite or where the curve gives no point, and `None` altogether for a curve the kernel
+    /// cannot evaluate.
+    fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>>;
     /// Sketch segment `seg` placed in space on `plane` (sketch x, y and zero) as the record's
     /// curve; `None` for a zero-sweep arc, a conic whose weight is not finite and positive, or a
     /// Bézier of a degree the record does not hold.
