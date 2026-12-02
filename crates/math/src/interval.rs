@@ -93,10 +93,11 @@ const WIDEN_TINY: f64 = 9.0e-293;
 #[inline]
 fn widening(x: f64) -> f64 {
     let a = x.abs();
-    if a > 0.0 && a < WIDEN_TINY {
-        if let Some(w) = widening_tiny(a) {
-            return w;
-        }
+    if a > 0.0
+        && a < WIDEN_TINY
+        && let Some(w) = widening_tiny(a)
+    {
+        return w;
     }
     a * WIDEN_REL + WIDEN_ABS
 }
