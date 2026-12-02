@@ -162,6 +162,50 @@ fn living_hinge_speed() {
     }
 }
 
+/// Cuts the dialog's default hinge (slot 20, bridge 3, row spacing 1.5, across a 100 mm tall band)
+/// over 3 mm plates of growing width, up to the cap of [`solidcraft_doc::MAX_CUT_SLOTS`] slots, and
+/// then cuts four such hinges side by side into one plate, so the body ends with about four times
+/// the cap: each line prints the slots and the command's time. One hinge over the cap is refused
+/// before it cuts, so the stacked run shows what more slots in one body cost.
+/// Run by hand, on a quiet machine: `cargo test --release -p solidcraft-engine --lib living_hinge_slot_count_speed -- --ignored --nocapture`.
+/// `LIVING_HINGE_SPEED=w,...` (band widths in mm) picks other single hinges.
+#[test]
+#[ignore = "timing: run by hand"]
+fn living_hinge_slot_count_speed() {
+    let spec = std::env::var("LIVING_HINGE_SPEED").unwrap_or_else(|_| "30,40,55,70".into());
+    for w in spec.split(',').map(|w| w.trim().parse::<f64>().unwrap_or_else(|_| panic!("LIVING_HINGE_SPEED wants widths, got {w:?}"))) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": w + 20.0, "width": 100, "height": 3, "body_name": "Wall"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [10.0 + w, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let t = std::time::Instant::now();
+        let r = hinge(&mut s, json!({"slot_width": 0.2}));
+        let secs = t.elapsed().as_secs_f64();
+        match r {
+            Ok(r) => eprintln!("single {w} x 100: {} slots cut in {secs:.2} s; feature ms {:?}", r["slots"], r["ms"]),
+            Err(e) => eprintln!("single {w} x 100: refused in {secs:.2} s: {e}"),
+        }
+    }
+    // Four bands of 70 x 100, 10 mm apart, in one 330 x 100 plate.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 330, "width": 100, "height": 3, "body_name": "Wall"}));
+    let mut total = 0;
+    for i in 0..4 {
+        let x0 = 10.0 + 80.0 * f64::from(i);
+        let name = format!("HingeArea{i}");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, 0], "p1": [x0 + 70.0, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let t = std::time::Instant::now();
+        let r = hinge(&mut s, json!({"sketch": name, "slot_width": 0.2, "name": format!("Hinge{i}"), "targets": ["Wall"]}))
+            .unwrap_or_else(|e| panic!("stacked {i}: {e}"));
+        let secs = t.elapsed().as_secs_f64();
+        total += r["slots"].as_u64().unwrap_or(0);
+        eprintln!("stacked hinge {i}: {} slots cut in {secs:.2} s ({total} slots in the body); feature ms {:?}", r["slots"], r["ms"]);
+    }
+}
+
 #[test]
 fn timeline_inspect_reports_what_the_hinge_counted() {
     let mut s = wall();
