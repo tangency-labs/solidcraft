@@ -173,16 +173,52 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
             let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let mut consumed = vec![false; st.bodies.len()];
+            for &i in &idx {
+                if let Some(flag) = consumed.get_mut(i) {
+                    *flag = true;
+                }
+            }
+            let (name, creator) = match f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                Some(requested) => {
+                    let name = {
+                        let surviving_taken = |candidate: &str| {
+                            st.bodies.iter().enumerate().any(|(j, b)| !consumed.get(j).copied().unwrap_or(false) && b.name == candidate)
+                        };
+                        if !surviving_taken(requested) {
+                            requested.to_string()
+                        } else {
+                            (2..).map(|k| format!("{requested} ({k})")).find(|n| !surviving_taken(n)).unwrap_or_else(|| requested.to_string())
+                        }
+                    };
+                    if let Some(number) =
+                        name.strip_prefix("Body").filter(|_| crate::is_counted_body_name(&name)).and_then(|d| d.parse::<usize>().ok())
+                    {
+                        st.body_counter = st.body_counter.max(number);
+                    }
+                    (name, f.id)
+                }
+                None => (mb.name, mb.feature),
+            };
             let open = sewn.open_edge_count()?;
             if open > 0 {
-                append_warning(warning, format!("Stitch result `{}` remains open (boundary edges: {open}).", mb.name));
+                append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
+            let mut out = ModelBody::new(name, sewn, creator);
+            out.component = mb.component;
+            out.transferred = mb.transferred || mb.component != f.component;
+            out.source_name = mb.source_name;
+            out.source_transform = mb.source_transform;
             if let Some(slot) = st.bodies.get_mut(first) {
-                *slot = ModelBody::new(mb.name, sewn, mb.feature);
+                *slot = out;
             }
             // The others are now part of the first.
-            let gone: Vec<String> = idx.iter().skip(1).filter_map(|i| st.bodies.get(*i).map(|b| b.name.clone())).collect();
-            st.bodies.retain(|b| !gone.contains(&b.name));
+            let mut j = 0;
+            st.bodies.retain(|_| {
+                let keep = j == first || !consumed.get(j).copied().unwrap_or(false);
+                j += 1;
+                keep
+            });
             Ok(())
         }
         FeatureKind::Thicken { bodies, thickness, symmetric, form_half_walls, form_planar_walls, operation, targets } => {
@@ -710,19 +746,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (pieces, rest) = kernel::unstitch(&mb.body, &crate::plain(faces))?;
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
-            match rest {
+            let insert_at = match rest {
                 Some(rest) => {
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(source.then(rest));
                     }
+                    i + 1
                 }
                 None => {
                     st.bodies.remove(i);
+                    i
                 }
-            }
+            };
+            let count = pieces.len();
             for (k, piece) in pieces.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, source.then(piece), f.id));
+                // Keep each unstitched face in the source body's component and frame so
+                // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
+                let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
+                out.component = mb.component;
+                out.transferred = mb.transferred || mb.component != f.component;
+                out.source_transform = mb.source_transform;
+                st.bodies.push(out);
+            }
+            // Keep the unstitched pieces at the source body's slot so re-stitching them
+            // preserves the body's rank in `st.bodies`.
+            if count > 0
+                && let Some(tail) = st.bodies.get_mut(insert_at..)
+                && count <= tail.len()
+            {
+                tail.rotate_right(count);
             }
             Ok(())
         }
@@ -824,6 +877,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             if space_railed {
                 let mut secs = Vec::with_capacity(sections.len());
+                let mut joins = Vec::with_capacity(sections.len());
                 for sec in sections {
                     let raw = loft_section_sketch(st, sec)?;
                     if section_in_space(st, sec) {
@@ -834,8 +888,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                             .ok_or_else(loft_section_chain_error)?;
                         secs.push(kernel::SpaceLoftSection::Space(path));
+                        joins.push(Vec::new());
                     } else {
                         let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+                        joins.push(section_joins(&ss, &chain));
                         secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
                     }
                 }
@@ -848,10 +904,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                // The pieces of one drawn curve are one curve for the loft (#17014).
                 let body = if *faced {
-                    kernel::loft_sheet_space_with_rails(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -865,8 +922,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
+            let mut joins = Vec::with_capacity(sections.len());
             for sec in sections {
                 let (ss, chain) = planar_loft_section(doc, loft_section_sketch(st, sec)?, f, sec)?;
+                joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
             }
@@ -890,10 +949,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                // The pieces of one drawn curve are one curve for the loft (#17014).
                 if *faced {
-                    kernel::loft_sheet_with_rails(&secs, &rails, fit)?
+                    kernel::loft_sheet_with_rails_joined(&secs, &joins, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 }
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
@@ -1698,6 +1758,25 @@ fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a
 
 fn loft_section_chain_error() -> DocError {
     DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
+}
+
+/// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
+/// them (piece 0 of a closed chain as the last): the free-form curve (spline, ellipse, conic)
+/// each is a piece of, as Extrude finds it for a whole side. A piece two curves share, or a line
+/// or an arc, joins nothing.
+pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
+    let curves = crate::config::ExactSketchCurves::new(ss);
+    let ids: Vec<Option<String>> = chain.iter().map(|s| curves.find_free_form(s)).collect();
+    let n = ids.len();
+    (0..n)
+        .map(|i| {
+            let before = if i == 0 { n.checked_sub(1) } else { Some(i - 1) };
+            match (before.and_then(|j| ids.get(j)), ids.get(i)) {
+                (Some(Some(a)), Some(Some(b))) => a == b && n > 1,
+                _ => false,
+            }
+        })
+        .collect()
 }
 
 /// A planar section before any sampling, in the consuming loft's component frame.

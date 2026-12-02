@@ -95,7 +95,7 @@ fn find_strict_keeps_todays_errors() {
         ("browser.find", json!({"kinds": ["bodies"]})),
         ("browser.find", json!({"kinds": [1]})),
         ("browser.find", json!({"kinds": [null]})),
-        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body"]})),
+        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body", "body"]})),
     ]);
 }
 
@@ -138,6 +138,27 @@ fn find_replies_match_the_output_schema() {
     bad = ok.clone();
     bad.as_object_mut().map(|o| o.remove("total"));
     assert!(!conforms(schema, schema, &bad), "{bad}");
+}
+
+#[test]
+fn find_canvas_replies_match_the_output_schema() {
+    let schema = output_schema_for::<FindResult>();
+    let schema = schema.as_value();
+    let mut s = Session::default();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(40u32.to_be_bytes());
+    png.extend(20u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data = crate::tests::image_file(&png);
+    s.execute("canvas.insert", &json!({"path": data, "plane": "XY", "width": 80, "name": "Blueprint"})).unwrap_or_else(|e| panic!("{e}"));
+    s.param_check = ParamCheck::Warn;
+    for p in [json!({"kinds": ["canvas"]}), json!({"text": "blue", "kinds": ["sketch", "body", "component", "construction", "joint", "canvas"]})] {
+        let r = s.execute("browser.find", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["found"][0]["kind"], "canvas");
+    }
 }
 
 #[test]

@@ -374,6 +374,13 @@ pub fn zone_middle(zone: &Zone) -> Vec2 {
     record_vec2(k::zone_middle(&cv::zone(zone)))
 }
 
+/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`
+/// ([`solidcore::prism::profile::Region2::extent_along`]).
+#[must_use]
+pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
+    region2(region).extent_along(vec2(direction), eps)
+}
+
 /// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
 #[must_use]
 pub fn zones_cross(a: &Zone, b: &Zone) -> bool {

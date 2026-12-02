@@ -35,6 +35,7 @@
 //! | [`cut_fillet_at_open_end`]   | `SmFilletExecutive::CutFilletAtOpenEnd` |
 //! | [`plane_of`]                 | `sm_PlaneOf` (`eddf0ed`)               |
 //! | `face_of_loop` (private)     | the tail of `CloseRemovalRegion`'s closing face (`bba9914`) |
+//! | `face_over_uv_loop` (private) | that tail's face construction, shared with the foot blend's strips (#23931) |
 //! | [`continued_surface`], [`ContinuedSurface`] | `sm_ContinuedSurface` (`db4a655`) |
 //! | [`section_end`], [`section_end_face`], [`section_edge`] | none (WR-674, WR-706, not the fork's) |
 //!
@@ -649,7 +650,7 @@ pub(crate) fn face_of_loop(
     k: &mut Kernel,
     region: &mut Brep,
     surface: Surface,
-    mut lp: Vec<LoopCurve>,
+    lp: Vec<LoopCurve>,
 ) -> Result<FaceId> {
     // anticlockwise on the surface: the loop's points in its parameters, by their signed
     // area
@@ -674,6 +675,33 @@ pub(crate) fn face_of_loop(
             uvs.push(dropped.result_uv);
         }
     }
+    let made = face_over_uv_loop(k, region, surface, lp, &uvs, &domain)?;
+    made.ok_or_else(|| {
+        null_defect(
+            "making a section end's face from its loop succeeded without a face: \
+             `MakeFaceWithCurves` hands back the face its face construction made, which \
+             fails where it makes none",
+        )
+    })
+}
+
+/// The face over the loop `lp` on `surface`, made in `region`'s infinite region over the
+/// parameter domain `domain`: the loop turned round first where `uvs` (its points in the
+/// surface's parameters, in the loop's order) run clockwise by their signed area, so the face
+/// lies to the loop's left. [`face_of_loop`]'s construction, shared with the foot blend's
+/// strips (`foot_blend::strip_face`), which find the points and the domain their own way
+/// (#23931). `None` where the construction succeeds without a face.
+///
+/// # Errors
+/// Those of the face construction.
+pub(crate) fn face_over_uv_loop(
+    k: &mut Kernel,
+    region: &mut Brep,
+    surface: Surface,
+    mut lp: Vec<LoopCurve>,
+    uvs: &[Point2],
+    domain: &Extent2d,
+) -> Result<Option<FaceId>> {
     let mut area = 0.0;
     // each point and its successor, the last point's the first
     for (a, b) in uvs.iter().zip(uvs.iter().cycle().skip(1)) {
@@ -707,20 +735,14 @@ pub(crate) fn face_of_loop(
             region_id,
             input,
             surface,
-            &domain,
+            domain,
             OrientType::Same,
             None,
             &face_ref,
             env,
         )
     })?;
-    made.face.ok_or_else(|| {
-        null_defect(
-            "making a section end's face from its loop succeeded without a face: \
-             `MakeFaceWithCurves` hands back the face its face construction made, which \
-             fails where it makes none",
-        )
-    })
+    Ok(made.face)
 }
 
 /// The section's flat face of a round cut off at `end` (WR-674;

@@ -2,7 +2,7 @@
 //! splits, found over the display mesh the viewport shows, so hover, click, box select and the
 //! selection an agent is told about agree (picking, not modelling: see `xtask/src/mesh_decisions.rs`).
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Sel;
 use crate::geom::prelude::*;
