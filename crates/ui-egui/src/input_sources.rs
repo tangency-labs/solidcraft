@@ -287,17 +287,24 @@ impl Pointers {
     }
 
     /// Whether this frame is part of a bare tip's press (the tip alone on the canvas: no barrel
-    /// button, not the eraser), given whether one went on from the last frame, and whether it goes
-    /// on after this frame. A press runs from the frame the tip lands in to the frame it lifts or
-    /// is cancelled in. Read after [`Self::begin_frame`].
-    pub fn bare_tip_press(&self, was: bool) -> (bool, bool) {
-        let lands = self
-            .frame
-            .events
-            .iter()
-            .any(|e| e.source == Source::Pen && e.phase == Phase::Down && e.button == Some(0) && e.buttons == 1 && e.on_canvas);
-        let now = lands || was;
-        (now, now && self.pen_contact.is_some())
+    /// button, not the eraser), given the contact whose bare press went on from the last frame,
+    /// and that contact if its press goes on after this frame. A press runs from the frame the tip
+    /// lands in to the frame that contact lifts or is cancelled in; a press after it in the same
+    /// frame counts only if it is bare itself. Read after [`Self::begin_frame`].
+    pub fn bare_tip_press(&self, was: Option<i64>) -> (bool, Option<i64>) {
+        let (mut now, mut tip) = (was.is_some(), was);
+        for e in self.frame.events.iter().filter(|e| e.is_pen()) {
+            let mine = tip == Some(e.id);
+            match e.phase {
+                Phase::Down if e.source == Source::Pen && e.button == Some(0) && e.buttons == 1 && e.on_canvas => {
+                    (now, tip) = (true, Some(e.id));
+                }
+                Phase::Down | Phase::Up | Phase::Cancel if mine => tip = None,
+                Phase::Move if mine && e.buttons & 1 == 0 => tip = None,
+                _ => {}
+            }
+        }
+        (now, tip.filter(|id| self.pen_contact == Some(*id)))
     }
 
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
@@ -590,7 +597,8 @@ mod tests {
         let mut p = Pointers::default();
         let mut step = |events: Vec<PointerEvent>, was: bool| {
             p.begin_frame(frame(events), &[]);
-            p.bare_tip_press(was)
+            let (now, after) = p.bare_tip_press(was.then_some(7));
+            (now, after.is_some())
         };
         assert_eq!(step(vec![pen(7, Phase::Down, P, 1, true)], false), (true, true), "the tip lands");
         assert_eq!(step(vec![pen(7, Phase::Move, P, 1, true)], true), (true, true));
@@ -607,6 +615,13 @@ mod tests {
         assert_eq!(step(vec![eraser], false), (false, false), "the eraser");
         let mouse = PointerEvent { buttons: 1, button: Some(0), ..PointerEvent::new(Source::Mouse, 1, Phase::Down, P, 0.0) };
         assert_eq!(step(vec![mouse], false), (false, false), "a mouse");
+        // The tip lifts and lands again with the barrel button held, in one frame: the lift is
+        // the bare press's, the barrel press after it isn't.
+        step(vec![pen(7, Phase::Down, P, 1, true)], false);
+        assert_eq!(step(vec![pen(7, Phase::Up, P, 0, true), pen(7, Phase::Down, P, 3, true)], true), (true, false), "a barrel press after the lift");
+        step(vec![pen(7, Phase::Up, P, 0, true)], false);
+        step(vec![pen(7, Phase::Down, P, 1, true)], false);
+        assert_eq!(step(vec![pen(7, Phase::Up, P, 0, true), pen(7, Phase::Down, P, 1, true)], true), (true, true), "a bare press after the lift");
     }
 
     /// Through the app's hook and egui's own click rule: a bare pen tip that slides 10 points
@@ -646,5 +661,25 @@ mod tests {
         assert!(!tap(&mut h, false), "a mouse click by a hovering pen");
         assert_eq!(default, egui::InputOptions::default().max_click_dist);
         assert!(tap(&mut h, true), "the next pen tap");
+
+        // A key typed before a whole tap in one frame holds the tap back a frame
+        // (`hold_click_after_typing`); it still gets the pen's room when it replays.
+        let mut frame_at = |h: &mut crate::scenario::Harness, events: Vec<Event>, pens: Vec<PointerEvent>, t: f64| {
+            let mut raw = egui::RawInput { time: Some(t), events, ..Default::default() };
+            h.app.raw_input_hook_with_input(&ctx, &mut raw, frame(pens));
+            let mut clicked = false;
+            let mut out = ctx.run_ui(raw, |ui| clicked = ui.add_sized(ui.available_size(), egui::Button::new("tap")).clicked());
+            out.textures_delta.clear();
+            clicked
+        };
+        let moved = P + vec2(10.0, 0.0);
+        let key = Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let press = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let typed_then_tapped = vec![key, Event::PointerMoved(P), press, Event::PointerMoved(moved), release(moved)];
+        let pens = vec![pen(7, Phase::Down, P, 1, true), pen(7, Phase::Move, moved, 1, true), pen(7, Phase::Up, moved, 0, true)];
+        assert!(!frame_at(&mut h, typed_then_tapped, pens, 100.0), "the tap waits for the next frame");
+        assert!(frame_at(&mut h, vec![], vec![], 100.02), "a held pen tap");
+        frame_at(&mut h, vec![], vec![], 100.04);
+        assert_eq!(ctx.options(|o| o.input_options.max_click_dist), default, "back after the held tap");
     }
 }

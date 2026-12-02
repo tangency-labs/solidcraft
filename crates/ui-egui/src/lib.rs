@@ -1208,8 +1208,8 @@ pub struct SolveApp {
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     held_pen_release: Option<egui::Pos2>,
-    /// A bare pen tip's press goes on from the last frame (`Pointers::bare_tip_press`).
-    tip_pressing: bool,
+    /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
+    tip_pressing: Option<i64>,
     /// egui's click distance before a pen press widened it, to put back when the press ends.
     click_dist_before_pen: Option<f32>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
@@ -1537,7 +1537,7 @@ impl SolveApp {
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
-            tip_pressing: false,
+            tip_pressing: None,
             click_dist_before_pen: None,
             pen_release: None,
             held_pen_release: None,
@@ -5391,7 +5391,9 @@ impl SolveApp {
                 self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
                 ctx.options_mut(|o| o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST);
             }
-            (false, Some(before)) => {
+            // A click held back after typing (`hold_click_after_typing`) replays this frame: it keeps
+            // the distance it was pressed with.
+            (false, Some(before)) if self.held_click.is_empty() => {
                 self.click_dist_before_pen = None;
                 ctx.options_mut(|o| o.input_options.max_click_dist = before);
             }
