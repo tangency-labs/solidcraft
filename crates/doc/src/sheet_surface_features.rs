@@ -3283,15 +3283,18 @@ impl SurfaceSheet {
         panels.next().is_none().then_some(panel)
     }
 
-    /// The bend at a corner on `wall`, a panel bent from no other: the one bend from `wall` to the
-    /// panel the corner's other bend `other` starts from. Convert to Sheet Metal hangs its sheet
+    /// The bend at a corner on `wall`, a picked panel no one bend ends on: the one bend from `wall`
+    /// to the panel the corner's other bend `other` starts from. Convert to Sheet Metal hangs its sheet
     /// from one of the faces, which may be a wall: that wall's bend to the floor starts from the
     /// wall, where a flange's bend ends on it (#25526).
     fn bend_from_wall(&self, wall: usize, other: usize) -> Option<usize> {
         let Some(Joint { a: base, kind: JointKind::Bend(_), .. }) = self.sheet.joints.get(other) else { return None };
-        let mut bends = self.sheet.joints.iter().enumerate().filter(|(_, joint)| {
-            joint.a.panel == wall && joint.b.panel == base.panel && matches!(joint.kind, JointKind::Bend(_))
-        });
+        let mut bends = self
+            .sheet
+            .joints
+            .iter()
+            .enumerate()
+            .filter(|(_, joint)| joint.a.panel == wall && joint.b.panel == base.panel && matches!(joint.kind, JointKind::Bend(_)));
         let (joint, _) = bends.next()?;
         bends.next().is_none().then_some(joint)
     }
