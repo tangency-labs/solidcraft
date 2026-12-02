@@ -3085,6 +3085,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone() };
     let r = joints::reach(&s.doc, &st, &asked);
     let mut stopped_by_contact = None;
+    let solved = s.solved_sketches();
+    let mut bound: Vec<(String, String)> = Vec::new();
     let reached = match &r {
         // Only a reach that moves something touches the design (and so adds an undo step).
         Ok(x) if !x.values.is_empty() && s.doc.assembly.contact_enabled => {
@@ -3105,6 +3107,9 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(x) => {
             if !x.values.is_empty() {
+                // A value that is a parameter's name moves by setting that parameter (the joint
+                // keeps its expression); taken before the design changes.
+                bound = x.values.iter().flat_map(|(id, q)| q.iter().enumerate().filter_map(|(i, v)| bound_param(&s.doc, *id, i, *v))).collect();
                 let doc = s.doc_mut();
                 for (id, q) in &x.values {
                     if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
@@ -3120,10 +3125,22 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
         seeded.extend(reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true)));
     }
-    // Loops closed again from there, and where it ended up.
-    let sol = resolve_uncaptured(s, response_analysis(p));
-    // That solve placed every occurrence for this model: the refresh after the command keeps it.
-    s.joints_placed();
+    for (name, e) in &bound {
+        s.doc_mut().change_param(name, e, None, None)?;
+    }
+    let sol = if bound.is_empty() {
+        // Loops closed again from there, and where it ended up.
+        let sol = resolve_uncaptured(s, response_analysis(p));
+        // That solve placed every occurrence for this model: the refresh after the command keeps it.
+        s.joints_placed();
+        sol
+    } else {
+        // A parameter set: one refresh builds what reads it and then places the parts, as
+        // parameters.change does. Placing them first made that refresh build every feature of
+        // the parts that moved again, a drag frame at a time.
+        s.settle_value_edit(&solved)?;
+        solution(s, &BTreeMap::new(), response_analysis(p))
+    };
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
     for (jid, old_vals, old_exprs) in before_vals {
         if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == jid) {
@@ -3278,6 +3295,24 @@ fn set_values(s: &mut Session, values: &BTreeMap<u64, Vec<f64>>) {
             j.values.clone_from(q);
         }
     }
+}
+
+/// The parameter joint `id`'s value `i` is bound to, and the expression that gives it `v`
+/// (radians or mm): when its expression is just the name of a parameter whose own expression is a
+/// number. Such a value is moved by setting the parameter, so what else reads it follows (a cable
+/// chain's path following its carriage); any other expression is left as it was.
+fn bound_param(doc: &Document, id: u64, i: usize, v: f64) -> Option<(String, String)> {
+    let j = doc.assembly.joints.iter().find(|j| j.id == id)?;
+    let name = j.exprs.value(i)?.trim();
+    let p = doc.param(name).filter(|p| expr::is_literal(&p.expr) && !doc.is_driven_param(name))?;
+    let e = if j.kind.is_angle(i) { format!("{} deg", v.to_degrees()) } else { format!("{v} mm") };
+    Some((p.name.clone(), e))
+}
+
+/// Whether a joint of `doc` has a value [`bound_param`] moves by setting a parameter: a joint drag
+/// then runs `joint.reach` on the design at each frame, so what reads the parameter follows.
+pub fn binds_a_parameter(doc: &Document) -> bool {
+    doc.assembly.joints.iter().filter(|j| !j.suppressed).any(|j| (0..j.kind.dofs().len()).any(|i| bound_param(doc, j.id, i, 0.0).is_some()))
 }
 
 /// One of `joint.reach`'s `from`: a joint and the values it starts from (joint.list's units),

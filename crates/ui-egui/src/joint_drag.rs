@@ -69,8 +69,9 @@ enum Frames {
     Shown(Box<Shown>),
     /// Each frame runs `joint.reach` on the design, as before #6325 ([`on_the_design`]).
     /// `pushed`: the drag's undo step is on top of the history (it went in with the first frame
-    /// that moved).
-    Applied { pushed: bool },
+    /// that moved). `bound`: a joint's value is a parameter's name, which the frames set
+    /// ([`solidcraft_engine::cmd::binds_a_parameter`]): Escape takes the drag's step back.
+    Applied { pushed: bool, bound: bool },
 }
 
 /// A drag whose frames are shown before the release applies the last.
@@ -156,10 +157,13 @@ fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
 ///   rigid joints, which have none, never count: an imported assembly holds its parts with
 ///   thousands of them, and running its frames on the design redrew all of it at each one;
 /// - with the assembly's Move handles open, or a component active in its place in the assembly:
-///   the handles, and the sketches of the active component, are placed from the design.
+///   the handles, and the sketches of the active component, are placed from the design;
+/// - with a joint whose value is a parameter's name: a frame sets the parameter, and what else
+///   reads it (a cable chain's path) is built again only on the design.
 fn on_the_design(app: &SolveApp) -> bool {
     let s = &app.session;
     s.doc.assembly.contact_enabled
+        || solidcraft_engine::cmd::binds_a_parameter(&s.doc)
         || !s.pending_moves.is_empty()
         || s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS
         || app.viewport.joint_handles.is_some()
@@ -201,7 +205,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             normal,
             pivot: None,
             pointer: at,
-            frames: Frames::Applied { pushed: false },
+            frames: Frames::Applied { pushed: false, bound: false },
         });
         return true;
     }
@@ -249,7 +253,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let revision = app.session.design_revision();
     let s = &app.session;
     let frames = if on_the_design(app) {
-        Frames::Applied { pushed: false }
+        Frames::Applied { pushed: false, bound: solidcraft_engine::cmd::binds_a_parameter(&s.doc) }
     } else {
         Frames::Shown(Box::new(Shown {
             design: s.doc.clone(),
@@ -405,7 +409,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         if let Some(aimed) = aimed {
             if let Frames::Shown(sh) = &mut d.frames {
                 show(app, d.occurrence, &d.path, d.local, sh, aimed);
-            } else if let Frames::Applied { pushed } = &mut d.frames {
+            } else if let Frames::Applied { pushed, .. } = &mut d.frames {
                 *pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed), *pushed);
             }
         }
@@ -488,18 +492,22 @@ pub fn end(app: &mut SolveApp) {
     let _ = app.run("joint.reach", params);
 }
 
-/// Whether Escape cancels the drag under way: one whose frames are shown. A drag whose frames run
-/// on the design ends where it is under Escape, as before (egui stops the pointer's drag, which
-/// the viewport takes as the release).
+/// Whether Escape cancels the drag under way: one whose frames are shown, or one whose frames
+/// set a parameter. Any other drag whose frames run on the design ends where it is under Escape,
+/// as before (egui stops the pointer's drag, which the viewport takes as the release).
 pub(crate) fn cancellable(app: &SolveApp) -> bool {
-    began_on(app).is_some()
+    began_on(app).is_some() || matches!(app.viewport.joint_drag.as_ref().map(|d| &d.frames), Some(Frames::Applied { bound: true, .. }))
 }
 
 /// Escape: a drag whose frames are shown ends, its part back where it was, and leaves no undo
-/// step. True when a drag was cancelled.
+/// step; one whose frames set a parameter takes back its step, the parameter with it. True when
+/// a drag was cancelled.
 pub fn cancel(app: &mut SolveApp) -> bool {
     if !cancellable(app) {
         return false;
+    }
+    if let Some(Drag { frames: Frames::Applied { pushed: true, .. }, .. }) = app.viewport.joint_drag.take() {
+        let _ = app.run("edit.undo", json!({}));
     }
     app.viewport.joint_drag = None;
     app.session.drag_preview = None;
