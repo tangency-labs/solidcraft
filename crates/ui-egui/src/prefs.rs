@@ -36,6 +36,7 @@ mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
+mod pen;
 mod platform;
 mod privacy;
 mod security;
@@ -573,6 +574,7 @@ pub const PAGES: &[&str] = &[
     "Tools",
     "Navigation",
     "3D mouse",
+    "Pen & Touch",
     "Shortcuts",
     "Assistant",
     "Plugins",
@@ -588,10 +590,11 @@ pub const PAGE_SKETCH: usize = 6;
 pub const PAGE_TOOLS: usize = 7;
 pub const PAGE_NAVIGATION: usize = 8;
 pub const PAGE_MOUSE3D: usize = 9;
-pub const PAGE_SHORTCUTS: usize = 10;
-pub const PAGE_ASSISTANT: usize = 11;
-pub const PAGE_PLUGINS: usize = 12;
-pub const PAGE_PRIVACY: usize = 13;
+pub const PAGE_PEN: usize = 10;
+pub const PAGE_SHORTCUTS: usize = 11;
+pub const PAGE_ASSISTANT: usize = 12;
+pub const PAGE_PLUGINS: usize = 13;
+pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
@@ -685,6 +688,15 @@ const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
         scroll: true,
         draw: page_draw::<PAGE_MOUSE3D>,
         defaults: page_defaults::<PAGE_MOUSE3D>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("prefs_pen"),
+        label: "prefs.structure.pen",
+        group: None,
+        handle: "prefs:page:Pen & Touch",
+        scroll: true,
+        draw: page_draw::<PAGE_PEN>,
+        defaults: page_defaults::<PAGE_PEN>,
     }),
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_shortcuts"),
@@ -2996,6 +3008,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_MOUSE3D => {
             space_mouse_section(app, ui);
         }
+        PAGE_PEN => pen::show(app, ui),
         PAGE_DESIGN => design::show(app, ui),
         PAGE_SECURITY => security::show(app, ui),
         PAGE_PRIVACY => privacy::show(app, ui),
@@ -7981,6 +7994,7 @@ mod tests {
                 "Tools",
                 "Navigation",
                 "3D mouse",
+                "Pen & Touch",
                 "Shortcuts",
                 "Assistant",
                 "Plugins",

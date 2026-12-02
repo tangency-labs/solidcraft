@@ -1,0 +1,14 @@
+{
+  "en": {
+    "prefs.pen.touch": "Touch",
+    "prefs.structure.pen": "Pen & Touch",
+    "prefs.structure.pen_note": "Pens, styluses and touchscreens.",
+    "ui.pen": "Pen",
+    "ui.pen_barrel_button": "Barrel button",
+    "ui.pen_eraser": "Eraser",
+    "ui.pen_hover": "Hover",
+    "ui.pen_in_use": "In use",
+    "ui.pen_none": "Touch the view with a pen to see what it can do.",
+    "ui.pen_side_button": "Side button"
+  }
+}
