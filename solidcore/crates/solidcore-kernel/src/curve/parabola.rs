@@ -272,7 +272,7 @@ impl Parabola {
     }
 
     /// The `SmBSplineCurve` base, mutable (for the base-class edits).
-    pub(crate) fn base_mut(&mut self) -> &mut BSplineCurve {
+    pub fn base_mut(&mut self) -> &mut BSplineCurve {
         &mut self.base
     }
 

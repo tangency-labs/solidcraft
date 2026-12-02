@@ -947,6 +947,7 @@ mod native_ray {
         let support = |vertical| SupportRecord::Nurbs {
             kind: SupportKindRecord::Plane,
             revolution: None,
+            plane: None,
             form: NurbsSurfaceRecord {
                 u_degree: 1,
                 v_degree: 1,

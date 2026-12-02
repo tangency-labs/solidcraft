@@ -219,8 +219,10 @@ fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Pla
 
 /// `body`, a jointed member laid as `laid` with its ends now `current`, with its end `k` (0: the
 /// start, 1: the end) moved to `end` (normal out of the member), the rest of it as it is: cut in
-/// `end` where the member reaches past it, else the half nearer that end replaced by stock run out
-/// to it. ponytail: extending loses a notch in the half it replaces (where a tube overlaps it).
+/// `end` where the member reaches past it and the whole new end lies within it, else the half nearer
+/// that end replaced by stock run out to it (a slanted end may need both: the stock ends in it), the
+/// stock kept inside the other end's cut. ponytail: extending loses a notch in the half it replaces
+/// (where a tube overlaps it).
 fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: Traced, feature: (u64, bool), name: &str) -> Result<Traced> {
     let keep = |t: Traced, what: &str| -> Result<Traced> {
         if t.lineage.is_none() {
@@ -228,14 +230,6 @@ fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: 
         }
         Ok(t)
     };
-    // Whether it reaches past the end decides between cutting and extending: no boolean where its box or vertices
-    // tell.
-    if kernel::reaches_past_plane(&body.body, &end, 1e-6)? {
-        let (part, tool) = kernel::half_space(&body.body, &end, false)?;
-        let part = part.ok_or_else(|| DocError::Invalid(format!("trimming leaves nothing of `{name}`")))?;
-        let tool = crate::lineage::numbered_tool(tool);
-        return keep(Traced::step(part, &[&body, &tool]), "cut");
-    }
     let axis = laid.axis(current)?;
     let dir = laid.member.dir;
     let mid = axis.centre + dir * ((axis.t0 + axis.t1) / 2.0);
@@ -244,11 +238,47 @@ fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: 
     let degenerate = || DocError::Invalid("the member's middle plane is degenerate".into());
     let towards = Plane::from_normal(mid, out).ok_or_else(degenerate)?;
     let back = Plane::from_normal(mid, -out).ok_or_else(degenerate)?;
+    // The stock from the middle out to the new end, kept inside the other end's cut: on a member shorter than its
+    // section is wide, a mitre there reaches past the middle.
+    let halves = if k == 0 { [Some(end), Some(back)] } else { [Some(back), Some(end)] };
+    let make_stock = || -> Result<Traced> {
+        let stock = build(laid, &halves, feature)?;
+        Ok(match current.get(1 - k).copied().flatten() {
+            Some(other) => match kernel::half_space(&stock.body, &other, false)? {
+                (Some(part), tool) => Traced::step(part, &[&stock, &crate::lineage::numbered_tool(tool)]),
+                (None, _) => return Err(DocError::Invalid(format!("`{name}` has no length left between its ends"))),
+            },
+            None => stock,
+        })
+    };
+    // None where it can't be made, as where the new end lies short of the middle: there is no stock to add, only a
+    // cut (extending makes it again, to say why).
+    let stock = make_stock().ok();
+    // Cut where it reaches past the end and the new end lies wholly within it (the stock reaches nowhere past the
+    // end it has now); else extend. No boolean where boxes or vertices tell.
+    let now = match current.get(k).copied().flatten() {
+        Some(now) => now,
+        None => Plane::from_normal(axis.centre + dir * if k == 0 { axis.t0 } else { axis.t1 }, out).ok_or_else(degenerate)?,
+    };
+    let within = match &stock {
+        Some(stock) => !kernel::reaches_past_plane(&stock.body, &now, 1e-6)?,
+        None => true,
+    };
+    if within && kernel::reaches_past_plane(&body.body, &end, 1e-6)? {
+        let (part, tool) = kernel::half_space(&body.body, &end, false)?;
+        let part = part.ok_or_else(|| DocError::Invalid(format!("trimming leaves nothing of `{name}`")))?;
+        let tool = crate::lineage::numbered_tool(tool);
+        return keep(Traced::step(part, &[&body, &tool]), "cut");
+    }
     let (kept, tool) = kernel::half_space(&body.body, &towards, false)?;
     let kept = kept.ok_or_else(|| DocError::Invalid(format!("`{name}` has nothing at its middle")))?;
     let tool = crate::lineage::numbered_tool(tool);
     let kept = keep(Traced::step(kept, &[&body, &tool]), "kept half")?;
-    let stock = build(laid, &if k == 0 { [Some(end), Some(back)] } else { [Some(back), Some(end)] }, feature)?;
+    // Short of the middle and reaching nowhere past it: the build says why it can't be made.
+    let stock = match stock {
+        Some(stock) => stock,
+        None => make_stock()?,
+    };
     let joined = kernel::boolean(&kept.body, &stock.body, BoolOp::Union)?
         .filter(|b| b.lumps().is_ok_and(|l| l.len() == 1))
         .ok_or_else(|| DocError::Invalid(format!("extending `{name}` doesn't give one solid")))?;

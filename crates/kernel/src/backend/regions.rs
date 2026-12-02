@@ -1,8 +1,9 @@
 //! solidcore's planar region operations ([`Regions`]): the region boolean of
-//! [`crate::planar_regions_boolean`] and the loop offset of [`crate::offset_loop`].
+//! [`crate::planar_regions_boolean`], the loop offset of [`crate::offset_loop`] and the point
+//! classification of [`crate::region_place`].
 
-use solidcore_record::{Loop2, Region2, Seg2};
-use solidcraft_kernel_api::{BoolOp, Regions};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::{BoolOp, RegionPlace, Regions};
 
 use super::Solidcore;
 use crate::Result;
@@ -15,12 +16,16 @@ impl Regions for Solidcore {
     fn offset_loop(&self, lp: &Loop2, distance: f64) -> Result<Vec<Option<Seg2>>> {
         crate::offset_loop(lp, distance)
     }
+
+    fn region_place(&self, region: &Region2, p: Vec2) -> Result<RegionPlace> {
+        crate::region_place(region, p)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-    use solidcraft_kernel_api::{BoolOp, Regions};
+    use solidcraft_kernel_api::{BoolOp, RegionPlace, Regions};
 
     use crate::backend::Solidcore;
 
@@ -82,5 +87,16 @@ mod tests {
             assert!((on_edge(a.x) && on_edge(b.x) && a.x == b.x) || (on_edge(a.y) && on_edge(b.y) && a.y == b.y), "{lines:?}");
         }
         assert_eq!(k.offset_loop(&square(0.0, 0.0, 4.0).outer, 0.0).unwrap().len(), 4);
+    }
+
+    /// A point in a square's material is inside, past it outside, on its side on the boundary.
+    #[test]
+    fn a_square_places_points_inside_outside_and_on_it() {
+        let k = Solidcore;
+        let r = square(0.0, 0.0, 4.0);
+        assert_eq!(k.region_place(&r, Vec2::new(1.0, 1.0)).unwrap(), RegionPlace::Inside);
+        assert_eq!(k.region_place(&r, Vec2::new(5.0, 1.0)).unwrap(), RegionPlace::Outside);
+        assert_eq!(k.region_place(&r, Vec2::new(4.0, 2.0)).unwrap(), RegionPlace::Boundary);
+        assert!(k.region_place(&r, Vec2::new(f64::INFINITY, 0.0)).is_err());
     }
 }
