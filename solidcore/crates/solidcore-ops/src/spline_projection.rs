@@ -21,62 +21,18 @@ const BIG_NET: usize = 4_096;
 /// Most controls a whole edge's net may carry for [`projected_edge_within`] to read it.
 ///
 /// Reading one whole edge costs about `k n` steps after the net is read, for `n` controls and `k`
-/// distinct knots (see [`merge_cost`], charged to the body's budget, which is what bounds the
-/// time: this only bounds the memory and the count of knots scanned before the charge). Every
-/// net of 4096 or fewer controls, which was all the reader took before, is far inside it.
+/// distinct knots; the merge that is that cost is charged to the body's budget
+/// ([`crate::conic_projection::classify_pieces_within`]), which is what bounds the time: this
+/// only bounds the memory and the count of knots scanned. Every net of 4096 or fewer controls,
+/// which was all the reader took before, is far inside it.
 const MAX_EDGE_CONTROLS: usize = solidcore::prism::read::WHOLE_EDGE_CONTROLS;
 /// Highest degree the whole-edge classification reads (as `classify_pieces`).
 const MAX_EDGE_DEGREE: usize = 9;
 
-/// Units of the body's net budget that classifying a whole edge of a big net costs after it is
-/// read, by count and before any work: [`solidcore::prism::read::JOINT_MERGE_UNITS`] for each
-/// distinct interior knot of the part of the net the edge covers, for each control it keeps.
-///
-/// The edge's part (a clamped spline over `interval`) has `p + 1 + m` controls, `m` the knots
-/// (with repeats) strictly inside the interval, and the merge offers it each distinct one of
-/// them. Nothing is merged for a degree below 2 or a rational spline, which cost nothing here.
-fn merge_cost(edge: &solidcore_record::brep::Edge) -> usize {
-    let (knots, controls, rational) = match edge.parameters() {
-        Curve::Spline { knots, points } => (knots, points.len(), false),
-        Curve::RationalSpline { knots, homogeneous } => (
-            knots,
-            homogeneous.len(),
-            homogeneous.iter().any(|h| h[3] != 1.0),
-        ),
-        _ => return 0,
-    };
-    let degree = knots.len().saturating_sub(controls + 1);
-    if degree < 2 || rational {
-        return 0;
-    }
-    let inside = knots.get(degree + 1..controls).unwrap_or_default();
-    let (lo, hi) = match (knots.get(degree), knots.get(controls)) {
-        (Some(a), Some(b)) => (*a, *b),
-        _ => return usize::MAX,
-    };
-    let [a, b] = edge.interval;
-    let (a, b) = if a.is_finite() && b.is_finite() {
-        (a.min(b).max(lo), a.max(b).min(hi))
-    } else {
-        (lo, hi)
-    };
-    let mut inner = 0usize;
-    let mut distinct = 0usize;
-    let mut last = None;
-    for t in inside.iter().copied().filter(|t| a < *t && *t < b) {
-        inner += 1;
-        if last != Some(t) {
-            distinct += 1;
-            last = Some(t);
-        }
-    }
-    distinct
-        .saturating_mul(inner.saturating_add(degree + 1))
-        .saturating_mul(solidcore::prism::read::JOINT_MERGE_UNITS)
-}
-
-/// Whether the curve is a spline net of more than [`BIG_NET`] controls.
-fn big_net(curve: &Curve) -> bool {
+/// Whether the curve is a spline net of more than 4096 controls: its reads and the merges of
+/// what is read from it are charged to the body's budget ([`NET_WORK`]).
+#[must_use]
+pub fn is_big_net(curve: &Curve) -> bool {
     match curve {
         Curve::Spline { points, .. } => points.len() > BIG_NET,
         Curve::RationalSpline { homogeneous, .. } => homogeneous.len() > BIG_NET,
@@ -485,14 +441,6 @@ pub fn projected_edge_within(
             ));
         }
     }
-    // The merge after the read is quadratic: charge it before the read, and read nothing when the
-    // body's budget cannot pay.
-    if let Some(edge) = body.edges.get(index).filter(|e| big_net(e.parameters())) {
-        match nets.checked_sub(merge_cost(edge)) {
-            Some(left) => *nets = left,
-            None => return Ok(None),
-        }
-    }
     let Some(pieces) = project_edges_within(body, plane, &[index], tol, nets)
         .into_iter()
         .next()
@@ -514,5 +462,6 @@ pub fn projected_edge_within(
             return Ok(Some(projections));
         }
     }
-    crate::conic_projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some)
+    crate::conic_projection::classify_pieces_within(plane, &pieces, limit, max_coord, nets)
+        .map(Some)
 }

@@ -6,7 +6,7 @@ use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{OpKind, Projections};
 
-pub use solidcore_ops::spline_projection::NET_WORK;
+pub use solidcore_ops::spline_projection::{NET_WORK, is_big_net};
 pub use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 pub use solidcraft_kernel_api::projection::ProjectionRefused;
 
@@ -83,6 +83,23 @@ pub fn project_arcs(source: &Plane, target: &Plane, arcs: &[Seg2], max_coord: f6
 pub fn classify_pieces(target: &Plane, pieces: &[PlanarPiece], limit: usize, max_coord: f64) -> Result<Vec<Projection>, ProjectionRefused> {
     match which(OpKind::Projection) {
         Which::Solidcore => Solidcore.classify_pieces(target, pieces, limit, max_coord),
+    }
+}
+
+/// [`classify_pieces`] where the merge of each spline piece draws on `nets`, the budget a caller
+/// starts at [`NET_WORK`] and shares among every read of one body (the same one
+/// [`project_curve_within`] spends); a spline it cannot pay is kept as it was read. For pieces
+/// read from a big net ([`is_big_net`]); those of any other are best classified with
+/// [`classify_pieces`], which charges nothing.
+pub fn classify_pieces_within(
+    target: &Plane,
+    pieces: &[PlanarPiece],
+    limit: usize,
+    max_coord: f64,
+    nets: &mut usize,
+) -> Result<Vec<Projection>, ProjectionRefused> {
+    match which(OpKind::Projection) {
+        Which::Solidcore => Solidcore.classify_pieces_within(target, pieces, limit, max_coord, nets),
     }
 }
 

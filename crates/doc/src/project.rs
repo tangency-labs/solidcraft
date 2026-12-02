@@ -3969,9 +3969,20 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
                 &mut 262_144,
                 &mut nets,
             )?;
-            let classified =
+            // The merge of a big net's stretch is paid from the budget its read was; a small
+            // net's is not charged.
+            let classified = if solidcraft_kernel::projection::is_big_net(edge.parameters()) {
+                solidcraft_kernel::projection::classify_pieces_within(
+                    plane,
+                    &pieces,
+                    solidcraft_sketch::MAX_SPLINE_POINTS,
+                    solidcraft_sketch::MAX_COORD,
+                    &mut nets,
+                )
+            } else {
                 solidcraft_kernel::projection::classify_pieces(plane, &pieces, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD)
-                    .ok()?;
+            }
+            .ok()?;
             projection_links(classified).ok()?
         };
         // Tidied by the kernel: an edge seen end on is a point of the outline, not a curve of it.

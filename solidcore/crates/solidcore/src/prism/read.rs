@@ -51,23 +51,31 @@ const MAX_CONTROLS: usize = 131_072;
 /// rose. Their cost is charged per edge, as it always was; a bigger net is charged to the
 /// body's net budget ([`NET_WORK`]) instead.
 const SMALL_NET: usize = 4_096;
-/// Units one visit of a control charges, when a whole edge is merged after it is read, for each
-/// distinct interior knot of the edge.
+/// Units one visit of a control charges, when a big spline is merged after it is read, for each
+/// distinct interior knot of the spline.
 ///
-/// `merge_planar_joints` (run on the spline a whole edge is read as, in `classify_pieces`)
-/// offers every distinct interior knot to `remove_joint_copies`, and each offer works through
-/// the whole spline: it scans the knots, scans the controls for the tolerance (interval
-/// arithmetic), runs the removal on a copy of the net, builds the stored candidate from it,
-/// re-inserts the knot in interval arithmetic (a lower and an upper net of four coordinates) and
-/// compares the nets control by control. A spline of `n` controls with `k` distinct interior
-/// knots therefore costs `k n` control visits, each of those several copies or enclosures of
-/// four numbers. That was measured at 68 to 87 ns for a visit at degrees 3 and 9 (19 ns at
-/// degree 2; a degree 1 spline is not merged), and a unit is 5 to 7 ns (as [`segment`] charges),
-/// so a visit is charged this many units.
-pub const JOINT_MERGE_UNITS: usize = 16;
-/// Most `k n` control visits (see [`JOINT_MERGE_UNITS`]) the whole edges of one body may make
-/// together: a spline of 2500 controls with 2500 distinct interior knots.
-pub const JOINT_MERGE_VISITS: usize = 2_500 * 2_500;
+/// `merge_planar_joints` (run on the spline a whole edge or stretch is read as, in
+/// `classify_pieces`) offers every distinct interior knot to `remove_joint_copies`, and each offer
+/// works through the whole spline: it scans the knots, scans the controls for the tolerance
+/// (interval arithmetic), runs the removal on a copy of the net, builds the stored candidate from
+/// it, re-inserts the knot in interval arithmetic (a lower and an upper net of four coordinates)
+/// and compares the nets control by control. A spline of `n` controls with `k` distinct interior
+/// knots therefore costs `k n` control visits. A visit measured 60 to 87 ns for `n` of 5000 and
+/// degrees 3 and 9 (19 ns for `n` of 2000 or degree 2; a degree 1 spline is not merged). A unit
+/// of the reads below measured 8 to 17 ns for the read alone, and 47 ns with the classifying of
+/// the spline that a sketch's outline does after each (1.8 s for 38 million units, nets of 9500
+/// controls), so a visit is one unit, at the dear end: the budget bounds either spent alone at
+/// about two seconds.
+pub const JOINT_MERGE_UNITS: usize = 1;
+/// Most `k n` control visits (see [`JOINT_MERGE_UNITS`]) the merges of one body's big splines may
+/// make together: one spline of 5000 controls with 4996 distinct interior knots is 24,980,000.
+///
+/// The merge of a whole edge of 5000 controls and degree 3 took 1.5 s (60 ns a visit, in release
+/// on a loaded host; 2.2 s at degree 9, 5000 controls), where 9500 controls took 6.3 s. A body's
+/// merges are bounded at about that (25,000,000 visits), so an edge the merge read in a second or
+/// two is still merged, and a larger one, or the next after the budget is spent, is kept as it
+/// was read: the same curve on more controls, never a refusal.
+pub const JOINT_MERGE_VISITS: usize = 5_000 * 5_000;
 /// Work, in the units [`segment`] charges, that all the big nets (more than 4096 controls) read
 /// for one body may cost together.
 ///
@@ -82,11 +90,12 @@ pub const JOINT_MERGE_VISITS: usize = 2_500 * 2_500;
 /// edge twice (is it parallel to the view, then project it) from the one budget, so it is twice
 /// that: 17301504 units.
 ///
-/// A whole edge is also merged once read, which costs `k n` visits of
-/// [`JOINT_MERGE_UNITS`] each (`n` controls of the edge's part, `k` its distinct interior
-/// knots), the same budget charged before the read. That part is [`JOINT_MERGE_VISITS`] visits
-/// at most, `16 * 6250000` = 100000000 units. The whole is 117301504 units: a second or so of
-/// work for a body, at the rates above, however its edges spend it.
+/// A big spline is also merged once read (a whole edge, or a stretch of one), which costs `k n`
+/// visits of [`JOINT_MERGE_UNITS`] each (`n` controls of the part, `k` its distinct interior
+/// knots), charged from the same budget before the merge runs (whichever path reads it). That
+/// part is [`JOINT_MERGE_VISITS`] visits at most, 25000000 units. The whole is 42301504 units:
+/// two seconds or so of work for a body, at the rates above, however its edges and stretches
+/// spend it.
 pub const NET_WORK: usize =
     2 * MAX_CONTROLS * (MAX_DEGREE + 1) * 2 + JOINT_MERGE_UNITS * JOINT_MERGE_VISITS;
 /// Most controls a whole edge's net may carry for a sketch workflow to read it: more cost

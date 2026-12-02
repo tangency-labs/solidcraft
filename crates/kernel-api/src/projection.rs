@@ -58,6 +58,17 @@ pub trait Projections: Backend {
     fn project_arcs(&self, source: &Plane, target: &Plane, arcs: &[Seg2], max_coord: f64) -> Result<Option<Vec<Projection>>, ProjectionRefused>;
     /// Pieces read in `target` classified into sketch geometry, splines past `limit` points split.
     fn classify_pieces(&self, target: &Plane, pieces: &[PlanarPiece], limit: usize, max_coord: f64) -> Result<Vec<Projection>, ProjectionRefused>;
+    /// [`Projections::classify_pieces`] where the merge of each spline piece is paid from `nets`,
+    /// the budget a caller that reads many edges of one body starts at `NET_WORK`; a spline the
+    /// budget cannot pay is classified as it was read, not refused.
+    fn classify_pieces_within(
+        &self,
+        target: &Plane,
+        pieces: &[PlanarPiece],
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Vec<Projection>, ProjectionRefused>;
     /// The part `interval` of `curve` (ends `ends`, `forward` or reversed) read exactly in `plane`
     /// to `tol`, spending at most `work` steps; `None` where it isn't read exactly.
     fn project_curve(

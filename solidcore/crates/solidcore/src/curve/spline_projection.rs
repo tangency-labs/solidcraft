@@ -14,6 +14,12 @@ const OP: &str = "curve::spline_projection";
 const MAX_DEGREE: usize = 32;
 /// Most control points one record spline direction may carry. Clamping an interval inserts at
 /// most `MAX_DEGREE` knots at each end, so this keeps `2 * MAX_DEGREE` of room past that cap.
+///
+/// A known limit: this is the cap [`insert_knot`] checks, not the record's 131072. A net of up to
+/// 131135 controls (a record's 131072 plus insertions made on it) takes one more knot, to this
+/// many (131136), and is refused only there; callers that insert repeatedly stop at the first
+/// refusal. A tighter cap at the record's own would refuse the clamping of a net at the record
+/// cap, so it stays.
 const MAX_CONTROLS: usize = 131_072 + 2 * MAX_DEGREE;
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -414,6 +420,32 @@ pub fn merge_planar_joints(s: &PlanarSpline) -> Result<PlanarSpline> {
         *a = *b;
     }
     Ok(out)
+}
+
+/// Not upstream: the units of the body's net budget ([`crate::prism::read::NET_WORK`]) that
+/// [`merge_planar_joints`] of `s` costs: [`crate::prism::read::JOINT_MERGE_UNITS`] for each
+/// control (it works through the whole spline) for each distinct interior knot (it offers each
+/// one for removal). Nothing for a spline it returns as it is (a degree below 2, a rational one).
+#[must_use]
+pub fn merge_planar_joints_cost(s: &PlanarSpline) -> usize {
+    if s.degree < 2 || s.weights.iter().any(|w| *w != 1.0) {
+        return 0;
+    }
+    let n = s.points.len();
+    let (Some(&lo), Some(&hi)) = (s.knots.get(s.degree), s.knots.get(n)) else {
+        return usize::MAX;
+    };
+    let mut distinct = 0usize;
+    let mut last = None;
+    for t in s.knots.iter().copied().filter(|t| lo < *t && *t < hi) {
+        if last != Some(t) {
+            distinct += 1;
+            last = Some(t);
+        }
+    }
+    distinct
+        .saturating_mul(n)
+        .saturating_mul(crate::prism::read::JOINT_MERGE_UNITS)
 }
 
 /// Not upstream: `s` cut exactly (the pieces are its own spans: their controls, weights and
@@ -1278,6 +1310,65 @@ mod tests {
         }
         let (_, trim) = segment(2, &knots, &controls, 0.0, u).unwrap();
         assert!(trim.last().unwrap()[3] > 1.0);
+    }
+
+    /// The merge of a spline is charged one unit for each control for each distinct interior
+    /// knot, and nothing where it merges nothing. Degree 3 on 7 controls, knots 0 0 0 0 1 2 3 4
+    /// 4 4 4 (11 knots, 7 controls): the interior knots 1, 2, 3 are 3 distinct, 3 * 7 = 21. With
+    /// 1 and 3 doubled (0 0 0 0 1 1 2 3 3 4 4 4 4: 13 knots, 9 controls) the distinct ones are
+    /// still 1, 2, 3 and the cost is 3 * 9 = 27. A degree 1 spline, and a rational one
+    /// (a weight other than 1), cost nothing.
+    #[test]
+    fn the_merge_cost_counts_distinct_interior_knots_on_every_control() {
+        let spline = |degree: usize, knots: &[f64], weights: Vec<f64>| PlanarSpline {
+            degree,
+            knots: knots.to_vec(),
+            points: (0..knots.len() - degree - 1)
+                .map(|i| Vec2::new(i as f64, 0.0))
+                .collect(),
+            weights,
+        };
+        let simple = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
+        assert_eq!(merge_planar_joints_cost(&spline(3, &simple, vec![])), 21);
+        let doubled = [
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0,
+        ];
+        assert_eq!(merge_planar_joints_cost(&spline(3, &doubled, vec![])), 27);
+        let line = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        assert_eq!(merge_planar_joints_cost(&spline(1, &line, vec![])), 0);
+        let mut weights = vec![1.0; 7];
+        weights[3] = 2.0;
+        assert_eq!(merge_planar_joints_cost(&spline(3, &simple, weights)), 0);
+    }
+
+    /// The control cap of `insert_knot` is `MAX_CONTROLS` = 131072 + 2 * 32 = 131136, past the
+    /// record's 131072: a net of 131135 controls takes a knot (it then has 131136) and a net of
+    /// 131136 is refused. The net is degree 1 over `n` controls, whose `n + 2` knots are
+    /// 0, 0, 1, ..., n - 2, n - 1, n - 1 (clamped, the domain 0 to n - 1, a span of 1 each); 0.5
+    /// is inside the first span, 1.5 the second.
+    #[test]
+    fn insert_knot_grows_a_net_past_the_record_cap_to_the_edge_of_its_own() {
+        let net = |n: usize| {
+            let mut knots = vec![0.0];
+            knots.extend((0..n).map(|i| i as f64));
+            knots.push((n - 1) as f64);
+            let controls: Vec<[f64; 4]> = (0..n).map(|i| [i as f64, 0.0, 0.0, 1.0]).collect();
+            (knots, controls)
+        };
+        assert_eq!(MAX_CONTROLS, 131_136);
+        let (knots, controls) = net(MAX_CONTROLS - 1);
+        assert_eq!(knots.len(), controls.len() + 2);
+        let (k, c) = insert_knot(1, &knots, &controls, 0.5).unwrap();
+        assert_eq!(
+            c.len(),
+            131_136,
+            "one control more than the net had, past 131072"
+        );
+        assert_eq!(k.len(), c.len() + 2);
+        assert!(
+            insert_knot(1, &k, &c, 1.5).is_err(),
+            "refused at the cap itself"
+        );
     }
 
     /// Hermite pieces of an ellipse, one per station, each interior knot three times: a

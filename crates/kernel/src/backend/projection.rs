@@ -68,6 +68,17 @@ impl Projections for Solidcore {
         conic::classify_pieces(target, pieces, limit, max_coord).map_err(refused)
     }
 
+    fn classify_pieces_within(
+        &self,
+        target: &Plane,
+        pieces: &[PlanarPiece],
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Vec<Projection>, ProjectionRefused> {
+        conic::classify_pieces_within(target, pieces, limit, max_coord, nets).map_err(refused)
+    }
+
     fn project_curve(
         &self,
         curve: &Curve,
