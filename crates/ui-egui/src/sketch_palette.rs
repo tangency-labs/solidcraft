@@ -444,10 +444,16 @@ fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
 /// over that, by either of the renderer's blends). A theme's own ink on a tab's opaque panel can
 /// fall short, and neither may change there (a tab changes surfaces only, an authored colour
 /// stays), so the count then takes the ink [`Tokens::derived_warning_note`] gives on that panel,
-/// still a warning colour, and failing that the panel's text, which the panel always keeps
-/// readable.
+/// still a warning colour, and failing that the panel's dim text, then its text. Where none of
+/// them reads, it takes the one that reads best, so the count never reads worse than the panel's
+/// own text.
 fn count_ink(t: &Tokens) -> egui::Color32 {
-    [t.warning_note, t.derived_warning_note()].into_iter().find(|ink| solidcraft_theme::ink_reads_on(*ink, t.panel)).unwrap_or(t.text)
+    let inks = [t.warning_note, t.derived_warning_note(), t.text_dim, t.text];
+    inks.into_iter().find(|ink| solidcraft_theme::ink_reads_on(*ink, t.panel)).unwrap_or_else(|| {
+        inks.into_iter()
+            .max_by(|a, b| solidcraft_theme::ink_worst_contrast(*a, t.panel).total_cmp(&solidcraft_theme::ink_worst_contrast(*b, t.panel)))
+            .unwrap_or(t.text)
+    })
 }
 
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
@@ -1405,6 +1411,38 @@ mod tests {
         assert!(solidcraft_theme::ink_reads_on(ink, light.panel), "{ink:?}");
         assert_eq!(count_ink(&Tokens::dark()), Tokens::dark().warning_note);
         assert_eq!(count_ink(&Tokens::light()), Tokens::light().warning_note);
+    }
+
+    /// On an ordinary panel made translucent by the panel opacity option, from 40% to 99%, on both
+    /// bases, with a theme's own count ink that cannot read there (forcing the fallback), the
+    /// count's final ink reads under both of the renderer's blends wherever any of the panel's
+    /// text does, and where none does it reads at least as well as the panel's text.
+    #[test]
+    fn the_counts_final_ink_reads_on_a_translucent_panel_under_both_blends() {
+        use egui::Color32;
+        use solidcraft_theme::{ink_reads_on, ink_worst_contrast};
+        let mut forced = 0;
+        for base in [Tokens::light(), Tokens::dark()] {
+            for percent in [40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 99.0] {
+                let mut t = base;
+                // Mid grey: unreadable on either base's panel, so the count must fall back.
+                t.warning_note = Color32::from_rgb(128, 128, 128);
+                t.apply_panel_opacity(percent);
+                assert!(!ink_reads_on(t.warning_note, t.panel), "{percent}%");
+                let ink = count_ink(&t);
+                assert_ne!(ink, t.warning_note, "{percent}%: falls back");
+                forced += 1;
+                let best = [t.text, t.text_dim].into_iter().map(|i| ink_worst_contrast(i, t.panel)).fold(0.0, f64::max);
+                assert!(
+                    ink_reads_on(ink, t.panel) || ink_worst_contrast(ink, t.panel) >= best - 1e-9,
+                    "{percent}%: {ink:?} reads worse than the text"
+                );
+                if [t.text, t.text_dim].into_iter().any(|i| ink_reads_on(i, t.panel)) {
+                    assert!(ink_reads_on(ink, t.panel), "{percent}%: {ink:?} on {:?}", t.panel);
+                }
+            }
+        }
+        assert_eq!(forced, 14);
     }
 
     /// The loose end counts and the Tie button fit the panel in every language: each ends within

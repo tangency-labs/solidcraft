@@ -740,17 +740,23 @@ pub fn panel_surface_readable(fill: Color32, tokens: &Tokens) -> bool {
 /// renderer's blends ([`panel_composite_bounds`]), as [`panel_surface_readable`] reads the panel's
 /// text. An opaque ink on an opaque panel is read exactly.
 pub fn ink_reads_on(ink: Color32, panel: Color32) -> bool {
+    ink_worst_contrast(ink, panel) >= 4.5
+}
+
+/// The lowest contrast `ink` can have on `panel` as drawn ([`ink_reads_on`]): 1 where the ink's
+/// and the panel's possible luminances overlap.
+pub fn ink_worst_contrast(ink: Color32, panel: Color32) -> f64 {
     let (low, _) = panel_composite_bounds(panel, Color32::BLACK);
     let (_, high) = panel_composite_bounds(panel, Color32::WHITE);
     let (background_low, background_high) = (panel_luminance(low), panel_luminance(high));
     let ink_low = panel_luminance(panel_composite_bounds(ink, low).0);
     let ink_high = panel_luminance(panel_composite_bounds(ink, high).1);
     if ink_low <= background_high && ink_high >= background_low {
-        false
+        1.0
     } else if ink_low > background_high {
-        (ink_low + 0.05) / (background_high + 0.05) >= 4.5
+        (ink_low + 0.05) / (background_high + 0.05)
     } else {
-        (background_low + 0.05) / (ink_high + 0.05) >= 4.5
+        (background_low + 0.05) / (ink_high + 0.05)
     }
 }
 
@@ -1581,6 +1587,7 @@ impl Tokens {
         }
         let scale = percent.clamp(40.0, 100.0) / 100.0;
         let body_inks = [self.text, self.form_ink, self.dialog_label];
+        let dim_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim];
         let all_inks = [self.text, self.form_ink, self.dialog_label, self.text_dim, self.form_dim, self.warning_note];
         for fill in [
             &mut self.panel,
@@ -1592,10 +1599,15 @@ impl Tokens {
             &mut self.dialog_footer,
             &mut self.overlay,
         ] {
-            let protected = readable_fill(*fill, &all_inks, scale);
-            // Some authored dim inks cannot meet the target without an opaque fill.
-            // Keep the existing primary-text floor in that case so opacity still works.
-            *fill = if protected.a() < 255 { protected } else { readable_fill(*fill, &body_inks, scale) };
+            // The loose end counts' ink with the dim text first. A theme's own count ink that
+            // cannot read without an opaque fill drops out (the count falls back where it is
+            // drawn), and the dim text keeps its protection; only authored dim inks that cannot
+            // read either leave the primary-text floor, so opacity still works.
+            *fill = [&all_inks[..], &dim_inks[..], &body_inks[..]]
+                .into_iter()
+                .map(|inks| readable_fill(*fill, inks, scale))
+                .find(|protected| protected.a() < 255)
+                .unwrap_or_else(|| readable_fill(*fill, &body_inks, scale));
         }
         self.nav_tip = readable_fill(self.nav_tip, &[self.nav_tip_ink], scale);
     }
@@ -2048,6 +2060,24 @@ mod tests {
             t.apply_panel_opacity(percent);
             assert!(reads(t.warning_note, t.panel), "{percent}%: {:?} on {:?}", t.warning_note, t.panel);
         }
+    }
+
+    /// A theme's own count ink that cannot read on the panel at any opacity does not cost the dim
+    /// text its protection: with a black panel, white body text, grey-160 dim text and a black
+    /// count at 40%, the panel keeps the alpha the dim text needs, as it did without the count.
+    #[test]
+    fn an_unreadable_count_ink_keeps_the_dim_text_protected() {
+        let mut t = Tokens::dark();
+        t.panel = Color32::BLACK;
+        (t.text, t.form_ink, t.dialog_label) = (Color32::WHITE, Color32::WHITE, Color32::WHITE);
+        (t.text_dim, t.form_dim) = (Color32::from_rgb(160, 160, 160), Color32::from_rgb(160, 160, 160));
+        let mut without = t;
+        without.warning_note = t.text_dim;
+        without.apply_panel_opacity(40.0);
+        t.warning_note = Color32::BLACK;
+        t.apply_panel_opacity(40.0);
+        assert!(t.panel.a() < 255, "opacity still works");
+        assert_eq!(t.panel, without.panel, "the dim text keeps the alpha it needs");
     }
 
     /// A tab's own translucent panel keeps the loose end counts' ink readable, as it keeps the
