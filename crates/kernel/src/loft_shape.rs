@@ -122,10 +122,6 @@ pub(crate) struct Pins<'a> {
 }
 
 impl Pins<'_> {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.connectors.is_empty() && self.guides.is_empty()
-    }
-
     /// The connectors and the guides as solidcore's matching takes them, each point list in
     /// match order (turned round when the sections are matched `reversed`).
     pub(crate) fn ops(&self, reversed: bool) -> (Vec<Vec<LoftSectionPoint>>, Vec<Vec<LoftSectionPoint>>) {
