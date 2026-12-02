@@ -102,7 +102,7 @@ impl Protocol for SolidCraft {
     /// affect callers waiting on the desktop app.
     fn background(&self) -> Vec<Value> {
         let mut jobs = solidcraft_ui_egui::plugin_install::running_jobs();
-        jobs.extend(solidcraft_ui_egui::file_load::running_summary());
+        jobs.extend(solidcraft_ui_egui::file_load_running_summary());
         jobs
     }
 
