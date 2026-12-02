@@ -12077,7 +12077,7 @@ fn two_distance_and_angle_chamfers_on_revolved_plane_cone_edge() {
     // meridional end plane's normal lies in the XY plane (z = 0). Thus `facing = +Z` assigns
     // `d1` to the flat end plane and `d2` to the cone; `facing = -Z` assigns `d1` to the cone
     // and `d2` to the flat end plane.
-    let cases: [(&str, f64, ChamferSecond, [f64; 3], f64, f64); 8] = [
+    let cases = [
         // (label, d1, second, facing, d_plane, d_cone)
         (
             "two_dist_1.0_0.1_plane_first",
