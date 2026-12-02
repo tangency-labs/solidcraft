@@ -1068,7 +1068,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // Countersink only: cylindrical access pocket above the cone; empty for none.
             if *kind == 2 {
-                enter |= hint_row(ui, "Head clearance", &mut opts.head_clearance, tr("None"));
+                enter |= hint_row(ui, "Head clearance", &mut opts.head_clearance, tr!("None"));
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
