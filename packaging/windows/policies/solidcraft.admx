@@ -32,6 +32,13 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
+    <policy name="UpdateCheckInterval" class="Both" displayName="$(string.UpdateCheckInterval)" explainText="$(string.UpdateCheckInterval_Explain)" presentation="$(presentation.UpdateCheckInterval)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <decimal id="UpdateCheckInterval" valueName="UpdateCheckInterval" required="true" minValue="1" maxValue="168" />
+      </elements>
+    </policy>
     <policy name="UsageStatistics" class="Both" displayName="$(string.UsageStatistics)" explainText="$(string.UsageStatistics_Explain)" presentation="$(presentation.UsageStatistics)" key="Software\Policies\SolidCraft" valueName="UsageStatistics">
       <parentCategory ref="SolidCraft" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />

@@ -87,6 +87,9 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- An administrator can set the hours between checks while SolidCraft stays open with the policy
+  `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
+  start stays. SolidCraft 0.54 or later.
 - Turning off **Check for updates automatically** stops the checks; only **Check now** asks.
 - Setting the environment variable `SOLIDCRAFT_UPDATE_CHECK=0` turns all checks off, for
   example on managed machines.

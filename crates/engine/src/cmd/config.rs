@@ -496,13 +496,25 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
     match idx {
         Some(i) => {
             let t = &mut s.doc_mut().configs;
+            let mut renamed_config = None;
             if let Some(r) = t.rows.get_mut(i) {
                 r.cells = cells;
                 if let Some(n) = rename {
-                    if t.active.as_deref() == Some(r.name.as_str()) {
+                    let old_name = r.name.clone();
+                    if t.active.as_deref() == Some(old_name.as_str()) {
                         t.active = Some(n.clone());
                     }
-                    r.name = n;
+                    r.name = n.clone();
+                    renamed_config = Some((old_name, n));
+                }
+            }
+            if let Some((old_name, new_name)) = renamed_config {
+                for study in &mut s.doc_mut().assembly.studies {
+                    for cfg in &mut study.configs {
+                        if cfg.config == old_name {
+                            cfg.config = new_name.clone();
+                        }
+                    }
                 }
             }
         }
