@@ -20,15 +20,19 @@
 //! other directly along N1' ∩ N2', as they would had the edge between N1 and N2 never been
 //! chamfered.
 //!
-//! **How it is decided**, from the three planes alone, before anything is built. With unit
-//! outward normals n, n1, n2, a point x of P ∩ N1 moves to x - d (n + n1) / (1 + n · n1), the
-//! point of P' ∩ N1' in the plane square to the rail. L1 is outside the material side of N2'
-//! where `n2 · (x' - o2) + d >= 0` (o2 a point of N2), a value that is linear in d and the
-//! same all along L1 since the planes are parallel to the rail. The same holds with N1 and
-//! N2 exchanged. The rails are convex where each lies inside the other neighbour's material
-//! half-space at d = 0. The strip is eliminated where both values are at least minus the
-//! body's tolerance: a strip narrower than that has its two rails within the distance the
-//! body tells two points apart by.
+//! **How it is decided**, from the three planes alone, before anything is built. The planes
+//! are parallel to the rail, so with unit outward normals n = a n1 + b n2. Every point r of
+//! the ridge N1' ∩ N2' then has n · r = a (n1 · o1 - d) + b (n2 · o2 - d) (o1, o2 points of
+//! N1 and N2), and the ridge stands
+//! `h(d) = a n1 · (o1 - o) + b n2 · (o2 - o) - d (a + b - 1)` outside P' (o a point of P):
+//! linear in d, and the same all along the ridge. Where h(d) <= 0 the ridge is on P' or on
+//! its material side, L1 and L2 have met or changed sides, and P' is empty. The strip is
+//! eliminated where h(d) is at most the body's tolerance: left out up to there, the cavity
+//! passes P' by at most the tolerance, at the ridge. (The distance of L1 from N2' does not
+//! bound that: between neighbours nearly parallel to each other the ridge is far from P'
+//! while L1 is still close to N2'.) The rails are convex where each lies inside the other
+//! neighbour's material half-space at d = 0: a point x of P ∩ N1 has `n2 · (x - o2) < 0`,
+//! and the same with N1 and N2 exchanged.
 //!
 //! N1 and N2 must not be parallel within the tangency tolerance: between parallel walls
 //! (a rib's top) N1' ∩ N2' does not exist, and that event is the walls meeting across the
@@ -55,20 +59,37 @@ use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::p2 as face2;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
-/// The value of the module notes for the rail on `near`, against `far`: where the offset
-/// by `d` of the line P ∩ `near` stands from the offset of `far`, positive outside its
-/// material. `None` where P and `near` are parallel or the value is not finite.
-fn beyond(p: Plane, near: Plane, far: Plane, d: f64) -> Option<f64> {
+/// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
+/// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
+/// are parallel or the value is not finite.
+fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
     let c = p.normal.dot(near.normal);
     let along = near.normal - p.normal * c;
     let across = 1.0 - c * c;
-    if !(across > 0.0 && 1.0 + c > 0.0) {
+    if across.is_nan() || across <= 0.0 {
         return None;
     }
     // a point of P ∩ `near`: P's origin moved within P onto `near`
     let x = p.origin + along * (near.normal.dot(near.origin - p.origin) / across);
-    let moved = x + (p.normal + near.normal) * (-d / (1.0 + c));
-    let value = far.normal.dot(moved - far.origin) + d;
+    let value = far.normal.dot(x - far.origin);
+    value.is_finite().then_some(value)
+}
+
+/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
+/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
+/// N2 are parallel or the value is not finite.
+fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+    let g = n1.normal.dot(n2.normal);
+    let across = 1.0 - g * g;
+    if across.is_nan() || across <= 0.0 {
+        return None;
+    }
+    let (c1, c2) = (p.normal.dot(n1.normal), p.normal.dot(n2.normal));
+    // n = a n1 + b n2
+    let a = (c1 - g * c2) / across;
+    let b = (c2 - g * c1) / across;
+    let value = a * n1.normal.dot(n1.origin - p.origin) + b * n2.normal.dot(n2.origin - p.origin)
+        - d * (a + b - 1.0);
     value.is_finite().then_some(value)
 }
 
@@ -152,20 +173,15 @@ pub(super) fn rails(
         {
             continue;
         }
-        let (Some(at_rest_1), Some(at_rest_2), Some(moved_1), Some(moved_2)) = (
-            beyond(strip, n1, n2, 0.0),
-            beyond(strip, n2, n1, 0.0),
-            beyond(strip, n1, n2, d),
-            beyond(strip, n2, n1, d),
+        let (Some(rail_1), Some(rail_2), Some(ridge)) = (
+            rail_from(strip, n1, n2),
+            rail_from(strip, n2, n1),
+            ridge_outside(strip, n1, n2, d),
         ) else {
             continue;
         };
-        // both rails convex, and each one's offset at the other neighbour's or past it
-        if at_rest_1 < -tolerance
-            && at_rest_2 < -tolerance
-            && moved_1 >= -tolerance
-            && moved_2 >= -tolerance
-        {
+        // both rails convex, and the neighbours' ridge on the strip's inset or inside it
+        if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
             return Ok(Some([e1, e2]));
         }
     }
@@ -174,15 +190,17 @@ pub(super) fn rails(
 
 #[cfg(test)]
 mod tests {
-    use super::{beyond, Plane};
+    use super::{rail_from, ridge_outside, Plane};
     use crate::math::{Point3, Vec3};
 
     /// A 0.5 chamfer between the wall x = 0 (material at x > 0) and the top z = 0
-    /// (material below): its plane through (0, 0, -0.5) and (0.5, 0, 0). Its rail on the
-    /// wall moves to (d, 0, -0.5 - d (√2 - 1)) and stands 0.5 - d (2 - √2) inside the
-    /// top's offset z = -d, so it reaches it at d = 0.5 / (2 - √2) = 0.5 √2 / (2 tan 22.5°).
+    /// (material below): its plane through (0, 0, -0.5) and (0.5, 0, 0). Each rail is 0.5
+    /// inside the other face. The faces meet in the line x = z = 0, 0.5 / √2 outside the
+    /// chamfer; inset by d that ridge is at (d, -d) and the chamfer's plane has moved d, so
+    /// the ridge stands 0.5 / √2 - d (√2 - 1) outside it: on it at d = 0.5 / (2 - √2), the
+    /// distance at which the chamfer, 0.5 √2 wide and narrowing by 2 d tan 22.5°, closes.
     #[test]
-    fn a_chamfers_rail_reaches_the_other_face_where_the_strip_closes() {
+    fn a_chamfers_ridge_reaches_its_inset_where_the_strip_closes() {
         let s = std::f64::consts::FRAC_1_SQRT_2;
         let strip = Plane {
             origin: Point3::new(0.25, 3.0, -0.25),
@@ -196,13 +214,51 @@ mod tests {
             origin: Point3::new(7.0, -2.0, 0.0),
             normal: Vec3::new(0.0, 0.0, 1.0),
         };
+        for (near, far) in [(wall, top), (top, wall)] {
+            let got = rail_from(strip, near, far).unwrap();
+            assert!((got + 0.5).abs() < 1e-14, "{got}");
+        }
         let closes = 0.5 / (2.0 - std::f64::consts::SQRT_2);
         for d in [0.0, 0.5, closes, 1.0, 2.0] {
-            let want = d * (2.0 - std::f64::consts::SQRT_2) - 0.5;
-            for (near, far) in [(wall, top), (top, wall)] {
-                let got = beyond(strip, near, far, d).unwrap();
+            let want = 0.5 * s - d * (std::f64::consts::SQRT_2 - 1.0);
+            for (n1, n2) in [(wall, top), (top, wall)] {
+                let got = ridge_outside(strip, n1, n2, d).unwrap();
                 assert!((got - want).abs() < 1e-14, "{d}: {got} {want}");
             }
         }
+    }
+
+    /// Between neighbours nearly parallel to each other the ridge is far outside the
+    /// strip's inset while the rails' insets are still close: the strip z = 0 between the
+    /// planes through (-1, 0, 0) and (1, 0, 0) with normals (-c, 0, s) and (c, 0, s),
+    /// c = 9999 / 10001, s = 200 / 10001 (c² + s² = 1). Inset by d the neighbours are
+    /// ∓c x + s z = c - d and meet at x = 0, z = (c - d) / s, which is
+    /// (c - d (1 - s)) / s outside the strip's inset z = -d. At d = (c - τ / 4) / (1 - s)
+    /// that is τ / (4 s) = 12.5025 τ, though each rail's inset is only τ / 2 from the other
+    /// neighbour's: the strip is not eliminated there.
+    #[test]
+    fn a_ridge_far_outside_a_strip_between_nearly_parallel_faces_is_measured_as_such() {
+        let (c, s) = (9999.0 / 10001.0, 200.0 / 10001.0);
+        let strip = Plane {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let left = Plane {
+            origin: Point3::new(-1.0, 0.0, 0.0),
+            normal: Vec3::new(-c, 0.0, s),
+        };
+        let right = Plane {
+            origin: Point3::new(1.0, 0.0, 0.0),
+            normal: Vec3::new(c, 0.0, s),
+        };
+        let tau = 1e-6;
+        let d = (c - tau / 4.0) / (1.0 - s);
+        let got = ridge_outside(strip, left, right, d).unwrap();
+        let want = tau / (4.0 * s);
+        assert!((got - want).abs() < 1e-12, "{got} {want}");
+        assert!(got > 12.0 * tau);
+        // and it reaches the inset at d = c / (1 - s)
+        let closed = ridge_outside(strip, left, right, c / (1.0 - s)).unwrap();
+        assert!(closed.abs() < 1e-12, "{closed}");
     }
 }

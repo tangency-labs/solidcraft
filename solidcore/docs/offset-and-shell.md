@@ -348,11 +348,14 @@ The second shape is a plane strip between two plane faces, a chamfer
 edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
 parallel, the three planes parallel to one direction. Its inset is the part of its plane between
 the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
-the edge event of a straight skeleton's wavefront [14]. With unit outward normals n, n1 and n2, a
-point x of the rail on N1 moves to x − d (n + n1) / (1 + n · n1), and the strip is eliminated
-where that point is on N2's inset or outside it, and the same with N1 and N2 exchanged, each to
-the body's tolerance: for a chamfer of c between faces at a right angle, from
-d = c / (2 − √2). This is decided from the three planes before any face is offset. The strip
+the edge event of a straight skeleton's wavefront [14]. With unit outward normals
+n = a n1 + b n2, the ridge N1' ∩ N2' stands
+h(d) = a n1 · (o1 − o) + b n2 · (o2 − o) − d (a + b − 1) outside the strip's inset (o, o1, o2
+points of the three planes), and the strip is eliminated where h(d) is at most the body's
+tolerance, so that the cavity passes the strip's inset by no more than that: for a chamfer of c
+between faces at a right angle, from d = c / (2 − √2). It runs in an inset that extends its
+convex edges (a shell, an inward solid offset), not in a local operation or a rounded offset.
+This is decided from the three planes before any face is offset. The strip
 then joins the collapsed faces: it gets no offset face, its rails are mated across it as a
 collapsed round's tangent edges are, and its end edges are squeezed out, so N1' and N2' meet in
 the edge they would have had without the chamfer
