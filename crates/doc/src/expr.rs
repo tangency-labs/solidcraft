@@ -489,7 +489,9 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     if s.len() > MAX_LEN {
         return Err(DocError::Expr("expression too long".into()));
     }
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    // Each character as the grammar reads it ([`ascii_form`]), at its byte offset in `s`: the
+    // spans still point into the text as typed.
+    let cs: Vec<(usize, char)> = s.char_indices().map(|(b, c)| (b, ascii_form(c))).collect();
     let at = |i: usize| cs.get(i).map(|x| x.0).unwrap_or(s.len());
     let mut i = 0;
     let mut out = Vec::new();
@@ -551,7 +553,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     }
                 }
             }
-            let t = s.get(at(st)..at(i)).unwrap_or_default();
+            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
@@ -618,6 +620,19 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         }
     }
     Ok(out)
+}
+
+/// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
+/// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
+/// parentheses, and the ideographic space. Any other character, letters included, stays as it
+/// is, so names and units keep their rules (`５ ｍｍ` is no unit).
+fn ascii_form(c: char) -> char {
+    match c {
+        // The full-width block mirrors ASCII 0xFEE0 higher.
+        '\u{FF05}' | '\u{FF08}'..='\u{FF19}' | '\u{FF3E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
 }
 
 /// Whether the innermost open parenthesis is a function call's.
