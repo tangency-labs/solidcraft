@@ -637,3 +637,122 @@ fn plane_axes_that_cannot_be_squared_are_refused() {
     assert!(plane_axes_square(x, y));
     assert!((y.length() - 1.0).abs() <= 1e-15 && y.z == 0.0, "{y:?}");
 }
+
+/// The form of `label` over `turns` turns from angle `from`, heights 0 to 3 ([`form::wound_surface`]).
+fn wound(label: &Record, from: f64, turns: f64) -> (Record, [[f64; 2]; 2]) {
+    form::wound_surface(label, [[from, from + turns * 2.0 * PI], [0.0, 3.0]], 0.0).unwrap()
+}
+
+fn far_frame() -> Frame {
+    Frame {
+        origin: [2.0e6, -30.0, 7.0],
+        x_axis: [0.6, 0.8, 0.0],
+        y_axis: [-0.8, 0.6, 0.0],
+    }
+}
+
+/// #17080: a thread's crest is a cylinder face that winds round its axis more than a turn, on
+/// the form that runs on a quarter a span (2.75 turns: 11 spans). One turn's proof refuses it
+/// ([`analytic_label`]); a turn at a time it is its cylinder, with the label's own numbers:
+/// the radius 3 and the axis are read off control points that are the label's to a rounding
+/// (the bound here is 16 ulps of the largest coordinate, not a fit), at the origin and 2e6 away.
+#[test]
+fn a_wound_cylinder_form_is_labelled_its_cylinder() {
+    let k = k();
+    for (f, size) in [(frame(), 3.0), (far_frame(), 2.0e6)] {
+        let label = Record::Cylinder {
+            frame: f.clone(),
+            radius: 3.0,
+        };
+        let (net, d) = wound(&label, -2.0 * PI, 2.75);
+        assert_eq!(d[0], [-4.0, 7.0]);
+        assert!(analytic_label(&k, &net, d).unwrap().is_none());
+        let Some(Record::Cylinder { frame: got, radius }) = wound_label(&k, &net, d).unwrap()
+        else {
+            panic!("not labelled a cylinder");
+        };
+        let room = 16.0 * f64::EPSILON * size;
+        assert!((radius - 3.0).abs() <= room, "{radius}");
+        // the axis is the label's: the same line (the origin may stand elsewhere on it)
+        let z = |f: &Frame| {
+            let (x, y) = (f.x_axis, f.y_axis);
+            [
+                x[1] * y[2] - x[2] * y[1],
+                x[2] * y[0] - x[0] * y[2],
+                x[0] * y[1] - x[1] * y[0],
+            ]
+        };
+        let (z0, z1) = (z(&f), z(&got));
+        for (a, b) in z0.iter().zip(z1) {
+            assert!((a - b).abs() <= 16.0 * f64::EPSILON, "{z1:?}");
+        }
+        let off = [0, 1, 2].map(|i| got.origin[i] - f.origin[i]);
+        let along: f64 = off.iter().zip(z0).map(|(a, b)| a * b).sum();
+        for (o, zc) in off.iter().zip(z0) {
+            assert!((o - along * zc).abs() <= room, "{:?}", got.origin);
+        }
+    }
+}
+
+/// A cone that winds (a tapered thread's crest) is labelled its cone the same way, and a form
+/// that starts off the frame's first quarter (three quarters round, 1.5 turns) as well.
+#[test]
+fn a_wound_cone_form_is_labelled_its_cone() {
+    let k = k();
+    let label = Record::Cone {
+        frame: frame(),
+        radius_at_origin: 3.0,
+        half_angle: 0.2,
+    };
+    let (net, d) = wound(&label, 0.0, 2.25);
+    let Some(Record::Cone {
+        radius_at_origin,
+        half_angle,
+        ..
+    }) = wound_label(&k, &net, d).unwrap()
+    else {
+        panic!("not labelled a cone");
+    };
+    assert!(
+        (radius_at_origin - 3.0).abs() <= 16.0 * f64::EPSILON * 4.0,
+        "{radius_at_origin}"
+    );
+    assert!(
+        (half_angle - 0.2).abs() <= 16.0 * f64::EPSILON,
+        "{half_angle}"
+    );
+    let cylinder = Record::Cylinder {
+        frame: frame(),
+        radius: 3.0,
+    };
+    let (net, d) = wound(&cylinder, 1.5 * PI, 1.5);
+    assert!(matches!(
+        wound_label(&k, &net, d).unwrap(),
+        Some(Record::Cylinder { .. })
+    ));
+}
+
+/// What is not a cylinder that winds is not labelled one: a wound form with one control point a
+/// micrometre off (in its first turn, and in its last), and a form of one turn, which is
+/// [`analytic_label`]'s to prove.
+#[test]
+fn a_wound_form_with_a_control_point_moved_is_not_labelled() {
+    let k = k();
+    let label = Record::Cylinder {
+        frame: frame(),
+        radius: 3.0,
+    };
+    let (net, d) = wound(&label, -2.0 * PI, 2.75);
+    for row in [1, 21] {
+        let mut moved = net.clone();
+        let Record::RationalSpline { homogeneous, .. } = &mut moved else {
+            panic!("not a rational spline");
+        };
+        let w = homogeneous[row][0][3];
+        homogeneous[row][0][0] += 1e-6 * w;
+        assert!(wound_label(&k, &moved, d).unwrap().is_none(), "row {row}");
+    }
+    let (turn, d) = form::surface(&label, [[0.0, 2.0 * PI], [0.0, 3.0]]).unwrap();
+    assert!(wound_label(&k, &turn, d).unwrap().is_none());
+    assert!(analytic_label(&k, &turn, d).unwrap().is_some());
+}
