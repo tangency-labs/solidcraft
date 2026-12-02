@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SheetsResult>)
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
-             orientation?: landscape|portrait; title_block?: a definition, \"built-in\", \"compact\", \"gost-form-1\" or \"gost-form-2a\" (as drawing.sheet.set) or null; dpi?: 25..2400; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's (each defaulting to the sheet it follows); documents?: {source: id, \
+             orientation?: landscape|portrait; title_block?: a definition, \"built-in\", \"compact\", \"gost-form-1\", \"gost-form-1-assembly\" or \"gost-form-2a\" (as drawing.sheet.set) or null; dpi?: 25..2400; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's (each defaulting to the sheet it follows); documents?: {source: id, \
              component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET)
         .output(output_schema_for::<SheetsResult>)
         .params(
-            "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\", \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision and department; its general tolerances empty), \"gost-form-1\" (GOST 2.104's Form 1, a part's, for a first sheet) or \"gost-form-2a\" (its Form 2a, for a later sheet), or null \
+            "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\", \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision and department; its general tolerances empty), \"gost-form-1\" (GOST 2.104's Form 1, a part's, for a first sheet), \"gost-form-1-assembly\" (an assembly's Form 1, without the material) or \"gost-form-2a\" (its Form 2a, for a later sheet), or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, line_group?: the ISO 128 line group its views are drawn in \
              (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \

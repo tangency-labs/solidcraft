@@ -424,14 +424,26 @@ fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
 }
 
 /// A sheet's title block by name (`drawing.sheet.add` and `drawing.sheet.set`): the built-in and compact ISO blocks
-/// and GOST's Form 1 and Form 2a, a part's Form 1. Another name is none.
+/// and GOST's Form 1 (a part's and an assembly's) and Form 2a. `BLOCK_NAMES` lists each name once. Another name is
+/// none.
 #[test]
 fn a_title_block_by_name() {
     assert_eq!(named_block("built-in"), Some(title_block::default_block()));
     assert_eq!(named_block("compact"), Some(title_block::compact_block()));
     assert_eq!(named_block("gost-form-1"), Some(gost::form_1(false)));
+    assert_eq!(named_block("gost-form-1-assembly"), Some(gost::form_1(true)));
     assert_eq!(named_block("gost-form-2a"), Some(gost::form_2a()));
     for name in ["gost-form-2", "gost-form-1a", "GOST-form-1", "builtin", ""] {
         assert_eq!(named_block(name), None, "{name}");
+    }
+    assert_eq!(BLOCK_NAMES, ["built-in", "compact", "gost-form-1", "gost-form-1-assembly", "gost-form-2a"]);
+}
+
+/// Every block a built-in template places can be named, so a panel shows its name, not Custom.
+#[test]
+fn every_built_in_templates_block_has_a_name() {
+    for name in BUILT_INS {
+        let block = made(name).sheets[0].title_block.clone();
+        assert!(BLOCK_NAMES.iter().any(|named| named_block(named) == block), "{name}");
     }
 }

@@ -4,6 +4,7 @@ use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
     table::{Kind, MassFormat, PartsList},
+    template,
 };
 use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
 use solidcraft_engine::drawing_view::Filter;
@@ -14,7 +15,7 @@ use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
     drawing_view::Scale,
     table::Heading,
-    title_block::{self, TitleBlock},
+    title_block::TitleBlock,
 };
 use solidcraft_engine::render::VisualStyle;
 use solidcraft_theme::Tokens;
@@ -704,8 +705,43 @@ pub(super) struct AddSheet {
 }
 
 const SIZES: &[PaperSize] = &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter, PaperSize::AnsiB];
-static STANDARD_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::default_block);
-static COMPACT_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::compact_block);
+/// The blocks a sheet can name (`template::BLOCK_NAMES`), each built once: the menus compare a sheet's block with
+/// them every frame.
+static NAMED_BLOCKS: LazyLock<Vec<(&str, TitleBlock)>> =
+    LazyLock::new(|| template::BLOCK_NAMES.into_iter().filter_map(|name| Some((name, template::named_block(name)?))).collect());
+
+fn named_label(name: &str) -> &'static str {
+    match name {
+        "built-in" => tr!("ui.drawing_panel.built_in"),
+        "compact" => tr!("ui.drawing_panel.compact"),
+        "gost-form-1" => tr!("ui.drawing_panel.gost_form_1"),
+        "gost-form-1-assembly" => tr!("ui.drawing_panel.gost_form_1_assembly"),
+        "gost-form-2a" => tr!("ui.drawing_panel.gost_form_2a"),
+        _ => tr!("ui.graphics_custom"),
+    }
+}
+
+/// The label of the named block `block` is, if it is one.
+fn label_if_named(block: &TitleBlock) -> Option<&'static str> {
+    NAMED_BLOCKS.iter().find(|(_, named)| named == block).map(|(name, _)| named_label(name))
+}
+
+/// A sheet's block as the menus name it: a named block's label, None, or Custom for any other block.
+pub(super) fn block_label(block: Option<&TitleBlock>) -> &'static str {
+    match block {
+        Some(block) => label_if_named(block).unwrap_or(tr!("ui.graphics_custom")),
+        None => tr!("ui.drawing_panel.none"),
+    }
+}
+
+/// What Add Sheet's title block choice sends: nothing for 0 (inherit), a named block's name for 1 to its count, and
+/// null (none) after them.
+pub(super) fn add_sheet_block(choice: usize) -> Option<Value> {
+    match choice.checked_sub(1) {
+        None => None,
+        Some(index) => Some(NAMED_BLOCKS.get(index).map_or(Value::Null, |(name, _)| json!(name))),
+    }
+}
 
 pub(super) fn valid_sheet_name(name: &str) -> bool {
     name.is_empty() || (!name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control))
@@ -761,27 +797,24 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         .actions(tr!("ui.drawing_sheets.add"), tr!("ui.cancel"), None)
         .show(ctx, ready, |ui| {
             sheet_columns(ui, &mut form.paper, |fields, paper| {
-                let block = match form.title_block {
-                    0 => after.title_block.is_some(),
-                    1 | 3 => true,
-                    _ => false,
+                let block = match add_sheet_block(form.title_block) {
+                    None => after.title_block.is_some(),
+                    Some(sent) => !sent.is_null(),
                 };
                 paper_preview(fields, paper, after.border.is_some(), block);
                 ui_kit::text_row(fields, tr!("ui.drawing_panel.name"), &mut form.name, &default_name);
                 paper_border(fields, paper, after.border.as_ref());
-                let choices = [
-                    tr!("ui.drawing_panel.inherit"),
-                    tr!("ui.drawing_panel.built_in"),
-                    tr!("ui.drawing_panel.none"),
-                    tr!("ui.drawing_panel.compact"),
-                ];
+                // Inherit, each named block, then none: the positions `add_sheet_block` reads.
+                let choices = std::iter::once(tr!("ui.drawing_panel.inherit"))
+                    .chain(NAMED_BLOCKS.iter().map(|(name, _)| named_label(name)))
+                    .chain([tr!("ui.drawing_panel.none")])
+                    .collect::<Vec<_>>();
+                // Inherit shows what it inherits, when that has a name.
                 let inherited = match &after.title_block {
-                    Some(block) if *block == *STANDARD_TITLE_BLOCK => choices[1],
-                    Some(block) if *block == *COMPACT_TITLE_BLOCK => choices[3],
-                    Some(_) => choices[0],
-                    None => choices[2],
+                    Some(block) => label_if_named(block).unwrap_or(choices[0]),
+                    None => tr!("ui.drawing_panel.none"),
                 };
-                let current = [inherited, choices[1], choices[2], choices[3]].get(form.title_block).copied().unwrap_or(inherited);
+                let current = if form.title_block == 0 { inherited } else { choices.get(form.title_block).copied().unwrap_or(inherited) };
                 ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_add_sheet_block", current, |ui| {
                         for (index, label) in choices.into_iter().enumerate() {
@@ -809,11 +842,8 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         if !form.name.is_empty() {
             params["name"] = json!(form.name);
         }
-        match form.title_block {
-            1 => params["title_block"] = json!("built-in"),
-            2 => params["title_block"] = Value::Null,
-            3 => params["title_block"] = json!("compact"),
-            _ => {}
+        if let Some(block) = add_sheet_block(form.title_block) {
+            params["title_block"] = block;
         }
         match app.run("drawing.sheet.add", params) {
             Ok(result) => {
@@ -1153,19 +1183,13 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     }
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
-    let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
-    let compact = tr!("ui.drawing_panel.compact");
-    let current = match sheet.title_block.as_ref() {
-        Some(block) if *block == *STANDARD_TITLE_BLOCK => built_in,
-        Some(block) if *block == *COMPACT_TITLE_BLOCK => compact,
-        Some(_) => tr!("ui.graphics_custom"),
-        None => none,
-    };
+    let current = block_label(sheet.title_block.as_ref());
     let mut replacement = None;
     ui_kit::row(ui, tr!("ui.drawing_panel.title_block"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_title_block", current, |ui| {
-            for (label, value) in [(built_in, json!("built-in")), (compact, json!("compact")), (none, Value::Null)] {
+            let named = NAMED_BLOCKS.iter().map(|(name, _)| (named_label(name), json!(name)));
+            for (label, value) in named.chain([(none, Value::Null)]) {
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
                     if current != label {
                         replacement = Some(value);

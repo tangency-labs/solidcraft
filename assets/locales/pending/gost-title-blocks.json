@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "ui.drawing_panel.gost_form_1": "GOST · النموذج 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · النموذج 1 (التجميع)",
+    "ui.drawing_panel.gost_form_2a": "GOST · النموذج 2a"
+  },
+  "de": {
+    "ui.drawing_panel.gost_form_1": "GOST · Form 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · Form 1 (Baugruppe)",
+    "ui.drawing_panel.gost_form_2a": "GOST · Form 2a"
+  },
+  "en": {
+    "ui.drawing_panel.gost_form_1": "GOST · Form 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · Form 1 (assembly)",
+    "ui.drawing_panel.gost_form_2a": "GOST · Form 2a"
+  },
+  "he": {
+    "ui.drawing_panel.gost_form_1": "GOST · טופס 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · טופס 1 (מכלול)",
+    "ui.drawing_panel.gost_form_2a": "GOST · טופס 2a"
+  },
+  "ja": {
+    "ui.drawing_panel.gost_form_1": "GOST · 様式 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · 様式 1（アセンブリ）",
+    "ui.drawing_panel.gost_form_2a": "GOST · 様式 2a"
+  },
+  "ko": {
+    "ui.drawing_panel.gost_form_1": "GOST · 양식 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · 양식 1 (어셈블리)",
+    "ui.drawing_panel.gost_form_2a": "GOST · 양식 2a"
+  },
+  "ru": {
+    "ui.drawing_panel.gost_form_1": "ГОСТ · Форма 1",
+    "ui.drawing_panel.gost_form_1_assembly": "ГОСТ · Форма 1 (сборка)",
+    "ui.drawing_panel.gost_form_2a": "ГОСТ · Форма 2а"
+  },
+  "vi": {
+    "ui.drawing_panel.gost_form_1": "GOST · Mẫu 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · Mẫu 1 (lắp ráp)",
+    "ui.drawing_panel.gost_form_2a": "GOST · Mẫu 2a"
+  },
+  "zh": {
+    "ui.drawing_panel.gost_form_1": "GOST · 格式 1",
+    "ui.drawing_panel.gost_form_1_assembly": "GOST · 格式 1（装配）",
+    "ui.drawing_panel.gost_form_2a": "GOST · 格式 2a"
+  }
+}

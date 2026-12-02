@@ -2708,4 +2708,25 @@ mod tests {
         assert!(first.app.session.doc.drawings.is_empty(), "no Drawing or Sheet is created before confirmation");
         assert!(first.app.drawing_workspace.add_sheet.is_none());
     }
+
+    /// The title block menus name every block a sheet can name (GOST's too), send that name, and call anything
+    /// else Custom.
+    #[test]
+    fn the_title_block_menus_name_the_gost_blocks() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        assert_eq!(panels::block_label(Some(&gost::form_1(true))), tr!("ui.drawing_panel.gost_form_1_assembly"));
+        assert_eq!(panels::block_label(Some(&gost::form_2a())), tr!("ui.drawing_panel.gost_form_2a"));
+        assert_eq!(panels::block_label(None), tr!("ui.drawing_panel.none"));
+        let mut own = gost::form_1(false);
+        own.cells.pop();
+        assert_eq!(panels::block_label(Some(&own)), tr!("ui.graphics_custom"));
+        // Add Sheet: inherit sends nothing, each named block its name, and the last choice none.
+        assert_eq!(panels::add_sheet_block(0), None);
+        for (index, name) in template::BLOCK_NAMES.iter().enumerate() {
+            let sent = panels::add_sheet_block(index + 1);
+            assert_eq!(sent, Some(serde_json::json!(name)), "{name}");
+            assert_ne!(panels::block_label(template::named_block(name).as_ref()), tr!("ui.graphics_custom"), "{name}");
+        }
+        assert_eq!(panels::add_sheet_block(template::BLOCK_NAMES.len() + 1), Some(serde_json::Value::Null));
+    }
 }
