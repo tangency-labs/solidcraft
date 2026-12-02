@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_render::job::{Admission, CancelToken, CpuHost, ImageHost, ImageRequest, ImageTask, ImageWork, JobId, JobOptions};
 
 use super::{GPU_ONLY, RUNTIME_ONLY, RenderChecked, RenderRequest, RenderStarted};
@@ -428,6 +429,18 @@ fn replies_match_the_output_schemas() {
             assert_eq!(job, status);
         }
     }
+}
+
+#[test]
+fn replaced_jobs_are_reported_in_the_start_output_schema() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+    s.param_check = ParamCheck::Warn;
+    let schema = output_schema_for::<RenderStarted>();
+    let first = reply(&mut s, "render.start", &json!({"settings":{"width":8,"height":8}}), &schema);
+    assert!(first.get("replaced").is_none());
+    let replacement = reply(&mut s, "render.start", &json!({"settings":{"width":8,"height":8},"replace":true}), &schema);
+    assert_eq!(replacement["replaced"], json!([first["job"]]));
 }
 
 /// #13311: CPU ray tracing replies as the output schemas say too, with the sections only it has:

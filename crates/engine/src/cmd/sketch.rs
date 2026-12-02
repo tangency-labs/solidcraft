@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, solve, solve_with};
+use solidcraft_sketch::{
+    Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support, mirror_target,
+    seed_distance, solve, solve_with,
+};
 
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
@@ -12,7 +15,7 @@ use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
     AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
     EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult, HorizontalVerticalParams,
-    MidpointParams, ParallelParams, PerpendicularParams, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
+    MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
 };
 use crate::schema::sketch_dimension::{DimensionResult, SketchDimensionParams};
 use crate::schema::sketch_dimensioned::{DrawDimensionedParams, DrawDimensionedResult};
@@ -42,10 +45,10 @@ pub use dimensioned::dimension_roles;
 use dimensioned::draw as draw_dimensioned;
 use drag::drag_entity;
 
-/// The `connect` parameter every drawing command takes (see `connect_points`).
+/// The `connect` parameter every drawing command takes (see `connect_points_except`).
 macro_rules! connect_doc {
     () => {
-        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is made coincident with it)"
+        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is joined to it: merged into it when neither point is special (the origin, linked, fixed, placed by or named in expressions, owned by a pattern or offset), otherwise made coincident with it; a point placed by expressions is not joined; `sketch.point` with an `id` keeps its point and makes it coincident)"
     };
 }
 
@@ -118,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -148,7 +151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&RECT_TWO_POINT_CONTRACT)
         .output(output_schema_for::<RectResult>)
-        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner), or a snap that holds the corner there, as `sketch.point` takes one: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; construction?; rotatable?: bool (hold the sides parallel and perpendicular with only the bottom horizontal, so deleting that constraint lets the rectangle turn; default false: each side horizontal or vertical). Returns sides {bottom, right, top, left} (line ids) and corners {bottom_left, bottom_right, top_right, top_left} (point ids)", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner), or a snap that holds the corner there, as `sketch.point` takes one: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; equal?: bool (default false; use the larger corner extent to place a square and keep adjacent sides equal); construction?; rotatable?: bool (hold the sides parallel and perpendicular with only the bottom horizontal, so deleting that constraint lets the rectangle turn; default false: each side horizontal or vertical). Returns sides {bottom, right, top, left} (line ids) and corners {bottom_left, bottom_right, top_right, top_left} (point ids)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.three_point", "3-Point Rectangle", crate::checked!("sketch.rectangle.three_point", rect_three_point))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -156,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&RECT_THREE_POINT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("p0, p1: first edge; p2: point on the opposite edge; construction?: bool", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: first edge; p2: point on the opposite edge; equal?: bool (default false; keep the first edge's length and direction, use p2 to choose the square's side, and keep adjacent sides equal); construction?: bool", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.rounded", "Rounded Rectangle", crate::checked!("sketch.rectangle.rounded", rect_rounded))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -164,7 +167,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&RECT_ROUNDED_CONTRACT)
         .output(output_schema_for::<RoundedRectResult>)
-        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them, as in `sketch.rectangle.two_point`; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner); radius: expr (the corner radius, less than half the shorter side); construction?. A 2-point rectangle whose four corners are filleted alike: one radius dimension (`param`), the other arcs equal to it. Returns sides {bottom, right, top, left} (line ids) and arcs (the corner arcs: bottom-left, bottom-right, top-right, top-left), diagonal (construction, between the bottom-left and top-right arc centres) and centre (the point held at its midpoint)", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them, as in `sketch.rectangle.two_point`; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner); radius: expr (the corner radius, less than half the shorter side); equal?: bool (default false; use the larger corner extent to place a square before checking the radius, and keep adjacent straight sides equal after rounding); construction?. A 2-point rectangle whose four corners are filleted alike: one radius dimension (`param`), the other arcs equal to it. Returns sides {bottom, right, top, left} (line ids) and arcs (the corner arcs: bottom-left, bottom-right, top-right, top-left), diagonal (construction, between the bottom-left and top-right arc centres) and centre (the point held at its midpoint)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.center", "Center Rectangle", crate::checked!("sketch.rectangle.center", rect_center))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -172,7 +175,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&RECT_CENTER_CONTRACT)
         .output(output_schema_for::<RectResult>)
-        .params(concat!("center, corner: [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is fixed and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point), or a snap that holds the point there, as `sketch.point` takes one: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; construction?: bool; rotatable?: bool (as in `sketch.rectangle.two_point`). Returns sides {bottom, right, top, left} (line ids) and corners {bottom_left, bottom_right, top_right, top_left} (point ids)", connect_doc!(), created_doc!())),
+        .params(concat!("center, corner: [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is fixed and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point), or a snap that holds the point there, as `sketch.point` takes one: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; equal?: bool (default false; use the larger centre-to-corner extent to place a square and keep adjacent sides equal); construction?: bool; rotatable?: bool (as in `sketch.rectangle.two_point`). Returns sides {bottom, right, top, left} (line ids) and corners {bottom_left, bottom_right, top_right, top_left} (point ids)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.edge_center", "Edge Center Rectangle", crate::checked!("sketch.rectangle.edge_center", rect_edge_center))
         .at("SKETCH", "CREATE")
         .icon("rect_edge_center")
@@ -368,7 +371,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (lines mirror their ends, circles/arcs their centres); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints (default) mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide; line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -561,7 +564,7 @@ pub(super) fn edit_solved<T>(
     let mut doc = (*s.doc).clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let mut sk = sketch_store::read(&doc, id)?.clone();
-    if sk.patterns.iter().any(|p| p.count_expression.is_some() || !p.expressions.is_empty()) {
+    if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
         doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
     }
     // The next frame of a live gesture on this sketch, nothing else run since the last one: its
@@ -773,6 +776,10 @@ pub(super) fn wire_collapse(before: &Sketch, after: &Sketch) -> Option<String> {
     thrown.then(|| "that would throw 3D points of the sketch far away: its 3D constraints have no solution near the sketch as it is".to_string())
 }
 
+fn shrank_to_point(before: f64, after: f64) -> bool {
+    before > 1e-3 && after < 1e-5
+}
+
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
@@ -784,7 +791,7 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
         _ => None,
     };
     (0..before.curves.len().min(after.curves.len()))
-        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if b > 1e-3 && a < 1e-5))
+        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if shrank_to_point(b, a)))
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 
@@ -966,12 +973,8 @@ fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize>
     Some(if remove < survive { survive - 1 } else { survive })
 }
 
-/// New points (index `first` on) that land on an existing point get merged into it when both
-/// are plain points, or get a coincident constraint when either is special (origin, linked,
-/// expression-driven, fixed, pattern/offset-owned); `connect: false` leaves them free.
-/// A point placed by parameter expressions is never tied: it follows its expressions, and a
-/// Coincident to where the expressions happened to come to at draw time conflicts with the
-/// next parameter change (#10703).
+/// [`connect_points_except`] for a command that joined none of its new points itself and keeps
+/// no point indices.
 fn connect_points(sk: &mut Sketch, first: usize, p: &Value) -> Result<Vec<String>> {
     connect_points_except(sk, first, p, &[], &mut [])
 }
@@ -980,11 +983,25 @@ fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mu
     connect_points_except(sk, first, p, &[], remap)
 }
 
-/// [`connect_points`], leaving out the new points `joined`: those the command has itself joined
-/// to an existing point (a rectangle corner snapped to a model vertex, see [`join_snapped`]),
+/// New points (index `first` on) that land on an existing point get merged into it when both
+/// are plain points, or get a coincident constraint when either is special (origin, linked,
+/// expression-driven, fixed, pattern/offset-owned); `connect: false` leaves them free.
+/// A point placed by parameter expressions is never tied: it follows its expressions, and a
+/// Coincident to where the expressions happened to come to at draw time conflicts with the
+/// next parameter change (#10703).
+///
+/// The new points `joined` are left out: those the command has itself joined to an existing
+/// point (a rectangle corner snapped to a model vertex, see [`join_snapped`]),
 /// which are not joined again, to that point or to another at the same place. Any caller-owned
 /// point indices in `remap` are updated whenever a merged point is removed.
 fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
+    connect_points_keeping(sk, first, p, joined, &[], remap)
+}
+
+/// [`connect_points_except`], where the new points `keep` are never merged away: each gets a
+/// coincident constraint instead, so a point made with an id the caller asked for keeps that
+/// id (#24863).
+fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], keep: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
     if !bool_(p, "connect").unwrap_or(true) {
         return Ok(Vec::new());
     }
@@ -1008,7 +1025,7 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     ties.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut cons = Vec::new();
     for (o, q) in ties {
-        if let Some(survive_after) = merge_points(sk, o, q) {
+        if let Some(survive_after) = if keep.contains(&q) { None } else { merge_points(sk, o, q) } {
             for idx in remap.iter_mut() {
                 if *idx == q {
                     *idx = survive_after;
@@ -1023,8 +1040,60 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     Ok(cons)
 }
 
+/// The corners of an offset of lines and arcs belong to that offset alone: its curves keep them
+/// fixed and nothing else may run through them. A new curve (index `first_curve` on) that was drawn
+/// from such a corner gets a point of its own there, coincident with the corner. Returns the new
+/// points and the constraints.
+pub(super) fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usize>, Vec<String>)> {
+    let corners: std::collections::BTreeSet<usize> = sk
+        .offsets
+        .iter()
+        .filter_map(|o| o.topology.as_ref())
+        .flat_map(|t| t.roles.iter().flat_map(|r| [&r.start, &r.end]))
+        .filter_map(|id| sk.point_index(id))
+        .collect();
+    let mut own = std::collections::BTreeMap::new();
+    for i in first_curve..sk.curves.len() {
+        let used: Vec<usize> = corners.iter().copied().filter(|n| sk.curves.get(i).is_some_and(|c| c.kind.uses(*n))).collect();
+        for n in used {
+            let q = match own.get(&n) {
+                Some(&q) => q,
+                None => {
+                    let q = sk.add_point(sk.point(n).unwrap_or_default(), None)?;
+                    own.insert(n, q);
+                    q
+                }
+            };
+            if let Some(c) = sk.curves.get_mut(i) {
+                c.kind.map_points(&|x| if x == n { q } else { x });
+            }
+        }
+    }
+    let mut cons = Vec::new();
+    for (&n, &q) in &own {
+        cons.push(add_c(sk, ConstraintKind::Coincident { p: n, q })?);
+    }
+    Ok((own.into_values().collect(), cons))
+}
+
+/// [`edit`] for a drawing command that does not connect the points it adds, with a step returning
+/// (curve ids, constraint ids): see [`untie_offset_corners`].
+pub(super) fn edit_untied(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
+) -> Result<((Vec<String>, Vec<String>), Value)> {
+    edit(s, p, cmd, false, |sk, doc| {
+        let first_curve = sk.curves.len();
+        let (curves, mut cons) = f(sk, doc)?;
+        cons.extend(untie_offset_corners(sk, first_curve)?.1);
+        Ok((curves, cons))
+    })
+}
+
 /// `edit` for drawing commands whose step returns (curve ids, constraint ids): the points it
-/// adds are connected to the existing points they land on (see [`connect_points`]).
+/// adds are connected to the existing points they land on (see [`connect_points_except`]).
 pub(super) fn draw(
     s: &mut Session,
     p: &Value,
@@ -1032,9 +1101,11 @@ pub(super) fn draw(
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<((Vec<String>, Vec<String>), Value)> {
     edit(s, p, cmd, false, |sk, doc| {
-        let first = sk.points.len();
+        let (first, first_curve) = (sk.points.len(), sk.curves.len());
         let (curves, mut cons) = f(sk, doc)?;
-        cons.extend(connect_points(sk, first, p)?);
+        let (own, tied) = untie_offset_corners(sk, first_curve)?;
+        cons.extend(connect_points_except(sk, first, p, &own, &mut [])?);
+        cons.extend(tied);
         drop_implied_axes(sk, &mut cons);
         Ok((curves, cons))
     })
@@ -1546,7 +1617,8 @@ pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneR
 /// A new sketch on `plane`, as `sketch.create` replies.
 pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
     let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
-    let before = entry_point(s);
+    // The new sketch is inserted at the history marker, after all the evaluated features.
+    let before = entry_point(s, Default::default());
     if face::is_face(p) {
         face::capture_positions(s, &plane)?;
     }
@@ -1643,24 +1715,25 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         s.active_component = component;
         s.active_occurrence_path = (!path.is_empty()).then_some(path);
     }
-    // An entry copied from a longer history than this session has (a worker's scratch copy starts with
-    // none) can never lead back, so opening the sketch again takes a fresh one, as a scratch session did
-    // before it copied the entry: Cancel Sketch then works after a plugin's or agent's Edit Sketch.
-    let outlives_history = s.sketch_entry.as_ref().is_some_and(|entry| entry.sketch == id && entry.undo_len > s.undo.len());
-    if s.active_sketch != Some(id) || outlives_history || s.sketch_entry.as_ref().is_none_or(|entry| entry.sketch != id) {
-        let restore_marker = match requested {
-            Some(crate::schema::sketch::EditMarker::Restore(marker)) => Some(marker),
-            Some(crate::schema::sketch::EditMarker::InPlace) => None,
+    // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
+    // boundary in that history, while Finish still compares against the model before the edit.
+    let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+        let restore_marker = match (requested, continuing) {
+            (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
+            (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
+            (None, Some(entry)) => entry.restore_marker,
             // Left out: features the timeline evaluates after the sketch would be rebuilt by
             // every sketch command (their fingerprints chain through it, #14010). Roll to the
             // sketch for the edit and come back on Finish or Cancel, as the app's Edit Sketch
             // does, so they are rebuilt once.
-            None => {
+            (None, None) => {
                 let end = s.doc.marker.unwrap_or(s.doc.features.len()).min(s.doc.features.len());
                 s.doc.feature_index(id).filter(|&index| index + 1 < end).map(|_| s.doc.marker)
             }
         };
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s) });
+        let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1678,10 +1751,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The design and undo history as they are now, where a sketch is entered (its id set after).
-fn entry_point(s: &Session) -> SketchEntry {
+fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -> SketchEntry {
     SketchEntry {
         sketch: 0,
         doc: s.doc.clone(),
+        working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         restore_marker: None,
@@ -2032,11 +2106,25 @@ fn polygon_lines_on(sk: &mut Sketch, corners: &[(Vec2, Option<usize>)]) -> Resul
     Ok((lines, pts))
 }
 
+fn rectangle_equal(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("equal") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(equal)) => Ok(*equal),
+        _ => Err(bad(cmd, "`equal` must be true or false")),
+    }
+}
+
+fn square_corner(a: Vec2, b: Vec2, centered: bool, cmd: &str) -> Result<Vec2> {
+    crate::kernel::affine::rectangle_corner([a.x, a.y], [b.x, b.y], centered, true, None, None)
+        .map(|p| Vec2::new(p[0], p[1]))
+        .ok_or_else(|| bad(cmd, "the square's corners must be finite and distinct"))
+}
+
 /// The constraints that keep the sides `l` (bottom, right, top, left) a rectangle: each side
 /// horizontal or vertical, or with `rotatable` the sides parallel and perpendicular and only the
 /// bottom horizontal (#21467), so deleting that one constraint lets the rectangle turn. Both hold
-/// the same freedom.
-fn rect_constraints(sk: &mut Sketch, l: &[usize], rotatable: bool) -> Result<Vec<String>> {
+/// the same freedom. `equal` keeps adjacent sides equal in either orientation mode.
+fn rect_constraints(sk: &mut Sketch, l: &[usize], rotatable: bool, equal: bool) -> Result<Vec<String>> {
     let mut cons = Vec::new();
     if let [a, b, c, d] = l[..]
         && rotatable
@@ -2050,6 +2138,9 @@ fn rect_constraints(sk: &mut Sketch, l: &[usize], rotatable: bool) -> Result<Vec
         cons.push(add_c(sk, ConstraintKind::Horizontal { l: c })?);
         cons.push(add_c(sk, ConstraintKind::Vertical { l: b })?);
         cons.push(add_c(sk, ConstraintKind::Vertical { l: d })?);
+    }
+    if equal && let [a, b, _, _] = l[..] {
+        cons.push(add_c(sk, ConstraintKind::Equal { a, b })?);
     }
     Ok(cons)
 }
@@ -2260,7 +2351,14 @@ pub(super) fn place_point(sk: &mut Sketch, i: Option<&usize>, exprs: PointExprs)
 }
 
 fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
+    rect_two_point_with_equal(s, given, true)
+}
+
+/// Rounded rectangles need the square's initial placement before filleting, but add Equal to
+/// the surviving straight sides afterwards, so the fillet need not rewrite that relation.
+fn rect_two_point_with_equal(s: &mut Session, given: &Value, constrain_equal: bool) -> Result<Value> {
     let cmd = "sketch.rectangle.two_point";
+    let equal = rectangle_equal(given, cmd)?;
     // A corner clicked on a curve, a midpoint, a crossing or a model vertex comes as that snap and
     // stays there, as a line's end does (#18756).
     snaps_in_edited_sketch(s, given, &["p0", "p1"], cmd)?;
@@ -2269,6 +2367,7 @@ fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
     let sk = sketch_store::read_for_command(s, p, cmd)?;
     let (c0, c1) = (corner_or_snap(s, &sk, given, p, "p0", cmd)?, corner_or_snap(s, &sk, given, p, "p1", cmd)?);
     let ((a, ea), (b, eb)) = ((c0.at, &c0.exprs), (c1.at, &c1.exprs));
+    let b = if equal { square_corner(a, b, false, cmd)? } else { b };
     if (a.x - b.x).abs() < 1e-9 || (a.y - b.y).abs() < 1e-9 {
         return Err(bad(cmd, "the corners must differ in x and y"));
     }
@@ -2284,7 +2383,7 @@ fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
         (true, false) => 3,
     };
     let at1 = (at0 + 2) % 4;
-    let ((out, names), info) = edit(s, p, cmd, false, |sk, _| {
+    let ((out, names), info) = edit(s, p, cmd, equal, |sk, _| {
         let first = sk.points.len();
         let mut corners = [(lo, None), (Vec2::new(hi.x, lo.y), None), (hi, None), (Vec2::new(lo.x, hi.y), None)];
         for (at, c) in [(at0, &c0), (at1, &c1)] {
@@ -2297,7 +2396,7 @@ fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
         let (l, mut pts) = polygon_lines_on(sk, &corners)?;
         place_point(sk, pts.first(), PointExprs { x: lo_x.clone(), y: lo_y.clone() });
         place_point(sk, pts.get(2), PointExprs { x: hi_x.clone(), y: hi_y.clone() });
-        cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false))?);
+        cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false), equal && constrain_equal)?);
         let mut joined = Vec::new();
         join_snapped(sk, &c0, pts.get(at0), &mut cons, &mut joined)?;
         join_snapped(sk, &c1, pts.get(at1), &mut cons, &mut joined)?;
@@ -2313,10 +2412,12 @@ fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
 /// fillet run in a scratch session that replaces the design only when both succeed.
 fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.rectangle.rounded";
+    let equal = rectangle_equal(p, cmd)?;
     // The corners may be typed as expressions: `sketch.rectangle.two_point` below places them, so
     // here they are only worked out to check the radius against the sides.
     let sk = sketch_store::read_for_command(s, p, cmd)?;
     let ((a, _), (b, _)) = (corner_arg(&s.doc, &sk, p, "p0", cmd, s.sheet_sketching())?, corner_arg(&s.doc, &sk, p, "p1", cmd, s.sheet_sketching())?);
+    let b = if equal { square_corner(a, b, false, cmd)? } else { b };
     let r_expr = req_expr(cmd, p, "radius")?;
     let r = s.doc.eval(&r_expr, Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
     if !(r > 1e-9 && r < 1e8) {
@@ -2331,7 +2432,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
         o.remove("radius");
     }
     let mut scratch = s.scratch();
-    let out = scratch.execute("sketch.rectangle.two_point", &rect)?;
+    let out = if equal { rect_two_point_with_equal(&mut scratch, &rect, false)? } else { scratch.execute("sketch.rectangle.two_point", &rect)? };
     // The fillet rounds each corner by the two sides meeting there, not by the corner point: a
     // corner that lands on another curve's end is shared with it, and rounding the point would
     // weld the two together, leaving the corner on three curves (#7878).
@@ -2360,7 +2461,13 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     // edited or dragged. Two coordinates, two equations: the centre adds no freedom.
     let corner = |k: usize| arcs.get(k).and_then(Value::as_str).map(str::to_string);
     let (bl, tr) = corner(0).zip(corner(2)).ok_or_else(|| bad(cmd, "the corner arcs are missing"))?;
-    let ((diagonal, centre, centre_con), info) = edit(&mut scratch, p, cmd, false, |sk, _| {
+    let ((diagonal, centre, centre_cons), info) = edit(&mut scratch, p, cmd, equal, |sk, _| {
+        let mut cons = Vec::new();
+        if equal {
+            let a = sk.curve_index(bottom).ok_or_else(|| bad(cmd, "the rectangle lost its bottom side"))?;
+            let b = sk.curve_index(right).ok_or_else(|| bad(cmd, "the rectangle lost its right side"))?;
+            cons.push(add_c(sk, ConstraintKind::Equal { a, b })?);
+        }
         let k0 = sk.curve_index(&bl).and_then(|a| arc_centre(sk, a));
         let k1 = sk.curve_index(&tr).and_then(|a| arc_centre(sk, a));
         let (k0, k1) = k0.zip(k1).ok_or_else(|| bad(cmd, "the corner arcs lost their centres"))?;
@@ -2370,8 +2477,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
             c.construction = true;
         }
         let centre = sk.add_point(at, None)?;
-        let con = add_c(sk, ConstraintKind::Midpoint { p: centre, l: diagonal })?;
-        Ok((sk.curves.get(diagonal).map(|c| c.id.clone()), sk.points.get(centre).map(|q| q.id.clone()), con))
+        cons.push(add_c(sk, ConstraintKind::Midpoint { p: centre, l: diagonal })?);
+        Ok((sk.curves.get(diagonal).map(|c| c.id.clone()), sk.points.get(centre).map(|q| q.id.clone()), cons))
     })?;
     // Session::execute records the wrapper's before snapshot. Nested history must not leak.
     scratch.undo.clear();
@@ -2384,7 +2491,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     // The sharp corners are gone (the lines end at the arcs now): the reply names no corners.
     let reply = RoundedRectResult {
         curves: ids(&out, "curves").into_iter().chain(arcs.iter().cloned()).collect(),
-        constraints: ids(&out, "constraints").into_iter().chain(ids(&rounded, "constraints")).chain([centre_con]).collect(),
+        constraints: ids(&out, "constraints").into_iter().chain(ids(&rounded, "constraints")).chain(centre_cons).collect(),
         sketch: if info.is_null() { rounded.get("sketch").or_else(|| out.get("sketch")).cloned().unwrap_or(Value::Null) } else { info },
         sides: RectSides { bottom: side("bottom"), right: side("right"), top: side("top"), left: side("left") },
         arcs,
@@ -2400,6 +2507,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
     let cmd = "sketch.rectangle.center";
+    let equal = rectangle_equal(given, cmd)?;
     // The centre and the corner take a snap as the 2-Point Rectangle's corners do (#18756).
     snaps_in_edited_sketch(s, given, &["center", "corner"], cmd)?;
     let p = &super::sketch_project::snap_points(s, given, cmd)?;
@@ -2407,11 +2515,12 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
     let sk = sketch_store::read_for_command(s, p, cmd)?;
     let (centre, corner) = (corner_or_snap(s, &sk, given, p, "center", cmd)?, corner_or_snap(s, &sk, given, p, "corner", cmd)?);
     let ((c, ec), (k, ek)) = ((centre.at, centre.exprs.clone()), (corner.at, corner.exprs.clone()));
+    let k = if equal { square_corner(c, k, true, cmd)? } else { k };
     let h = Vec2::new((k.x - c.x).abs(), (k.y - c.y).abs());
     if h.x < 1e-9 || h.y < 1e-9 {
         return Err(bad(cmd, "the corner must differ from the centre in x and y"));
     }
-    let ((out, names), info) = edit(s, p, cmd, false, |sk, _| {
+    let ((out, names), info) = edit(s, p, cmd, equal, |sk, _| {
         let first = sk.points.len();
         // The corner given sits in the quadrant it was drawn in.
         let at = match (k.x >= c.x, k.y >= c.y) {
@@ -2427,7 +2536,7 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
         let mut cons: Vec<String> = [&centre, &corner].into_iter().flat_map(|c| snap_holds(sk, c)).collect();
         let (l, mut pts) = polygon_lines_on(sk, &corners)?;
         place_point(sk, pts.get(at), ek);
-        cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false))?);
+        cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false), equal)?);
         let mut joined = Vec::new();
         join_snapped(sk, &corner, pts.get(at), &mut cons, &mut joined)?;
         // Both diagonals (construction), the centre at their crossing. Only the first carries
@@ -2559,22 +2668,34 @@ fn rect_edge_center(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.rectangle.three_point";
+    let equal = rectangle_equal(p, cmd)?;
     let (a, b, c) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?, req_vec2(cmd, p, "p2")?);
-    let d = (b - a).normalized().ok_or_else(|| bad(cmd, "p0 and p1 must differ"))?;
-    let n = d.perp();
-    let w = (c - a).dot(n);
-    if w.abs() < 1e-9 {
+    let (a, b, c) = ([a.x, a.y], [b.x, b.y], [c.x, c.y]);
+    let (length, height) = crate::kernel::affine::rectangle_three_point_dimensions(a, b, c).ok_or_else(|| bad(cmd, "p0 and p1 must differ"))?;
+    if length <= solidcraft_geom::EPS {
+        return Err(bad(cmd, "p0 and p1 must differ"));
+    }
+    if !equal && height.abs() < 1e-9 {
         return Err(bad(cmd, "p2 must not be on the first edge"));
     }
-    let (out, info) = draw(s, p, cmd, |sk, _| {
-        let (l, _) = polygon_lines(sk, &[a, b, b + n * w, a + n * w])?;
+    let corners = crate::kernel::affine::rectangle_three_point(a, b, c, equal)
+        .ok_or_else(|| bad(cmd, "the rectangle's corners must be finite and distinct"))?
+        .map(|p| Vec2::new(p[0], p[1]));
+    let (out, info) = edit(s, p, cmd, equal, |sk, _| {
+        let first = sk.points.len();
+        let (l, _) = polygon_lines(sk, &corners)?;
         let mut cons = Vec::new();
         if let [l0, l1, l2, l3] = l[..] {
             cons.push(add_c(sk, ConstraintKind::Perpendicular { a: l0, b: l1 })?);
             cons.push(add_c(sk, ConstraintKind::Parallel { a: l0, b: l2 })?);
             cons.push(add_c(sk, ConstraintKind::Parallel { a: l1, b: l3 })?);
+            if equal {
+                cons.push(add_c(sk, ConstraintKind::Equal { a: l0, b: l1 })?);
+            }
         }
         mark_construction(sk, &l, p);
+        cons.extend(connect_points(sk, first, p)?);
+        drop_implied_axes(sk, &mut cons);
         Ok((ids_of(sk, &l), cons))
     })?;
     draw_reply(out, info)
@@ -3111,7 +3232,9 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
             None => sk.add_point(req_vec2(cmd, p, "point")?, id.as_deref())?,
         };
         let mut tracked = [i];
-        let cons = connect_points_remapping(sk, i, p, &mut tracked)?;
+        // A point given an id keeps it: merged into the point it lands on, the id would be gone.
+        let keep: &[usize] = if id.is_some() { &[i] } else { &[] };
+        let cons = connect_points_keeping(sk, i, p, &[], keep, &mut tracked)?;
         Ok((sk.points.get(tracked[0]).map(|q| q.id.clone()).unwrap_or_default(), cons))
     })?;
     point_reply(pid, cons, info)
@@ -3133,7 +3256,7 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 
 /// [`constrain`], replying as the commands that add one constraint do.
-fn constrain_reply(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) -> Result<ConstraintKind>) -> Result<Value> {
+pub(super) fn constrain_reply(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) -> Result<ConstraintKind>) -> Result<Value> {
     let made = constrain(s, p, cmd, f)?;
     reply(cmd, ConstraintResult { made, param_warnings: Vec::new() })
 }
@@ -3282,21 +3405,39 @@ fn keep_size(sk: &Sketch, e: Ent) -> Vec<ConstraintKind> {
 /// `new` are the ids of the constraints the command just added: the refusal names the
 /// constraints the new one conflicts with, never the new one's own id (#9735).
 pub(super) fn apply_in_order(sk: &mut Sketch, rep: &SolveReport, first: &[Ent], second: Ent, cmd: &str, new: &[String]) -> Result<()> {
+    apply_in_order_with_size(sk, rep, first, second, cmd, new, true)
+}
+
+fn apply_in_order_with_size(
+    sk: &mut Sketch,
+    rep: &SolveReport,
+    first: &[Ent],
+    second: Ent,
+    cmd: &str,
+    new: &[String],
+    keep_size_first: bool,
+) -> Result<()> {
     let second_locked = ent_locked(sk, rep, second);
     // (held geometry, temporary size constraints) to try in turn.
     let mut tries: Vec<(Hold, Vec<ConstraintKind>)> = Vec::new();
+    let mut add_tries = |sized: Hold, free_size: Hold, mover: Ent| {
+        let mut pair = [(sized, keep_size(sk, mover)), (free_size, Vec::new())];
+        if !keep_size_first {
+            pair.reverse();
+        }
+        tries.extend(pair);
+    };
     let mut ordered = |stay: &[Ent], mover: Ent| {
-        let mut h = hold_of(sk, stay, true);
+        let free_size = hold_of(sk, stay, true);
+        let mut h = free_size.clone();
         h.radii.extend(hold_of(sk, &[mover], true).radii);
-        tries.push((h.clone(), keep_size(sk, mover)));
-        tries.push((hold_of(sk, stay, true), Vec::new()));
+        add_tries(h.clone(), free_size, mover);
         // An end point the two share may slide (a line tangent to an arc it ends on, whose
         // centre is pinned, has to turn about its other end).
         let shared = hold_of(sk, &[mover], false).points;
         if h.points.iter().any(|p| shared.contains(p)) {
             h.points.retain(|p| !shared.contains(p));
-            tries.push((h.clone(), keep_size(sk, mover)));
-            tries.push((h, Vec::new()));
+            add_tries(h.clone(), h, mover);
         }
     };
     if !second_locked {
@@ -3320,7 +3461,10 @@ pub(super) fn apply_in_order(sk: &mut Sketch, rep: &SolveReport, first: &[Ent], 
         }));
         let ok = solve_with(&mut trial, &h, None, Analysis::StatusOnly, None).ok();
         trial.constraints.retain(|c| c.id != TEMP);
-        if ok && !collapsed(sk, &trial) && !flung(sk, &trial) {
+        // A supporting-line constraint may legitimately shorten a segment by a large
+        // fraction when it projects almost side-on.
+        let degenerate = if keep_size_first { collapsed(sk, &trial) } else { shrunk(sk, &trial).is_some() };
+        if ok && !degenerate && !flung(sk, &trial) {
             *sk = trial;
             return Ok(());
         }
@@ -4308,9 +4452,20 @@ fn arc_end(sk: &Sketch, c: usize, q: usize) -> bool {
 
 fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
+    let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
-        if let Some(c) = symmetry_center(sk, p, cmd)? {
+        let center = symmetry_center(sk, p, cmd)?;
+        if matches!(mode, SymmetryMode::Lines) {
+            if center.is_some() {
+                return Err(bad(cmd, "lines mode needs a symmetry line or sketch axis"));
+            }
+            let a = curve_ref(sk, p.get("a"), cmd, "a")?;
+            let b = curve_ref(sk, p.get("b"), cmd, "b")?;
+            let l = line_or_axis_ref(sk, p.get("line"), cmd, "line")?;
+            return symmetry_lines(sk, a, b, l, cmd);
+        }
+        if let Some(c) = center {
             return symmetry_about_point(sk, p, c, cmd);
         }
         let l = line_or_axis_ref(sk, p.get("line"), cmd, "line")?;
@@ -4351,6 +4506,82 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out)
     })?;
     reply(cmd, SymmetryResult { constraints: ids, sketch: info, param_warnings: Vec::new() })
+}
+
+/// Mirror the supporting lines. Keep the first line and the axis where possible.
+fn symmetry_lines(sk: &mut Sketch, a: usize, b: usize, l: usize, cmd: &str) -> Result<Vec<String>> {
+    let mut before = sk.clone();
+    let id = add_c(sk, ConstraintKind::SymmetricLines { a, b, l })?;
+    // Already mirrored lines can both be fixed, leaving no geometry for the ordered solve to move.
+    // The residual is an absolute distance: for a short segment it is judged against the
+    // segment's own length, so a sub-micron line is not taken for mirrored while it is turned.
+    let scale = [a, b].iter().filter_map(|&i| line_pts(sk, i)).map(|(p, q)| p.dist(q)).fold(f64::INFINITY, f64::min);
+    let tolerance = solidcraft_sketch::CONSISTENT.min(1e-9 * scale);
+    if residual_of(sk, &id).is_some_and(|r| r > tolerance) {
+        let rep = solve(&mut before);
+        let b_locked = ent_locked(sk, &rep, Ent::Curve(b));
+        let seed = if b_locked && ent_locked(sk, &rep, Ent::Curve(a)) {
+            seed_symmetry_axis(sk, &rep, a, b, l)
+        } else {
+            let (source, mover) = if b_locked { (b, a) } else { (a, b) };
+            seed_perpendicular_symmetry(sk, &rep, source, mover, l)
+        };
+        if let Some(trial) = seed {
+            *sk = trial;
+        } else {
+            let first = [Ent::Curve(a), Ent::Curve(l)];
+            apply_in_order_with_size(sk, &rep, &first, Ent::Curve(b), cmd, std::slice::from_ref(&id), false)?;
+        }
+    }
+    Ok(vec![id])
+}
+
+/// Seed the moving line onto the mirror of the source's support, turned to its direction and
+/// keeping its own length, at any angle and any scale (the solve alone would project it and
+/// keep only `len * cos(angle)`). The held solve still has to satisfy the sketch's other constraints.
+fn seed_perpendicular_symmetry(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usize) -> Option<Sketch> {
+    let (a0, a1) = line_pts(sk, a)?;
+    let (o, e) = line_pts(sk, l)?;
+    let target = mirror_target(a0, a1, o, e)?;
+    let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(l)], false);
+    seed_line_on(sk, rep, b, &hold, target.anchor, target.direction)
+}
+
+/// When both line supports are fixed, the movable axis lies on a bisector. Seeding it avoids
+/// a stationary solve when the reflection starts at right angles to its target.
+fn seed_symmetry_axis(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usize) -> Option<Sketch> {
+    let (a0, a1) = line_pts(sk, a)?;
+    let (b0, b1) = line_pts(sk, b)?;
+    let (l0, l1) = line_pts(sk, l)?;
+    let (anchor, directions) = axis_supports(a0, a1, b0, b1, (l0 + l1) * 0.5)?;
+    let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(b)], false);
+    directions
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let trial = seed_line_on(sk, rep, l, &hold, anchor, d)?;
+            let (p, q) = line_pts(&trial, l)?;
+            Some((seed_distance(p, q, l0, l1), trial))
+        })
+        .min_by(|(left, _), (right, _)| left.total_cmp(right))
+        .map(|(_, trial)| trial)
+}
+
+/// Place the free ends of a line along a candidate support while keeping its size when both
+/// ends can move. The solve verifies all the sketch's constraints with the other lines held.
+fn seed_line_on(sk: &Sketch, rep: &SolveReport, line: usize, hold: &Hold, anchor: Vec2, direction: Vec2) -> Option<Sketch> {
+    let (p0, p1) = line_pts(sk, line)?;
+    let CurveKind::Line { a: p, b: q } = sk.curves.get(line)?.kind else { return None };
+    let movable = |i| !hold.points.contains(&i) && !ent_locked(sk, rep, Ent::Point(i));
+    let (new_p, new_q) = line_on_support(p0, p1, (movable(p), movable(q)), anchor, direction)?;
+    let mut trial = sk.clone();
+    if let Some(pos) = new_p {
+        trial.points.get_mut(p)?.pos = pos;
+    }
+    if let Some(pos) = new_q {
+        trial.points.get_mut(q)?.pos = pos;
+    }
+    (solve_with(&mut trial, hold, None, Analysis::StatusOnly, None).ok() && shrunk(sk, &trial).is_none() && !flung(sk, &trial)).then_some(trial)
 }
 
 /// True when the ends of line `a` mirror (about the line `l`) closer onto the ends of `b` crossed
@@ -5602,6 +5833,20 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         sk.constraints.retain(|c| !cons.contains(&c.id));
         let (kept, broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
+        // The source edge's name of each curve of a link that stays, by curve id, while its names
+        // stand one for one for its curves: the curves going take theirs with them (below).
+        let edge_names: Vec<(String, std::collections::BTreeMap<String, String>)> = sk
+            .links
+            .iter()
+            .filter(|l| kept.contains(&l.id))
+            .filter_map(|l| {
+                let held = sk.link_curves(&l.id);
+                (!held.is_empty() && held.len() == l.curve_edges.len()).then(|| {
+                    let names = held.iter().zip(&l.curve_edges).filter_map(|(c, name)| Some((sk.curves.get(*c)?.id.clone(), name.clone()))).collect();
+                    (l.id.clone(), names)
+                })
+            })
+            .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
         // Linked geometry from the model, by its entity count before the delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
@@ -5614,6 +5859,16 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         sk.remove_curves(&curves);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
+        // The link's names stay one for one with the curves it keeps, in their order: a later
+        // delete finds its curves by them, and an update matches the fresh edges to them
+        // (`update_link_named_pieces`). A curve without a recorded name leaves none.
+        for (id, names) in &edge_names {
+            let rest: Option<Vec<String>> =
+                sk.link_curves(id).iter().map(|c| sk.curves.get(*c).and_then(|curve| names.get(&curve.id).cloned())).collect();
+            if let Some(link) = sk.links.iter_mut().find(|l| l.id == *id) {
+                link.curve_edges = rest.unwrap_or_default();
+            }
+        }
         // Part of a link deleted that its source edges cannot leave out: the rest is broken off
         // where it is. Still linked, the next refresh would rebuild the whole link, deleted
         // curves and all, as normal geometry.

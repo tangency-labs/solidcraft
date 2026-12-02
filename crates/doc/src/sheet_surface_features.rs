@@ -1338,11 +1338,33 @@ impl SurfaceSheet {
         // corner of the hole), and its bend reliefs lie there, inside the hole beside it: cut
         // beside a bend as long as the edge, they would step the hole's sides out. Under the bend,
         // below the hole's edge, they notch the panel to their depth, as any bend relief does. An
-        // end set back stands where its set-back puts it instead (see below).
-        let inset = match self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b)) {
+        // end set back stands where its set-back puts it instead (see below). Where the hole's
+        // side beside the edge heads away into the panel (a slit or a slot run out from the hole's
+        // corner, #11903), that side parts the bend's end from the panel already: the flange gives
+        // up nothing there, and its bend's end follows that side, as beside a slanted edge of an
+        // outline. A square relief there would leave a sliver of the zone between the two.
+        let hole = self.sheet.panels.get(edge.panel).and_then(|x| edge_hole(&x.region, a, b));
+        let width = match hole {
             Some(_) if self.reliefs.width >= crate::sheet_surface_convert::MIN_RELIEF => self.reliefs.width,
             _ => 0.0,
         };
+        // At each end, whether the hole's side there heads away into the panel (`out` is away
+        // from its material), read where the side leaves the corner.
+        let parted = match hole.map(|l| &l.segs) {
+            Some(segs) if width > 0.0 => {
+                let n = segs.len();
+                let k = segs.iter().position(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9));
+                let into_panel = |s: Option<&Seg2>, corner: Vec2, from_end: bool| {
+                    s.and_then(|s| (s.point_at(if from_end { 1.0 - 1e-3 } else { 1e-3 }) - corner).normalized()).is_some_and(|w| w.dot(out) < -0.1)
+                };
+                match k {
+                    Some(k) => (into_panel(segs.get((k + n - 1) % n), a, true), into_panel(segs.get((k + 1) % n), b, false)),
+                    None => (false, false),
+                }
+            }
+            _ => (false, false),
+        };
+        let inset = (if parted.0 { 0.0 } else { width }, if parted.1 { 0.0 } else { width });
         // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
         // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
         let bent_back = |p: Vec2| {
@@ -1414,9 +1436,9 @@ impl SurfaceSheet {
             // An end at a junction or set back ends square across the edge there; any other end
             // on a hole's edge gives up the relief width at the hole's corner (`inset`).
             let cut = (junction.0 || set.0, junction.1 || set.1);
-            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset }, if cut.1 { x1 + out * by } else { q - d * inset });
+            let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset.0 }, if cut.1 { x1 + out * by } else { q - d * inset.1 });
             let mut strip =
-                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset) });
+                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset.0) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset.1) });
             let mut square_end = junction;
             // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
             // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
@@ -1526,9 +1548,9 @@ impl SurfaceSheet {
             }
             plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
         }
-        if inset > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
+        if inset.0.max(inset.1) > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
             return err(format!(
-                "a flange on a hole's edge gives up the bend relief's width, {inset:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                "a flange on a hole's edge gives up the bend relief's width, {width:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
                 a.dist(b)
             ));
         }
@@ -1925,7 +1947,7 @@ impl SurfaceSheet {
         // A notch whose round end lies inside the zone leaves a chord with a piece on each side
         // of it beyond the line, joined through the zone under the notch's end: the chord rule
         // refuses that as material running round, which is the case this path closes.
-        if !matches!(&planned, Err(DocError::Invalid(m)) if m == FOLD_ROUND_MATERIAL) {
+        if !matches!(&planned, Err(DocError::Invalid(m)) if m.starts_with(FOLD_ROUND_MATERIAL)) {
             return planned;
         }
         let ba = bend.allowance(self.sheet.thickness, self.sheet.k_factor);
@@ -2405,9 +2427,19 @@ impl SurfaceSheet {
                 _ => split.push(c),
             }
         }
+        // Locate the conflict on the fold line where it crosses the chord.
+        let contact = |c| {
+            let Some((lo, hi)) = on_line.get(c).copied().flatten() else { return String::new() };
+            let height = if edge.is_some() { l } else { level };
+            let q = n * height + u * f64::midpoint(lo, hi);
+            let p = here.point(Vec3::new(q.x, q.y, 0.0));
+            format!(" at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+        };
         // A chord holding two pieces beyond it: a cut-out ends inside the zone.
-        if !split.is_empty() {
-            return err(corner_error(&split, true).unwrap_or_else(|| FOLD_ROUND_MATERIAL.to_string()));
+        if let Some(&chord) = split.first() {
+            return err(corner_error(&split, true).unwrap_or_else(|| {
+                format!("{FOLD_ROUND_MATERIAL}. One bend reaches two pieces{}. Move the fold line clear of the opening.", contact(chord))
+            }));
         }
         // What stays: every piece not freed, which must be one.
         let mut history_work = crate::sheet::FlatWork::new();
@@ -2453,19 +2485,22 @@ impl SurfaceSheet {
             // is cut from the zone below.
             let mut along = cs.clone();
             along.sort_by(|x, y| spans.get(*x).map_or(0.0, |s| s.0).total_cmp(&spans.get(*y).map_or(0.0, |s| s.0)));
-            let mut runs: Vec<Vec<usize>> = Vec::new();
-            for c in along {
-                let Some(&(clo, _)) = spans.get(c) else { continue };
-                let joins = runs.last().and_then(|r| r.last()).and_then(|p| spans.get(*p)).is_some_and(|&(_, phi)| {
-                    !spans.iter().enumerate().any(|(x, s)| is_chord(x) && !cs.contains(&x) && s.0 < clo - tol && s.1 > phi + tol)
-                });
-                match runs.last_mut() {
-                    Some(run) if joins => run.push(c),
-                    _ => runs.push(vec![c]),
-                }
-            }
-            if runs.len() > 1 {
-                return err(FOLD_ROUND_MATERIAL);
+            let intervening = along.windows(2).find_map(|pair| {
+                let &[before, after] = pair else { return None };
+                let &(_, left) = spans.get(before)?;
+                let &(right, _) = spans.get(after)?;
+                spans
+                    .iter()
+                    .enumerate()
+                    .filter(|&(x, &(lo, hi))| is_chord(x) && !cs.contains(&x) && lo < right - tol && hi > left + tol)
+                    .map(|(x, _)| x)
+                    .min_by(|&x, &y| along_way(x).total_cmp(&along_way(y)))
+            });
+            if let Some(chord) = intervening {
+                return err(format!(
+                    "{FOLD_ROUND_MATERIAL}. The bend would cross an intervening strip{}. Draw the fold across that strip alone, or add a relief cut to separate the pieces.",
+                    contact(chord)
+                ));
             }
             let (lo, hi) = reach_of(cs);
             let (plo, phi) = extent(piece, u);
@@ -2518,8 +2553,9 @@ impl SurfaceSheet {
         // What each zone lacks of its reach (the outline past a slanted or a curved end, a cut-out
         // across it) is cut from the flat: the zone is the panel's own material, the flat as drawn.
         // A sliver of no width, where an end of the reach lies on a straight edge, is none.
-        let mut cuts = Vec::new();
-        // The gaps among them: a cut-out across the zone between its ends, not past an end.
+        // Each thing a zone lacks, and whether it is a gap among them: a cut-out across the zone
+        // between its ends, not past an end.
+        let mut lacking = Vec::new();
         let mut gaps = Vec::new();
         for m in &moves {
             let (lo, hi) = (m.start, m.start + m.bend.length);
@@ -2528,32 +2564,65 @@ impl SurfaceSheet {
             let lacks = solidcraft_kernel::planar_regions_boolean(&[reach], std::slice::from_ref(region), BoolOp::Cut, 1e-9)?;
             for g in lacks.into_iter().filter(|g| width(g) > SLIVER) {
                 let (glo, ghi) = extent(&g, u);
-                if glo > lo + tol && ghi < hi - tol {
+                let gap = glo > lo + tol && ghi < hi - tol;
+                if gap {
                     gaps.push(g.clone());
                 }
-                cuts.push(g);
+                lacking.push((g, gap));
             }
         }
         // The flat's cuts are cut from every piece they reach: where another panel or bend lies
         // flat across a gap in the zone (a tongue folded before, lying in its slot), the gap's cut
         // would take its material too. Refused for now. Past a zone's end (a slanted outline, a
-        // slit's end) the cut is the corner's, as before chords.
-        if !gaps.is_empty() {
+        // slit's end) the cut is the corner's, as before chords, less what another panel or bend
+        // holds there: at a corner of a collar, where the tab beside this one was folded first,
+        // that tab's bend reaches across this one's past the slit, and the cut took a corner of
+        // that bend with it, a notch in the flat beside the slit (#24259).
+        let others: Vec<Region2> = if lacking.is_empty() {
+            Vec::new()
+        } else {
             let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-            if let Some(Some(at)) = dev.placements.get(i) {
-                let back = at.inverse();
-                let others: Vec<Region2> = (dev.panels.iter().enumerate())
-                    .filter(|(p, _)| *p != i)
-                    .filter_map(|(_, fp)| fp.as_ref().map(|fp| back.region(&fp.region)))
-                    .chain(dev.zones.iter().map(|z| back.region(&z.region)))
-                    .collect();
-                for (c, o) in gaps.iter().flat_map(|c| others.iter().map(move |o| (c, o))) {
-                    let hit = solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(c), std::slice::from_ref(o), BoolOp::Intersect, 1e-9)?;
-                    if hit.iter().any(|g| width(g) > SLIVER) {
-                        return err(FOLD_ZONE_OVER_FLAT_PANEL);
-                    }
+            match dev.placements.get(i) {
+                Some(Some(at)) => {
+                    let back = at.inverse();
+                    (dev.panels.iter().enumerate())
+                        .filter(|(p, _)| *p != i)
+                        .filter_map(|(_, fp)| fp.as_ref().map(|fp| back.region(&fp.region)))
+                        .chain(dev.zones.iter().map(|z| back.region(&z.region)))
+                        .collect()
                 }
+                _ => Vec::new(),
             }
+        };
+        for (c, o) in gaps.iter().flat_map(|c| others.iter().map(move |o| (c, o))) {
+            let hit = solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(c), std::slice::from_ref(o), BoolOp::Intersect, 1e-9)?;
+            if hit.iter().any(|g| width(g) > SLIVER) {
+                return err(FOLD_ZONE_OVER_FLAT_PANEL);
+            }
+        }
+        let boxes: Vec<_> = others.iter().map(|o| crate::sheet_surface_cuts::loop_box(&o.outer)).collect();
+        let mut cuts = Vec::new();
+        for (g, gap) in lacking {
+            if gap {
+                cuts.push(g);
+                continue;
+            }
+            // One at a time: the planar booleans don't take several tools that share an edge.
+            let reach = crate::sheet_surface_cuts::loop_box(&g.outer);
+            let mut left = vec![g];
+            for (o, b) in others.iter().zip(&boxes) {
+                if left.is_empty() {
+                    break;
+                }
+                if b.max.x < reach.min.x || reach.max.x < b.min.x || b.max.y < reach.min.y || reach.max.y < b.min.y {
+                    continue;
+                }
+                left = solidcraft_kernel::planar_regions_boolean(&left, std::slice::from_ref(o), BoolOp::Cut, 1e-9)?
+                    .into_iter()
+                    .filter(|g| width(g) > SLIVER)
+                    .collect();
+            }
+            cuts.extend(left);
         }
         // What lay on the moving side goes with it: joints, cut-outs across joints, recesses and
         // loose pieces there; one in the zone itself has no one place, but for a rip, which parts
@@ -4075,7 +4144,7 @@ pub struct FlangeEnds {
 }
 
 impl FlangeEnds {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
             if !(v.is_finite() && v >= 0.0) {
                 return err("a flange's set-backs and extensions must be zero or more");
@@ -5754,6 +5823,52 @@ mod tests {
             let flat: f64 = s.regions.iter().map(|f| f.outer.signed_area().abs() - f.holes.iter().map(|h| h.signed_area().abs()).sum::<f64>()).sum();
             assert!((flat - area).abs() < 0.02, "{what}: flat {flat} vs {area}");
         }
+    }
+
+    /// The tongue and the U-shaped piece around its slot meet three separate stretches
+    /// of the fold line. The outer piece cannot have one bend that crosses the tongue's
+    /// stretch. A line on the tongue alone still produces a valid solid of the flat's volume.
+    #[test]
+    fn a_fold_locates_the_strip_that_blocks_the_piece_around_it() {
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 2.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let v = Vec2::new;
+        let outline = Loop2::polygon(&[v(-60.0, -40.0), v(60.0, -40.0), v(60.0, 40.0), v(-60.0, 40.0)]).ccw();
+        let slot = Loop2::polygon(&[
+            v(-10.0, -25.0),
+            v(30.0, -25.0),
+            v(30.0, 25.0),
+            v(-10.0, 25.0),
+            v(-10.0, 20.0),
+            v(25.0, 20.0),
+            v(25.0, -20.0),
+            v(-10.0, -20.0),
+        ]);
+        let region = Region2 { outer: outline, holes: vec![slot.reversed()] };
+        let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, Plane::XY, region, &[], 1).unwrap();
+        let point = |y| Vec3::new(-7.0, y, 2.0);
+        let fixed = Some(Vec3::new(-40.0, 0.0, 2.0));
+        let angle = std::f64::consts::FRAC_PI_2;
+        let why = sheet.fold_side(point(-40.0), point(40.0), angle, rule.bend_radius, "centerline", false, fixed).unwrap_err().to_string();
+        assert!(why.contains("intervening strip at (-7.000, 0.000,"), "{why}");
+
+        let (a, b) = (point(-15.0), point(15.0));
+        let stays = sheet.fold_side(a, b, angle, rule.bend_radius, "centerline", false, fixed).unwrap();
+        sheet.add_fold(a, b, angle, rule.bend_radius, "centerline", false, stays).unwrap();
+        let body = sheet.build().unwrap();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let want = (120.0 * 80.0 - (40.0 * 50.0 - 35.0 * 40.0)) * rule.thickness;
+        let got = solidcraft_kernel::measure(&body).unwrap().volume;
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
     }
 
     /// A 100° bend toward the material, R 2, T 2, K ½, anchored at its tangent lines along x from

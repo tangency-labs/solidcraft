@@ -351,6 +351,47 @@ pub fn curve_chain_ordered(
     })?
 }
 
+/// Whether each of `body`'s edges at record indices `edges` (through `order`) is smooth: its
+/// faces meet within `angle` all along it, the kernel's exact test
+/// ([`solidcore::query::tangent_edge::tangent_all_along`]) as the tangent chains read it.
+/// `Some(false)` for an edge not between two face uses, `None` for one the kernel leaves
+/// undecided.
+///
+/// # Errors
+/// [`Error::Argument`] for an angle as for [`crate::blend::tangent_chain`] or an index past the
+/// order; the kernel's refusals as for [`crate::blend::tangent_chain`].
+pub fn edges_smooth_ordered(
+    body: &Body,
+    order: &Order,
+    edges: &[usize],
+    angle: f64,
+) -> Result<Vec<Option<bool>>> {
+    if !angle_ok(angle) {
+        return Err(Error::Argument);
+    }
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("edges_smooth_ordered", &copy, |k, b| {
+        let mut smooth = Smooth {
+            known: BTreeMap::new(),
+        };
+        let mut out = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let Some(&e) = mapped.edges.get(i) else {
+                return Ok(Err(Error::Argument));
+            };
+            out.push(match smooth.of(k, b, e, angle)? {
+                Some(Tangency::Tangent) => Some(true),
+                Some(Tangency::NotTangent) | None => Some(false),
+                Some(Tangency::Undecided { .. }) => None,
+            });
+        }
+        Ok(Ok(out))
+    })?
+}
+
 /// The faces of `body` at record indices `faces` (through `order`), then every face across a
 /// smooth edge from one of them, and so on (module documentation), at the caller's `angle`.
 ///

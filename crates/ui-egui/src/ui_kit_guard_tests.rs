@@ -1467,9 +1467,16 @@ fn host_name_guard_finds_tab_names_and_command_ids_but_skips_tests() {
 const KIT_MESSAGE_PREFIXES: &[&str] = &["color.", "navbar.custom.", "search.", "ui."];
 
 /// The message ids (`area.thing`) of SolidCraft's English catalog outside the kit's vocabulary:
-/// labels the kit must take from the host as data.
+/// labels the kit must take from the host as data. The shared catalogue's ids
+/// (`crates/ui-text/locales/en.json`, the words of the kit's Preferences pages) are the kit's own:
+/// every host gets them with the kit.
 fn host_message_ids() -> std::collections::BTreeSet<String> {
-    all_message_ids().into_iter().filter(|key| !KIT_MESSAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix))).collect()
+    let shared: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).expect("the shared English catalogue is a JSON object");
+    all_message_ids()
+        .into_iter()
+        .filter(|key| !KIT_MESSAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) && !shared.contains_key(key))
+        .collect()
 }
 
 #[test]

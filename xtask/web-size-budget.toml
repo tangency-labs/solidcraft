@@ -3,12 +3,6 @@
 # the baseline plus 3%. A raise goes in a PR as its own reviewed lines: paste the table the
 # failure prints. Baselines: main 586d051 (2026-11-29), the dist Pages published.
 
-[solidcraft-compute-worker]
-raw = 146576513
-gzip = 49035463
-baseline-raw = 142307295
-baseline-gzip = 47607246
-
 [solidcraft-web]
 raw = 189856160
 gzip = 67711381
