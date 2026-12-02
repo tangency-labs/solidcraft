@@ -1,34 +1,28 @@
-//! Contract and reply types for `inspect.loft_handles` in `cmd/loft_handles.rs` (#16528): the
-//! reply is [`solidcraft_doc::LoftHandles`], described here for its schema.
+//! Contract and reply types for `solid.loft.handles` and `surface.loft.handles` in
+//! `cmd/loft_handles.rs` (#16528): the reply is [`solidcraft_doc::LoftHandles`], described here for
+//! its schema.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// `inspect.loft_handles`: what the app draws to edit a loft's shape, for an existing loft or for
-/// the loft a command would make.
+/// `solid.loft.handles` and `surface.loft.handles`: what the app draws to edit a loft's shape,
+/// for an existing loft of the query's kind or for the loft its command would make.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LoftHandlesParams {
-    /// An existing loft or surface loft, by name (instead of `command`).
+    /// An existing loft of the query's kind, by name (instead of `params`).
     #[serde(default)]
     pub feature: Option<String>,
-    /// The loft command whose parameters `params` are (instead of `feature`).
-    #[serde(default)]
-    #[schemars(schema_with = "loft_command_schema")]
-    pub command: Option<String>,
-    /// That command's parameters, as a window's preview has them.
+    /// The loft command's own parameters, as its window's preview has them (instead of
+    /// `feature`).
     #[serde(default)]
     #[schemars(schema_with = "loft_params_schema")]
     pub params: Option<Value>,
 }
 
-fn loft_command_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"description": "The loft command whose parameters `params` are.", "type": ["string", "null"], "enum": ["solid.loft", "surface.loft", null]})
-}
-
 fn loft_params_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"description": "The parameters of `command`, as it takes them.", "type": ["object", "null"]})
+    json_schema!({"description": "The loft command's own parameters, as it takes them.", "type": ["object", "null"]})
 }
 
 /// A point of a loft section: where it is, the sketch curve it lies on (`null` where its segment
@@ -81,7 +75,7 @@ pub struct LoftHandleEnd {
     pub strength: f64,
 }
 
-/// `inspect.loft_handles`'s reply ([`solidcraft_doc::LoftHandles`]).
+/// The reply of `solid.loft.handles` and `surface.loft.handles` ([`solidcraft_doc::LoftHandles`]).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LoftHandles {
     /// Each section's outline, in order.
