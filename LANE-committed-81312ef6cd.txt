@@ -1,0 +1,5 @@
+Re-resolve face-picked fillet boundaries after timeline moves
+
+Keep face picks and persistent face names instead of freezing their edge expansion.
+Round newly added hole rims on replay; preserve explicit picks and older designs.
+Add timeline and dialog regressions for #25469.
