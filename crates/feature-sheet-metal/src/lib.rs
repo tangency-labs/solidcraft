@@ -1,20 +1,16 @@
-//! Sheet development for SolidCraft: solidcore's, re-exported with SolidCraft's wording of its
-//! refusals. A sheet metal part's surfaces are the record's
-//! (`solidcraft_kernel::api::record::develop`, as the saved model keeps them); laying them out flat, folding the
-//! flat back and the motions that place panels are solidcore's (`crate::route`, the
-//! kernel interface's `Develop` family). Nothing here computes: this crate only names the calls for the
-//! sheet features and words a refusal for the user.
+//! Sheet development for SolidCraft: a sheet metal part's surfaces ([`Sheet`]) laid out flat,
+//! folded back, and the motions that place panels, all computed here on plain values
+//! (`crate::flat`); curves carried into the flat go through the router's `developables`. This
+//! crate words a refusal for the user ([`DevelopError`]).
 //!
-//! The record's motions and bends take their maths as methods of extension traits: `use
+//! The motions and bends take their maths as methods of extension traits: `use
 //! crate::prelude::*` to call `place.region(&r)` or `bend.allowance(t, k)`.
 //!
-//! [`Query`] answers exact questions of a B-rep record, as reading a sheet off a body asks them:
-//! where a point lies on the record's faces and which way they face there, how far it is from an
-//! edge, and which faces a ray meets (solidcore's, `solidcraft_kernel::query`).
+//! [`Query`] answers exact questions of a B-rep record, as reading a sheet off a body asks them
+//! (`solidcraft_kernel::query`).
 //!
 //! [`hermite`] follows a curve carried into the flat by cubic pieces, each proved within a
-//! tolerance of it from bounds on the curve's derivatives and the map's (solidcore's,
-//! `crate::route::hermite`).
+//! tolerance of it.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -187,8 +183,6 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
 pub const SHEETMETAL_REFERENCE: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/reference.md"));
 /// Path for file-based readers of `skills/solidcraft-sheetmetal/reference.md`.
 pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/solidcraft-sheetmetal/reference.md");
-pub mod api;
-mod backend;
 pub mod flat;
 pub mod ops;
 pub mod route;

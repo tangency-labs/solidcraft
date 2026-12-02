@@ -2,7 +2,7 @@
 # Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
 include = ["**"]
 name = "solidcraft-feature-sheet-metal"
-description = "SolidCraft sheet development: solidcore's, with SolidCraft's wording of its refusals"
+description = "SolidCraft sheet development: computed on plain values, with SolidCraft's wording of its refusals"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,10 +15,7 @@ solidcraft-geom = { workspace = true }
 solidcraft-math = { workspace = true }
 serde = { workspace = true }
 solidcore-record = { workspace = true }
-solidcore-convert = { workspace = true }
-solidcore = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-kernel-api = { workspace = true }
 cad-values = { workspace = true }
 thiserror = { workspace = true }
 

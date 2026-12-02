@@ -1,430 +1,62 @@
-//! Sheet metal development: a sheet metal part's surfaces (the record's
-//! [`crate::data::Sheet`]) laid out into its flat pattern ([`develop`]) and folded
-//! back onto the part ([`fold`]), and the rigid motions and bend measures an application places
-//! panels with. Each call converts through `solidcore-convert`'s `develop` and runs the kernel's
-//! ([`crate::flat`]); nothing here computes.
+//! The sheet-metal feature's public calls on plain values: laying a sheet out flat and folding it
+//! back ([`crate::flat`]), the rigid motions and bend measures panels are placed with, beads and
+//! contours, and the cubic pieces a curve is carried into the flat by ([`hermite`]).
 //!
-//! The record's motions and bends take their maths here as methods of extension traits
-//! ([`Rigid2Ops`], [`Rigid3Ops`], [`BendOps`], [`LapOps`]): bring them into scope to call
-//! `motion.point(p)` on a record value. A fold and its bends are this crate's values
-//! ([`Fold`], [`Bent`]), kept in the kernel's form so their points are found without converting
-//! the sheet again.
+//! The motions and bends take their maths as methods of extension traits ([`Rigid2Ops`],
+//! [`Rigid3Ops`], [`BendOps`], [`LapOps`]): bring them into scope to call `motion.point(p)`.
 //!
-//! A refusal is the kernel's typed [`Refusal`]: the panel or joint and the cause. An application
-//! words it.
-//!
-//! [`hermite`] follows a record curve carried into the flat by cubic pieces, each proved within a
-//! tolerance of it (the kernel's [`crate::flat::hermite`]).
+//! A refusal is the typed [`Refusal`]: the panel or joint and the cause. An application words it.
 
-use crate::flat as k;
-use crate::data::{
-    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
-};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use crate::data::{Bead, BeadForm, BeadOutline, Bend, Lap, Rigid2, Rigid3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 pub use crate::flat::{
-    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, HoleRefusal, JointRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS, PanelRefusal,
-    Refusal, RuleRefusal,
+    BeadAgainst, BeadRefusal, Bent, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Fold, HoleBend, HoleRefusal,
+    JointRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS, PanelRefusal, Refusal, RuleRefusal, bead_against, bead_flank_angle, bead_footprint,
+    crossings, curve_through, cut_holes, develop, flat_hole_masses, fold, hole_masses, offset_closed_contour, offset_contour, overlap_across,
+    retarget_corner_tail, retarget_corner_tail_with_history, segment_in_region, set_back_past, set_back_past_with_history, shared_edge_ways,
+    tear_slit, zone_middle, zones_cross,
 };
 
-/// Original contour construction indices returned by the kernel.
-pub use crate::flat::CornerTailParent;
-
-/// A record contour and its ephemeral original-input parent sets.
-#[derive(Clone, Debug)]
-pub struct CornerTailWithHistory {
-    /// The same edited geometry returned by the geometry-only entrypoint.
-    pub region: Region2,
-    /// Complete original-input parents per output segment; missing or None is unknown.
-    pub outer: Vec<Option<[Option<CornerTailParent>; 3]>>,
-}
-
-/// Sets back a record region's flange side using the kernel's contour edit.
-///
-/// See [`k::set_back_past`] for parameter geometry and when it returns `None`.
-pub fn set_back_past(region: &Region2, from: Vec2, direction: Vec2, rise: f64, height: f64, into: Vec2, by: f64) -> Option<Region2> {
-    k::set_back_past(&region.clone(), from.clone(), direction.clone(), rise, height, into.clone(), by).map(|region| region.clone())
-}
-
-/// The same edit with exact original-input construction parents.
-///
-/// Returns `None` under the same conditions as [`set_back_past`].
-pub fn set_back_past_with_history(
-    region: &Region2,
-    from: Vec2,
-    direction: Vec2,
-    rise: f64,
-    height: f64,
-    into: Vec2,
-    by: f64,
-) -> Option<CornerTailWithHistory> {
-    k::set_back_past_with_history(&region.clone(), from.clone(), direction.clone(), rise, height, into.clone(), by)
-        .map(|out| CornerTailWithHistory { region: out.region.clone(), outer: out.outer })
-}
-
-/// Replaces a previous corner setback on a record region.
-///
-/// See [`k::retarget_corner_tail`] for the parameter geometry.
-///
-/// # Errors
-/// The kernel could not restore or trim the contour unambiguously.
-pub fn retarget_corner_tail(
-    region: &Region2,
-    edge: [Vec2; 2],
-    anchor_origin: Vec2,
-    anchor_direction: Vec2,
-    bend_length: f64,
-    old_cut: f64,
-    new_cut: f64,
-) -> Result<Region2, CornerTailRefusal> {
-    k::retarget_corner_tail(&region.clone(), edge.map(|x| x.clone()), anchor_origin.clone(), anchor_direction.clone(), bend_length, old_cut, new_cut)
-        .map(|region| region.clone())
-}
-
-/// The same edit with exact original-input construction parents.
-///
-/// # Errors
-/// The same [`CornerTailRefusal`] as [`retarget_corner_tail`] when the contour
-/// cannot be restored or trimmed unambiguously.
-pub fn retarget_corner_tail_with_history(
-    region: &Region2,
-    edge: [Vec2; 2],
-    anchor_origin: Vec2,
-    anchor_direction: Vec2,
-    bend_length: f64,
-    old_cut: f64,
-    new_cut: f64,
-) -> Result<CornerTailWithHistory, CornerTailRefusal> {
-    k::retarget_corner_tail_with_history(&region.clone(), edge.map(|x| x.clone()), anchor_origin.clone(), anchor_direction.clone(), bend_length, old_cut, new_cut)
-        .map(|out| CornerTailWithHistory { region: out.region.clone(), outer: out.outer })
-}
-
-/// Lays the sheet out flat ([`crate::flat::develop`]): `anchors` says where some panels'
-/// neutral charts lie in the flat frame.
-///
-/// # Errors
-/// The kernel's [`Refusal`]: the panel or joint it cannot lay out, and why.
-pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development, Refusal> {
-    let anchors: Vec<(usize, k::Rigid2)> = anchors.iter().map(|(i, m)| (*i, m.clone())).collect();
-    k::develop(&sheet.clone(), &anchors).map(|d| d.clone())
-}
-
-/// Folds a developed sheet ([`crate::flat::fold`]): `roots` says where the first panel of
-/// each of the development's pieces lies in space.
-///
-/// # Errors
-/// The kernel's [`Refusal`]: a rule no sheet can have, a root for each piece missing, an anchor
-/// with no frame on its panel.
-pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, Refusal> {
-    let roots: Vec<k::Rigid3> = roots.iter().map(|x| x.clone()).collect();
-    let inner = k::fold(&sheet.clone(), &dev.clone(), &roots)?;
-    Ok(Fold {
-        places: inner.places.iter().map(|p| p.as_ref().map(|x| x.clone())).collect(),
-        bends: inner.bends.iter().map(|b| b.map(Bent)).collect(),
-        loops: inner.loops.iter().map(|x| x.clone()).collect(),
-        inner,
-    })
-}
-
-/// Where the edges of `a` cross those of `b` ([`crate::flat::crossings`]): each
-/// crossing's edge and parameter on either, and its point.
-#[must_use]
-pub fn crossings(a: &[Seg2], b: &[Seg2]) -> Vec<(usize, f64, usize, f64, Vec2)> {
-    k::crossings(&a.to_vec(), &b.to_vec()).into_iter().map(|(ia, u, ib, v, p)| (ia, u, ib, v, p.clone())).collect()
-}
-
-/// The surfaces of a contour flange's profile `segs`, `depth` into the material from them
-/// ([`crate::flat::offset_contour`]): each line shifted and each arc's radius changed,
-/// meeting again at every corner; the material lies right of the travel, or left when `flip`.
-/// Corners turning less than `smooth` radians meet on the common normal.
-///
-/// # Errors
-/// The kernel's [`ContourRefusal`]: why the shifted profile does not hold together.
-pub fn offset_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64) -> Result<Vec<Seg2>, ContourRefusal> {
-    k::offset_contour(&segs.to_vec(), depth, thickness, flip, smooth).map(|s| s.to_vec())
-}
-
-/// A closed profile `segs` moved `depth` across its plane ([`crate::flat::offset_closed_contour`]),
-/// as [`offset_contour`] moves an open one, the last piece meeting the first at a corner like any
-/// other: a lip's band edge.
-///
-/// # Errors
-/// The kernel's [`ContourRefusal`]: why the shifted profile does not hold together.
-pub fn offset_closed_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64) -> Result<Vec<Seg2>, ContourRefusal> {
-    k::offset_closed_contour(&segs.to_vec(), depth, thickness, flip, smooth).map(|s| s.to_vec())
-}
-
-/// A curve through `points` in order ([`crate::flat::curve_through`]): a line where they
-/// lie on one, else a clamped cubic spline through every one of them.
-#[must_use]
-pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
-    k::curve_through(points)
-}
-
-/// Where the flat is cut at one end of a bend's zone that a tear bend relief parts
-/// ([`crate::flat::tear_slit`]): along the zone's end from `from` (on the tangent line of
-/// the panel that runs on past it) toward `to` (on the tangent line of the panel that ends there),
-/// from `depth` back inside the panel that runs on out to the farthest corner of the ending
-/// panel's `outline` on the line square to its anchor `ends` at `at`, that panel laid in the flat
-/// by `place`. `None` when the zone's end has no way or no corner reaches past `from`.
-#[must_use]
-pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
-    k::tear_slit(from, to, depth, ends, at, outline, place)
-}
-
-/// The slit that parts two flanges at an inside corner of a panel ([`crate::flat::inside_corner_slit`]):
-/// where two straight edges of `region` meet at `corner`, running to `a` and to `b`, and the
-/// panel's material does not fill the angle between them. Its four corners, in turn round it;
-/// `None` where there is no inside corner.
-#[must_use]
-pub fn inside_corner_slit(region: &Region2, corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]> {
-    let r = region2(region);
-    k::inside_corner_slit(&r.outer, &r.holes, vec2(corner), vec2(a), vec2(b), gap, spread, depth).map(|s| s.map(record_vec2))
-}
-
-/// The straight stretch of `region`'s outline or holes that the edge from `a` to `b` is part of
-/// once a slit has shortened it ([`crate::flat::stretch_through`]), running `a`'s way to `b`'s.
-#[must_use]
-pub fn stretch_through(region: &Region2, a: Vec2, b: Vec2) -> Option<[Vec2; 2]> {
-    let r = region2(region);
-    k::stretch_through(&r.outer, &r.holes, vec2(a), vec2(b)).map(|s| s.map(record_vec2))
-}
-
-/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
-/// bend in space, and the tabs the cuts left of the zone, each with the panel it lies flat with.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HoleBend {
-    /// The zone in the flat.
-    pub zone: Zone,
-    /// Its bend in space.
-    pub bent: Bent,
-    /// The tabs, each with its panel.
-    pub tabs: Vec<(Region2, usize)>,
-}
-
-/// What each perforation hole of a sheet laid out flat takes out of the body
-/// ([`crate::flat::flat_hole_masses`]): the holes are circles (centre and radius) in the
-/// flat, whose plane lies in space at `flat`, and the sheet is `t` thick.
-///
-/// # Errors
-/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number, and a hole whose
-/// centre or radius is not a number or whose radius is not positive.
-pub fn flat_hole_masses(flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
-    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (c.clone(), r)).collect();
-    let masses = k::flat_hole_masses(&flat.clone(), &holes, t)?;
-    Ok(masses.iter().map(|x| x.clone()).collect())
-}
-
-/// What each perforation hole of a folded sheet `t` thick takes out of the body
-/// ([`crate::flat::hole_masses`]): the holes are circles (centre and radius) in the
-/// developed flat; `panels` are the sheet's panels by index, `material` each panel's material in
-/// the flat, and `bends` the bends' zones.
-///
-/// # Errors
-/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
-/// a hole whose centre or radius is not a number or whose radius is not positive, and the holes
-/// not supported yet.
-pub fn hole_masses(
-    panels: &[HolePanel],
-    material: &[(usize, Region2)],
-    bends: &[HoleBend],
-    holes: &[(Vec2, f64)],
-    t: f64,
-) -> Result<Vec<HoleMass>, HoleRefusal> {
-    let (panels, material, bends) = hole_sheet(panels, material, bends);
-    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (c.clone(), r)).collect();
-    let masses = k::hole_masses(&panels, &material, &bends, &holes, t)?;
-    Ok(masses.iter().map(|x| x.clone()).collect())
-}
-
-/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
-/// panel it goes through and its outline in the flat (a cut-out's loop), else `None`
-/// ([`crate::flat::cut_holes`]): the holes are circles
-/// (centre and radius) in the developed flat, each with its field and whether that field is cut
-/// into the solid; `panels`, `material` and `bends` as for [`hole_masses`]; `keep_out` regions no
-/// hole in the solid may meet (a bead's footprint).
-///
-/// # Errors
-/// The kernel's [`HoleRefusal`]: a hole whose centre or radius is not a number or whose radius is
-/// not positive, holes of two fields that meet in the solid, and one that meets a keep-out region.
-pub fn cut_holes(
-    panels: &[HolePanel],
-    material: &[(usize, Region2)],
-    bends: &[HoleBend],
-    holes: &[((Vec2, f64), u64, bool)],
-    keep_out: &[Region2],
-) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
-    let (panels, material, bends) = hole_sheet(panels, material, bends);
-    let holes: Vec<(k::Circle, u64, bool)> = holes.iter().map(|&((c, r), field, cut)| ((c.clone(), r), field, cut)).collect();
-    let keep_out: Vec<_> = keep_out.iter().map(|x| x.clone()).collect();
-    let cut = k::cut_holes(&panels, &material, &bends, &holes, &keep_out)?;
-    Ok(cut.into_iter().map(|h| h.map(|(i, outline)| (i, outline))).collect())
-}
-
-/// A sheet's panels, their material and its bends' zones in the kernel's own types, for its
-/// holes ([`hole_masses`], [`cut_holes`]).
-fn hole_sheet(
-    panels: &[HolePanel],
-    material: &[(usize, Region2)],
-    bends: &[HoleBend],
-) -> (Vec<k::HolePanel>, Vec<(usize, Region2)>, Vec<k::HoleBend>) {
-    let panels = panels.iter().map(|x| x.clone()).collect();
-    let material = material.iter().map(|(i, g)| (*i, g.clone())).collect();
-    let bends = bends
-        .iter()
-        .map(|b| k::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.iter().map(|(g, i)| (g.clone(), *i)).collect() })
-        .collect();
-    (panels, material, bends)
-}
-
-/// The middle of a bend's zone in the flat ([`crate::flat::zone_middle`]).
-#[must_use]
-pub fn zone_middle(zone: &Zone) -> Vec2 {
-    k::zone_middle(&zone.clone()).clone()
-}
-
-/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`
-/// ([`solidcore::prism::profile::Region2::extent_along`]).
+/// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`.
 #[must_use]
 pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)> {
     solidcraft_kernel::affine::region_extent_along(region, direction, eps)
 }
 
-/// Whether the lines of two bends in the flat cross ([`crate::flat::zones_cross`]).
-#[must_use]
-pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
-    k::zones_cross(&a.clone(), &b.clone())
-}
-
-/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs across it into the
-/// part `common` it shares with another piece: its overrun and their overlap
-/// ([`crate::flat::overlap_across`]).
-#[must_use]
-pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
-    let common: Vec<_> = common.iter().map(|x| x.clone()).collect();
-    k::overlap_across(&a.clone(), &common, &zone.clone())
-}
-
-/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
-/// is `zone`, and across it ([`crate::flat::shared_edge_ways`]).
-#[must_use]
-pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
-    k::shared_edge_ways(&a.clone(), &b.clone(), &zone.clone())
-}
-
-/// A developed sheet folded ([`fold`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Fold {
-    /// Where each panel's frame lies in space.
-    pub places: Vec<Option<Rigid3>>,
-    /// Where each joint's bend lies in space (none for a seam or a rip).
-    pub bends: Vec<Option<Bent>>,
-    /// Bends and seams that close a ring, where the fold reached both panels another way: how
-    /// far the joint itself would put its `b` panel from where the ring put it.
-    pub loops: Vec<Mismatch>,
-    inner: k::Fold,
-}
-
 impl Fold {
-    /// Where a point of panel `i`'s flat material goes, `depth` into the material.
-    #[must_use]
-    pub fn panel_point(&self, i: usize, p: Vec2, depth: f64) -> Option<Vec3> {
-        self.inner.panel_point(i, p.clone(), depth).map(|x| x.clone())
+    /// What bead `b` does to the folded solid of a sheet `t` thick: the footprint its panel's
+    /// faces leave open, in the flat, and its faces in space.
+    ///
+    /// # Errors
+    /// [`BeadRefusal`]: a section that does not fit, or a panel with no place.
+    pub fn bead_form(&self, b: &Bead, t: f64) -> Result<BeadForm, BeadRefusal> {
+        crate::flat::bead_form(self, b, t)
     }
 
-    /// The point of panel `i`'s surface at the parameters `q`, `depth` into the material.
-    #[must_use]
-    pub fn surface_point(&self, i: usize, q: Vec2, depth: f64) -> Option<Vec3> {
-        self.inner.surface_point(i, q.clone(), depth).map(|x| x.clone())
+    /// Bead `b` in the flat of a sheet `t` thick; with `mirror`, as a flat pattern is read.
+    ///
+    /// # Errors
+    /// [`BeadRefusal`]: a section that does not fit, or a panel with no place.
+    pub fn bead_outline(&self, b: &Bead, t: f64, mirror: bool) -> Result<BeadOutline, BeadRefusal> {
+        crate::flat::bead_outline(self, b, t, mirror)
     }
 
-    /// Where panel `i`'s neutral chart lies in the flat.
-    #[must_use]
-    pub fn placement(&self, i: usize) -> Option<Rigid2> {
-        self.inner.placement(i).as_ref().map(|x| x.clone())
+    /// Where a note `height` high along bead `b` stands in the flat: its anchor and its angle
+    /// (radians).
+    ///
+    /// # Errors
+    /// [`BeadRefusal`]: a section that does not fit, or a panel with no place.
+    pub fn bead_note(&self, b: &Bead, t: f64, mirror: bool, height: f64) -> Result<(Vec2, f64), BeadRefusal> {
+        crate::flat::bead_note(self, b, t, mirror, height)
     }
 
-    /// Where the point of panel `i`'s surface at the parameters `q` lies in the flat.
+    /// Where a straight line from `a` to `b` on the plane through `origin` with unit `normal` lies
+    /// in planar panel `i`'s chart: its ends, and whether the plane is the panel's far face.
     #[must_use]
-    pub fn flat_point(&self, i: usize, q: Vec2) -> Option<Vec2> {
-        self.inner.flat_point(i, q.clone()).map(|x| x.clone())
-    }
-
-    /// The parameters of panel `i`'s surface at a point of its flat material.
-    #[must_use]
-    pub fn param(&self, i: usize, p: Vec2) -> Option<Vec2> {
-        self.inner.param(i, p.clone()).map(|x| x.clone())
-    }
-
-    /// The surface panel `i` lies on.
-    #[must_use]
-    pub fn surface(&self, i: usize) -> Option<Surface> {
-        self.inner.surface(i).map(|x| x.clone())
-    }
-
-    /// A roll's axis: a point of it and its direction. `None` for a plane.
-    #[must_use]
-    pub fn axis(&self, i: usize) -> Option<(Vec3, Vec3)> {
-        self.inner.axis(i).map(|(p, d)| (p.clone(), d.clone()))
-    }
-}
-
-/// A bend in space, and its flat zone wrapped onto it ([`Fold::bends`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bent(k::Bent);
-
-impl Bent {
-    /// Where a point of the bend's flat zone goes, `depth` into the material.
-    #[must_use]
-    pub fn point(&self, p: Vec2, depth: f64) -> Vec3 {
-        self.0.point(p.clone(), depth).clone()
-    }
-
-    /// The point `along` the joint, turned `phi` round the bend from the `a` panel's tangent
-    /// line, `depth` into the material.
-    #[must_use]
-    pub fn at(&self, along: f64, phi: f64, depth: f64) -> Vec3 {
-        self.0.at(along, phi, depth).clone()
-    }
-
-    /// A point of the flat zone as its length along the joint and the angle it lies round the
-    /// bend from the `a` panel's tangent line.
-    #[must_use]
-    pub fn wrapped(&self, p: Vec2) -> (f64, f64) {
-        self.0.wrapped(p.clone())
-    }
-
-    /// Whether the flat line from `a` to `b` runs straight across the bend, so that it folds to
-    /// an arc round the bend's axis.
-    #[must_use]
-    pub fn straight_across(&self, a: Vec2, b: Vec2) -> bool {
-        self.0.straight_across(a.clone(), b.clone())
-    }
-
-    /// Where a point of space lies in the bend: the point of the flat zone whose fiber runs
-    /// through it, how deep it lies, and the way deeper. `None` on the bend's axis.
-    #[must_use]
-    pub fn unwrapped(&self, p: Vec3) -> Option<(Vec2, f64, Vec3)> {
-        self.0.unwrapped(p.clone()).map(|(flat, depth, deeper)| (flat.clone(), depth, deeper.clone()))
-    }
-
-    /// A point of the bend's axis and its direction.
-    #[must_use]
-    pub fn axis(&self) -> (Vec3, Vec3) {
-        let (p, d) = self.0.axis();
-        (p.clone(), d.clone())
-    }
-
-    /// How far the bend turns, in radians.
-    #[must_use]
-    pub fn angle(&self) -> f64 {
-        self.0.angle()
-    }
-
-    /// The joint's way in the flat (from the `a` panel's side).
-    #[must_use]
-    pub fn flat_way(&self) -> Vec2 {
-        self.0.flat_way().clone()
+    pub fn line_in_chart(&self, i: usize, t: f64, origin: Vec3, normal: Vec3, a: Vec3, b: Vec3) -> Option<(Vec2, Vec2, bool)> {
+        let place = self.places.get(i).copied().flatten()?;
+        crate::flat::line_in_chart(&place, t, origin, normal, a, b)
     }
 }
 
@@ -458,34 +90,34 @@ pub trait Rigid2Ops: Sized {
 
 impl Rigid2Ops for Rigid2 {
     fn turn(angle: f64) -> Rigid2 {
-        (&k::Rigid2::turn(angle)).clone()
+        Rigid2::turn(angle)
     }
     fn onto(from: Vec2, from_dir: Vec2, to: Vec2, to_dir: Vec2) -> Option<Rigid2> {
-        k::Rigid2::onto(from.clone(), from_dir.clone(), to.clone(), to_dir.clone()).map(|m| m.clone())
+        Rigid2::onto(from, from_dir, to, to_dir)
     }
     fn angle(&self) -> f64 {
-        self.clone().angle()
+        self.angle()
     }
     fn vector(&self, v: Vec2) -> Vec2 {
-        (self.clone().vector(v.clone())).clone()
+        self.vector(v)
     }
     fn point(&self, p: Vec2) -> Vec2 {
-        (self.clone().point(p.clone())).clone()
+        self.point(p)
     }
     fn then(&self, next: &Rigid2) -> Rigid2 {
-        (&self.clone().then(&next.clone())).clone()
+        self.then(next)
     }
     fn inverse(&self) -> Rigid2 {
-        (&self.clone().inverse()).clone()
+        self.inverse()
     }
     fn seg(&self, s: &Seg2) -> Seg2 {
-        (&self.clone().seg(&s.clone())).clone()
+        self.seg(s)
     }
     fn loop2(&self, l: &Loop2) -> Loop2 {
-        self.clone().loop2(l)
+        self.loop2(l)
     }
     fn region(&self, r: &Region2) -> Region2 {
-        (&self.clone().region(&r.clone())).clone()
+        self.region(r)
     }
 }
 
@@ -511,22 +143,22 @@ pub trait Rigid3Ops: Sized {
 
 impl Rigid3Ops for Rigid3 {
     fn frame(origin: Vec3, x: Vec3, y: Vec3) -> Option<Rigid3> {
-        k::Rigid3::frame(origin.clone(), x.clone(), y.clone()).map(|m| m.clone())
+        Rigid3::frame(origin, x, y)
     }
     fn vector(&self, v: Vec3) -> Vec3 {
-        (self.clone().vector(v.clone())).clone()
+        self.vector(v)
     }
     fn point(&self, p: Vec3) -> Vec3 {
-        (self.clone().point(p.clone())).clone()
+        self.point(p)
     }
     fn then(&self, next: &Rigid3) -> Rigid3 {
-        (&self.clone().then(&next.clone())).clone()
+        self.then(next)
     }
     fn inverse(&self) -> Rigid3 {
-        (&self.clone().inverse()).clone()
+        self.inverse()
     }
     fn angle_to(&self, other: &Rigid3) -> f64 {
-        self.clone().angle_to(&other.clone())
+        self.angle_to(&other)
     }
 }
 
@@ -540,10 +172,10 @@ pub trait BendOps {
 
 impl BendOps for Bend {
     fn allowance(&self, thickness: f64, k_factor: f64) -> f64 {
-        self.clone().allowance(thickness, k_factor)
+        self.allowance(thickness, k_factor)
     }
     fn setback(&self, thickness: f64) -> f64 {
-        self.clone().setback(thickness)
+        self.setback(thickness)
     }
 }
 
@@ -556,7 +188,7 @@ pub trait LapOps {
 
 impl LapOps for Lap {
     fn cuts(&self, turn: f64, thickness: f64) -> (f64, f64) {
-        (*self).clone().cuts(turn, thickness)
+        (*self).cuts(turn, thickness)
     }
 }
 
@@ -569,86 +201,10 @@ pub mod hermite {
     pub use solidcraft_kernel::developables::{ROUNDING, Smooth, cubic, fourth, nodes, remainder, smooth_pieces};
 }
 
-impl Fold {
-    /// What bead `b` does to the folded solid of a sheet `t` thick
-    /// ([`crate::flat::bead_form`]): the footprint its panel's faces leave open, in the
-    /// flat, and its faces in space, each with what it is.
-    ///
-    /// # Errors
-    /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_form(&self, b: &Bead, t: f64) -> Result<BeadForm, BeadRefusal> {
-        k::bead_form(&self.inner, &b.clone(), t).map(|f| f.clone())
-    }
-
-    /// Bead `b` in the flat of a sheet `t` thick ([`crate::flat::bead_outline`]): its
-    /// footprint, its centreline, its crown, and how a note along it is written; with `mirror`,
-    /// in the flat as a flat pattern is read (mirrored across its x axis).
-    ///
-    /// # Errors
-    /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_outline(&self, b: &Bead, t: f64, mirror: bool) -> Result<BeadOutline, BeadRefusal> {
-        k::bead_outline(&self.inner, &b.clone(), t, mirror).map(|o| o.clone())
-    }
-
-    /// Where a note `height` high along bead `b` stands in the flat of a sheet `t` thick
-    /// ([`crate::flat::bead_note`]): its anchor and its angle (radians); with `mirror`,
-    /// as a flat pattern is read.
-    ///
-    /// # Errors
-    /// The kernel's [`BeadRefusal`]: a section that does not fit, or a panel with no place.
-    pub fn bead_note(&self, b: &Bead, t: f64, mirror: bool, height: f64) -> Result<(Vec2, f64), BeadRefusal> {
-        k::bead_note(&self.inner, &b.clone(), t, mirror, height).map(|(p, a)| (p.clone(), a))
-    }
-
-    /// Where a straight line from `a` to `b`, drawn on the plane through `origin` with unit
-    /// normal `normal`, lies in planar panel `i`'s chart, in a sheet `t` thick
-    /// ([`crate::flat::line_in_chart`]): its ends, and whether the plane is the panel's
-    /// far face. None where the plane is neither of its faces, or the panel has no place.
-    #[must_use]
-    pub fn line_in_chart(&self, i: usize, t: f64, origin: Vec3, normal: Vec3, a: Vec3, b: Vec3) -> Option<(Vec2, Vec2, bool)> {
-        let place = self.inner.places.get(i).copied().flatten()?;
-        k::line_in_chart(&place, t, origin.clone(), normal.clone(), a.clone(), b.clone()).map(|(p, q, far)| (p.clone(), q.clone(), far))
-    }
-}
-
-/// Bead `b`'s footprint in its panel's chart, counter-clockwise, on a sheet `t` thick
-/// ([`crate::flat::bead_footprint`]).
-///
-/// # Errors
-/// The kernel's [`BeadRefusal`]: a section that does not fit.
-pub fn bead_footprint(b: &Bead, t: f64) -> Result<[Vec2; 4], BeadRefusal> {
-    k::bead_footprint(&b.clone(), t).map(|f| f.map(|x| x.clone()))
-}
-
-/// Where bead `b`'s footprint, on a sheet `t` thick, lies against the outline `l` in its panel's
-/// chart, coming within `near` of it counting as meeting it
-/// ([`crate::flat::bead_against`]).
-///
-/// # Errors
-/// The kernel's [`BeadRefusal`]: a section that does not fit, or an outline it cannot place.
-pub fn bead_against(b: &Bead, t: f64, l: &Loop2, near: f64) -> Result<BeadAgainst, BeadRefusal> {
-    k::bead_against(b, t, l, near)
-}
-
-/// Whether the segment from `a` to `b` lies wholly in `region`
-/// ([`crate::flat::segment_in_region`]). None where it cannot be decided.
-#[must_use]
-pub fn segment_in_region(region: &Region2, a: Vec2, b: Vec2) -> Option<bool> {
-    k::segment_in_region(&region.clone(), a.clone(), b.clone())
-}
-
-/// The flanks' angle (radians) of a bead `depth` deep and `width` wide that leaves a crown
-/// `crown_width` wide ([`crate::flat::bead_flank_angle`]).
-///
-/// # Errors
-/// The kernel's [`BeadRefusal`]: a crown width not at least 0 and less than the width.
-pub fn bead_flank_angle(depth: f64, width: f64, crown_width: f64) -> Result<f64, BeadRefusal> {
-    k::bead_flank_angle(depth, width, crown_width)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::Anchor;
 
     #[test]
     fn a_tear_slit_on_record_values_is_the_kernels() {
