@@ -4676,8 +4676,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                     });
                 }
                 let chip_rect = chip.rect;
+                let input_hint = if let Some(id) = inp.tip {
+                    solidcraft_ui_text::tr_by_id(id).to_string()
+                } else {
+                    format!("{} (click to pick into this input)", hint(inp))
+                };
                 let tooltip = if let Some(reference) = stored_reference {
-                    reference.to_string()
+                    if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{input_hint}") } else { reference.to_string() }
                 } else if custom_axis {
                     if let Some(axis) = stored_revolve_axis(&d.kind) {
                         match axis.get("at") {
@@ -4692,12 +4697,21 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                     } else {
                         hint(inp).to_string()
                     }
-                } else if let Some(id) = inp.tip {
-                    solidcraft_ui_text::tr_by_id(id).to_string()
+                } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
+                    // Single-selection chips clip long body/face labels to the narrow control
+                    // column; hovering shows the full picked label above the input hint (#25363).
+                    format!("{selected_text}\n{input_hint}")
                 } else {
-                    format!("{} (click to pick into this input)", hint(inp))
+                    input_hint
                 };
-                if chip.backing_on_hover_text(tooltip).clicked() {
+                let chip_response = chip.backing_on_hover_text(tooltip);
+                if !inp.multi
+                    && chip_response.hovered()
+                    && let Some(item) = inp.items.first()
+                {
+                    hovered = Some((i, item.clone()));
+                }
+                if chip_response.clicked() {
                     activate = Some(i);
                     surrender_keyboard_focus(ui);
                 }
