@@ -6498,7 +6498,6 @@ fn a_vertex_on_an_edge_off_its_face_covers_its_gap_from_the_face() {
         for v in bottom {
             assert_eq!(v.tolerance, uncertainty, "{lift}: {v:?}");
         }
-        assert!(s.notes.iter().any(|n| n.starts_with("4 vertices at the ends of edges off their faces")), "{:?}", s.notes);
         // Trusted, so the kernel's healer leaves the tolerances as the reader made them.
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();

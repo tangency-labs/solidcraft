@@ -96,8 +96,8 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// keeps its tolerance and the check names the gap, as before. Run on the finished, validated
 /// record, so the reader's own decisions (vertices joined, poles, seams) keep the reach they were
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
-/// Returns how many vertices it raised.
-fn cover_use_ends(brep: &mut Brep, stated: f64) -> usize {
+/// The edges whose gaps these are are named in the body's note already (`raised_edges`).
+fn cover_use_ends(brep: &mut Brep, stated: f64) {
     let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
     let mut need = vec![0.0f64; brep.vertices.len()];
     // Each vertex's distance to the nearest vertex it shares an edge with.
@@ -137,14 +137,11 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) -> usize {
         }
     }
     let limit = MAX_TOLERANCE.min(VERTEX_GROWTH_RATIO * brep.tolerance);
-    let mut raised = 0;
     for ((x, cover), apart) in brep.vertices.iter_mut().zip(need).zip(apart) {
         if cover > x.tolerance && cover < limit && 0.5 * cover < apart {
             x.tolerance = cover;
-            raised += 1;
         }
     }
-    raised
 }
 
 /// Intervals an edge's curve is measured over against each face's surface it bounds.
@@ -1499,12 +1496,7 @@ impl<'t> Assembly<'t> {
         }
         solidcore_ops::record_check::validate_file(&brep, self.source_bytes)
             .map_err(|e| if e.contains("the file is valid but too large") { e } else { format!("the record is invalid: {e}") })?;
-        let covered = cover_use_ends(&mut brep, self.stated);
-        if covered > 0 {
-            notes.push(format!(
-                "{covered} vertices at the ends of edges off their faces' surfaces given the tolerance their gaps from those faces need"
-            ));
-        }
+        cover_use_ends(&mut brep, self.stated);
         // A disagreement on a face names the file's face too, so a reader can leave it out.
         solidcore_ops::record_check::agreement(&brep).map_err(|e| {
             use solidcore_ops::record_check::Record;
