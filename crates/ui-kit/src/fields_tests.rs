@@ -395,6 +395,99 @@ fn multiline_text_retains_focus_id_and_three_line_geometry() {
 }
 
 #[test]
+fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
+    use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};
+
+    for multiline in [false, true] {
+        let ctx = context();
+        let id = egui::Id::unique("text_overflow");
+        let original = if multiline {
+            (1..=20).map(|i| format!("Line {i:02}")).collect::<Vec<_>>().join("\n")
+        } else {
+            format!("Start {} End", "0123456789 ".repeat(12))
+        };
+        let mut value = original.clone();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 1.0 / 30.0;
+            let mut field = Rect::NOTHING;
+            let mut next = Rect::NOTHING;
+            let output = raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let at = Rect::from_min_size(ui.cursor().min + vec2(600.0, 0.0), vec2(280.0, 300.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                    scope(ui, |ui| {
+                        if multiline {
+                            field = multiline_text_field(ui, "Text", id, &mut value).rect;
+                        } else {
+                            row(ui, "Text", |ui| {
+                                // Finish is drawn right-to-left to leave space for its picker.
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_space(row_height());
+                                    scrollable_text_field(ui, &mut value, "");
+                                });
+                            });
+                            field = registry::rect_of("dialog:widget:Text").unwrap();
+                        }
+                        row(ui, "Next", |_| {});
+                        next = registry::rect_of("dialog:row:Next").unwrap();
+                    })
+                });
+            });
+            let text = text_shapes(&output).find(|text| text.galley.text() == original).unwrap();
+            (field, next, text.pos, text.galley.rect.size())
+        };
+        let wheel = |delta| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta,
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        };
+        let (field, _, first, _) = draw(vec![]);
+        assert!(first.x >= field.left() && first.x - field.left() < row_height(), "the first text starts at the left of the field");
+        let at = field.center();
+        draw(pointer(at, true));
+        draw(pointer(at, false));
+        let (field, next, start, _) = draw(vec![]);
+        let axis = usize::from(multiline);
+        assert_eq!(field.height(), row_height() * if multiline { 3.0 } else { 1.0 });
+        assert!(next.top() >= field.bottom() && next.top() - field.bottom() < row_height(), "the next row follows the viewport, not the text");
+        let (along, across) = if multiline { (vec2(0.0, -60.0), vec2(-60.0, 0.0)) } else { (vec2(-60.0, 0.0), vec2(0.0, -60.0)) };
+        draw(vec![wheel(across)]);
+        assert_eq!(draw(vec![]).2, start, "the other axis must not scroll the field");
+        draw(vec![wheel(along)]);
+        let (scrolled_field, scrolled_next, scrolled, _) = draw(vec![]);
+        assert_eq!((scrolled_field, scrolled_next), (field, next));
+        assert!(scrolled[axis] < start[axis], "wheel moves the text inside its fixed viewport, multiline={multiline}");
+
+        let modifiers = if multiline { Modifiers::CTRL | Modifiers::COMMAND } else { Modifiers::NONE };
+        let boundary = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        draw(boundary(Key::End));
+        for _ in 0..15 {
+            draw(vec![]);
+        }
+        let (_, _, end, text_size) = draw(vec![]);
+        assert!(end[axis] < scrolled[axis], "End scrolls to the caret, multiline={multiline}");
+        let last = end[axis] + text_size[axis];
+        assert!(last > field.min[axis] && last <= field.max[axis] + 1.0, "the end of the text is visible, multiline={multiline}");
+
+        for (key, away, wanted) in [(Key::End, -along, end), (Key::Home, along, start)] {
+            draw(boundary(key));
+            draw(vec![wheel(away * 10.0)]);
+            for _ in 0..15 {
+                draw(vec![]);
+            }
+            let hidden = draw(vec![]).2;
+            assert!((hidden[axis] - wanted[axis]).abs() > field.size()[axis]);
+            draw(boundary(key));
+            let revealed = draw(vec![]).2;
+            assert!((revealed[axis] - wanted[axis]).abs() < row_height(), "{key:?} reveals the unchanged caret, multiline={multiline}");
+        }
+        assert_eq!(value, original, "scrolling and caret motion do not edit the text");
+    }
+}
+
+#[test]
 fn searchable_dropdown_filters_selects_and_accepts_custom_values() {
     for custom in [false, true] {
         let ctx = crate::test_support::context();

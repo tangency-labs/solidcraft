@@ -42,7 +42,7 @@ fn common_values_in(locale: solidcraft_ui_text::Locale) -> Vec<String> {
 
 /// The finish's text field with its pick list at the right. Returns whether the text changed.
 /// `id` keeps the list's state apart from other finish fields.
-pub fn editor(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
+pub fn editor(ui: &mut egui::Ui, id: &str, value: &mut String, text_field: impl FnOnce(&mut egui::Ui, &mut String, &str) -> (bool, bool)) -> bool {
     let was = value.clone();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui_kit::compact_dropdown_menu(ui, ("sc_finish_common", id), tr!("ui.finish.pick"), |ui| {
@@ -55,7 +55,7 @@ pub fn editor(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
                 }
             }
         });
-        ui_kit::text_field(ui, value, "");
+        text_field(ui, value, "");
     });
     *value != was
 }

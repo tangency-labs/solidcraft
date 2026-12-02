@@ -7,8 +7,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
 
 use crate::{EngineError, Session};
@@ -297,6 +298,41 @@ fn cylinder(s: &Session) -> (solidcraft_doc::PointExpr, Vec<solidcraft_doc::Hole
 /// references.
 fn standing(references: Value) -> Value {
     json!({"base": [30, 25, 10], "axis": [0, 0, 1], "radius": 3, "height": 5, "operation": "join", "name": "C", "references": references})
+}
+
+#[test]
+fn reference_distances_keep_their_names_when_edges_are_reordered_or_removed() {
+    let left = json!({"edge": [0, 20, 10], "distance": "5"});
+    let front = json!({"edge": [25, 0, 10], "distance": "8"});
+    let refs = json!([left, front]);
+    for (command, params, name) in [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs), "C")] {
+        let mut s = plate();
+        run(&mut s, command, params);
+        let names = |s: &Session| {
+            let f = s.doc.find_feature(name).unwrap();
+            f.kind
+                .inputs()
+                .into_iter()
+                .zip(&f.param_names)
+                .filter(|((label, _, _), _)| *label == "Reference distance")
+                .map(|(_, name)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let original = names(&s);
+        let [left_name, front_name] = original.as_slice() else { panic!("expected two distances: {original:?}") };
+        run(&mut s, "parameters.add", json!({"name": "left_clearance", "expression": left_name}));
+        // Old designs may have missing edge names. Pick a different point on the same left edge.
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().edge_names[0].clear();
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front, {"edge": [0, 30, 10], "distance": "5"}]}}));
+        assert_eq!(names(&s), [front_name.clone(), left_name.clone()]);
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [left]}}));
+        assert_eq!(names(&s).as_slice(), std::slice::from_ref(left_name));
+        assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "left_clearance"}))["value"], 5.0);
+        // Replacing the remaining reference with another edge must give it a fresh distance.
+        run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front]}}));
+        assert_ne!(&names(&s)[0], left_name);
+    }
 }
 
 /// The cylinder (Ø6, from z = 10 to 15) stands about (x, y): solid on its axis and up to 2 mm
@@ -616,6 +652,36 @@ fn plate_with_boss() -> Session {
 /// (picked at its +x side) moved by `offset`.
 fn on_boss(offset: Value) -> Value {
     json!({"position": [21, 16, 15], "diameter": 5, "depth": 4, "name": "H", "references": [{"circle": [28, 15, 15], "offset": offset}]})
+}
+
+#[test]
+fn circle_offset_parameters_follow_the_same_rim_through_a_redefine() {
+    let mut s = plate_with_boss();
+    run(&mut s, "solid.hole", on_boss(json!([1, 2])));
+    let offsets = |s: &Session| {
+        let f = s.doc.find_feature("H").unwrap();
+        f.kind
+            .inputs()
+            .into_iter()
+            .zip(&f.param_names)
+            .filter(|((label, _, _), _)| matches!(*label, "Offset X" | "Offset Y"))
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = offsets(&s);
+    assert_eq!(original.len(), 2);
+    for (rim_height, same_rim) in [(15, true), (10, false)] {
+        let mut params = on_boss(json!([2, 1]));
+        params["references"][0]["circle"] = json!([20, 23, rim_height]);
+        run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params}));
+        if same_rim {
+            assert_eq!(offsets(&s), original);
+        } else {
+            let replaced = offsets(&s);
+            assert_eq!(replaced.len(), 2);
+            assert!(replaced.iter().all(|name| !name.is_empty() && !original.contains(name)));
+        }
+    }
 }
 
 #[test]
