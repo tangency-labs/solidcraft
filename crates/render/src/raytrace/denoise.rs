@@ -7,8 +7,8 @@ use crate::job::{
     CancelToken, DenoiseGuideClass as GuideClass, DielectricBoundary, DielectricOptions, ImageRequest, RaytraceOptions, ReflectionMode, Result,
     denoise::{Guide, SurfaceGuide},
 };
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 
 #[derive(Clone, Copy)]
 pub(super) enum GlassCertification<'a> {

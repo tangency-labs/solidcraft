@@ -848,6 +848,7 @@ pub const SECTIONS: &[Section] = &[
             "view.ground_shadow",
             "view.navigation_bar",
             "view.browser",
+            "view.timeline",
             "view.ribbon_tabs_only",
         ],
     },
@@ -1562,6 +1563,8 @@ mod tests {
             updates: None,
             themes: Vec::new(),
             screen: None,
+            screen_shader: None,
+            screen_frames: false,
         }
     }
 

@@ -468,6 +468,143 @@ fn a_ball_written_as_a_cap_and_the_rest_round_it_imports_whole() {
     }
 }
 
+/// A ring, a torus of radii 20 and 5 about z cut flat by the plane x = 23 (#25090): two faces
+/// sharing one closed spline edge, the flat inside it and the rest of the torus outside it. The
+/// torus face's one loop runs clockwise about the torus, so it bounds all of the torus but the
+/// cap the flat cuts off; beside a plane rather than a torus, it was read as that cap turned
+/// over and the solid came in with no volume. It reads as one closed body of two faces; the
+/// spline edge and the torus face's two seams (round the axis and round the tube, through one
+/// new vertex) as its edges; that vertex and the spline's. Its volume is the torus's,
+/// 2π²·20·5², less the cap's, ∫ from ρ = 23 to 25 of the tube's height 2·√(25 − (ρ − 20)²) times
+/// the arc ρ·2·acos(23/ρ) of the circle of radius ρ past the plane: with ρ = 24 − cos θ, which
+/// takes away the square roots at both ends, Gauss–Legendre quadrature gives 131.0363616589 at
+/// 50 to 400 points alike. The file's spline lies within 1.26e-4 mm of the torus along its
+/// 45.69 mm, so the body differs from the exact ring only in a strip that narrow along the flat's
+/// edge; allowing that strip right through the tube, 45.69 × 1.26e-4 × 10 < 0.06 mm³. That gap
+/// is more than the 1e-5 mm the file states, so the body is still noted as needing repair, as
+/// the same ring written with the torus's seams as an extra bound is.
+#[test]
+fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 3, 2, 1));
+    let volume = 2.0 * PI * PI * 20.0 * 25.0 - 131.036_361_658_9;
+    assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
+}
+
+/// The same on a sphere (#25090): a ball of radius 5 cut flat by the plane z = 3, written as the
+/// flat disc of radius 4 and the rest of the sphere sharing the disc's circle. With the sphere's
+/// axis along x or y the circle winds round neither its axis nor a pole, so the sphere face is
+/// the outside of its one loop beside a plane; along z the circle is a latitude, read so before.
+/// Each reads as one closed body of two faces; the circle and the rest's seam from it to the pole
+/// the rest covers as its edges; the circle's vertex and that pole. Volume 4/3·π·5³ less the
+/// cap's π·2²·(3·5 − 2)/3, so 448π/3; area 4π·5² less the cap's 2π·5·2 plus the disc's 16π, so
+/// 96π.
+#[test]
+fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
+    use std::f64::consts::PI;
+    let (volume, area) = (448.0 * PI / 3.0, 96.0 * PI);
+    for (what, axis, reference) in [("x", "1.,0.,0.", "0.,0.,1."), ("y", "0.,1.,0.", "1.,0.,0."), ("z", "0.,0.,1.", "1.,0.,0.")] {
+        let t = ball_cut_flat("0.,0.,1.", ".T.", ".F.", axis, reference);
+        let imp = step_import(&t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(
+            !imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out") || w.contains("needs repair")),
+            "{what}: {:?}",
+            imp.warnings
+        );
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 2, 2, 1), "{what}");
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-6, "{what}: area {} vs {area}", m.area);
+    }
+}
+
+/// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
+/// radius 4 about +z (run counter-clockwise about +z): the flat, on the plane with normal
+/// `normal`, its loop the circle run `flat`; the sphere about `axis` (x axis `reference`), its
+/// loop the circle run `rest`.
+fn ball_cut_flat(normal: &str, flat: &str, rest: &str, axis: &str, reference: &str) -> String {
+    let mut t = String::from(HEAD);
+    t += &format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,3.));
+#2=DIRECTION('',({normal}));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=PLANE('',#4);
+"
+    );
+    t += "#26=DIRECTION('',(0.,0.,1.));
+#27=AXIS2_PLACEMENT_3D('',#1,#26,#3);
+#6=CIRCLE('',#27,4.);
+";
+    t += "#7=CARTESIAN_POINT('',(4.,0.,3.));
+#8=VERTEX_POINT('',#7);
+#9=EDGE_CURVE('',#8,#8,#6,.T.);
+";
+    t += &format!(
+        "#10=ORIENTED_EDGE('',*,*,#9,{flat});
+#11=EDGE_LOOP('',(#10));
+#12=FACE_OUTER_BOUND('',#11,.T.);
+#13=ADVANCED_FACE('Flat',(#12),#5,.T.);
+"
+    );
+    t += &format!(
+        "#14=CARTESIAN_POINT('',(0.,0.,0.));
+#15=DIRECTION('',({axis}));
+#16=DIRECTION('',({reference}));
+#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);
+#18=SPHERICAL_SURFACE('',#17,5.);
+"
+    );
+    t += &format!(
+        "#19=ORIENTED_EDGE('',*,*,#9,{rest});
+#20=EDGE_LOOP('',(#19));
+#21=FACE_OUTER_BOUND('',#20,.T.);
+#22=ADVANCED_FACE('Rest',(#21),#18,.T.);
+"
+    );
+    t += "#23=CLOSED_SHELL('',(#13,#22));
+#24=MANIFOLD_SOLID_BREP('Ball',#23);
+#25=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#24),#70);
+";
+    t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// A plane beside a sphere face whose one loop runs clockwise settles nothing where it does not
+/// confirm the loop's way round (#25090), and the sphere face stays the patch its loop encloses:
+/// a dome, the sphere above z = 3 (axis along x, so the circle winds round neither its axis nor
+/// a pole), with the flat facing −z and the dome's loop run the same way as the flat's (the
+/// file's loop the wrong way round); and the flat facing −z with its loop run clockwise about its
+/// normal (the flat the wrong way round), the sphere's loop the other way from it, clockwise
+/// round the dome. Neither is completed into the rest of the sphere: the sphere face stays the
+/// patch above the plane its loop encloses, which with the disc bounds the dome whichever way
+/// the reader turns the two, 52π/3, the cap of height 2 of a sphere of radius 5,
+/// π·2²·(3·5 − 2)/3.
+#[test]
+fn a_plane_that_does_not_confirm_a_sphere_faces_loop_leaves_it_the_patch() {
+    use std::f64::consts::PI;
+    let volume = 52.0 * PI / 3.0;
+    for (what, normal, flat, rest) in
+        [("the dome's loop run like the flat's", "0.,0.,-1.", ".F.", ".F."), ("the flat clockwise", "0.,0.,-1.", ".T.", ".F.")]
+    {
+        let t = ball_cut_flat(normal, flat, rest, "1.,0.,0.", "0.,0.,1.");
+        let imp = step_import(&t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(!imp.warnings.iter().any(|w| w.contains("outside of their loops")), "{what}: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}: {:?}", m.volume, imp.warnings);
+    }
+}
+
 /// Two rings (tori about z: R 20 at the origin and R 30 at x = 52, both r 5) written as one
 /// body or as their overlap, each of the two faces a torus less or within a disc cut out of it
 /// by the curve the surfaces meet in: two cubic B-spline edges between (21, 0, ±4.899), built
@@ -4081,6 +4218,53 @@ fn a_cylinder_whose_rim_lies_a_little_off_its_wall_keeps_its_wall() {
     // Between the cylinder's volume and that of one as wide as the upper rim.
     let (low, high) = (std::f64::consts::PI * 10.0 * 10.0 * 5.0, std::f64::consts::PI * 10.0002 * 10.0002 * 5.0);
     assert!(m.volume > low * (1.0 - 1e-6) && m.volume < high * (1.0 + 1e-6), "volume {} outside {low}..{high}", m.volume);
+}
+
+/// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
+/// about z from z = 0 up to the plane z = 20 + x / 2, whose upper rim (an ellipse, a closed
+/// rational cubic spline) is two edges between two vertices 1.1 µm and 3.3 µm before the
+/// spline's seam, in a file stating 0.01 mm: one from the nearer through the seam and round to
+/// the farther, one the 2.2 µm between them, as another kernel writes a rim it has split a hair
+/// from its curve's start (#12859). Both vertices are within the file's uncertainty of the seam,
+/// so the long edge was taken for a few µm across the seam and refused ("a short edge across a
+/// closed spline's seam"), and the top and the wall were left out. It reads whole: the plane
+/// cuts the cylinder at a mean height of 20, so its volume is π 10² 20.
+#[test]
+fn a_rim_written_as_two_edges_between_two_vertices_at_its_splines_seam_keeps_its_faces() {
+    let text = include_str!("../../../../tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 3);
+    let volume = std::f64::consts::PI * 10.0 * 10.0 * 20.0;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// `tube_patch_shorter_than_its_face` (tests/step-regressions): a tube from z = -0.005 to
+/// z = 10.005 whose section is the square of side 20 with each corner rounded by the parabola
+/// touching its two sides at their middles (a closed quadratic B-spline), in a file stating
+/// 1 µm. Its wall is a spline patch closed round the tube that runs from z = 0 to z = 10 only:
+/// the face is 5 µm longer than the patch at each end, its rims and its seam's ends on the
+/// patch continued, as another kernel writes a face held on a longer patch (#12859). Closing
+/// the wall's loop round the patch asked whether the seam's ends are at a pole, which is refused
+/// that far past the knot range ("OffRangeBeyondReach"), and the wall was left out. It reads
+/// whole, the patch continued to its rims. Between a parabola's arc and the two legs of its
+/// polygon lies a third of the polygon's triangle: at each corner, with legs of 10 and 10,
+/// 50 / 3, four times, off the square's 400. The section is 1000 / 3, the volume that times
+/// 10.01.
+#[test]
+fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
+    let text = include_str!("../../../../tests/step-regressions/tube_patch_shorter_than_its_face.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_surface(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 3);
+    let volume = 1000.0 / 3.0 * 10.01;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
 /// A cylinder of radius 5 and height 4 as a general placement writes one (#18779): its wall an
@@ -8310,4 +8494,188 @@ fn an_inside_out_closed_solid_is_imported_facing_out() {
         assert_eq!(body.body.classify_point(Vec3::new(5.0, 10.0, 15.0)).unwrap(), crate::PointClass::Inside);
         assert_eq!(body.body.classify_point(Vec3::new(50.0, 10.0, 15.0)).unwrap(), crate::PointClass::Outside);
     }
+}
+
+// The CAx-IF geometric validation properties a file states for its parts (volume, surface area,
+// centre), checked against the bodies our reader built. Expected figures come from the parts'
+// own dimensions: the washer of `tests/step-conformance` is a ring 20 mm out, 5 mm in and 3 mm
+// thick standing on z = 0 (volume 1125π mm³, area 900π mm², centre (0, 0, 1.5) mm), and the
+// placed cylinder is 10 mm round and 30 mm high (centre (0, 0, 15) mm in its own coordinates).
+
+const WASHER: &str = include_str!("../../../../tests/step-conformance/washer.step");
+
+/// `text` with `entities` added at the end of its data section.
+fn stating(text: &str, entities: &str) -> String {
+    let at = text.rfind("ENDSEC;").unwrap();
+    format!("{}{entities}{}", &text[..at], &text[at..])
+}
+
+/// A validation property on `target` (a `PRODUCT_DEFINITION_SHAPE` or a `SHAPE_ASPECT`) stating
+/// a volume of `volume` mm³ and a centre at `centre` mm, numbered from #300.
+fn volume_and_centre(target: u64, volume: f64, centre: [f64; 3]) -> String {
+    let [x, y, z] = centre;
+    format!(
+        "#300=PROPERTY_DEFINITION('geometric validation property','volume and centre',#{target});\n\
+         #301=REPRESENTATION('',(#302,#303),#5);\n\
+         #302=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE({volume:?}),#304);\n\
+         #303=CARTESIAN_POINT('centre point',({x:?},{y:?},{z:?}));\n\
+         #304=DERIVED_UNIT((#305));\n#305=DERIVED_UNIT_ELEMENT(#1,3.);\n\
+         #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n"
+    )
+}
+
+/// What the import says about the figures its file states for its parts, in the order of its
+/// warnings (sorted by their words).
+fn stated_issues(text: &str) -> Vec<String> {
+    let imp = step_import(text).unwrap();
+    let about = |w: &str| w.contains("the file states") || w.contains("was not checked");
+    let issues: Vec<String> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::File && about(&i.detail)).map(|i| i.detail.clone()).collect();
+    let warned: Vec<&String> = imp.warnings.iter().filter(|w| about(w)).collect();
+    assert_eq!(warned, issues.iter().collect::<Vec<_>>(), "the import's warnings say each once");
+    issues
+}
+
+/// A part whose body measures what its file states imports with no warning about it; one whose
+/// file states another volume, surface area or centre is named, with both figures and how far
+/// they are apart.
+#[test]
+fn a_part_that_measures_other_than_its_file_says_is_named() {
+    let pi = std::f64::consts::PI;
+    let (v, c) = (1125.0 * pi, [0.0, 0.0, 1.5]);
+    assert_eq!(stated_issues(&stating(WASHER, &volume_and_centre(13, v, c))), Vec::<String>::new(), "the washer as its file states it");
+    let volume = stated_issues(&stating(WASHER, &volume_and_centre(13, v * 1.1, c)));
+    assert!(
+        volume.len() == 1 && volume[0].contains("part 'washer'") && volume[0].contains("volume") && volume[0].contains("9.091% off"),
+        "{volume:?}"
+    );
+    let centre = stated_issues(&stating(WASHER, &volume_and_centre(13, v, [5.0, 0.0, 1.5])));
+    assert!(
+        centre.len() == 1 && centre[0].contains("part 'washer'") && centre[0].contains("centre") && centre[0].contains("5.0000 mm away"),
+        "{centre:?}"
+    );
+    // The surface area, stated in square centimetres: 900π mm² is 9π cm².
+    let area = |cm2: f64| {
+        format!(
+            "#300=PROPERTY_DEFINITION('geometric validation property','surface area',#13);\n\
+             #301=REPRESENTATION('',(#302),#5);\n\
+             #302=MEASURE_REPRESENTATION_ITEM('surface area measure',AREA_MEASURE({cm2:?}),#304);\n\
+             #304=DERIVED_UNIT((#305));\n#305=DERIVED_UNIT_ELEMENT(#307,2.);\n\
+             #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n\
+             #307=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n"
+        )
+    };
+    assert_eq!(stated_issues(&stating(WASHER, &area(9.0 * pi))), Vec::<String>::new(), "the area in cm²");
+    let off = stated_issues(&stating(WASHER, &area(9.9 * pi)));
+    assert!(off.len() == 1 && off[0].contains("surface area") && off[0].contains("9.091% off"), "{off:?}");
+}
+
+/// In an assembly the file states a part's centre in the part's own coordinates: a part placed
+/// turned and moved is checked there, not where the assembly puts it. A figure on the assembly
+/// itself is a total over its placed parts, and is not compared with the assembly's own bodies.
+#[test]
+fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
+    let text = include_str!("../../../../tests/step-conformance/cylinder_placed.step");
+    let centre = |target: u64, c: [f64; 3]| {
+        let [x, y, z] = c;
+        format!(
+            "#300=PROPERTY_DEFINITION('geometric validation property','centre',#{target});\n\
+             #301=REPRESENTATION('',(#303),#5);\n\
+             #303=CARTESIAN_POINT('centre point',({x:?},{y:?},{z:?}));\n\
+             #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n"
+        )
+    };
+    assert_eq!(stated_issues(&stating(text, &centre(21, [0.0, 0.0, 15.0]))), Vec::<String>::new());
+    // Where the assembly puts it: #83 sets the part's z axis along (1, 1, 1)/√3 at (40, -25, 10).
+    let up = 15.0 / 3f64.sqrt();
+    let world = [40.0 + up, -25.0 + up, 10.0 + up];
+    let at_world = stated_issues(&stating(text, &centre(21, world)));
+    assert!(at_world.len() == 1 && at_world[0].contains("part 'cylinder_placed'") && at_world[0].contains("mm away"), "{at_world:?}");
+    let total = "#300=PROPERTY_DEFINITION('geometric validation property','volume',#13);\n\
+         #301=REPRESENTATION('',(#302),#5);\n\
+         #302=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.),#304);\n\
+         #304=DERIVED_UNIT((#305));\n#305=DERIVED_UNIT_ELEMENT(#1,3.);\n\
+         #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n";
+    assert_eq!(stated_issues(&stating(text, total)), Vec::<String>::new());
+}
+
+/// A part with a solid the reader could not read is not compared with the figures its file
+/// states, as if what did import were the whole part: the warning says it was not checked.
+#[test]
+fn a_part_with_a_solid_not_imported_is_said_not_checked() {
+    let v = 1125.0 * std::f64::consts::PI;
+    // A second solid whose shell is a plane: it cannot be read.
+    let text = stating(WASHER, &volume_and_centre(13, v, [0.0, 0.0, 1.5])).replace(
+        "#100=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#17,#99),#5);",
+        "#100=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#17,#99,#320),#5);\n#320=MANIFOLD_SOLID_BREP('',#54);",
+    );
+    assert_eq!(step_import(&text).unwrap().bodies.len(), 1, "the washer itself comes in");
+    let notes = stated_issues(&text);
+    assert_eq!(
+        notes,
+        [
+            "part 'washer': its centre the file states was not checked: some of its bodies were not imported",
+            "part 'washer': its volume the file states was not checked: some of its bodies were not imported"
+        ]
+    );
+}
+
+/// A part whose solid could not be closed, come in as an open surface of the faces that read, is
+/// said not checked against the volume and centre its file states, not left out of them unsaid.
+#[test]
+fn a_part_whose_solid_came_in_open_is_said_not_checked() {
+    let v = 1125.0 * std::f64::consts::PI;
+    // The bottom face's plane moved 5 mm off its edges: that face is left out.
+    let text = stating(WASHER, &volume_and_centre(13, v, [0.0, 0.0, 1.5]))
+        .replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
+    assert!(step_import(&text).unwrap().bodies.iter().any(|b| !b.closed));
+    let notes = stated_issues(&text);
+    assert_eq!(
+        notes,
+        [
+            "part 'washer': its centre the file states was not checked: some of its solids came in as open surfaces",
+            "part 'washer': its volume the file states was not checked: some of its solids came in as open surfaces"
+        ]
+    );
+}
+
+/// A part placed by a transformation that scales it is measured in its own coordinates: the
+/// placement's scale is undone with its turn and move, so the figures of the part as its file
+/// defines it match.
+#[test]
+fn a_part_placed_scaled_is_measured_in_its_own_coordinates() {
+    // The cylinder placed by an operator that doubles it, turned and moved as #83 places it.
+    let text = include_str!("../../../../tests/step-conformance/cylinder_placed.step")
+        .replace("#88=ITEM_DEFINED_TRANSFORMATION('','',#25,#83);", "#88=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#82,$,#80,2.,#81);");
+    let imp = step_import(&text).unwrap();
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 8.0 * 3000.0 * std::f64::consts::PI) < 1e-6, "placed twice as large: {}", m.volume);
+    let figures = |volume: f64| {
+        format!(
+            "#300=PROPERTY_DEFINITION('geometric validation property','volume and centre',#21);\n\
+             #301=REPRESENTATION('',(#302,#303),#5);\n\
+             #302=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE({volume:?}),#304);\n\
+             #303=CARTESIAN_POINT('centre point',(0.,0.,15.));\n\
+             #304=DERIVED_UNIT((#305));\n#305=DERIVED_UNIT_ELEMENT(#1,3.);\n\
+             #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n"
+        )
+    };
+    assert_eq!(stated_issues(&stating(&text, &figures(3000.0 * std::f64::consts::PI))), Vec::<String>::new());
+    let placed = stated_issues(&stating(&text, &figures(8.0 * 3000.0 * std::f64::consts::PI)));
+    assert!(placed.len() == 1 && placed[0].contains("volume") && placed[0].contains("87.500% off"), "{placed:?}");
+}
+
+/// A body the file hides is not counted in its part's figures (here the washer, the part's only
+/// body: nothing is compared), and a read of one body occurrence, which brings in a piece of the
+/// file, checks nothing.
+#[test]
+fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
+    let off = stating(WASHER, &volume_and_centre(13, 1237.5 * std::f64::consts::PI, [0.0, 0.0, 1.5]));
+    assert_eq!(stated_issues(&off).len(), 1, "the washer shown is checked");
+    let hidden = stating(&off, "#330=INVISIBILITY((#99));\n");
+    let imp = step_import(&hidden).unwrap();
+    assert!(imp.bodies.iter().all(|b| b.hidden), "the file hides the washer");
+    assert_eq!(stated_issues(&hidden), Vec::<String>::new());
+    let one = step_import_selection_shared(&off, Some(0)).unwrap();
+    assert_eq!(one.bodies.len(), 1);
+    assert!(!one.warnings.iter().any(|w| w.contains("the file states")), "{:?}", one.warnings);
 }

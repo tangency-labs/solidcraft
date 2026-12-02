@@ -10,7 +10,7 @@ egui gets its usual events for widgets. Beside them, each platform fills a raw p
 - `PointerFrame`: one frame's events, the egui touches whose source the platform named (`touch_sources`), whether every contact was lost (window blur, page hidden), and how many events were dropped.
 - `Pointers` (`SolveApp::pointers`) follows the contacts from frame to frame: which are down, whether a pen tip is down, and the latest source. Pencil mode's taps (`pencil::PlatformTaps`) are worked out from it.
 
-The input is hostile. An event whose position is not finite is dropped. Every other reading is clamped to its documented range. A frame holds at most `MAX_EVENTS` moves plus `MAX_STATE_EVENTS` downs, ups and cancels, so a contact's start and end survive a flood. Each event keeps at most `MAX_SAMPLES` coalesced and `MAX_PREDICTED` predicted samples.
+The input is hostile. An event whose position is not finite is dropped. Every other reading is clamped to its documented range. A frame holds at most `MAX_EVENTS` moves plus `MAX_STATE_EVENTS` downs, ups and cancels, so a contact's start and end survive a flood. If even an end doesn't fit, the frame is marked lost and every contact is let go, so no contact stays reported down. Each event keeps at most `MAX_SAMPLES` coalesced and `MAX_PREDICTED` predicted samples.
 
 ## What each platform provides
 
@@ -28,7 +28,7 @@ The desktop app gets every main-window event from eframe (`App::repaint_on_windo
 ## Behaviour that reads the source
 
 - Pencil mode (web): a pen selects, fingers move the view (`pencil.rs`). Pen presses and lifts, fingers going down and Apple Pencil touches all come from the stream.
-- Palm rejection (Pencil mode only): one touch that lands while the pen tip is down is a palm. It doesn't click, it doesn't move the view, and it isn't a finger tap, until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom the view while the pen stays down. With Pencil mode off nothing changes.
+- Palm rejection (Pencil mode only): one touch that lands while the pen tip is down is a palm. It doesn't click, it doesn't move the view, and it isn't a finger tap, until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom the view while the pen stays down. A palm that landed on a panel can't take the view this way. With Pencil mode off nothing changes.
 - Mouse behaviour is the same as before. egui's events for the mouse are untouched.
 
 ## Adding a platform (iOS, Android, a native pen)

@@ -381,6 +381,7 @@ fn a_sheets_scale_is_the_one_its_base_views_share() {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })
     };
     let base = |named| ViewKind::Base { source, view: ViewDirection::Named(named) };
@@ -412,6 +413,7 @@ fn a_sheets_scale_is_the_one_its_base_views_share() {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })
     };
     d.add_views([projected(left, ProjectedSide::Left), projected(below, ProjectedSide::Below)]);
@@ -451,6 +453,7 @@ fn a_view_at_a_scale_of_its_own_leaves_the_sheet_its_main_scale() {
             reference_shown_percent: 0.0,
             label: None,
             centre_marks: None,
+            rotation: 0.0,
         })
     };
     let base = |named| ViewKind::Base { source, view: ViewDirection::Named(named) };

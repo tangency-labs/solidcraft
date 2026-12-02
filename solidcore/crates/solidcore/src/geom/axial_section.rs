@@ -411,6 +411,105 @@ pub fn screw_speed_range(
     Some(range)
 }
 
+/// How `points` lie about the line through `axis_point` along `axis_dir`, with `normals` of the
+/// surfaces they lie on: their least and greatest distance from it, the widest turn about it
+/// between two of them next to each other in angle (radians, `2π` for a single direction; a set
+/// that winds right round the line, as a thread's flanks do, leaves no wide gap) and the most a
+/// normal leans along it (`|n · axis|` of the unit normal, 0 with none: a wall extruded along the
+/// line never leans, a thread's flank does). A point within `1e-12` of the line's scale of it
+/// counts for the distances only; a normal of no length is skipped. `None` for a number that is
+/// not finite, a direction of no length or no points.
+#[must_use]
+pub fn spread_about_axis(
+    axis_point: Point3,
+    axis_dir: Vec3,
+    points: &[Point3],
+    normals: &[Vec3],
+) -> Option<AxisSpread> {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(axis_point) && finite(axis_dir)) || points.is_empty() {
+        return None;
+    }
+    let [k, e1, e2] = axis_dir.make_unit_ortho_vectors(None).ok()?;
+    let (mut near, mut far) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut angles = Vec::new();
+    for &p in points {
+        if !finite(p) {
+            return None;
+        }
+        let w = p - axis_point;
+        let r = k.cross(w).length();
+        (near, far) = (near.min(r), far.max(r));
+        if r > 1e-12 * w.length().max(1.0) {
+            angles.push(det::atan2(w.dot(e2), w.dot(e1)).rem_euclid(2.0 * PI));
+        }
+    }
+    angles.sort_by(f64::total_cmp);
+    let gap = match (angles.first(), angles.last()) {
+        (Some(&a), Some(&b)) => angles
+            .iter()
+            .zip(angles.iter().skip(1))
+            .map(|(x, y)| y - x)
+            .fold(a + 2.0 * PI - b, f64::max),
+        _ => 2.0 * PI,
+    };
+    let mut lean: f64 = 0.0;
+    for &n in normals {
+        if !finite(n) {
+            return None;
+        }
+        if let Ok(n) = n.unitize() {
+            lean = lean.max(n.dot(k).abs());
+        }
+    }
+    Some(AxisSpread {
+        near,
+        far,
+        gap,
+        lean,
+    })
+}
+
+/// How a set of points lies about an axis ([`spread_about_axis`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisSpread {
+    /// The least distance of a point from the axis.
+    pub near: f64,
+    /// The greatest.
+    pub far: f64,
+    /// The widest turn about the axis with no point in it (radians).
+    pub gap: f64,
+    /// The most a normal leans along the axis: the greatest `|n · axis|` of the unit normals.
+    pub lean: f64,
+}
+
+/// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along
+/// it from `axis_point`, evenly round it: where to probe the material round a hole. `None` for a
+/// number that is not finite or a direction of no length.
+#[must_use]
+pub fn points_round_axis(
+    axis_point: Point3,
+    axis_dir: Vec3,
+    level: f64,
+    radius: f64,
+    count: usize,
+) -> Option<Vec<Point3>> {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(axis_point) && finite(axis_dir) && level.is_finite() && radius.is_finite()) {
+        return None;
+    }
+    let [k, e1, e2] = axis_dir.make_unit_ortho_vectors(None).ok()?;
+    let centre = axis_point + k * level;
+    Some(
+        (0..count)
+            .map(|i| {
+                let (sin, cos) = det::sin_cos(2.0 * PI * i as f64 / count as f64);
+                centre + e1 * (radius * cos) + e2 * (radius * sin)
+            })
+            .collect(),
+    )
+}
+
 /// Whether the plane through `plane_point` square to `plane_normal` (any length) holds the axis
 /// of `surface` within `tol` (the model's tolerance) wherever the axis passes the points
 /// `extent` (the corners of a box around the face), or for a sphere its centre: whether

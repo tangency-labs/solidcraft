@@ -60,7 +60,7 @@ use solidcraft_doc::drawing::symbol::PlacedSymbol;
 use solidcraft_doc::drawing::thread_lines::{ThreadPiece, ThreadStroke};
 use solidcraft_doc::drawing::view::{
     Beside, DetailBoundary, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies, check_occurrence_paths,
-    check_pose,
+    check_pose, kept_turn, turn_sin_cos,
 };
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::drawing_view::{
@@ -789,6 +789,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         unmatched,
         bodies,
         reference_shown_percent: view.reference_shown_percent,
+        rotation: view.rotation,
         boundary_mm: BoxResult { min: placed.boundary.min.into(), max: placed.boundary.max.into() },
         extents: extents_result(&placed.extents, placed.unmeasured, resolved.flat.is_some()),
         linked: view.kind.parent().is_some().then(|| match display_set(own) {
@@ -861,8 +862,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         change(&mut staged, id, set, &found)?;
         check_apart(&staged, std::iter::once(id).chain(descendants.iter().copied()), EDIT)?;
     }
-    // What changes a view's size or place can take it, or the views lined up with it, off the sheet.
-    let resized = set.scale.is_some()
+    // What changes a view's size or place can take it, or the views lined up with it, off the sheet: a
+    // turn changes its box.
+    let resized = set.rotation.is_some()
+        || set.scale.is_some()
         || set.place.is_some()
         || set.view.is_some()
         || set.source.is_some()
@@ -1008,6 +1011,14 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(place) = set.place {
         view.place = place.0;
     }
+    if let Some(degrees) = set.rotation {
+        let was = view.rotation;
+        view.rotation = kept_turn(degrees);
+        // Both kept to 0.01°, so their difference kept is exact: a quarter turn stays exact.
+        let by = kept_turn(view.rotation - was);
+        turn_placed_on(d, id, by);
+        turned_apart(d, id)?;
+    }
     // Placed apart, it needs a letter; then its label is typed over.
     d.give_letter(id).map_err(|e| bad(EDIT, e.to_string()))?;
     if let Some(parts) = &set.label {
@@ -1015,6 +1026,41 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         type_over(label.ok_or_else(|| bad(EDIT, "it has no label: a view placed apart from its projection place has one"))?, parts);
     }
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
+}
+
+/// The notes and balloons on view `id` of `d`, turned `degrees` anticlockwise about its centre with it:
+/// their places are paper offsets from that centre, so they stay where they were on its picture. A
+/// note on the sheet stays.
+fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
+    if degrees == 0.0 {
+        return;
+    }
+    let (sin, cos) = turn_sin_cos(degrees);
+    let turned = |[x, y]: [f64; 2]| [x * cos - y * sin, x * sin + y * cos];
+    for note in d.notes.iter_mut().filter(|note| note.anchor.view() == Some(id)) {
+        let note = Arc::make_mut(note);
+        note.at = turned(note.at);
+    }
+    for balloon in d.balloons.iter_mut().filter(|balloon| balloon.view == id) {
+        let balloon = Arc::make_mut(balloon);
+        balloon.at = turned(balloon.at);
+    }
+}
+
+/// View `id` of `d`, when turned, and the views lined up with it, each placed apart where it is, with
+/// its letter: a turned view's box middle isn't the line the two shared.
+fn turned_apart(d: &mut Drawing, id: u64) -> Result<()> {
+    if d.view(id).is_none_or(|view| view.rotation == 0.0) {
+        return Ok(());
+    }
+    let lined_up = |view: &View| matches!((view.place, &view.kind), (ViewPlace::Aligned(_), ViewKind::Projected { parent, .. }) if *parent == id);
+    // The turned view first, so it takes the first free letter: it is the one turned.
+    let apart: Vec<u64> = std::iter::once(id).chain(d.views.iter().filter(|view| lined_up(view)).map(|view| view.id)).collect();
+    for view in apart {
+        let centre = d.view_centre(view).map_err(|e| bad(EDIT, e.to_string()))?;
+        d.move_view(view, centre, true).map_err(|e| bad(EDIT, e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// `parts` typed over `label`, each part only when given.
@@ -1067,6 +1113,7 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
         ("axonometry", new_axonometry),
         ("place", a.place != b.place),
         ("label", a.label != b.label),
+        ("rotation", a.rotation != b.rotation),
     ];
     fields.into_iter().filter(|(_, changed)| *changed).map(|(name, _)| name.to_string()).collect()
 }
@@ -1540,7 +1587,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let place = ViewPlace::At([position.x, position.y]);
     let kind = ViewKind::Base { source, view: direction };
     let percent = request.reference_shown_percent.unwrap_or(0.0);
-    let mut view = View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, label: None };
+    let mut view = View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, label: None, rotation: 0.0 };
     // The record's rules first, at 1:1 unless a scale is given, so a bad direction, percent or place
     // is refused as the record says; then what it shows; then the fitted scale, which is saved. With
     // nothing to measure, 1:1.
@@ -1563,7 +1610,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         fitted = measured.is_some();
         view.settings.scale = Some(match measured {
             Some((set, extents)) => {
-                fit(&extents, crate::drawing_view::shows(&set, &resolved.basis, &extents, view.reference_shown_percent), position, room, BASE)?
+                fit(&extents, crate::drawing_view::shows(&set, &resolved.drawn(), &extents, view.reference_shown_percent), position, room, BASE)?
             }
             None => one,
         });
@@ -1591,7 +1638,17 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let place = request.place.map_or(staged_place, |place| place.0);
-    let mut view = View { id, sheet, kind, place, settings: ViewOverrides::default(), reference_shown_percent: 0.0, centre_marks: None, label: None };
+    let mut view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    };
     if request.place.is_none() {
         // Staged on its parent's centre to measure it, then moved until its boundary is the gap past
         // its parent's: along the free axis beside it, along both axes on a diagonal.
@@ -1651,7 +1708,17 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
     let parent_centre = record.view_centre(parent).map_err(|e| bad(AUXILIARY, e.to_string()))?;
     let place = request.place.map_or(ViewPlace::At([parent_centre.x, parent_centre.y]), |place| place.0);
     let kind = ViewKind::Auxiliary { parent, toward: [toward.x, toward.y] };
-    let mut view = View { id, sheet, kind, place, settings: ViewOverrides::default(), reference_shown_percent: 0.0, centre_marks: None, label: None };
+    let mut view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    };
     // Staged (on its parent's centre unless placed): the record's rules, then measured to unfold it.
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);
@@ -1803,6 +1870,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             reference_shown_percent: 0.0,
             label: None,
             centre_marks: None,
+            rotation: 0.0,
         })]);
     }
     let [main, top, right, iso] = ids;
@@ -1819,6 +1887,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             reference_shown_percent: 0.0,
             label: None,
             centre_marks: None,
+            rotation: 0.0,
         };
         let projected = |id, side: ProjectedSide, at: Vec2| View {
             id,
@@ -1829,6 +1898,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             reference_shown_percent: 0.0,
             label: None,
             centre_marks: None,
+            rotation: 0.0,
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
@@ -1975,13 +2045,14 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     // The record's rules first, at 1:1 unless a scale is given; then the fitted scale, which is saved.
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);
     staged.validate().map_err(|e| bad(FLAT, e.to_string()))?;
     // The flat is read once, for the fit and the reply both: a large flat takes seconds to read.
-    let flat = crate::drawing_view::flat_from(&reply, turn, FLAT)?;
+    let flat = crate::drawing_view::flat_from(&reply, turn, view.rotation, FLAT)?;
     if request.scale.is_none() {
         let model = flat.model;
         let room = Room::on(crate::drawing_view::sheet(&staged, sheet, FLAT)?, FLAT)?;
@@ -2063,7 +2134,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(DETAIL, e.to_string()))?;
     let kind = ViewKind::Detail { parent, boundary };
     let settings = ViewOverrides { scale: Some(scale), ..ViewOverrides::default() };
-    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None };
+    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None, rotation: 0.0 };
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
@@ -2089,7 +2160,17 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     // A place lined up with the parent is passed on, for the drawing's own rule to refuse.
     let place = request.place.map_or(ViewPlace::At([parent_centre.x, parent_centre.y]), |place| place.0);
     let kind = ViewKind::Section { parent, line };
-    let mut view = View { id, sheet, kind, place, settings: ViewOverrides::default(), reference_shown_percent: 0.0, label: None, centre_marks: None };
+    let mut view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        label: None,
+        centre_marks: None,
+        rotation: 0.0,
+    };
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);
     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
