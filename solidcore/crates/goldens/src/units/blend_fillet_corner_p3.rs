@@ -1990,7 +1990,8 @@ mod tests {
         }
     }
 
-    /// gen0276 used to return success without calling a patch builder. Its
+    /// gen0276 dispatches CalcGeom to CreateCornerPatch, whose old Nx1 branch
+    /// returned success without calling a patch builder. Its
     /// six boundary references repeat three edges, ext=false, and the output
     /// B-rep starts empty: there is no complete valid cap to preserve.
     #[test]
@@ -2007,22 +2008,34 @@ mod tests {
         else {
             panic!("gen0276 must be a corner case");
         };
-        assert_eq!(*op, CornerOp::Patch);
+        assert_eq!(*op, CornerOp::CalcGeom);
         assert_eq!(kind_of(corner.kind).unwrap(), FilletCornerKind::NByOne);
         assert_eq!(corner.edges, [0, 2, 2, 0, 3, 2]);
         assert!(!corner.ext);
         let k = Kernel::default();
-        // Replay the old dispatch: neither branch ran on this six-edge,
-        // unextended cap. The harness provides no prebuilt output geometry.
+        // Preserve CalcGeom's real early-out predicate. It reaches the patch
+        // callback; only the old Nx1 patch dispatch silently skipped the cap.
+        let mut reached_patch = false;
         let bodies = corner_bodies(&k, model, corner, |c, env, _| {
-            assert_ne!(c.edges.len(), 3);
-            assert!(!c.extended_surface_patch);
-            assert!(c.surfaces.is_empty());
-            assert!(env.fillet.as_ref().unwrap().brep.face_list().is_empty());
-            Ok(0.0)
+            c.calc_corner_geom_with(env, |c, env| {
+                reached_patch = true;
+                assert_eq!(c.kind, FilletCornerKind::NByOne);
+                assert_eq!(c.edges.len(), 6);
+                assert!(!c.extended_surface_patch);
+                assert!(c.surfaces.is_empty());
+                assert!(env.fillet.as_ref().unwrap().brep.face_list().is_empty());
+                // The complete pre-guard Nx1 predicate: false means no end
+                // patch or default patch was built before returning Ok(()).
+                assert!(c.is_end_on_end_face());
+                let wide_cap = c.edges.len() > 3;
+                assert!(!(c.edges.len() == 3 || (wide_cap && c.extended_surface_patch)));
+                Ok(())
+            })
+            .map(|()| 0.0)
         })
         .unwrap()
         .unwrap_or_else(|out| panic!("case construction failed: {out:?}"));
+        assert!(reached_patch, "CalcGeom must reach CreateCornerPatch");
         assert!(bodies.fillet.face_list().is_empty());
         assert!(bodies.surfaces.is_empty());
         let out = corner_rust(&k, *op, model, corner, geom_solvers).unwrap();
