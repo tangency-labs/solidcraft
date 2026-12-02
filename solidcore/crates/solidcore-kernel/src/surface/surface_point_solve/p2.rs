@@ -1128,10 +1128,11 @@ impl SurfPtGlobalSolver<'_> {
             };
             // On a procedural surface whose certified B-spline net closely tracks the exact
             // definition S, converge the guess cheaply on the net first so exact Newton on S
-            // starts within ~bound of the foot and finishes in 1-2 steps.
+            // starts within ~bound of the foot and finishes in 1-2 steps. Keep `uv_guess`
+            // intact so a `try_again` grid refinement still starts from the un-refined guess.
             let use_net_pre_refine = crate::heal::gap::certified_net_bound(k, surface).is_some();
-            if use_net_pre_refine {
-                uv_guess = pre_refine_uv_on_net(
+            let local_guess = if use_net_pre_refine {
+                pre_refine_uv_on_net(
                     k,
                     surface,
                     surface_obj,
@@ -1140,8 +1141,10 @@ impl SurfPtGlobalSolver<'_> {
                     pt_for_local,
                     uv_guess,
                     &sol,
-                )?;
-            }
+                )?
+            } else {
+                uv_guess
+            };
             match local_point_solve(
                 k,
                 surface,
@@ -1149,7 +1152,7 @@ impl SurfPtGlobalSolver<'_> {
                 this_domain,
                 op,
                 pt_for_local,
-                uv_guess,
+                local_guess,
                 &sol,
             ) {
                 Ok((found, s)) => {
