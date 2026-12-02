@@ -167,3 +167,44 @@ fn script_export_warns_about_omitted_print_faces_on_stderr() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// #6562: a design holding an imported STEP part could not be written as a command script ("not
+/// supported yet: a command script of a design with components"). The report's four commands:
+/// a 10 x 20 x 5 box run and exported as STEP, the STEP opened into a design (a component with
+/// its import inside) and saved, and that design's script exported. Each succeeds, and the script
+/// replays into the imported box: 10 * 20 * 5 = 1000 mm³.
+#[test]
+fn a_design_with_an_imported_step_part_replays_from_its_script() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-imported-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = |args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).current_dir(&dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let script = dir.join("box.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [{"command": "solid.box", "params": {"length": 10, "width": 20, "height": 5, "body_name": "Box"}}]}).to_string(),
+    )
+    .unwrap();
+    let (native, step, imported, exported) =
+        (dir.join("native.solidcraft"), dir.join("box.step"), dir.join("imported.solidcraft"), dir.join("imported-replay.json"));
+    cli(&["run".as_ref(), script.as_ref(), "--save".as_ref(), native.as_ref(), "--out".as_ref(), step.as_ref()]);
+    cli(&["script".as_ref(), native.as_ref(), "--out".as_ref(), dir.join("native-replay.json").as_ref()]);
+    cli(&["run".as_ref(), "--in".as_ref(), step.as_ref(), "--save".as_ref(), imported.as_ref()]);
+    cli(&["script".as_ref(), imported.as_ref(), "--out".as_ref(), exported.as_ref()]);
+    let replay: Value = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    s.run_script(&replay).unwrap_or_else(|e| panic!("{e}: {replay:#}"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", errors(&s));
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 1, "the imported box");
+    let volume = solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().volume;
+    assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
+}

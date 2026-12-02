@@ -11,15 +11,14 @@
 //! feature's stored point goes back unchanged.
 
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
 use crate::ui_kit::{self, choice_row, expr_row};
 use solidcraft_engine::Sel;
-use solidcraft_ui_text::tr;
 
 /// The placement keys a primitive's dialog offers, the choice's first option first.
 fn keys(cmd: &str) -> &'static [&'static str] {
@@ -89,7 +88,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, s: &Session, cmd: &str, extra: &mut Map<St
     if keys(cmd).len() > 1 {
         choice_row(ui, "Placement", "pr_place", &mut choice, &BOX_PLACEMENTS);
     } else {
-        let point = if keys(cmd) == ["center"] { tr("ui.center") } else { tr("Base Center") };
+        let point = if keys(cmd) == ["center"] { tr!("ui.center") } else { tr!("Base Center") };
         ui_kit::row(ui, "Placement", |ui| {
             ui_kit::text(ui, point, ui_kit::Text::Cell);
         });
@@ -186,6 +185,17 @@ pub(crate) fn dropped(s: &Session, extra: &mut Map<String, Value>, p: Vec3, n: V
     let coords = [at(p.x, size.x, texts[0], Vec3::X), at(p.y, size.y, texts[1], Vec3::Y), at(p.z, size.z, texts[2], Vec3::Z)];
     store("solid.box", extra, index, &coords);
     Some(json!(coords))
+}
+
+/// A picked plane places a primitive at its origin along its normal, using the same exact
+/// world plane that the Browser and viewport show, unless Direction was edited after the pick.
+pub(crate) fn plane_params(s: &Session, sel: Option<&Sel>, direction: Option<&Value>, p: &mut Map<String, Value>) -> Result<(), String> {
+    let Some(Sel::Plane { name }) = sel else { return Ok(()) };
+    let plane = crate::dialogs::plane_by_name(s, name).ok_or_else(|| tr!("coil.plane_unavailable").to_string())?;
+    let normal = plane.normal();
+    p.insert("base".into(), json!({"x": plane.origin.x, "y": plane.origin.y, "z": plane.origin.z}));
+    p.insert("axis".into(), direction.cloned().unwrap_or_else(|| json!({"x": normal.x, "y": normal.y, "z": normal.z})));
+    Ok(())
 }
 
 /// The typed placement into the command's parameters, read as the size fields read it

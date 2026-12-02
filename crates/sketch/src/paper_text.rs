@@ -43,14 +43,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
-use solidcore_record::{Loop2, Vec2};
 use solidcraft_geom::paper::text::{
     Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, MAX_FONT_FAMILY, MAX_POSTSCRIPT_NAME, PlacedGlyph, TextRun, is_postscript_char,
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Loop2, Vec2};
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, check_family, face_at, face_family, find_style_in, font_data, font_dirs, normalize};
+use crate::fonts::{
+    DEFAULT_FONT_FAMILY, FontData, check_family, drawing_symbols, face_at, face_family, find_style_in, font_data, font_dirs, normalize,
+};
 use crate::model::{Result, SketchError};
 use crate::text::{LaidLine, Laying, MAX_TEXT_CHARS, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
 
@@ -61,6 +63,8 @@ const MAX_ADMITTED: usize = 16;
 /// with no glyphs yet, or why it can't be set on paper.
 type Admitted = HashMap<(Option<PathBuf>, u32), std::result::Result<Font, String>>;
 static ADMITTED: OnceLock<Mutex<Admitted>> = OnceLock::new();
+static DRAWING_SYMBOLS_ON_PAPER: OnceLock<std::result::Result<Font, String>> = OnceLock::new();
+const DRAWING_SYMBOLS: [char; 3] = ['↧', '⌴', '⌵'];
 
 /// `text` on paper in the font `family` (None or empty: the built-in font), in the drawing's
 /// `language`, its first line's baseline starting at `at` (sheet mm) and turned `angle` radians about
@@ -751,6 +755,21 @@ fn fallback_faces(
             }
         };
         found.insert(*ch, place);
+    }
+    // Keep a font the drawing already uses for a symbol. The embedded face covers the symbols
+    // only when neither the chosen font nor a system or web fallback can set them.
+    if DRAWING_SYMBOLS.iter().any(|ch| lacking.contains(ch) && !found.contains_key(ch)) {
+        let data = drawing_symbols();
+        let font = DRAWING_SYMBOLS_ON_PAPER
+            .get_or_init(|| admit(&data))
+            .as_ref()
+            .map_err(|e| SketchError::Invalid(format!("the drawing symbol font can't be set on paper: {e}")))?;
+        others.push((data, font.clone()));
+        for ch in DRAWING_SYMBOLS {
+            if lacking.contains(&ch) {
+                found.entry(ch).or_insert(others.len());
+            }
+        }
     }
     Ok((others, found))
 }

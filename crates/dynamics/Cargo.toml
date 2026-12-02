@@ -9,8 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-solidcore-record = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

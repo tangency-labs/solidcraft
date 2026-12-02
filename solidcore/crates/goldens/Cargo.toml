@@ -20,7 +20,6 @@ step-export = { path = "../step-export" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: parse decimals exactly (correctly rounded, as C strtod), not to within 1 ULP
 serde_json = { version = "1", features = ["float_roundtrip"] }
-toml = "0.8"
 
 [lints]
 workspace = true

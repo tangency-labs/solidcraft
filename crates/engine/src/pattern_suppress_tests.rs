@@ -1,7 +1,8 @@
 //! A pattern of a suppressed feature has nothing to copy (#42): its copies go too, and the
 //! pattern says so.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -20,7 +21,8 @@ fn volume(s: &Session, body: &str) -> f64 {
 #[test]
 fn suppressing_a_patterned_feature_removes_its_copies() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     let full = volume(&s, "Case");
     run(&mut s, "timeline.suppress", json!({"feature": "Standoff", "suppressed": true}));
@@ -38,7 +40,8 @@ fn suppressing_a_patterned_feature_removes_its_copies() {
 #[test]
 fn enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     for (name, expression) in [("wall", "2.5 mm"), ("height", "30 mm"), ("board_d", "50 mm")] {
         run(&mut s, "parameters.change", json!({"name":name,"expression":expression}));
@@ -98,7 +101,8 @@ fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen
     use solidcraft_sketch::CurveKind;
 
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     for (name, expression) in [("height", "30 mm"), ("board_d", "50 mm"), ("wall", "3 mm")] {
         run(&mut s, "parameters.change", json!({"name":name,"expression":expression}));

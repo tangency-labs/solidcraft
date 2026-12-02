@@ -75,7 +75,7 @@ fn construction_angle_accepts_inline_value_and_undo_is_one_step() {
     dim.locked = true;
     dim.value = "30 deg".into();
     let mut tool = h.app.tool.take().unwrap();
-    super::place_point(&mut h.app, &mut tool, (solidcore_record::Vec2::new(15., 15.), None));
+    super::place_point(&mut h.app, &mut tool, (solidcraft_kernel::api::record::Vec2::new(15., 15.), None));
     let sid = h.app.session.active_sketch.unwrap();
     let sk = h.app.session.doc.sketch(sid).unwrap();
     let curve = sk.curves.last().unwrap();
@@ -122,7 +122,7 @@ fn typed_offset_places_the_line_and_its_dimension() {
     dim.locked = true;
     dim.value = "8".into();
     let mut tool = h.app.tool.take().unwrap();
-    super::place_point(&mut h.app, &mut tool, (solidcore_record::Vec2::new(5., 10.), None));
+    super::place_point(&mut h.app, &mut tool, (solidcraft_kernel::api::record::Vec2::new(5., 10.), None));
     let sid = h.app.session.active_sketch.unwrap();
     let sk = h.app.session.doc.sketch(sid).unwrap();
     let curve = sk.curves.last().unwrap();
@@ -130,7 +130,7 @@ fn typed_offset_places_the_line_and_its_dimension() {
     let CurveKind::Line { a, b } = curve.kind else { panic!("line") };
     let (pa, pb) = (sk.point(a).unwrap(), sk.point(b).unwrap());
     assert!((pa.y - 8.).abs() < 1e-6 && (pb.y - 8.).abs() < 1e-6, "{pa:?} {pb:?}");
-    assert!(pa.dist(solidcore_record::Vec2::new(5., 10.)) > 1.0, "the click is not the segment start: {pa:?}");
+    assert!(pa.dist(solidcraft_kernel::api::record::Vec2::new(5., 10.)) > 1.0, "the click is not the segment start: {pa:?}");
     assert!(!sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Length { .. })));
     let distance = sk.constraints.iter().find(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::PointLineDistance { .. })).unwrap();
     assert!((distance.kind.value().unwrap() - 8.).abs() < 1e-6);
@@ -147,7 +147,7 @@ fn typed_offset_places_the_line_and_its_dimension() {
     dim.locked = true;
     dim.value = "6".into();
     let mut tool = h.app.tool.take().unwrap();
-    super::place_point(&mut h.app, &mut tool, (solidcore_record::Vec2::new(2., -4.), None));
+    super::place_point(&mut h.app, &mut tool, (solidcraft_kernel::api::record::Vec2::new(2., -4.), None));
     let sid = h.app.session.active_sketch.unwrap();
     let sk = h.app.session.doc.sketch(sid).unwrap();
     let curve = sk.curves.last().unwrap();
@@ -155,7 +155,7 @@ fn typed_offset_places_the_line_and_its_dimension() {
     let CurveKind::Line { a, .. } = curve.kind else { panic!("line") };
     let start = sk.point(a).unwrap();
     assert!((start.y - 6.).abs() < 1e-6, "the typed Y, not the cursor's side: {start:?}");
-    assert!(start.dist(solidcore_record::Vec2::new(2., -4.)) > 1.0, "the click is not pinned as the line start: {start:?}");
+    assert!(start.dist(solidcraft_kernel::api::record::Vec2::new(2., -4.)) > 1.0, "the click is not pinned as the line start: {start:?}");
     assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::DistanceY { .. })));
     assert!(!sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Length { .. })));
 }
@@ -170,7 +170,7 @@ fn an_empty_locked_offset_box_places_the_line_through_the_click() {
     dim.locked = true;
     dim.value.clear();
     let mut tool = h.app.tool.take().unwrap();
-    super::place_point(&mut h.app, &mut tool, (solidcore_record::Vec2::new(2., -4.), None));
+    super::place_point(&mut h.app, &mut tool, (solidcraft_kernel::api::record::Vec2::new(2., -4.), None));
     let sid = h.app.session.active_sketch.unwrap();
     let sk = h.app.session.doc.sketch(sid).unwrap();
     let curve = sk.curves.last().unwrap();
@@ -208,7 +208,7 @@ fn a_focused_offset_box_places_an_infinite_line() {
         assert!(curve.infinite && curve.construction, "{id}: {curve:?}");
         let CurveKind::Line { a, b } = curve.kind else { panic!("{id}: a line") };
         let (pa, pb) = (sk.point(a).unwrap(), sk.point(b).unwrap());
-        let click = solidcore_record::Vec2::new(at[0], at[1]);
+        let click = solidcraft_kernel::api::record::Vec2::new(at[0], at[1]);
         assert!(pa.dist(click) > 1.0 && pb.dist(click) > 1.0, "{id}: the click is not a segment end {pa:?} {pb:?}");
         match *id {
             // A horizontal or vertical line's value is its coordinate: Y = 8, X = 8 (#15618).
@@ -251,11 +251,11 @@ fn a_typed_length_and_offset_shift_a_segment() {
         dim.value = value.into();
     }
     let mut tool = h.app.tool.take().unwrap();
-    let click = solidcore_record::Vec2::new(2., -4.);
+    let click = solidcraft_kernel::api::record::Vec2::new(2., -4.);
     super::place_point(&mut h.app, &mut tool, (click, None));
     assert_eq!(tool.pts.len(), 1, "a length still waits for the side");
     assert_eq!(h.app.session.doc.sketch(sid).unwrap().curves.len(), before);
-    super::place_point(&mut h.app, &mut tool, (solidcore_record::Vec2::new(12., -4.), None));
+    super::place_point(&mut h.app, &mut tool, (solidcraft_kernel::api::record::Vec2::new(12., -4.), None));
     let sk = h.app.session.doc.sketch(sid).unwrap();
     assert_eq!(sk.curves.len(), before + 1, "{:?}", h.app.status);
     let curve = sk.curves.last().unwrap();
@@ -373,6 +373,12 @@ fn a_waiting_offset_box_leaves_letters_to_the_shortcuts_and_takes_a_digit() {
         h.step(&json!({"move":{"sketch":[5,10]}})).unwrap();
         h.settle();
         assert!(crate::scenario::rect_of("viewport:readout").is_some(), "{id}: the pointer's coordinates");
+        h.call("ui.prefs", json!({"sketch_cursor_coordinates": false}));
+        h.frames(2);
+        assert!(crate::scenario::rect_of("viewport:readout").is_none(), "{id}: hidden with the preference off");
+        h.call("ui.prefs", json!({"sketch_cursor_coordinates": true}));
+        h.frames(2);
+        assert!(crate::scenario::rect_of("viewport:readout").is_some(), "{id}: restored with the preference on");
         let tool = h.app.tool.as_ref().unwrap();
         assert_eq!(tool.dims.iter().map(|b| b.label).collect::<Vec<_>>(), vec!["Offset"], "{id}");
         assert!(!tool.dims[0].locked, "{id}");
@@ -383,6 +389,7 @@ fn a_waiting_offset_box_leaves_letters_to_the_shortcuts_and_takes_a_digit() {
 
         let mut h = sketch();
         steps(&mut h, id, &[]);
+        h.call("ui.prefs", json!({"sketch_cursor_coordinates": false}));
         h.step(&json!({"move":{"sketch":[5,10]}})).unwrap();
         h.settle();
         digit(&mut h, '2');
@@ -423,7 +430,7 @@ fn a_segment_start_takes_typed_coordinates() {
     h.step(&json!({"click":{"sketch":[20,0]}})).unwrap();
     h.settle();
     let start = h.app.tool.as_ref().unwrap().pts.first().map(|p| p.0).expect("the start");
-    assert!(start.dist(solidcore_record::Vec2::new(3., 7.)) < 1e-9, "{start:?}");
+    assert!(start.dist(solidcraft_kernel::api::record::Vec2::new(3., 7.)) < 1e-9, "{start:?}");
     h.step(&json!({"move":{"sketch":[13,2]}})).unwrap();
     h.settle();
     h.step(&json!({"click":{"sketch":[13,2]}})).unwrap();
@@ -432,7 +439,7 @@ fn a_segment_start_takes_typed_coordinates() {
     assert_eq!(sk.curves.len(), before + 1, "{:?}", h.app.status);
     let CurveKind::Line { a, b } = sk.curves.last().unwrap().kind else { panic!("a line") };
     let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
-    assert!(a.dist(solidcore_record::Vec2::new(3., 7.)) < 1e-6 && (b.y - 7.).abs() < 1e-6 && (b.x - 13.).abs() < 1e-6, "{a:?} {b:?}");
+    assert!(a.dist(solidcraft_kernel::api::record::Vec2::new(3., 7.)) < 1e-6 && (b.y - 7.).abs() < 1e-6 && (b.x - 13.).abs() < 1e-6, "{a:?} {b:?}");
 }
 
 /// A horizontal or vertical line's X and Y are coordinates, so zero and negative values place it;
@@ -441,7 +448,7 @@ fn a_segment_start_takes_typed_coordinates() {
 fn typed_coordinates_take_zero_and_negative_values() {
     let mut h = sketch();
     let sid = h.app.session.active_sketch.unwrap();
-    let pointer = (solidcore_record::Vec2::new(20., 3.), None);
+    let pointer = (solidcraft_kernel::api::record::Vec2::new(20., 3.), None);
     let typed = |cmd: &str, line_type: u8, values: &[(&str, &str)]| {
         let mut tool = crate::sketch_tools::tool_for(cmd).unwrap();
         tool.line_type = line_type;
@@ -468,7 +475,7 @@ fn typed_coordinates_take_zero_and_negative_values() {
     let mut tool = typed("sketch.construction_line.horizontal", 0, &[("Along", "0"), ("Offset", "-4")]);
     super::place_point(&mut h.app, &mut tool, pointer.clone());
     let start = tool.pts.first().map(|p| p.0).expect("the start");
-    assert!(start.dist(solidcore_record::Vec2::new(0., -4.)) < 1e-9, "{start:?} {:?}", h.app.status);
+    assert!(start.dist(solidcraft_kernel::api::record::Vec2::new(0., -4.)) < 1e-9, "{start:?} {:?}", h.app.status);
     // A vertical line left of the axis.
     let tool = typed("sketch.construction_line.vertical", 3, &[("Offset", "-6")]);
     assert_eq!(crate::sketch_dims::validate(&h.app, &tool), Ok(()));
@@ -530,9 +537,9 @@ fn a_typed_length_makes_two_clicks_draw_a_dimensioned_segment() {
         assert!(!curve.infinite && curve.construction, "{id}: {curve:?}");
         let CurveKind::Line { a, b } = curve.kind else { panic!("{id}: a line") };
         let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
-        assert!(a.dist(solidcore_record::Vec2::new(start[0], start[1])) < 1e-6, "{id}: starts at the snapped point {a:?}");
+        assert!(a.dist(solidcraft_kernel::api::record::Vec2::new(start[0], start[1])) < 1e-6, "{id}: starts at the snapped point {a:?}");
         assert!((a.dist(b) - 8.0).abs() < 1e-6, "{id}: {a:?} {b:?}");
-        let s = solidcore_record::Vec2::new(side[0], side[1]);
+        let s = solidcraft_kernel::api::record::Vec2::new(side[0], side[1]);
         assert!((b - a).dot(s - a) > 0.0, "{id}: runs towards the side clicked");
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Length { .. })), "{id}");
         let tool = h.app.tool.as_ref().unwrap();
@@ -738,7 +745,7 @@ fn a_typed_angle_without_a_length_draws_the_segment_its_length_box_shows() {
     angle.locked = true;
     angle.value = "30 deg".into();
     // 5 from the start, off the typed angle.
-    let pointer = (solidcore_record::Vec2::new(8., 14.), None);
+    let pointer = (solidcraft_kernel::api::record::Vec2::new(8., 14.), None);
     let shown = super::pointer_segment_length(&h.app, &tool, &pointer).expect("a length to show");
     assert!((shown - 5.0).abs() < 1e-6, "the Length box shows the length drawn: {shown}");
     super::place_point(&mut h.app, &mut tool, pointer);
@@ -849,7 +856,7 @@ fn the_classic_preference_keeps_the_length_box_before_the_first_click() {
     dim.locked = true;
     dim.value = "6".into();
     let mut tool = h.app.tool.take().unwrap();
-    super::place_point(&mut h.app, &mut tool, (solidcore_record::Vec2::new(5., -10.), None));
+    super::place_point(&mut h.app, &mut tool, (solidcraft_kernel::api::record::Vec2::new(5., -10.), None));
     let sk = h.app.session.doc.sketch(sid).unwrap();
     let curve = sk.curves.last().unwrap();
     let CurveKind::Line { a, .. } = curve.kind else { panic!("a line") };
@@ -876,4 +883,111 @@ fn perpendicular_click_on_reference_endpoint_places_line() {
     // Through a.end (20, 0) and perpendicular to a, which runs along the sketch x axis.
     assert!((end - p).x.abs() < 1e-6, "not through a.end: {p:?} {q:?}");
     assert!(d.x.abs() < 1e-6, "not perpendicular to a: {d:?}");
+}
+
+/// The sketch of `sketch()` plus a reference drawn last, `gone` (a line for `line`, else a circle),
+/// the tool `id` started and clicked at each of `picks`, of which `gone` is the last. With `undo`
+/// the Undo button (it runs `edit.undo` and leaves the tool on) then takes `gone` away.
+fn reference_then_undone(id: &str, line: bool, picks: &[[f64; 2]], undo: bool) -> Harness {
+    let mut h = sketch();
+    if line {
+        h.app.run("sketch.line", json!({"points":[[0,30],[20,30]],"ids":["gone"],"infer":false})).unwrap();
+    } else {
+        h.app.run("sketch.circle.center", json!({"center":[40,30],"radius":5,"id":"gone"})).unwrap();
+    }
+    h.settle();
+    crate::sketch_palette::set_mode(&mut h.app, 2);
+    steps(&mut h, id, picks);
+    assert_eq!(h.app.tool.as_ref().and_then(|t| t.picks.last()).map(String::as_str), Some("gone"), "{id}: `gone` is picked");
+    if undo {
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        let sid = h.app.session.active_sketch.unwrap();
+        assert!(h.app.session.doc.sketch(sid).unwrap().curve_index("gone").is_none(), "{id}: Undo took `gone`");
+    }
+    h
+}
+
+/// The construction line tools no longer keep a reference whose curve the Undo button took away
+/// (#23702): it is dropped, so a new reference and the clicks after it make one construction line
+/// and say nothing wrong.
+#[test]
+fn a_construction_line_whose_reference_was_undone_takes_a_new_one() {
+    let cases: &[(&str, bool, &[[f64; 2]], &[[f64; 2]])] = &[
+        ("sketch.construction_line.parallel", true, &[[10., 30.]], &[[10., 0.], [5., 10.]]),
+        ("sketch.construction_line.perpendicular", true, &[[10., 30.]], &[[10., 0.], [5., 10.]]),
+        ("sketch.construction_line.tangent_external", false, &[[40., 35.]], &[[40., 5.], [50., 10.], [50., 15.]]),
+        ("sketch.construction_line.tangent_at", false, &[[40., 35.]], &[[40., 5.], [45., 0.]]),
+        ("sketch.construction_line.tangent_two", false, &[[40., 5.], [40., 35.]], &[[60., 5.], [50., 8.]]),
+        ("sketch.construction_line.bisector", true, &[[10., 0.], [10., 30.]], &[[0., 10.], [10., 10.]]),
+    ];
+    let mut failed = Vec::new();
+    for (id, line, picks, after) in cases {
+        let mut h = reference_then_undone(id, *line, picks, true);
+        let sid = h.app.session.active_sketch.unwrap();
+        let before = h.app.session.doc.sketch(sid).unwrap().curves.len();
+        for q in *after {
+            h.step(&json!({"click":{"sketch":q}})).unwrap();
+        }
+        let made = h.app.session.doc.sketch(sid).unwrap().curves.len().saturating_sub(before);
+        let error = h.app.status.as_ref().filter(|s| s.2).map(|s| s.0.clone());
+        if error.is_some() || made != 1 {
+            failed.push(format!("{id}: {made} made, {error:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Without the Undo the Parallel construction line keeps its reference, so each click makes a line
+/// parallel to it, as before #23702.
+#[test]
+fn a_parallel_construction_line_keeps_a_reference_that_stands() {
+    let mut h = reference_then_undone("sketch.construction_line.parallel", true, &[[10., 30.]], false);
+    let sid = h.app.session.active_sketch.unwrap();
+    let before = h.app.session.doc.sketch(sid).unwrap().curves.len();
+    h.step(&json!({"click":{"sketch":[10., 0.]}})).unwrap();
+    h.step(&json!({"click":{"sketch":[5., 10.]}})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.sketch(sid).unwrap().curves.len(), before + 2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["gone".to_string()]));
+}
+
+/// A right-click on a construction line tool clears its reference and keeps the tool on, so after
+/// the Undo button took the reference away the first right-click keeps the tool on and the second
+/// ends it, as before #23702.
+#[test]
+fn a_parallel_construction_line_whose_reference_was_undone_ends_on_a_second_right_click() {
+    let mut h = reference_then_undone("sketch.construction_line.parallel", true, &[[10., 30.]], true);
+    h.step(&json!({"click":{"sketch":[5., 10.]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(0), "the lost reference is dropped");
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    h.step(&json!({"click":{"sketch":[5., 10.]},"button":"right"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.construction_line.parallel"), "the first right-click keeps the tool on");
+    h.step(&json!({"click":{"sketch":[5., 10.]},"button":"right"})).unwrap();
+    assert!(h.app.tool.is_none(), "the second right-click ends the tool");
+}
+
+/// A new reference picked after the drop takes back the right-click the drop kept on: Esc clears
+/// that reference, and the next right-click ends the tool, as it does on a tool that never lost one.
+#[test]
+fn a_new_reference_after_an_undone_one_lets_a_right_click_end_the_tool() {
+    let mut h = reference_then_undone("sketch.construction_line.parallel", true, &[[10., 30.]], true);
+    h.step(&json!({"click":{"sketch":[10., 0.]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["a".to_string()]), "`a` is the new reference");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(0), "Esc clears the reference and keeps the tool on");
+    h.step(&json!({"click":{"sketch":[5., 10.]},"button":"right"})).unwrap();
+    assert!(h.app.tool.is_none(), "the right-click ends the tool");
+}
+
+/// A segment's start is placed against the reference, so it goes with a lost one (#23702).
+#[test]
+fn a_segment_start_goes_with_a_reference_that_was_undone() {
+    let h = reference_then_undone("sketch.construction_line.parallel", true, &[[10., 30.]], true);
+    let mut tool = crate::sketch_tools::tool_for("sketch.construction_line.parallel").unwrap();
+    tool.picks = vec!["gone".into()];
+    tool.pts = vec![(solidcraft_kernel::api::record::Vec2::new(5.0, 10.0), None)];
+    assert!(crate::sketch_tools::drop_gone_picks(&h.app, &mut tool));
+    assert!(tool.picks.is_empty() && tool.pts.is_empty(), "{:?} {:?}", tool.picks, tool.pts);
+    assert!(tool.picks_dropped, "the right-click that would clear the reference keeps the tool on");
 }

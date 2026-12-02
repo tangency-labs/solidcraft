@@ -2,7 +2,7 @@
 //! lines, rendered at 2× and downsampled for anti-aliasing.
 
 use crate::vec::Vec3Ops;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use crate::Camera;
 use crate::scene::{Rgb, SECTION_CAP, Scene, png};
@@ -213,7 +213,7 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
             let inv_w: Vec<f64> = m.positions.iter().map(|p| 1.0 / vp.apply(*p)[3].max(1e-9)).collect();
             for (ti, t) in m.triangles.iter().enumerate() {
                 let face = m.tri_face.get(ti).copied();
-                let base = sm.face_colors.iter().find(|(f, _)| Some(*f) == face).map_or(body, |(_, c)| c.f());
+                let base = sm.face_colors.iter().find(|(f, _, _)| Some(*f) == face).map_or(body, |(_, c, _)| c.f());
                 let wp = t.map(|k| m.positions.get(k as usize).copied().unwrap_or_default());
                 // Seen from inside: where a section cuts a solid body open, and the far side of
                 // a see-through one (drawn in the pass before its near side).
@@ -675,10 +675,13 @@ mod tests {
             mesh: Arc::new(panel(-5.0)),
             color: Rgb(255, 0, 0),
             face_colors: Vec::new(),
+            finish: None,
             opacity: front_opacity,
+            shown: 1.0,
             closed: true,
             hatch: Default::default(),
             values: None,
+            motion_slot: 0,
         };
         let scene = Scene {
             meshes: vec![SceneMesh::solid(Arc::new(panel(5.0)), Rgb(0, 255, 0)), glass],
@@ -688,6 +691,7 @@ mod tests {
                 alpha: 1.0,
                 width: 1.4,
                 on_top: false,
+                motion_slot: 0,
             }],
             radius: 40.0,
             ..Default::default()
@@ -706,6 +710,7 @@ mod tests {
             alpha: 1.0,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         };
         let mut cam = Camera { distance: 50.0, ..Default::default() };
         cam.set_view(StandardView::Front);
@@ -787,6 +792,7 @@ mod tests {
             alpha,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         };
         let cam = Camera { distance: 50.0, fov: 0.0, ..Default::default() };
         // The blue of the line over the white background, at full strength and at half.
@@ -820,6 +826,7 @@ mod tests {
                     alpha: 1.0,
                     width: 1.2,
                     on_top: false,
+                    motion_slot: 0,
                 };
                 let (mut scene, cam) = close_view(sheet(tilt, 12.0), vec![edge], 1200.0, fov);
                 assert_eq!(red_pixels(&scene, &cam), 0, "fov {fov}, tilt {tilt}: the edge behind the sheet shows through it");
@@ -837,7 +844,7 @@ mod tests {
     fn edges_on_a_steep_face_draw_whole() {
         let tilt = 70f64.to_radians();
         let on = |x: f64, z: f64| Vec3::new(x, z * tilt.tan(), z);
-        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false };
+        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0 };
         for fov in [0.0, 0.6] {
             for radius in [30.0, 1200.0] {
                 let lines = vec![

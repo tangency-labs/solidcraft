@@ -10,8 +10,8 @@ solidcore/**
 # SolidCraft's mesher and its plan evaluator, moved into it (RFC 0003, item 1.1; within the line
 # above, named so the move is visible here).
 solidcore/crates/solidcore-tess/src/mesher/**
-solidcore/crates/solidcore/src/eval/plan.rs
-solidcore/crates/solidcore/src/eval/plan/**
+solidcore/crates/solidcore-kernel/src/eval/plan.rs
+solidcore/crates/solidcore-kernel/src/eval/plan/**
 # The geometry every body is made of: B-rep record, curves, surfaces, meshes.
 crates/geom/**
 # The kernel's core, which every case goes through: bodies, extrude/revolve/primitives, booleans

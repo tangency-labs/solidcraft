@@ -1276,8 +1276,7 @@ fn run_rust_geom(k: &Kernel, op: &OpIn) -> Result<Output, Fail> {
 // ---- generation -------------------------------------------------------------------------
 
 /// The upstream `.smb` files used (all B-spline geometry).
-/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`; see
-/// `plan/findings.md`.)
+/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`.)
 pub(crate) const FILES: [&str; 15] = [
     "Mouse.smb",
     "Endcap.smb",

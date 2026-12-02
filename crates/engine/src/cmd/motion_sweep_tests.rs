@@ -4,8 +4,9 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::{four_bar, meet, occ, part, pin, run};

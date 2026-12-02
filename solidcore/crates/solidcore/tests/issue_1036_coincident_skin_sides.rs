@@ -25,6 +25,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, face_area, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_fit::p1::ParamMethod;
@@ -39,7 +40,7 @@ fn section(i: usize) -> solidcore::Result<Curve> {
     let mut pts: Vec<Point3> = (0..12)
         .map(|j| {
             let t = 2.0 * std::f64::consts::PI * f64::from(j) / 12.0;
-            Point3::new(a * t.cos(), b * t.sin(), z)
+            Point3::new(a * det::cos(t), b * det::sin(t), z)
         })
         .collect();
     pts.extend(pts.first().copied());
@@ -199,8 +200,10 @@ fn outcome(k: &mut Kernel, op: usize) -> solidcore::Result<f64> {
 /// `CloseIntersectionLoop` was closing dropped the deletion, so `MarkCommon` kept the dead
 /// vertex as a loop end and `FixGaps` failed reading it ("topology handle is unknown").
 /// `MarkCommon` ignores the closure's own failure, as upstream does, and starts a new pass;
-/// each Boolean must then give the right body or a typed refusal. Today all three refuse
-/// with 1001 from a later `MergeCurveClasses` (the coincident side faces, WR-473); taking
+/// each Boolean must then give the right body or a typed refusal. Today all three refuse:
+/// by the merge's refusal to grow an edge past pointer test 59's limit, where closing the loop
+/// along the coincident sides asks for 0.985 mm (#23570; before it, with 1001 from a later
+/// `MergeCurveClasses`, the coincident side faces, WR-473); taking
 /// the coincident section edges for crossings per span pair (WR-647, the flag's former per-span crossing rule)
 /// gave A − B an empty body here.
 /// The right volumes follow from the operands: A ∩ B is the skin through sections 2..4
@@ -221,10 +224,16 @@ fn issue_17200_no_dangling_vertex_after_failed_squeeze() {
                 (v - want).abs() <= 1e-6 * want,
                 "op {op}: volume {v}, want {want}"
             ),
+            // a typed refusal: the later `MergeCurveClasses`' 1001, or (#23570) the merge's
+            // refusal to grow an edge past pointer test 59's limit, which closing the loop along
+            // the coincident sides asks for in all three (0.985 mm against 0.01); never
+            // "topology handle is unknown"
             Err(e) => assert!(
                 matches!(e, solidcore::SolidError::Failed(_))
-                    && e.operation() == "boolean::topology_intersector::p3::merge_curve_classes"
-                    && e.sm_status() == Some(1001),
+                    && ((e.operation()
+                        == "boolean::topology_intersector::p3::merge_curve_classes"
+                        && e.sm_status() == Some(1001))
+                        || e.is_edge_merge_overreach()),
                 "op {op}: {e:?}"
             ),
         }

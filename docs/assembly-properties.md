@@ -10,7 +10,13 @@ view marks the center of mass with its principal axes, numbered and colored as t
 lists them. **Copy matrix**, under the tensor, puts it on the clipboard: three lines of
 tab-separated values at full precision, in the units shown, ready to paste into a spreadsheet
 or code. The window for the whole design is titled just **Properties**; one opened on a
-component, placement or bodies carries its name.
+component, placement or bodies carries its name. Bodies the kernel could not measure, which
+every total leaves out, are named under the totals with the measurement's warnings; the bodies
+whose mesh does not close, which leave the moment of inertia unknown, are named under it.
+
+While the window is open it follows the selection: selecting another component placement shows
+that placement, and selecting bodies shows theirs, so two parts are compared without reopening
+it. Selecting nothing, or a face, an edge or a sketch, leaves the window as it is.
 
 The same measurements are available through commands:
 
@@ -48,12 +54,17 @@ body name, owning component and occurrence path. Physical material density is re
 that original body, so copies keep their material and mass. Values use millimetres, square
 millimetres, cubic millimetres and grams; coordinates use the world frame.
 
-Mass and center of mass account for each body's density. Volume and area are summed over
-placed bodies, including overlapping bodies and repeated instances. Measurements use the
+Mass and center of mass account for each body's density. Volume and area are summed over the
+placed bodies measured, including overlapping bodies and repeated instances. Measurements use the
 kernel's tessellation-based body measurement. An empty component reports zero totals and
-null center of mass and bounding box. A failed body measurement returns an error instead of
-presenting an incomplete assembly total. These commands leave geometry, pending placements
-and undo history unchanged.
+null center of mass and bounding box. A body the kernel cannot measure (a degenerate or
+zero-volume import) is left out of every figure (volume, mass, area, center of mass, bounding
+box and counts) and of `bodies`, and named in `unmeasured_bodies` and in `warnings`, so the
+others still add up; a failed perforation correction still returns an error instead of an
+uncorrected total. When a closed body's mesh does not close, `total.inertia_g_mm2`
+stays null and `total.partial_inertia_g_mm2` gives the tensor of the other closed bodies about
+the same center of mass (that of all the closed bodies), with `total.inertia_omitted_bodies`
+naming the rest. These commands leave geometry, pending placements and undo history unchanged.
 
 Sheet-metal perforation fields contribute their physical holes to volume, mass, surface area
 and center of mass even though they do not cut the B-rep. Hole centers follow the panels when
@@ -116,6 +127,14 @@ part, measured as above, in kg, mm and kg·mm²:
   or a grounded occurrence. An unsuppressed rigid joint (Rigid Group makes them) puts its two
   occurrences in one group, and a nested occurrence that no joint places goes with the
   occurrence it sits in, since the joint solver leaves it where its parent puts it.
+- When a closed body's mesh does not close, its inertia is unknown and the tensor of its
+  occurrence (and of the group holding it) stays `null`, as it always was. The reply then adds
+  `inertia_omitted_bodies` (the bodies' names) on the occurrence or group, and
+  `mass.partial_inertia_world_kg_mm2` / `mass.partial_inertia_local_kg_mm2`: the tensor of the
+  bodies whose inertia is known, in the same axes and units, about the same point as the full
+  tensor (`center_of_mass_mm`, the centre of all the closed bodies, the omitted ones included).
+  The full tensor is that one plus the omitted bodies' terms about the same point. It is a
+  partial value, never a substitute for `inertia_*`; nothing is added when every body has one.
 - `warnings`: open bodies (no mass), closed bodies whose mesh does not close (`inertia_*: null`),
   scaled placements (no tensor in their own axes) and subassemblies placed more than once (the
   occurrences inside them are listed at the first placement, where joints place them).

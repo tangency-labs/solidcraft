@@ -1,5 +1,6 @@
 //! The design's first part is grounded; dragging a free part moves it (#2804).
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

@@ -1,0 +1,90 @@
+{
+  "en": {
+    "cmd.file.package": "Package",
+    "package.bodies_help": "Bodies only, with no timeline: choose exact B-rep or a mesh for each body. Linked designs come in, and their links are cut.",
+    "package.brep": "B-rep",
+    "package.button": "Package…",
+    "package.done": "Packaged {path}",
+    "package.done_missing": "Packaged {path}; {count} linked design(s) came in without history: {first}",
+    "package.history_help": "One design file with everything in it: each linked design comes in as a component with its own history, the links are cut and the rebuild cache is left out. This design and its files are not changed.",
+    "package.keep_history": "Keep history",
+    "package.mesh": "Mesh"
+  },
+  "ar": {
+    "cmd.file.package": "حزمة",
+    "package.bodies_help": "الأجسام فقط، دون خط زمني: اختر B-rep دقيقًا أو شبكة لكل جسم. تُضمَّن التصاميم المرتبطة وتُقطع روابطها.",
+    "package.brep": "B-rep",
+    "package.button": "حزمة…",
+    "package.done": "تم الحزم في {path}",
+    "package.done_missing": "تم الحزم في {path}؛ {count} من التصاميم المرتبطة أُدرجت دون سجلّها: {first}",
+    "package.history_help": "ملف تصميم واحد يضم كل شيء: يُضمَّن كل تصميم مرتبط كمكوّن بسجلّه الخاص، وتُقطع الروابط، ويُستبعد ذاكرة إعادة البناء المؤقتة. لا يتغيّر هذا التصميم ولا ملفاته.",
+    "package.keep_history": "الاحتفاظ بالسجل",
+    "package.mesh": "شبكة"
+  },
+  "de": {
+    "cmd.file.package": "Paketieren",
+    "package.bodies_help": "Nur Körper, ohne Zeitachse: Wählen Sie für jeden Körper exakte B-rep oder ein Netz. Verknüpfte Konstruktionen werden aufgenommen und ihre Verknüpfungen getrennt.",
+    "package.brep": "B-rep",
+    "package.button": "Paketieren…",
+    "package.done": "Paketiert: {path}",
+    "package.done_missing": "Paketiert: {path}; {count} verknüpfte Konstruktion(en) ohne Verlauf übernommen: {first}",
+    "package.history_help": "Eine Konstruktionsdatei mit allem darin: Jede verknüpfte Konstruktion wird ein Bauteil mit eigenem Verlauf, die Verknüpfungen werden getrennt und der Neuaufbau-Cache wird weggelassen. Diese Konstruktion und ihre Dateien bleiben unverändert.",
+    "package.keep_history": "Verlauf behalten",
+    "package.mesh": "Netz"
+  },
+  "he": {
+    "cmd.file.package": "אריזה",
+    "package.bodies_help": "גופים בלבד, ללא ציר זמן: בחרו B-rep מדויק או רשת לכל גוף. תכנונים מקושרים נכללים והקישורים שלהם מנותקים.",
+    "package.brep": "B-rep",
+    "package.button": "אריזה…",
+    "package.done": "נארז אל {path}",
+    "package.done_missing": "נארז אל {path}; {count} תכנונים מקושרים נכללו ללא היסטוריה: {first}",
+    "package.history_help": "קובץ תכנון אחד שמכיל הכול: כל תכנון מקושר נכלל כרכיב עם ההיסטוריה שלו, הקישורים מנותקים ומטמון הבנייה מחדש מושמט. התכנון הזה והקבצים שלו אינם משתנים.",
+    "package.keep_history": "שמירת היסטוריה",
+    "package.mesh": "רשת"
+  },
+  "ja": {
+    "cmd.file.package": "パッケージ",
+    "package.bodies_help": "ボディのみでタイムラインなし: ボディごとに正確な B-rep かメッシュを選びます。リンクされた設計は取り込まれ、リンクは切られます。",
+    "package.brep": "B-rep",
+    "package.button": "パッケージ…",
+    "package.done": "{path} にパッケージしました",
+    "package.done_missing": "{path} にパッケージしました。リンクされた設計 {count} 件は履歴なしで取り込まれました: {first}",
+    "package.history_help": "すべてを含む 1 つの設計ファイル: リンクされた各設計は独自の履歴を持つコンポーネントとして取り込まれ、リンクは切られ、再構築キャッシュは含まれません。この設計とそのファイルは変更されません。",
+    "package.keep_history": "履歴を保持",
+    "package.mesh": "メッシュ"
+  },
+  "ko": {
+    "cmd.file.package": "패키지",
+    "package.bodies_help": "타임라인 없이 바디만: 바디마다 정확한 B-rep 또는 메시를 선택하세요. 연결된 디자인이 포함되고 연결은 끊어집니다.",
+    "package.brep": "B-rep",
+    "package.button": "패키지…",
+    "package.done": "{path}(으)로 패키지함",
+    "package.done_missing": "{path}(으)로 패키지함. 연결된 디자인 {count}개가 기록 없이 포함됨: {first}",
+    "package.history_help": "모든 것이 담긴 하나의 디자인 파일: 연결된 각 디자인이 자체 기록을 가진 구성 요소로 포함되고, 연결은 끊어지며, 재구성 캐시는 제외됩니다. 이 디자인과 파일은 바뀌지 않습니다.",
+    "package.keep_history": "기록 유지",
+    "package.mesh": "메시"
+  },
+  "vi": {
+    "cmd.file.package": "Đóng gói",
+    "package.bodies_help": "Chỉ các khối, không có dòng thời gian: chọn B-rep chính xác hoặc lưới cho từng khối. Các thiết kế liên kết được đưa vào và liên kết của chúng bị cắt.",
+    "package.brep": "B-rep",
+    "package.button": "Đóng gói…",
+    "package.done": "Đã đóng gói vào {path}",
+    "package.done_missing": "Đã đóng gói vào {path}; {count} thiết kế liên kết được đưa vào không có lịch sử: {first}",
+    "package.history_help": "Một tệp thiết kế chứa mọi thứ: mỗi thiết kế liên kết được đưa vào thành một thành phần với lịch sử riêng, các liên kết bị cắt và bộ nhớ đệm dựng lại bị bỏ ra. Thiết kế này và các tệp của nó không thay đổi.",
+    "package.keep_history": "Giữ lịch sử",
+    "package.mesh": "Lưới"
+  },
+  "zh": {
+    "cmd.file.package": "打包",
+    "package.bodies_help": "仅实体，无时间线：为每个实体选择精确 B-rep 或网格。链接的设计会被并入，链接会被断开。",
+    "package.brep": "B-rep",
+    "package.button": "打包…",
+    "package.done": "已打包到 {path}",
+    "package.done_missing": "已打包到 {path}；{count} 个链接的设计未带历史并入：{first}",
+    "package.history_help": "包含全部内容的单个设计文件：每个链接的设计作为带自身历史的组件并入，链接被断开，重建缓存不包含在内。此设计及其文件不会改变。",
+    "package.keep_history": "保留历史",
+    "package.mesh": "网格"
+  }
+}

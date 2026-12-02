@@ -11,7 +11,14 @@ use serde::{Deserialize, Serialize};
 /// density. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct AssemblyMassParams {}
+pub struct AssemblyMassParams {
+    /// List an occurrence inside a subassembly that is placed more than once at each of its
+    /// placements, by its `path`, so the subassembly weighs what it holds wherever it is placed.
+    /// Default: false: such an occurrence is listed at the subassembly's first placement only,
+    /// and a warning says so.
+    #[serde(default)]
+    pub every_placement: Option<bool>,
+}
 
 /// A placed coordinate frame in world coordinates (mm): its origin and its unit axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -39,6 +46,20 @@ pub struct RigidMass {
     /// The same tensor in the frame's axes, kg·mm². `null` as above, or when the frame is
     /// scaled (its axes are not a rotation).
     pub inertia_local_kg_mm2: Option<[[f64; 3]; 3]>,
+    /// Present only when `inertia_world_kg_mm2` is `null` because some closed bodies' meshes do
+    /// not close (`inertia_omitted_bodies` on the occurrence or group names them): the tensor of
+    /// the bodies whose inertia is known, in the same world axes, about the same point as the
+    /// full tensor would be (this record's `center_of_mass_mm`, the centre of ALL the closed
+    /// bodies, the omitted ones' mass included) and in the same units. It is not the tensor
+    /// about the centre of mass of the known bodies alone, so that the full tensor is this one
+    /// plus the omitted bodies' own terms about the same point. It is a lower bound of the
+    /// truth, never the inertia: `inertia_world_kg_mm2` stays `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_world_kg_mm2: Option<[[f64; 3]; 3]>,
+    /// `partial_inertia_world_kg_mm2` in the frame's axes, kg·mm². Absent as it is, or when the
+    /// frame is scaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_local_kg_mm2: Option<[[f64; 3]; 3]>,
 }
 
 /// One body of an occurrence.
@@ -75,6 +96,12 @@ pub struct OccurrenceMass {
     pub bodies: Vec<BodyMassEntry>,
     /// Bodies left out because they are not closed solids.
     pub open_bodies_skipped: usize,
+    /// The closed bodies whose mesh does not close (or whose inertia could not be worked out):
+    /// they count in `mass`, but their inertia is unknown, which leaves `mass.inertia_*` `null`.
+    /// Omitted when every closed body has one. `mass.partial_inertia_*` then holds the tensor
+    /// of the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
     /// Its own bodies' totals in its frame; `null` when it holds no closed body.
     pub mass: Option<RigidMass>,
 }
@@ -94,12 +121,19 @@ pub struct RigidGroupMass {
     pub frame: MassFrame,
     /// Totals of all its occurrences in `frame` (parallel-axis theorem); `null` when massless.
     pub mass: Option<RigidMass>,
+    /// The bodies (world names) of its occurrences whose inertia is unknown, as
+    /// `inertia_omitted_bodies` on each occurrence: they leave `mass.inertia_*` `null`, and
+    /// `mass.partial_inertia_*` holds the tensor of the others. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
 }
 
 /// What `assembly.mass_properties` returns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AssemblyMassResult {
-    /// Every occurrence, the design's own bodies (0) first, then by occurrence id.
+    /// Every occurrence, the design's own bodies (0) first, then by occurrence id. With
+    /// `every_placement`, the further placements of the occurrences inside a component that is
+    /// placed more than once follow, each with its `path`.
     pub occurrences: Vec<OccurrenceMass>,
     /// The rigid groups, in order of their lowest occurrence id.
     pub groups: Vec<RigidGroupMass>,

@@ -27,17 +27,15 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use cadmpeg_core::decode::DecodeDepth;
 use cadmpeg_ir::appearance::AppearanceTarget;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, PrototypeReference};
 use cadmpeg_ir::tessellation::Tessellation;
 use cadmpeg_ir::topology::Color;
-use solidcore_record::Vec3;
 use solidcraft_doc::MeshData;
 use solidcraft_doc::appearance::Look;
+use solidcraft_kernel::api::record::Vec3;
 
-use super::convert::decode_at;
 use crate::{GltfImport, MeshFeature, MeshPlan, PlanPlace};
 
 /// File extensions of OpenUSD layers and packages (lower case).
@@ -75,29 +73,6 @@ pub(super) fn target(file: &str) -> Option<&'static str> {
     }
 }
 
-/// USD's colours are linear; SolidCraft's are sRGB. For a file read into records.
-pub(super) fn colours_to_srgb(ir: &mut CadIr) {
-    let srgb = |c: Color| {
-        let f = |v: f32| solidcraft_color::srgb::encode(f64::from(v).clamp(0.0, 1.0)).clamp(0.0, 1.0) as f32;
-        Color::new(f(c.r()), f(c.g()), f(c.b()), c.a()).unwrap_or(c)
-    };
-    for b in &mut ir.model.bodies {
-        b.color = b.color.map(srgb);
-    }
-    for f in &mut ir.model.faces {
-        f.color = f.color.map(srgb);
-    }
-    for a in &mut ir.model.appearances {
-        a.base_color = a.base_color.map(srgb);
-    }
-}
-
-/// Whether the layer cadmpeg read says Y is up: anything but `Z`, as OpenUSD has it (Y when the
-/// layer says nothing).
-pub(super) fn says_y_up(ir: &CadIr) -> bool {
-    ir.source.as_ref().and_then(|s| s.attributes.iter().find(|(k, _)| k.as_str() == "up_axis").map(|(_, v)| v.clone())).is_none_or(|axis| axis != "Z")
-}
-
 /// A definition's name: its label, else its name in the file, else its part number.
 fn product_name(d: &ProductDefinition) -> Option<String> {
     [&d.label, &d.source_name, &d.part_number].into_iter().flatten().find(|n| !n.trim().is_empty()).map(|n| clean_name(n))
@@ -116,9 +91,9 @@ pub(super) fn read(bytes: &[u8], file: &str) -> Result<(GltfImport, bool), Strin
     // cadmpeg checks each layer's encoding from its first bytes; the extension only decides when
     // they say nothing.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
-    let (_, decoded) = decode_at(&name, &ext, bytes, &[CODEC], DecodeDepth::Full)?;
+    let (_, decoded) = solidcraft_cadmpeg::staged::decode(&name, &ext, bytes, &[CODEC], super::cadmpeg_limit())?;
     let (ir, report, _) = decoded.into_parts();
-    let y_up = says_y_up(&ir);
+    let y_up = solidcraft_cadmpeg::staged::says_y_up(&ir);
     let stem = std::path::Path::new(&name)
         .file_stem()
         .map(|s| clean_name(&s.to_string_lossy()))

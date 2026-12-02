@@ -1,13 +1,13 @@
 //! Bounded roots on exact curve pieces against an infinite line or complete circle.
 //! Rational pieces are intersected in homogeneous coordinates, without sampled chords.
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_sketch::{Shape, intersections};
 
 use crate::{Result, params::bad};
 
 /// A round support squares the piece in homogeneous form.
-const MAX_COEFFICIENTS: usize = 2 * solidcore_record::MAX_BEZIER_DEGREE + 1;
+const MAX_COEFFICIENTS: usize = 2 * solidcraft_kernel::api::record::MAX_BEZIER_DEGREE + 1;
 
 fn choose(n: usize, k: usize) -> f64 {
     (0..k.min(n - k)).fold(1.0, |value, i| value * (n - i) as f64 / (i + 1) as f64)
@@ -124,7 +124,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
     let (points, weights): (Vec<Vec2>, Vec<f64>) = match *seg {
         Seg2::Cubic { p0, p1, p2, p3 } => (vec![p0, p1, p2, p3], vec![1.0; 4]),
         Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => (vec![a, apex, b], vec![1.0, w, 1.0]),
-        Seg2::Bezier { n, p } if (1..=solidcore_record::MAX_BEZIER_DEGREE).contains(&usize::from(n)) => {
+        Seg2::Bezier { n, p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(n)) => {
             (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
         }
         _ => return Err(bad(cmd, "invalid exact curve piece")),
@@ -210,7 +210,7 @@ mod tests {
             elevated.push(y[n - 1]);
             y = elevated;
         }
-        let mut points = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut points = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
         for (i, p) in points.iter_mut().take(8).enumerate() {
             *p = Vec2::new(10.0 + i as f64 * 20.0 / 7.0, y[i]);
         }

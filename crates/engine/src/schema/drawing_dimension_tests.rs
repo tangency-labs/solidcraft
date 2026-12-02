@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::dimension::{MAX_CHAIN_POINTS, MAX_SET_TARGETS};
 
 use super::{AddParams, DimensionSet, EditParams, InspectParams, NUMBERED_SLOTS, RepairParams, SlotParam, TargetsSet};

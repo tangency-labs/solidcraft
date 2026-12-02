@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::AnalysisParams;
 use crate::Session;

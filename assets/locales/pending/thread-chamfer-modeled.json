@@ -1,0 +1,29 @@
+{
+  "en": {
+    "thread.error.chamfer_requires_modeled": "To cut a chamfered tip, turn on Modeled (modeled: true)."
+  },
+  "en-GB": {
+    "thread.error.chamfer_requires_modeled": "To cut a chamfered tip, turn on Modelled (modeled: true)."
+  },
+  "ar": {
+    "thread.error.chamfer_requires_modeled": "لشطف طرف السن اللولبي، فعّل خيار «مُنمذج» (modeled: true)."
+  },
+  "de": {
+    "thread.error.chamfer_requires_modeled": "Um das Gewindeende anzufasen, aktivieren Sie „Modelliert“ (modeled: true)."
+  },
+  "he": {
+    "thread.error.chamfer_requires_modeled": "כדי ליצור שיפוע בקצה התבריג, הפעל את האפשרות „ממודל” (modeled: true)."
+  },
+  "ja": {
+    "thread.error.chamfer_requires_modeled": "ねじの先端を面取りするには、「モデル化済み」をオンにしてください（modeled: true）。"
+  },
+  "ko": {
+    "thread.error.chamfer_requires_modeled": "나사산의 끝을 모따기하려면 ‘모델링됨’을 켜세요(modeled: true)."
+  },
+  "vi": {
+    "thread.error.chamfer_requires_modeled": "Để vát mép đầu ren, hãy bật “Mô hình hóa” (modeled: true)."
+  },
+  "zh": {
+    "thread.error.chamfer_requires_modeled": "要对螺纹端部倒角，请勾选“已建模”（modeled: true）。"
+  }
+}

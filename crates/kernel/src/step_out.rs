@@ -1,5 +1,5 @@
-//! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names
-//! and colours, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
+//! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
+//! colours and layers, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
 //! record and paint.
 
 use solidcore_step::write::product::{self, Colour, ExportError};
@@ -69,6 +69,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
         record: b.body.record(),
         color: b.color.map(|c| colour(c, paint.map_or(1.0, |p| p.opacity), paint.and_then(|p| p.name.as_deref()))),
         faces: paint.map(|p| p.faces.iter().map(|f| (f.face, colour(f.color, f.opacity, f.name.as_deref()))).collect()).unwrap_or_default(),
+        layer: paint.and_then(|p| p.layer.clone()).unwrap_or_default(),
     }
 }
 
@@ -106,11 +107,21 @@ pub fn step_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<
 
 /// [`step_export_bodies`] with each source record face's written STEP entity id.
 pub fn step_export_bodies_with_face_ids(bodies: &[ExportBody], header: &StepHeader) -> Result<StepExport> {
+    step_export_bodies_with_face_names(bodies, header, |_, _| String::new())
+}
+
+/// Flat STEP export with names on individual faces, addressed by body and source record index.
+pub fn step_export_bodies_with_face_names(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+) -> Result<StepExport> {
     let _span = solidcraft_profile::span("kernel", "step_export_bodies");
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written = product::bodies_with_face_ids(bodies.iter().map(export_body).collect(), &product_header(header)).map_err(kernel_error)?;
+    let written =
+        product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     Ok(StepExport { text: written.text, face_ids })
 }
@@ -141,6 +152,20 @@ mod tests {
             assert_eq!(matches.len(), 1, "one imported face for each box face");
             assert!(read.body.point_lies_on_face(matches[0].0, center, 1e-8).unwrap().is_some(), "{source:?} at {center:?}");
         }
+    }
+
+    /// A body's paint layer is written as the layer it is assigned to, and read back as it.
+    #[test]
+    fn a_paint_layer_is_written_and_read_back() {
+        let paint = crate::Paint { opacity: 1.0, faces: Vec::new(), name: None, layer: Some("Frame/Rails".into()) };
+        let on = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().with_paint(Some(paint));
+        let off = crate::box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 1.0)).unwrap();
+        let bodies = [ExportBody { name: "On".into(), body: &on, color: None }, ExportBody { name: "Off".into(), body: &off, color: None }];
+        let text = step_export_bodies(&bodies, &StepHeader::default()).unwrap();
+        assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Frame/Rails','',(").count(), 1, "{text}");
+        let read = crate::step_import(&text).unwrap();
+        let layers: Vec<(&str, Option<&str>)> = read.bodies.iter().map(|b| (b.name.as_str(), b.layer.as_deref())).collect();
+        assert_eq!(layers, [("On", Some("Frame/Rails")), ("Off", None)], "{text}");
     }
 
     #[test]
@@ -210,7 +235,7 @@ mod tests {
     #[test]
     fn each_body_reads_back_at_its_own_tolerance_in_order() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
-        let own = bx.record().tolerance;
+        let own = bx.tolerance();
         let mut record = crate::box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 5.0)).unwrap().record().clone();
         record.edges.first_mut().unwrap().tolerance = 0.3;
         let loose = crate::Body::from_record(record).unwrap();

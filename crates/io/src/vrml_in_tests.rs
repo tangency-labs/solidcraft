@@ -64,3 +64,32 @@ fn refuses_a_model_without_geometry() {
     let error = read_vrml(b"#VRML V2.0 utf8\nGroup { children [ ] }\n", "empty.wrl").unwrap_err();
     assert!(error.to_string().contains("no geometry"));
 }
+
+#[test]
+fn repeated_use_shares_the_definition_payload() {
+    let source = "DEF points Coordinate { point [ 0 1 2 3 4 5 ] } USE points USE points";
+    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, defs: HashMap::new() };
+    let definition = parser.node(0).unwrap().unwrap();
+    let cost = parser.defs.get("points").unwrap().1;
+    let before = parser.nodes;
+    let reused = parser.node(0).unwrap().unwrap();
+    assert!(std::ptr::eq(definition.field("point").unwrap(), reused.field("point").unwrap()));
+    assert_eq!(reused.numbers("point"), Some(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]));
+    assert_eq!(parser.nodes, before + 1 + cost);
+    parser.nodes = MAX_NODES - 1;
+    assert!(parser.node(0).is_err(), "sharing does not remove the expanded-node limit");
+}
+
+#[test]
+fn nested_definitions_reuse_the_same_nodes() {
+    let source = "DEF box Shape { geometry Box {} } DEF group Group { children [ USE box USE box ] } USE group";
+    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, defs: HashMap::new() };
+    let shape = parser.node(0).unwrap().unwrap();
+    let group = parser.node(0).unwrap().unwrap();
+    let reused = parser.node(0).unwrap().unwrap();
+    let children = group.nodes("children");
+    assert_eq!(children.len(), 2);
+    assert!(std::ptr::eq(children[0], children[1]));
+    assert!(std::ptr::eq(shape.node("geometry").unwrap(), children[0].node("geometry").unwrap()));
+    assert!(std::ptr::eq(group.field("children").unwrap(), reused.field("children").unwrap()));
+}

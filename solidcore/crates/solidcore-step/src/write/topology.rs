@@ -29,7 +29,7 @@ use crate::vec::Vec3Geom as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use solidcore::surface::face_surface::analytic_label;
+use solidcore::surface::face_surface::{analytic_label, wound_label};
 use solidcore_record::brep::blend::BlendDefinition;
 
 use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, Shell, Surface as BSurface};
@@ -348,6 +348,8 @@ pub fn surface(s: &BSurface) -> R<(Surface, Map)> {
         BSurface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(profile, *origin, *axis, matrix, *forward)?,
         BSurface::BallPatch { .. } => return Err("a ball patch's label (its face is written as its NURBS form)".into()),
         BSurface::Blend { .. } => return Err("a blend's label (its face is written as its NURBS form)".into()),
+        // STEP has no helicoid: a screw sweep is written as its net, with its pcurves.
+        BSurface::Sweep { .. } => return Err("a sweep's label (its face is written as its NURBS form)".into()),
     })
 }
 
@@ -363,7 +365,9 @@ fn singular_torus(surface: &BSurface, tolerance: f64) -> bool {
 /// the same choice, as its own policy: CADIR's torus takes equal radii, but the face is kept on
 /// its NURBS form there too.
 pub fn as_form(face: &Face, tolerance: f64) -> bool {
-    face.nurbs.is_some() && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. }) || singular_torus(&face.surface, tolerance))
+    face.nurbs.is_some()
+        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. })
+            || singular_torus(&face.surface, tolerance))
 }
 
 /// A record pcurve in the STEP surface's parameters: its control points through `map` (an affine
@@ -457,7 +461,11 @@ pub fn layout(b: &Brep) -> R<Layout> {
 /// that form: a cylinder's rim rounded is a torus, and STEP has the surface where the record has
 /// its rational net, which a reader measures a little off (volume, bounding box). The proof is
 /// the kernel's ([`analytic_label`]: the form lies on the surface and the surface evaluates as
-/// the form). A form with no proved kind, or a horn or spindle torus whose pole topology must
+/// the form). A cylinder or cone face that winds round its axis more than a turn (a thread's
+/// crest) is on a form that laps over itself, which a reader cannot put its edges on (#17080: it
+/// read a helix of two turns back within one, 6 mm off); it is labelled too where each of its
+/// turns proves the one surface ([`wound_label`]), so STEP has the cylinder its boundary winds
+/// round. A form with no proved kind, or a horn or spindle torus whose pole topology must
 /// remain a spline, keeps its NURBS. The record itself is not changed, `b` borrowed where no
 /// face is such a form.
 fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
@@ -481,7 +489,14 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
         let invalid = |e: solidcore_record::brep::Invalid| format!("a round's analytic surface: {}", e.0);
         let form = face.nurbs.as_ref().unwrap_or(&face.surface);
         let net = solidcore_convert::surface(form).map_err(invalid)?;
-        if let Some(label) = analytic_label(&k, &net, face.domain).map_err(|e| format!("a round's analytic surface: {e}"))? {
+        let proof = |e: solidcore::error::SolidError| format!("a round's analytic surface: {e}");
+        let label = match analytic_label(&k, &net, face.domain).map_err(proof)? {
+            Some(label) => Some(label),
+            // a face that winds round its axis more than a turn, on the form that laps over itself
+            None if face.nurbs.is_none() => wound_label(&k, &net, face.domain).map_err(proof)?,
+            None => None,
+        };
+        if let Some(label) = label {
             let label = solidcore_convert::record_surface(label).map_err(invalid)?;
             // A horn or spindle has a singular circle parametrisation on the axis.
             // Keep its NURBS and pole topology instead of promoting it to a ring torus.
@@ -498,9 +513,31 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
 
 /// Write `b`'s solids and sheets, each item named `name`.
 pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
-    let b = &*analytic_rounds(b)?;
+    brep_with_forms(g, b, name, |_| false)
+}
+
+/// As [`brep`], but keep the parameter surface of faces whose analytic label the target
+/// format cannot express. Do this after analytic recognition, before orienting any trims.
+pub fn brep_with_forms(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool) -> R<Written> {
+    named_brep(g, b, name, use_form, &|_| String::new())
+}
+
+/// Write the supplied name on each record face used by a STEP shell.
+pub(super) fn brep_with_face_names(g: &mut GeomWriter<'_>, b: &Brep, name: &str, face_name: &dyn Fn(usize) -> String) -> R<Written> {
+    named_brep(g, b, name, |_| false, face_name)
+}
+
+fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool, face_name: &dyn Fn(usize) -> String) -> R<Written> {
+    let mut record = analytic_rounds(b)?;
+    if record.faces.iter().any(|face| use_form(&face.surface)) {
+        for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+        }
+    }
+    let b = record.as_ref();
     let layout = layout(b)?;
     let mut w = BrepWriter {
+        face_name,
         g,
         b,
         surfaces: vec![None; b.faces.len()],
@@ -560,6 +597,7 @@ fn index(i: usize) -> R<u32> {
 }
 
 struct BrepWriter<'g, 'w, 'b> {
+    face_name: &'b dyn Fn(usize) -> String,
     g: &'g mut GeomWriter<'w>,
     b: &'b Brep,
     /// Each face's STEP surface and parameter map, once worked out.
@@ -699,7 +737,8 @@ impl BrepWriter<'_, '_, '_> {
             bounds.push(r(self.g.w.add_distinct(kind, &[s(), r(lp), boolean(true)])));
         }
         let same_sense = side == map.keeps_normal();
-        let id = self.g.w.add_distinct("ADVANCED_FACE", &[s(), list(bounds), r(geometry), boolean(same_sense)]);
+        let name = Param::Str((self.face_name)(f as usize));
+        let id = self.g.w.add_distinct("ADVANCED_FACE", &[name, list(bounds), r(geometry), boolean(same_sense)]);
         if let Some(slot) = self.faces.get_mut(f as usize) {
             *slot = Some((id, side));
         }

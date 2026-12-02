@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_tool.assistant_reset": "Reset an Assistant conversation",
+    "ui.agent_tool.assistant_wait": "Wait for an Assistant"
+  },
+  "ar": {
+    "ui.agent_tool.assistant_reset": "إعادة تعيين محادثة المساعد",
+    "ui.agent_tool.assistant_wait": "انتظار المساعد"
+  },
+  "he": {
+    "ui.agent_tool.assistant_reset": "איפוס שיחת העוזר",
+    "ui.agent_tool.assistant_wait": "המתנה לעוזר"
+  },
+  "ja": {
+    "ui.agent_tool.assistant_reset": "アシスタントの会話をリセット",
+    "ui.agent_tool.assistant_wait": "アシスタントを待機"
+  },
+  "vi": {
+    "ui.agent_tool.assistant_reset": "Đặt lại cuộc trò chuyện của Trợ lý",
+    "ui.agent_tool.assistant_wait": "Chờ Trợ lý"
+  },
+  "zh": {
+    "ui.agent_tool.assistant_reset": "重置助手对话",
+    "ui.agent_tool.assistant_wait": "等待助手"
+  }
+}

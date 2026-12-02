@@ -1,7 +1,7 @@
 //! Rest: the marker moves the pad, the ring turns a rectangular one in 5° steps, pulled onto the
 //! face's compass points when near one (Alt or Ctrl held: free), kept as the command's `along`.
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{PlaceSource, Spec, Turn, angle_of, circle, dir_at, len, pt, pulled, rect, vec3_of};
 use crate::SolveApp;
@@ -18,7 +18,7 @@ pub(super) static SPEC: Spec = Spec {
     click: None,
     footprint,
     freedom: super::anywhere,
-    turn: Some(Turn { tip: "Drag to turn the rest in 5° steps. Hold Alt or Ctrl to turn it freely.", reach, angle, set }),
+    turn: Some(Turn { tip: "Drag to turn the rest in 5° steps. Hold Alt or Ctrl to turn it freely.", reach, angle, set, readout: None }),
 };
 
 /// Rotation step without a modifier (degrees).

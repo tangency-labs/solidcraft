@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::*;
 use crate::WireSpace;
@@ -222,6 +222,7 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
         kind: WireConstraintKind::AlongAxis { line: a, axis: Axis::Z },
         param: None,
         driven: false,
+        driven_param: None,
     });
     sk.validate_wire_constraints().unwrap();
     sk.clear_id_counters();
@@ -229,14 +230,14 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
     let mut one = sk.clone();
     let fresh = one.fresh("k").unwrap();
     assert!(!taken.contains(&fresh), "{fresh} is a 3D constraint's id ({k1}, {k2})");
-    let p = one.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    let p = one.add_point(solidcraft_kernel::api::record::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&one.points[p].id));
     let mut batched = sk.clone();
     let mut batch = batched.batch();
-    let q = batch.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    let q = batch.add_point(solidcraft_kernel::api::record::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&batch.sketch().points[q].id), "a batch made the 3D constraint id {}", batch.sketch().points[q].id);
-    assert!(matches!(batch.add_point(solidcore_record::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
-    assert!(matches!(batch.add_point(solidcore_record::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(solidcraft_kernel::api::record::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(solidcraft_kernel::api::record::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
 }
 
 #[test]
@@ -271,6 +272,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::Fix { p: WirePoint { wire: l.clone(), index: 7 }, at: v(0.0, 0.0, 0.0), exprs: None },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     // As a design is opened, one naming a point its curve no longer has is dropped instead.
@@ -281,6 +283,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::Fix { p: WirePoint { wire: l.clone(), index: 0 }, at: v(f64::NAN, 0.0, 0.0), exprs: None },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     sk.wire_constraints.clear();
@@ -290,6 +293,7 @@ fn hostile_saved_constraints_are_refused() {
             kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
             param: None,
             driven: false,
+            driven_param: None,
         });
     }
     assert!(sk.validate_wire_constraints().is_err(), "duplicate ids");
@@ -300,6 +304,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
         param: None,
         driven: false,
+        driven_param: None,
     };
     sk.wire_constraints = (0..crate::MAX_CONSTRAINTS + 1).map(along).collect();
     sk.validate_wire_constraints().unwrap();
@@ -337,6 +342,24 @@ fn curves_drawn_one_at_a_time_join_the_ends_they_meet_once() {
     assert!(close(at(&sk, &q), at(&sk, &format!("{b}.end"))));
     // 4 classes of points free (12) and the world line (6); the axis takes 2.
     assert_eq!(rep.dof, 3 * 3 + 6 - 2 + 3 - 3);
+}
+
+#[test]
+fn explicitly_joined_ink_ends_do_not_add_redundant_automatic_joints() {
+    let mut sk = Sketch::new();
+    let corner = v(10.0, 1.0, 1.0);
+    let a = line(&mut sk, corner, v(0.0, 0.0, 0.0));
+    let b = line(&mut sk, corner, v(10.0, 10.0, 1.0));
+    let ink = line(&mut sk, corner, v(10.0, 1.0, 10.0));
+    sk.wires.last_mut().unwrap().ink_diameter = Some(1.0);
+    let ink_end = WirePoint { wire: ink.clone(), index: 0 };
+    assert!(sk.join_drawn_ends(&[ink]).unwrap().is_empty());
+    for wire in [&a, &b] {
+        let end = WirePoint { wire: wire.clone(), index: 0 };
+        sk.add_wire_constraint(WireConstraintKind::Coincident { a: end, b: ink_end.clone() }).unwrap();
+    }
+    assert!(sk.join_drawn_ends(&[a, b]).unwrap().is_empty());
+    assert_eq!(sk.wire_constraints.len(), 2);
 }
 
 #[test]
@@ -449,6 +472,7 @@ fn a_saved_constraint_cannot_take_another_entity_s_id() {
         kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     // A direction a hair off an axis is not along it.
@@ -933,7 +957,7 @@ fn a_tangent_at_the_arc_s_start_from_the_line_s_end_runs_back_before_it() {
 }
 
 /// A 3D curve included from the model (a link's wire), with its exact curve.
-fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcore_record::brep::Curve>) -> String {
+fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcraft_kernel::api::record::brep::Curve>) -> String {
     let source = crate::LinkSource::Edge { body: "Body1".into(), at: pts[0] };
     let link = sk.add_link_with_wires(crate::LinkKind::Include, source, &[], &[pts.to_vec()]).unwrap();
     if let Some(curve) = curve {
@@ -944,7 +968,7 @@ fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcore_record::brep:
 
 #[test]
 fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
-    use solidcore_record::brep::{Curve, Frame};
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
     let mut sk = Sketch::new();
     // A straight model edge from (0,0,10) to (50,0,10), and a circular one of radius 20 about
     // (0,0,30) in a plane parallel to XY.
@@ -986,10 +1010,10 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
 
 #[test]
 fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
     let mut sk = Sketch::new();
     // The sketch on a plane 10 above XY, its x along world X and y along world Y.
-    sk.frame = crate::model::SketchFrame(solidcore_record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    sk.frame = crate::model::SketchFrame(solidcraft_kernel::api::record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
     let p2 = sk.add_point(Vec2::new(5.0, 5.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let l2 = sk.add_line(Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0), None, None, None).unwrap();
@@ -1026,7 +1050,7 @@ fn a_drawn_point_is_held_on_a_model_plane_once_it_is_resolved() {
     let rep = sk.solve_wires(None);
     assert!(!rep.ok && rep.failing == vec![k.clone()], "unresolved: {rep:?}");
     let n = v(1.0, 0.0, 1.0) * std::f64::consts::FRAC_1_SQRT_2;
-    let resolved = solidcore_record::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
+    let resolved = solidcraft_kernel::api::record::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
     if let Some(PlaneOf::Model(m)) = sk.wire_constraints[0].kind.plane_mut() {
         m.resolved = Some(resolved);
     }
@@ -1054,8 +1078,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
     let err = sk.add_wire_constraint(WireConstraintKind::Fix { p: s, at: Vec3::ZERO, exprs: None }).unwrap_err().to_string();
     assert!(err.contains("only those can be fixed"), "{err}");
     // A curve fixed in the world cannot lean on the sketch's 2D geometry.
-    sk.frame = crate::model::SketchFrame(solidcore_record::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
-    let p2 = sk.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(solidcraft_kernel::api::record::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let p2 = sk.add_point(solidcraft_kernel::api::record::Vec2::new(1.0, 1.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let w = sk.add_drawn_wire_in(&[v(2.0, 2.0, 2.0)], WireSpace::World).unwrap();
     let held = WireConstraintKind::Coincident { a: sk.wire_point(&w).unwrap(), b: sk.point_operand(&p2).unwrap() };
@@ -1066,8 +1090,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
 #[test]
 fn a_rejected_anchor_keeps_its_dependent_group_but_valid_groups_still_commit() {
     let mut sk = Sketch::new();
-    sk.frame = crate::model::SketchFrame(Some(solidcore_record::Plane::XY));
-    let reference = sk.add_point(solidcore_record::Vec2::new(0.0, 0.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(Some(solidcraft_kernel::api::record::Plane::XY));
+    let reference = sk.add_point(solidcraft_kernel::api::record::Vec2::new(0.0, 0.0), None).unwrap();
     let reference_id = sk.points[reference].id.clone();
     let a = sk.add_drawn_wire_in(&[Vec3::ZERO], WireSpace::Component).unwrap();
     let b = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
@@ -1101,13 +1125,13 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
         source: crate::LinkSource::Plane { name: "Shelf".into() },
         face_name: None,
         resolved_face: None,
-        resolved: Some(solidcore_record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
+        resolved: Some(solidcraft_kernel::api::record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
     }));
     let kind = WireConstraintKind::OnPlane { p: p.clone(), plane };
     let error = sk.add_wire_constraint(kind.clone()).unwrap_err().to_string();
     assert!(error.contains("fixed in the world"), "{error}");
     // A constraint read from an old design must also fail without moving its world point.
-    sk.wire_constraints.push(WireConstraint { id: "loaded".into(), kind, param: None, driven: false });
+    sk.wire_constraints.push(WireConstraint { id: "loaded".into(), kind, param: None, driven: false, driven_param: None });
     let report = sk.solve_wires(None);
     assert!(!report.ok && report.failing == ["loaded"], "{report:?}");
     assert_eq!(at(&sk, &q), v(3.0, 4.0, 20.0));
@@ -1127,7 +1151,7 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
             source: crate::LinkSource::Face { body: "Body1".into(), at },
             face_name: Some(name.into()),
             resolved_face: Some(if name == "top" { 0 } else { 1 }),
-            resolved: Some(solidcore_record::Plane::XY),
+            resolved: Some(solidcraft_kernel::api::record::Plane::XY),
         }))
     };
     sk.add_wire_dimension(

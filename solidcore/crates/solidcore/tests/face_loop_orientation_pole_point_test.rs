@@ -6,7 +6,7 @@
 //! `SM_OT_UNKNOWN`, and `ValidatePointers` reports the loop's bad orientation and zero
 //! area); the port joined them and gave `Same` (difftest `topology.assert_valid`,
 //! `update_tolerances.json`, `update_sphere_m6_*`;
-//! `plan/findings/topology.face_p3--moved-sphere-vertex-loop-orientation.md`).
+//! finding `topology.face_p3--moved-sphere-vertex-loop-orientation`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)] // test helpers
 

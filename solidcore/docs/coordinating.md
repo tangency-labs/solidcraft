@@ -19,9 +19,9 @@ Read, in this order, before you write a brief:
 4. The area's reference ([generic-blend.md](generic-blend.md),
    [procedural-sweep.md](procedural-sweep.md), [ssi.md](ssi.md),
    [validity-and-tolerances.md](validity-and-tolerances.md), [booleans.md](booleans.md),
-   [offset-and-shell.md](offset-and-shell.md)) and its records: the unit's
-   `plan/units/<id>.toml`, its `plan/findings/` and `plan/upstream-issues/` entries. Where an
-   area has no reference, read the module's `//!` header, its records and its design issue, and
+   [offset-and-shell.md](offset-and-shell.md)) and its history: the commits that changed its
+   code and their tests (`git log`). Where an
+   area has no reference, read the module's `//!` header, its history and its design issue, and
    say in the plan that no reference covers it.
 5. The code the problem runs through. Open the functions, not a grep of their names: a name
    tells you something exists, not what it does. The default for a textbook capability in this
@@ -47,7 +47,7 @@ Before any agent builds anything, find everything that touches the problem:
   file path and the case name. Read the area's hub issue.
 - **Pull requests, open, draft and merged**, searched the same way, titles and bodies. A
   merged pull request that never closed its issue is common: the work may be done.
-- **The records in the repository**: `plan/findings/`, `plan/upstream-issues/`, the known-failing
+- **The records in the repository**: the commits and tests of the code, the known-failing
   kernel cases (`crates/solidcore/tests/kernel_cases/`) and the definition ledger. SMLib and the
   fork are reading material for inputs and known constructions, never a result to match.
 - **Claims**: an issue's assignee, its `in progress` label, an open draft that names it. Build

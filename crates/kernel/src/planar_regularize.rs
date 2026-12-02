@@ -52,7 +52,7 @@ impl Body {
                         .filter(|p| actual.is_some_and(|actual| super::planar_sources::same_support(p, &actual, at)))
                 })
                 .collect();
-            let record = self.record();
+            let record = self.kernel_record();
             let mut shell_of = vec![usize::MAX; record.faces.len()];
             for (k, shell) in record.shells.iter().enumerate() {
                 if let brep::Shell::Faces { faces, .. } = shell {

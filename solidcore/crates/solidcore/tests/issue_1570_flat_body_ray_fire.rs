@@ -34,7 +34,8 @@ use solidcore::{Brep, Kernel};
 
 /// `Solids/revolution.smb` at the pinned upstream commit, vendored verbatim
 /// (`data/reader-regressions/README.md`).
-const REVOLUTION: &[u8] = include_bytes!("data/reader-regressions/revolution.smb");
+const REVOLUTION: &[u8] =
+    include_bytes!("../../solidcore-kernel/tests/data/reader-regressions/revolution.smb");
 
 fn revolution(k: &mut Kernel) -> Brep {
     // `read_from_file` takes the bytes by value, as the reader consumes them.

@@ -10,7 +10,7 @@ crates/engine/src/cmd/features_more.rs
 crates/engine/src/cmd/parameters.rs
 crates/engine/src/cmd/surface.rs
 crates/kernel/src/delete_face.rs
-crates/kernel/src/emboss.rs
+crates/features-plastic/src/emboss.rs
 crates/kernel/src/offset.rs
 crates/kernel/src/offset_backend.rs
 crates/kernel/src/polyhedron.rs

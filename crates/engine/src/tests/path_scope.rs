@@ -1,7 +1,7 @@
 //! Commands run for an agent (#205): with a `vfs::PathScope` active, every command that reads,
 //! writes or deletes a file it was given a path for stays inside the scope's folders.
 
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_io::vfs::{PathScope, scoped};
 
 use crate::*;

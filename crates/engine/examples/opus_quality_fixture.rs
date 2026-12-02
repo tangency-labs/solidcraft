@@ -1,12 +1,12 @@
 //! Prepare an explicitly shaded OPUS copy and physical CPU/GPU reference setups.
 //! No render is started. Geometry and the original OPUS Master setup are retained.
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::{
     Session,
     doc::{Document, FeatureKind, MeshData, render_settings::RenderSetup},
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use std::{error::Error, fs, path::PathBuf, sync::Arc};
 
 fn require(condition: bool, message: &str) -> Result<(), Box<dyn Error>> {

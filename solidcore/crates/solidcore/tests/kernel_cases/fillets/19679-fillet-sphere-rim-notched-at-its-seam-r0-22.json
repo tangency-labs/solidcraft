@@ -1,0 +1,294 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b9": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "make_sphere",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "center": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "radius": 2.0
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 2.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        3.0,
+        -3.0,
+        1.2
+       ],
+       "start": [
+        -3.0,
+        -3.0,
+        1.2
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.0,
+        3.0,
+        1.2
+       ],
+       "start": [
+        3.0,
+        -3.0,
+        1.2
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -3.0,
+        3.0,
+        1.2
+       ],
+       "start": [
+        3.0,
+        3.0,
+        1.2
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -3.0,
+        -3.0,
+        1.2
+       ],
+       "start": [
+        -3.0,
+        3.0,
+        1.2
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 1.6,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        1.588729631161595,
+        0.18957362440261083,
+        -0.40000000000000013
+       ],
+       "end": 6.896285307179586,
+       "radius": 0.19,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b6",
+    "b9"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b11"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b14"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b14"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b15"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b15"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         1.599999997365636,
+         -9.181484668145605e-05,
+         1.2000000000000002
+        ],
+        [
+         -1.6,
+         9.797174393178824e-17,
+         1.2000000000000002
+        ]
+       ],
+       "index": 1
+      },
+      {
+       "at": [
+        [
+         -1.6,
+         9.797174393178824e-17,
+         1.2000000000000002
+        ],
+        [
+         1.555055694768128,
+         0.37656577933903806,
+         1.2
+        ]
+       ],
+       "index": 0
+      }
+     ],
+     "points": [
+      [
+       -4.590742123177259e-05,
+       -1.5999999993165777,
+       1.2
+      ],
+      [
+       -0.18955153301373467,
+       1.5883941628929172,
+       1.1999999999999997
+      ]
+     ],
+     "tolerance": 0.28960500036481174
+    },
+    "kind": "round",
+    "sizes": [
+     0.22,
+     0.22
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "19679-fillet-sphere-rim-notched-at-its-seam-r0-22",
+ "expected": {
+  "body_count": 1,
+  "method": "V0: the sphere below z = 1.2, 4/3 pi 2^3 - pi 0.8^2 (6 - 0.8) / 3 = 30.0252482. Notch: the disc R0.19 about (1.5887296, 0.1895736), d = 1.6 from the axis, from z = -0.4 to 1.2; below z = sqrt(4 - 1.79^2) = 0.8921 wholly inside the sphere (pi r^2 1.2921), above it the lens of that disc with the section circle R sqrt(4 - z^2), integrated over z: 0.1744197. Round: the ball's centre circle z = 0.98, rho_c = sqrt(1.78^2 - 0.98^2) = 1.4859340; the section between the cap, the sphere and the ball's arc has at radius rho in [rho_c, 2 rho_c / 1.78 = 1.6695888] the height h = min(1.2, sqrt(4 - rho^2)) - 0.98 - sqrt(0.22^2 - (rho - rho_c)^2) (area 0.0020111). The round removes the revolved section outside the notch: integral of h (2 pi rho - L) d rho, L = 2 rho acos((rho^2 + d^2 - 0.19^2) / (2 rho d)) the circle of radius rho inside the notch (cut already): 0.0201098 - 0.0007522 = 0.0193576. V = 30.0252482 - 0.1744197 - 0.0193576 = 29.8314709 (quadratures to 1e-20). The rim's two ends are cut by the notch's wall, which the trim makes exact; the tolerance 1e-4 is 0.5 % of what the round removes (a round 0.01 smaller removes 0.0018 less).",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#19679"
+  ],
+  "tolerance": {
+   "abs_mm": 0.0001
+  },
+  "volume_mm3": 29.8314709
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "19679-fillet-sphere-rim-notched-at-its-seam-r0-22.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b16"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#19679"
+ ],
+ "ungraded": [],
+ "what": "an R0.22 round on the rim of a sphere R2 cut flat at z = 1.2 (a cap R1.6), after a notch R0.19, 1.6 deep, is cut down from the cap centred on the rim so that it takes the sphere's seam: the rim is two half circles from (-1.6, 0) to the notch's two ends, one of them 0.00009 mm past the seam. The round's section at that end lies 0.0036 of a turn past the seam; the offset wraps it across the seam, but its class read the face's point at it unwrapped, clamped to the seam, so the offset read as the distance between the two was 1.7e-8 off the ball's radius, and the section's arc was refused",
+ "why_not": []
+}

@@ -376,3 +376,1001 @@ fn the_flat_end_arc_still_ends_on_its_corner_ball() {
     assert!(surf <= 1e-12 && edges <= 1e-12 && g1 <= 1e-9);
     assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
 }
+
+/// Rounds `edges` with constant radius `radius`, returning the executive's `(code, comment)` on
+/// refusal.
+fn round_radius(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<(), (i32, String)> {
+    let xs = vec![FilletSurfaceGeneratorType::Circular; edges.len()];
+    let radii = vec![radius; edges.len()];
+    {
+        let mut s = FilletSession::new(k, b).unwrap();
+        s.prepare_per_edge_constant_radius(k, edges, &radii, &xs, 1, 1.0)
+            .unwrap();
+        if s.do_fillet(k).is_err() {
+            let info = s.error_info();
+            return Err((info.code, info.comment.clone()));
+        }
+    }
+    stitch_and_orient(k, b, &StitchAndOrientOptions::default()).unwrap();
+    Ok(())
+}
+
+/// All concave edges of `b` lying completely on the horizontal plane `z = z_plane`.
+fn concave_edges_on_z_plane(k: &Kernel, b: &mut Brep, z_plane: f64) -> Vec<EdgeId> {
+    use solidcore::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+    let mut out = Vec::new();
+    for e in get_edges(b).unwrap() {
+        let Some(c) = edge::curve(b, e).unwrap() else {
+            continue;
+        };
+        let ivl = edge::interval(b, e).unwrap();
+        let on = [0.0, 0.5, 1.0]
+            .iter()
+            .all(|&t| (c.evaluate_point(k, ivl.evaluate(t)).unwrap().z - z_plane).abs() < 1e-4);
+        if on && edge_bounds_material(b, e).unwrap() && is_concave_edge(k, b, e).unwrap() {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// All convex edges of `b` lying completely on the horizontal plane `z = z_plane`.
+fn convex_edges_on_z_plane(k: &Kernel, b: &mut Brep, z_plane: f64) -> Vec<EdgeId> {
+    use solidcore::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+    let mut out = Vec::new();
+    for e in get_edges(b).unwrap() {
+        let Some(c) = edge::curve(b, e).unwrap() else {
+            continue;
+        };
+        let ivl = edge::interval(b, e).unwrap();
+        let on = [0.0, 0.5, 1.0]
+            .iter()
+            .all(|&t| (c.evaluate_point(k, ivl.evaluate(t)).unwrap().z - z_plane).abs() < 1e-4);
+        if on && edge_bounds_material(b, e).unwrap() && !is_concave_edge(k, b, e).unwrap() {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Checks every `TightCorner` face on `b`: exact kind (`is_exact() == true`, `bound() == 0.0`),
+/// exposes all four support surfaces (`base`, `cylinder`, `walls[0..2]`), recertifies to `0.0`,
+/// round-trips through JSON `CornerRecord`, and meets every adjacent face with G1 normal
+/// agreement (`<= 1e-8`).
+fn assert_tight_corner_faces(k: &Kernel, b: &Brep, expected_count: usize) {
+    use solidcore::surface::procedural_blend::convert::{corner_rebuild, corner_to_record};
+    use solidcore::surface::procedural_blend::corner::CornerKind;
+
+    let mut tc_faces = Vec::new();
+    for f in get_faces(b).unwrap() {
+        let Some(s) = face2::surface(b, f).unwrap() else {
+            continue;
+        };
+        if let Some(pb) = s.procedural_blend() {
+            if let Some(corner) = pb.corner().filter(|c| c.kind() == CornerKind::TightCorner) {
+                assert!(corner.is_exact(), "TightCorner must be an exact kind");
+                assert_eq!(corner.bound(), 0.0, "TightCorner bound must be 0.0");
+                assert_eq!(
+                    pb.bound(),
+                    0.0,
+                    "TightCorner ProceduralBlend bound must be 0.0"
+                );
+                for i in 0..4 {
+                    assert!(
+                        corner.support(i).is_some(),
+                        "TightCorner missing support surface {i}"
+                    );
+                }
+                assert!(corner.support(4).is_none());
+                assert_eq!(pb.recertify(k).unwrap(), 0.0);
+                let rec = corner_to_record(k, s).unwrap();
+                let json = serde_json::to_string(&rec).unwrap();
+                let back = corner_rebuild(k, &serde_json::from_str(&json).unwrap()).unwrap();
+                assert_eq!(back.procedural_blend().unwrap().recertify(k).unwrap(), 0.0);
+                let rec2 = corner_to_record(k, &back).unwrap();
+                let back2 = corner_rebuild(k, &rec2).unwrap();
+                assert_eq!(corner_to_record(k, &back2).unwrap(), rec2);
+                tc_faces.push(f);
+            }
+        }
+    }
+    assert_eq!(
+        tc_faces.len(),
+        expected_count,
+        "unexpected TightCorner face count"
+    );
+
+    // Verify G1 continuity along all boundary edges of each TightCorner face.
+    let mut max_g1_err = 0.0_f64;
+    for f in tc_faces {
+        let s_f = face2::surface(b, f).unwrap().unwrap();
+        let dom_f = s_f.natural_uv_domain_with_nurb(k).unwrap();
+        for e in face_edges(b, f).unwrap() {
+            let Some(c) = edge::curve(b, e).unwrap() else {
+                continue;
+            };
+            let ivl = edge::interval(b, e).unwrap();
+            let prim = eu1::primary_edgeuse(b, e).unwrap().unwrap();
+            let rad = eu1::radial(b, prim).unwrap().unwrap();
+            let f_other = match (eu1::face(b, prim).unwrap(), eu1::face(b, rad).unwrap()) {
+                (Some(fa), Some(fb)) if fa == f => fb,
+                (Some(fa), Some(fb)) if fb == f => fa,
+                _ => continue,
+            };
+            let s_o = face2::surface(b, f_other).unwrap().unwrap();
+            let dom_o = s_o.natural_uv_domain_with_nurb(k).unwrap();
+            for t in [0.2, 0.5, 0.8] {
+                let p = c.evaluate_point(k, ivl.evaluate(t)).unwrap();
+                let d_f = s_f
+                    .drop_point::<solidcore::surface::surface::p4::NoObject>(
+                        k,
+                        p,
+                        &dom_f,
+                        &solidcore::surface::surface::p5::DropPointOptions::default(),
+                    )
+                    .unwrap();
+                let d_o = s_o
+                    .drop_point::<solidcore::surface::surface::p4::NoObject>(
+                        k,
+                        p,
+                        &dom_o,
+                        &solidcore::surface::surface::p5::DropPointOptions::default(),
+                    )
+                    .unwrap();
+                assert!(d_f.success && d_o.success);
+                let n_f = s_f
+                    .evaluate_normal(k, d_f.result_uv, Side::Left, Side::Left)
+                    .unwrap()
+                    .unitize()
+                    .unwrap();
+                let n_o = s_o
+                    .evaluate_normal(k, d_o.result_uv, Side::Left, Side::Left)
+                    .unwrap()
+                    .unitize()
+                    .unwrap();
+                let sin_err = n_f.cross(n_o).length();
+                max_g1_err = max_g1_err.max(sin_err);
+            }
+        }
+    }
+    assert!(
+        max_g1_err <= 1e-8,
+        "G1 discontinuity along TightConcave seam: {max_g1_err:.3e}"
+    );
+}
+
+/// #17346 (`TestFillet01`) open U-pocket: 40 x 20 x 20 box with a 20 x 10 x 10 front pocket cut
+/// out, vertical corners rounded at `r = 2 mm`, then the 5-edge pocket floor tangent chain
+/// rounded at `R > r` (`R = 2.5, 4.0, 5.0, 8.0 mm`). Closed-form volume verified to `1e-9`.
+#[test]
+fn issue_17346_open_pocket_floor_fillet_larger_than_corner_fillet() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+
+    for &big_r in &[2.5_f64, 4.0, 5.0, 8.0] {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+
+        // Step 1: vertical concave pocket corners at r = 2 mm.
+        let r = 2.0_f64;
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0, 15.0]),
+            pick(&k, &b, [30.0, 10.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+
+        // Step 2: 5-edge floor chain on z = 10 at R > r, with blend face log enabled.
+        k.blend_face_log = Some(BlendFaceLog::default());
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        assert_eq!(floor_edges.len(), 5, "expected 5 pocket floor edges");
+        round_radius(&mut k, &mut b, &floor_edges, big_r)
+            .unwrap_or_else(|e| panic!("R={big_r} failed: {e:?}"));
+
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "R={big_r}: check_brep {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap(), "R={big_r}: not manifold");
+        assert_eq!(get_faces(&b).unwrap().len(), 17, "R={big_r}: face count");
+        assert_eq!(get_edges(&b).unwrap().len(), 39, "R={big_r}: edge count");
+
+        // Every blend face is a certified definition (#2489).
+        let made = k.blend_face_log.as_ref().unwrap().last();
+        let bare = bare_blend_faces(&b, made).unwrap();
+        assert!(bare.is_empty(), "R={big_r}: bare blend faces {bare:?}");
+
+        assert_tight_corner_faces(&k, &b, 2);
+
+        // Exact closed-form volume check:
+        // Base with r=2 vertical corners + straight cylinders outside the two R x R corner
+        // squares (total straight length = (10 - R) + (20 - 2R) + (10 - R) = 40 - 4R)
+        // + 2 * (R / 3) * (R^2 - (1 - pi/4) r^2).
+        let base_r2 = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * r * r;
+        let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let want = base_r2 + straight + corners;
+        let got = volume(&k, &mut b);
+        eprintln!("#17346 R={big_r}: got={got:.12} want={want:.12}");
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "R={big_r}: got {got:.12} want {want:.12}"
+        );
+    }
+}
+
+/// #15487 closed pocket: 100 x 60 x 20 plate with a 60 x 40 x 10 pocket, all 4 vertical
+/// corners rounded at `r = 5 mm`, then all 8 floor edges rounded at `R = 5.5, 8.0, 9.5 mm`.
+#[test]
+fn issue_15487_closed_pocket_four_tight_corners() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+
+    for &big_r in &[5.5_f64, 8.0, 9.5] {
+        let mut k = kernel();
+        let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+        let pocket = create_box(&mut k, Point3::new(20.0, 10.0, 10.0), 60.0, 40.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, plate, pocket).unwrap();
+
+        let r = 5.0_f64;
+        let v_edges = [
+            pick(&k, &b, [20.0, 10.0, 15.0]),
+            pick(&k, &b, [80.0, 10.0, 15.0]),
+            pick(&k, &b, [80.0, 50.0, 15.0]),
+            pick(&k, &b, [20.0, 50.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+        let vol_before = volume(&k, &mut b);
+
+        k.blend_face_log = Some(BlendFaceLog::default());
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        assert_eq!(floor_edges.len(), 8, "expected 8 closed pocket floor edges");
+        round_radius(&mut k, &mut b, &floor_edges, big_r)
+            .unwrap_or_else(|e| panic!("#15487 R={big_r} failed: {e:?}"));
+
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "#15487 R={big_r}: check_brep {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap());
+
+        let made = k.blend_face_log.as_ref().unwrap().last();
+        let bare = bare_blend_faces(&b, made).unwrap();
+        assert!(
+            bare.is_empty(),
+            "#15487 R={big_r}: bare blend faces {bare:?}"
+        );
+
+        assert_tight_corner_faces(&k, &b, 4);
+
+        let straight_len = 2.0 * (60.0 - 2.0 * big_r) + 2.0 * (40.0 - 2.0 * big_r);
+        let straight = straight_len * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let added_want = straight + corners;
+        let added_got = volume(&k, &mut b) - vol_before;
+        eprintln!("#15487 R={big_r}: added got={added_got:.12} want={added_want:.12}");
+        assert!(
+            (added_got - added_want).abs() <= 1e-9 * added_want,
+            "#15487 R={big_r}: added got {added_got:.12} want {added_want:.12}"
+        );
+    }
+}
+
+/// Non-90-degree pocket corners (60 deg acute and 120 deg obtuse wall angles): verifies the
+/// general wedge-angle formula `(R / 3) ((R^2 - r^2) tan(theta_0 / 2) + (1 / 2) r^2 theta_0)`.
+#[test]
+fn non_right_angle_pocket_acute_and_obtuse_tight_corners() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{det, Vec3};
+
+    let mut k = kernel();
+    let base = create_box(&mut k, Point3::new(-40.0, -40.0, 0.0), 100.0, 100.0, 20.0).unwrap();
+
+    // Build a trapezoid pocket cut via two rotated half-space boxes subtracted from an
+    // oversized pocket prism: interior pocket floor has back wall y = 20, front wall y = -20,
+    // left wall x = -20 (90 deg), and right wall tilted at 30 deg from +y (so interior angle at
+    // top-right is 60 deg -> turn theta_0 = 120 deg, and at bottom-right is 120 deg -> turn
+    // theta_0 = 60 deg!).
+    let mut pocket = create_box(&mut k, Point3::new(-20.0, -20.0, 10.0), 60.0, 40.0, 10.0).unwrap();
+    // Cut off the right side of `pocket` with a tilted slab whose inward face passes through
+    // (20, 0, 10) with normal pointing along (cos 30, sin 30, 0) = (sqrt(3)/2, 0.5, 0).
+    let mut clipper = create_box(&mut k, Point3::new(0.0, -50.0, 5.0), 50.0, 100.0, 20.0).unwrap();
+    let cos30 = det::cos(PI / 6.0);
+    let sin30 = det::sin(PI / 6.0);
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(
+            Point3::new(20.0, 0.0, 0.0),
+            Vec3::new(cos30, sin30, 0.0),
+            Vec3::new(-sin30, cos30, 0.0),
+        )
+        .unwrap();
+    solidcore::topology::brep::p5::transform(&mut k, &mut clipper, &frame, None, false).unwrap();
+    pocket = boolean_difference(&mut k, pocket, clipper).unwrap();
+    let mut b = boolean_difference(&mut k, base, pocket).unwrap();
+
+    // Vertical corner edges of the trapezoidal pocket:
+    // Top-left (-20, 20), bottom-left (-20, -20),
+    // Top-right: cos30*(x - 20) + sin30*20 = 0 -> x = 20 - 20*tan(30) = 20 - 20/sqrt(3)
+    // Bottom-right: x = 20 + 20/sqrt(3)
+    let dx = 20.0 / 3.0_f64.sqrt();
+    let v_edges = [
+        pick(&k, &b, [-20.0, 20.0, 15.0]),
+        pick(&k, &b, [-20.0, -20.0, 15.0]),
+        pick(&k, &b, [20.0 - dx, 20.0, 15.0]),
+        pick(&k, &b, [20.0 + dx, -20.0, 15.0]),
+    ];
+    let r = 2.0_f64;
+    round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+    let vol_before = volume(&k, &mut b);
+
+    let big_r = 4.5_f64;
+    k.blend_face_log = Some(BlendFaceLog::default());
+    let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+    assert_eq!(floor_edges.len(), 8);
+    round_radius(&mut k, &mut b, &floor_edges, big_r)
+        .unwrap_or_else(|e| panic!("trapezoid pocket R={big_r} failed: {e:?}"));
+
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "trapezoid check_brep {lines:?}");
+    assert!(is_manifold_solid(&b).unwrap());
+    let made = k.blend_face_log.as_ref().unwrap().last();
+    assert!(bare_blend_faces(&b, made).unwrap().is_empty());
+    assert_tight_corner_faces(&k, &b, 4);
+
+    // Closed-form added volume for the 4 corners (turn angles 90, 90, 120, 60 deg) plus the 4
+    // straight edges outside their virtual-corner setbacks R * tan(theta_0 / 2).
+    let thetas = [0.5 * PI, 0.5 * PI, 2.0 * PI / 3.0, PI / 3.0];
+    let l_left = 40.0;
+    let l_top = 40.0 - dx;
+    let l_bottom = 40.0 + dx;
+    let l_right = 40.0 / cos30;
+    let perimeter = l_left + l_top + l_bottom + l_right;
+    let setback_sum: f64 = thetas
+        .iter()
+        .map(|&th| 2.0 * big_r * det::tan(0.5 * th))
+        .sum();
+    let straight_len = perimeter - setback_sum;
+    let straight = straight_len * (1.0 - 0.25 * PI) * big_r * big_r;
+    let corners: f64 = thetas
+        .iter()
+        .map(|&th| {
+            (big_r / 3.0) * ((big_r * big_r - r * r) * det::tan(0.5 * th) + 0.5 * r * r * th)
+        })
+        .sum();
+    let added_want = straight + corners;
+    let added_got = volume(&k, &mut b) - vol_before;
+    eprintln!("trapezoid R={big_r}: added got={added_got:.12} want={added_want:.12}");
+    assert!(
+        (added_got - added_want).abs() <= 1e-9 * added_want,
+        "trapezoid added got {added_got:.12} want {added_want:.12}"
+    );
+}
+
+/// Boundary refusal checks: an unjoined tight arc edge (without flanking straight edges) is
+/// still refused at `r`, and an oversized floor radius exceeding pocket depth/width is refused
+/// cleanly with `NoRoom`.
+#[test]
+fn tight_concave_boundary_refusals_keep_no_room() {
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+
+    // 1. Unjoined single tight arc edge: no flanking rounds, must refuse with NoRoom.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0, 15.0]),
+            pick(&k, &b, [30.0, 10.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let arc_only = pick(&k, &b, [28.0 + 2.0_f64.sqrt(), 8.0 + 2.0_f64.sqrt(), 10.0]);
+        let (code, comment) = round_radius(&mut k, &mut b, &[arc_only], 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+
+    // 2. Full 5-edge chain with R = 11 mm > pocket depth 10 mm and half-width 10 mm: NoRoom.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0, 15.0]),
+            pick(&k, &b, [30.0, 10.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 11.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+
+    // 3. Tall narrow pocket (width 20, depth 30, r = 2): R = 11 exceeds width/2 while fitting
+    //    on the 30 mm walls -> must refuse cleanly with NoRoom.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 40.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 15.0, 30.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+        let v_edges = [
+            pick(&k, &b, [10.0, 15.0, 25.0]),
+            pick(&k, &b, [30.0, 15.0, 25.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 11.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+
+    // 4. Wide shallow pocket (width 40, depth 10, r = 2): R = 11 fits floor width but exceeds
+    //    10 mm wall height -> must refuse cleanly with NoRoom.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 40.0, 30.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+        let v_edges = [
+            pick(&k, &b, [10.0, 30.0, 15.0]),
+            pick(&k, &b, [50.0, 30.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 11.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+}
+
+/// Mixed corner radii in one chain (`r_left = 1.5`, `r_right = 3.0`, floor `R = 5.0`) and an
+/// arbitrary 3D rigid orientation + translation: verifies invariance and mixed-corner handling.
+#[test]
+fn tight_concave_mixed_radii_and_rotated_frame() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::Vec3;
+
+    let mut k = kernel();
+    let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+    let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
+    let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+
+    let r_left = 1.5_f64;
+    let r_right = 3.0_f64;
+    let e_left = pick(&k, &b, [10.0, 10.0, 15.0]);
+    let e_right = pick(&k, &b, [30.0, 10.0, 15.0]);
+    round_radius(&mut k, &mut b, &[e_left], r_left).unwrap();
+    round_radius(&mut k, &mut b, &[e_right], r_right).unwrap();
+    let vol_before = volume(&k, &mut b);
+
+    // Rotate and translate the entire body to a non-axis-aligned 3D pose before the floor fillet.
+    let x_ax = Vec3::new(2.0, 1.0, 2.0).unitize().unwrap();
+    let y_ax = Vec3::new(-1.0, 2.0, 0.0).unitize().unwrap();
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(Point3::new(125.0, -83.0, 47.0), x_ax, y_ax)
+        .unwrap();
+    solidcore::topology::brep::p5::transform(&mut k, &mut b, &frame, None, false).unwrap();
+
+    // Pick the 5 concave floor edges via their transformed midpoints.
+    let local_pts = [
+        Point3::new(10.0, 4.0, 10.0),
+        Point3::new(20.0, 10.0, 10.0),
+        Point3::new(30.0, 3.0, 10.0),
+        Point3::new(
+            10.0 + r_left * (1.0 - 0.5_f64.sqrt()),
+            10.0 - r_left * (1.0 - 0.5_f64.sqrt()),
+            10.0,
+        ),
+        Point3::new(
+            30.0 - r_right * (1.0 - 0.5_f64.sqrt()),
+            10.0 - r_right * (1.0 - 0.5_f64.sqrt()),
+            10.0,
+        ),
+    ];
+    let floor_edges: Vec<EdgeId> = local_pts
+        .iter()
+        .map(|&p| {
+            let q = frame.transform_point(p);
+            pick(&k, &b, [q.x, q.y, q.z])
+        })
+        .collect();
+
+    let big_r = 5.0_f64;
+    k.blend_face_log = Some(BlendFaceLog::default());
+    round_radius(&mut k, &mut b, &floor_edges, big_r)
+        .unwrap_or_else(|e| panic!("rotated mixed-radii pocket failed: {e:?}"));
+
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "rotated check_brep {lines:?}");
+    assert!(is_manifold_solid(&b).unwrap());
+    let made = k.blend_face_log.as_ref().unwrap().last();
+    assert!(bare_blend_faces(&b, made).unwrap().is_empty());
+    assert_tight_corner_faces(&k, &b, 2);
+
+    let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+    let c_left = (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r_left * r_left);
+    let c_right = (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r_right * r_right);
+    let added_want = straight + c_left + c_right;
+    let added_got = volume(&k, &mut b) - vol_before;
+    eprintln!("rotated mixed radii: added got={added_got:.12} want={added_want:.12}");
+    assert!(
+        (added_got - added_want).abs() <= 1e-9 * added_want,
+        "rotated mixed radii: got {added_got:.12} want {added_want:.12}"
+    );
+}
+
+/// Convex-over-convex dual (solidcore#2546 / WR-739): 40 x 20 x 20 outer box with `r = 2` vertical
+/// corners, then its top perimeter rounded at `R = 2.5, 5.0, 8.0` (> r), plus boundary
+/// refusals for an unjoined single convex arc and `R = 11` (> half-width 10).
+#[test]
+fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+
+    let r = 2.0_f64;
+    for big_r in [2.5_f64, 5.0_f64, 8.0_f64] {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 20.0, 10.0]),
+            pick(&k, &b, [0.0, 20.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+        let vol_before = volume(&k, &mut b);
+
+        k.blend_face_log = Some(BlendFaceLog::default());
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 20.0);
+        assert_eq!(top_edges.len(), 8);
+        round_radius(&mut k, &mut b, &top_edges, big_r)
+            .unwrap_or_else(|e| panic!("convex box R={big_r} failed: {e:?}"));
+
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(
+            lines.is_empty(),
+            "convex box R={big_r}: check_brep {lines:?}"
+        );
+        assert!(is_manifold_solid(&b).unwrap());
+        let made = k.blend_face_log.as_ref().unwrap().last();
+        assert!(
+            bare_blend_faces(&b, made).unwrap().is_empty(),
+            "convex box R={big_r}: bare blend faces"
+        );
+        assert_tight_corner_faces(&k, &b, 4);
+
+        let straight = (120.0 - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let removed_want = straight + corners;
+        let removed_got = vol_before - volume(&k, &mut b);
+        eprintln!("convex box R={big_r}: removed got={removed_got:.12} want={removed_want:.12}");
+        assert!(
+            (removed_got - removed_want).abs() <= 1e-9 * removed_want,
+            "convex box R={big_r}: removed got {removed_got:.12} want {removed_want:.12}"
+        );
+    }
+
+    // Unjoined single convex corner arc must stay refused with NoRoom.
+    {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 20.0, 10.0]),
+            pick(&k, &b, [0.0, 20.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+        let arc_only = pick(&k, &b, [38.0 + 2.0_f64.sqrt(), 18.0 + 2.0_f64.sqrt(), 20.0]);
+        let (code, comment) = round_radius(&mut k, &mut b, &[arc_only], 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+
+    // Oversized top loop (R = 11 > half-width 10) must refuse cleanly with NoRoom.
+    {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 20.0, 10.0]),
+            pick(&k, &b, [0.0, 20.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, r).unwrap();
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 20.0);
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 11.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+
+    // Synthetic twin of solidcore#2546 `filleted_box.smb` (10-cube, r = 1 vertical rounds): verify
+    // just-above-r boundary R = 1.01, R = 2.0, R = 3.0 build cleanly and R = 5.5 refuses.
+    for big_r in [1.01_f64, 2.0_f64, 3.0_f64] {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 5.0]),
+            pick(&k, &b, [10.0, 0.0, 5.0]),
+            pick(&k, &b, [10.0, 10.0, 5.0]),
+            pick(&k, &b, [0.0, 10.0, 5.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 1.0).unwrap();
+        let vol_before = volume(&k, &mut b);
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 10.0);
+        round_radius(&mut k, &mut b, &top_edges, big_r)
+            .unwrap_or_else(|e| panic!("10-cube r=1 R={big_r} failed: {e:?}"));
+        assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines()
+            .is_empty());
+        assert!(is_manifold_solid(&b).unwrap());
+        assert_eq!(get_faces(&b).unwrap().len(), 18);
+        assert_tight_corner_faces(&k, &b, 4);
+        let want = 4.0 * (10.0 - 2.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r
+            + 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI));
+        let got = vol_before - volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "10-cube R={big_r}: got {got:.12} want {want:.12}"
+        );
+    }
+    {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 5.0]),
+            pick(&k, &b, [10.0, 0.0, 5.0]),
+            pick(&k, &b, [10.0, 10.0, 5.0]),
+            pick(&k, &b, [0.0, 10.0, 5.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 1.0).unwrap();
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 10.0);
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.5).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+    }
+}
+
+/// Convex non-90-degree trapezoidal prism (60 deg acute, 120 deg obtuse, and two 90 deg outer
+/// corners, `r = 2`, top round `R = 4.5`): verifies the exact general wedge-angle formula on
+/// convex outer corners.
+#[test]
+fn convex_trapezoid_acute_and_obtuse_tight_corners() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{det, Vec3};
+
+    let mut k = kernel();
+    let mut prism = create_box(&mut k, Point3::new(-20.0, -20.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+    let mut clipper = create_box(&mut k, Point3::new(0.0, -50.0, -5.0), 50.0, 100.0, 30.0).unwrap();
+    let cos30 = det::cos(PI / 6.0);
+    let sin30 = det::sin(PI / 6.0);
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(
+            Point3::new(20.0, 0.0, 0.0),
+            Vec3::new(cos30, sin30, 0.0),
+            Vec3::new(-sin30, cos30, 0.0),
+        )
+        .unwrap();
+    solidcore::topology::brep::p5::transform(&mut k, &mut clipper, &frame, None, false).unwrap();
+    prism = boolean_difference(&mut k, prism, clipper).unwrap();
+
+    let dx = 20.0 / 3.0_f64.sqrt();
+    let v_edges = [
+        pick(&k, &prism, [-20.0, 20.0, 10.0]),
+        pick(&k, &prism, [-20.0, -20.0, 10.0]),
+        pick(&k, &prism, [20.0 - dx, 20.0, 10.0]),
+        pick(&k, &prism, [20.0 + dx, -20.0, 10.0]),
+    ];
+    let r = 2.0_f64;
+    round_radius(&mut k, &mut prism, &v_edges, r).unwrap();
+    let vol_before = volume(&k, &mut prism);
+
+    let big_r = 4.5_f64;
+    k.blend_face_log = Some(BlendFaceLog::default());
+    let top_edges = convex_edges_on_z_plane(&k, &mut prism, 20.0);
+    assert_eq!(top_edges.len(), 8);
+    round_radius(&mut k, &mut prism, &top_edges, big_r)
+        .unwrap_or_else(|e| panic!("convex trapezoid R={big_r} failed: {e:?}"));
+
+    let lines = check_brep(&mut k, &mut prism, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "convex trapezoid check_brep {lines:?}");
+    assert!(is_manifold_solid(&prism).unwrap());
+    let made = k.blend_face_log.as_ref().unwrap().last();
+    assert!(bare_blend_faces(&prism, made).unwrap().is_empty());
+    assert_tight_corner_faces(&k, &prism, 4);
+
+    let thetas = [0.5 * PI, 0.5 * PI, 2.0 * PI / 3.0, PI / 3.0];
+    let perimeter = 40.0 + (40.0 - dx) + (40.0 + dx) + 40.0 / cos30;
+    let setback_sum: f64 = thetas
+        .iter()
+        .map(|&th| 2.0 * big_r * det::tan(0.5 * th))
+        .sum();
+    let straight = (perimeter - setback_sum) * (1.0 - 0.25 * PI) * big_r * big_r;
+    let corners: f64 = thetas
+        .iter()
+        .map(|&th| {
+            (big_r / 3.0) * ((big_r * big_r - r * r) * det::tan(0.5 * th) + 0.5 * r * r * th)
+        })
+        .sum();
+    let removed_want = straight + corners;
+    let removed_got = vol_before - volume(&k, &mut prism);
+    eprintln!("convex trapezoid R={big_r}: removed got={removed_got:.12} want={removed_want:.12}");
+    assert!(
+        (removed_got - removed_want).abs() <= 1e-9 * removed_want,
+        "convex trapezoid: got {removed_got:.12} want {removed_want:.12}"
+    );
+}
+
+/// Convex box with four distinct vertical corner radii (`1.0, 1.5, 2.5, 3.0`) in an arbitrary
+/// 3D rotated/translated pose, top perimeter rounded at `R = 5.0`.
+#[test]
+fn convex_mixed_radii_and_rotated_frame() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::Vec3;
+
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+    let corners_spec = [
+        ([0.0, 0.0, 10.0], 1.0_f64),
+        ([40.0, 0.0, 10.0], 1.5_f64),
+        ([40.0, 20.0, 10.0], 2.5_f64),
+        ([0.0, 20.0, 10.0], 3.0_f64),
+    ];
+    for (pt, rad) in corners_spec {
+        let e = pick(&k, &b, pt);
+        round_radius(&mut k, &mut b, &[e], rad).unwrap();
+    }
+    let vol_before = volume(&k, &mut b);
+
+    let x_ax = Vec3::new(1.0, 2.0, -2.0).unitize().unwrap();
+    let y_ax = Vec3::new(2.0, -1.0, 0.0).unitize().unwrap();
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(Point3::new(-64.0, 112.0, -29.0), x_ax, y_ax)
+        .unwrap();
+    solidcore::topology::brep::p5::transform(&mut k, &mut b, &frame, None, false).unwrap();
+
+    let s2 = 0.5_f64.sqrt();
+    let local_pts = [
+        Point3::new(20.0, 0.0, 20.0),
+        Point3::new(40.0, 10.0, 20.0),
+        Point3::new(20.0, 20.0, 20.0),
+        Point3::new(0.0, 10.0, 20.0),
+        Point3::new(1.0 * (1.0 - s2), 1.0 * (1.0 - s2), 20.0),
+        Point3::new(40.0 - 1.5 * (1.0 - s2), 1.5 * (1.0 - s2), 20.0),
+        Point3::new(40.0 - 2.5 * (1.0 - s2), 20.0 - 2.5 * (1.0 - s2), 20.0),
+        Point3::new(3.0 * (1.0 - s2), 20.0 - 3.0 * (1.0 - s2), 20.0),
+    ];
+    let top_edges: Vec<EdgeId> = local_pts
+        .iter()
+        .map(|&p| {
+            let q = frame.transform_point(p);
+            pick(&k, &b, [q.x, q.y, q.z])
+        })
+        .collect();
+
+    let big_r = 5.0_f64;
+    k.blend_face_log = Some(BlendFaceLog::default());
+    round_radius(&mut k, &mut b, &top_edges, big_r)
+        .unwrap_or_else(|e| panic!("convex rotated mixed-radii box failed: {e:?}"));
+
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "convex rotated check_brep {lines:?}");
+    assert!(is_manifold_solid(&b).unwrap());
+    let made = k.blend_face_log.as_ref().unwrap().last();
+    assert!(bare_blend_faces(&b, made).unwrap().is_empty());
+    assert_tight_corner_faces(&k, &b, 4);
+
+    let straight = (120.0 - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+    let corners: f64 = corners_spec
+        .iter()
+        .map(|&(_, rad)| (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * rad * rad))
+        .sum();
+    let removed_want = straight + corners;
+    let removed_got = vol_before - volume(&k, &mut b);
+    eprintln!("convex rotated mixed radii: removed got={removed_got:.12} want={removed_want:.12}");
+    assert!(
+        (removed_got - removed_want).abs() <= 1e-9 * removed_want,
+        "convex rotated mixed radii: got {removed_got:.12} want {removed_want:.12}"
+    );
+}
+
+/// Near misses and axis-crossing cases (#17346 review points 1, 2, 5):
+/// 1. Drafted (tilted) top/base plane (`5 deg` off perpendicular to the vertical `r = 2` corner
+///    cylinder and walls) keeps today's `BallDoesNotFit` refusal naming `2`.
+/// 2. Drafted wall (`5 deg` off vertical in a pocket) keeps today's `BallDoesNotFit` refusal.
+/// 3. Curved (cylindrical `R_wall = 25`) flanking wall beside a vertical `r = 2` corner cylinder
+///    keeps today's `BallDoesNotFit` refusal naming `2`.
+/// 4. Standalone convex cylinder top (`r = 2`, `R = 5 > r`) where the ball reaches the cylinder's
+///    axis keeps today's `BallDoesNotFit` refusal naming `2`.
+/// 5. Floor hole removing the trimmed base face right under apex `P` fails the `P`-in-base-face
+///    room proof and keeps today's `NoRoom` refusal.
+#[test]
+fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{det, Vec3};
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    // 1. Drafted base/top plane (5 deg off square to vertical r = 2 rounded walls).
+    {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 25.0).unwrap();
+        let v_edges = [
+            pick(&k, &b, [0.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 0.0, 10.0]),
+            pick(&k, &b, [40.0, 20.0, 10.0]),
+            pick(&k, &b, [0.0, 20.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        // Slice the top off with a plane tilted 5 deg around the X axis through (0, 0, 20).
+        let mut slicer =
+            create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+        let angle = 5.0 * PI / 180.0;
+        let mut frame = Axis2Placement::default();
+        frame
+            .set_canonical(
+                Point3::new(0.0, 0.0, 20.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, det::cos(angle), det::sin(angle)),
+            )
+            .unwrap();
+        solidcore::topology::brep::p5::transform(&mut k, &mut slicer, &frame, None, false).unwrap();
+        let mut b = boolean_difference(&mut k, b, slicer).unwrap();
+
+        // Pick all 8 top perimeter edges (their z lies near 20 + y * tan(5 deg)).
+        let top_edges: Vec<EdgeId> = get_edges(&b)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let Some(c) = edge::curve(&b, e).unwrap() else {
+                    return false;
+                };
+                let ivl = edge::interval(&b, e).unwrap();
+                let mid = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+                (mid.z - (20.0 + mid.y * det::tan(angle))).abs() < 0.05
+            })
+            .collect();
+        assert_eq!(top_edges.len(), 8, "expected 8 tilted top loop edges");
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "drafted base near miss changed refusal: {comment}"
+        );
+    }
+
+    // 2. Drafted vertical pocket back wall (5 deg off vertical) beside r = 2 corner.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 25.0, 20.0).unwrap();
+        let mut cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 15.0, 10.0).unwrap();
+        // Trim the back of the pocket cutter at 5 deg off vertical.
+        let mut clipper =
+            create_box(&mut k, Point3::new(0.0, 0.0, -5.0), 40.0, 20.0, 25.0).unwrap();
+        let angle = 5.0 * PI / 180.0;
+        let mut frame = Axis2Placement::default();
+        frame
+            .set_canonical(
+                Point3::new(0.0, 10.0, 10.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, det::cos(angle), det::sin(angle)),
+            )
+            .unwrap();
+        solidcore::topology::brep::p5::transform(&mut k, &mut clipper, &frame, None, false)
+            .unwrap();
+        cut = boolean_difference(&mut k, cut, clipper).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0 - 5.0 * det::tan(angle), 15.0]),
+            pick(&k, &b, [30.0, 10.0 - 5.0 * det::tan(angle), 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        assert_eq!(
+            floor_edges.len(),
+            5,
+            "expected 5 drafted pocket floor edges"
+        );
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball"),
+            "drafted wall near miss changed refusal: {comment}"
+        );
+    }
+
+    // 3. Curved flanking wall (R_wall = 25 cylinder meeting planar wall y = 10, vertical corners
+    //    rounded at r = 2, top loop rounded at R = 5).
+    {
+        use solidcore::boolean::api_brep::boolean_intersection;
+
+        let mut k = kernel();
+        let cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 25.0, 20.0).unwrap();
+        let clip = create_box(&mut k, Point3::new(-30.0, -30.0, 0.0), 60.0, 40.0, 20.0).unwrap();
+        let mut b = boolean_intersection(&mut k, cyl, clip).unwrap();
+
+        let x_hit = (25.0_f64 * 25.0 - 10.0 * 10.0).sqrt();
+        let v_edges = [
+            pick(&k, &b, [-x_hit, 10.0, 10.0]),
+            pick(&k, &b, [x_hit, 10.0, 10.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 20.0);
+        // 1 straight planar wall edge + 2 corner r=2 arcs + 2 cylindrical-wall arcs split at the
+        // cylinder's periodic seam = 5 edges.
+        assert_eq!(top_edges.len(), 5, "expected 5 curved-wall top loop edges");
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "curved wall near miss changed refusal: {comment}"
+        );
+    }
+
+    // 4. Standalone convex cylinder top (r = 2, R = 5 > r): ball reaches axis -> today's refusal.
+    {
+        let mut k = kernel();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 2.0, 20.0).unwrap();
+        let top_edges = convex_edges_on_z_plane(&k, &mut b, 20.0);
+        assert!(!top_edges.is_empty());
+        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "standalone convex cylinder top changed refusal: {comment}"
+        );
+    }
+
+    // 5. Floor hole removing the trimmed base face right under apex P = (25, 5, 10) while all
+    //    flanking edges (len >= 8) and wall height (10) still exceed R = 5: must refuse via the
+    //    P-inside-base-face room proof instead of placing an apex outside the floor face.
+    {
+        let mut k = kernel();
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 20.0, 20.0).unwrap();
+        let cut = create_box(&mut k, Point3::new(10.0, 0.0, 10.0), 20.0, 10.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cut).unwrap();
+        let v_edges = [
+            pick(&k, &b, [10.0, 10.0, 15.0]),
+            pick(&k, &b, [30.0, 10.0, 15.0]),
+        ];
+        round_radius(&mut k, &mut b, &v_edges, 2.0).unwrap();
+
+        // Drill a through-hole centered directly on P = (25, 5) of radius 1.5 mm.
+        let hole = create_cylinder(&mut k, Point3::new(25.0, 5.0, -1.0), 1.5, 15.0).unwrap();
+        let mut b = boolean_difference(&mut k, b, hole).unwrap();
+
+        let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
+        assert_eq!(floor_edges.len(), 5, "expected 5 pocket floor edges");
+        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 5.0).unwrap_err();
+        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        assert!(
+            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
+            "floor hole under apex P changed refusal: {comment}"
+        );
+    }
+}

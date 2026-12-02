@@ -148,6 +148,9 @@ impl Document {
                         };
                         found.take(e, Reads::Typed(kind));
                     }
+                    for e in p.kind.row_expressions_mut() {
+                        found.take(e, Reads::Typed(Kind::Length));
+                    }
                 }
                 for link in &mut sketch.links {
                     if let solidcraft_sketch::LinkSource::Text { exprs, .. } = &mut link.source {

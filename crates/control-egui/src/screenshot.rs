@@ -70,6 +70,23 @@ impl Shots {
         self.pending.push((token, path, reply, now + 8000.0));
     }
 
+    /// Refuse any in-flight screenshot belonging to `turn` (for example when its tab moves to the
+    /// background, so the screenshot never captures another tab).
+    pub fn refuse_turn(&mut self, turn: &Arc<AtomicBool>, response: Value) {
+        let turns = &mut self.turns;
+        let queued = &mut self.queued;
+        self.pending.retain(|(token, _, reply, _)| {
+            if turns.get(token).is_some_and(|t| Arc::ptr_eq(t, turn)) {
+                turns.remove(token);
+                queued.retain(|(waiting, ..)| waiting != token);
+                let _ = reply.send(response.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Each frame: ask egui for the frames that are due, three frames after their request at the
     /// earliest. `settled`: the view is drawn at full quality; a view that keeps moving is taken
     /// as it is half a second later (#7165).

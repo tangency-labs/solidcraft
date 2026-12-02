@@ -1,6 +1,6 @@
 // Per-component History hiding (#10393) through the same commands the Browser menu runs.
 use crate::Session;
-use serde_json::json;
+use solidcraft_derive::json;
 
 #[test]
 fn hide_and_show_history_mark_the_component_flag_and_undo() {

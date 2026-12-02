@@ -3,7 +3,7 @@
 
 use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, OpKind, PathFailure, TrimRefusal, TrimTarget};
+use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, OpKind, PathFailure, RunOn, TrimRefusal, TrimTarget};
 
 use super::{Which, which};
 use crate::KernelError;
@@ -124,6 +124,20 @@ pub fn trim_member(
     }
 }
 
+/// The end of `member` run on past a body whose box runs `lo` to `hi`, to be coped to it.
+pub fn member_run_on(member: &MemberData, ends: &[Option<Plane>; 2], end: End, lo: Vec3, hi: Vec3, inside: Vec2) -> Result<RunOn, MemberRefusal> {
+    match which(OpKind::Frames) {
+        Which::Solidcore => Solidcore.member_run_on(member, ends, end, lo, hi, inside),
+    }
+}
+
+/// How far to move copies of a coping target to stand `gap` off its flat faces.
+pub fn cope_gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    match which(OpKind::Frames) {
+        Which::Solidcore => Solidcore.cope_gap_moves(normals, gap),
+    }
+}
+
 /// The plane a gusset support's faces share.
 pub fn gusset_support_plane(first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane, GussetFailure<KernelError>> {
     match which(OpKind::Frames) {
@@ -155,7 +169,7 @@ pub fn gusset_support_pick(plane: &Plane, at: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::{frame_member as stock, frame_trim as trim};
+    use solidcraft_features_frames::ops::{frame_member as stock, frame_trim as trim};
     use solidcraft_kernel_api::PathRefusal;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {

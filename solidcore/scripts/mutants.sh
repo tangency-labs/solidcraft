@@ -7,7 +7,7 @@
 # that passes both tiers is behavior no check constrains: the useful output.
 #
 # Usage:
-#   scripts/mutants.sh --module crates/solidcore/src/geom/vector2d.rs --unit geom.vector2d
+#   scripts/mutants.sh --module crates/solidcore-kernel/src/geom/vector2d.rs --unit geom.vector2d
 #   scripts/mutants.sh --in-diff-base origin/main --unit <id>   # the PR's changed lines
 #   scripts/mutants.sh --module ... --shard 1/20 --no-goldens  # tier 1 only
 #   scripts/mutants.sh --module ... --re 'is_small_topology' --unit ...  # one mutant

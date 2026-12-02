@@ -1578,7 +1578,7 @@
         }
       ],
       "tolerance": 0.00002,
-      "version": 4,
+      "version": 5,
       "vertices": [
         {
           "point": [
@@ -3723,7 +3723,7 @@
         }
       ],
       "tolerance": 0.00002,
-      "version": 4,
+      "version": 5,
       "vertices": [
         {
           "point": [
