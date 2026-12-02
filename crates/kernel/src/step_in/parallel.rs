@@ -75,10 +75,22 @@ pub(super) fn workers() -> usize {
 
 /// Control-point weight of a B-spline curve entity (simple or complex), or 0 for other curves.
 fn bspline_curve_weight(ex: &Exchange, e: &Entity) -> u64 {
-    let target = match e.name() {
-        "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => e.params().get(1).and_then(Param::as_ref_id).and_then(|id| ex.get(id)).unwrap_or(e),
-        _ => e,
-    };
+    const MAX_CURVE_NESTING: usize = 32;
+    let mut target = e;
+    for _ in 0..MAX_CURVE_NESTING {
+        if target.is_complex() {
+            break;
+        }
+        match target.name() {
+            "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE" => {
+                let Some(next) = target.params().get(1).and_then(Param::as_ref_id).and_then(|id| ex.get(id)) else {
+                    break;
+                };
+                target = next;
+            }
+            _ => break,
+        }
+    }
     let pts = if target.is_complex() {
         target.record("B_SPLINE_CURVE").and_then(|r| r.get(1)).and_then(Param::as_list)
     } else if matches!(
@@ -93,7 +105,7 @@ fn bspline_curve_weight(ex: &Exchange, e: &Entity) -> u64 {
 }
 
 /// Control-point weight of a B-spline surface entity (simple or complex), or 0 for other surfaces.
-fn bspline_surface_weight(e: &Entity) -> u64 {
+fn bspline_surface_weight(e: &Entity, steps: &mut usize, max_walk: usize) -> u64 {
     let rows = if e.is_complex() {
         e.record("B_SPLINE_SURFACE").and_then(|r| r.get(2)).and_then(Param::as_list)
     } else if matches!(
@@ -110,7 +122,14 @@ fn bspline_surface_weight(e: &Entity) -> u64 {
         None
     };
     let Some(rows) = rows else { return 0 };
-    let count: u64 = rows.iter().fold(0u64, |acc, row| acc.saturating_add(row.as_list().map_or(0, |r| r.len() as u64)));
+    let mut count = 0u64;
+    for row in rows {
+        if *steps >= max_walk {
+            break;
+        }
+        *steps += 1;
+        count = count.saturating_add(row.as_list().map_or(0, |r| r.len() as u64));
+    }
     count.saturating_mul(4)
 }
 
@@ -122,12 +141,24 @@ pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
     const MAX_WALK: usize = 65_536;
     let Some(root) = ex.get(item) else { return 0 };
     if super::tessellated::is_item(root) {
-        return root.params().iter().fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
+        return root.params().iter().take(MAX_WALK).fold(0u64, |acc, param| acc.saturating_add(param.as_list().map_or(1, |l| l.len() as u64)));
     }
+    let mut steps = 0usize;
     let mut shells: Vec<u64> = Vec::new();
     let mut direct_faces: Vec<u64> = Vec::new();
     let mut is_voids = false;
     let p = root.params();
+    fn push_shell_list(shells: &mut Vec<u64>, steps: &mut usize, list: &[Param], max_walk: usize) {
+        for param in list {
+            if *steps >= max_walk {
+                break;
+            }
+            *steps += 1;
+            if let Some(id) = param.as_ref_id() {
+                shells.push(id);
+            }
+        }
+    }
     match root.name() {
         "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => {
             if let Some(s) = p.get(1).and_then(Param::as_ref_id) {
@@ -140,12 +171,12 @@ pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
                 shells.push(s);
             }
             if let Some(list) = p.get(2).and_then(Param::as_list) {
-                shells.extend(list.iter().filter_map(Param::as_ref_id));
+                push_shell_list(&mut shells, &mut steps, list, MAX_WALK);
             }
         }
         "SHELL_BASED_SURFACE_MODEL" => {
             if let Some(list) = p.get(1).and_then(Param::as_list) {
-                shells.extend(list.iter().filter_map(Param::as_ref_id));
+                push_shell_list(&mut shells, &mut steps, list, MAX_WALK);
             }
         }
         "CLOSED_SHELL" | "ORIENTED_CLOSED_SHELL" | "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" => {
@@ -155,29 +186,32 @@ pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
     }
 
     let mut weight = 0u64;
-    let mut steps = 0usize;
     let mut seen_curves = std::collections::HashSet::new();
     let mut seen_surfaces = std::collections::HashSet::new();
 
-    let mut visit_face = |face_id: u64| -> bool {
+    let mut visit_face = |face_id: Option<u64>| -> bool {
         if steps >= MAX_WALK {
             return false;
         }
         steps += 1;
-        let Some(face) = ex.get(face_id) else { return true };
+        let Some(face) = face_id.and_then(|id| ex.get(id)) else { return steps < MAX_WALK };
         weight = weight.saturating_add(16);
         let fp = face.params();
         if let Some(surf_id) = fp.get(2).and_then(Param::as_ref_id)
             && seen_surfaces.insert(surf_id)
             && let Some(surf) = ex.get(surf_id)
         {
-            weight = weight.saturating_add(bspline_surface_weight(surf));
+            weight = weight.saturating_add(bspline_surface_weight(surf, &mut steps, MAX_WALK));
+            if steps >= MAX_WALK {
+                return false;
+            }
         }
         if let Some(bounds) = fp.get(1).and_then(Param::as_list) {
             for bound_ref in bounds {
                 if steps >= MAX_WALK {
                     return false;
                 }
+                steps += 1;
                 let Some(bound_id) = bound_ref.as_ref_id() else { continue };
                 let Some(bound) = ex.get(bound_id) else { continue };
                 let Some(loop_id) = bound.params().get(1).and_then(Param::as_ref_id) else { continue };
@@ -206,13 +240,18 @@ pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
     };
 
     for face_id in direct_faces {
-        if !visit_face(face_id) {
+        if !visit_face(Some(face_id)) {
             break;
         }
     }
     let mut outer_faces = 0u64;
     'shells: for (idx, shell_id) in shells.iter().copied().enumerate() {
-        let Some(shell) = ex.get(shell_id) else { continue };
+        let Some(shell) = ex.get(shell_id) else {
+            if !visit_face(None) {
+                break 'shells;
+            }
+            continue;
+        };
         let faces = match shell.name() {
             "CLOSED_SHELL" | "OPEN_SHELL" => shell.params().get(1).and_then(Param::as_list),
             "ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL" => shell
@@ -229,9 +268,7 @@ pub(super) fn item_weight(ex: &Exchange, item: u64) -> u64 {
                 outer_faces = faces.len() as u64;
             }
             for f in faces {
-                if let Some(fid) = f.as_ref_id()
-                    && !visit_face(fid)
-                {
+                if !visit_face(f.as_ref_id()) {
                     break 'shells;
                 }
             }
@@ -716,11 +753,36 @@ pub(super) struct Queue {
     #[cfg(test)]
     pub(super) peak_ahead: usize,
     /// For scheduler tests: the order in which worker threads popped queued items.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) dispatched: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Queue {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn test_queue(workers: usize, first: usize) -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(SharedQueue::default()), Condvar::new())),
+            pending: Default::default(),
+            submitted: Default::default(),
+            weights: Default::default(),
+            seeded: false,
+            workers,
+            next: first,
+            peak_ahead: 0,
+            dispatched: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn pending_contains(&self, item: u64) -> bool {
+        self.pending.contains_key(&item)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
         let Some(p) = reader.plan.get(plan_idx) else { return };
         if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
@@ -741,10 +803,13 @@ impl Queue {
         // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
         // away without exceeding the two-window memory bound (#25383).
         if !self.seeded {
-            self.seeded = true;
+            let parent_stop = solidcraft_smlib::stop::current();
             let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (idx, p) in reader.plan.iter().enumerate().skip(self.next) {
+                if crate::watch::cancelled() || parent_stop.as_ref().is_some_and(|stop| stop.is_stopped()) {
+                    return;
+                }
                 if !seen.insert(p.item)
                     || self.submitted.contains(&p.item)
                     || reader.oriented.contains_key(&p.item)
@@ -756,8 +821,12 @@ impl Queue {
                 self.weights.insert(p.item, weight);
                 heavy.push((idx, p.item, weight));
             }
+            self.seeded = true;
             heavy.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            let heavy_budget = self.workers.min(super::MAX_WINDOW / 2);
+            // Seed up to `workers` heaviest items while reserving at least a prefix slice inside
+            // the two-window pending limit so file-order publication keeps moving on high-core
+            // machines too.
+            let heavy_budget = self.workers.min(limit.saturating_sub(super::MAX_WINDOW / 2).max(1));
             for (plan_idx, _, _) in heavy.into_iter().take(heavy_budget) {
                 if self.pending.len() >= limit {
                     break;
@@ -861,10 +930,25 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
         })
     };
     std::thread::scope(|scope| {
+        struct ShutdownGuard<'a> {
+            shared: &'a (Mutex<SharedQueue>, Condvar),
+            stop: &'a solidcraft_smlib::stop::Stop,
+        }
+        impl Drop for ShutdownGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.shared.0.lock() {
+                    guard.closed = true;
+                    guard.queued.clear();
+                    self.shared.1.notify_all();
+                }
+                self.stop.stop();
+            }
+        }
         let started = (0..count.min(workers())).filter_map(|_| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, work).ok()).count();
         if started == 0 {
             read(None);
         } else {
+            let _shutdown = ShutdownGuard { shared: &shared, stop: &stop };
             let mut queue = Queue {
                 shared: shared.clone(),
                 pending: Default::default(),
@@ -879,12 +963,6 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
                 dispatched: dispatched.clone(),
             };
             read(Some(&mut queue));
-            if let Ok(mut guard) = shared.0.lock() {
-                guard.closed = true;
-                guard.queued.clear();
-                shared.1.notify_all();
-            }
-            stop.stop();
         }
     });
 }

@@ -2536,37 +2536,75 @@ fn heaviest_late_step_part_is_dispatched_first_and_keeps_file_order() {
     let box_item = reading.rd.plan[0].item;
     assert!(parallel::item_weight(&ex, heavy_item) > parallel::item_weight(&ex, box_item), "filleted box must weigh more than a plain 6-face box");
 
-    let mut dispatched = Vec::new();
+    let mut first_pop = None;
     parallel::with_queue(&ex, 1, 0, |queue| {
         let queue = queue.expect("the STEP worker pool");
+        // Seed the queue and wait for the sole worker's first pop before starting conversion so
+        // the reader cannot steal every item before the worker wakes.
+        queue.fill(&reading.rd);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(first) = queue.dispatched.lock().unwrap().first().copied() {
+                first_pop = Some(first);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         while reading.rd.convert_window(false, Some(queue)) {}
         assert!(queue.peak_ahead <= 2 * MAX_WINDOW, "{} parts ahead of publication", queue.peak_ahead);
-        dispatched = queue.dispatched.lock().unwrap().clone();
     });
-    assert_eq!(
-        dispatched.first().copied(),
-        Some(heavy_item),
-        "heaviest late part must be popped first: {:?}",
-        &dispatched[..dispatched.len().min(5)]
-    );
+    assert_eq!(first_pop, Some(heavy_item), "heaviest late part must be popped first");
 
     // Output matches serial 1-worker import in exact file order.
     let serial = step_import_with_workers(&text, 1).unwrap();
     let threaded = step_import_with_workers(&text, 4).unwrap();
     assert_same_import(&serial, &threaded);
+
+    // On a 64-worker machine with 33 heavy items where the 33rd heavy item sits past the prefix
+    // window, the first fill seeds all 33 heavy items AND still admits prefix item 0 within the
+    // two-window pending limit.
+    let prefix_count = 2 * MAX_WINDOW;
+    let heavy_count = 33usize;
+    let mut big_bodies: Vec<_> = (0..prefix_count)
+        .map(|i| {
+            let at = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
+            box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
+        })
+        .collect();
+    let filleted = fillet(
+        &box_solid(Vec3::new(500.0, 0.0, 0.0), Vec3::new(530.0, 20.0, 10.0)).unwrap(),
+        &[Vec3::new(515.0, 0.0, 10.0), Vec3::new(515.0, 20.0, 10.0), Vec3::new(500.0, 10.0, 10.0), Vec3::new(530.0, 10.0, 10.0)],
+        2.0,
+    )
+    .unwrap();
+    for _ in 0..heavy_count {
+        big_bodies.push(filleted.clone());
+    }
+    let big_text = step_export(&big_bodies.iter().collect::<Vec<_>>(), "64-worker seed").unwrap();
+    let big_reading = StepReading::with_workers(&big_text, 1).unwrap();
+    let rank_33_item = big_reading.rd.plan.last().expect("33rd heavy solid").item;
+    let first_prefix_item = big_reading.rd.plan[0].item;
+    let mut q64 = parallel::Queue::test_queue(64, 0);
+    q64.fill(&big_reading.rd);
+    assert!(q64.pending_len() < 2 * MAX_WINDOW, "pending {} exceeds 2*MAX_WINDOW-1", q64.pending_len());
+    assert!(q64.pending_contains(rank_33_item), "33rd heavy item past prefix window must be seeded for 64 workers");
+    assert!(q64.pending_contains(first_prefix_item), "prefix item 0 must still be admitted alongside heavy seeds");
 }
 
 #[test]
 fn item_weight_ranks_high_control_point_bspline_curves_and_handles_cycles() {
-    // A single-face solid with a 200-control-point B-spline curve weighs more than a 6-face box.
+    // A single-face solid with a 200-control-point B-spline curve (including wrapped in
+    // SURFACE_CURVE -> TRIMMED_CURVE) weighs more than a 6-face box.
     let pts_def: String = (0..200).map(|i| format!("#{}=CARTESIAN_POINT('',({i}.0,0.0,0.0));\n", 100 + i)).collect();
     let pts_refs: String = (0..200).map(|i| format!("#{}", 100 + i)).collect::<Vec<_>>().join(",");
     let bspline_step = format!(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
         {pts_def}\
         #1=B_SPLINE_CURVE_WITH_KNOTS('',3,({pts_refs}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n\
+        #12=TRIMMED_CURVE('',#1,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);\n\
+        #13=SURFACE_CURVE('',#12,(),.PCURVE_S1.);\n\
         #2=VERTEX_POINT('',#100);\n\
-        #3=EDGE_CURVE('',#2,#2,#1,.T.);\n\
+        #3=EDGE_CURVE('',#2,#2,#13,.T.);\n\
         #4=ORIENTED_EDGE('',*,*,#3,.T.);\n\
         #5=EDGE_LOOP('',(#4));\n\
         #6=FACE_OUTER_BOUND('',#5,.T.);\n\
