@@ -107,9 +107,11 @@ fn tube(route: &[[f64; 3]], radius: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
 }
 
 /// How far a span of chord `d` bulges when its cable is `length` long (a circular arc): a slack
-/// loop's depth. A span of no length loops at a point: a circle, across its diameter.
+/// loop's depth. A span of no length, or spare length that dwarfs it, loops at a point: a
+/// circle, across its diameter (past a billion to one the bisection's range ends anyway, and
+/// the circle is that exact).
 fn loop_depth(d: f64, length: f64) -> f64 {
-    if d < 1e-9 {
+    if d < 1e-9 || length / d > 1e9 {
         return length / std::f64::consts::PI;
     }
     // theta / sin(theta) grows from 1 to infinity on (0, pi): bisect it to length / d.
@@ -216,7 +218,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(clearance) = &clearance
             && clearance_stop.is_none()
         {
-            // Placing the meshes is work too, also where nothing comes near.
+            // The parts' vertex count stands for each pose's query cost, as a contact sweep's
+            // placed vertices stand for its samples; past the budget the check stops.
             clearance_work = clearance_work.saturating_add(at.len() * TUBE_SIDES + clearance.verts);
             if clearance_work > MAX_PLACED || clearance.deadline.is_some_and(|d| web_time::Instant::now() >= d) {
                 clearance_stop = Some(k);
