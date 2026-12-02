@@ -10,7 +10,7 @@ use solidcraft_geom::prelude::*;
 use crate::body::Body;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Surf {
+pub enum Surf {
     /// Outward normal and offset: n·x = d.
     Plane { n: Vec3, d: f64 },
     /// Axis point and direction, radius; `convex` when the outward normal points away from
@@ -36,7 +36,7 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3)> {
 /// cones, spheres and tori; `None` for a free-form face). The record's analytic surfaces have
 /// their natural normals away from their axis or centre, so a face is convex when its shell
 /// uses its natural side.
-pub(crate) fn surf_of(b: &Brep, face: usize) -> Option<Surf> {
+pub fn surf_of(b: &Brep, face: usize) -> Option<Surf> {
     let f = b.faces.get(face)?;
     surf_from(&f.surface, record_face_sense(b, face)?)
 }
@@ -108,7 +108,7 @@ impl Surf {
 }
 
 /// The record edges each face of `b` uses.
-pub(crate) fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
+pub fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
     let mut out: Vec<u32> = b
         .faces
         .get(face)
