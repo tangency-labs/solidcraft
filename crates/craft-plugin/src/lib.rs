@@ -770,6 +770,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry's dialog may preview it: false when the root input schema says
+    /// `"x-solidcraft-preview": false`, for an entry whose result is not in the design (it saves
+    /// a file or a setting), so a preview has nothing to show.
+    pub fn offers_preview(&self) -> bool {
+        self.input_schema.get("x-solidcraft-preview") != Some(&Value::Bool(false))
+    }
     /// Whether this importer claims `path`'s extension (ignoring case).
     pub fn claims(&self, path: &Path) -> bool {
         self.kind == EntryKind::Importer && self.has_extension_of(path)
@@ -1083,6 +1089,9 @@ impl RuntimeManifest {
                 && order.as_str() != Some("declared")
             {
                 return Err(invalid(format!("{field}.x-solidcraft-field-order"), "must be \"declared\" when present"));
+            }
+            if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
+                return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
             }
             layout::validate(&entry.input_schema, &field)?;
             validate_list_inputs(&entry.input_schema, &field)?;

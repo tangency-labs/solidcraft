@@ -160,11 +160,14 @@ const OP: &str = "topology::brep::p5";
 pub const NO_VERTEX_SECTOR_OP: &str = "topology::brep::p5::make_edge_in_face";
 
 /// Whether `error` is `MakeEdgeInFace`'s no-sector `NER` ([`NO_VERTEX_SECTOR_OP`]):
-/// a failure that edited nothing.
+/// a failure that edited nothing. Its cause, [`TopologyFailure::NoVertexSector`], is
+/// built only there.
 #[must_use]
 pub fn is_no_vertex_sector(error: &SolidError) -> bool {
-    // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-    error.upstream_status().is_some() && error.operation() == NO_VERTEX_SECTOR_OP
+    matches!(
+        error.topology_failure(),
+        Some(TopologyFailure::NoVertexSector { .. })
+    )
 }
 
 /// Runs `f` with the caller's notification environment, or, for a plain entry point
@@ -5146,22 +5149,28 @@ mod tests {
         assert!(b.vertices().is_empty());
     }
 
-    /// #13790: a typed failure that replaced the no-sector `Upstream` is the same
-    /// unedited failure.
+    /// #25048: the no-sector failure is told by its cause, at either end; a failure of
+    /// another cause is not one, even at `MakeEdgeInFace`'s operation with the same status.
     #[test]
-    fn no_vertex_sector_reads_the_status_of_a_typed_failure() {
+    fn no_vertex_sector_is_the_missing_sector_cause() {
         use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        let upstream = SolidError::null_pointer(NO_VERTEX_SECTOR_OP);
-        assert!(is_no_vertex_sector(&upstream));
-        for typed in replaced_upstream(NO_VERTEX_SECTOR_OP, 1006, None) {
-            assert!(is_no_vertex_sector(&typed), "{typed:?}");
+        for at_end in [false, true] {
+            let e = SolidError::topology(
+                NO_VERTEX_SECTOR_OP,
+                TopologyFailure::NoVertexSector { at_end },
+            );
+            assert!(is_no_vertex_sector(&e), "{e:?}");
         }
-        for other in replaced_upstream("topology::brep::p5::other", 1006, None)
+        for other in replaced_upstream(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER, None)
             .into_iter()
-            .chain(native_failures(NO_VERTEX_SECTOR_OP, 1006))
+            .chain(native_failures(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER))
         {
             assert!(!is_no_vertex_sector(&other), "{other:?}");
         }
+        assert!(!is_no_vertex_sector(&SolidError::topology(
+            NO_VERTEX_SECTOR_OP,
+            TopologyFailure::NoFaceGiven
+        )));
     }
 
     /// A wire edge whose curve is the UV line from `uv0` to `uv1` on `surface`, and the
