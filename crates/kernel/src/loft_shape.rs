@@ -8,6 +8,8 @@
 
 use solidcore_ops::sweep::{LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
 
+use solidcore_record::Vec3;
+
 use crate::{KernelError, Result};
 
 /// A point on a loft section as the app gives it: the section's piece (its segment index, as
@@ -102,6 +104,48 @@ impl LoftShape {
             ));
         }
         Ok(())
+    }
+}
+
+/// What a loft with no end condition does at a point of its first or last section (#16528): what
+/// an end's angle and strength act on there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndFrame {
+    /// The point, on the loft.
+    pub foot: Vec3,
+    /// The unit direction the loft leaves the section in, into the loft.
+    pub leaving: Vec3,
+    /// The length of the loft's derivative across the sections there, the parameter across them
+    /// running from 0 to 1.
+    pub speed: f64,
+    /// The section's unit tangent there.
+    pub tangent: Vec3,
+    /// The section plane's unit normal towards the loft; `None` where the section does not lie
+    /// in a plane.
+    pub normal: Option<Vec3>,
+    /// The section's unit outward normal in its plane there (the side a positive angle turns
+    /// to); `None` with `normal`.
+    pub outward: Option<Vec3>,
+}
+
+impl LoftEndFrame {
+    /// solidcore's frame as the kernel's.
+    pub(crate) fn of(f: solidcore_ops::sweep::LoftEndFrame) -> Self {
+        LoftEndFrame {
+            foot: Vec3::from(f.foot),
+            leaving: Vec3::from(f.leaving),
+            speed: f.speed,
+            tangent: Vec3::from(f.tangent),
+            normal: f.normal.map(Vec3::from),
+            outward: f.outward.map(Vec3::from),
+        }
+    }
+
+    /// The frames of the ends of a loft built `reversed` (its last section given first), in the
+    /// order the sections are given.
+    pub(crate) fn given(frames: [LoftEndFrame; 2], reversed: bool) -> [LoftEndFrame; 2] {
+        let [a, b] = frames;
+        if reversed { [b, a] } else { [a, b] }
     }
 }
 

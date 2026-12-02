@@ -1307,6 +1307,16 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     crate::smlib_sweeps::loft_curves(&pieces, first, &all)
 }
 
+/// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
+/// ([`crate::loft_end_frames`]): planned and skinned through the same curves, the frames turned
+/// back into the order the sections are given.
+pub(crate) fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+    let pins = Pins { connectors: &shape.connectors, guides: &[] };
+    let (pieces, first) = loft_plan_by(sections, Some(joins), pins)?;
+    // The loft is built from the section given last when its first section is not the first given.
+    Ok(crate::LoftEndFrame::given(crate::smlib_sweeps::loft_joined_end_frames(&pieces)?, first != 0))
+}
+
 /// Where each of one or two `rails` meets each closed section as given
 /// ([`crate::loft_rails::rail_points`]), none for a rail that misses a section or for more rails:
 /// the railed loft refuses those with its own message.

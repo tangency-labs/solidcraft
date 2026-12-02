@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use solidcore_record::{Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
 
@@ -146,19 +146,24 @@ pub struct LoftHandleConnector {
     pub points: Vec<LoftHandlePoint>,
 }
 
-/// The arrows at the first or the last section: their `foot` on the section's curve (the middle
-/// of the section's first segment), the section plane's unit `normal` (as the sketch faces, not
-/// turned towards the loft), the section's `tangent` there (its direction along the section,
-/// not of unit length), the end's `angle` (degrees) and `strength` as stored (0 and 1 when
-/// none). `leaving` (the unit direction the loft leaves the section in there today) and
-/// `outward` (the unit outward direction in the section's plane) need a kernel query that does
-/// not exist yet and are `None`.
+/// The arrows at the first or the last section. `foot` is on the section's curve: the middle of
+/// the first curve of the section as the loft's skin takes it (after matching), placed on the
+/// sketch curve it lies on. The kernel's frame there, from the loft built without end
+/// conditions: `leaving` the unit direction the loft leaves the section in (into the loft),
+/// `speed` the length of its derivative across the sections, `tangent` the section's unit
+/// tangent, `normal` the section plane's unit normal towards the loft and `outward` the
+/// section's unit outward normal in its plane (the side a positive angle turns to). The end's
+/// `angle` (degrees) and `strength` as stored (0 and 1 when none). Where the kernel gives no
+/// frame (a loft along rails, sections with holes, a section that is not planar for `normal`
+/// and `outward`), those fields are `None` and `foot` is the middle of the section's first
+/// segment as drawn.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoftHandleEnd {
     pub foot: LoftHandlePoint,
-    pub normal: [f64; 3],
-    pub tangent: [f64; 3],
     pub leaving: Option<[f64; 3]>,
+    pub speed: Option<f64>,
+    pub tangent: Option<[f64; 3]>,
+    pub normal: Option<[f64; 3]>,
     pub outward: Option<[f64; 3]>,
     pub angle: f64,
     pub strength: f64,
@@ -228,36 +233,70 @@ impl<'a, 'b> Lookup<'a, 'b> {
         LoftHandleSection { outline }
     }
 
-    /// The arrows at this section, its end `leave` as stored.
-    fn end(&self, leave: Option<LoftEndLeave>) -> Option<LoftHandleEnd> {
+    /// The point `at` (on the section, in space) placed on the segment nearest it.
+    fn place(&self, at: Vec3) -> Option<LoftHandlePoint> {
+        let p = self.sec.ss.plane.to_local(at);
+        let (piece, t, _) = self
+            .sec
+            .segs
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                let t = seg.closest_param(p).clamp(0.0, 1.0);
+                (i, t, seg.point_at(t).dist(p))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let seg = self.sec.segs.get(piece)?;
+        Some(LoftHandlePoint { at: <[f64; 3]>::from(at), ..self.point(piece, seg.point_at(t)) })
+    }
+
+    /// The arrows at this section: the kernel's `frame` there (if it gave one), and its end
+    /// `leave` as stored.
+    fn end(&self, frame: Option<&kernel::LoftEndFrame>, leave: Option<LoftEndLeave>) -> Option<LoftHandleEnd> {
         let seg = self.sec.segs.first()?;
-        let plane = &self.sec.ss.plane;
         let leave = leave.unwrap_or(LoftEndLeave { angle: 0.0, strength: 1.0 });
+        let v = |v: Vec3| <[f64; 3]>::from(v);
+        let foot = match frame.and_then(|f| self.place(f.foot)) {
+            Some(foot) => foot,
+            None => self.point(0, seg.point_at(0.5)),
+        };
         Some(LoftHandleEnd {
-            foot: self.point(0, seg.point_at(0.5)),
-            normal: <[f64; 3]>::from(plane.normal()),
-            tangent: <[f64; 3]>::from(plane.dir_to_world(seg.derivative(0.5))),
-            leaving: None,
-            outward: None,
+            foot,
+            leaving: frame.map(|f| v(f.leaving)),
+            speed: frame.map(|f| f.speed),
+            tangent: frame.map(|f| v(f.tangent)),
+            normal: frame.and_then(|f| f.normal).map(v),
+            outward: frame.and_then(|f| f.outward).map(v),
             angle: leave.angle,
             strength: leave.strength,
         })
     }
 }
 
+/// The kernel's frames at the ends of a loft (first section given, then last), from its shape
+/// control and its sections (plane and segments, in the feature's order); `None` where it has
+/// none.
+type EndFrames<'a> = Box<dyn FnOnce(&kernel::LoftShape, &[(Plane, Vec<Seg2>)]) -> Option<[kernel::LoftEndFrame; 2]> + 'a>;
+
 /// The handles of a loft through `sections` (in the feature's order) with `joins` (which segments
-/// of each section go on the drawn curve of the one before), `rails` (polylines) and its stored
-/// `connectors` and `leave`.
+/// of each section go on the drawn curve of the one before), `rails` (polylines), its stored
+/// `connectors` and `leave`, and the kernel's `frames` at its ends.
 fn handles_of(
     sections: &[ShapeSection],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     connectors: &[LoftConnector],
     leave: &[Option<LoftEndLeave>; 2],
+    frames: EndFrames,
 ) -> Result<LoftHandles> {
     let shape = kernel_shape(connectors, leave, sections)?;
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
     let shown = kernel::loft_shown(&secs, joins, rails, &shape)?;
+    let frames = frames(&shape, secs.as_slice());
+    let [first, last] = match &frames {
+        Some([a, b]) => [Some(a), Some(b)],
+        None => [None, None],
+    };
     let lookups: Vec<Lookup> = sections.iter().map(Lookup::new).collect();
     let connectors = shown
         .iter()
@@ -266,7 +305,7 @@ fn handles_of(
             Some(LoftHandleConnector { stored: c.connector, points })
         })
         .collect();
-    let ends = [lookups.first().and_then(|l| l.end(leave[0])), lookups.last().and_then(|l| l.end(leave[1]))].into_iter().flatten().collect();
+    let ends = [lookups.first().and_then(|l| l.end(first, leave[0])), lookups.last().and_then(|l| l.end(last, leave[1]))].into_iter().flatten().collect();
     Ok(LoftHandles { sections: lookups.iter().map(Lookup::outline).collect(), connectors, ends })
 }
 
@@ -291,12 +330,14 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft along a centerline".into()));
             }
             let mut found = Vec::with_capacity(sections.len());
+            let mut holes = false;
             for sec in sections {
                 let ss = st
                     .sketch(sec.sketch.0)
                     .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
                 let regions = solidcraft_sketch::merge_regions(&super::select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                holes |= !r.holes.is_empty();
                 found.push((ss, r.outer.segs.clone()));
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss: *ss, segs: segs.as_slice() }).collect();
@@ -305,9 +346,20 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 Some(start) if !rails.is_empty() => super::rail_polylines(doc, st, rails, component, start)?,
                 _ => Vec::new(),
             };
-            handles_of(&sections, &joins, &rails, connectors, leave)
+            // The frames of the loft as it is built: through the outlines, without rails (a loft
+            // with holes or rails takes no end angle, and has none).
+            let plain = rails.is_empty() && !holes;
+            let flat: Vec<bool> = joins.iter().flatten().copied().collect();
+            let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
+                if !plain {
+                    return None;
+                }
+                let outlines: Vec<(Plane, Loop2)> = secs.iter().map(|(p, segs)| (*p, Loop2 { segs: segs.clone() })).collect();
+                kernel::loft_end_frames(&outlines, &flat, shape).ok()
+            });
+            handles_of(&sections, &joins, &rails, connectors, leave, frames)
         }
-        FeatureKind::SurfaceLoft { sections, rails, connectors, leave, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, .. } => {
             let mut found = Vec::with_capacity(sections.len());
             for sec in sections {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
@@ -324,7 +376,13 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 Some(start) if !rails.is_empty() => super::rail_polylines(doc, st, rails, component, start)?,
                 _ => Vec::new(),
             };
-            handles_of(&sections, &joins, &rails, connectors, leave)
+            // The frames of the sheet as it is built, through the same sections and rails.
+            let fit = super::kernel_rail_fit(*rail_fit);
+            let (frame_joins, frame_rails) = (joins.clone(), rails.clone());
+            let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
+                kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, shape).ok()
+            });
+            handles_of(&sections, &joins, &rails, connectors, leave, frames)
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
     }

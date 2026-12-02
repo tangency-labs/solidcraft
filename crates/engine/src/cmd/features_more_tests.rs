@@ -6126,5 +6126,15 @@ fn the_square_to_circle_loft_shows_four_connectors_on_both_sections() {
         assert_eq!(circle.curve.as_deref(), Some("c"));
     }
     assert_eq!(h.sections.len(), 2);
+    // At each end the kernel's frame: unit directions, the loft leaving into it (up from the
+    // square, down from the circle), the outward normal in the section's plane.
     assert_eq!(h.ends.len(), 2);
+    let unit = |v: Option<[f64; 3]>| v.is_some_and(|[x, y, z]| ((x * x + y * y + z * z).sqrt() - 1.0).abs() < 1e-9);
+    for (end, up) in h.ends.iter().zip([1.0, -1.0]) {
+        assert!(unit(end.leaving) && unit(end.outward) && unit(end.normal) && unit(end.tangent), "{end:?}");
+        assert!(end.leaving.is_some_and(|l| l[2] * up > 0.0), "{end:?}");
+        assert!(end.outward.is_some_and(|o| o[2].abs() < 1e-9), "{end:?}");
+        assert!(end.speed.is_some_and(|s| s > 0.0), "{end:?}");
+    }
+    assert!(h.ends[0].foot.at[2].abs() < 1e-9 && (h.ends[1].foot.at[2] - 20.0).abs() < 1e-9, "{:?}", h.ends);
 }

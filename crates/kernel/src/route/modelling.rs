@@ -756,6 +756,27 @@ pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails
     crate::build::loft_with_rails_shaped(sections, joins, rails, fit, shape)
 }
 
+/// What the solid loft [`loft_regions_shaped`] builds through the outlines `sections` (no holes,
+/// no rails) does where it leaves its first section given and arrives at its last, with no end
+/// condition (#16528): the frames at the middle of each end section's first curve as the loft's
+/// skin takes it (after matching), from the same curves the loft is built through. `joins` and
+/// `shape` as the loft takes them (its connectors change the curves).
+pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &crate::LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+    crate::build::loft_end_frames(sections, joins, shape)
+}
+
+/// [`loft_end_frames`] for the surface loft [`crate::loft_sheet_shaped`] builds through
+/// `sections` (`rails` and `fit` as it takes them).
+pub fn loft_sheet_end_frames(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &crate::LoftShape,
+) -> Result<[crate::LoftEndFrame; 2]> {
+    crate::surfaces::loft_sheet_end_frames(sections, joins, rails, fit, shape)
+}
+
 /// The connectors a loft through `sections` (all closed loops, or all open chains, in the order
 /// given) shows with `shape`'s connectors and `rails`: every connector given and every pair of
 /// vertices its matching finds by itself, each with its point on every section as given. What

@@ -1706,14 +1706,15 @@ fn sheet_sections_closed(sections: &[(Plane, Vec<Seg2>)]) -> Result<bool> {
     Ok(all_closed)
 }
 
-fn lofted_sheet(
+/// A sheet loft's sections, checked, as its skin pairs them ([`closed_sections`],
+/// [`open_sections`]) with `shape`'s connectors: whether they are closed, the matched sections,
+/// and whether they run from the section given last.
+fn sheet_matched(
     sections: &[(Plane, Vec<Seg2>)],
     joins: Option<&[Vec<bool>]>,
     rails: &[Vec<Vec3>],
-    fit: crate::RailFit,
-    faced: bool,
     shape: &LoftShape,
-) -> Result<Body> {
+) -> Result<(bool, Vec<crate::loft_rails::Section>, bool)> {
     let all_closed = sheet_sections_closed(sections)?;
     // No joins given: every piece a curve of its own.
     let joins = joins.filter(|j| !j.is_empty());
@@ -1726,6 +1727,49 @@ fn lofted_sheet(
     }
     let (matched, reversed) =
         if all_closed { closed_sections(sections, joins, rails, &shape.connectors)? } else { (open_sections(sections, joins, &shape.connectors)?, false) };
+    Ok((all_closed, matched, reversed))
+}
+
+/// The rows a sheet loft along one or two `rails` (or none) skins: the matched sections and the
+/// stations between them.
+fn sheet_rows(matched: &[crate::loft_rails::Section], all_closed: bool, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
+    let lofted = crate::loft_rails::railed(matched, all_closed, rails, fit)?;
+    let curves: usize = lofted.iter().map(Vec::len).sum();
+    if curves > solidcore_ops::sweep::MAX_CURVES {
+        return Err(invalid(format!(
+            "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
+            solidcore_ops::sweep::MAX_CURVES
+        )));
+    }
+    Ok(lofted)
+}
+
+/// The end frames of the sheet [`loft_sheet_shaped`] builds ([`crate::loft_sheet_end_frames`]):
+/// matched and skinned through the same rows, the frames in the order the sections are given.
+pub(crate) fn loft_sheet_end_frames(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    shape: &LoftShape,
+) -> Result<[crate::LoftEndFrame; 2]> {
+    let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), rails, shape)?;
+    if rails.len() > 2 {
+        return Err(invalid("a surface loft along three or more guide rails has no end frames"));
+    }
+    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    Ok(crate::LoftEndFrame::given(imp::lofted_end_frames(&lofted)?, reversed))
+}
+
+fn lofted_sheet(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    faced: bool,
+    shape: &LoftShape,
+) -> Result<Body> {
+    let (all_closed, matched, reversed) = sheet_matched(sections, joins, rails, shape)?;
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
         if all_closed {
@@ -1734,14 +1778,7 @@ fn lofted_sheet(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false)?)?, &[]);
     }
-    let lofted = crate::loft_rails::railed(&matched, all_closed, rails, fit)?;
-    let curves: usize = lofted.iter().map(Vec::len).sum();
-    if curves > solidcore_ops::sweep::MAX_CURVES {
-        return Err(invalid(format!(
-            "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
-            solidcore_ops::sweep::MAX_CURVES
-        )));
-    }
+    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, shape.leaves(reversed)?, reversed)?;
     let h = match sources {
@@ -2799,6 +2836,36 @@ mod imp {
         Ok((pts, tangents))
     }
 
+    /// The curves [`lofted`] skins its rows `sections` through, and the degree across them: ruled
+    /// between two, cubic through four or more.
+    fn sheet_skin(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> (Vec<Vec<solidcore_ops::sweep::Curve>>, u32) {
+        let curves: Vec<Vec<solidcore_ops::sweep::Curve>> = sections
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .map(|c| {
+                        let points = c.ctrl.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]]).collect();
+                        solidcore_ops::sweep::Curve::Nurbs { degree: c.degree, points, knots: c.knots.clone() }
+                    })
+                    .collect()
+            })
+            .collect();
+        let degree = u32::try_from(sections.len().saturating_sub(1).clamp(1, 3)).unwrap_or(3);
+        (curves, degree)
+    }
+
+    /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
+    /// row and arrives at its last, with no end condition (#16528): solidcore's frames
+    /// (`solidcore_ops::sweep::loft_sheet_end_frames`) at the middle of each end row's first curve,
+    /// in the order of the rows.
+    pub(super) fn lofted_end_frames(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<[crate::LoftEndFrame; 2]> {
+        let (curves, degree) = sheet_skin(sections);
+        let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
+        let frames = solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2])
+            .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
+        Ok(frames.map(crate::LoftEndFrame::of))
+    }
+
     /// A path segment's length (an arc's exactly; a free-form one's by its spans' own lengths).
     fn length(s: &crate::PathSeg) -> f64 {
         match s {
@@ -2835,19 +2902,7 @@ mod imp {
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
         reversed: bool,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
-        use solidcore_ops::sweep::Curve as OpsCurve;
-        let curves: Vec<Vec<OpsCurve>> = sections
-            .iter()
-            .map(|s| {
-                s.iter()
-                    .map(|c| {
-                        let points = c.ctrl.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]]).collect();
-                        OpsCurve::Nurbs { degree: c.degree, points, knots: c.knots.clone() }
-                    })
-                    .collect()
-            })
-            .collect();
-        let degree = u32::try_from(sections.len().saturating_sub(1).clamp(1, 3)).unwrap_or(3);
+        let (curves, degree) = sheet_skin(sections);
         let ops = |e: solidcore_ops::Error| failed(format!("surface loft: {e}"));
         let (body, sources) = solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves)
             .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;

@@ -80,7 +80,7 @@ pub(crate) struct Draft {
 
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_centerline, loft_curves,
-    loft_joined, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face,
+    loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face,
     rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
@@ -2751,7 +2751,25 @@ mod imp {
     /// its first section and arrives at its last, in the order the sections are given here
     /// (#16528); both at their default, it is the loft without them.
     pub(crate) fn loft_joined(sections: &[(Plane, Vec<Piece>)], first: usize, leaves: [solidcore_ops::sweep::LoftLeave; 2]) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, true)?, loft_degree(sections.len()), leaves)
+        let (curves, degree) = joined_skin(sections)?;
+        loft_through(sections, first, &curves, degree, leaves)
+    }
+
+    /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
+    fn joined_skin(sections: &[(Plane, Vec<Piece>)]) -> Result<(Vec<Vec<Curve>>, u32)> {
+        Ok((loft_section_curves(sections, true)?, loft_degree(sections.len())))
+    }
+
+    /// What the loft [`loft_joined`] builds through `sections` does where it leaves its first
+    /// section and arrives at its last, with no end condition (#16528): solidcore's frames
+    /// (`solidcore_ops::sweep::loft_end_frames`) at the middle of each end section's first curve
+    /// as the skin takes it, in the order of `sections`.
+    pub(crate) fn loft_joined_end_frames(sections: &[(Plane, Vec<Piece>)]) -> Result<[crate::LoftEndFrame; 2]> {
+        let (curves, degree) = joined_skin(sections)?;
+        let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
+        let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2])
+            .map_err(|e| KernelError::Failed(format!("loft end frames: {e}")))?;
+        Ok(frames.map(crate::LoftEndFrame::of))
     }
 
     /// Both ends of a loft as the skin without conditions leaves them.
