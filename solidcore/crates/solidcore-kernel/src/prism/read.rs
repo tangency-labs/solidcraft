@@ -365,6 +365,42 @@ pub fn planar_pieces(
     read_pieces(k, run, frame, tol, work, each_span, false)
 }
 
+/// A line kind no longer than `tol`, which [`planar_pieces`] refuses, read as the line between
+/// its ends: a sheet whose strip is no wider than the tolerance has one across the strip's end
+/// (SolidCraft #24489). `None` for any other run, one whose ends are not its vertices within
+/// `tol` or not at one level within it, or one whose ends are one point to rounding.
+#[must_use]
+pub fn short_line(k: &Kernel, run: &Run, frame: &Frame, tol: f64) -> Option<Seg2> {
+    let line = matches!(run.curve.kind(), CurveKind::Line(_));
+    if !(line && tol.is_finite() && tol > 0.0) {
+        return None;
+    }
+    let (ts, te) = run.ends_along();
+    if !(ts.is_finite() && te.is_finite() && run.interval.min() < run.interval.max()) {
+        return None;
+    }
+    let (a3, b3) = (
+        run.curve.evaluate_point(k, ts).ok()?,
+        run.curve.evaluate_point(k, te).ok()?,
+    );
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !finite(a3)
+        || !finite(b3)
+        || a3.distance(run.ends[0]) > tol
+        || b3.distance(run.ends[1]) > tol
+    {
+        return None;
+    }
+    let (a, b) = (to_local(frame, a3), to_local(frame, b3));
+    let o = Vec3::new(frame.origin[0], frame.origin[1], frame.origin[2]);
+    let error = (a3.length() + b3.length() + o.length()) * f64::EPSILON * 256.0;
+    (error < tol * 0.1
+        && a.distance(b) > error
+        && a.distance(b) <= tol
+        && (height(frame, a3) - height(frame, b3)).abs() + error <= tol)
+        .then_some(Seg2::Line { a, b })
+}
+
 fn read_pieces(
     k: &Kernel,
     run: &Run,

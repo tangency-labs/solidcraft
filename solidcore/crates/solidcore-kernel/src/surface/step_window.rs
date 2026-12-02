@@ -1045,7 +1045,7 @@ fn exact_nurb(curve: &Curve) -> Result<Option<NurbCurve>> {
 ///
 /// # Errors
 /// Those of making a line's NURB.
-pub(crate) fn has_exact_nurb(curve: &Curve) -> Result<bool> {
+pub fn has_exact_nurb(curve: &Curve) -> Result<bool> {
     Ok(exact_nurb(curve)?.is_some())
 }
 

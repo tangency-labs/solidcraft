@@ -1330,8 +1330,12 @@ fn read_surfaces(
     // tolerances, that stands no farther than that off their plane (a pad drawn a hair off the face
     // it widens). The sheet runs on across it: its edge to the first of the two joins them, and
     // the second's edge to it (below) is that joint's on the second; its other edges join
-    // nothing.
+    // nothing. A step that is a strip of a larger face (a wall's end, where a pad a hair off the
+    // wall widens it) is found by its two edges to the level faces, one lying along the other
+    // within ten tolerances: the one lying along the other joins the two faces, read on the
+    // other's face too, and the other still joins the larger face to its own.
     let (mut stepped, mut unjoined): (BTreeMap<usize, (usize, usize, usize)>, BTreeSet<usize>) = (BTreeMap::new(), BTreeSet::new());
+    let mut partial: BTreeSet<usize> = BTreeSet::new();
     if recognizing && !surface {
         let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
         for e in 0..edge_count {
@@ -1343,23 +1347,32 @@ fn read_surfaces(
                 a.push((e, x));
             }
         }
+        let level = |r: usize, g: usize| match (probe(r), probe(g)) {
+            (Some(Shape::Plane { out: nr, .. }), Some(Shape::Plane { plane, out })) if out.cross(nr).len() > 1e-9 => Some((plane, out)),
+            _ => None,
+        };
+        let beside = |gx: usize, gy: usize| match (probe(gx), probe(gy)) {
+            (Some(sx), Some(sy)) => matches!(level_of(&sx, &sy, tol), Some((depth, true)) if gx != gy && depth.abs() <= tol * 10.0),
+            _ => false,
+        };
+        let mut risers = BTreeSet::new();
         for (r, meets) in around.iter().enumerate() {
-            let Some(Shape::Plane { out: nr, .. }) = probe(r) else { continue };
-            let level = |g: usize| match probe(g) {
-                Some(Shape::Plane { plane, out }) if out.cross(nr).len() > 1e-9 => Some((plane, out)),
-                _ => None,
-            };
+            if !matches!(probe(r), Some(Shape::Plane { .. })) {
+                continue;
+            }
             let points: Vec<Vec3> = meets.iter().filter_map(|(e, _)| q.edge_points(*e, sag)).flatten().map(|(_, p)| p).collect();
             let mut found = Vec::new();
             for (i, &(e1, g1)) in meets.iter().enumerate() {
                 for &(e2, g2) in meets.iter().skip(i + 1) {
-                    let (Some((p1, n1)), Some(_), Some(s1), Some(s2)) = (level(g1), level(g2), probe(g1), probe(g2)) else { continue };
-                    let beside = matches!(level_of(&s1, &s2, tol), Some((depth, true)) if g1 != g2 && depth.abs() <= tol * 10.0);
+                    let (Some((p1, n1)), Some(_)) = (level(r, g1), level(r, g2)) else { continue };
                     let low = points.iter().all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
-                    if beside && low {
+                    if beside(g1, g2) && low {
                         found.push((e1, g1, e2, g2));
                     }
                 }
+            }
+            if !found.is_empty() {
+                risers.insert(r);
             }
             let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
@@ -1367,6 +1380,35 @@ fn read_surfaces(
             }
             stepped.insert(*e1, (*g1, *g2, *e2));
             unjoined.extend(meets.iter().map(|(e, _)| *e).filter(|e| e != e1));
+        }
+        let along = |e: usize| q.edge_points(e, sag).map(|v| v.into_iter().map(|(_, p)| p).collect::<Vec<Vec3>>());
+        let on = |e: usize, ps: &[Vec3]| ps.iter().all(|p| q.edge_distance(e, *p, sag).is_some_and(|d| d <= tol * 10.0));
+        for (r, meets) in around.iter().enumerate() {
+            if risers.contains(&r) || !matches!(probe(r), Some(Shape::Plane { .. })) {
+                continue;
+            }
+            let mut found = Vec::new();
+            for (i, &(ex, gx)) in meets.iter().enumerate() {
+                for &(ey, gy) in meets.iter().skip(i + 1) {
+                    let joined = stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
+                    let (Some((p1, n1)), Some(_), Some(px), Some(py)) = (level(r, gx), level(r, gy), along(ex), along(ey)) else { continue };
+                    let low = px.iter().chain(&py).all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
+                    if joined || !beside(gx, gy) || !low {
+                        continue;
+                    }
+                    if on(ex, &py) {
+                        found.push((ex, gx, ey, gy));
+                    } else if on(ey, &px) {
+                        found.push((ey, gy, ex, gx));
+                    }
+                }
+            }
+            let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
+            if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
+                continue;
+            }
+            stepped.insert(*e2, (*g2, *g1, *e1));
+            partial.insert(*e2);
         }
     }
     // The faces a step joins are one face of the sheet's side: each takes the lowest of them.
@@ -2360,6 +2402,13 @@ fn read_surfaces(
         // edge runs.
         let mut uses = uses;
         for (&e1, &(_, _, e2)) in stepped.iter().filter(|(_, s)| s.1 == f) {
+            if partial.contains(&e1) {
+                let Some(read) = q.edge_points(e1, sag) else { continue };
+                let (ts, points): (Vec<f64>, Vec<Vec3>) = read.into_iter().unzip();
+                let chart = points.iter().map(|p| shape.params(*p)).collect();
+                uses.push(UseChart { edge: e1, loop_index: 0, segments: Vec::new(), forward: true, ts, points, chart });
+                continue;
+            }
             let Some(mut twin) = uses.iter().find(|u| u.edge == e2).cloned() else { continue };
             let start = q.edge_interval(e1).and_then(|[t0, _]| q.edge_at(e1, t0)).map(|d| d.0);
             let (along, _, _) = twin.along();
