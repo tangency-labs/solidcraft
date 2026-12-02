@@ -59,7 +59,11 @@ pub fn segment_point(seg: &Seg2, t: f64) -> [f64; 2] {
     };
     let mut q = span;
     while q.len() > 1 {
-        q = q.iter().zip(q.iter().skip(1)).map(|(&[ax, ay, aw], &[bx, by, bw])| [ax + (bx - ax) * t, ay + (by - ay) * t, aw + (bw - aw) * t]).collect();
+        q = q
+            .iter()
+            .zip(q.iter().skip(1))
+            .map(|(&[ax, ay, aw], &[bx, by, bw])| [ax + (bx - ax) * t, ay + (by - ay) * t, aw + (bw - aw) * t])
+            .collect();
     }
     q.first().map_or([f64::NAN; 2], |p| [p[0] / p[2], p[1] / p[2]])
 }
