@@ -1599,6 +1599,9 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     // A panel's drop-down, a menu or a dragged button keep the panels open while the pointer is
     // on them, away from the panels.
     let busy = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")).is_some())
+        || ui_kit::Menu::any_open(&ctx)
+        || ctx.any_popup_open()
+        || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
     let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
@@ -5773,6 +5776,81 @@ mod dropdown_toggle_tests {
         h.step(&json!({"move": [away.x, away.y]})).unwrap();
         h.frames(2);
         assert!(!h.app.ui.ribbon_open, "leaving still closes the overlay");
+    }
+
+    /// #25585: in Ribbon Tabs Only mode, moving the pointer below the expanded ribbon into a
+    /// split-button's variant dropdown keeps the ribbon and dropdown open so the user can choose
+    /// a variant; choosing a variant, dismissing outside, or switching tabs still closes cleanly.
+    #[test]
+    fn ribbon_tabs_only_keeps_split_button_dropdown_open_below_ribbon() {
+        for layout in ["compact", "floating"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("view.layout", json!({ "mode": layout })).unwrap();
+            h.app.run("sketch.create", json!({ "plane": "XY" })).unwrap();
+            h.app.start("view.ribbon_tabs_only");
+            h.frames(3);
+            assert!(h.app.preferences.ribbon_tabs_only);
+            assert_eq!(h.app.ui.tab, "SKETCH");
+
+            // Open the Sketch tab overlay and Rectangle's split-button dropdown.
+            let tab = rect_of("toolbar_tab:SKETCH").unwrap().center();
+            h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+            h.frames(2);
+            assert!(h.app.ui.ribbon_open, "{layout}: Sketch panels open");
+            let open_rect = rect_of("ribbon:open").unwrap();
+            h.step(&json!({"click": {"handle": "family:Rectangle"}})).unwrap();
+            h.frames(2);
+            assert!(crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: Rectangle variants dropdown opens");
+
+            // Pick a variant row that sits below the expanded ribbon's outline.
+            let row = rect_of("menu:sketch.rectangle.center")
+                .or_else(|| rect_of("menu:sketch.rectangle.edge_center"))
+                .expect("Rectangle variant row published");
+            assert!(row.center().y > open_rect.bottom(), "{layout}: variant row {row:?} must lie below ribbon {open_rect:?}");
+
+            // Moving the pointer onto that row must keep both the ribbon overlay and dropdown open.
+            h.step(&json!({"move": [row.center().x, row.center().y]})).unwrap();
+            h.frames(3);
+            assert!(h.app.ui.ribbon_open, "{layout}: ribbon stays open while pointer is in split dropdown");
+            assert!(crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: split dropdown stays open below ribbon");
+
+            // Clicking the variant starts it and closes both dropdown and ribbon overlay.
+            h.step(&json!({"click": [row.center().x, row.center().y]})).unwrap();
+            h.frames(2);
+            assert!(!h.app.ui.ribbon_open, "{layout}: choosing a variant closes the ribbon overlay");
+            assert!(!crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: choosing a variant closes the dropdown");
+            assert!(
+                h.app.tool.as_ref().is_some_and(|t| matches!(t.cmd, "sketch.rectangle.center" | "sketch.rectangle.edge_center")),
+                "{layout}: chosen rectangle variant started: {:?}",
+                h.app.tool.as_ref().map(|t| t.cmd)
+            );
+
+            // Reopen the split dropdown and dismiss it by clicking empty canvas below the ribbon.
+            h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "family:Rectangle"}})).unwrap();
+            h.frames(2);
+            assert!(crate::ui_kit::Menu::any_open(&h.ctx));
+            let away = h.app.viewport.rect.unwrap().center() + egui::vec2(200.0, 200.0);
+            h.step(&json!({"click": [away.x, away.y]})).unwrap();
+            h.frames(2);
+            assert!(!crate::ui_kit::Menu::any_open(&h.ctx), "{layout}: outside click closes dropdown");
+            assert!(!h.app.ui.ribbon_open, "{layout}: outside click closes ribbon overlay");
+
+            // Reopen the split dropdown, switch to another tab, then leave the ribbon.
+            h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "family:Rectangle"}})).unwrap();
+            h.frames(2);
+            let other = rect_of("toolbar_tab:MODEL").unwrap().center();
+            h.step(&json!({"click": [other.x, other.y]})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.ui.tab, "MODEL");
+            h.step(&json!({"move": [away.x, away.y]})).unwrap();
+            h.frames(3);
+            assert!(!h.app.ui.ribbon_open, "{layout}: leaving after tab switch still closes overlay");
+        }
     }
 
     /// A drop-down row's help tooltip names the key the command runs from now, not its default.
