@@ -2919,6 +2919,29 @@ fn press_in_hardware_dialog_places_the_hardware_where_the_picks_are() {
     assert!(apply_commands(&app, &d).unwrap_err().contains("needs its length"));
 }
 
+/// #25340: editing a contour flange in the unified Flange dialog and switching its pick to the
+/// sketch's closed profile redefines the feature cleanly instead of failing as the wrong kind.
+#[test]
+fn editing_contour_flange_to_base_profile_redefines_cleanly() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Docked);
+    let sketch = app.session.doc.find_feature("Base").unwrap().id;
+    let curves: Vec<String> =
+        crate::open_meshing::session_world(&app.session).sketch(sketch).unwrap().sketch.curves.iter().take(2).map(|c| c.id.clone()).collect();
+    let flange = app.run("sheet.flange", json!({"type": "contour", "sketch": sketch, "curves": curves, "distance": "20 mm"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let mut d = edit_dialog(&app, flange, None).expect("ContourFlange1 opens in the Flange dialog");
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "timeline.redefine");
+    assert_eq!(cmds[0].1["command"], json!("sheet.flange"));
+    assert_eq!(cmds[0].1["params"]["type"], json!("base"));
+    run_all(&mut app, cmds);
+    assert!(matches!(app.session.doc.feature(flange).unwrap().kind, FeatureKind::SheetBase { .. }));
+    assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", app.session.model.results);
+}
+
 /// Sketch points are placed with one command for their sketch, every point picked; Edit Feature
 /// brings the hardware, its length and the points back, and rebuilds it in place with the same command.
 #[test]

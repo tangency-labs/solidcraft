@@ -516,7 +516,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
         ],
         ("MODEL", "MODIFY") => &[
-            CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer"] },
+            CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer", "solid.vertex_chamfer"] },
             CommandGroup {
                 label: "Faces",
                 ids: &[
@@ -848,6 +848,7 @@ pub const SECTIONS: &[Section] = &[
             "view.ground_shadow",
             "view.navigation_bar",
             "view.browser",
+            "view.timeline",
             "view.ribbon_tabs_only",
         ],
     },
@@ -1561,6 +1562,9 @@ mod tests {
             pictures: Vec::new(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
         }
     }
 
@@ -2159,6 +2163,7 @@ mod tests {
             [
                 "solid.fillet",
                 "solid.chamfer",
+                "solid.vertex_chamfer",
                 "solid.press_pull",
                 "solid.draft",
                 "solid.offset_face",
