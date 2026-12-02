@@ -1701,6 +1701,9 @@ fn a_shaded_drawing_in_another_sheet_tile_keeps_its_picture_in_the_file() {
     s.open_drawing = Some(second);
     let front = s.drawing("test").unwrap().views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. })).unwrap().id;
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "shaded"}}));
+    // The top view follows its parent's style: kept visible, so the sheet has the front's one picture.
+    let top = s.drawing("test").unwrap().views.iter().find(|v| matches!(v.kind, ViewKind::Projected { parent, .. } if parent == front)).unwrap().id;
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"visual_style": "visible"}}));
     let before = settled(&mut s, second_sheet);
     let rows = only_picture(&before).rows.clone().unwrap();
     s.open_drawing = Some(first);
