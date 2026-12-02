@@ -307,7 +307,7 @@ impl Pointers {
                 _ => {}
             }
         }
-        (now, tip.filter(|id| self.pen_contact == Some(*id)))
+        (now, tip.filter(|id| self.pen_contact.is_some_and(|(c, _)| c == *id)))
     }
 
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
