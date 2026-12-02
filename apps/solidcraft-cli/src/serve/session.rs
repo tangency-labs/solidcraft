@@ -241,7 +241,9 @@ impl Backend for SharedHeadlessBackend {
     }
 
     fn design_path(&self) -> Option<String> {
-        self.0.borrow().design_path()
+        // `serve` confines agent file access strictly to `--dir` (plus `agent_scope` scratch/recovery),
+        // so `--in` or an opened design outside `--dir` must never implicitly widen `McpServer`'s scope.
+        None
     }
 
     fn in_process(&self) -> bool {
@@ -313,7 +315,7 @@ pub fn spawn_engine(init: EngineInit) -> Result<(EngineHandle, JoinHandle<()>), 
     let explicit_dir = init.dir.is_some();
     let raw_dir = init.dir.unwrap_or_else(|| default_data_dir(init.input_path.as_deref()));
     let data_dir = std::fs::canonicalize(&raw_dir).map_err(|e| format!("serve: --dir {}: {e}", raw_dir.display()))?;
-    let mut scope = solidcraft_mcp::agent_scope([data_dir.clone()]).with_design(session.path.as_deref());
+    let mut scope = solidcraft_mcp::agent_scope([data_dir.clone()]);
     if !explicit_dir {
         scope = scope.without_hidden();
     }
@@ -374,8 +376,6 @@ impl EngineState {
             self.last_fingerprint = next;
             self.serve_revision = self.serve_revision.saturating_add(1);
             self.cached_scene = None;
-            let open_path = self.headless.borrow().session.path.clone();
-            self.scope = self.scope.clone().with_design(open_path.as_deref());
             self.sse.broadcast("revision", json!({"revision": self.serve_revision}));
         }
         self.serve_revision
@@ -387,16 +387,13 @@ impl EngineState {
         if rev == prev {
             self.serve_revision = self.serve_revision.saturating_add(1);
             self.cached_scene = None;
-            let open_path = self.headless.borrow().session.path.clone();
-            self.scope = self.scope.clone().with_design(open_path.as_deref());
             self.sse.broadcast("revision", json!({"revision": self.serve_revision}));
         }
         self.serve_revision
     }
 
     fn current_scope(&self) -> PathScope {
-        let open_path = self.headless.borrow().session.path.clone();
-        self.scope.clone().with_design(open_path.as_deref())
+        self.scope.clone()
     }
 }
 

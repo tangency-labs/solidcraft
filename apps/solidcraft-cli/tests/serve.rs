@@ -930,11 +930,13 @@ fn serve_api_mode_tool_calling_and_cmd_mode_env_vars() {
     // 2. Test `--agent-cmd` mode passes SOLIDCRAFT_MCP_URL and SOLIDCRAFT_MCP_TOKEN.
     let dir_cmd = TempDir::new("cmd-mode");
     let cmd_token = "cmd-mode-serve-token-0123456789abcdef012";
-    let (_guard_cmd, addr_cmd, _) = spawn_serve(
-        &dir_cmd,
-        &["--listen", "127.0.0.1:0", "--agent-cmd", "sh", "--agent-arg", "-c", "--agent-arg", "echo \"$SOLIDCRAFT_MCP_URL|$SOLIDCRAFT_MCP_TOKEN\""],
-        &[("SOLIDCRAFT_SERVE_TOKEN", Some(cmd_token))],
-    );
+    #[cfg(unix)]
+    let cmd_args =
+        ["--listen", "127.0.0.1:0", "--agent-cmd", "sh", "--agent-arg", "-c", "--agent-arg", "echo \"$SOLIDCRAFT_MCP_URL|$SOLIDCRAFT_MCP_TOKEN\""];
+    #[cfg(windows)]
+    let cmd_args =
+        ["--listen", "127.0.0.1:0", "--agent-cmd", "cmd", "--agent-arg", "/C", "--agent-arg", "echo %SOLIDCRAFT_MCP_URL%^|%SOLIDCRAFT_MCP_TOKEN%"];
+    let (_guard_cmd, addr_cmd, _) = spawn_serve(&dir_cmd, &cmd_args, &[("SOLIDCRAFT_SERVE_TOKEN", Some(cmd_token))]);
     let mut sse_cmd = open_sse(addr_cmd, Some(cmd_token));
     let cmd_state = http_get(addr_cmd, "/api/v1/state", Some(cmd_token), &[]).json();
     assert_eq!(cmd_state["agent"]["mode"], "cmd");
@@ -1026,6 +1028,10 @@ fn serve_agent_discovery_rescan_and_runtime_switching() {
     assert!(claude_done["text"].as_str().unwrap().contains("claude-stub:hello-claude"), "{claude_done}");
 
     // 4. Switch to a custom CLI agent via POST /api/v1/agents/select.
+    #[cfg(unix)]
+    let (custom_program, custom_args) = ("sh", json!(["-c", "echo custom-cli:$SOLIDCRAFT_PROMPT"]));
+    #[cfg(windows)]
+    let (custom_program, custom_args) = ("cmd", json!(["/C", "echo custom-cli:%SOLIDCRAFT_PROMPT%"]));
     let sel_cli = http_post_json(
         addr,
         "/api/v1/agents/select",
@@ -1034,8 +1040,8 @@ fn serve_agent_discovery_rescan_and_runtime_switching() {
             "id": "custom_cli",
             "kind": "cli",
             "name": "Shell Echo",
-            "program": "sh",
-            "args": ["-c", "echo custom-cli:$SOLIDCRAFT_PROMPT"]
+            "program": custom_program,
+            "args": custom_args
         }),
         &[],
     );
@@ -1895,4 +1901,219 @@ fn serve_scene_and_pick_all_feature_types() {
     assert_eq!(jo["hit"]["kind"], "origin_item", "{jo}");
     assert_eq!(jo["hit"]["construction_name"], "O", "{jo}");
     assert_eq!(jo["hit"]["node_id"], "origin:O", "{jo}");
+}
+
+#[test]
+fn serve_review_security_approval_and_sse_resync_regressions() {
+    let dir = TempDir::new("review-fixes");
+    let allowed_dir = dir.path().join("allowed");
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    // Seed an `--in` script outside `--dir` and a sibling secret file in the same outside folder.
+    let init_script = other_dir.join("init.json");
+    std::fs::write(&init_script, json!({"commands": [{"command": "solid.box", "params": {"length": 12, "width": 8, "height": 4}}]}).to_string())
+        .unwrap();
+    let secret_outside = other_dir.join("secret.json");
+    std::fs::write(&secret_outside, r#"{"secret":"do-not-read"}"#).unwrap();
+
+    let token = "review-fixes-token-0123456789abcdef01234";
+    let (_guard, addr, _) = spawn_serve(
+        &dir,
+        &["--listen", "127.0.0.1:0", "--dir", allowed_dir.to_str().unwrap(), "--in", init_script.to_str().unwrap(), "--approval", "ask"],
+        &[("SOLIDCRAFT_SERVE_TOKEN", Some(token))],
+    );
+
+    // 1. `--in` loaded into live session while `--dir` stays strictly confined (Finding 11).
+    let st = http_get(addr, "/api/v1/state", Some(token), &[]).json();
+    assert_eq!(st["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(st["agent"]["approval"], "ask");
+
+    // Attempting to open/read an unrelated file in `--in`'s parent folder via MCP must be refused.
+    let init_mcp = http_post_json(
+        addr,
+        "/mcp",
+        Some(token),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        &[],
+    );
+    assert_eq!(init_mcp.status, 200);
+    let sid = init_mcp.header("mcp-session-id").unwrap().to_string();
+    let read_outside = http_post_json(
+        addr,
+        "/mcp",
+        Some(token),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "execute", "arguments": {"command": "doc.open", "params": {"path": secret_outside.to_str().unwrap()}}}
+        }),
+        &[("Mcp-Session-Id", &sid)],
+    );
+    assert_eq!(read_outside.status, 200);
+    assert_eq!(read_outside.json()["result"]["isError"], true, "{}", read_outside.text());
+
+    // 2. CORS preflight for `/mcp` allows `MCP-Protocol-Version` (Finding 10).
+    let preflight = send_raw(
+        addr,
+        format!(
+            "OPTIONS /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:3000\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type, MCP-Protocol-Version\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(preflight.status, 204);
+    let allow_headers = preflight.header("access-control-allow-headers").unwrap_or("");
+    assert!(allow_headers.to_ascii_lowercase().contains("mcp-protocol-version"), "{allow_headers}");
+
+    // 3. Reject nonempty bodies on public/bodyless routes without buffering (Finding 14).
+    for (method, path) in [("OPTIONS", "/mcp"), ("GET", "/"), ("GET", "/api/v1/health")] {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1024\r\nConnection: keep-alive\r\n\r\n");
+        let resp = send_raw(addr, req.as_bytes());
+        assert_eq!(resp.status, 413, "{method} {path}: {}", resp.text());
+        assert_eq!(resp.header("connection"), Some("close"));
+    }
+
+    // 4. Per-turn `approval: "auto"` override does not overwrite `--approval ask` default (Finding 1),
+    // and immediate next turn after `agent_done` does not hit 409 (Finding 2).
+    let mut sse = open_sse(addr, Some(token));
+    let auto_turn = http_post_json(addr, "/api/v1/chat", Some(token), &json!({"message": "cube 5", "approval": "auto"}), &[]);
+    assert_eq!(auto_turn.status, 202);
+    let _ = wait_for_event(&mut sse, "agent_done");
+
+    // Immediately submit next turn omitting `approval`: must succeed (no 409) AND prompt for approval!
+    let next_turn = http_post_json(addr, "/api/v1/chat", Some(token), &json!({"message": "cube 7"}), &[]);
+    assert_eq!(next_turn.status, 202, "immediate follow-up turn failed: {}", next_turn.text());
+    let appr_ev = wait_for_event(&mut sse, "agent_approval");
+    let appr_id = appr_ev["id"].as_str().unwrap().to_string();
+
+    // 5. Reconnecting/opening a new SSE stream while approval is pending replays `agent_approval` (Finding 15).
+    let mut late_sse = open_sse(addr, Some(token));
+    let replayed = wait_for_event(&mut late_sse, "agent_approval");
+    assert_eq!(replayed["id"], appr_id);
+
+    assert_eq!(http_post_json(addr, "/api/v1/chat/stop", Some(token), &json!({}), &[]).status, 200);
+    let _ = wait_for_event(&mut sse, "agent_error");
+}
+
+#[test]
+fn serve_api_stop_keeps_complete_tool_groups() {
+    // Multi-tool API turn stopped during 2nd tool approval keeps valid tool-call group (Finding 4).
+    let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let seen_histories = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<Value>>::new()));
+    let seen_clone = std::sync::Arc::clone(&seen_histories);
+
+    let mock_thread = std::thread::spawn(move || {
+        for req_idx in 0..2 {
+            let (mut stream, _) = mock_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim_end_matches(['\r', '\n']);
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let req_json: Value = serde_json::from_slice(&body).unwrap();
+            let msgs = req_json["messages"].as_array().unwrap().clone();
+            seen_clone.lock().unwrap().push(msgs);
+
+            let resp = if req_idx == 0 {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "execute", "arguments": "{\"command\":\"solid.box\",\"params\":{\"length\":10,\"width\":10,\"height\":10}}"}
+                                },
+                                {
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {"name": "execute", "arguments": "{\"command\":\"solid.sphere\",\"params\":{\"diameter\":8}}"}
+                                }
+                            ]
+                        }
+                    }]
+                })
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Follow-up succeeded."
+                        }
+                    }]
+                })
+            };
+            let payload = resp.to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(http_resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let dir = TempDir::new("api-tool-stop");
+    let api_url = format!("http://{mock_addr}/v1");
+    let (_guard, addr, _) =
+        spawn_serve(&dir, &["--listen", "127.0.0.1:0", "--no-token", "--api-url", &api_url, "--api-model", "mock-model", "--approval", "ask"], &[]);
+    let mut sse = open_sse(addr, None);
+
+    assert_eq!(http_post_json(addr, "/api/v1/chat", None, &json!({"message": "two tools"}), &[]).status, 202);
+    let appr1 = wait_for_event(&mut sse, "agent_approval");
+    assert_eq!(http_post_json(addr, "/api/v1/chat/approve", None, &json!({"id": appr1["id"], "allow": true}), &[]).status, 200);
+    let _appr2 = wait_for_event(&mut sse, "agent_approval");
+    assert_eq!(http_post_json(addr, "/api/v1/chat/stop", None, &json!({}), &[]).status, 200);
+    let _ = wait_for_event(&mut sse, "agent_error");
+
+    // Next turn must send a complete tool-call group (both call_1 and call_2 have role=="tool" results).
+    assert_eq!(http_post_json(addr, "/api/v1/chat", None, &json!({"message": "continue"}), &[]).status, 202);
+    let done = wait_for_event(&mut sse, "agent_done");
+    assert_eq!(done["text"], "Follow-up succeeded.");
+    mock_thread.join().unwrap();
+
+    let histories = seen_histories.lock().unwrap();
+    assert_eq!(histories.len(), 2);
+    let second_msgs = &histories[1];
+    let tool_ids: Vec<&str> = second_msgs.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["tool_call_id"].as_str()).collect();
+    assert_eq!(tool_ids, vec!["call_1", "call_2"], "{second_msgs:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_cmd_stop_does_not_hang_on_blocked_stdin_or_grandchild_pipes() {
+    // Unix `--agent-cmd` that ignores stdin and leaves a grandchild holding stdout/stderr open
+    // must still stop promptly when `POST /api/v1/chat/stop` is called (Findings 5 & 6).
+    let dir_pipe = TempDir::new("cmd-grandchild-pipe");
+    let (_guard_pipe, addr_pipe, _) = spawn_serve(
+        &dir_pipe,
+        &["--listen", "127.0.0.1:0", "--no-token", "--agent-cmd", "sh", "--agent-arg", "-c", "--agent-arg", "sleep 10 & echo started; wait"],
+        &[],
+    );
+    let mut sse_pipe = open_sse(addr_pipe, None);
+    let big_msg = "x".repeat(96 * 1024);
+    assert_eq!(http_post_json(addr_pipe, "/api/v1/chat", None, &json!({"message": big_msg}), &[]).status, 202);
+    let _ = wait_for_event(&mut sse_pipe, "agent_text");
+    let t0 = Instant::now();
+    assert_eq!(http_post_json(addr_pipe, "/api/v1/chat/stop", None, &json!({}), &[]).status, 200);
+    let err_ev = wait_for_event(&mut sse_pipe, "agent_error");
+    assert!(err_ev["error"].as_str().unwrap_or("").contains("stopped"));
+    assert!(t0.elapsed() < Duration::from_secs(4), "stop hung on inherited grandchild pipe: {:?}", t0.elapsed());
 }

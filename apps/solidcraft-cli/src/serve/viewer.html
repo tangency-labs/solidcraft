@@ -1255,6 +1255,15 @@ button.badge:hover:not(:disabled) {
   overscroll-behavior: none;
 }
 
+.viewport:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.viewport:focus-visible {
+  outline: 1px solid rgba(74, 158, 255, 0.55);
+  outline-offset: -1px;
+}
+
 .viewport-boxsel {
   position: absolute;
   pointer-events: none;
@@ -2859,7 +2868,7 @@ button.badge:hover:not(:disabled) {
     </aside>
 
     <div class="center-pane">
-      <section class="viewport" id="viewport-stage">
+      <section class="viewport" id="viewport-stage" tabindex="0" aria-label="3D CAD Viewport">
         <canvas id="gl-canvas"></canvas>
         <img id="snapshot-img" alt="Server-rendered CAD snapshot">
         <canvas id="triad-canvas" width="84" height="84"></canvas>
@@ -3187,6 +3196,7 @@ button.badge:hover:not(:disabled) {
     agents: [],
     activeAgentId: "direct",
     agentSwitching: false,
+    pendingApprovalSync: null,
     bodies: [],
     features: [],
     parameters: [],
@@ -3238,6 +3248,7 @@ button.badge:hover:not(:disabled) {
     filesModalMode: "open",
     scene: null,
     sceneEtag: null,
+    sceneLoadSeq: 0,
     sceneRevision: -1,
     renderMode: "webgl", // "webgl" | "snapshot"
     webglSupported: false,
@@ -3252,6 +3263,7 @@ button.badge:hover:not(:disabled) {
     sseAbort: null,
     sseReconnectTimer: null,
     sseRetryMs: 1000,
+    sseHasConnected: false,
     snapshotTimer: null,
     snapshotAbort: null,
     snapshotObjectUrl: null
@@ -4315,6 +4327,7 @@ button.badge:hover:not(:disabled) {
     });
     appState.hasAutoFitted = false;
     appState.sceneEtag = null;
+    appState.sceneLoadSeq++;
     if (data && typeof data.revision === "number") {
       appState.revision = data.revision;
     }
@@ -4448,8 +4461,7 @@ button.badge:hover:not(:disabled) {
         rescanAgents().catch(function () {});
         break;
       case "agent.toggle_approval":
-        appState.agent.approval = appState.agent.approval === "ask" ? "auto" : "ask";
-        renderAgentHeader();
+        setApprovalMode(appState.agent.approval === "ask" ? "auto" : "ask");
         showToast("Tool approval mode: " + appState.agent.approval, "ok");
         break;
     }
@@ -5488,6 +5500,9 @@ button.badge:hover:not(:disabled) {
     appState.activeComponent = typeof data.active_component === "number" ? data.active_component : 0;
     appState.isolated = Boolean(data.isolated);
     appState.agent = Object.assign({ mode: "direct", model: "", busy: false, approval: "auto" }, data.agent || {});
+    if (appState.pendingApprovalSync) {
+      appState.agent.approval = appState.pendingApprovalSync;
+    }
     if (appState.agent.id || appState.agent.active_id) {
       appState.activeAgentId = appState.agent.id || appState.agent.active_id;
     }
@@ -8713,11 +8728,15 @@ button.badge:hover:not(:disabled) {
 
   async function fetchScene() {
     if (!glState.gl) return;
+    const seq = ++appState.sceneLoadSeq;
     const headers = {};
     if (appState.sceneEtag) {
       headers["If-None-Match"] = appState.sceneEtag;
     }
     const res = await apiFetch("/api/v1/scene", { headers: headers });
+    if (seq !== appState.sceneLoadSeq) {
+      return;
+    }
     if (res.status === 304) {
       return;
     }
@@ -8725,8 +8744,11 @@ button.badge:hover:not(:disabled) {
       throw new Error("Scene fetch failed (HTTP " + res.status + ")");
     }
     const etag = res.headers.get("ETag");
-    if (etag) appState.sceneEtag = etag;
     const scene = await res.json();
+    if (seq !== appState.sceneLoadSeq) {
+      return;
+    }
+    if (etag) appState.sceneEtag = etag;
     appState.scene = scene;
     appState.sceneRevision = typeof scene.revision === "number" ? scene.revision : appState.revision;
     uploadSceneToWebGL(scene);
@@ -9940,6 +9962,34 @@ button.badge:hover:not(:disabled) {
         zoomCamera(delta * 3.0, cx, cy);
       }
     }, { passive: true });
+
+    el.viewportStage.addEventListener("keydown", function (ev) {
+      if (ev.target !== el.viewportStage) return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (document.querySelector(".modal-backdrop.open")) return;
+
+      const step = 18;
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowRight" || ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        const dx = ev.key === "ArrowLeft" ? -step : (ev.key === "ArrowRight" ? step : 0);
+        const dy = ev.key === "ArrowUp" ? -step : (ev.key === "ArrowDown" ? step : 0);
+        if (ev.shiftKey) {
+          panCamera(dx, dy);
+        } else {
+          orbitCamera(dx, dy);
+        }
+        return;
+      }
+
+      if (ev.key === "+" || ev.key === "=" || ev.key === "-" || ev.key === "_") {
+        ev.preventDefault();
+        const rect = el.viewportStage.getBoundingClientRect();
+        const cx = rect.left + rect.width * 0.5;
+        const cy = rect.top + rect.height * 0.5;
+        const zoomIn = ev.key === "+" || ev.key === "=";
+        zoomCameraAt(zoomIn ? 0.88 : (1.0 / 0.88), cx, cy);
+      }
+    });
   }
 
   // --- Agent Chat & SSE ---
@@ -10251,16 +10301,58 @@ button.badge:hover:not(:disabled) {
     }
   }
 
+  async function syncApprovalModeToServer(mode) {
+    const agentId = appState.activeAgentId || appState.agent.id || "direct";
+    try {
+      const data = await apiJson("/api/v1/agents/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: agentId, approval: mode })
+      });
+      if (appState.pendingApprovalSync === mode) {
+        appState.pendingApprovalSync = null;
+      }
+      if (data && typeof data === "object" && !appState.pendingApprovalSync) {
+        appState.agent = Object.assign({
+          mode: "direct",
+          model: "",
+          busy: false,
+          approval: mode
+        }, data);
+        renderAgentHeader();
+      }
+    } catch (_err) {
+      // Keep pendingApprovalSync when busy (409) so it survives fetchState and syncs once idle.
+    }
+  }
+
+  function setApprovalMode(nextMode) {
+    const mode = nextMode === "ask" ? "ask" : "auto";
+    appState.agent.approval = mode;
+    appState.pendingApprovalSync = mode;
+    renderAgentHeader();
+    if (!appState.agent.busy) {
+      syncApprovalModeToServer(mode);
+    }
+  }
+
   async function selectAgentPayload(payload, opts) {
     setAgentModalError("");
     appState.agentSwitching = true;
     renderAgentSwitcher();
     try {
+      const reqPayload = Object.assign({}, payload);
+      if (reqPayload.approval === undefined && appState.pendingApprovalSync) {
+        reqPayload.approval = appState.pendingApprovalSync;
+      }
       const data = await apiJson("/api/v1/agents/select", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(reqPayload)
       });
+      if (reqPayload.approval !== undefined && appState.pendingApprovalSync === reqPayload.approval) {
+        appState.pendingApprovalSync = null;
+      }
       if (data && typeof data === "object") {
         appState.agent = Object.assign({
           mode: "direct",
@@ -10268,6 +10360,9 @@ button.badge:hover:not(:disabled) {
           busy: false,
           approval: appState.agent.approval || "auto"
         }, data);
+        if (appState.pendingApprovalSync) {
+          appState.agent.approval = appState.pendingApprovalSync;
+        }
       }
       appState.activeAgentId = (data && (data.id || data.active_id)) || payload.id || appState.activeAgentId;
       await fetchAgents().catch(function () {});
@@ -10698,7 +10793,11 @@ button.badge:hover:not(:disabled) {
       appState.agent.busy = false;
       appState.streamingAssistantIdx = -1;
       appState.streamingThoughtIdx = -1;
+      appState.pendingApprovals.clear();
       renderAgentHeader();
+      if (appState.pendingApprovalSync) {
+        syncApprovalModeToServer(appState.pendingApprovalSync);
+      }
       fetchState().catch(function () {});
       refreshViewportData();
       return;
@@ -10708,7 +10807,11 @@ button.badge:hover:not(:disabled) {
       appState.agent.busy = false;
       appState.streamingAssistantIdx = -1;
       appState.streamingThoughtIdx = -1;
+      appState.pendingApprovals.clear();
       renderAgentHeader();
+      if (appState.pendingApprovalSync) {
+        syncApprovalModeToServer(appState.pendingApprovalSync);
+      }
       const msg = typeof data === "string" ? data : ((data && (data.error || data.message)) || "Agent error");
       pushChatItem({ kind: "error", text: msg });
       return;
@@ -10722,6 +10825,9 @@ button.badge:hover:not(:disabled) {
           busy: false,
           approval: appState.agent.approval || "auto"
         }, data);
+        if (appState.pendingApprovalSync) {
+          appState.agent.approval = appState.pendingApprovalSync;
+        }
         if (data.id || data.active_id) {
           appState.activeAgentId = data.id || data.active_id;
         }
@@ -10765,8 +10871,17 @@ button.badge:hover:not(:disabled) {
         throw new Error("SSE HTTP " + res.status);
       }
 
+      const isReconnect = appState.sseHasConnected;
+      appState.sseHasConnected = true;
       setConnStatus("connected", "Connected to host event stream");
       appState.sseRetryMs = 1000;
+      if (isReconnect) {
+        Promise.all([
+          fetchState().catch(function () {}),
+          fetchChatHistory().catch(function () {}),
+          refreshViewportData()
+        ]);
+      }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
@@ -10815,6 +10930,7 @@ button.badge:hover:not(:disabled) {
 
   function scheduleSseReconnect() {
     if (appState.sseReconnectTimer) return;
+    appState.sseHasConnected = true;
     setConnStatus("connecting", "Reconnecting...");
     const wait = appState.sseRetryMs;
     appState.sseRetryMs = Math.min(appState.sseRetryMs * 2, 10000);
@@ -11156,13 +11272,11 @@ button.badge:hover:not(:disabled) {
 
     // Agent Controls & Modal
     el.btnApprovalAuto.addEventListener("click", function () {
-      appState.agent.approval = "auto";
-      renderAgentHeader();
+      setApprovalMode("auto");
     });
 
     el.btnApprovalAsk.addEventListener("click", function () {
-      appState.agent.approval = "ask";
-      renderAgentHeader();
+      setApprovalMode("ask");
     });
 
     el.agentSelect.addEventListener("change", function () {
@@ -11395,6 +11509,8 @@ button.badge:hover:not(:disabled) {
   async function initializeSession() {
     disconnectEvents();
     appState.sceneEtag = null;
+    appState.sceneLoadSeq++;
+    appState.sseHasConnected = false;
     try {
       await fetchState(false);
       await Promise.all([

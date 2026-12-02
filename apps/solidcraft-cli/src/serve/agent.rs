@@ -1,11 +1,13 @@
 //! Host-side AI agent runner (`direct`, `api`, `cmd` modes) with approval queue, history, and cancellation.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,10 +17,17 @@ use crate::serve::discover::{self, DiscoveredAgent};
 use crate::serve::session::EngineHandle;
 
 const MAX_HISTORY_MESSAGES: usize = 500;
+const MAX_LLM_HISTORY_MESSAGES: usize = 80;
+const MAX_LLM_HISTORY_BYTES: usize = 256 * 1024;
+const MAX_LLM_REPLAY_BYTES: usize = 128 * 1024;
+const MAX_COMPACTED_TOOL_CHARS: usize = 512;
 const MAX_API_STEPS: usize = 24;
 const MAX_API_RESPONSE_BYTES: usize = 8 << 20;
+const MAX_HTTP_HEADER_LINE: usize = 64 * 1024;
+const MAX_HTTP_CHUNK_LINE: usize = 256;
 const API_TIMEOUT: Duration = Duration::from_secs(120);
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+const DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentMode {
@@ -623,18 +632,27 @@ impl AgentHandle {
         })
     }
 
+    pub fn pending_approvals(&self) -> Vec<Value> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pending_approvals.clone()
+    }
+
     fn next_uid(&self, prefix: &str) -> String {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}-{seq}")
     }
 
-    fn push_message(&self, msg: Value) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    fn push_message_locked(guard: &mut AgentInner, msg: Value) {
         if guard.messages.len() >= MAX_HISTORY_MESSAGES {
             let drain = guard.messages.len() - MAX_HISTORY_MESSAGES + 1;
             guard.messages.drain(..drain);
         }
         guard.messages.push(msg);
+    }
+
+    fn push_message(&self, msg: Value) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::push_message_locked(&mut guard, msg);
     }
 
     pub fn start_turn(&self, message: String, approval_override: Option<ApprovalMode>) -> Result<String, (u16, String)> {
@@ -645,34 +663,64 @@ impl AgentHandle {
             if guard.busy {
                 return Err((409, "agent turn is already in progress".to_string()));
             }
-            if let Some(mode) = approval_override {
-                guard.approval = mode;
-            }
+            let effective_approval = approval_override.unwrap_or(guard.approval);
             guard.busy = true;
             guard.active_cancel = Some(Arc::clone(&cancel));
             let msg_id = format!("msg-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-            if guard.messages.len() >= MAX_HISTORY_MESSAGES {
-                guard.messages.remove(0);
-            }
-            guard.messages.push(json!({
-                "id": msg_id,
-                "turn_id": turn_id,
-                "role": "user",
-                "text": message,
-                "timestamp_ms": now_ms(),
-            }));
-            (guard.approval, guard.active.clone())
+            Self::push_message_locked(
+                &mut guard,
+                json!({
+                    "id": msg_id,
+                    "turn_id": turn_id,
+                    "role": "user",
+                    "text": message,
+                    "timestamp_ms": now_ms(),
+                }),
+            );
+            (effective_approval, guard.active.clone())
         };
 
         let runner = self.clone();
         let turn_id_worker = turn_id.clone();
         let spawn_res = std::thread::Builder::new().name(format!("solidcraft-agent-{turn_id}")).spawn(move || {
-            runner.run_turn(&active_snapshot, &turn_id_worker, &message, effective_approval, &cancel);
-            let mut guard = runner.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.busy = false;
-            guard.active_cancel = None;
-            guard.pending_approvals.clear();
-            for (_, gate) in guard.approval_gates.drain() {
+            let raw_outcome = runner.execute_turn(&active_snapshot, &turn_id_worker, &message, effective_approval, &cancel);
+            let outcome = match raw_outcome {
+                Ok(final_text) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        Err("stopped by user".to_string())
+                    } else {
+                        Ok(final_text)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let gates: Vec<ApprovalGate> = {
+                let mut guard = runner.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.busy = false;
+                guard.active_cancel = None;
+                guard.pending_approvals.clear();
+                let gates = guard.approval_gates.drain().map(|(_, gate)| gate).collect();
+                match &outcome {
+                    Ok(final_text) => {
+                        runner.engine.sse().broadcast("agent_done", json!({"turn_id": turn_id_worker, "text": final_text}));
+                    }
+                    Err(err) => {
+                        Self::push_message_locked(
+                            &mut guard,
+                            json!({
+                                "id": runner.next_uid("msg"),
+                                "turn_id": turn_id_worker,
+                                "role": "error",
+                                "text": err,
+                                "timestamp_ms": now_ms(),
+                            }),
+                        );
+                        runner.engine.sse().broadcast("agent_error", json!({"turn_id": turn_id_worker, "error": err}));
+                    }
+                }
+                gates
+            };
+            for gate in gates {
                 gate.resolve(false);
             }
         });
@@ -790,36 +838,18 @@ impl AgentHandle {
         self.engine.sse().broadcast("agent_tool", payload);
     }
 
-    fn emit_done(&self, turn_id: &str, text: &str) {
-        self.engine.sse().broadcast("agent_done", json!({"turn_id": turn_id, "text": text}));
-    }
-
-    fn emit_error(&self, turn_id: &str, error: &str) {
-        self.push_message(json!({
-            "id": self.next_uid("msg"),
-            "turn_id": turn_id,
-            "role": "error",
-            "text": error,
-            "timestamp_ms": now_ms(),
-        }));
-        self.engine.sse().broadcast("agent_error", json!({"turn_id": turn_id, "error": error}));
-    }
-
-    fn run_turn(&self, active: &ActiveAgent, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) {
-        let res = match active.mode {
+    fn execute_turn(
+        &self,
+        active: &ActiveAgent,
+        turn_id: &str,
+        message: &str,
+        approval: ApprovalMode,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        match active.mode {
             AgentMode::Direct => self.run_direct(turn_id, message, approval, cancel),
             AgentMode::Api => self.run_api(active, turn_id, message, approval, cancel),
             AgentMode::Cmd => self.run_cmd(active, turn_id, message, approval, cancel),
-        };
-        match res {
-            Ok(final_text) => {
-                if cancel.load(Ordering::SeqCst) {
-                    self.emit_error(turn_id, "stopped by user");
-                } else {
-                    self.emit_done(turn_id, &final_text);
-                }
-            }
-            Err(e) => self.emit_error(turn_id, &e),
         }
     }
 
@@ -938,10 +968,11 @@ impl AgentHandle {
             })
             .collect();
 
-        let mut history = {
+        let (mut history, turn_start_idx) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.llm_history.push(json!({"role": "user", "content": message}));
-            guard.llm_history.clone()
+            let idx = guard.llm_history.len().saturating_sub(1);
+            (guard.llm_history.clone(), idx)
         };
 
         let system_prompt = "You are SolidCraft's CAD modeling assistant. Units are millimetres and degrees, Z is up. Use the provided SolidCraft MCP tools (`find_commands`, `call_command`, `batch`, `inspect_design`, `measure`, `body_topology`) to inspect and modify the live 3D CAD design, then summarize concisely.";
@@ -952,9 +983,7 @@ impl AgentHandle {
                 return Err("stopped by user".to_string());
             }
 
-            let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(json!({"role": "system", "content": system_prompt}));
-            messages.extend(history.iter().cloned());
+            let messages = build_replay_messages(system_prompt, &history, turn_start_idx, MAX_LLM_HISTORY_MESSAGES, MAX_LLM_REPLAY_BYTES);
 
             let body = json!({
                 "model": model,
@@ -988,18 +1017,21 @@ impl AgentHandle {
 
             let tool_calls = choice_msg.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
             history.push(choice_msg.clone());
-            {
-                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.llm_history = history.clone();
-            }
 
             if tool_calls.is_empty() {
+                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut persisted = history;
+                trim_stored_llm_history(&mut persisted, MAX_LLM_HISTORY_MESSAGES, MAX_LLM_HISTORY_BYTES);
+                guard.llm_history = persisted;
                 return Ok(final_reply);
             }
 
-            for tc in tool_calls {
+            let mut abort_err: Option<String> = None;
+            for (idx, tc) in tool_calls.iter().enumerate() {
                 if cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
-                    return Err("stopped by user".to_string());
+                    fill_cancelled_tool_results(&mut history, &tool_calls[idx..], "Cancelled: stopped by user.");
+                    abort_err = Some("stopped by user".to_string());
+                    break;
                 }
                 let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0").to_string();
                 let fn_obj = tc.get("function").unwrap_or(&Value::Null);
@@ -1024,14 +1056,35 @@ impl AgentHandle {
                         let mut allowed = true;
                         if needs_approval {
                             let summary = format!("Call MCP tool {tool_name}");
-                            allowed = self.request_approval(turn_id, &tool_name, &args, &summary, cancel)?;
+                            match self.request_approval(turn_id, &tool_name, &args, &summary, cancel) {
+                                Ok(v) => allowed = v,
+                                Err(e) => {
+                                    let msg = if cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                                        "stopped by user".to_string()
+                                    } else {
+                                        e
+                                    };
+                                    fill_cancelled_tool_results(&mut history, &tool_calls[idx..], "Cancelled: stopped by user.");
+                                    abort_err = Some(msg);
+                                    break;
+                                }
+                            }
                         }
                         if !allowed {
                             self.emit_tool_event(&call_id, turn_id, &tool_name, &args, "error", Some(&json!({"error": "denied by user"})));
                             "Tool call denied by user.".to_string()
                         } else {
                             self.emit_tool_event(&call_id, turn_id, &tool_name, &args, "running", None);
-                            let (mcp_res, _rev) = self.engine.call_tool(tool_name.clone(), args.clone())?;
+                            let (mcp_res, _rev) = match self.engine.call_tool(tool_name.clone(), args.clone()) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    self.emit_tool_event(&call_id, turn_id, &tool_name, &args, "error", Some(&json!({"error": e})));
+                                    fill_cancelled_tool_results(&mut history, &tool_calls[idx..=idx], &format!("Error: {e}"));
+                                    fill_cancelled_tool_results(&mut history, &tool_calls[idx + 1..], "Cancelled: previous tool call failed.");
+                                    abort_err = Some(e);
+                                    break;
+                                }
+                            };
                             let is_err = mcp_res.get("isError").and_then(Value::as_bool).unwrap_or(false);
                             let text = extract_mcp_text(&mcp_res);
                             self.emit_tool_event(
@@ -1055,7 +1108,12 @@ impl AgentHandle {
             }
             {
                 let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.llm_history = history.clone();
+                let mut persisted = history.clone();
+                trim_stored_llm_history(&mut persisted, MAX_LLM_HISTORY_MESSAGES, MAX_LLM_HISTORY_BYTES);
+                guard.llm_history = persisted;
+            }
+            if let Some(err) = abort_err {
+                return Err(err);
             }
         }
 
@@ -1107,17 +1165,13 @@ impl AgentHandle {
         command.stderr(Stdio::piped());
 
         let mut child = command.spawn().map_err(|e| format!("failed to spawn `{cmd_bin}`: {e}"))?;
-        if !used_placeholder && let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(message.as_bytes());
-            let _ = stdin.write_all(b"\n");
-            let _ = stdin.flush();
-        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
-        let stdout_thread = stdout.map(|s| {
-            std::thread::spawn(move || {
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (err_tx, err_rx) = mpsc::channel::<String>();
+        if let Some(s) = stdout {
+            let _ = std::thread::Builder::new().name("solidcraft-agent-stdout".to_string()).spawn(move || {
                 let mut reader = BufReader::new(s);
                 let mut line = String::new();
                 while let Ok(n) = reader.read_line(&mut line) {
@@ -1130,55 +1184,103 @@ impl AgentHandle {
                     }
                     line.clear();
                 }
-            })
-        });
-        let stderr_thread = stderr.map(|s| {
-            std::thread::spawn(move || {
+            });
+        } else {
+            drop(out_tx);
+        }
+        if let Some(s) = stderr {
+            let _ = std::thread::Builder::new().name("solidcraft-agent-stderr".to_string()).spawn(move || {
                 let mut buf = String::new();
                 let mut reader = BufReader::new(s);
                 let _ = reader.by_ref().take(64 * 1024).read_to_string(&mut buf);
-                buf
-            })
-        });
+                let _ = err_tx.send(buf);
+            });
+        } else {
+            drop(err_tx);
+        }
+
+        // Start stdin pumping after output readers and supervision are ready so a blocked pipe never delays Stop.
+        let _stdin_rx = if used_placeholder { None } else { Some(spawn_stdin_writer(child.stdin.take(), message.as_bytes().to_vec(), true)) };
 
         let mut collected = Vec::new();
+        let mut out_closed = false;
         let status = loop {
-            while let Ok(line) = out_rx.try_recv() {
-                if !line.is_empty() {
-                    self.emit_assistant_text(turn_id, &line);
-                    collected.push(line);
+            loop {
+                match out_rx.try_recv() {
+                    Ok(line) => {
+                        if !line.is_empty() {
+                            self.emit_assistant_text(turn_id, &line);
+                            collected.push(line);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        out_closed = true;
+                        break;
+                    }
                 }
             }
             if cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(t) = stdout_thread {
-                    let _ = t.join();
-                }
-                if let Some(t) = stderr_thread {
-                    let _ = t.join();
-                }
                 return Err("stopped by user".to_string());
             }
             match child.try_wait() {
                 Ok(Some(st)) => break st,
-                Ok(None) => std::thread::sleep(CANCEL_POLL),
+                Ok(None) => {
+                    if !out_closed {
+                        match out_rx.recv_timeout(CANCEL_POLL) {
+                            Ok(line) => {
+                                if !line.is_empty() {
+                                    self.emit_assistant_text(turn_id, &line);
+                                    collected.push(line);
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => out_closed = true,
+                        }
+                    } else {
+                        std::thread::sleep(CANCEL_POLL);
+                    }
+                }
                 Err(e) => return Err(format!("waiting for `{cmd_bin}`: {e}")),
             }
         };
 
-        if let Some(t) = stdout_thread {
-            let _ = t.join();
-        }
-        while let Ok(line) = out_rx.try_recv() {
-            if !line.is_empty() {
-                self.emit_assistant_text(turn_id, &line);
-                collected.push(line);
+        if !out_closed {
+            loop {
+                if cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                    return Err("stopped by user".to_string());
+                }
+                match out_rx.recv_timeout(CANCEL_POLL) {
+                    Ok(line) => {
+                        if !line.is_empty() {
+                            self.emit_assistant_text(turn_id, &line);
+                            collected.push(line);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
-        let stderr_text = stderr_thread.and_then(|t| t.join().ok()).unwrap_or_default();
 
         if !status.success() {
+            let drain_deadline = Instant::now() + DRAIN_AFTER_EXIT_TIMEOUT;
+            let mut stderr_text = String::new();
+            while Instant::now() < drain_deadline {
+                if cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                    return Err("stopped by user".to_string());
+                }
+                match err_rx.recv_timeout(CANCEL_POLL) {
+                    Ok(s) => {
+                        stderr_text = s;
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
             let detail = stderr_text.trim();
             return Err(if detail.is_empty() {
                 format!("agent command exited with {status}")
@@ -1339,48 +1441,299 @@ fn http_post_json(url: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
     }
 }
 
+fn fill_cancelled_tool_results(history: &mut Vec<Value>, remaining: &[Value], reason: &str) {
+    for tc in remaining {
+        let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
+        history.push(json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": reason,
+        }));
+    }
+}
+
+fn json_msg_bytes(msg: &Value) -> usize {
+    serde_json::to_string(msg).map_or(0, |s| s.len())
+}
+
+/// Groups `history` into atomic message units so an assistant message with `tool_calls`
+/// and all its matching `role == "tool"` responses stay together.
+fn history_units(history: &[Value]) -> Vec<std::ops::Range<usize>> {
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < history.len() {
+        let is_tool_caller = history[i].get("role").and_then(Value::as_str) == Some("assistant")
+            && history[i].get("tool_calls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty());
+        if is_tool_caller {
+            let mut end = i + 1;
+            while end < history.len() && history[end].get("role").and_then(Value::as_str) == Some("tool") {
+                end += 1;
+            }
+            units.push(i..end);
+            i = end;
+        } else {
+            units.push(i..i + 1);
+            i += 1;
+        }
+    }
+    units
+}
+
+fn compact_tool_message(msg: &Value) -> Value {
+    if msg.get("role").and_then(Value::as_str) != Some("tool") {
+        return msg.clone();
+    }
+    let Some(content) = msg.get("content").and_then(Value::as_str) else {
+        return msg.clone();
+    };
+    if content.chars().count() <= MAX_COMPACTED_TOOL_CHARS {
+        return msg.clone();
+    }
+    let end = content.char_indices().nth(MAX_COMPACTED_TOOL_CHARS).map_or(content.len(), |(idx, _)| idx);
+    let mut out = msg.clone();
+    out["content"] = Value::String(format!("{}\n...[compacted]", &content[..end]));
+    out
+}
+
+fn trim_stored_llm_history(history: &mut Vec<Value>, max_msgs: usize, max_bytes: usize) {
+    let units = history_units(history);
+    if units.is_empty() {
+        return;
+    }
+    // Find boundaries of user turns so trimmed history always begins on a `user` message when possible.
+    let mut turn_starts: Vec<usize> =
+        units.iter().filter(|u| history[u.start].get("role").and_then(Value::as_str) == Some("user")).map(|u| u.start).collect();
+    if turn_starts.is_empty() {
+        turn_starts.push(0);
+    }
+
+    let mut total_bytes: usize = history.iter().map(json_msg_bytes).sum();
+    let mut drop_until = 0usize;
+    let mut turn_idx = 0usize;
+    while turn_idx + 1 < turn_starts.len() && (history.len().saturating_sub(drop_until) > max_msgs || total_bytes > max_bytes) {
+        let next_start = turn_starts[turn_idx + 1];
+        for msg in &history[drop_until..next_start] {
+            total_bytes = total_bytes.saturating_sub(json_msg_bytes(msg));
+        }
+        drop_until = next_start;
+        turn_idx += 1;
+    }
+    if drop_until > 0 {
+        history.drain(..drop_until);
+    }
+
+    // If a single turn itself exceeds limits, compact older tool outputs in that turn,
+    // and only drop oldest intermediate tool-call units after the initial user message.
+    let mut cur_bytes: usize = history.iter().map(json_msg_bytes).sum();
+    if cur_bytes > max_bytes || history.len() > max_msgs {
+        let units = history_units(history);
+        let last_unit_start = units.last().map_or(history.len(), |u| u.start);
+        for msg in history.iter_mut().take(last_unit_start) {
+            if msg.get("role").and_then(Value::as_str) == Some("tool") {
+                let compacted = compact_tool_message(msg);
+                cur_bytes = cur_bytes.saturating_sub(json_msg_bytes(msg)).saturating_add(json_msg_bytes(&compacted));
+                *msg = compacted;
+            }
+        }
+        if (cur_bytes > max_bytes || history.len() > max_msgs) && units.len() > 2 {
+            let keep_prefix = units[0].end;
+            let mut drop_end = keep_prefix;
+            for unit in units.iter().skip(1).take(units.len().saturating_sub(2)) {
+                if history.len().saturating_sub(drop_end - keep_prefix) <= max_msgs && cur_bytes <= max_bytes {
+                    break;
+                }
+                for msg in &history[unit.clone()] {
+                    cur_bytes = cur_bytes.saturating_sub(json_msg_bytes(msg));
+                }
+                drop_end = unit.end;
+            }
+            if drop_end > keep_prefix {
+                history.drain(keep_prefix..drop_end);
+            }
+        }
+    }
+}
+
+/// Builds the bounded `messages` payload for an OpenAI-compatible chat request,
+/// always preserving `system_prompt` and the current turn while keeping tool-call groups intact.
+fn build_replay_messages(system_prompt: &str, history: &[Value], turn_start_idx: usize, max_msgs: usize, max_bytes: usize) -> Vec<Value> {
+    let split = turn_start_idx.min(history.len());
+    let older = &history[..split];
+    let current = &history[split..];
+
+    let mut current_msgs = current.to_vec();
+    trim_stored_llm_history(&mut current_msgs, max_msgs, max_bytes);
+
+    let mut used_msgs = current_msgs.len();
+    let mut used_bytes: usize = current_msgs.iter().map(json_msg_bytes).sum();
+
+    // Group `older` into user turns (or fallback atomic units) and prepend newest-first within budget.
+    let older_units = history_units(older);
+    let mut turn_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for unit in &older_units {
+        if older[unit.start].get("role").and_then(Value::as_str) == Some("user") || turn_ranges.is_empty() {
+            turn_ranges.push(unit.clone());
+        } else if let Some(last) = turn_ranges.last_mut() {
+            last.end = unit.end;
+        }
+    }
+
+    let mut selected_older_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for range in turn_ranges.into_iter().rev() {
+        let slice = &older[range.clone()];
+        let count = slice.len();
+        let bytes: usize = slice.iter().map(json_msg_bytes).sum();
+        if used_msgs.saturating_add(count) <= max_msgs && used_bytes.saturating_add(bytes) <= max_bytes {
+            used_msgs += count;
+            used_bytes += bytes;
+            selected_older_ranges.push(range);
+        } else {
+            break;
+        }
+    }
+    selected_older_ranges.reverse();
+
+    let mut out = Vec::with_capacity(1 + used_msgs);
+    out.push(json!({"role": "system", "content": system_prompt}));
+    for range in selected_older_ranges {
+        out.extend(older[range].iter().cloned());
+    }
+    out.extend(current_msgs);
+    out
+}
+
+fn spawn_stdin_writer(stdin: Option<ChildStdin>, payload: Vec<u8>, append_newline: bool) -> Receiver<io::Result<()>> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut stdin) = stdin {
+        let _ = std::thread::Builder::new().name("solidcraft-agent-stdin".to_string()).spawn(move || {
+            let mut res = stdin.write_all(&payload);
+            if res.is_ok() && append_newline {
+                res = stdin.write_all(b"\n");
+            }
+            if res.is_ok() {
+                res = stdin.flush();
+            }
+            drop(stdin);
+            let _ = tx.send(res);
+        });
+    } else {
+        let _ = tx.send(Ok(()));
+    }
+    rx
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_private_temp_file(bytes: &[u8]) -> Result<TempFileGuard, String> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("solidcraft-curl-body-{pid}-{seq}.json"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                let guard = TempFileGuard(path);
+                file.write_all(bytes).map_err(|e| format!("failed to write temporary request body: {e}"))?;
+                file.flush().map_err(|e| format!("failed to flush temporary request body: {e}"))?;
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temporary request body: {e}")),
+        }
+    }
+    Err("failed to allocate unique temporary request body file".to_string())
+}
+
+fn validate_bearer_header(key: &str) -> Result<(), String> {
+    if key.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err("API key contains invalid control or newline characters".to_string());
+    }
+    Ok(())
+}
+
+fn escape_curl_config_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn http_post_curl(url: &str, bearer: Option<&str>, body: &Value, cancel: &AtomicBool, shutdown: &AtomicBool) -> Result<(u16, Value), String> {
     let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("curl");
     cmd.args(["-sS", "--max-time", "120", "-X", "POST", "-H", "Content-Type: application/json"]);
-    if let Some(key) = bearer {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
-    }
-    cmd.args(["-w", "\n%{http_code}", "--data-binary", "@-", url]);
+
+    let (stdin_bytes, _payload_guard) = if let Some(key) = bearer {
+        validate_bearer_header(key)?;
+        let guard = create_private_temp_file(&payload)?;
+        let data_arg = format!("@{}", guard.0.display());
+        let header_line = format!("header = \"Authorization: Bearer {}\"\n", escape_curl_config_value(key));
+        // Pass Authorization header through `-K -` on stdin so the API key never appears in process argv.
+        cmd.args(["-K", "-", "-w", "\n%{http_code}", "--data-binary", &data_arg, url]);
+        (header_line.into_bytes(), Some(guard))
+    } else {
+        cmd.args(["-w", "\n%{http_code}", "--data-binary", "@-", url]);
+        (payload, None)
+    };
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| format!("failed to run curl for HTTPS API request: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload).map_err(|e| format!("curl stdin: {e}"))?;
-    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_thread = stdout.map(|s| {
-        std::thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+
+    if let Some(s) = stdout {
+        let _ = std::thread::Builder::new().name("solidcraft-curl-stdout".to_string()).spawn(move || {
             let mut buf = Vec::new();
             let _ = s.take(MAX_API_RESPONSE_BYTES as u64).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let err_thread = stderr.map(|s| {
-        std::thread::spawn(move || {
+            let _ = out_tx.send(buf);
+        });
+    } else {
+        drop(out_tx);
+    }
+    if let Some(s) = stderr {
+        let _ = std::thread::Builder::new().name("solidcraft-curl-stderr".to_string()).spawn(move || {
             let mut buf = String::new();
             let _ = s.take(64 * 1024).read_to_string(&mut buf);
-            buf
-        })
-    });
+            let _ = err_tx.send(buf);
+        });
+    } else {
+        drop(err_tx);
+    }
+
+    let _stdin_rx = spawn_stdin_writer(child.stdin.take(), stdin_bytes, false);
 
     let status = loop {
         if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(t) = out_thread {
-                let _ = t.join();
-            }
-            if let Some(t) = err_thread {
-                let _ = t.join();
-            }
             return Err("stopped by user".to_string());
+        }
+        if started.elapsed() > API_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("API request timed out".to_string());
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -1389,8 +1742,10 @@ fn http_post_curl(url: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
         }
     };
 
-    let raw_out = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let raw_err = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let drain_deadline = Instant::now() + DRAIN_AFTER_EXIT_TIMEOUT;
+    let raw_out = recv_until_deadline(&out_rx, cancel, shutdown, drain_deadline)?.unwrap_or_default();
+    let raw_err = if status.success() { String::new() } else { recv_until_deadline(&err_rx, cancel, shutdown, drain_deadline)?.unwrap_or_default() };
+
     if !status.success() {
         return Err(format!("curl failed ({status}): {}", raw_err.trim()));
     }
@@ -1399,6 +1754,94 @@ fn http_post_curl(url: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
     let http_status = code_str.trim().parse::<u16>().map_err(|_| format!("invalid HTTP status `{code_str}`"))?;
     let json_val: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({"raw": body_str}));
     Ok((http_status, json_val))
+}
+
+fn recv_until_deadline<T>(rx: &Receiver<T>, cancel: &AtomicBool, shutdown: &AtomicBool, deadline: Instant) -> Result<Option<T>, String> {
+    loop {
+        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            return Err("stopped by user".to_string());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        match rx.recv_timeout((deadline - now).min(CANCEL_POLL)) {
+            Ok(val) => return Ok(Some(val)),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
+
+fn read_line_bounded_timed(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    started: Instant,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            return Err("stopped by user".to_string());
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= API_TIMEOUT {
+            return Err("API response timed out".to_string());
+        }
+        let wait = (API_TIMEOUT - elapsed).min(CANCEL_POLL);
+        let _ = reader.get_ref().set_read_timeout(Some(wait));
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(format!("API read: {e}")),
+        };
+        if chunk.is_empty() {
+            return if line.is_empty() { Ok(None) } else { Err("unexpected EOF reading API line".to_string()) };
+        }
+        let (found, used) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (true, pos + 1),
+            None => (false, chunk.len()),
+        };
+        if line.len().saturating_add(used) > max_len {
+            reader.consume(used);
+            return Err("API response line exceeds maximum length".to_string());
+        }
+        line.extend_from_slice(&chunk[..used]);
+        reader.consume(used);
+        if found {
+            return Ok(Some(line));
+        }
+    }
+}
+
+fn read_exact_timed(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    started: Instant,
+    context: &str,
+) -> Result<(), String> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            return Err("stopped by user".to_string());
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= API_TIMEOUT {
+            return Err("API response timed out".to_string());
+        }
+        let wait = (API_TIMEOUT - elapsed).min(CANCEL_POLL);
+        let _ = reader.get_ref().set_read_timeout(Some(wait));
+        match reader.read(&mut buf[pos..]) {
+            Ok(0) => return Err(format!("unexpected EOF reading {context}")),
+            Ok(n) => pos += n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(format!("API read {context}: {e}")),
+        }
+    }
+    Ok(())
 }
 
 fn http_post_tcp(rest: &str, bearer: Option<&str>, body: &Value, cancel: &AtomicBool, shutdown: &AtomicBool) -> Result<(u16, Value), String> {
@@ -1413,6 +1856,10 @@ fn http_post_tcp(rest: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
     } else {
         format!("{authority}:80")
     };
+
+    if let Some(key) = bearer {
+        validate_bearer_header(key)?;
+    }
 
     let mut stream = TcpStream::connect(&host_port).map_err(|e| format!("connecting to {host_port}: {e}"))?;
     let _ = stream.set_write_timeout(Some(API_TIMEOUT));
@@ -1433,28 +1880,14 @@ fn http_post_tcp(rest: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
     let started = Instant::now();
     let mut reader = BufReader::new(stream);
     let mut raw_head = Vec::new();
-    loop {
-        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-            return Err("stopped by user".to_string());
+    while let Some(line) = read_line_bounded_timed(&mut reader, MAX_HTTP_HEADER_LINE, cancel, shutdown, started)? {
+        if raw_head.len().saturating_add(line.len()) > MAX_HTTP_HEADER_LINE {
+            return Err("API response headers too large".to_string());
         }
-        if started.elapsed() > API_TIMEOUT {
-            return Err("API request timed out".to_string());
-        }
-        let _ = reader.get_ref().set_read_timeout(Some(CANCEL_POLL));
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                raw_head.extend_from_slice(line.as_bytes());
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if raw_head.len() > 64 * 1024 {
-                    return Err("API response headers too large".to_string());
-                }
-            }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
-            Err(e) => return Err(format!("API read: {e}")),
+        let is_blank = line == b"\r\n" || line == b"\n";
+        raw_head.extend_from_slice(&line);
+        if is_blank {
+            break;
         }
     }
 
@@ -1486,22 +1919,7 @@ fn http_post_tcp(rest: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
             return Err("API response exceeds maximum size".to_string());
         }
         let mut buf = vec![0u8; len];
-        let mut pos = 0;
-        while pos < len {
-            if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                return Err("stopped by user".to_string());
-            }
-            if started.elapsed() > API_TIMEOUT {
-                return Err("API response timed out".to_string());
-            }
-            let _ = reader.get_ref().set_read_timeout(Some(CANCEL_POLL));
-            match reader.read(&mut buf[pos..]) {
-                Ok(0) => return Err("unexpected EOF reading API body".to_string()),
-                Ok(n) => pos += n,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
-                Err(e) => return Err(format!("API read body: {e}")),
-            }
-        }
+        read_exact_timed(&mut reader, &mut buf, cancel, shutdown, started, "API body")?;
         buf
     } else {
         let mut buf = Vec::new();
@@ -1509,10 +1927,12 @@ fn http_post_tcp(rest: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
             if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
                 return Err("stopped by user".to_string());
             }
-            if started.elapsed() > API_TIMEOUT {
+            let elapsed = started.elapsed();
+            if elapsed >= API_TIMEOUT {
                 return Err("API response timed out".to_string());
             }
-            let _ = reader.get_ref().set_read_timeout(Some(CANCEL_POLL));
+            let wait = (API_TIMEOUT - elapsed).min(CANCEL_POLL);
+            let _ = reader.get_ref().set_read_timeout(Some(wait));
             let mut tmp = [0u8; 4096];
             match reader.read(&mut tmp) {
                 Ok(0) => break,
@@ -1522,7 +1942,7 @@ fn http_post_tcp(rest: &str, bearer: Option<&str>, body: &Value, cancel: &Atomic
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
                 Err(e) => return Err(format!("API read body: {e}")),
             }
         }
@@ -1541,25 +1961,18 @@ fn read_chunked_client_body(
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let mut line = String::new();
-        loop {
-            if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                return Err("stopped by user".to_string());
-            }
-            if started.elapsed() > API_TIMEOUT {
-                return Err("API response timed out".to_string());
-            }
-            let _ = reader.get_ref().set_read_timeout(Some(CANCEL_POLL));
-            match reader.read_line(&mut line) {
-                Ok(0) => return Err("unexpected EOF in chunked API response".to_string()),
-                Ok(_) => break,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
-                Err(e) => return Err(format!("API chunk read: {e}")),
-            }
-        }
-        let hex = line.split_once(';').map_or(line.as_str(), |(h, _)| h).trim();
+        let Some(raw_line) = read_line_bounded_timed(reader, MAX_HTTP_CHUNK_LINE, cancel, shutdown, started)? else {
+            return Err("unexpected EOF in chunked API response".to_string());
+        };
+        let line = String::from_utf8_lossy(&raw_line);
+        let hex = line.split_once(';').map_or(line.as_ref(), |(h, _)| h).trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| format!("invalid chunk size `{hex}`"))?;
         if size == 0 {
+            while let Some(trailer) = read_line_bounded_timed(reader, MAX_HTTP_HEADER_LINE, cancel, shutdown, started)? {
+                if trailer == b"\r\n" || trailer == b"\n" {
+                    break;
+                }
+            }
             break;
         }
         if out.len().saturating_add(size) > MAX_API_RESPONSE_BYTES {
@@ -1567,29 +1980,12 @@ fn read_chunked_client_body(
         }
         let start = out.len();
         out.resize(start + size, 0);
-        let mut pos = start;
-        while pos < start + size {
-            if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                return Err("stopped by user".to_string());
-            }
-            let _ = reader.get_ref().set_read_timeout(Some(CANCEL_POLL));
-            match reader.read(&mut out[pos..start + size]) {
-                Ok(0) => return Err("unexpected EOF in chunk data".to_string()),
-                Ok(n) => pos += n,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
-                Err(e) => return Err(format!("API chunk data: {e}")),
-            }
-        }
+        read_exact_timed(reader, &mut out[start..start + size], cancel, shutdown, started, "chunk data")?;
+
         let mut crlf = [0u8; 2];
-        let mut cpos = 0;
-        while cpos < 2 {
-            let _ = reader.get_ref().set_read_timeout(Some(CANCEL_POLL));
-            match reader.read(&mut crlf[cpos..]) {
-                Ok(0) => return Err("unexpected EOF after chunk".to_string()),
-                Ok(n) => cpos += n,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
-                Err(e) => return Err(format!("API chunk CRLF: {e}")),
-            }
+        read_exact_timed(reader, &mut crlf, cancel, shutdown, started, "chunk CRLF")?;
+        if crlf != *b"\r\n" {
+            return Err("malformed chunk terminator".to_string());
         }
     }
     Ok(out)
@@ -1608,4 +2004,113 @@ fn parse_optional_name(val: Option<&Value>) -> Result<Option<String>, (u16, Stri
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn replay_budget_preserves_system_current_turn_and_tool_groups() {
+        let big = "x".repeat(400);
+        let history = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "a"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big}),
+            json!({"role": "assistant", "content": "done 1"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "b"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "ok 2"}),
+            json!({"role": "user", "content": "current turn"}),
+        ];
+
+        let replayed = build_replay_messages("sys", &history, 7, 10, 450);
+        assert_eq!(replayed[0]["role"], "system");
+        assert_eq!(replayed[0]["content"], "sys");
+        assert_eq!(replayed.last().and_then(|m| m["content"].as_str()), Some("current turn"));
+        // Turn 2 fits cleanly with its complete tool-call group, while Turn 1 (>450 bytes) was dropped atomically.
+        assert!(!replayed.iter().any(|m| m["tool_call_id"] == "c1"));
+        assert!(replayed.iter().any(|m| m["tool_call_id"] == "c2"));
+        assert_eq!(replayed[1]["role"], "user");
+        assert_eq!(replayed[1]["content"], "turn 2");
+    }
+
+    #[test]
+    fn curl_config_escaping_and_bearer_validation() {
+        assert!(validate_bearer_header("sk-valid_123").is_ok());
+        assert!(validate_bearer_header("bad\nheader").is_err());
+        assert!(validate_bearer_header("bad\rheader").is_err());
+        assert_eq!(escape_curl_config_value(r#"a"b\c"#), r#"a\"b\\c"#);
+    }
+
+    #[test]
+    fn tcp_line_reader_retains_partial_lines_across_timeouts_and_enforces_limit() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let writer = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"HTTP/1.1 ");
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = s.write_all(b"200 OK\r\n");
+                let _ = s.flush();
+                let _ = s.write_all(&vec![b'a'; 300]);
+                let _ = s.flush();
+            }
+        });
+
+        if let Ok(stream) = TcpStream::connect(addr) {
+            let mut reader = BufReader::new(stream);
+            let cancel = AtomicBool::new(false);
+            let shutdown = AtomicBool::new(false);
+            let started = Instant::now();
+
+            let first = read_line_bounded_timed(&mut reader, 128, &cancel, &shutdown, started);
+            assert_eq!(first.ok().flatten().as_deref(), Some(b"HTTP/1.1 200 OK\r\n".as_slice()));
+
+            let second = read_line_bounded_timed(&mut reader, 128, &cancel, &shutdown, started);
+            assert!(second.is_err());
+        }
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn chunked_reader_cancels_during_stalled_crlf_terminator() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let writer = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"5\r\nhello");
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+
+        if let Ok(stream) = TcpStream::connect(addr) {
+            let mut reader = BufReader::new(stream);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let shutdown = AtomicBool::new(false);
+            let started = Instant::now();
+
+            let cancel_trigger = Arc::clone(&cancel);
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel_trigger.store(true, Ordering::SeqCst);
+            });
+
+            let res = read_chunked_client_body(&mut reader, &cancel, &shutdown, started);
+            assert!(res.is_err());
+            let _ = killer.join();
+        }
+        let _ = writer.join();
+    }
 }

@@ -19,6 +19,7 @@ const MAX_CHUNK_LINE: usize = 128;
 const MAX_TRAILER_LINES: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// Wrapper around `TcpStream` that bounds idle/request reads and wakes periodically to check shutdown.
@@ -429,6 +430,32 @@ pub fn read_request_body(
     }
 }
 
+/// Rejects any nonempty or chunked request body on bodyless routes without buffering payload bytes.
+pub fn ensure_empty_body(head: &RequestHead, writer: &mut TcpStream, cors_origin: Option<&str>) -> bool {
+    match classify_body(head, 0) {
+        Ok(BodyKind::Empty | BodyKind::Length(0)) => true,
+        Ok(BodyKind::Length(_) | BodyKind::Chunked) | Err(BodyError::PayloadTooLarge) => {
+            let _ = write_json(
+                writer,
+                413,
+                "Payload Too Large",
+                &json!({"error": "request body not allowed on this route"}),
+                &ResponseMeta::close(cors_origin),
+            );
+            false
+        }
+        Err(BodyError::BadRequest(msg)) => {
+            let _ = write_json(writer, 400, "Bad Request", &json!({"error": msg}), &ResponseMeta::close(cors_origin));
+            false
+        }
+        Err(BodyError::UnsupportedTransferEncoding) => {
+            let _ = write_json(writer, 501, "Not Implemented", &json!({"error": "unsupported Transfer-Encoding"}), &ResponseMeta::close(cors_origin));
+            false
+        }
+        Err(BodyError::Io) => false,
+    }
+}
+
 /// CORS and Host/Origin policy for `solidcraft-cli serve`.
 #[derive(Clone, Debug)]
 pub struct CorsPolicy {
@@ -536,11 +563,29 @@ fn connection_header(keep_alive: bool) -> &'static str {
     if keep_alive { "keep-alive" } else { "close" }
 }
 
-fn push_cors_headers(buf: &mut Vec<u8>, cors_origin: Option<&str>) {
+pub fn write_all_deadline(writer: &mut TcpStream, mut data: &[u8], timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !data.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "socket write timed out"));
+        }
+        writer.set_write_timeout(Some(remaining))?;
+        match writer.write(data) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole response")),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    writer.flush()
+}
+
+pub fn push_cors_headers(buf: &mut Vec<u8>, cors_origin: Option<&str>) {
     if let Some(origin) = cors_origin {
         let _ = write!(
             buf,
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, If-None-Match\r\nAccess-Control-Expose-Headers: ETag, Mcp-Session-Id\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, If-None-Match\r\nAccess-Control-Expose-Headers: ETag, Mcp-Session-Id\r\nVary: Origin\r\n"
         );
     }
 }
@@ -566,8 +611,7 @@ pub fn write_bytes(writer: &mut TcpStream, status: u16, reason: &str, content_ty
     push_cors_headers(&mut buf, meta.cors_origin.as_deref());
     buf.extend_from_slice(b"\r\n");
     buf.extend_from_slice(body);
-    writer.write_all(&buf)?;
-    writer.flush()
+    write_all_deadline(writer, &buf, WRITE_TIMEOUT)
 }
 
 pub fn write_json(writer: &mut TcpStream, status: u16, reason: &str, body: &Value, meta: &ResponseMeta) -> io::Result<()> {
@@ -594,8 +638,7 @@ pub fn write_empty(writer: &mut TcpStream, status: u16, reason: &str, meta: &Res
     }
     push_cors_headers(&mut buf, meta.cors_origin.as_deref());
     buf.extend_from_slice(b"\r\n");
-    writer.write_all(&buf)?;
-    writer.flush()
+    write_all_deadline(writer, &buf, WRITE_TIMEOUT)
 }
 
 pub fn write_mcp_sse_single(writer: &mut TcpStream, session_id: Option<&str>, body: &Value, meta: &ResponseMeta) -> io::Result<()> {
@@ -617,8 +660,7 @@ pub fn write_unauthorized(writer: &mut TcpStream, cors_origin: Option<&str>) -> 
     push_cors_headers(&mut buf, cors_origin);
     buf.extend_from_slice(b"\r\n");
     buf.extend_from_slice(payload);
-    writer.write_all(&buf)?;
-    writer.flush()
+    write_all_deadline(writer, &buf, WRITE_TIMEOUT)
 }
 
 pub fn write_sse_headers(writer: &mut TcpStream, cors_origin: Option<&str>) -> io::Result<()> {
@@ -626,20 +668,17 @@ pub fn write_sse_headers(writer: &mut TcpStream, cors_origin: Option<&str>) -> i
     buf.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n");
     push_cors_headers(&mut buf, cors_origin);
     buf.extend_from_slice(b"\r\n: ok\n\n");
-    writer.write_all(&buf)?;
-    writer.flush()
+    write_all_deadline(writer, &buf, WRITE_TIMEOUT)
 }
 
 pub fn write_sse_event(writer: &mut TcpStream, event: &str, data: &Value) -> io::Result<()> {
     let payload = format!("event: {event}\ndata: {data}\n\n");
-    writer.write_all(payload.as_bytes())?;
-    writer.flush()
+    write_all_deadline(writer, payload.as_bytes(), WRITE_TIMEOUT)
 }
 
 pub fn write_sse_comment(writer: &mut TcpStream, comment: &str) -> io::Result<()> {
     let payload = format!(": {comment}\n\n");
-    writer.write_all(payload.as_bytes())?;
-    writer.flush()
+    write_all_deadline(writer, payload.as_bytes(), WRITE_TIMEOUT)
 }
 
 pub fn close_stream(stream: &TcpStream) {

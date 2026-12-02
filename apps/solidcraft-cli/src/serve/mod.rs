@@ -7,8 +7,8 @@ mod http;
 mod session;
 pub mod viewer;
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader};
@@ -25,9 +25,9 @@ use solidcraft_mcp::Options as McpOptions;
 
 use agent::{AgentConfig, AgentHandle, AgentMode, ApprovalMode};
 use http::{
-    CorsPolicy, HeadError, MAX_BODY_BYTES, MAX_UPLOAD_BODY_BYTES, McpPostFormat, ResponseMeta, TimedStream, close_stream, is_json_content_type,
-    negotiate_mcp_post_format, read_request_body, read_request_head, write_bytes, write_empty, write_json, write_mcp_sse_single, write_sse_comment,
-    write_sse_event, write_sse_headers, write_unauthorized,
+    CorsPolicy, HeadError, MAX_BODY_BYTES, MAX_UPLOAD_BODY_BYTES, McpPostFormat, ResponseMeta, TimedStream, WRITE_TIMEOUT, close_stream,
+    ensure_empty_body, is_json_content_type, negotiate_mcp_post_format, read_request_body, read_request_head, write_all_deadline, write_bytes,
+    write_empty, write_json, write_mcp_sse_single, write_sse_comment, write_sse_event, write_sse_headers, write_unauthorized,
 };
 use session::{EngineHandle, EngineInit, SceneResponse, SnapshotQuery, default_data_dir, spawn_engine, validate_upload_filename};
 
@@ -514,6 +514,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_nodelay(true);
+            let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
 
             if shared.open_connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
                 shared.open_connections.fetch_sub(1, Ordering::Relaxed);
@@ -530,18 +531,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
 
             let stream_id = shared.active_streams.insert(&stream);
+            let guard = ConnectionGuard { shared: &shared, stream_id };
             if shared.shutdown.load(Ordering::SeqCst) {
-                shared.open_connections.fetch_sub(1, Ordering::Relaxed);
-                shared.active_streams.remove(stream_id);
+                drop(guard);
                 close_stream(&stream);
                 break;
             }
 
+            let err_stream = stream.try_clone().ok();
             let conn_shared = Arc::clone(&shared);
-            scope.spawn(move || {
-                let _guard = ConnectionGuard { shared: &conn_shared, stream_id };
+            let spawn_res = std::thread::Builder::new().name("solidcraft-serve-conn".to_string()).spawn_scoped(scope, move || {
+                let _guard = guard;
                 handle_connection(stream, &conn_shared);
             });
+            if spawn_res.is_err()
+                && let Some(mut s) = err_stream
+            {
+                let _ = write_json(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    &json!({"error": "unable to spawn connection worker"}),
+                    &ResponseMeta::close(None),
+                );
+                close_stream(&s);
+            }
         }
         shared.active_streams.close_all();
     });
@@ -607,7 +621,7 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
         let cors = cors_origin.as_deref();
 
         if head.method == "OPTIONS" {
-            if read_request_body(&head, &mut reader, &mut writer, MAX_BODY_BYTES, cors).is_none() {
+            if !ensure_empty_body(&head, &mut writer, cors) {
                 break;
             }
             let meta = ResponseMeta::new(keep_alive, cors);
@@ -617,8 +631,20 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
             continue;
         }
 
-        let requires_auth = !(head.method == "GET" && matches!(head.path.as_str(), "/" | "/api/v1/health"));
-        if requires_auth && shared.auth.enabled {
+        let is_public_get = head.method == "GET" && matches!(head.path.as_str(), "/" | "/api/v1/health");
+        if is_public_get {
+            if !ensure_empty_body(&head, &mut writer, cors) {
+                break;
+            }
+            let meta = ResponseMeta::new(keep_alive, cors);
+            let keep = dispatch_request(&head, Vec::new(), &mut writer, shared, meta);
+            if !keep || !keep_alive {
+                break;
+            }
+            continue;
+        }
+
+        if shared.auth.enabled {
             let authorized = match head.bearer_token() {
                 Ok(Some(token)) => shared.auth.verify(token),
                 _ => false,
@@ -630,7 +656,7 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
         }
 
         if head.method == "GET" && head.path == "/api/v1/events" {
-            if read_request_body(&head, &mut reader, &mut writer, MAX_BODY_BYTES, cors).is_none() {
+            if !ensure_empty_body(&head, &mut writer, cors) {
                 break;
             }
             let stream = reader.into_inner().into_inner();
@@ -652,10 +678,22 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
 }
 
 fn serve_sse(mut writer: TcpStream, shared: &ServerShared, cors: Option<&str>) {
+    // Subscribe before snapshotting pending approvals so no approval emitted concurrently can be missed.
+    let rx = shared.engine.sse().subscribe();
     if write_sse_headers(&mut writer, cors).is_err() {
         return;
     }
-    let rx = shared.engine.sse().subscribe();
+
+    let mut replayed_approvals = HashSet::new();
+    for entry in shared.agent.pending_approvals() {
+        if write_sse_event(&mut writer, "agent_approval", &entry).is_err() {
+            return;
+        }
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            replayed_approvals.insert(id.to_string());
+        }
+    }
+
     let mut last_send = Instant::now();
     loop {
         if shared.shutdown.load(Ordering::SeqCst) {
@@ -663,6 +701,12 @@ fn serve_sse(mut writer: TcpStream, shared: &ServerShared, cors: Option<&str>) {
         }
         match rx.recv_timeout(SSE_POLL) {
             Ok(ev) => {
+                if ev.event == "agent_approval"
+                    && let Some(id) = ev.data.get("id").and_then(Value::as_str)
+                    && replayed_approvals.remove(id)
+                {
+                    continue;
+                }
                 if write_sse_event(&mut writer, ev.event, &ev.data).is_err() {
                     break;
                 }
@@ -1002,13 +1046,12 @@ fn write_attachment(writer: &mut TcpStream, content_type: &str, filename: &str, 
     if let Some(origin) = meta.cors_origin.as_deref() {
         let _ = write!(
             buf,
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, If-None-Match\r\nAccess-Control-Expose-Headers: ETag, Mcp-Session-Id, Content-Disposition\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, If-None-Match\r\nAccess-Control-Expose-Headers: ETag, Mcp-Session-Id, Content-Disposition\r\nVary: Origin\r\n"
         );
     }
     buf.extend_from_slice(b"\r\n");
     buf.extend_from_slice(body);
-    writer.write_all(&buf)?;
-    writer.flush()
+    write_all_deadline(writer, &buf, WRITE_TIMEOUT)
 }
 
 fn handle_mcp(head: &http::RequestHead, body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
