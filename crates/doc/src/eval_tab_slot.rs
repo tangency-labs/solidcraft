@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use solidcraft_kernel::Body;
-use solidcraft_kernel::tab_slot::{self as kernel_ts, Layout, Plane, TabSlotSpec};
+use solidcraft_feature_fabrication::tab_slot_body::{self as kernel_ts, Layout, Plane, TabSlotSpec};
 
 use super::{ModelState, append_warning, val};
 use crate::expr::{Kind, Value};

@@ -8,10 +8,8 @@ use crate::{
     ui_kit::{choice_row, expr_row, row},
 };
 use serde_json::{Map, Value, json};
-use solidcore_record::{
-    Vec3,
-    cell_grid::{CellShape, Clip, DotGrid},
-};
+use solidcore_record::Vec3;
+use solidcraft_feature_cell_grid::data::{CellShape, Clip, DotGrid};
 use solidcraft_engine::{
     Sel,
     doc::{CellGridMode, Direction, FeatureKind, ProfileSel, expr::Kind as ValueKind},

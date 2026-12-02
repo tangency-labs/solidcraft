@@ -3283,7 +3283,7 @@ fn round_record(
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
     use crate::frame_cope::{Bounds, RoundMember, Terminal};
     use solidcraft_feature_frames::frame_data::Segment;
-    use solidcraft_kernel::tube_cope;
+    use solidcraft_feature_frames::tube_cope_route as tube_cope;
     let MemberProfile::Library { profile } = profile else { return Ok(None) };
     let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
     // An off-centre circular profile sweeps about a different centreline at a bend.
@@ -3309,15 +3309,15 @@ fn round_record(
         // Reuse the very plane extruded above: recomputing from the path and global turn
         // would lose both the Rotate step's seam direction and the profile-centre pivot.
         Some((plane, length)) => [plane, plane.offset(length)],
-        None => kernel::stock_terminal_planes(pieces, Vec2::ZERO, turn).map_err(|e| fail(&e))?,
+        None => solidcraft_feature_frames::frames_route::stock_terminal_planes(pieces, Vec2::ZERO, turn).map_err(|e| fail(&e))?,
     };
-    let start = match kernel::stock_line_length(first).map_err(|e| fail(&e))? {
+    let start = match solidcraft_feature_frames::frames_route::stock_line_length(first).map_err(|e| fail(&e))? {
         Some(length) => {
             Some(Terminal::new(tube_cope::terminal_at(&start_plane, length, false).map_err(|e| fail(&e))?, bounds.iter().skip(1).copied().collect()))
         }
         None => None,
     };
-    let end = match kernel::stock_line_length(last).map_err(|e| fail(&e))? {
+    let end = match solidcraft_feature_frames::frames_route::stock_line_length(last).map_err(|e| fail(&e))? {
         Some(length) => Some(Terminal::new(
             tube_cope::terminal_at(&end_plane, length, true).map_err(|e| fail(&e))?,
             bounds.iter().take(bounds.len().saturating_sub(1)).copied().collect(),
@@ -3405,7 +3405,7 @@ fn certify_stock(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
                     return path_records.get(&id).cloned();
                 }
                 let (plane, length, _, _) = member_section(doc, vals, f, st, &id).ok()?;
-                let piece = kernel::stock_line(plane.origin, plane.offset(length).origin).ok()?;
+                let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
                 round_record(vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
             });
             (*index, record)

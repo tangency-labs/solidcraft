@@ -11,6 +11,14 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-feature-cam = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
 solidcraft-viewport = { workspace = true }
