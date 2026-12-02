@@ -5100,6 +5100,36 @@ fn a_section_view_sits_where_the_projection_puts_it() {
     assert_box(&section(&mut s, across).0, [185.0, 98.5], [235.0, 123.5]);
 }
 
+/// A cutting line drawn on the sheet (`line_mm`, paper mm) makes the same section as the line on the
+/// parent's plane: on the block's front view at 1:2 (model 0..100 x 0..20 at 185..235 x 143.5..153.5),
+/// paper (180, 148.5) to (240, 148.5) is the plane's (-10, 10) to (110, 10). Both or neither are
+/// refused by name, and a line on paper past the plane's limit is refused as one on the plane is.
+#[test]
+fn a_section_line_drawn_on_the_sheet_is_the_same_cut() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = ids::encode(front);
+    let paper = json!({"kind": "full", "points": [[180.0, 148.5], [240.0, 148.5]], "arrows": "right"});
+    let (_, id) = create(&mut s, SECTION, json!({"parent": parent, "line_mm": paper.clone()}));
+    let ViewKind::Section { line, .. } = saved(&s, id).kind else { panic!("not a section") };
+    let want = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(110.0, 10.0)], ArrowSide::Right).unwrap();
+    assert_eq!(line.points().len(), 2);
+    for (got, want) in line.points().iter().zip(want.points()) {
+        assert!((*got - *want).len() < 1e-9, "{:?} for {:?}", line.points(), want.points());
+    }
+    let model = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+    let far = json!({"kind": "full", "points": [[0.0, 0.0], [1e12, 0.0]], "arrows": "right"});
+    for (bad, says) in [
+        (json!({"parent": parent, "line": model, "line_mm": paper}), "not both"),
+        (json!({"parent": parent}), "is needed"),
+        (json!({"parent": parent, "line_mm": far}), SECTION),
+    ] {
+        let why = create_refused(&mut s, SECTION, bad.clone());
+        assert!(why.contains(SECTION) && why.contains(says), "{bad}: {why}");
+    }
+}
+
 /// What the drawing would refuse is refused before anything is saved, naming the command: a line
 /// with one point, two points on top of each other, a point past 1e12 mm, a half line that doesn't
 /// turn, a parent that isn't a view, and a place lined up with the parent.
