@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource};
 
@@ -6966,6 +6967,38 @@ fn the_move_of_a_projected_or_fixed_point_says_which_one_it_is() {
     assert!(e.contains("point `p8` is projected and cannot move"), "{e}");
     // The origin is fixed by the sketch itself.
     let e = s.execute("sketch.move", &json!({"entities": ["origin"], "translate": [6.0, 0.0]})).unwrap_err().to_string();
+    assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
+}
+
+/// #24823: a turn or scale about the origin leaves the origin where it is, so a line that ends on
+/// it turns with the rest and stays on it; a move that would take the origin away is still refused.
+#[test]
+fn a_turn_about_the_origin_keeps_a_line_that_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": ["origin", [0, -50]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}));
+    for center in [json!("origin"), json!([0, 0])] {
+        run(&mut s, "sketch.transform", json!({"angle": -90, "center": center, "entities": ["l1", "l2"]}));
+    }
+    let sk = sketch(&s);
+    let at = |id: &str| sk.points.iter().find(|p| p.id == id).map(|p| p.pos).unwrap();
+    let ends = |id: &str| {
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let ids = c.kind.point_ids();
+        (sk.points[ids[0]].pos, sk.points[ids[1]].pos, sk.points[ids[0]].id.clone())
+    };
+    assert!(at("origin").len() < 1e-12);
+    // Two quarter turns clockwise: (0, -50) goes to (0, 50), (10, 0)..(20, 0) to (-10, 0)..(-20, 0).
+    let (a, b, first) = ends("l1");
+    assert_eq!(first, "origin");
+    assert!(a.len() < 1e-9 && (b - Vec2::new(0.0, 50.0)).len() < 1e-9, "{a:?} {b:?}");
+    let (a, b, _) = ends("l2");
+    assert!((a - Vec2::new(-10.0, 0.0)).len() < 1e-9 && (b - Vec2::new(-20.0, 0.0)).len() < 1e-9, "{a:?} {b:?}");
+    run(&mut s, "sketch.transform", json!({"factor": 2, "center": "origin", "entities": ["l1"]}));
+    assert!(at("origin").len() < 1e-12);
+    // About another centre the origin would move: refused, naming it.
+    let e = s.execute("sketch.transform", &json!({"angle": 90, "center": [5, 5], "entities": ["l1"]})).unwrap_err().to_string();
     assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
 }
 

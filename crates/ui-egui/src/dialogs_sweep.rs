@@ -5,11 +5,11 @@
 use crate::selection::SelectionExt as _;
 use crate::ui_kit::{choice_row, expr_row, expr_row_positive};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, EDGES, SelInput};
@@ -234,6 +234,44 @@ pub fn rail_fit_row(ui: &mut egui::Ui, id: &str, fit: &mut usize) {
 /// A stored rail fit as an index into [`RAIL_FITS`].
 pub fn rail_fit_index(fit: RailFit) -> usize {
     usize::from(fit == RailFit::Stretch)
+}
+
+/// What a loft's rail rows pick, in combo order: guide rails through the sections' outlines,
+/// or the centerline the loft follows (#20229).
+const RAIL_TYPES: [&str; 2] = ["Guide", "Centerline"];
+
+/// The Rail Type row of the Loft dialog: `rail_type` an index into [`RAIL_TYPES`].
+pub fn rail_type_row(ui: &mut egui::Ui, id: &str, rail_type: &mut usize) {
+    choice_row(ui, "Rail Type", &format!("{id}_rail_type"), rail_type, &RAIL_TYPES);
+}
+
+/// The index into [`RAIL_TYPES`] of a loft that has a centerline, or has none.
+pub fn rail_type_index(centerline: bool) -> usize {
+    usize::from(centerline)
+}
+
+/// Whether the rail type (an index into [`RAIL_TYPES`]) is the centerline.
+pub fn is_centerline(rail_type: usize) -> bool {
+    rail_type == 1
+}
+
+/// Turns the `rails` that [`rail_params`] added to `p` into the loft's `centerline`: the one
+/// chain picked. A centerline has no fit.
+pub fn rails_as_centerline(p: &mut Value) -> Result<(), String> {
+    let Some(params) = p.as_object_mut() else { return Ok(()) };
+    params.remove("rail_fit");
+    let picked = match params.remove("rails") {
+        Some(Value::Array(picked)) => picked,
+        _ => Vec::new(),
+    };
+    match <[Value; 1]>::try_from(picked) {
+        Ok([chain]) => {
+            params.insert("centerline".into(), chain);
+            Ok(())
+        }
+        Err(picked) if picked.is_empty() => Err("pick the centerline's curves in the Rail row".into()),
+        Err(_) => Err("a centerline is one chain of curves: clear the other rail rows".into()),
+    }
 }
 
 /// The picked rails (each in the sketch its curves are in) and the fit (`fit`, an index into

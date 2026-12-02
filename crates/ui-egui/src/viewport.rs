@@ -1201,10 +1201,11 @@ fn scene_key(app: &SolveApp) -> u64 {
 /// blocks whose bodies' edges changed ([`patch_edge_steps`]) instead of building itself again.
 fn scene_key_base(app: &SolveApp) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
-    (std::sync::Arc::as_ptr(&app.session.doc) as usize).hash(&mut h);
+    (std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize).hash(&mut h);
     app.session.colored_components.hash(&mut h);
     (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
     base_scene_key(app).hash(&mut h);
@@ -2075,7 +2076,9 @@ fn look_key(
 /// and each face's (a face with a look of its own takes that), opaque: how a Move's preview draws
 /// the bodies it moves, so they keep their look while they move.
 pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> ([u8; 4], Vec<[u8; 4]>) {
-    let resolved = resolve_appearance(app, b);
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+    let resolved = resolve_appearance(app, doc, b);
     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
     let faces = (0..b.body.face_count())
         .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
@@ -2083,15 +2086,15 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     (c4(base), faces)
 }
 
-fn resolve_appearance(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
+fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     let s = &app.session;
     ResolvedAppearance {
         component: solidcraft_engine::view::component_color(s, b.component).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
-        body: body_color(&s.doc, b),
-        opacity: s.doc.model_body_opacity(b),
+        body: body_color(doc, b),
+        opacity: doc.model_body_opacity(b),
         display: app.display_opacity(&b.name),
-        face_looks: if s.colored_components.is_none() { s.doc.face_colors(b).into_iter().collect() } else { Default::default() },
-        pbr: s.doc.model_body_look(b).and_then(|l| l.pbr),
+        face_looks: if s.colored_components.is_none() { doc.face_colors(b).into_iter().collect() } else { Default::default() },
+        pbr: doc.model_body_look(b).and_then(|l| l.pbr),
     }
 }
 
@@ -2117,7 +2120,9 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if frame_ghosted(app, b) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
-    let resolved = resolve_appearance(app, b);
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+    let resolved = resolve_appearance(app, doc, b);
     (0..b.body.face_count())
         .map(|f| {
             let opacity = resolved.face_looks.get(&f).map_or(resolved.opacity, |l| l.opacity);
@@ -3408,11 +3413,13 @@ fn body_scene(
     // Resolve looks once per body and appearance state: a theme, visibility or LOD rebuild does
     // not scan the whole design's face appearances again.
     let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
-    let doc = std::sync::Arc::as_ptr(&s.doc) as usize;
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
+    let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
     let colored = s.colored_components.is_some();
     if appearance.doc != Some((doc, colored)) {
         appearance.doc = Some((doc, colored));
-        appearance.faces = face_appearance_hashes(&s.doc);
+        appearance.faces = face_appearance_hashes(scene_doc);
         // A design or colouring edit can key any body differently; the resolved looks whose
         // key comes back unchanged are still reused.
         appearance.keys.clear();
@@ -3433,7 +3440,7 @@ fn body_scene(
             let identity = match appearance.keys.get(&b.name).copied() {
                 Some(key) => key,
                 None => {
-                    let key = body_appearance_key(&s.doc, b, &appearance.faces, colored);
+                    let key = body_appearance_key(scene_doc, b, &appearance.faces, colored);
                     appearance.keys.insert(b.name.clone(), key);
                     key
                 }
@@ -3444,7 +3451,7 @@ fn body_scene(
                 // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                 // its face slots: shared, they would name no motion, and a joint drag would leave it.
                 .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                .map(|definition| (definition, at_display_key(look_key(&s.doc, b, &appearance.faces, colored), display)));
+                .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
             let slots = match copy {
                 Some((definition, look)) => {
                     let key = copy_keys.entry((definition, look, faded)).or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded}"));
@@ -3480,7 +3487,7 @@ fn body_scene(
         let resolved = match appearance.bodies.get(&b.name) {
             Some((key, resolved)) if *key == identity => resolved.clone(),
             _ => {
-                let resolved = std::sync::Arc::new(resolve_appearance(app, b));
+                let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
                 appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
                 #[cfg(test)]
                 {
@@ -4141,8 +4148,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
-            let phase = owners.get(k).map_or(0.0, |&curve| crate::sketch_display::dash_phase(&ss.sketch, curve, &ss.plane, &pts));
-            let segs = sketch_segments(&pts, sketch_line_mode(col, cons), unit, phase);
+            let (mode, phase) =
+                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let segs = sketch_segments(&pts, mode, unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && col == colors::SKETCH_FIXED);
             let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
@@ -4452,18 +4460,6 @@ fn shadow_ellipse(sc: &mut GpuScene, dark: u32, at: impl Fn(f64, f64) -> [f32; 3
                 sc.shadow_tri(p01, c0);
             }
         }
-    }
-}
-
-/// The [`sketch_segments`] line type of a [`sketch_lines_with_sampler`] polyline: solid,
-/// construction (dashed) or centerline (dash-dot).
-fn sketch_line_mode(col: Rgb, cons: bool) -> u8 {
-    if !cons {
-        0
-    } else if col == colors::SKETCH_CENTERLINE {
-        2
-    } else {
-        1
     }
 }
 
@@ -7978,7 +7974,8 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     if crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return false;
     }
-    let doc = &app.session.doc;
+    let preview_doc = crate::dialogs_motion::preview_doc(app);
+    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
     let faces_opaque = app.ui.visual_style == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
@@ -8845,8 +8842,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                     && let Some(ci) = ss.sketch.curve_index(id)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
-                        let mode = ss.sketch.curves.get(ci).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-                        let phase = crate::sketch_display::dash_phase(&ss.sketch, ci, &ss.plane, pts);
+                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
@@ -8865,8 +8861,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                 {
                     let sel_edge = feedback.color(c4(t.sel_edge));
                     for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
-                        let mode = ss.sketch.curves.get(ci).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-                        let phase = crate::sketch_display::dash_phase(&ss.sketch, ci, &ss.plane, pts);
+                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
@@ -8915,9 +8910,10 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             owners.extend(std::iter::repeat_n(index, parts.len()));
             parts
         });
-        for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
-            let phase = owners.get(k).map_or(0.0, |&curve| crate::sketch_display::dash_phase(&ss.sketch, curve, &ss.plane, &pts));
-            for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit, phase) {
+        for (k, (pts, _, cons)) in lines.into_iter().enumerate() {
+            let (mode, phase) =
+                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            for (a, b) in sketch_segments(&pts, mode, unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
             }
         }
@@ -8932,9 +8928,10 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             owners.extend(std::iter::repeat_n(index, parts.len()));
             parts
         });
-        for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
-            let phase = owners.get(k).map_or(0.0, |&curve| crate::sketch_display::dash_phase(&ss.sketch, curve, &ss.plane, &pts));
-            for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit, phase) {
+        for (k, (pts, _, cons)) in lines.into_iter().enumerate() {
+            let (mode, phase) =
+                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            for (a, b) in sketch_segments(&pts, mode, unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
             }
         }
@@ -9104,7 +9101,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                     let lit = shown(b);
                     // Otherwise it is lit in the colour the model draws it in: its own look, else the
                     // component's colour when colouring by component, else the body's.
-                    let resolved = resolve_appearance(app, b);
+                    let preview_doc = crate::dialogs_motion::preview_doc(app);
+                    let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
+                    let resolved = resolve_appearance(app, doc, b);
                     let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
                     for &f in patch.iter().filter(|f| !face_selected(**f)) {
                         match own {
@@ -9844,6 +9843,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let occlusion = !view_settled(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
+        let mut images = crate::ref_images::gpu_images(app);
+        images.extend(crate::plugin_screens::gpu_images(app));
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
             hover_body: app.viewport.hover_body.clone(),
@@ -9874,7 +9875,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             turned_depth: Some(paint_vp.turned_depth_f32()),
             back: proj.cam.back().to_f32(),
             size_px,
-            images: crate::ref_images::gpu_images(app),
+            images,
             clouds: crate::point_clouds::gpu_clouds(app, ui.ctx()),
             analysis: analysis_uniform(app),
             analysis_colors: crate::gpu::analysis_colors(&t.analysis),
@@ -12249,15 +12250,8 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 && let Some(ci) = ss.sketch.curve_index(id)
             {
                 for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
-                    let mode = ss.sketch.curves.get(ci).map_or(0, |c| if c.centerline { 2 } else { u8::from(c.construction) });
-                    crate::tools::paint_sketch_path(
-                        part,
-                        mode,
-                        crate::sketch_display::dash_phase(&ss.sketch, ci, &ss.plane, part),
-                        painter,
-                        proj,
-                        Stroke::new(3.0, col),
-                    );
+                    let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, part);
+                    crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
                 }
             }
         }
@@ -12873,7 +12867,7 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
 pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(rect) = app.viewport.rect {
         if app.universal_panel_frame().is_some() {
-            let Ok(usable) = control_region(app, rect) else {
+            let Ok(usable) = control_region(app, rect).and_then(|steady| Ok((steady, window_region(app, rect)?))) else {
                 // Refuse new control placement without inventing an occupied
                 // viewport. An early pair already painted remains authoritative.
                 app.viewport.layout = Some(crate::viewport_layout::Layout {
@@ -12891,7 +12885,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
             let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
-            app.viewport.layout = Some(if app.viewport.card {
+            let (usable, full) = usable;
+            let layout = if app.viewport.card {
                 crate::viewport_layout::Layout::host_with_axis(rect, &usable, crate::view_gizmo::style(app), egui::Vec2::ZERO, navigation, orbit)
             } else if let Some(confirm) = app.viewport.host_confirm {
                 crate::viewport_layout::Layout::host_with_retained_confirm(rect, &usable, crate::view_gizmo::style(app), confirm, navigation, orbit)
@@ -12906,7 +12901,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                     navigation,
                     false,
                 )
-            });
+            };
+            app.viewport.layout = Some(layout.beneath(&full));
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
@@ -12922,8 +12918,14 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The free space for the controls of one view, bounded by its frame when tiled.
+/// The free space for the controls of one view, bounded by its frame when tiled. Floating
+/// dialogs are left out: they cover the controls instead of moving them (#24928).
 pub(crate) fn control_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    crate::shell::host_usable_under_windows(app, crate::view_tiles::shown(app).then_some(rect))
+}
+
+/// The free space of one view with the floating dialogs counted, for fitting and room.
+fn window_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
     crate::shell::host_usable_in(app, crate::view_tiles::shown(app).then_some(rect))
 }
 
@@ -13533,6 +13535,72 @@ mod tests {
         h.frames(10);
         assert!((h.app.cam.yaw - yaw).abs() > 1e-3 || (h.app.cam.pitch - pitch).abs() > 1e-3, "the view orbited");
         assert!(!h.app.session.has_selection(), "{:?}", h.app.session.selection);
+    }
+
+    /// Pencil mode with the raw pointer stream (`input_sources`): one touch that lands while the
+    /// pen tip is down is a palm and neither orbits the view nor selects; a second finger landing
+    /// beside it makes a two-finger gesture that moves the view while the pen stays down. With
+    /// Pencil mode off the same palm moves the view as before.
+    #[test]
+    fn pencil_mode_palm_while_the_pen_is_down_is_ignored() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let stream = |events: Vec<PointerEvent>| {
+            let mut f = PointerFrame::default();
+            for e in events {
+                f.push(e);
+            }
+            f
+        };
+        let pen = |phase, pos| {
+            let held = phase != Phase::Up;
+            PointerEvent { buttons: u16::from(held), button: Some(0), ..PointerEvent::new(Source::Pen, 1, phase, pos, 0.0) }
+        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let touch = |id, phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+        // The pen held still beside the box, then a palm dragged across the view.
+        let run = |pencil: bool, second_finger: bool| {
+            let mut h = pencil_box();
+            h.app.preferences.pencil_mode = pencil;
+            h.app.preferences.touchscreen_navigation = true;
+            let pen_at = screen(&mut h, [5.0, 5.0, 10.0]) + egui::vec2(-60.0, 60.0);
+            let palm = screen(&mut h, [5.0, 5.0, 10.0]) + egui::vec2(60.0, 40.0);
+            let before = h.app.cam;
+            h.frame_with_input(vec![egui::Event::PointerMoved(pen_at), button(pen_at, true)], stream(vec![pen(Phase::Down, pen_at)]));
+            h.frame_with_input(vec![button(palm, true)], stream(vec![PointerEvent::new(Source::Touch, 7, Phase::Down, palm, 0.0)]));
+            h.frame_with_input(vec![touch(7, egui::TouchPhase::Start, palm)], PointerFrame::default());
+            let other = palm + egui::vec2(120.0, 0.0);
+            if second_finger {
+                h.frame_with_input(
+                    vec![touch(8, egui::TouchPhase::Start, other)],
+                    stream(vec![PointerEvent::new(Source::Touch, 8, Phase::Down, other, 0.0)]),
+                );
+            }
+            let (mut a, mut b) = (palm, other);
+            for _ in 0..12 {
+                a += egui::vec2(-6.0, 4.0);
+                b += egui::vec2(6.0, 4.0);
+                let mut events = vec![touch(7, egui::TouchPhase::Move, a)];
+                if second_finger {
+                    events.push(touch(8, egui::TouchPhase::Move, b));
+                }
+                h.frame_with_input(events, stream(vec![pen(Phase::Move, pen_at)]));
+            }
+            let mut end = vec![touch(7, egui::TouchPhase::End, a)];
+            if second_finger {
+                end.push(touch(8, egui::TouchPhase::End, b));
+            }
+            h.frame_with_input(end, PointerFrame::default());
+            h.frame_with_input(vec![button(pen_at, false)], stream(vec![pen(Phase::Up, pen_at)]));
+            h.frames(10);
+            (before, h.app.cam)
+        };
+        let (before, after) = run(true, false);
+        assert_eq!(before, after, "a palm while the pen is down moves nothing");
+        let (before, after) = run(true, true);
+        assert_ne!(before, after, "two fingers while the pen is down still move the view");
+        let (before, after) = run(false, false);
+        assert_ne!(before, after, "with Pencil mode off the touch moves the view as before");
     }
 
     /// Pencil mode keeps a finger's presses where the finger is not on the open view (a panel,

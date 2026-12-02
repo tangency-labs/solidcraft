@@ -1095,7 +1095,11 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// (the chord, or the arc at the sagitta) between the toes. Edges picked together make one
 /// body (a lump per bead or span where they do not touch). The one entry point of the welds:
 /// each section face the foot blend builds keeps its definition with the weld's spans and end
-/// shapes ([`crate::blend::foot_blend::FootBlendDefinition`]).
+/// shapes ([`crate::blend::foot_blend::FootBlendDefinition`]). Which build a bead takes is
+/// decided here from the geometry, never by the caller: beads that meet no other, square at
+/// both ends along their whole edges (no span named), each straight between two planes, are
+/// the planar bead's ([`beads_apart`]: exact, no net, so nothing to certify); every other bead,
+/// and legs whose toe is obtuse (which the planar bead does not build), the foot blend's.
 ///
 /// `sizes` are one per edge, as the two legs ([`ChamferSize::Distances`]: support 1's,
 /// support 2's), `sagitta` is the arc's height over the chord (`> 0` convex, `< 0` concave,
@@ -1195,6 +1199,15 @@ pub fn bead_body(
         }
     }
     seen.retain(|_, at| at.len() > 1);
+    // one entry point: beads that meet no other, square at both ends along their whole
+    // edges (no span named: the planar bead has none), each straight between two planes,
+    // are the planar bead's, exact ([`beads_apart`], no net, no ε); every other bead is the
+    // foot blend's
+    if seen.is_empty() && spans.is_empty() && ends == [BeadEnd::Square; 2] {
+        if let Some(body) = planar_beads(k, target, edges, sizes, sagitta, pairs)? {
+            return Ok(body);
+        }
+    }
     if !seen.is_empty() {
         let refuse = |v: VertexId| {
             Failure::new(OP, BlendFailure::WeldNotBuilt(WeldGap::BeadsMeetAtVertex))
@@ -1206,6 +1219,60 @@ pub fn bead_body(
         );
     }
     beads_together(k, target, edges, sizes, sagitta, pairs, spans, ends, &[])
+}
+
+/// The beads along `edges` as the planar bead's ([`beads_apart`]) in one body (the beads
+/// joined by a union, a lump each), where each edge is straight between two planes
+/// ([`crate::blend::foot_blend::FootBlend::is_planar`]) and each size is two legs ([`bead_body`]'s
+/// first choice); `None` where one is not, and where the planar bead refuses legs with an
+/// obtuse toe ([`WeldGap::ObtuseToe`]), which the foot blend builds. The planar bead's other
+/// refusals are the bead's: they come before any bead is built, with the sizes that build.
+///
+/// # Errors
+///
+/// Those of [`beads_apart`] but the obtuse toe, of the edges' readings
+/// ([`crate::blend::foot_blend::FootBlend::of_edge`]) and of the union.
+fn planar_beads(
+    k: &mut Kernel,
+    target: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[ChamferSize],
+    sagitta: f64,
+    pairs: &[Option<[FaceId; 2]>],
+) -> Result<Option<Brep>> {
+    use crate::blend::foot_blend::FootBlend;
+    use crate::error::Reason;
+    for (i, (&e, size)) in edges.iter().zip(sizes).enumerate() {
+        if !matches!(size, ChamferSize::Distances(_)) {
+            return Ok(None);
+        }
+        let pair = pairs.get(i).copied().flatten();
+        if !FootBlend::of_edge(k, target, e, pair)?.is_planar() {
+            return Ok(None);
+        }
+    }
+    let beads = match beads_apart(k, target, edges, sizes, sagitta, pairs) {
+        Ok(beads) => beads,
+        Err(refused)
+            if matches!(
+                refused.failure().map(|f| &f.reason),
+                Some(Reason::Blend(BlendFailure::WeldNotBuilt(
+                    WeldGap::ObtuseToe
+                )))
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(refused) => return Err(refused),
+    };
+    let mut body: Option<Brep> = None;
+    for bead in beads {
+        body = Some(match body {
+            None => bead,
+            Some(joined) => crate::boolean::api_brep::boolean_union(k, joined, bead)?,
+        });
+    }
+    Ok(body)
 }
 
 /// The beads along `edges` in one body, none of them meeting at a vertex ([`bead_body`]);
@@ -1272,11 +1339,12 @@ fn beads_together(
         }
         joints.push((legs, blend, params));
     }
-    for (i, (legs, blend, params)) in joints.into_iter().enumerate() {
+    for (i, (legs, blend, params)) in joints.iter().enumerate() {
+        let legs = *legs;
         let mut made = Vec::new();
         // on a closed joint a span that starts at the joint's start and one that ends at its
         // end meet at the seam: one piece, with no caps and no shaped ends there
-        let across = blend.meets_across_seam(&params);
+        let across = blend.meets_across_seam(params);
         for (j, &p) in params.iter().enumerate() {
             let caps = [!(across && j == 0), !(across && j + 1 == params.len())];
             let [start, end] = ends;
@@ -1289,28 +1357,64 @@ fn beads_together(
                 // a refusal's size over all of the joint's spans, not the failed one's alone,
                 // and a sagitta's over the joints still to come
                 Err(refused) => {
-                    let refused = blend.fit_over(k, legs, sagitta, &params, refused)?;
+                    let refused = blend.fit_over(k, legs, sagitta, params, refused)?;
                     let refused = no_leg_below_resolution(target, refused);
-                    return Err(smallest_sagitta_fit(
+                    let refused = smallest_sagitta_fit(
                         k, target, edges, sizes, pairs, i, &spans, sagitta, refused,
-                    ));
+                    );
+                    return Err(ends_at_sagitta_fit(k, &joints, sagitta, ends, refused));
                 }
             }
         }
         let weld = BeadWeld {
             legs,
             sagitta,
-            spans: params,
+            spans: params.clone(),
             ends,
             tol,
         };
-        defined.push((blend, made, weld));
+        defined.push((made, weld));
     }
     close_bead_body(k, &mut body, tol)?;
-    for (blend, made, weld) in &defined {
+    for ((_, blend, _), (made, weld)) in joints.iter().zip(&defined) {
         blend.define_faces(&mut body, made, weld)?;
     }
     Ok(body)
+}
+
+/// A joint as [`beads_together`] builds it: its legs, its foot blend and its spans as leader
+/// parameters.
+type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
+
+/// `refused` as it is, unless it names a sagitta that fits and, at that sagitta, a span of
+/// one of `joints` (each its legs, foot blend and spans as leader parameters) is too short
+/// for its shaped `ends`: then that span's refusal, the one a retry at the fit would meet, in
+/// its place (#23931). An end's zone is the bead's height (a taper) or reach (a rounded end),
+/// which the sagitta changes, so a fit that builds no span is not named. Every joint is
+/// checked: a retry builds them all at the fit.
+fn ends_at_sagitta_fit(
+    k: &Kernel,
+    joints: &[JointBlend],
+    sagitta: f64,
+    ends: [BeadEnd; 2],
+    refused: SolidError,
+) -> SolidError {
+    if ends == [BeadEnd::Square; 2] {
+        return refused;
+    }
+    let Some(fit) = refused
+        .fit()
+        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+    else {
+        return refused;
+    };
+    let at = fit.size.copysign(sagitta);
+    for (legs, blend, params) in joints {
+        if let Err(short) = blend.ends_fit(k, *legs, at, params, ends) {
+            return short;
+        }
+    }
+    refused
 }
 
 /// `refused` without its size where that is a leg below the smallest `target` builds

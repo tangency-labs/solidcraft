@@ -126,6 +126,8 @@ pub enum Target {
     },
     /// The workspace switcher.
     Workspace,
+    /// The workspace switcher's right-click: the options of the workspace it shows.
+    WorkspaceOptions,
     /// The view gizmo (axes or a custom body) at the viewport's corner.
     ViewGizmo,
     /// The Named Views folder, and one view (saved or standard) in it.
@@ -730,6 +732,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
         Target::Toolbar => crate::toolbar_custom::toolbar_items(app),
+        Target::WorkspaceOptions => crate::workspace::options_items(app),
         Target::AppBar { id } => crate::app_bar_custom::items(app, id.as_deref()),
         Target::Quick => crate::quick_menu::items(app),
         Target::HistoryControls => crate::timeline::transport_items(app),
@@ -2278,7 +2281,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(cmd(app, "sketch.construction", "Normal / Construction").with(params));
     }
-    // Infinite lines (#1359): the selected lines switch together.
+    // Centerlines and infinite lines (#1359, #24827): the selected lines switch together, so the
+    // menu offers the same line types as the sketch panel's Line Type buttons.
     let lines: Vec<String> = curves
         .iter()
         .filter(|id| {
@@ -2290,6 +2294,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         .cloned()
         .collect();
     if !lines.is_empty() {
+        v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
@@ -2998,6 +3003,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         | "ui.quickAccessAdd"
         | "ui.quickAccessRemove" => crate::toolbar_custom::run(app, &item.id, &p),
         "ui.setHome" => crate::view_gizmo::set_home(app),
+        "layout.apply" | "layout.reset" | "ui.workspaceSaveLayout" | "ui.workspaceLayoutPreferences" => {
+            crate::workspace::run_option(app, &item.id, p);
+        }
         "ui.navigatorStyle" => {
             if let Some(style) = p.get("style").and_then(|s| serde_json::from_value(s.clone()).ok()) {
                 crate::view_gizmo::pick_style(app, style);
@@ -3845,6 +3853,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::Timeline2dOptions
         | Target::PartsLibrarySort
         | Target::Workspace
+        | Target::WorkspaceOptions
         | Target::NamedViews
         | Target::ViewGizmo
         | Target::Quick => true,
@@ -5661,6 +5670,73 @@ mod workspace_menu_tests {
         h.step(&json!({"click":{"handle":"workspace:menu:render"}})).unwrap();
         assert!(!crate::render_workspace::active(&h.app));
         assert!(h.app.viewport.context_menu.is_some());
+    }
+
+    fn layouts_harness() -> Harness {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.panel_fixture", json!({"preset":"docks","remember":true}));
+        h.frames(2);
+        h
+    }
+
+    /// A right-click on the workspace switcher opens the shown workspace's options (its panel
+    /// layouts, the ribbon's options, Preferences › Layout); a left click still opens the workspace
+    /// menu.
+    #[test]
+    fn right_click_on_the_switcher_opens_the_workspace_options() {
+        let mut h = layouts_harness();
+        h.step(&json!({"click":{"handle":"ribbon:workspace"},"button":"right"})).unwrap();
+        assert!(h.app.viewport.context_menu.is_some());
+        assert_eq!(h.app.menu.target, Target::WorkspaceOptions);
+        assert!(rect_of("workspace:menu:design").is_none(), "a right-click is not the workspace menu");
+        let list = items(&h.app, &Target::WorkspaceOptions);
+        let ids: Vec<_> = list.iter().map(|i| i.id.as_str()).collect();
+        for id in [
+            "ui.group.workspace_layouts",
+            "ui.workspaceSaveLayout",
+            "layout.reset",
+            "view.ribbon_tabs_only",
+            "ui.toolbarCustomize",
+            "ui.workspaceLayoutPreferences",
+        ] {
+            assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+        let layouts = &list[0].children;
+        assert!(!layouts.is_empty() && layouts.iter().all(|i| i.id == "layout.apply" && i.enabled), "{layouts:?}");
+        assert_eq!(layouts.iter().filter(|i| i.shortcut == "current").count(), 1, "the layout in use is ticked");
+        assert!(!list.iter().any(|i| i.id == "layout.reset" && i.enabled), "already the default arrangement");
+        close(&mut h.app);
+        h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
+        assert_eq!(h.app.menu.target, Target::Workspace, "a left click still switches workspaces");
+    }
+
+    /// Save Layout As… opens Preferences › Layout with its save popover, as the Save as tile does;
+    /// the saved layout is then offered in the switcher's Panel Layout.
+    #[test]
+    fn save_layout_as_from_the_switcher_saves_and_lists_the_layout() {
+        let mut h = layouts_harness();
+        let save = items(&h.app, &Target::WorkspaceOptions).into_iter().find(|i| i.id == "ui.workspaceSaveLayout").unwrap();
+        run_item(&mut h.app, &save, Pos2::ZERO);
+        h.frames(3);
+        assert!(h.app.prefs_window.shell.open);
+        assert_eq!(h.app.prefs_window.shell.section, crate::prefs::PAGE_LAYOUT);
+        assert!(rect_of("prefs:panel_layout:save_popover").is_some(), "the save popover is open");
+        assert!(!h.app.prefs_window.save_layout_requested, "asked for once");
+        h.step(&json!({"text":"Bench setup"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::panel_runtime::user_preset_names(&h.app), ["Bench setup"]);
+        let list = items(&h.app, &Target::WorkspaceOptions);
+        assert!(list[0].children.iter().any(|i| i.label == "Bench setup"), "the saved layout is offered");
+        // Saved unchanged, it sits as the default does: the first that matches is ticked, as in Preferences.
+        assert_eq!(list[0].children.iter().filter(|i| i.shortcut == "current").count(), 1);
+        // Applying a layout from the menu reports it as Preferences does.
+        let other = list[0].children.iter().find(|i| i.label != "Bench setup").unwrap().clone();
+        run_item(&mut h.app, &other, Pos2::ZERO);
+        let status = h.app.status.clone().unwrap_or_default();
+        assert!(!status.2 && status.0.starts_with("Applied"), "{status:?}");
     }
 
     /// Isocurve Analysis leaves its face-picking tool running. That tool edits nothing, so the

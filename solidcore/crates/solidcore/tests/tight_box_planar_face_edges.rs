@@ -144,3 +144,48 @@ fn cone_and_cylinder_faces_keep_the_box_of_every_entity() {
     let (tight, _) = tight_box_and_solves(&k, &tilted);
     assert_box(&tight, corners(&every_entity_s_box(&k, &tilted)), 1e-12);
 }
+
+/// #24861: a whole sphere (axis-aligned or tilted 18°/25°/89°), a partial sphere sector, and
+/// a sphere cut by a box keep the box of every entity, without solving their edges a second
+/// time or calling `face_directed_max`.
+#[test]
+fn sphere_faces_keep_the_box_of_every_entity_without_re_solving_edges() {
+    use solidcore::primitive::api_primitives::{create_partial_sphere, create_sphere};
+    let mut k = Kernel::default();
+
+    for deg in [0.0_f64, 18.0, 25.0, 89.0] {
+        let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).unwrap();
+        if deg != 0.0 {
+            api_rotate(
+                &mut k,
+                Some(TransformObject::Brep(&mut ball)),
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                -deg,
+            )
+            .unwrap();
+        }
+        let (tight, solves) = tight_box_and_solves(&k, &ball);
+        assert_box(&tight, [-5.0, -5.0, -5.0, 5.0, 5.0, 5.0], 1e-9);
+        assert_box(&tight, corners(&every_entity_s_box(&k, &ball)), 1e-12);
+        // One seam edge solved once in the edge pass, never solved again in the face pass.
+        assert_eq!(solves, 1, "deg={deg}: expected 1 edge solve, got {solves}");
+        assert_eq!(k.work_counters.face_extreme_control_points(), 0);
+    }
+
+    let partial =
+        create_partial_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 0.0, 150.0).unwrap();
+    let (tight, _) = tight_box_and_solves(&k, &partial);
+    assert_box(&tight, corners(&every_entity_s_box(&k, &partial)), 1e-12);
+    assert_eq!(k.work_counters.face_extreme_control_points(), 0);
+
+    // Sphere with its top clipped at z = 3: the cut removes the +z cardinal point (0, 0, 5),
+    // which must classify outside the face so z max stays 3.0.
+    let ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).unwrap();
+    let cap = create_box(&mut k, Point3::new(-6.0, -6.0, 3.0), 12.0, 12.0, 4.0).unwrap();
+    let clipped = boolean_difference(&mut k, ball, cap).unwrap();
+    let (tight, _) = tight_box_and_solves(&k, &clipped);
+    assert_box(&tight, [-5.0, -5.0, -5.0, 5.0, 5.0, 3.0], 1e-6);
+    assert_box(&tight, corners(&every_entity_s_box(&k, &clipped)), 1e-12);
+    assert_eq!(k.work_counters.face_extreme_control_points(), 0);
+}

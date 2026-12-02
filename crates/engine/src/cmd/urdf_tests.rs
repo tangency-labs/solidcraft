@@ -4,7 +4,8 @@
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Mat, joints, mat_mul};
 use solidcraft_io::urdf::{CollisionGeom, Step, UrdfModel, UrdfOptions, UrdfPackage};
 

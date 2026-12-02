@@ -2,6 +2,13 @@
   "order": 75,
   "provenance": "Original black-and-white palette",
   "base": "light",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#000000",
     "accent_soft": "#ffffff",

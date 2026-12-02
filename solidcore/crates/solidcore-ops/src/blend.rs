@@ -51,7 +51,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
 use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
-use solidcore::blend::chamfer_side::{faces_along, wedge_at_middle};
+use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
@@ -371,7 +371,7 @@ struct Overflow {
 }
 
 /// Why a stopped overflow-first call stopped.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Stopped {
     /// The edges whose blends overflow, when the session stopped for them.
     overflow: Option<Vec<EdgeId>>,
@@ -381,7 +381,9 @@ struct Stopped {
     roll_overs: Vec<RollOver>,
     /// The edges of each two blends whose bands cross only past free ends of their edges, two
     /// by two, where that was the band check's only refusal (the kernel's
-    /// `FilletSession::bands_crossing_past_ends`, #22798).
+    /// `FilletSession::bands_crossing_past_ends`, #22798); and of each two whose rails lie on
+    /// each other's run-ons past free ends, where the session then failed
+    /// (`FilletSession::run_ons_along_rails`, #24996). Built in turns either way.
     crossing: Vec<EdgeId>,
 }
 
@@ -1062,6 +1064,7 @@ fn corners(
 }
 
 /// What one pass of the session was asked.
+#[derive(Clone)]
 struct Pass<'a> {
     edges: &'a [EdgeId],
     section: Section<'a>,
@@ -1109,16 +1112,22 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// Before the session, the seams of the cylinders beside the chain none of whose other edges
-/// meets it are turned into the widest gap the chain leaves ([`seam_turns_off_chain`],
-/// solidcore#3459); once the pass is stitched they are put back ([`seams_back`]). The turn and
-/// the pass run under [`Brep::with_rollback`]: a pass with a turn that is refused or fails
-/// leaves `b` as it was given (its topology, geometry and identities; its caches start again),
-/// and the session's refusals name entities by their places in that body: an entity only the
-/// turn made (a piece of an edge the turned seam split, away from the chain) is named by none,
-/// as any entity the body does not hold. `stopped` keeps what the turned pass noted: the
-/// chain's edges and vertices, whose identities the turn keeps. Only cylinders are turned: see
-/// `chain_seams`.
+/// A pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
+/// runs first on `b` as it is, exactly as one with no such cylinder. Only when that pass fails
+/// as a rail across the seam fails ([`seam_crossing`]: status 1006, or the closed round's
+/// "Corner Edge Computation Failure") are the seams of the cylinders beside the chain none of
+/// whose other edges meets it turned into the widest gap the chain leaves
+/// ([`seam_turns_off_chain`]), and the pass run again once; they are put back once it is
+/// stitched ([`seams_back`]). A blend that builds without the turn so builds on the body's own
+/// parameterisation, and pays nothing for it. The first pass runs under
+/// [`Brep::with_rollback`], kept unless it fails so; the turn and the second pass under another,
+/// kept only when it builds: a pass with a turn that is refused or fails leaves `b` as it was
+/// given (its topology, geometry and identities; its caches start again), and gives the second
+/// pass's refusal, as the same solid with its seam in the gap gives. Its refusals name entities by their places in that body: an
+/// entity only the turn made (a piece of an edge the turned seam split, away from the chain) is
+/// named by none, as any entity the body does not hold. `stopped` keeps what the pass whose
+/// result is given noted (the first pass's notes are dropped with it): the chain's edges and vertices, whose identities the turn keeps. Only
+/// cylinders are turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1129,6 +1138,16 @@ fn pass(
     if turns.is_empty() {
         return pass_on(k, b, p, stopped, &[], None);
     }
+    let (given, note) = (stopped.clone(), crate::session::note());
+    let first = b.with_rollback(
+        |b| pass_on(k, b, p.clone(), stopped, &[], None),
+        |r| !matches!(r, Ok(Err(Refused::Error(e))) if seam_crossing(e)),
+    )?;
+    if !matches!(&first, Err(Refused::Error(e)) if seam_crossing(e)) {
+        return Ok(first);
+    }
+    *stopped = given;
+    crate::session::note_back(note);
     // a refusal names its entities by their places in the body as it was given, the one the
     // caller has back, not in the turned one
     let edges = b.edge_list().to_vec();
@@ -1144,6 +1163,21 @@ fn pass(
         },
         |r| matches!(r, Ok(Ok(_))),
     )
+}
+
+/// Whether `e` is how a pass fails when the rail crosses a closed face's seam in the band
+/// (solidcore#3459): insertion finds no vertex sector for the rail's piece one period off
+/// (status 1006), or a closed round's end row misses its start at the Join, which the corners
+/// step reports as "Corner Edge Computation Failure" (status 1001).
+fn seam_crossing(e: &Error) -> bool {
+    match e {
+        Error::Status(1006) => true,
+        Error::BlendFailed { status, phrase, .. } => {
+            *status == 1006
+                || (*status == 1001 && phrase.contains("Corner Edge Computation Failure"))
+        }
+        _ => false,
+    }
 }
 
 /// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
@@ -1228,6 +1262,17 @@ fn pass_on(
                         stopped.mitred = s.mitred_edges();
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
+                    // (#24996) rounds on one surface whose run-ons the merge could not take
+                    // together, built in turns as crossing bands are
+                    for pair in s.run_ons_along_rails().chunks(2) {
+                        let noted = stopped
+                            .crossing
+                            .chunks(2)
+                            .any(|c| c == pair || c.iter().rev().eq(pair.iter()));
+                        if !noted {
+                            stopped.crossing.extend_from_slice(pair);
+                        }
+                    }
                     let names = names.unwrap_or_else(|| Names::of(s.target()));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
@@ -1938,7 +1983,9 @@ const NO_COMMENT: &str = "<no comment>";
 /// mitred ([`blend_ordered`] takes the [`Turn`]). Rounds whose bands cross only past free ends
 /// of their edges (neighbouring edges that share no vertex and end on a face beyond, such as a
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
-/// cross.
+/// cross; so are rounds whose rails lie on each other's run-ons past free ends of their edges
+/// (rounds of one radius either side of a notch in one edge, on one surface), where built
+/// together they fail.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
@@ -4382,6 +4429,9 @@ pub fn chamfer_sides_ordered_with(
 /// outward normal at the middle of the edge faces `facing` most (the kernel's
 /// [`solidcore::blend::chamfer_side::faces_along`]; where both face it alike, the face of the
 /// edge's blend edge use): a chamfer whose first distance is along the face facing up, say.
+/// Along a tangent chain among the edges the side is set once and carried on, so it never
+/// changes at a vertex where one edge runs on into the next
+/// ([`solidcore::blend::chamfer_side::sides_kept_along_chains`]).
 /// `edges` index the body's native edge list.
 ///
 /// # Errors
@@ -4427,8 +4477,9 @@ pub fn chamfer_sides_facing_with(
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index
 /// through `order`'s faces (or `b`'s own face order), or the one of the edge's faces that faces
-/// the direction most (the first where both face it alike). `None` where an index is past its
-/// list or names a face `b` does not have.
+/// the direction most (the first where both face it alike), kept on one side along each
+/// tangent chain the edges make (the kernel's [`sides_kept_along_chains`]). `None` where an
+/// index is past its list or names a face `b` does not have.
 ///
 /// # Errors
 /// The kernel's, from measuring an edge's faces ([`faces_along`]).
@@ -4451,10 +4502,12 @@ fn first_faces(
             }
         }
         Along::Facing([x, y, z]) => {
+            let mut leans = Vec::new();
             for &e in picked {
-                let [(f0, l0), (f1, l1)] = faces_along(k, b, e, Vec3::new(x, y, z))?;
-                faces.push(if l1 > l0 { f1 } else { f0 });
+                leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
             }
+            // one side along each tangent chain (#24995)
+            faces = sides_kept_along_chains(k, b, picked, &leans)?;
         }
     }
     Ok(Some(faces))

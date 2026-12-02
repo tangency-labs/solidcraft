@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -1842,4 +1843,87 @@ fn rotated_spacer_flush_against_side_plates_and_dowel_pin() {
         let want = std::f64::consts::PI * (3.05_f64.powi(2) - 3.0_f64.powi(2)) * 6.0;
         assert!((f(&overlaps[0]["volume_mm3"]) - want).abs() < 0.02 * want, "want {want}: {r}");
     }
+}
+
+/// #24073: `pairs` checks exactly the listed pairs: A and B overlap by 1 mm³, so do B and C, A and
+/// C are apart. Each unordered pair counts once, and the reply says how many were tested and how
+/// long it took.
+#[test]
+fn pairs_checks_exactly_the_listed_pairs() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [9.0, 9.0, 9.0]);
+    cube(&mut s, "C", 10.0, [18.0, 18.0, 18.0]);
+    let all = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(all["overlaps"].as_array().map(Vec::len), Some(2), "{all}");
+    assert_eq!(all["pairs_tested"], all["pairs_checked"], "{all}");
+    assert!(f(&all["elapsed_ms"]) >= 0.0 && f(&all["ms"]) >= 0.0, "{all}");
+
+    let one = run(&mut s, "inspect.clearance", json!({"pairs": [["A", "B"]]}));
+    let overlaps = one["overlaps"].as_array().cloned().unwrap_or_default();
+    assert_eq!(overlaps.len(), 1, "{one}");
+    assert_eq!(pair(&overlaps[0]), ["A", "B"]);
+    assert_eq!((one["pairs_tested"].as_u64(), one["pairs_checked"].as_u64(), one["bodies"].as_u64()), (Some(1), Some(1), Some(2)), "{one}");
+    assert!(f(&one["elapsed_ms"]) >= 0.0, "{one}");
+
+    // Not the product of the bodies: A with C is the only pair, and their boxes are apart.
+    let apart = run(&mut s, "inspect.clearance", json!({"pairs": [["C", "A"]]}));
+    assert_eq!(apart["overlaps"].as_array().map(Vec::len), Some(0), "{apart}");
+    assert_eq!((apart["pairs_tested"].as_u64(), apart["pairs_pruned"].as_u64()), (Some(0), Some(1)), "{apart}");
+
+    // A pair listed twice, or in both orders, is checked once.
+    let twice = run(&mut s, "inspect.clearance", json!({"pairs": [["B", "A"], ["A", "B"], ["B", "C"], ["B", "A"]]}));
+    assert_eq!((twice["pairs_tested"].as_u64(), twice["overlaps"].as_array().map(Vec::len)), (Some(2), Some(2)), "{twice}");
+
+    // An empty list checks nothing; the other keys still apply to the pairs.
+    let none = run(&mut s, "inspect.clearance", json!({"pairs": []}));
+    assert_eq!((none["pairs_tested"].as_u64(), none["bodies"].as_u64()), (Some(0), Some(0)), "{none}");
+    let near = run(&mut s, "inspect.clearance", json!({"pairs": [["A", "C"]], "clearance": 20}));
+    assert_eq!(near["near"].as_array().map(Vec::len), Some(1), "{near}");
+}
+
+/// #24073: `pairs` is refused with `bodies` or `against`, with a body paired with itself, with an
+/// unknown body and with an entry that is not two names.
+#[test]
+fn pairs_refuses_what_does_not_make_pairs() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [9.0, 9.0, 9.0]);
+    for (why, p) in [
+        ("with bodies", json!({"pairs": [["A", "B"]], "bodies": ["A"]})),
+        ("with against", json!({"pairs": [["A", "B"]], "against": ["B"]})),
+        ("with both", json!({"pairs": [["A", "B"]], "bodies": ["A"], "against": ["B"]})),
+        ("with an empty bodies", json!({"pairs": [["A", "B"]], "bodies": []})),
+        ("a self pair", json!({"pairs": [["A", "A"]]})),
+        ("an unknown body", json!({"pairs": [["A", "Nope"]]})),
+        ("one name", json!({"pairs": [["A"]]})),
+        ("three names", json!({"pairs": [["A", "B", "A"]]})),
+        ("names that are not text", json!({"pairs": [[1, 2]]})),
+        ("pairs that are not a list", json!({"pairs": "A"})),
+        ("an entry that is not a list", json!({"pairs": ["A", "B"]})),
+    ] {
+        let e = s.execute("inspect.clearance", &p).err().map(|e| e.to_string());
+        assert!(e.is_some_and(|e| e.contains("pairs") || e.contains("Nope")), "{why}: {p}");
+    }
+    // `null` leaves `pairs` out, with `bodies` as with nothing.
+    let r = run(&mut s, "inspect.clearance", json!({"pairs": null, "bodies": ["A"]}));
+    assert_eq!(r["bodies"], 1, "{r}");
+}
+
+/// A surface body cutting through a solid is never passed as clear: its pair is listed under
+/// `unchecked` as an open body, so `unchecked_count` is not zero.
+#[test]
+fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    let r = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(r["overlaps"], json!([]), "{r}");
+    let unchecked = r["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|x| x.starts_with("open body")) && u["b"].is_string()), "{r}");
+    assert_ne!(r["unchecked_count"], json!(0), "{r}");
 }

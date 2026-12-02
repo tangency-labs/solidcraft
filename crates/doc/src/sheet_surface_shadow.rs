@@ -338,8 +338,8 @@ fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, 
 /// others are read at their inner points (a line at its middle), where a face it left holds them
 /// apart from its outline, which its loops draw only to their pcurves' rounding.
 pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
-    let (ra, rb) = (was.record(), now.record());
-    let (qa, qb) = (Query::new(ra), Query::new(rb));
+    let (qa, qb) = (Query::of(was), Query::of(now));
+    let (ra, rb) = (qa.record(), qb.record());
     let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(was).union(&bounds(now));

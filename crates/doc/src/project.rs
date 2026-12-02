@@ -1381,6 +1381,120 @@ fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Resul
         .collect()
 }
 
+/// `geom` with each spline that link `id` holds whole, as the same curve with more copies of its
+/// knots, given back with the copies it was saved with. A projected spline is read without the
+/// knot copies it loses exactly (#23883: a rim of Hermite pieces, every interior knot three
+/// times, comes out with two); a sketch saved before that holds it with all of them. Its curves
+/// are matched to the fresh reading by their geometry when the edges have no names (edges a
+/// coil cut, numbered by place), so a rim read on fewer control points came back as a new curve
+/// under a new id, and every profile picked by its old id was lost. The same curve keeps its id:
+/// the saved knots and control points, the ends the fresh reading's own, bit for bit. Only for the
+/// same curve: of one degree, unweighted, on one knot domain, every knot of the fresh reading one
+/// of the held spline's with no more copies, and on each held span the two within
+/// `SAME_SPLINE_REL (1 + size)` at degree + 2 evenly spread parameters. On that span both are
+/// polynomials of the degree (it lies within one span of the fresh reading, whose knots are among
+/// the held ones), and a polynomial of degree d that small at d + 1 distinct points stays within
+/// that times the Lebesgue constant of those points over the whole span. Any other spline (one an
+/// edit moved, one cut in pieces, a new sketch's reading, which holds what it read) comes back as
+/// read.
+fn saved_spline_copies(sk: &Sketch, id: &str, geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
+    let held: Vec<(Vec<Vec2>, u8, solidcraft_sketch::Nurbs)> = sk
+        .link_curves(id)
+        .into_iter()
+        .filter_map(|ci| match sk.curve_link_geom(ci)? {
+            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } => Some((pts, degree, n)),
+            _ => None,
+        })
+        .collect();
+    if held.is_empty() {
+        return geom;
+    }
+    let mut taken = vec![false; held.len()];
+    geom.into_iter()
+        .map(|g| {
+            let LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } = &g else { return g };
+            let mut same = held
+                .iter()
+                .enumerate()
+                .filter(|(k, (hp, hd, hn))| taken.get(*k) == Some(&false) && same_spline_more_copies((pts, *degree, n), (hp, *hd, hn)));
+            let (Some((k, (hp, hd, hn))), None) = (same.next(), same.next()) else { return g };
+            let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return g };
+            if let Some(t) = taken.get_mut(k) {
+                *t = true;
+            }
+            let mut kept = hp.clone();
+            if let Some(a) = kept.first_mut() {
+                *a = *first;
+            }
+            if let Some(b) = kept.last_mut() {
+                *b = *last;
+            }
+            LinkGeom::Spline { pts: kept, control: true, degree: *hd, periodic: false, nurbs: Some(hn.clone()) }
+        })
+        .collect()
+}
+
+/// How far (times 1 + the spline's size) a held spline may lie from a fresh reading and still be
+/// it with more knot copies: a removed copy moves the curve by at most 1e-12 (1 + size) (solidcore's
+/// `EFF_ZERO`, certified), and a rim has hundreds; an edge an edit moved lies well outside.
+const SAME_SPLINE_REL: f64 = 1e-9;
+
+/// Whether `held` is `fresh` with more copies of its knots (see [`saved_spline_copies`]).
+fn same_spline_more_copies(fresh: (&[Vec2], u8, &solidcraft_sketch::Nurbs), held: (&[Vec2], u8, &solidcraft_sketch::Nurbs)) -> bool {
+    let ((fp, fd, fnu), (hp, hd, hnu)) = (fresh, held);
+    let unweighted = |n: &solidcraft_sketch::Nurbs| n.weights.iter().all(|w| *w == 1.0);
+    if fd != hd || fd < 2 || fp.len() >= hp.len() || !unweighted(fnu) || !unweighted(hnu) {
+        return false;
+    }
+    if fnu.check(fp.len(), fd).is_err() || hnu.check(hp.len(), hd).is_err() {
+        return false;
+    }
+    let d = usize::from(fd);
+    // The knots within the domain with their copies, in order.
+    let distinct = |knots: &[f64], n: usize| -> Option<Vec<(f64, usize)>> {
+        let (lo, hi) = (*knots.get(d)?, *knots.get(n)?);
+        let mut out: Vec<(f64, usize)> = Vec::new();
+        for &u in knots.get(d..=n)? {
+            match out.last_mut() {
+                Some((v, m)) if *v == u => *m += 1,
+                _ => out.push((u, 1)),
+            }
+        }
+        (hi > lo).then_some(out)
+    };
+    let (Some(fk), Some(hk)) = (distinct(&fnu.knots, fp.len()), distinct(&hnu.knots, hp.len())) else { return false };
+    let (Some(&(lo, _)), Some(&(hi, _))) = (hk.first(), hk.last()) else { return false };
+    let ktol = 1e-12 * (hi - lo).max(lo.abs()).max(hi.abs());
+    let (Some(&(flo, _)), Some(&(fhi, _))) = (fk.first(), fk.last()) else { return false };
+    if (flo - lo).abs() > ktol || (fhi - hi).abs() > ktol {
+        return false;
+    }
+    // Every fresh interior knot is a held one, with no more copies.
+    let interior = |k: &[(f64, usize)]| k.get(1..k.len().saturating_sub(1)).unwrap_or_default().to_vec();
+    let held_inner = interior(&hk);
+    if !interior(&fk).iter().all(|(u, m)| held_inner.iter().any(|(v, c)| (u - v).abs() <= ktol && m <= c)) {
+        return false;
+    }
+    let (min, max) = hp.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(a, b), p| {
+        (Vec2::new(a.x.min(p.x), a.y.min(p.y)), Vec2::new(b.x.max(p.x), b.y.max(p.y)))
+    });
+    let tol = SAME_SPLINE_REL * (1.0 + (max.x - min.x).max(max.y - min.y));
+    if !tol.is_finite() {
+        return false;
+    }
+    hk.windows(2).all(|w| {
+        let [(a, _), (b, _)] = *w else { return false };
+        let steps = f64::from(fd) + 1.0;
+        (0..=fd.saturating_add(1)).all(|j| {
+            let t = ((a + (b - a) * f64::from(j) / steps) - lo) / (hi - lo);
+            match (fnu.point(fp, fd, t), hnu.point(hp, hd, t)) {
+                (Some(p), Some(q)) => p.dist(q) <= tol,
+                _ => false,
+            }
+        })
+    })
+}
+
 /// `geom` with each spline cut where link `id` holds it in pieces, and `names` with each cut
 /// piece's name repeated for its pieces. A sketch saved before a projected edge was read as one
 /// spline (a fillet's rail was hundreds of Hermite pieces, split by the sketch's control budget)
@@ -1859,7 +1973,7 @@ fn resolve_anchored_face_omitting(
 ) -> Result<Resolved> {
     let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
-    let (indices, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane)?;
     let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
     // The link keeps the body it was attached on: a face a join split off with a piece of it is
     // found there again, and back on that body once the piece rejoins it.
@@ -2440,7 +2554,7 @@ pub fn face_link_edges(
         return Err(DocError::Invalid("a mesh body's edges have no names to keep deleted members by".into()));
     }
     let indices = match anchor.filter(|_| link.auto_face) {
-        Some(anchor) => doc.anchored_face_indices(st, target, &anchor.target)?.0,
+        Some(anchor) => doc.anchored_face_indices_in(st, target, &anchor.target, &plane)?.0,
         None => vec![
             match &link.face_name {
                 Some(name) => crate::naming::face_on_body(target, name, *at).map(|(i, ..)| i),
@@ -2676,6 +2790,7 @@ pub(crate) fn refresh_sketch_links_with(
                     let back = m.inverse();
                     geom = geom.iter().map(|g| back.geom(g)).collect();
                 }
+                let geom = saved_spline_copies(sk, &l.id, geom);
                 let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                 // Match a face by its saved model-edge names while retaining the occurrence
                 // motion and the exact list of constraints a rebuild removed.
@@ -2898,7 +3013,7 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
     let mut found: Vec<(String, usize, Plane, &crate::ModelBody)> = Vec::new();
     for b in st.bodies.iter().filter(|b| body.is_none_or(|n| b.name == n) && !b.body.is_mesh()) {
         let tol = (b.body.size() * 1e-9).max(1e-6);
-        let query = solidcraft_kernel::query::Query::new(b.body.record());
+        let query = solidcraft_kernel::query::Query::of(&b.body);
         for (_, i) in query.faces_at(at, tol) {
             if let Some(p) = b.body.planar_face(i) {
                 found.push((b.name.clone(), i, p, b));
@@ -3807,10 +3922,10 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     if body.body.is_mesh() {
         return None;
     }
-    let rec = body.body.record();
+    let q = solidcraft_kernel::query::Query::of(&body.body);
+    let rec = q.record();
     let n = plane.normal();
     let size = body.body.size().max(1e-9);
-    let q = solidcraft_kernel::query::Query::new(rec);
     let mut edges = Vec::new();
     // The stretches of the edges on the outline, each projected as an edge link projects it.
     for stretch in q.outline_stretches(n, size).ok()? {
@@ -5310,6 +5425,7 @@ mod projection_cache_tests {
             height: height.into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 
