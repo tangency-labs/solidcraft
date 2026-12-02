@@ -10,7 +10,8 @@
 //! as it did before. A body of the component that a feature outside it built (a mirror or
 //! pattern into it, a body moved in) takes that history along when nothing else outside depends
 //! on it. Anything else that crosses the component's boundary (a feature outside that uses its
-//! sketches, bodies moved out, a joint to one of its subcomponents) is refused.
+//! sketches, one of its sketches on a body outside it, bodies moved out, a joint to one of its
+//! subcomponents) is refused.
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -388,6 +389,25 @@ fn mover(s: &Session, body: &str) -> Option<String> {
     found
 }
 
+/// The faces a feature attaches to: the plane it is built on, and the planes of its frame parts.
+fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor> {
+    use crate::cmd::sketch::face::anchor;
+    let mut out = Vec::new();
+    match &f.kind {
+        FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
+            out.extend(anchor(plane))
+        }
+        FeatureKind::FrameEndCap { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
+        FeatureKind::FrameGusset { supports, .. } => out.extend(supports.iter().filter_map(|support| anchor(&support.plane))),
+        FeatureKind::FrameTrim { to, .. } => out.extend(to.iter().filter_map(|target| match target {
+            solidcraft_doc::frame::TrimTarget::Plane { plane } => anchor(plane),
+            _ => None,
+        })),
+        _ => {}
+    }
+    out
+}
+
 /// What goes with component `comp`, or why it can't go on its own.
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
@@ -440,6 +460,32 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     }
     if let Some(f) = source.features.iter().find(|f| !inside.contains(&f.id) && f.kind.input_sketches().iter().any(|id| inside.contains(id))) {
         return Err(bad(cmd, format!("{} uses a sketch of {name}", f.name)));
+    }
+    // What the component reads from outside does not go with it: a sketch on a face of a body
+    // that stays behind, or its projection of one, cannot build in the new design (#25099).
+    let of = |owner: u64| source.components.iter().find(|c| c.id == owner).map(|c| format!(" of {}", c.name)).unwrap_or_default();
+    for f in source.features.iter().filter(|f| inside.contains(&f.id) || carried.contains(&f.id)) {
+        for anchor in face_anchors(f) {
+            let owner = source
+                .anchored_body(&state, &anchor.target)
+                .map(|body| source.model_body_component(body))
+                .or_else(|| owners.get(&anchor.target.body).copied());
+            if let Some(owner) = owner.filter(|owner| !subtree.contains(owner)) {
+                return Err(bad(cmd, format!("{} sits on {}{}, which stays outside {name}", f.name, anchor.target.body, of(owner))));
+            }
+        }
+        if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+            for link in sketch.links.iter().filter(|link| !link.frozen) {
+                let outside = link
+                    .source
+                    .bodies()
+                    .into_iter()
+                    .find_map(|body| owners.get(body).filter(|owner| !subtree.contains(owner)).map(|owner| (body, *owner)));
+                if let Some((body, owner)) = outside {
+                    return Err(bad(cmd, format!("{} reads {}{}, which stays outside {name}", f.name, body, of(owner))));
+                }
+            }
+        }
     }
     if let Some(f) = source
         .features
@@ -1960,6 +2006,54 @@ mod tests {
         let file = dir.join("plate.solidcraft");
         let err = s.execute("component.extract", &json!({"component": "Plate", "path": file})).unwrap_err().to_string();
         assert!(err.contains("BothCut"), "{err}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #25099: a sketch in one component on a face of another component's body reads something
+    /// that does not go with the component, so Extract is refused up front and by name. Before,
+    /// the command failed late, after the file dialog, with "does not build on its own".
+    #[test]
+    fn a_sketch_on_another_components_body_is_refused_by_name() {
+        let dir = folder("foreign-face");
+        let mut s = Session::default();
+        let base = run(&mut s, "component.create", json!({"name": "Base"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Body1"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Bracket"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [10, 10, 20], "path": [base]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new"}));
+        let file = dir.join("bracket.solidcraft");
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let err = s.execute("component.extract", &json!({"component": "Bracket", "path": file})).unwrap_err().to_string();
+        assert!(err.contains("Sketch1") && err.contains("Body1") && err.contains("Base"), "{err}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #25099: a sketch on a fixed plane that projects another component's body reads it too, so
+    /// Extract is refused by name as well.
+    #[test]
+    fn a_sketch_that_projects_another_components_body_is_refused_by_name() {
+        let dir = folder("foreign-projection");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Body1"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Bracket"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": [10, 0, 20], "body": "Body1"}]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new"}));
+        let file = dir.join("bracket.solidcraft");
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let err = s.execute("component.extract", &json!({"component": "Bracket", "path": file})).unwrap_err().to_string();
+        assert!(err.contains("Sketch1") && err.contains("Body1") && err.contains("Base"), "{err}");
         assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
