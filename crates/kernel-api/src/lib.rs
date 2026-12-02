@@ -44,6 +44,7 @@ pub mod mesh;
 pub mod modelling;
 pub mod planar;
 pub mod points;
+pub mod probe;
 pub mod profiles;
 pub mod projection;
 pub mod query;
@@ -77,6 +78,7 @@ pub use modelling::{
 };
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
+pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
