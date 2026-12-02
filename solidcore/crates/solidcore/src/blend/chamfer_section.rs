@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_sphere_s_feet_are_at_the_asked_arc() {
-        // the issue's pin: sphere radius 3 meets a cylinder at 131.81 degrees inside
+        // a cylinder r 2 with a spherical end r 3: they meet at 131.81 degrees inside
         let w = 2.3;
         let kappa = [0.0, 1.0 / 3.0];
         let [ra, rb] = offsets(w, kappa, ChamferSize::Distances([0.3, 0.3])).unwrap();

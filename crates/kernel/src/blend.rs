@@ -4163,9 +4163,9 @@ mod tests {
         crate::measure(&sphere_ended_pin()).unwrap().volume - crate::measure(out).unwrap().volume
     }
 
-    /// Equal distances on a cylinder meeting a sphere are measured along each face's own curve
+    /// Equal distances on a cylinder meeting a sphere are measured along each face's own curve:
     /// 0.3 along the cylinder and 0.3 along the sphere's arc, 0.4314074 off the pin
-    /// (the issue's closed form), where the planar offsets took 0.5731503. 0.1 takes 0.0472649.
+    /// (the closed form), where the planar offsets took 0.5731503. 0.1 takes 0.0472649.
     #[test]
     fn an_equal_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
         let pin = sphere_ended_pin();
