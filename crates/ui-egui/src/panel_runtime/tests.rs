@@ -16824,3 +16824,24 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
     let rows: Vec<_> = actions.iter().map(|(_, event)| event.row.clone()).collect();
     assert_eq!(rows, vec![None, Some("tool-0".to_owned())], "no row before a pick, the picked one after it");
 }
+
+/// #25366: each design opened takes a retained document owner; closing it gives the owner back,
+/// so designs opened one after another, far more than the 32 owners, all keep their panels.
+#[test]
+fn designs_opened_one_after_another_keep_their_panels() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    super::production::enable_production(&mut app).unwrap();
+    let mut retained = None;
+    for opening in 0..40 {
+        crate::documents::new_tab(&mut app);
+        assert_eq!(app.docs.count(), 2, "opening {opening}");
+        let listed = app.run("panel.list", serde_json::json!({}));
+        assert!(listed.is_ok(), "opening {opening}: {listed:?}");
+        app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+        let active = app.docs.active;
+        crate::documents::close(&mut app, active, true);
+        // The controllers kept stay as many as after the first design closed.
+        let count = app.panel_runtime().unwrap().controller_count();
+        assert_eq!(*retained.get_or_insert(count), count, "opening {opening}");
+    }
+}

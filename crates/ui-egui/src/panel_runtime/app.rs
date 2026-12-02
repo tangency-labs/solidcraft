@@ -146,6 +146,12 @@ impl AppPanelRuntime {
             .map(|_| ())
     }
 
+    /// The design `document_id` closed: its panel content is released (#25366).
+    pub(crate) fn release_document(&mut self, document_id: &str) -> PanelResult<()> {
+        let document = DocumentId::new(document_id.to_string())?;
+        self.with_adapters(|runtime, _native, services| runtime.release_document(&document, services.local))
+    }
+
     pub fn last_error(&self) -> Option<&PanelError> {
         self.sync_error.as_ref().or(self.last_error.as_ref())
     }
