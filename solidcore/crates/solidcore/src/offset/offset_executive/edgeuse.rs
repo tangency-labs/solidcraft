@@ -1385,6 +1385,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn is_kept_pinch(&self, vertex: Handle) -> bool {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.kept_pinches.contains(&v)
+            }
+            _ => false,
+        }
+    }
+
     fn is_eliminated_face(&self, face: Handle) -> bool {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
