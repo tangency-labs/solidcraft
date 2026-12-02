@@ -217,8 +217,56 @@ fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
     equals_twin(1.0, Blend::Chamfer, 0.3, SEAM);
 }
 
+/// The distance of `p` from the edge `i` of `b`.
+fn off_edge(b: &Body, i: usize, p: [f64; 3]) -> f64 {
+    let (k, brep) = kernel_copy(b);
+    let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+    solidcore::query::api_queries::edge_closest_point(&k, &brep, brep.edge_list()[i], q)
+        .unwrap()
+        .closest
+        .distance
+}
+
+/// Whether the refusal `got` of the round on edge `e` of `body` is `want`, its twin's on edge
+/// `twin_e` of `twin`: the same `Debug` text, or for a size that fits, the same size, what it
+/// sizes and why, each named at a point on its own edge (the turned seam reparameterises the
+/// opening, so its middle moves along it).
+fn same_refusal(
+    got: &Error,
+    (body, e): (&Body, usize),
+    want: &Error,
+    (twin, twin_e): (&Body, usize),
+) -> bool {
+    match (got, want) {
+        (
+            Error::TooLarge {
+                size,
+                kind,
+                at: Some(p),
+                face,
+                why,
+            },
+            Error::TooLarge {
+                size: size_b,
+                kind: kind_b,
+                at: Some(q),
+                face: face_b,
+                why: why_b,
+            },
+        ) => {
+            size == size_b
+                && kind == kind_b
+                && face == face_b
+                && why == why_b
+                && off_edge(body, e, *p) < 1e-6
+                && off_edge(twin, twin_e, *q) < 1e-6
+        }
+        _ => format!("{got:?}") == format!("{want:?}"),
+    }
+}
+
 /// A round too large for the opening, beside the pin's seam: the blend that takes the turn is
-/// refused as its twin's, which takes none, is (the same `Debug` text), and the body is given
+/// refused as its twin's, which takes none, is ([`same_refusal`]), and the body is given
 /// back as it was: its counts, volume and validity, its seam on its ruling. (The public blend
 /// works on a copy, so this holds with or without the pass's own rollback; that rollback is
 /// `Brep::with_rollback`'s, tested with it.)
@@ -231,10 +279,16 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
     let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
     let twin_body = cross_hole(pin(), twin, dx);
     assert_eq!(turns(&twin_body, at), 0, "the twin takes no seam turn");
-    let e = edge_near(&twin_body, at);
-    let want = match blend(&twin_body, Blend::Round, &[e], &[3.0], &[], Corners::Filled) {
-        Ok(_) => panic!("the twin's round of 3 builds"),
-        Err(why) => format!("{why:?}"),
+    let twin_e = edge_near(&twin_body, at);
+    let Err(want) = blend(
+        &twin_body,
+        Blend::Round,
+        &[twin_e],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    ) else {
+        panic!("the twin's round of 3 builds")
     };
     let body = cross_hole(pin(), SEAM, dx);
     assert_eq!(turns(&body, at), 1, "the seam at {SEAM} is turned");
@@ -242,7 +296,10 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
     let e = edge_near(&body, at);
     match blend(&body, Blend::Round, &[e], &[3.0], &[], Corners::Filled) {
         Ok(_) => panic!("the round of 3 builds"),
-        Err(why) => assert_eq!(format!("{why:?}"), want),
+        Err(why) => assert!(
+            same_refusal(&why, (&body, e), &want, (&twin_body, twin_e)),
+            "{why:?} against {want:?}"
+        ),
     }
     assert_eq!(body.counts().unwrap(), counts, "counts");
     assert!(rel(volume(&body), given) < 1e-12, "volume");
