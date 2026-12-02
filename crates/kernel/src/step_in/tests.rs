@@ -530,7 +530,10 @@ fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
 /// axis. Each wall is one cylinder face bounded by its two rims and the two windows, with no seam.
 /// The windows overlap in angle, so no ruling from rim to rim misses both; the walls were left
 /// out ("a band whose other loops leave its seam no angle") and the solid came in open. It reads
-/// as one closed body of the file's 12 faces. Its volume is the tube's, π·(10² − 8²)·10 = 360π,
+/// as one closed body of the file's 12 faces. Its edges are the file's 28 (four rims, and twelve
+/// of each window: four on each wall, four along its sides) and, on each wall, a seam through one
+/// window: the rims and the window's two arcs there split, and two seam edges, so 28 + 2·6 = 40;
+/// its vertices the file's 20 and the four splits on each wall, 28. Its volume is the tube's, π·(10² − 8²)·10 = 360π,
 /// less each window's, a 200° sector of the ring 2 high, (200/360)·36π·2 = 40π: 280π.
 #[test]
 fn a_tube_whose_windows_together_cover_every_angle_imports_closed() {
@@ -540,7 +543,7 @@ fn a_tube_whose_windows_together_cover_every_angle_imports_closed() {
     assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("surfaces")), "{:?}", imp.warnings);
     assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
-    assert_eq!((m.faces, m.shells), (12, 1));
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (12, 40, 28, 1));
     assert!(rel(m.volume, 280.0 * PI) < 1e-6, "volume {} vs {}", m.volume, 280.0 * PI);
 }
 

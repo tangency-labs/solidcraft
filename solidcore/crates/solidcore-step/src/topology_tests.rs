@@ -1032,6 +1032,14 @@ fn a_band_whose_vertices_line_up_across_a_hole_gets_its_seam_clear_of_it() {
 /// from the lower angle to the higher; corners at one angle are joined by a ruling, at one height
 /// by an arc about the axis.
 fn wall_with_windows(windows: &[&[(f64, f64)]]) -> Solid {
+    let s = one_solid(&wall_file(windows));
+    assert!(s.sheet);
+    assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
+    s
+}
+
+/// The file of [`wall_with_windows`]'s wall.
+fn wall_file(windows: &[&[(f64, f64)]]) -> p21::Exchange {
     let (radius, deg) = (5.0, PI / 180.0);
     let at = |angle: f64, z: f64| [radius * det::cos(angle * deg), radius * det::sin(angle * deg), z];
     let ring = |w: &mut W, z: f64| {
@@ -1069,10 +1077,7 @@ fn wall_with_windows(windows: &[&[(f64, f64)]]) -> Solid {
     let face = w.face(&bounds, surface, true);
     let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
     let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('windows',(#{open}))"));
-    let s = one_solid(&w.file(&[model]));
-    assert!(s.sheet);
-    assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
-    s
+    w.file(&[model])
 }
 
 /// The seam of [`wall_with_windows`]'s wall: its angle in degrees from 0 to 360, and the height
@@ -1153,6 +1158,39 @@ fn a_band_seam_never_crosses_one_window_twice() {
     let k = on.len() - 1;
     assert_eq!(counts(&s.brep), [1, 1, 1, 4 + 8 + 4 + 2 * k + k + 1, 4 + 12 + 2 * k]);
     assert_eq!(s.brep.faces[0].loops.len(), 3 - k);
+}
+
+/// The wall of [`wall_with_windows`] with three windows, each 240° wide and overlapping the next
+/// by 120°: from 0° to 240° at z 1 to 2, from 120° to 360° at z 4 to 5, from 240° round to 480°
+/// (120°) at z 7 to 8. Every ruling crosses two of them, so the seam has three edges: from the
+/// foot to the lower window, from it to the upper one (a stretch between two windows), and from
+/// that to the top. Both crossed windows split at both crossings, the rims once each: 2 + 2 +
+/// 4 + 4 + 4 + 4 + 3 edges, 2 + 2 + 12 + 4 vertices, and two loops, the third window its own.
+#[test]
+fn a_band_seam_runs_through_two_windows_from_one_to_the_next() {
+    let w1: &[(f64, f64)] = &[(0.0, 1.0), (0.0, 2.0), (240.0, 2.0), (240.0, 1.0)];
+    let w2: &[(f64, f64)] = &[(120.0, 4.0), (120.0, 5.0), (360.0, 5.0), (360.0, 4.0)];
+    let w3: &[(f64, f64)] = &[(240.0, 7.0), (240.0, 8.0), (480.0, 8.0), (480.0, 7.0)];
+    let s = wall_with_windows(&[w1, w2, w3]);
+    let (angle, on) = wall_seam(&s);
+    assert_seam_between(angle, &on, &[([0.0, 240.0], [1.0, 2.0]), ([120.0, 360.0], [4.0, 5.0]), ([240.0, 480.0], [7.0, 8.0])]);
+    assert_eq!(on.len(), 3, "seam at {angle}°: {on:?}");
+    assert_eq!(counts(&s.brep), [1, 1, 1, 2 + 2 + 4 + 4 + 4 + 4 + 3, 2 + 2 + 12 + 4]);
+    assert_eq!(s.brep.faces[0].loops.len(), 2);
+}
+
+/// The wall of [`wall_with_windows`] with two C-shaped windows: one opening east from its back at
+/// 0° to 30°, its bars to 300° at z 1 to 2 and 3 to 4; one from its back at 180° to 210°, its bars
+/// round to 480° (120°) at z 6 to 7 and 8 to 9. Between them they reach every angle, and every
+/// ruling between 30° and 300° crosses the first C's two bars, every one between 210° and 480°
+/// the second's: those ranges overlap all round, so each ruling crosses one window twice, and a
+/// seam along it would cut the face in two. The face is refused, naming that.
+#[test]
+fn a_band_whose_every_ruling_crosses_a_window_twice_is_refused() {
+    let c1: &[(f64, f64)] = &[(0.0, 1.0), (0.0, 4.0), (300.0, 4.0), (300.0, 3.0), (30.0, 3.0), (30.0, 2.0), (300.0, 2.0), (300.0, 1.0)];
+    let c2: &[(f64, f64)] = &[(180.0, 6.0), (180.0, 9.0), (480.0, 9.0), (480.0, 8.0), (210.0, 8.0), (210.0, 7.0), (480.0, 7.0), (480.0, 6.0)];
+    let r = read_solids(&wall_file(&[c1, c2]));
+    assert!(r.failures.iter().any(|f| f.message.contains("no ruling that crosses each of them once")), "{:?}", r.failures);
 }
 
 /// A drill point's cone to its tip whose edge turns back partway round (a second drill point and
