@@ -544,10 +544,10 @@ impl Document {
     /// A body was renamed: its saved intent follows it.
     pub(crate) fn rename_intent_body(&mut self, old: &str, new: &str) {
         for setup in self.manufacturing_intent.setups.iter_mut() {
-            if let SetupTarget::Body { body } = &mut setup.target {
-                if body == old {
-                    *body = new.to_string();
-                }
+            if let SetupTarget::Body { body } = &mut setup.target
+                && body == old
+            {
+                *body = new.to_string();
             }
         }
         for x in self.manufacturing_intent.items.iter_mut().filter(|x| x.target.body == old) {
