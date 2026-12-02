@@ -1071,8 +1071,8 @@ fn fresh_fingerprint(saved: &Path) -> Value {
 /// design reopens in a fresh process (review of PR #1).
 #[test]
 fn a_driven_link_keeps_the_face_colours_its_bodies_came_with() {
-    use solidcore_record::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
+    use solidcraft_kernel::api::record::Vec3;
     let dir = folder("paint");
     // A cube with a red, part-clear top, as a STEP file.
     let step = dir.join("cube.step");
