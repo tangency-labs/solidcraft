@@ -54,6 +54,7 @@ pub mod polyline;
 pub mod polynomial;
 pub mod pseudo_box;
 pub mod regularized_fit;
+pub mod revolve_plane;
 pub mod rim_coincidence;
 pub mod segment_band;
 pub mod solution_array;

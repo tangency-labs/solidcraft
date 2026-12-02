@@ -53,6 +53,7 @@ mod fill;
 mod fillet_setback_tests;
 pub mod finger_joint;
 mod form_cell;
+pub mod revolve_plane;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
@@ -306,6 +307,7 @@ pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
+pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
 pub use build::level_on_plane;
@@ -650,6 +652,7 @@ pub use solidcraft_smlib::profiled;
 pub use splitface::face_split_extended;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
+pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
@@ -844,6 +847,10 @@ pub enum KernelError {
     /// A stored B-rep number failed the coordinate ceiling check.
     #[error("invalid input: {cause}", cause = solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING))]
     CoordinateCeiling,
+    /// The half-space tool would exceed the extrusion builder's allowed reach: the plane is too
+    /// far from the body. Callers word it for their command and the design's unit.
+    #[error("the plane is out of range")]
+    HalfSpaceOutOfRange,
     #[error("the operation failed: {0}")]
     Failed(String),
     /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`

@@ -14,9 +14,14 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 const MAX_SEGS: usize = 20_000;
+pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+
+pub(crate) fn build_parameter_in_range(x: f64) -> bool {
+    x.is_finite() && x.abs() < BUILD_PARAMETER_LIMIT
+}
 
 fn finite(x: f64, what: &str) -> Result<f64> {
-    if x.is_finite() && x.abs() < 1e7 { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
+    if build_parameter_in_range(x) { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
 }
 
 /// A region numbered on its own, as given.
