@@ -20,5 +20,5 @@ crates/feature-shaft-spline -> solidcore-convert  stage A of the feature-maths m
 crates/feature-weld -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/feature-weld -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/feature-plastic -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/develop -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
-crates/develop -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
+crates/feature-sheet-metal -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
+crates/feature-sheet-metal -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B

@@ -5,8 +5,8 @@
 //! joint changes.
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
-use solidcraft_develop::prelude::*;
-use solidcraft_develop::{Cut, Development, JointKind, Rigid3, Surface};
+use solidcraft_feature_sheet_metal::prelude::*;
+use solidcraft_feature_sheet_metal::{Cut, Development, JointKind, Rigid3, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;
 
@@ -116,7 +116,7 @@ impl SurfaceSheet {
         }
         // The panel's joints: each runs along a line of its chart, the panel's material on one
         // side (an `a` anchor's on its left, a `b` anchor's on its right, see
-        // [`solidcraft_develop::Anchor`]). Across the line, along its length, is the bend's zone
+        // [`solidcraft_feature_sheet_metal::Anchor`]). Across the line, along its length, is the bend's zone
         // or the next panel: no part of this one. These are the strips across them, along what
         // `cuts` (panel `i`'s chart) leave of each bend: where a cut took a bend away, the tab
         // may fill the gap (see [`Self::fill_cuts`], which checks what it fills).
@@ -402,7 +402,7 @@ impl SurfaceSheet {
 /// development and its fold, which carry the zone into space.
 struct Others {
     pieces: Vec<(solidcraft_geom::Aabb3, Option<Piece>, PieceMetal)>,
-    fold: Option<(Development, solidcraft_develop::Fold)>,
+    fold: Option<(Development, solidcraft_feature_sheet_metal::Fold)>,
 }
 
 /// No part of `profile` lies in `strips`, the strips across its panel's joints (see

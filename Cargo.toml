@@ -21,8 +21,9 @@ craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
 # the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
 craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
+solidcraft-math = { path = "crates/math" }
 solidcraft-profile = { path = "crates/profile" }
-solidcraft-develop = { path = "crates/develop" }
+solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
@@ -316,7 +317,7 @@ opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
 opt-level = 3
 # The feature crates that hold geometry maths.
-[profile.web-release.package.solidcraft-develop]
+[profile.web-release.package.solidcraft-feature-sheet-metal]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
 opt-level = 3
@@ -339,6 +340,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-mesh-fit]
 opt-level = 3
 [profile.web-release.package.solidcraft-geom]
+opt-level = 3
+[profile.web-release.package.solidcraft-math]
 opt-level = 3
 [profile.web-release.package.solidcraft-smlib]
 opt-level = 3

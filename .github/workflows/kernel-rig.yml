@@ -34,7 +34,7 @@ on:
       - "crates/smlib/**"
       - "crates/io/src/**"
       - "crates/doc/src/**"
-      - "crates/develop/**"
+      - "crates/feature-sheet-metal/**"
       - "crates/feature-plastic/**"
       - "crates/engine/src/**"
       - "tests/kernel-cases/**"
