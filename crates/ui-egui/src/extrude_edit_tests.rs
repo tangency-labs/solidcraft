@@ -889,6 +889,44 @@ fn two_sides_second_arrow_stays_put_when_the_first_distance_turns_negative() {
     assert!(first > 0.0 && second > 0.0, "the first arrow turned below the sketch, the second stayed below it: {first} {second}");
 }
 
+/// The open extrude's Direction, Distance and Distance 2 (mm).
+fn dialog_sides(h: &Harness) -> (usize, f64, f64) {
+    let d = h.app.dialog.as_ref().unwrap();
+    let crate::dialogs::Kind::Extrude { direction, distance, distance2, .. } = &d.kind else { panic!("extrude") };
+    let eval = |e: &str| h.app.session.doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    (*direction, eval(distance), eval(distance2))
+}
+
+/// Two Sides with both sides below the sketch (Distance -27 mm, Distance 2 15.5 mm, an extrude
+/// offset from it): the second arrow lies along the first, and a press anywhere on its line or
+/// head takes it, as a press anywhere on the first arrow takes that one.
+#[test]
+fn two_sides_second_arrow_takes_a_press_anywhere_on_its_line_like_the_first() {
+    let open_offset = || {
+        let mut h = make(json!({"distance":"-27 mm","distance2":"15.5 mm"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(4);
+        open(&mut h);
+        assert_eq!(dialog_sides(&h), (crate::dialogs::TWO_SIDES, -27.0, 15.5));
+        h
+    };
+    for at in [-5.0, -10.0, -15.5] {
+        let mut h = open_offset();
+        h.step(&json!({"drag":[on_arrow(&h, at), on_arrow(&h, at - 4.0)]})).unwrap();
+        let (_, distance, distance2) = dialog_sides(&h);
+        assert_eq!(distance, -27.0, "a press {at} mm along the second arrow moved the first");
+        assert!((distance2 - 19.5).abs() <= 0.5, "a press {at} mm along the second arrow: Distance 2 {distance2}");
+    }
+    // Past the second arrow's head, the first arrow's line and head are still its own.
+    for at in [-21.0, -27.0] {
+        let mut h = open_offset();
+        h.step(&json!({"drag":[on_arrow(&h, at), on_arrow(&h, at - 4.0)]})).unwrap();
+        let (_, distance, distance2) = dialog_sides(&h);
+        assert_eq!(distance2, 15.5, "a press {at} mm along the first arrow moved the second");
+        assert!((distance + 31.0).abs() <= 0.5, "a press {at} mm along the first arrow: Distance {distance}");
+    }
+}
+
 /// The texts painted in the main value box in the view, left to right.
 fn value_box_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
