@@ -758,22 +758,24 @@ fn the_old_built_in_materials_keep_their_bytes_and_no_curated_name_takes_one() {
 /// Old names no curated grade stands for yet: the grade's card has no density from a usable public
 /// page, so it is held back.
 const NO_GRADE_YET: &[&str] = &["Oak"];
-/// The 14 old entries' ids and revisions as they were before the curated entries.
+/// The 14 old entries' ids and revisions as they were before the curated entries. A revision hashes the
+/// entry's provenance too, so these follow the table's path (`crates/doc/embedded/...` since main's
+/// asset move); the values in them are unchanged.
 const OLD_REVISIONS: &[(&str, &str)] = &[
-    ("solidcraft.builtin/material-default", "781bc66208ee46d218c6a039e6efc72d4e66ffe4af4bac947a3f13ba27f7828f"),
-    ("solidcraft.builtin/material-steel", "ab48746f7de136b794a8591557226c3b5df1b166aacd42d7758bd7d6f4883aa8"),
-    ("solidcraft.builtin/material-stainless-steel", "fdd2a54ec3a34369ca6ae94f760392291e699e667600c5aa36e4d846c417a07b"),
-    ("solidcraft.builtin/material-aluminum", "e326e76947097e9045ce73de25f8a3c46b689b2683db55b6ef9de2a951d979de"),
-    ("solidcraft.builtin/material-brass", "bc6381c68e1c7d7231b9d49ffa0743b5cc5cff33f738e2678925515fdc010ce9"),
-    ("solidcraft.builtin/material-copper", "831a982b420936146faff63ce6f88888600dc109c804bdf076f26de6d95631c8"),
-    ("solidcraft.builtin/material-titanium", "e3e77f777b080b9e056645925d6cfdf73dd855a229eb097050e607133e4d8313"),
-    ("solidcraft.builtin/material-cast-iron", "16b6fd32bdf8f64c31d2e5402ec5954e7d81ddb8d22648365f7183c4ea455cc0"),
-    ("solidcraft.builtin/material-abs-plastic", "3e021214bc54c4551276ae28c376de67cc49f2bd729f820e482638b33838896e"),
-    ("solidcraft.builtin/material-pla", "6c8ea4f5869b6f1d820ddcd9b1aba60f272b2aa3289f8be0c008ee0ac8af4569"),
-    ("solidcraft.builtin/material-nylon", "eafb31ddc79beaec67d39b0bca88d2a63923dd520086b21579040d5b164350ed"),
-    ("solidcraft.builtin/material-polycarbonate", "e08505942afeca10c1d94efc58eb5702e2bf73ee504c56831cddadda3aa627a2"),
-    ("solidcraft.builtin/material-oak", "0b37083655a5851dcbba7e4f2e0055ff63369183cecceb0bf7eb85df12e75c17"),
-    ("solidcraft.builtin/material-glass", "8be17389db5daa3cbb702332ea8035be5da4bc8624148efcaf433497132c38a3"),
+    ("solidcraft.builtin/material-default", "ebfbe86dae32d0761c399d76ac653d156485050683126dbe5854f4e3aae38c8d"),
+    ("solidcraft.builtin/material-steel", "e4a342975e5bafb4342a9901dd3bf48e39b350f4e8d3b4c4ed42b30fedc52d83"),
+    ("solidcraft.builtin/material-stainless-steel", "8b8e2a4322a296e8e3b4c808f23c57e1667eaa0407aa175f6b06d3e87c1314f8"),
+    ("solidcraft.builtin/material-aluminum", "b4b5ba53718115da3853cbf3a5464d5be5a89b7b732ad56efeb38011710c98b7"),
+    ("solidcraft.builtin/material-brass", "57f74da954a75a4dbc0650b9eeac0ca6e0f7830a048a41d55b3f574eed746b58"),
+    ("solidcraft.builtin/material-copper", "4f03603879dd8ae67af7c0fb9fbe759f43111c4f58efe499d7e80ca97dae7357"),
+    ("solidcraft.builtin/material-titanium", "5ff25f10dc00146b9bcc09bfe46065d7570105d0481171cdff80c0af6e6bd7a6"),
+    ("solidcraft.builtin/material-cast-iron", "06cb885c5228ac9c1b07ef0e2b2e22614c498594f79533550d84cfe40253b700"),
+    ("solidcraft.builtin/material-abs-plastic", "0d55b200b4fe150909f83d3c4a2645799c0bf285c696d8fac6a4697aa028ed47"),
+    ("solidcraft.builtin/material-pla", "c8e2d18abf9e87be44c7d9b5dc24a70e55399a5b9c10b3fea269797e83d83110"),
+    ("solidcraft.builtin/material-nylon", "a586d90cb33e9f97351f09ef0d07223f3d6b3ef9bc6126af64ca8b5a0b4a0ccf"),
+    ("solidcraft.builtin/material-polycarbonate", "62033e9ffba5ce446fa522e76550a33dd8c57478f59ab3dfa01662c24036ff7f"),
+    ("solidcraft.builtin/material-oak", "1ee586db279fcda58ef538bc2109df57a56f4c48bfa17b3e520a3237b48cee82"),
+    ("solidcraft.builtin/material-glass", "6ac1cbcc10b52f86048bc56d3baf7f0397554c66a43a8cdc12a00fb56d0689a6"),
 ];
 
 /// Every curated value says what it promises, where it holds and where it was read, and the entry
