@@ -305,9 +305,8 @@ pub fn radial_order(
 /// rounding of this function's own arithmetic (S0332: 8.7e-17), far below any geometric gap.
 const RAY_ROUNDING: f64 = 64.0 * f64::EPSILON;
 
-/// How fast a face turns about the edge tangent, counter-clockwise, as it leaves the edge along
-/// `ray`: `t̂ · (r̂ × κ)`, with `κ` the surface's second derivative along the unit ray. A face
-/// leaving at angle θ is at θ + bend·s/2 a distance s out, so faces sharing a ray are ordered by it.
+/// How fast a face turns about the edge tangent as it leaves the edge along `ray`
+/// ([`super::radial::bend`], from the surface's derivatives at `(u, v)`).
 fn bend(
     surface: &SurfaceEval,
     u: f64,
@@ -318,14 +317,7 @@ fn bend(
     tangent: Vec3,
 ) -> Option<f64> {
     let (uu, uv, vv) = surface.second(u, v)?;
-    let (g11, g12, g22) = (du.dot(du), du.dot(dv), dv.dot(dv));
-    let det = g11 * g22 - g12 * g12;
-    let (p, q) = (du.dot(ray), dv.dot(ray));
-    let (a, b) = ((g22 * p - g12 * q) / det, (g11 * q - g12 * p) / det);
-    let curl = uu * (a * a) + uv * (2.0 * a * b) + vv * (b * b);
-    let scale = ray.len2() * ray.len2().sqrt() * tangent.len2().sqrt();
-    let bend = tangent.dot(ray.cross(curl)) / scale;
-    (det != 0.0 && bend.is_finite()).then_some(bend)
+    super::radial::bend(du, dv, uu, uv, vv, ray, tangent)
 }
 
 /// Knot spans a fitted pcurve may have (the schema takes 4096 control points).
