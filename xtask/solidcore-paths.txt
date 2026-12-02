@@ -11,11 +11,10 @@
 crates/smlib 300
 crates/develop 142
 crates/features-cell-grid 44
-crates/features-drawing 9
 crates/features-fabrication 283
 crates/features-frames 71
 crates/features-holes 65
 crates/features-plastic 44
 crates/features-shaft-spline 346
-crates/features-weld 313
+crates/features-weld 265
 crates/mesh-fit 155

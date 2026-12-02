@@ -92,15 +92,14 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
-use crate::topology::brep::p5;
-use crate::topology::brep::seam_turn::{join_split_ends, turn_seam};
+use crate::topology::brep::seam_turn::{
+    angle_about, control_points, covering_arc, edges_arc, join_across_seam, seam_split, turn_seam,
+    turned_by, widest_gap, SeamSplit,
+};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
-use crate::topology::face::p4 as face4;
 use crate::topology::trimming_tools::iso_curve_seam;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
-
-const OP: &str = "offset::shell_seams";
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
@@ -241,19 +240,6 @@ pub(crate) fn seams_clear_of_loops(
     Ok(out)
 }
 
-/// Two faces of a body on one closed cone or cylinder that its seam splits apart, neither
-/// wrapping it ([`seam_split`]): the edge between them, its two vertices, and the surface
-/// the two faces are given, turned so that its seam lies in the middle of the widest gap
-/// they leave round the axis.
-#[derive(Debug, Clone)]
-struct SeamSplit {
-    edge: EdgeId,
-    faces: [FaceId; 2],
-    ends: [VertexId; 2],
-    was: Surface,
-    turned: Surface,
-}
-
 /// Every seam split of `b` ([`seam_split`]) whose faces are not `open` joined into one face
 /// across its edge, on its surface turned clear of the face ([`join_on_copy`]): the turns
 /// made go to `out.turned`, so that [`seams_back`] splits again a face the shell keeps, and
@@ -302,117 +288,26 @@ fn join_seam_splits(
     Ok(())
 }
 
-/// Edge `e` of `b` as a seam split: an edge between two faces, neither of them `open`, on
-/// one closed cone or cylinder (the second face's surface the first's within the cones'
-/// tolerance), each bounded without a seam edge of its own (neither wraps the axis), the
-/// edge's two vertices on the first surface's seam ruling (within their tolerances), and
-/// the two faces' edges, each enclosed by its control points as an inner loop's are,
-/// leaving a gap round the axis. `None` for any other edge: that is not a failure.
-///
-/// Such a split is the surface's parameterisation, not a feature (module docs): a face that
-/// crosses its surface's seam is split there. One piece can be a sliver beside the seam
-/// whose offset is empty, the other piece's offset running on past it, which the offset
-/// does not take out.
-///
-/// # Errors
-///
-/// Those of the queries of the edge, its faces, their surfaces, edges and vertices, of the
-/// edges' trimmed B-splines, and of placing the turned surface.
-fn seam_split(k: &Kernel, b: &mut Brep, e: EdgeId, open: &[FaceId]) -> Result<Option<SeamSplit>> {
-    let faces = edge::faces(b, e, None)?;
-    let &[f, g] = faces.as_slice() else {
-        return Ok(None);
-    };
-    if f == g || open.contains(&f) || open.contains(&g) {
-        return Ok(None);
-    }
-    let Some(surface) = b.face(f)?.surface.clone() else {
-        return Ok(None);
-    };
-    let SurfaceKind::Cone(cone) = surface.kind() else {
-        return Ok(None);
-    };
-    let rev = cone.rev();
-    let domain = rev.anal_uv_domain.u_interval();
-    if domain.length() < 360.0 {
-        return Ok(None);
-    }
-    match b.face(g)?.surface.as_ref().map(Surface::kind) {
-        Some(SurfaceKind::Cone(other)) if other.approx_eq(cone) => {}
-        _ => return Ok(None),
-    }
-    let position = *rev.position();
-    let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
-        return Ok(None);
-    };
-    if s == z {
-        return Ok(None);
-    }
-    // the seam's ruling: u at the start of the domain, in degrees from the X axis
-    let seam = domain.min().to_radians();
-    let (sin, cos) = det::sin_cos(seam);
-    let ruling = position.x_axis() * cos + position.y_axis() * sin;
-    let across = position.z_axis().cross(ruling);
-    for v in [s, z] {
-        let d = b.vertex(v)?.point - position.origin();
-        let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
-        if d.dot(ruling) <= within || d.dot(across).abs() > within {
-            return Ok(None);
-        }
-    }
-    let mut windows = Vec::new();
-    for face in [f, g] {
-        for fe in face4::edges(b, face, None, false, None)? {
-            if edge::faces(b, fe, None)?.as_slice() == [face] && edge::is_seam(k, b, fe)? {
-                return Ok(None);
-            }
-            match covered(k, b, &position, &[fe])? {
-                Ok(w) => windows.push(w),
-                Err(_) => return Ok(None),
-            }
-        }
-    }
-    let Some(gap) = widest_gap(&mut windows) else {
-        return Ok(None);
-    };
-    let by = (gap.0 + 0.5 * gap.1 - seam).rem_euclid(TURN);
-    Ok(Some(SeamSplit {
-        edge: e,
-        faces: [f, g],
-        ends: [s, z],
-        turned: turned_by(k, &surface, &position, by)?,
-        was: surface,
-    }))
-}
-
 /// The seam split `split` joined on a copy of `b`, which replaces `b` where the join
-/// builds: both faces given the turned surface ([`turn_seam`]), whose seam then crosses
-/// neither, the edge between them taken out, the faces merged ([`p5::remove_topological_joins`],
-/// which takes out only a join that needs no tolerance to grow), and the edge's two vertices
-/// taken out where they split one curve of the joined face's boundary ([`join_split_ends`]).
-/// `None` then; otherwise the cause, and `b` as it was.
+/// builds: both faces given the turned surface, whose seam then crosses neither, and joined
+/// across the edge between them ([`join_across_seam`]). `None` then; otherwise the cause, and
+/// `b` as it was.
 ///
 /// # Errors
 ///
 /// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
 fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Option<SolidError>> {
     let mut trial = b.clone_standing_for_self_keeping_definitions()?;
-    let mut join = || -> Result<()> {
-        for f in split.faces {
-            turn_seam(k, &mut trial, f, split.turned.clone())?;
-        }
-        p5::remove_topological_joins(k, &mut trial, &[split.edge], &split.ends)?;
-        let survivor = split.faces.into_iter().find(|&f| trial.face(f).is_ok());
-        let (true, Some(joined)) = (trial.edge(split.edge).is_err(), survivor) else {
-            return Err(SolidError::Unsupported {
-                operation: OP,
-                reason: "the two faces of a seam split do not join across it",
-            });
-        };
-        join_split_ends(k, &mut trial, joined, &split.ends)
-    };
-    match join() {
-        Ok(()) => {
+    let join = join_across_seam(
+        k,
+        &mut trial,
+        split.edge,
+        split.faces,
+        split.ends,
+        &split.turned,
+    );
+    match join {
+        Ok(_) => {
             *b = trial;
             Ok(None)
         }
@@ -702,20 +597,6 @@ fn torus_chart_in_use(k: &Kernel, b: &Brep, f: FaceId, placed: &Torus, wall: f64
     Ok(false)
 }
 
-/// `surface`, placed by `position`, turned about its axis by `by` radians.
-///
-/// # Errors
-///
-/// Those of placing the surface.
-fn turned_by(k: &Kernel, surface: &Surface, position: &Axis2Placement, by: f64) -> Result<Surface> {
-    let (sin, cos) = det::sin_cos(by);
-    let x = position.x_axis() * cos + position.y_axis() * sin;
-    let turned = Axis2Placement::new(position.origin(), x, position.z_axis().cross(x));
-    let mut placed = surface.clone();
-    placed.transform(k, &Axis2Placement::from_to(position, &turned), None)?;
-    Ok(placed)
-}
-
 /// The arc (start, width) round `position`'s axis that holds the angles of the edges `edges`
 /// (their control points' convex hulls), or why it is not enclosed: an edge without a
 /// trimmed B-spline, a control point on the axis, or angles spanning half a turn or more.
@@ -729,19 +610,7 @@ fn covered(
     position: &Axis2Placement,
     edges: &[EdgeId],
 ) -> Result<std::result::Result<(f64, f64), Leave>> {
-    let mut angles = Vec::new();
-    for &e in edges {
-        let Some(points) = control_points(k, b, e)? else {
-            return Ok(Err(Leave::LoopNotEnclosed));
-        };
-        for p in points {
-            let Some(a) = angle_about(position, p) else {
-                return Ok(Err(Leave::LoopNotEnclosed));
-            };
-            angles.push(a);
-        }
-    }
-    let Some(w) = covering_arc(&mut angles) else {
+    let Some(w) = edges_arc(k, b, position, edges)? else {
         return Ok(Err(Leave::LoopNotEnclosed));
     };
     if w.1 >= PI {
@@ -844,74 +713,6 @@ fn covered_in_pieces(
     Ok(Ok(out))
 }
 
-/// The Euclidean control points of edge `e`'s curve trimmed to the edge, `None` where it has
-/// none or a weight that is not positive (no convex hull to enclose it).
-fn control_points(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Vec<Point3>>> {
-    let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
-        return Ok(None);
-    };
-    let crate::curve::curve::CurveKind::BSpline(c) = curve.kind() else {
-        return Ok(None);
-    };
-    let (points, weights) = c.control_polygon()?;
-    if c.is_rational()? && weights.iter().any(|w| w.is_nan() || *w <= 0.0) {
-        return Ok(None);
-    }
-    Ok(Some(points))
-}
-
-/// The angle of `p` about `position`'s Z axis from its X axis, in `[0, 2π)`; `None` for a
-/// point within a millionth of a unit of the axis.
-fn angle_about(position: &Axis2Placement, p: Point3) -> Option<f64> {
-    let d = p - position.origin();
-    let (x, y) = (d.dot(position.x_axis()), d.dot(position.y_axis()));
-    if det::hypot(x, y) <= 1.0e-6 || !x.is_finite() || !y.is_finite() {
-        return None;
-    }
-    Some(det::atan2(y, x).rem_euclid(TURN))
-}
-
-/// The shortest arc holding every angle of `angles` (sorted in place), as its start and
-/// width; `None` for no angles.
-fn covering_arc(angles: &mut [f64]) -> Option<(f64, f64)> {
-    angles.sort_by(f64::total_cmp);
-    let (first, last) = (*angles.first()?, *angles.last()?);
-    // the widest gap between neighbours, the one round past the last angle included
-    let (mut gap, mut after) = (first + TURN - last, last);
-    for w in angles.windows(2) {
-        if let [a, z] = w {
-            if z - a > gap {
-                gap = z - a;
-                after = *a;
-            }
-        }
-    }
-    // the arc starts where the gap ends
-    let start = (after + gap).rem_euclid(TURN);
-    Some((start, TURN - gap))
-}
-
-/// The widest gap the arcs `windows` (start, width) leave round the turn, as its start and
-/// width; `None` where they cover the turn or there are none.
-fn widest_gap(windows: &mut [(f64, f64)]) -> Option<(f64, f64)> {
-    windows.sort_by(|a, z| a.0.total_cmp(&z.0));
-    let first = windows.first()?.0;
-    // walk the arcs from the first start, a turn round: each gap is from the farthest
-    // end reached so far to the next start, an arc that runs on past the turn reaching
-    // into the walk's start
-    let mut reach = windows.iter().fold(first, |r, &(s, w)| r.max(s + w - TURN));
-    let mut best: Option<(f64, f64)> = None;
-    let mut starts: Vec<(f64, f64)> = windows.to_vec();
-    starts.push((first + TURN, 0.0));
-    for (s, w) in starts {
-        if s > reach && best.is_none_or(|b| s - reach > b.1) {
-            best = Some((reach, s - reach));
-        }
-        reach = reach.max(s + w);
-    }
-    best.map(|(s, w)| (s.rem_euclid(TURN), w))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -922,8 +723,7 @@ mod tests {
     )]
 
     use super::{
-        covering_arc, placement, seams_back, seams_clear_of_loops, turn_on_copy, widest_gap,
-        Clearance, Leave, Placement, TURN,
+        placement, seams_back, seams_clear_of_loops, turn_on_copy, Clearance, Leave, Placement,
     };
     use crate::boolean::api_brep::boolean_difference;
     use crate::kernel::Kernel;
@@ -1049,45 +849,5 @@ mod tests {
         let not_restored = seams_back(&mut k, &mut b, &cleared.turned).unwrap();
         assert!(not_restored.is_empty(), "{not_restored:?}");
         assert!(on_cone(&b, side, &input));
-    }
-
-    /// The arc round three angles is the turn less the widest gap between them, from the
-    /// angle after the gap; across the start of the turn it starts before it.
-    #[test]
-    fn the_covering_arc_skips_the_widest_gap() {
-        let (s, w) = covering_arc(&mut [1.0, 1.5, 2.0]).unwrap();
-        assert!(
-            (s - 1.0).abs() < 1e-12 && (w - 1.0).abs() < 1e-12,
-            "{s} {w}"
-        );
-        let (s, w) = covering_arc(&mut [0.1, TURN - 0.2]).unwrap();
-        assert!(
-            (s - (TURN - 0.2)).abs() < 1e-12 && (w - 0.3).abs() < 1e-12,
-            "{s} {w}"
-        );
-    }
-
-    /// Two arcs leave two gaps: the wider one is found, also when an arc runs past a turn;
-    /// arcs that cover the turn leave none.
-    #[test]
-    fn the_widest_gap_between_arcs() {
-        // [1, 1.5] and [3, 3.5] leave [1.5, 3] and [3.5, 1 + 2 pi]
-        let (s, w) = widest_gap(&mut [(1.0, 0.5), (3.0, 0.5)]).unwrap();
-        assert!(
-            (s - 3.5).abs() < 1e-12 && (w - (TURN - 2.5)).abs() < 1e-12,
-            "{s} {w}"
-        );
-        let (s, w) = widest_gap(&mut [(TURN - 0.5, 1.0), (2.0, 0.5)]).unwrap();
-        assert!(
-            (s - 2.5).abs() < 1e-12 && (w - (TURN - 3.0)).abs() < 1e-12,
-            "{s} {w}"
-        );
-        assert!(widest_gap(&mut [(0.0, 4.0), (3.5, 3.0)]).is_none());
-        // an arc from just under the turn on past its start covers what follows the start
-        let (s, w) = widest_gap(&mut [(0.5, 0.1), (TURN - 0.1, 2.0)]).unwrap();
-        assert!(
-            (s - 1.9).abs() < 1e-12 && (w - (TURN - 2.0)).abs() < 1e-12,
-            "{s} {w}"
-        );
     }
 }

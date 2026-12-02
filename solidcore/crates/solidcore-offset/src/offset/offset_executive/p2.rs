@@ -65,6 +65,11 @@
 //! offset and the API offsets, the source's B-rep tolerance) at or below `SM_EFF_ZERO`,
 //! which upstream sets as the offset B-rep's tolerance (WR-749, UB-291, #2393).
 //!
+//! Not upstream (#24852): a cylindrical inset separated from a planar opening has
+//! an edge envelope instead of a mitre. A cylinder of the wall radius about the
+//! original straight edge joins its normal rail to the trimmed opening. Perpendicular
+//! planar end walls cut that tube in circles; their mitres settle before it is built.
+//!
 //! Cancellation: the solid, extended and shell paths poll the kernel's cancel token (#2136, #2372) per face, edge use, vertex and stitch pass; the static offset's status collapse passes `Cancelled` through, and the shell and offset APIs return `Cancelled`, not `Ok`, under a fired token.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -167,6 +172,17 @@ impl core::fmt::Debug for OffsetNotifications<'_> {
             .field("result_brep", &self.result_brep)
             .finish_non_exhaustive()
     }
+}
+
+/// A planar opening whose neighbouring cylinder's inset has left its plane.
+/// The straight edge generates the missing envelope, a tube of the wall radius.
+struct OpeningTube {
+    edge: EdgeId,
+    open_use: EdgeuseId,
+    wall_direction: Vec3,
+    origin: Vec3,
+    axis: Vec3,
+    into_open: Vec3,
 }
 
 /// Signed distance and independent convex/concave offset choices.
@@ -2006,6 +2022,7 @@ impl OffsetExecutive {
             }
 
             let mut deferred_shell_tangents = Vec::new();
+            let mut opening_tubes = Vec::new();
             for &edgeuse in &mapped {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 let mut radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2023,6 +2040,10 @@ impl OffsetExecutive {
                         continue;
                     };
                     radial = selected;
+                }
+                if let Some(tube) = self.opening_tube(kernel, original, edgeuse, radial)? {
+                    opening_tubes.push(tube);
+                    continue;
                 }
                 if is_shell_tangent(kernel, original, edgeuse, radial)? {
                     deferred_shell_tangents.push((edgeuse, radial));
@@ -2050,6 +2071,11 @@ impl OffsetExecutive {
                     &marked,
                     notifications,
                 )?;
+            }
+
+            for tube in opening_tubes {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                self.build_opening_tube(kernel, &tube, notifications)?;
             }
 
             // Not upstream (WR-346): the offset of an edge along a collapsed face's end now
@@ -2502,8 +2528,9 @@ impl OffsetExecutive {
     /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
     /// vertex the distance from it to the face's new surface (a point drop; a drop that
     /// finds nothing reads as no move, which keeps the vertex). (#24992) A touch whose walls
-    /// on both sides pass within the vertex's tolerance of the point of the new surface
-    /// nearest the vertex is kept whole, and noted (`kept_pinches`) for the edges' trims.
+    /// on both sides (a wall the operation moves too: its new surface) pass within the
+    /// vertex's tolerance of the point of the new surface nearest the vertex is kept whole,
+    /// and noted (`kept_pinches`) for the edges' trims.
     ///
     /// # Errors
     ///
@@ -2559,7 +2586,8 @@ impl OffsetExecutive {
         };
         // (#24992) whether the point of the new surface nearest the vertex lies on every wall
         // across the touch, each extended as the executive extends it far enough to reach
-        // that point (the walls stay; the face slides along them); the vertices where it does
+        // that point (a wall that stays: the face slides along it; a wall moved too: its new
+        // surface); the vertices where it does
         let mut met: Vec<VertexId> = Vec::new();
         let mut walls_meet =
             |k: &Kernel, b: &Brep, f: FaceId, v: VertexId, walls: &[FaceId]| -> Result<bool> {
@@ -2577,8 +2605,18 @@ impl OffsetExecutive {
                 let tolerance = b.vertex(v)?.tolerance;
                 let margin = 2.0 * foot.distance(p);
                 for &g in walls {
-                    let Some(wall) = crate::topology::face::p2::surface(b, g)? else {
-                        return Ok(false);
+                    // (#25285 review) a wall the operation moves too is checked on its new
+                    // surface, the one the result uses, not on the one it leaves
+                    let given = faces
+                        .iter()
+                        .position(|&h| h == g)
+                        .and_then(|i| surfaces.get(i));
+                    let wall = match given {
+                        Some(new) if moved.contains(&g) => new,
+                        _ => match crate::topology::face::p2::surface(b, g)? {
+                            Some(own) => own,
+                            None => return Ok(false),
+                        },
                     };
                     let extended = match super::reach::extended_by_margin(k, wall, margin) {
                         Ok(extended) => extended,
@@ -2874,6 +2912,249 @@ impl OffsetExecutive {
             return Err(defect(OP_EXTENDED, SELF_INTERSECTION_NOT_SKIPPED, SM_ERR));
         }
         Ok(false)
+    }
+
+    /// Decide the edge-envelope event from the definitions, before attempting a mitre.
+    /// A cylinder's inset misses a parallel plane exactly when its radius is smaller
+    /// than the axis-to-plane distance. Its truncated wall then ends on the tube of
+    /// the original edge. Perpendicular planar end faces cut that tube in circles.
+    fn opening_tube(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        first: EdgeuseId,
+        second: EdgeuseId,
+    ) -> Result<Option<OpeningTube>> {
+        use crate::offset::offset_geometry_creation::exact_collinear_line;
+        use crate::surface::surface::SurfaceKind;
+        use crate::topology::{edge, vertex};
+        if !self.inset() || self.operation() == OffsetOperation::LocalOperation {
+            return Ok(None);
+        }
+        let (Some(f), Some(g)) = (eu::face(original, first)?, eu::face(original, second)?) else {
+            return Ok(None);
+        };
+        let (open, wall, open_use, wall_use) = match (
+            self.shell_faces().contains(&f),
+            self.shell_faces().contains(&g),
+        ) {
+            (true, false) => (f, g, first, second),
+            (false, true) => (g, f, second, first),
+            _ => return Ok(None),
+        };
+        let (Some(os), Some(ws)) = (
+            original.face(open)?.surface.as_ref(),
+            original.face(wall)?.surface.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let (SurfaceKind::Plane(plane), SurfaceKind::Cone(cylinder)) = (os.kind(), ws.kind())
+        else {
+            return Ok(None);
+        };
+        if cylinder.semi_angle_deg() != 0.0 {
+            return Ok(None);
+        }
+        let axis = cylinder.rev().position().z_axis();
+        let centre = cylinder.rev().position().origin();
+        let n = plane.position().z_axis();
+        let tol = original.tolerance();
+        let gap = (centre - plane.position().origin()).dot(n).abs();
+        let Some(off_use) = self.offset_edgeuse(wall_use) else {
+            return Ok(None);
+        };
+        let result = present(self.offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+        let Some(off_face) = eu::face(result, off_use)? else {
+            return Ok(None);
+        };
+        let Some(off_surface) = result.face(off_face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let SurfaceKind::Cone(inset) = off_surface.kind() else {
+            return Ok(None);
+        };
+        if inset.base_radius() >= cylinder.base_radius() || gap <= inset.base_radius() + tol {
+            return Ok(None);
+        }
+        if eu2::is_tangent_sector(
+            kernel,
+            original,
+            first,
+            self.tangency_tol_degrees(),
+            false,
+            true,
+        )? {
+            return Ok(None);
+        }
+        let edge = input_edgeuse_edge(original, first, OP_EXTENDED)?;
+        let Some(curve) = original.edge(edge)?.curve.as_ref() else {
+            return Ok(None);
+        };
+        let Some((origin, direction, error)) = exact_collinear_line(curve) else {
+            return Ok(None);
+        };
+        if error > tol
+            || direction.unitize()?.cross(axis).length() > crate::math::EFF_ZERO
+            || n.dot(axis).abs() > crate::math::EFF_ZERO
+        {
+            return Ok(None);
+        }
+        // The two ends have planar neighbours square to the generator. More general
+        // end envelopes require their own intersection events.
+        for v in [
+            edge::start_vertex(original, edge)?,
+            edge::end_vertex(original, edge)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for f in vertex::faces(original, v)? {
+                if f == open || f == wall {
+                    continue;
+                }
+                let Some(s) = original.face(f)?.surface.as_ref() else {
+                    return Ok(None);
+                };
+                let SurfaceKind::Plane(p) = s.kind() else {
+                    return Ok(None);
+                };
+                if p.position().z_axis().cross(axis).length() > crate::math::EFF_ZERO {
+                    return Ok(None);
+                }
+            }
+        }
+        let interval = edge::interval(original, edge)?;
+        let eval = crate::topology::edgeuse::p3::evaluate_binormal(
+            kernel,
+            original,
+            open_use,
+            interval.evaluate(0.5),
+            true,
+            &crate::topology::edgeuse::p3::BinormalOptions::default(),
+        )?;
+        Ok(Some(OpeningTube {
+            edge,
+            open_use,
+            wall_direction: (centre - origin - axis * (centre - origin).dot(axis)).unitize()?,
+            origin,
+            axis,
+            into_open: eval.binormal,
+        }))
+    }
+
+    /// Join the wall's normal rail to the opening's edge-distance rail by an exact
+    /// circular cylinder. Other mitres have settled the two end planes already.
+    fn build_opening_tube(
+        &mut self,
+        kernel: &mut Kernel,
+        tube: &OpeningTube,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::p1::Cone;
+        use crate::surface::surface::Surface;
+        use crate::topology::edge;
+        let open_use = present(
+            self.offset_edgeuse(tube.open_use),
+            OP_EXTENDED,
+            "the opening has no single offset edge use",
+        )?;
+        let distance = self.offset_distance();
+        let mut temporary = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of: notifications.result_key_of,
+        };
+        let mut state = NotifyState::from_kernel_stores(&mut stores);
+        let made = (|| -> Result<Surface> {
+            let result = &mut temporary;
+            let open_edge = input_edgeuse_edge(result, open_use, OP_EXTENDED)?;
+            let a = present(
+                edge::start_vertex(result, open_edge)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let b = present(
+                edge::end_vertex(result, open_edge)?,
+                OP_EXTENDED,
+                EDGE_NO_VERTEX,
+            )?;
+            let project = |p: Vec3| tube.origin + tube.axis * (p - tube.origin).dot(tube.axis);
+            let ca = project(result.vertex(a)?.point);
+            let cb = project(result.vertex(b)?.point);
+            let pa = ca + distance * tube.into_open;
+            let pb = cb + distance * tube.into_open;
+            let height = (cb - ca).dot(tube.axis);
+            let base = if height >= 0.0 { ca } else { cb };
+            let frame =
+                Axis2Placement::from_stored(base, tube.into_open, tube.axis.cross(tube.into_open));
+            let angle = crate::math::det::atan2(
+                tube.axis.dot(tube.into_open.cross(tube.wall_direction)),
+                tube.into_open.dot(tube.wall_direction),
+            )
+            .to_degrees();
+            // The radius and direction come from the definitions, not from a
+            // trimmed rail's endpoints (which carry their own tolerance).
+            let cylinder = Cone::create_canonical_bounded_cylinder(
+                kernel,
+                &frame,
+                distance,
+                angle.min(0.0),
+                angle.max(0.0),
+                height.abs(),
+            )?;
+            let mut surface = Surface::from(cylinder);
+            // A cavity lies outside the edge's tube: its outward normal is inward.
+            surface.reverse(kernel, SurfParamType::U)?;
+            let line = Curve::from(BSplineCurve::create_line_segment(3, pa, pb)?);
+            state.with_kernel_env(kernel, |_kernel, env| {
+                edge::replace_3d_curve(result, open_edge, Some(line), env)?;
+                for (v, point) in [(a, pa), (b, pb)] {
+                    let key_of = env.key_of;
+                    crate::topology::vertex::set_point(
+                        result,
+                        v,
+                        point,
+                        env.records,
+                        env.attributes,
+                        env.context.as_deref_mut(),
+                        key_of(EntityRef::Vertex(v)),
+                        &|vu| key_of(EntityRef::Vertexuse(vu)),
+                    )?;
+                }
+                // The opening's end edges lie on the planar end cuts. Their support
+                // lines stay fixed, but their intervals now end at the tube's rail.
+                let mut ends = BTreeSet::new();
+                for v in [a, b] {
+                    ends.extend(crate::topology::vertex::edges(result, v, None)?);
+                }
+                for e in ends {
+                    if e == open_edge {
+                        continue;
+                    }
+                    let v0 = present(edge::start_vertex(result, e)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+                    let v1 = present(edge::end_vertex(result, e)?, OP_EXTENDED, EDGE_NO_VERTEX)?;
+                    let line = BSplineCurve::create_line_segment(
+                        3,
+                        result.vertex(v0)?.point,
+                        result.vertex(v1)?.point,
+                    )?;
+                    edge::replace_3d_curve(result, e, Some(Curve::from(line)), env)?;
+                }
+                Ok(())
+            })?;
+            Ok(surface)
+        })();
+        self.set_offset_brep(temporary);
+        let surface = made?;
+        let face = self.make_cap_face(kernel, surface, Vec::new(), Vec::new(), &[], &mut state)?;
+        self.relate_edge_face(tube.edge, face);
+        self.push_closing_face(face);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

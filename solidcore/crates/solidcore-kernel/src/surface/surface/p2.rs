@@ -250,10 +250,7 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurvePropertyType};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
-use crate::error::{
-    ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR,
-    SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN,
-};
+use crate::error::{ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::assert_array::labels::DERIV_SURF_DEFINITION_TYPE;
 use crate::geom::assert_array::{AssertArray, AssertReport, ObjectKey, ReportSpec};
@@ -3020,17 +3017,22 @@ impl Surface {
 
     /// Whether an analytic [`Self::step_inversion`] answered
     /// (`SmSurface::STEPInversionAnswered`, the SolidCraft fork's tangency-labs/smlib
-    /// dfc7cb6): it succeeded, or returned `SM_ERR_NOT_WITHIN_TOLERANCE` (the point is off the surface) or
-    /// `SM_ERR_OUTSIDE_OF_DOMAIN` (outside a surface of revolution's sweep). Any other
-    /// status is a failure.
+    /// dfc7cb6): it succeeded, or failed with an answer's cause: the point is off the
+    /// surface ([`SurfaceFailure::PointOffSurface`]) or outside a surface of revolution's
+    /// sweep ([`SurfaceFailure::PointOutsideSweep`]), or their phrase forms. Any other
+    /// cause is a failure.
     #[must_use]
     pub fn step_inversion_answered<T>(status: &Result<T>) -> bool {
         match status {
             Ok(_) => true,
-            // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
             Err(e) => matches!(
-                e.upstream_status(),
-                Some(SM_ERR_NOT_WITHIN_TOLERANCE | SM_ERR_OUTSIDE_OF_DOMAIN)
+                e.surface_failure(),
+                Some(
+                    SurfaceFailure::PointOffSurface
+                        | SurfaceFailure::OffSurface(_)
+                        | SurfaceFailure::PointOutsideSweep
+                        | SurfaceFailure::OutsideDomain(_)
+                )
             ),
         }
     }
@@ -6102,7 +6104,11 @@ fn eval_second_derivatives_with_output(
                     Err(error) => {
                         // SmCone::Evaluate leaves the inherited NURB derivatives in
                         // the caller's buffer when zero-tangent correction fails.
-                        let values = if !step && error.upstream_status() == Some(SM_ERR) {
+                        let values = if !step
+                            && matches!(
+                                error.surface_failure(),
+                                Some(SurfaceFailure::NurbEvaluationFailed)
+                            ) {
                             cone.rev().base().evaluate_with_partial_output(uv, flags).1
                         } else {
                             Vec::new()
@@ -9547,27 +9553,35 @@ mod tests {
         }
     }
 
-    /// #13790: a typed `SM_ERR_NOT_WITHIN_TOLERANCE` or `SM_ERR_OUTSIDE_OF_DOMAIN` that
-    /// replaced an analytic inversion's `Upstream` is the same answer.
+    /// An analytic inversion answers with its cause: the point is off the surface, or
+    /// outside a surface of revolution's sweep. A failure of another cause that records
+    /// the same status is no answer.
     #[test]
-    fn step_inversion_answered_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        for code in [SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN] {
-            let upstream: Result<()> = Err(SolidError::Upstream {
-                operation: "surface::x",
-                code,
-                entity: None,
-            });
-            assert!(Surface::step_inversion_answered(&upstream));
-            for typed in replaced_upstream("surface::x", code, None) {
-                assert!(Surface::step_inversion_answered::<()>(&Err(typed)));
-            }
-            for native in native_failures("surface::x", code) {
-                assert!(!Surface::step_inversion_answered::<()>(&Err(native)));
-            }
+    fn step_inversion_answered_matches_the_inversions_answer() {
+        use crate::error::intersect::IntersectFailure;
+        use crate::error::primitive::PrimitiveFailure;
+        for answer in [
+            SurfaceFailure::PointOffSurface,
+            SurfaceFailure::PointOutsideSweep,
+        ] {
+            let e = SolidError::surface("surface::x", answer);
+            assert!(Surface::step_inversion_answered::<()>(&Err(e)));
         }
-        for other in replaced_upstream("surface::x", SM_ERR, None) {
-            assert!(!Surface::step_inversion_answered::<()>(&Err(other)));
+        let same_status = [
+            SolidError::intersect("surface::x", IntersectFailure::SeamJumpNotSnapped),
+            SolidError::primitive(
+                "surface::x",
+                PrimitiveFailure::HelixDeviates {
+                    deviation: 1e-3,
+                    tolerance: 1e-6,
+                },
+            ),
+        ];
+        for other in same_status {
+            assert!(
+                !Surface::step_inversion_answered::<()>(&Err(other.clone())),
+                "{other:?}"
+            );
         }
     }
 }
