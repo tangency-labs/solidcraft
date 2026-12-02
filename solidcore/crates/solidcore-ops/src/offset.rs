@@ -271,6 +271,9 @@ fn offset_refused(
         // a rounded offset's tube that folds (#13685): the wall is the tube's radius
         OffsetFailure::TubeFolds { largest, .. } => return Error::WallFolds { largest },
         OffsetFailure::WallsTouch { .. } => return Error::WallsTouch,
+        OffsetFailure::SectionOrderLost { distance, limit, .. } => {
+            OffsetRefusal::SectionOrderLost { distance, limit }
+        }
         OffsetFailure::EdgeVanishes { .. } => OffsetRefusal::EdgeVanishes,
         // (the kernel's fold kind also covers an offset not certified regular, which is no
         // fold: its own reason, #14783)

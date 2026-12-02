@@ -1018,17 +1018,15 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     let crest_land = |d: f64| pitch - (high + t * (crest - root) - moved(from(crest, d), d).1);
     for d in [0.3, -0.2] {
         if crest_land(d) <= 0.0 {
-            let why = match offset_faces(&thread, &[pick], TOL, d) {
-                Ok(_) => panic!("the crest land closes by d {d}"),
-                Err(e) => e.to_string(),
+            use solidcore_ops::{Error as OpsError, OffsetRefusal};
+            let error = offset_faces(&thread, &[pick], TOL, d).err().expect("the crest land closes");
+            let Error::Refused(OpsError::OffsetRefused { why: OffsetRefusal::SectionOrderLost { distance, limit: [lo, hi] }, .. }) = error
+            else {
+                panic!("expected a certified land closure: {error}");
             };
-            let (_, interval) = why.split_once("bounded by [").unwrap_or_else(|| panic!("expected a certified land closure: {why}"));
-            let (bounds, _) = interval.split_once(']').unwrap();
-            let (lo, hi) = bounds.split_once(", ").unwrap();
-            let lo = lo.parse::<f64>().unwrap();
-            let hi = hi.parse::<f64>().unwrap();
-            assert!(0.0 < lo && lo <= hi && hi < d.abs(), "{why}");
-            assert!(crest_land(-lo) >= -1e-10 && crest_land(-hi) <= 1e-10, "{why}");
+            assert_eq!(distance, d.abs());
+            assert!(0.0 < lo && lo <= hi && hi < distance, "{error}");
+            assert!(crest_land(-lo) >= -1e-10 && crest_land(-hi) <= 1e-10, "{error}");
             continue;
         }
         let gained = simpson(&|s| moved(s, d).1 * moved(s, d).2, from(root, d), from(crest, d));
