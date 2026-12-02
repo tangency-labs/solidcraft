@@ -299,6 +299,7 @@ use crate::topology::face::p3::create_uv_trim_curves;
 use crate::topology::proto_topology::ProtoGeometry;
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 
+#[cfg(test)]
 use crate::curve::joint_copies::joint_knot_tolerance;
 pub(crate) use crate::curve::joint_copies::remove_joint_copies;
 

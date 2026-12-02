@@ -2606,7 +2606,7 @@ fn make_manifold_in(
 /// # Errors
 ///
 /// Those of the face, face use and shell queries.
-pub(crate) fn alternating_void_flags(b: &Brep) -> Result<Option<BTreeMap<RegionId, bool>>> {
+pub fn alternating_void_flags(b: &Brep) -> Result<Option<BTreeMap<RegionId, bool>>> {
     let Some(infinite) = b.infinite_region() else {
         return Ok(None);
     };
@@ -2647,7 +2647,7 @@ pub(crate) fn alternating_void_flags(b: &Brep) -> Result<Option<BTreeMap<RegionI
 /// # Errors
 ///
 /// Those of [`alternating_void_flags`].
-pub(crate) fn set_alternating_void_flags(b: &mut Brep) -> Result<bool> {
+pub fn set_alternating_void_flags(b: &mut Brep) -> Result<bool> {
     let Some(flags) = alternating_void_flags(b)? else {
         return Ok(false);
     };
@@ -2794,7 +2794,7 @@ pub fn remove_topological_with_notifications(
 
 /// Removes only the named redundant joins and their vertices. A local extension
 /// must leave the trims and isolated loop vertices of unrelated faces in place.
-pub(crate) fn remove_topological_joins(
+pub fn remove_topological_joins(
     k: &mut Kernel,
     b: &mut Brep,
     edges: &[EdgeId],

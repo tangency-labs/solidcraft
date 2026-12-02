@@ -734,8 +734,8 @@ mod rollover_notification_tests {
     #[derive(Debug, Clone, PartialEq)]
     struct Event {
         system: bool,
-        caller: ObjectRef,
-        data: [Option<ObjectRef>; 3],
+        pub caller: ObjectRef,
+        pub data: [Option<ObjectRef>; 3],
         observed_owner: Option<ObjectRef>,
     }
     #[derive(Debug)]

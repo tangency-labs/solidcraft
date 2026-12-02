@@ -2009,7 +2009,7 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for an offset routine that fails with `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
+    pub fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

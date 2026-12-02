@@ -705,7 +705,7 @@ pub enum NamingScheme {
 /// The identity `entity` owns geometry under in a B-rep of naming `naming` that
 /// records `recorded` for it: [`Brep::owner_identity`] without the B-rep.
 #[must_use]
-pub(crate) fn owner_identity_of(
+pub fn owner_identity_of(
     naming: NamingScheme,
     recorded: Option<crate::geom::object::ObjectRef>,
     entity: EntityRef,
@@ -722,7 +722,7 @@ pub(crate) fn owner_identity_of(
 /// ([`brep_cache::arena_identity`]) for edges, faces, vertices and the B-rep, and the
 /// notification identity for the other entities (edge uses among them).
 #[must_use]
-pub(crate) fn scheme_owner_identity(
+pub fn scheme_owner_identity(
     naming: NamingScheme,
     entity: EntityRef,
 ) -> crate::geom::object::ObjectRef {
@@ -889,7 +889,7 @@ impl TrimCoverRaises {
 /// the crate an edit is rolled back by [`Brep::with_rollback`], which can only put it back
 /// where it was taken.
 #[derive(Debug)]
-pub(crate) struct Snapshot(Brep);
+pub struct Snapshot(Brep);
 
 impl Brep {
     /// The copy constructor; with `share` the edge and edge use arenas (the bulk of a
@@ -1222,23 +1222,20 @@ impl Brep {
 
     /// Producer-supplied owner identity recorded when geometry was bound to `entity`.
     #[must_use]
-    pub(crate) fn geometry_owner_key(
-        &self,
-        entity: EntityRef,
-    ) -> Option<crate::geom::object::ObjectRef> {
+    pub fn geometry_owner_key(&self, entity: EntityRef) -> Option<crate::geom::object::ObjectRef> {
         self.geometry_owner_keys.get(&entity).copied()
     }
 
     /// All producer-supplied geometry owner identities recorded on this B-rep.
     #[must_use]
-    pub(crate) const fn geometry_owner_keys(
+    pub const fn geometry_owner_keys(
         &self,
     ) -> &std::collections::BTreeMap<EntityRef, crate::geom::object::ObjectRef> {
         self.geometry_owner_keys.inner()
     }
 
     /// Updates or clears the producer-supplied geometry owner identity of `entity`.
-    pub(crate) fn set_geometry_owner_key(
+    pub fn set_geometry_owner_key(
         &mut self,
         entity: EntityRef,
         owner: Option<crate::geom::object::ObjectRef>,
@@ -1389,7 +1386,7 @@ impl Brep {
     ///
     /// Those of [`Brep::clone_standing_for_self`] and of the cache copies (a trimmed
     /// surface cache in use).
-    pub(crate) fn clone_for_trial(&self) -> Result<Self> {
+    pub fn clone_for_trial(&self) -> Result<Self> {
         self.trial_copy(false)
     }
 
@@ -1401,7 +1398,7 @@ impl Brep {
     /// # Errors
     ///
     /// Those of [`Brep::clone_for_trial`].
-    pub(crate) fn clone_for_trial_keeping_definitions(&self) -> Result<Self> {
+    pub fn clone_for_trial_keeping_definitions(&self) -> Result<Self> {
         self.trial_copy(true)
     }
 
@@ -1459,7 +1456,7 @@ impl Brep {
     /// `Unsupported` while a face's surface owner is cleared (inside a running
     /// `CreateUVTrimCurves`, a state no snapshot puts back); those of the geometry copies
     /// (geometry nested deeper than `MAX_GEOMETRY_NESTING`). Nothing is changed.
-    pub(crate) fn snapshot(&self) -> Result<Snapshot> {
+    pub fn snapshot(&self) -> Result<Snapshot> {
         if !self.surface_owner_cleared.is_empty() {
             return Err(SolidError::Unsupported {
                 operation: "topology::Brep::snapshot",
@@ -1516,7 +1513,7 @@ impl Brep {
     /// Puts back `saved`, a [`Brep::snapshot`] of the B-rep in this place taken earlier:
     /// the B-rep is again the value it was when `saved` was taken (not upstream: an
     /// operation's rollback). What the operation made in between is dropped.
-    pub(crate) fn restore(&mut self, saved: Snapshot) {
+    pub fn restore(&mut self, saved: Snapshot) {
         *self = saved.0;
     }
 
@@ -2018,12 +2015,12 @@ impl Brep {
     }
 
     /// Sets [`Brep::trim_cover_raises`].
-    pub(crate) fn set_trim_cover_raises(&mut self, raises: TrimCoverRaises) {
+    pub fn set_trim_cover_raises(&mut self, raises: TrimCoverRaises) {
         *self.trim_cover_raises = raises;
     }
 
     /// Replaces the attribute store (keyed by [`loopuse::notify_ref`]).
-    pub(crate) fn set_attributes(&mut self, attributes: AttributeStore) {
+    pub fn set_attributes(&mut self, attributes: AttributeStore) {
         *self.attributes = attributes;
     }
 

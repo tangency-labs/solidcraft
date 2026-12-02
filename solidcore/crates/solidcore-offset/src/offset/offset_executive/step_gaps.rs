@@ -3469,19 +3469,19 @@ impl OffsetExecutive {
         edgeuse: Option<EdgeuseId>,
         at: Option<Point3>,
     ) -> Site {
-        Site {
-            edge: edgeuse.and_then(|u| {
-                self.original_edge(original, offset, u)
-                    .ok()
-                    .flatten()
-                    .map(TargetEdge::of_target)
-            }),
-            face: self
-                .original_face(original, face)
-                .map(TargetFace::of_target),
-            at,
-            ..Site::default()
-        }
+        // `Site` is the kernel's and not exhaustive: filled field by field from outside it.
+        let mut site = Site::default();
+        site.edge = edgeuse.and_then(|u| {
+            self.original_edge(original, offset, u)
+                .ok()
+                .flatten()
+                .map(TargetEdge::of_target)
+        });
+        site.face = self
+            .original_face(original, face)
+            .map(TargetFace::of_target);
+        site.at = at;
+        site
     }
 
     /// The original face offset face `face` was made from, where it maps to one.

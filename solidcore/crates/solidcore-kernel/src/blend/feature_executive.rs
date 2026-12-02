@@ -984,7 +984,7 @@ fn open_loop_edge(feature: &Feature) -> Option<EdgeId> {
 /// Whether `error` is the open-base refusal (not upstream, WR-656) of
 /// [`FeatureExecutive::do_defeature`]: the kept feature's limit when its construction said
 /// (#3218), else `SM_ERR`, at its open loop edge.
-pub(crate) fn is_open_base_refusal(error: &SolidError) -> bool {
+pub fn is_open_base_refusal(error: &SolidError) -> bool {
     match error {
         // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
         e if e.upstream_status() == Some(SM_ERR)
@@ -2861,7 +2861,7 @@ fn cc_curve<'c>(
 /// `CopyFaces` from one B-rep into another with both B-reps' own attributes
 /// ([`crate::topology::brep::p2::CopyNotifyState`]): each attribute goes to the new
 /// objects as its behaviour says (`SM_NO_COPY`), as upstream's live on the objects.
-pub(crate) fn copy_faces_carrying(
+pub fn copy_faces_carrying(
     k: &mut Kernel,
     src: &mut Brep,
     faces: &[FaceId],

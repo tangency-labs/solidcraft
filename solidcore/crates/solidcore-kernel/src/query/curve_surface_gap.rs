@@ -2473,7 +2473,7 @@ pub(crate) fn curve_face_gap_bound_within_counted(
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
-pub(crate) fn curve_surface_gap_bound_within(
+pub fn curve_surface_gap_bound_within(
     k: &Kernel,
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,

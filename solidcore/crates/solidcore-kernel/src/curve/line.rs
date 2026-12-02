@@ -237,7 +237,7 @@ pub struct LineLineIntersection<O> {
 #[derive(Debug, Clone)]
 pub struct Line {
     /// The `SmBSplineCurve` part (dimension, NURB, form flags).
-    pub(crate) base: BSplineCurve,
+    pub base: BSplineCurve,
     /// `m_vLinePoint`.
     point: Point3,
     /// `m_vLineVector` (unit).
@@ -569,7 +569,7 @@ impl Line {
     }
 
     /// The `SmBSplineCurve` base object, mutable (for the base-class edits).
-    pub(crate) fn base_mut(&mut self) -> &mut BSplineCurve {
+    pub fn base_mut(&mut self) -> &mut BSplineCurve {
         &mut self.base
     }
 
@@ -961,7 +961,7 @@ impl Line {
     /// coordinate by at most `γ_3 (|P| + |s scale V|)`. Both terms are widened by their own
     /// rounding. `None` for numbers not finite.
     #[must_use]
-    pub(crate) fn segment_over(&self, interval: &Extent1d) -> Option<[(Point3, f64); 2]> {
+    pub fn segment_over(&self, interval: &Extent1d) -> Option<[(Point3, f64); 2]> {
         let end = |t: f64| {
             let q = self.evaluate_point(t);
             let e = self.point_error(t)?;

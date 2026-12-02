@@ -246,7 +246,7 @@ pub struct Coincidence {
 #[derive(Debug, Clone)]
 pub struct Cone {
     /// The `SmSurfOfRevolution` base object.
-    pub(crate) rev: SurfOfRevolution,
+    pub rev: SurfOfRevolution,
     /// `m_dBaseRadius`: the radius at the origin.
     pub(crate) base_radius: f64,
     /// `m_dSemiAngleDeg`: the angle from the axis to the surface, in degrees
@@ -255,7 +255,7 @@ pub struct Cone {
     /// `m_bInsideOut`: the NURB's linear direction runs from the top to the bottom.
     pub(crate) inside_out: bool,
     /// The object is an `SmCylinder`.
-    pub(crate) cylinder: bool,
+    pub cylinder: bool,
 }
 
 /// Whether an unbounded cone's height maps onto its NURB's linear interval as a bounded
@@ -1188,7 +1188,7 @@ impl Cone {
     /// Not upstream: the tangent of the semi-angle, the radius's slope along the axis as
     /// [`Self::radius`] takes it (the stored angle's, not a difference of two radii).
     #[must_use]
-    pub(crate) fn tan_semi_angle(&self) -> f64 {
+    pub fn tan_semi_angle(&self) -> f64 {
         det::tan(deg2rad(self.semi_angle_deg))
     }
 

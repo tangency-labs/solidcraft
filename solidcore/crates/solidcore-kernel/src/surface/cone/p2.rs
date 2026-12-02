@@ -912,7 +912,7 @@ impl Cone {
     /// # Errors
     ///
     /// Those of [`Self::height`] and [`Self::truncated_at_apex`].
-    pub(crate) fn moved_along_axis_to_apex(&self, k: &Kernel, shift: f64) -> Result<Option<Self>> {
+    pub fn moved_along_axis_to_apex(&self, k: &Kernel, shift: f64) -> Result<Option<Self>> {
         let (bot, top) = (self.bot_radius(), self.top_radius());
         // radii that narrow toward one end, neither below 0
         if self.cylinder

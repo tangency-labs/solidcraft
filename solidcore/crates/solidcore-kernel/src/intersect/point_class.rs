@@ -2390,7 +2390,7 @@ fn live_surface_global_point_solve(
 ///
 /// Those of the point solve, the cache lookup and the classification.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn live_owned_surface_global_point_solve(
+pub fn live_owned_surface_global_point_solve(
     k: &Kernel,
     surface: &Surface,
     b: &mut Brep,

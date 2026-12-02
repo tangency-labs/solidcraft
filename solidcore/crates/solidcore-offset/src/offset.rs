@@ -4,7 +4,7 @@
 //! `SmOffsetCurve` in `source/SMLib`, and the offset/shell entry points of
 //! `SM_API/SmApiBrep`.
 
-pub mod construction;
+pub use solidcore_kernel::offset::construction;
 pub mod curve_on_surfaces;
 pub mod draft;
 pub mod offset_executive;

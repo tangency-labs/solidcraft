@@ -50,11 +50,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 /// # Errors
 ///
 /// Those of the knot and control-point queries and of the removal.
-pub(crate) fn remove_joint_copies(
-    curve: &mut BSplineCurve,
-    at: f64,
-    most: usize,
-) -> Result<(usize, f64)> {
+pub fn remove_joint_copies(curve: &mut BSplineCurve, at: f64, most: usize) -> Result<(usize, f64)> {
     let (knots, multiplicities) = curve.knots(None)?;
     let Some(times) = knots
         .iter()
@@ -82,7 +78,7 @@ pub(crate) fn remove_joint_copies(
 /// # Errors
 ///
 /// Those of the control-point queries.
-pub(crate) fn joint_knot_tolerance(curve: &BSplineCurve) -> Result<f64> {
+pub fn joint_knot_tolerance(curve: &BSplineCurve) -> Result<f64> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     for i in 0..curve.number_control_points()? {

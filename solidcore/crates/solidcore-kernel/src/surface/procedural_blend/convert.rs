@@ -1121,7 +1121,7 @@ fn recertify_remembered(
 /// written. A sheet whose record cannot be written keeps nothing (its writer then says why).
 ///
 /// [`sheet_bound`]: crate::surface::offset_definition::sheet_bound
-pub(crate) fn remember_offset_sheet_proof(
+pub fn remember_offset_sheet_proof(
     k: &Kernel,
     definition: &OffsetDefinition,
     net: &BSplineSurface,

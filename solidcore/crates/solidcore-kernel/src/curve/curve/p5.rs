@@ -3539,7 +3539,7 @@ mod tests {
     #[test]
     fn optional_finite_proof_preserves_empty_and_populated_source_memos() {
         use crate::geom::context::ProofWork;
-        type Snapshot = Option<(usize, Option<(CurveMemoKey, usize, usize, String)>)>;
+        pub type Snapshot = Option<(usize, Option<(CurveMemoKey, usize, usize, String)>)>;
         fn snapshot(curve: &Curve) -> Snapshot {
             let slot = curve.memo().0.get()?;
             let state = slot.lock().unwrap();

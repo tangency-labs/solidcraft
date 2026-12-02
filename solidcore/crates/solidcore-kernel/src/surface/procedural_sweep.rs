@@ -1195,7 +1195,7 @@ impl ProceduralSweep {
     /// # Errors
     ///
     /// Those of [`PathMotion::create_exact`].
-    pub(crate) fn create_path_exact(
+    pub fn create_path_exact(
         profile: &BSplineCurve,
         path: &BSplineCurve,
         start_normal: Vec3,

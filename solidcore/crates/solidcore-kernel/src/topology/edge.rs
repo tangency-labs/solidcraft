@@ -2724,6 +2724,7 @@ pub struct NotificationStores<'a> {
     /// The actual attribute store of the notified objects.
     pub attributes: &'a mut AttributeStore,
     /// The identity each topology entity is notified under.
+    /// The notification key of an entity.
     pub key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
 }
 
@@ -2771,16 +2772,17 @@ enum NotifyContext<'a> {
 
 /// Reborrowed notification data shared by legacy and kernel-context algorithms.
 /// The kernel variant never retains a borrow of the kernel or its context.
-pub(crate) struct NotifyState<'a> {
+pub struct NotifyState<'a> {
     pub(crate) records: &'a mut crate::topology::topology::NotifyRecords,
     pub(crate) attributes: &'a mut AttributeStore,
-    pub(crate) key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
+    /// The notification key of an entity.
+    pub key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
     context: NotifyContext<'a>,
 }
 
 impl<'a> NotifyState<'a> {
     /// Reborrows the environment without changing its explicit context choice.
-    pub(crate) fn from_env(env: &'a mut NotifyEnv<'_>) -> Self {
+    pub fn from_env(env: &'a mut NotifyEnv<'_>) -> Self {
         Self {
             records: &mut *env.records,
             attributes: &mut *env.attributes,
@@ -2790,7 +2792,7 @@ impl<'a> NotifyState<'a> {
     }
 
     /// Uses these stores with the kernel passed to each notification boundary.
-    pub(crate) fn from_kernel_stores(stores: &'a mut NotificationStores<'_>) -> Self {
+    pub fn from_kernel_stores(stores: &'a mut NotificationStores<'_>) -> Self {
         Self {
             records: &mut *stores.records,
             attributes: &mut *stores.attributes,
@@ -2800,10 +2802,7 @@ impl<'a> NotifyState<'a> {
     }
 
     /// Changes only entity identity; data and context selection are reborrowed.
-    pub(crate) fn rekey<'b>(
-        &'b mut self,
-        key_of: &'b dyn Fn(EntityRef) -> ObjectRef,
-    ) -> NotifyState<'b> {
+    pub fn rekey<'b>(&'b mut self, key_of: &'b dyn Fn(EntityRef) -> ObjectRef) -> NotifyState<'b> {
         NotifyState {
             records: &mut *self.records,
             attributes: &mut *self.attributes,
@@ -2816,7 +2815,7 @@ impl<'a> NotifyState<'a> {
     }
 
     /// Binds a short-lived environment to the actual selected context.
-    pub(crate) fn with_env<T>(
+    pub fn with_env<T>(
         &mut self,
         kernel: &mut Kernel,
         run: impl FnOnce(&mut NotifyEnv<'_>) -> Result<T>,
@@ -2827,7 +2826,7 @@ impl<'a> NotifyState<'a> {
     /// Compatibility bridge for algorithms whose legacy API has no mutable kernel.
     /// Only the kernel-bound variant requires `kernel_context`; external `None`
     /// remains a genuine context-free notification, even when a kernel is supplied.
-    pub(crate) fn with_context<T>(
+    pub fn with_context<T>(
         &mut self,
         kernel_context: Option<&mut Context>,
         run: impl FnOnce(&mut NotifyEnv<'_>) -> Result<T>,
@@ -2849,7 +2848,7 @@ impl<'a> NotifyState<'a> {
     /// Like [`Self::with_env`] for an edit that also needs the kernel: a kernel-bound
     /// state lends the kernel context for the edit
     /// ([`Context::with_notification_context`]); an external one keeps its context.
-    pub(crate) fn with_kernel_env<T>(
+    pub fn with_kernel_env<T>(
         &mut self,
         kernel: &mut Kernel,
         run: impl FnOnce(&mut Kernel, &mut NotifyEnv<'_>) -> Result<T>,
@@ -3462,18 +3461,29 @@ fn blend_edgeuse_unless(
     Ok(Ok(cur0))
 }
 
-#[cfg(test)]
-pub(crate) mod notification_test_support {
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    dead_code,
+    missing_docs,
+    reason = "test support: test code, built outside `cfg(test)` only for the unit tests of the layer crates above"
+)]
+pub mod notification_test_support {
     use super::*;
     use crate::geom::context::NotifyCallback;
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct Event {
-        pub(crate) callback: &'static str,
-        pub(crate) operation: NotifyOperation,
-        pub(crate) caller: ObjectRef,
-        pub(crate) data: [Option<ObjectRef>; 3],
+    pub struct Event {
+        pub callback: &'static str,
+        pub operation: NotifyOperation,
+        pub caller: ObjectRef,
+        pub data: [Option<ObjectRef>; 3],
     }
 
     #[derive(Debug)]
@@ -3505,7 +3515,7 @@ pub(crate) mod notification_test_support {
         }
     }
 
-    pub(crate) fn install(context: &mut Context) -> Arc<Mutex<Vec<Event>>> {
+    pub fn install(context: &mut Context) -> Arc<Mutex<Vec<Event>>> {
         let events = Arc::new(Mutex::new(Vec::new()));
         context.set_user_notify_callback(Some(Box::new(Callback {
             name: "user",

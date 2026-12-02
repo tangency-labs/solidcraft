@@ -1414,7 +1414,7 @@ impl Surface {
     }
 
     /// Keeps `sweep` as the definition of this surface, its net (#2572).
-    pub(crate) fn set_sweep_definition(&mut self, sweep: ProceduralSweep) {
+    pub fn set_sweep_definition(&mut self, sweep: ProceduralSweep) {
         self.definition = Some(Box::new(KeptDefinition::Sweep(sweep)));
     }
 
@@ -1440,7 +1440,7 @@ impl Surface {
 
     /// Keeps `draft` as the definition of this surface, a drafted face's
     /// ([`crate::offset::draft`]).
-    pub(crate) fn set_draft_definition(
+    pub fn set_draft_definition(
         &mut self,
         draft: crate::offset::draft::definition::DraftDefinition,
     ) {
@@ -1466,7 +1466,7 @@ impl Surface {
     }
 
     /// Drops any definition this surface keeps.
-    pub(crate) fn clear_definition(&mut self) {
+    pub fn clear_definition(&mut self) {
         self.definition = None;
     }
 
@@ -4808,7 +4808,7 @@ impl Surface {
 ///
 /// A missing common ellipse support, unavailable certified curve bounds, or a
 /// degenerate or nonfinite canvas; errors from the curve bounds.
-pub(crate) fn plane_on_ellipses(k: &Kernel, curves: &[Curve]) -> Result<Surface> {
+pub fn plane_on_ellipses(k: &Kernel, curves: &[Curve]) -> Result<Surface> {
     const OP: &str = "surface::plane_on_ellipses";
     let frame = common_ellipse_plane(curves)?
         .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::NoCommonEllipsePlane))?;

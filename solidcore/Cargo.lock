@@ -426,6 +426,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-kernel",
+ "solidcore-offset",
 ]
 
 [[package]]
@@ -459,6 +460,14 @@ dependencies = [
  "serde_json",
  "spade",
  "thiserror",
+]
+
+[[package]]
+name = "solidcore-offset"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "solidcore-kernel",
 ]
 
 [[package]]

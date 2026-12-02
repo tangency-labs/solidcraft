@@ -856,7 +856,7 @@ fn copy_trim_cover_raises(
 /// notification names (e.g. both vertices of `SqueezeEdge`'s `SM_NO_MERGE_IN_BREP`).
 /// Every edit seeds them ([`with_caller_identities`]), as a B-rep built upstream
 /// already has them; a record the caller keeps is left as it is.
-pub(crate) fn seed_records(
+pub fn seed_records(
     records: &mut crate::topology::topology::NotifyRecords,
     b: &Brep,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
@@ -1564,7 +1564,7 @@ pub(crate) fn kernel_named_edit<R>(
 /// # Errors
 ///
 /// None in practice: the ids walked are `b`'s own.
-pub(crate) fn rebind_geometry_owners(
+pub fn rebind_geometry_owners(
     b: &mut Brep,
     session: impl Fn(EntityRef) -> ObjectRef,
     to: impl Fn(EntityRef) -> ObjectRef,
@@ -5763,7 +5763,7 @@ fn squeeze_loops(
 /// # Errors
 ///
 /// [`SolidError::Unported`] from a surface of revolution's `MakeNurb`.
-pub(crate) fn with_nurb<'a>(k: &Kernel, s: &'a Surface) -> Result<Option<Cow<'a, BSplineSurface>>> {
+pub fn with_nurb<'a>(k: &Kernel, s: &'a Surface) -> Result<Option<Cow<'a, BSplineSurface>>> {
     // a cone, sphere, torus or surface of revolution makes its NURB on the surface and
     // keeps it (`Surface::kind_with_nurb`, status ignored)
     if let Some(base) = s.revolution_base_with_nurb(k)? {

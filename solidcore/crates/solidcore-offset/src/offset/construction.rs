@@ -21,5 +21,5 @@
 //!
 //! Deviations: not upstream.
 
-pub mod bernstein;
-pub mod sheets;
+pub use solidcore_kernel::offset::construction::bernstein;
+pub use solidcore_kernel::offset::construction::sheets;

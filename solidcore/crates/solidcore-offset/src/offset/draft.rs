@@ -55,7 +55,9 @@
 //! frame on its positive neutral circle: fitted end circles supply parameter conventions,
 //! while [`AnalyticSupport::build`] certifies the intended support on the edited form.
 
+#[cfg(test)]
 use crate::blend::fillet_section::interval::Ivl;
+#[cfg(test)]
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{offset::OffsetFailure, Failure};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -67,21 +69,24 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::nurbs::srf_tool::p1::insert_knots;
-use crate::offset::construction::sheets::{
-    certified_offset, certify_regular, offset_bound, Regularity,
-};
+use crate::offset::construction::sheets::{certified_offset, certify_regular, Regularity};
+#[cfg(test)]
 use crate::surface::cone::Cone;
+#[cfg(test)]
 use crate::surface::implicit::lies_on;
+#[cfg(test)]
 use crate::surface::implicit::Implicit;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::{Brep, FaceId};
 use crate::{Result, SolidError};
 
-pub mod definition;
 pub(crate) use definition::net_sense;
-use definition::{cone_draft, plane_draft, proved_sign, wall_distance, wall_of, wall_target, OP};
+#[cfg(test)]
+use definition::proved_sign;
+use definition::{cone_draft, plane_draft, wall_distance, wall_of, wall_target, OP};
 pub use definition::{Draft, DraftDefinition, DraftRefusal};
+pub use solidcore_kernel::offset::draft::definition;
 
 /// The knots of `from` past those of `to`, interior values only, each as many times as
 /// `from` has it more than `to` (to make `to`'s knot vector hold `from`'s).

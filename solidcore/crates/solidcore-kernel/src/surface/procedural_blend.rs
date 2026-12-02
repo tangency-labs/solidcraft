@@ -338,7 +338,7 @@ pub struct BlendDefinition {
     /// `m_apSeed`: the feet's uv on each support, over s.
     pub(crate) seeds: [BSplineCurve; 2],
     /// `m_dBound`: the net's certified distance from the definition, > 0.
-    pub(crate) bound: f64,
+    pub bound: f64,
     /// A chamfer's sizes (order 0 only; not the fork's, #2486): what its offsets were
     /// asked as.
     pub(crate) chamfer: Option<ChamferDefinition>,
@@ -414,9 +414,9 @@ pub struct BlendDefinitionInput<'a> {
 #[derive(Debug, Clone)]
 pub struct ProceduralBlend {
     /// The net: the certified B-spline approximation (the base class).
-    pub(crate) net: BSplineSurface,
+    pub net: BSplineSurface,
     /// The definition.
-    pub(crate) def: BlendDefinition,
+    pub def: BlendDefinition,
 }
 
 impl ProceduralBlend {
@@ -824,7 +824,7 @@ impl ProceduralBlend {
     }
 
     /// The net, mutably.
-    pub(crate) fn net_mut(&mut self) -> &mut BSplineSurface {
+    pub fn net_mut(&mut self) -> &mut BSplineSurface {
         &mut self.net
     }
 

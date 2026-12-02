@@ -2234,8 +2234,21 @@ mod blend;
 mod local_iso;
 mod measure;
 mod sides;
-pub(crate) use sides::round_the_axis;
+pub use sides::round_the_axis;
 pub use sides::{ExtendedSides, SideExtension};
 
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    dead_code,
+    missing_docs,
+    reason = "test support: test code, built outside `cfg(test)` only for the unit tests of the layer crates above"
+)]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;

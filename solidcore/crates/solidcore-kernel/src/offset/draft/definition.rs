@@ -20,7 +20,8 @@ use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::{Result, SolidError};
 
-pub(super) const OP: &str = "offset::draft";
+/// The operation a draft's failures name.
+pub const OP: &str = "offset::draft";
 
 const OP_RECERTIFY: &str = "offset::draft::DraftDefinition::recertify";
 
@@ -77,7 +78,7 @@ fn ivl3_cross(a: Ivl3, b: Ivl3) -> Ivl3 {
 
 /// The sign of the exact value an interval holds: `Some(1.0)` or `Some(-1.0)` when the
 /// interval proves it, `None` when it holds 0 (or is not a number).
-pub(super) fn proved_sign(x: Ivl) -> Option<f64> {
+pub fn proved_sign(x: Ivl) -> Option<f64> {
     if above(x.lo, 0.0) {
         Some(1.0)
     } else if above(0.0, x.hi) {
@@ -94,7 +95,8 @@ pub struct Draft {
     neutral_origin: Point3,
     neutral_normal: Vec3,
     pull: Vec3,
-    pub(crate) angle: f64,
+    /// The draft angle, in radians.
+    pub angle: f64,
 }
 
 /// Why a face cannot be drafted.
@@ -264,15 +266,18 @@ impl Draft {
 /// A plane's drafted plane: the hinge's point and unit direction, the turn about it that
 /// leaves the face at the draft angle to the pull, and the drafted unit normal.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PlaneDraft {
-    pub(crate) hinge: Point3,
-    pub(crate) axis: Vec3,
-    pub(crate) turn: f64,
+pub struct PlaneDraft {
+    /// A point of the hinge.
+    pub hinge: Point3,
+    /// The hinge's unit direction.
+    pub axis: Vec3,
+    /// The turn about the hinge, in radians.
+    pub turn: f64,
     normal: Vec3,
 }
 
 /// The plane through `origin` with outward unit normal `n` drafted by `draft`.
-pub(super) fn plane_draft(
+pub fn plane_draft(
     origin: Point3,
     n: Vec3,
     draft: &Draft,
@@ -335,17 +340,21 @@ pub(super) fn plane_draft(
 /// cone's axis (1) or against it (−1), and `lean`, the face looking away from the axis (1)
 /// or towards it (−1).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ConeDraft {
+pub struct ConeDraft {
     /// The cone's own unit axis, the way the pull runs (the pull is along it within the
     /// capi's 1e-9; the drafted cone is about the cone's axis, so it stays a cone).
-    pub(crate) along: Vec3,
-    pub(crate) centre: Point3,
+    pub along: Vec3,
+    /// The centre of the cone's circle on the neutral plane.
+    pub centre: Point3,
     v0: f64,
-    pub(crate) r0: f64,
-    pub(crate) slope: f64,
+    /// The radius on the neutral plane.
+    pub r0: f64,
+    /// The slope of the radius along the pull.
+    pub slope: f64,
     turned: f64,
     sense: f64,
-    pub(crate) lean: f64,
+    /// Which way the drafted face leans: away from the axis (+1) or towards it (-1).
+    pub lean: f64,
 }
 
 /// The sign of `r . (S_u x S_v)` on the net `net` of a surface about the axis through
@@ -371,7 +380,7 @@ pub(crate) struct ConeDraft {
 /// # Errors
 ///
 /// Those of reading the net's knots and control points.
-pub(crate) fn net_sense(
+pub fn net_sense(
     net: &BSplineSurface,
     on_axis: Point3,
     x_axis: Vec3,
@@ -443,7 +452,7 @@ pub(crate) fn net_sense(
 
 /// The cone `cone` drafted by `draft`, `outward` whether the face's outer faceuse runs with
 /// the surface's normal.
-pub(super) fn cone_draft(
+pub fn cone_draft(
     cone: &Cone,
     outward: bool,
     draft: &Draft,
@@ -636,22 +645,22 @@ const WALL_MARGIN: f64 = 0.125;
 
 /// The bound a drafted extrusion's wall is built and certified to: a tenth of the kernel's
 /// zone tolerance, as a blend's spans are (`target = 0.1 * tol`).
-pub(super) fn wall_target(k: &Kernel) -> f64 {
+pub fn wall_target(k: &Kernel) -> f64 {
     0.1 * k.tolerances.zone_tol_3d
 }
 
 /// The source of a drafted extrusion's wall ([`wall_of`]): the face's surface, a surface
 /// swept straight along the pull, as its net with the straight direction as v (two columns),
 /// continued straight to the wall's two rows.
-pub(crate) struct Wall {
+pub struct Wall {
     /// The source's net continued to `[v_a, v_b]`, its straight direction v.
-    pub(crate) net: Nurb,
+    pub net: Nurb,
     /// Whether the source's straight direction is its u (the net above is its transpose).
-    pub(crate) swapped: bool,
+    pub swapped: bool,
     /// The signed distances along the net's normal (`S_u x S_v`) of the two rows'
     /// sections: `-h tan(angle)` outward, `h` a row's height along the pull above the
     /// neutral plane.
-    pub(crate) d: [f64; 2],
+    pub d: [f64; 2],
     /// The rounding of continuing the source's rows to the wall's.
     rounding: f64,
 }
@@ -678,7 +687,7 @@ fn euclid(c: CPoint) -> Point3 {
 ///
 /// Those of the source's NURB form and of making the net. A source that is not such a
 /// sweep, or a neutral plane not across the pull, is an `Ok(Err(refusal))`.
-pub(super) fn wall_of(
+pub fn wall_of(
     k: &Kernel,
     source: &Surface,
     outward: bool,
@@ -816,7 +825,7 @@ pub(super) fn wall_of(
 /// # Errors
 ///
 /// `InvalidInput` for a net not of that shape; those of [`offset_bound`].
-pub(super) fn wall_distance(k: &Kernel, wall: &Wall, net: &Nurb) -> Result<f64> {
+pub fn wall_distance(k: &Kernel, wall: &Wall, net: &Nurb) -> Result<f64> {
     let shape = |why| SolidError::invalid_input(OP, why);
     let (pg, qg) = net.degrees();
     if qg != 1 || net.m() != 1 || net.v_knots() != wall.net.v_knots() || net.is_rational() {
