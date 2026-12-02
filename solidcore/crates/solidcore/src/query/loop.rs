@@ -78,7 +78,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, WriteStamps};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Upper bound of the steps along one edge use and of the re-evaluations of one step
 /// (upstream's infinite-loop guards).
@@ -1341,7 +1341,7 @@ fn evaluates_everywhere(knots: &[f64], p: usize) -> bool {
 /// once for each B-rep state. Clearing it changes no result, only speed.
 #[derive(Debug, Default)]
 pub(crate) struct WindingHullMemo {
-    breps: Vec<(WriteStamps, HashMap<LoopId, Option<WindingHull>>)>,
+    breps: VecDeque<(WriteStamps, HashMap<LoopId, Option<WindingHull>>)>,
 }
 
 /// The most B-rep states [`WindingHullMemo`] keeps; the oldest goes first. A boolean reads
@@ -1365,9 +1365,9 @@ impl WindingHullMemo {
             at
         } else {
             if self.breps.len() >= MOST_HULL_BREPS {
-                self.breps.remove(0);
+                self.breps.pop_front();
             }
-            self.breps.push((stamps.clone(), HashMap::new()));
+            self.breps.push_back((stamps.clone(), HashMap::new()));
             self.breps.len() - 1
         };
         let Some((_, hulls)) = self.breps.get_mut(at) else {
