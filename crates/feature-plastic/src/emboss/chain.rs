@@ -12,7 +12,7 @@ use super::strip::{Crossing, Cut, Run, cut_loop, runs_in, trace};
 use super::{Wrap, arr, fail, meets, refusal};
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Curve, Curve2, Frame, Surface};
-use solidcraft_geom::prelude::*;
+use solidcraft_math::prelude::*;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::history::{Change, FaceProv};

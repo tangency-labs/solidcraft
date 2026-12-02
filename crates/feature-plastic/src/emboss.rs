@@ -18,12 +18,13 @@
 mod chain;
 mod flat;
 mod strip;
+mod wall;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::brep::form;
-use solidcraft_geom::prelude::*;
+use solidcraft_math::prelude::*;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::history::Change;
@@ -42,7 +43,7 @@ fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("emboss: {s}"))
 }
 fn angle(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
-    solidcore_ops::cylinder_wall::angle_about(arr(p), arr(o), arr(axis), arr(radial), arr(tangent))
+    wall::angle_about(p, o, axis, radial, tangent)
 }
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -50,10 +51,10 @@ fn arr(v: Vec3) -> [f64; 3] {
 
 /// For a plane tangent to a cylinder about the axis `a` of radius `r` through `o`: the direction
 /// from the axis to the tangent line, and the direction the wrapped profile's x runs in (found by
-/// solidcore). An exterior wall needs the plane's normal pointing away from the axis.
+/// [`wall::wall_frame`]). An exterior wall needs the plane's normal pointing away from the axis.
 fn wall_frame(normal: Vec3, w: Vec3, a: Vec3, r: f64, convex: bool, tol: f64) -> Option<(Vec3, Vec3)> {
-    let f = solidcore_ops::cylinder_wall::wall_frame(arr(normal), arr(w), arr(a), r, convex, tol)?;
-    Some((Vec3::from(f.radial), Vec3::from(f.tangent)))
+    let f = wall::wall_frame(normal, w, a, r, convex, tol)?;
+    Some((f.radial, f.tangent))
 }
 
 /// The angles a wall face spans about the axis, seen from `radial`: from one of its arcs about
@@ -1001,7 +1002,7 @@ impl WallEdge {
         match *self {
             Self::Line(a, b) => (Vec2::new(a.x.min(b.x), a.y.min(b.y)), Vec2::new(a.x.max(b.x), a.y.max(b.y))),
             Self::Wave { xa, xb, r, zc, p, q } => {
-                let [lo, hi, zl, zh] = solidcore_ops::cylinder_wall::wave_bounds(xa, xb, r, zc, p, q);
+                let [lo, hi, zl, zh] = wall::wave_bounds(xa, xb, r, zc, p, q);
                 (Vec2::new(lo, zl), Vec2::new(hi, zh))
             }
         }
@@ -1115,7 +1116,7 @@ fn wall_outline(
             let mut wave = None;
             let sweep = match &e.curve {
                 Curve::Line { .. } => {
-                    if !solidcore_ops::cylinder_wall::line_along_axis(arr(pa), arr(pb), arr(axis), tol).map_err(str::to_string)? {
+                    if !wall::line_along_axis(pa, pb, axis, tol).map_err(str::to_string)? {
                         return Err("the wall is bounded by an edge that is neither along the axis nor round it".into());
                     }
                     0.0
@@ -1123,7 +1124,7 @@ fn wall_outline(
                 Curve::Circle { .. } | Curve::Ellipse { .. } => {
                     match &e.curve {
                         Curve::Circle { frame, radius } => {
-                            if !solidcore_ops::cylinder_wall::circle_round_axis(frame.origin, frame.x_axis, frame.y_axis, *radius, arr(o), arr(axis), r) {
+                            if !wall::circle_round_axis(Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis), *radius, o, axis, r) {
                                 return Err("the wall is bounded by an edge that is neither along the axis nor round it".into());
                             }
                         }
@@ -1199,7 +1200,7 @@ fn ellipse_on_wall(
     tangent: Vec3,
     r: f64,
 ) -> std::result::Result<[f64; 3], String> {
-    solidcore_ops::cylinder_wall::ellipse_on_wall(frame.origin, frame.x_axis, frame.y_axis, radii, arr(o), arr(axis), arr(radial), arr(tangent), r)
+    wall::ellipse_on_wall(Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis), radii, o, axis, radial, tangent, r)
         .ok_or_else(|| "the wall is bounded by an ellipse that is not a plane's cut across it".to_string())
 }
 
@@ -2132,7 +2133,7 @@ fn face_axial_bounds(b: &Brep, face: usize, o: Vec3, axis: Vec3) -> Result<Optio
                 let (a, b) = (radii[0] * x.dot(axis), radii[1] * y.dot(axis));
                 let z = height(Vec3::from(frame.origin));
                 let Some([u0, u1]) = solidcraft_kernel::curves::edge_curve_interval(edge) else { return Ok(None) };
-                let [_, _, zl, zh] = solidcore_ops::cylinder_wall::wave_bounds(u0, u1, 1.0, z, a, b);
+                let [_, _, zl, zh] = wall::wave_bounds(u0, u1, 1.0, z, a, b);
                 add(zl, zh)?;
             }
             Curve::Polyline { .. } | Curve::SurfaceIntersection { .. } => return Ok(None),
@@ -2377,6 +2378,7 @@ fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_geom::prelude::*;
     fn profile() -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.)]), holes: vec![] }
     }
