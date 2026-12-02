@@ -28,6 +28,7 @@ mod points;
 mod profiles;
 mod projection;
 mod query;
+mod regions;
 mod runtime;
 mod sections;
 mod shaft_spline;
