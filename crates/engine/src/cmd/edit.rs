@@ -3281,7 +3281,7 @@ fn edge_of_key(key: &str) -> Option<&str> {
 
 fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcraft_doc::expr::Kind)> {
     let mut keys: Vec<_> = kind.inputs().into_iter().map(|(label, _, unit)| (label.to_string(), unit)).collect();
-    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } = kind {
+    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
         // The walk emits each distance, then the two offsets for a circular reference.
         let reference_keys = references.iter().enumerate().flat_map(|(i, reference)| {
             let edge = edge_token(edge_names, i, reference.edge.0);
@@ -3404,7 +3404,7 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
                 let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
                 solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(old.id), position.0, &points)
             }
-            FeatureKind::Cylinder { references, base, .. } if missing(references) => {
+            FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {
                 solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(old.id), base, references)
             }
             _ => return f.edge_names.clone(),

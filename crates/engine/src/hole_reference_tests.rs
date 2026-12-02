@@ -306,7 +306,9 @@ fn reference_distances_keep_their_names_when_edges_are_reordered_or_removed() {
     let left = json!({"edge": [0, 20, 10], "distance": "5"});
     let front = json!({"edge": [25, 0, 10], "distance": "8"});
     let refs = json!([left, front]);
-    for (command, params, name) in [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs), "C")] {
+    for (command, params, name) in
+        [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs.clone()), "C"), ("solid.cone", standing_cone(refs), "K")]
+    {
         let mut s = plate();
         run(&mut s, command, params);
         let names = |s: &Session| {
