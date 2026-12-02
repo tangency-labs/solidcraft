@@ -33,6 +33,8 @@ struct App {
     /// so how busy the machine is cannot change a test's result; fuel, memory and call counts
     /// still stop a plugin. Only the tests of the time limit itself turn it on.
     real_clock: bool,
+    /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
+    cancel_at: Option<Instant>,
 }
 impl PluginHost for App {
     fn time_limit_clock_stopped(&self) -> bool {
@@ -145,7 +147,7 @@ impl PluginHost for App {
     }
     fn progress(&mut self, _: f32, _: &str) {}
     fn is_cancelled(&self) -> bool {
-        self.cancelled
+        self.cancelled || self.cancel_at.is_some_and(|at| Instant::now() >= at)
     }
 }
 fn manifest() -> Manifest {
@@ -946,14 +948,14 @@ fn host_call_counter_exhausts_at_u64_max_without_wrapping() {
 }
 
 #[test]
-fn importer_host_call_count_keeps_its_separate_fixed_budget() {
+fn exporter_host_call_count_keeps_its_separate_fixed_budget() {
     let mut state = state(App::default());
-    state.effect = Effect::Open;
-    state.max_calls = MAX_IMPORT_CALLS;
-    state.calls = MAX_IMPORT_CALLS - 1;
+    state.effect = Effect::Read;
+    state.max_calls = MAX_EXPORT_CALLS;
+    state.calls = MAX_EXPORT_CALLS - 1;
     state.check().unwrap();
     assert!(state.check().is_err());
-    assert_eq!(state.failed, Some(HostError::LimitExceeded { limit: "host call count".into() }));
+    assert_eq!(state.failed, Some(HostError::Exhausted { limit: "host_calls".into(), allowed: MAX_EXPORT_CALLS }));
 }
 
 #[test]
@@ -1230,7 +1232,6 @@ fn cancellation_prevents_running_plugin_code() {
 fn state<H: PluginHost>(app: H) -> State<H> {
     State {
         input_folders: BTreeMap::new(),
-        folder_bytes: 0,
         folder_files: BTreeSet::new(),
         host: app,
         commands: BTreeMap::new(),
@@ -1961,6 +1962,12 @@ fn import_with(component: &[u8], manifest: &Manifest, path: PathBuf, input_folde
     let request = crate::ImportRequest { path, input_folder };
     crate::run_import(App::default(), manifest, component, "convert", &json!({}), &request).1
 }
+/// [`import`] with Cancel pressed `ms` milliseconds after it starts; the error it ends with.
+fn import_cancelled_after(manifest: &Manifest, path: PathBuf, ms: u64) -> HostError {
+    let request = crate::ImportRequest { path, input_folder: false };
+    let app = App { cancel_at: Some(Instant::now() + Duration::from_millis(ms)), ..Default::default() };
+    crate::run_import(app, manifest, &importer_component(), "convert", &json!({}), &request).1.unwrap_err()
+}
 /// [`import`] with the time limit on the wall clock, for the tests of the time limit itself.
 fn import_on_the_wall_clock(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
     let request = crate::ImportRequest { path, input_folder };
@@ -2019,6 +2026,40 @@ fn an_importer_streams_its_file_into_a_design_and_returns_its_loss_report() {
     assert!(matches!(import(&manifest(), root.join("bracket.smp"), false), Err(HostError::InvalidInput { .. })));
     let mut app = App::default();
     assert!(matches!(run(&mut app, &importer_manifest(false), &importer_component(), "convert", &json!({})), Err(HostError::InvalidInput { .. })));
+    std::fs::remove_dir_all(root).unwrap();
+}
+/// Owner: opening a big file the user picked is never capped by an arbitrary limit. An import has
+/// no byte limit on what it reads or the design it writes (the old caps were 1 GiB read and a
+/// 256 MiB design), no fuel or time limit (the manifest here asks for 10 million fuel and 1 ms),
+/// and all the memory a 32-bit plugin can address whatever its manifest asks (2 MiB here). Only
+/// that 4 GiB is a limit, said plainly, and Cancel still stops it.
+#[test]
+fn a_file_the_user_opens_is_not_capped_by_size_fuel_time_or_the_manifests_memory() {
+    let mut manifest = importer_manifest(false);
+    manifest.runtime.as_mut().unwrap().limits.deadline_ms = 1;
+    let chunk = |first: u8| std::iter::once(first).chain(std::iter::repeat_n(7u8, 65535)).collect::<Vec<u8>>();
+    let root = import_folder(&[("design.smp", &chunk(b'D')), ("grow.smp", b"G"), ("huge.smp", b"M"), ("work.smp", b"W")]);
+    // A design just over the old 256 MiB: 4097 copies of the file's first 64 KiB.
+    let design = import(&manifest, root.join("design.smp"), false).unwrap().design;
+    assert_eq!(design.len(), 4097 * 65536);
+    assert!(design.len() > 256 << 20);
+    drop(design);
+    // 64 MiB more memory than the 2 MiB the manifest asks for.
+    assert_eq!(import(&manifest, root.join("grow.smp"), false).unwrap().design, b"G");
+    // Over 100 million fuel against a 10 million budget, and longer than 1 ms on the wall clock.
+    assert_eq!(import_on_the_wall_clock(&manifest, root.join("work.smp"), false).unwrap().design, b"W");
+    // Past the 4 GiB a 32-bit plugin can address: a plain error, not a trap.
+    let huge = import(&manifest, root.join("huge.smp"), false).unwrap_err();
+    assert_eq!(huge, HostError::Exhausted { limit: "memory_mib".into(), allowed: 4096 });
+    assert!(huge.to_string().contains("4 GiB of memory, the most a 32-bit WebAssembly plugin can address"), "{huge}");
+    // A file larger than the old 1 GiB, read to its end. Sparse, so it takes no disk.
+    #[cfg(unix)]
+    {
+        let big = root.join("big.smp");
+        std::fs::write(&big, b"R").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&big).unwrap().set_len((1 << 30) + (1 << 20)).unwrap();
+        assert_eq!(import(&manifest, big, false).unwrap().design, b"R");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -2168,16 +2209,9 @@ fn an_importer_trap_or_runaway_loop_fails_that_one_call_and_the_next_call_works(
     let manifest = importer_manifest(false);
     let failure = import(&manifest, root.join("trap.smp"), false).unwrap_err();
     assert!(matches!(&failure, HostError::Trap { reason } if reason.contains("UnreachableCodeReached")), "{failure}");
-    assert_eq!(import(&manifest, root.join("loop.smp"), false).unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 10_000_000 });
+    // A file the user opens has no fuel or time limit: Cancel stops a loop that never ends.
+    assert_eq!(import_cancelled_after(&manifest, root.join("loop.smp"), 100), HostError::Cancelled);
     assert_eq!(import(&manifest, root.join("fine.smp"), false).unwrap().design, b"fine");
-    // With fuel to spare, the time limit stops it, and says how long that was.
-    let mut slow = importer_manifest(false);
-    let limits = &mut slow.runtime.as_mut().unwrap().limits;
-    (limits.fuel, limits.deadline_ms) = (1 << 40, 50);
-    assert_eq!(
-        import_on_the_wall_clock(&slow, root.join("loop.smp"), false).unwrap_err(),
-        HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 }
-    );
     std::fs::remove_dir_all(root).unwrap();
 }
 /// Runs `check` with every compile on this thread made by `tier`'s compiler, bypassing the cache.
@@ -2203,16 +2237,14 @@ fn fuel_memory_the_deadline_and_cancel_stop_plugins_under_both_compilers() {
                 let failure = run(&mut App::default(), &manifest(), &component(code), "make", &json!({})).unwrap_err();
                 assert!(failure.to_string().contains(diagnostic), "{tier:?} {code}: {failure}");
             }
-            let root = import_folder(&[("loop.smp", b"L"), ("fine.smp", b"fine")]);
-            let manifest = importer_manifest(false);
-            let fuel = import(&manifest, root.join("loop.smp"), false).unwrap_err();
-            assert_eq!(fuel, HostError::Exhausted { limit: "fuel".into(), allowed: 10_000_000 }, "{tier:?}");
+            // An import the user started runs past its manifest's fuel and time limits, and Cancel
+            // stops one that never ends.
+            let root = import_folder(&[("loop.smp", b"L"), ("work.smp", b"W"), ("fine.smp", b"fine")]);
+            let mut manifest = importer_manifest(false);
+            manifest.runtime.as_mut().unwrap().limits.deadline_ms = 1;
+            assert_eq!(import_on_the_wall_clock(&manifest, root.join("work.smp"), false).unwrap().design, b"W", "{tier:?}");
+            assert_eq!(import_cancelled_after(&manifest, root.join("loop.smp"), 100), HostError::Cancelled, "{tier:?}");
             assert_eq!(import(&manifest, root.join("fine.smp"), false).unwrap().design, b"fine", "{tier:?}");
-            let mut slow = importer_manifest(false);
-            let limits = &mut slow.runtime.as_mut().unwrap().limits;
-            (limits.fuel, limits.deadline_ms) = (1 << 40, 50);
-            let deadline = import_on_the_wall_clock(&slow, root.join("loop.smp"), false).unwrap_err();
-            assert_eq!(deadline, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 }, "{tier:?}");
             std::fs::remove_dir_all(root).unwrap();
             let mut cancelled = App { cancelled: true, ..Default::default() };
             assert_eq!(
@@ -2294,6 +2326,60 @@ fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     assert_eq!(cached_tier(&bytes), Some(Tier::Optimized));
     crate::check_component(&manifest(), &bytes).unwrap();
 }
+/// The hold reproduces a late interrupt thread. 50_000_000 fuel is more than 1 ms of work, so a
+/// running clock must report the deadline even when no epoch tick happened.
+#[test]
+fn fuel_exhausted_before_the_epoch_tick_reports_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    // An import the user starts has no limits, so the endless guest runs in an exporter, which keeps them.
+    let mut manifest = exporter_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let component = exporter_component();
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::run_export(running, &manifest, &component, "loop", &json!({})).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::run_export(App::default(), &manifest, &component, "loop", &json!({})).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+}
+/// The same late interrupt thread as above, for the panel declarations a plugin makes on load.
+#[test]
+fn panel_declarations_out_of_fuel_after_the_deadline_report_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let looping = wat::parse_str(source.replace("(result i32) i32.const 3000)", "(result i32) (loop $forever br $forever) i32.const 3000)")).unwrap();
+    let mut manifest = panel_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::describe_ui(running, &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::describe_ui(App::default(), &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+}
 #[test]
 fn an_importer_says_a_valid_file_is_not_supported() {
     let root = import_folder(&[("sketch.smp", b"U"), ("broken.smp", b"I")]);
@@ -2313,8 +2399,10 @@ fn an_importer_built_against_wit_0_1_still_runs() {
     // Its errors read as they did: 0.1 had only invalid-input for a file it could not convert.
     let failure = import_with(&old, &importer_manifest(false), root.join("broken.smp"), false).unwrap_err();
     assert_eq!(failure, HostError::InvalidInput { field: "file".into(), reason: "the model has no solids".into() });
-    let failure = import_with(&old, &importer_manifest(false), root.join("loop.smp"), false).unwrap_err();
-    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 10_000_000 });
+    let request = crate::ImportRequest { path: root.join("loop.smp"), input_folder: false };
+    let cancel = App { cancel_at: Some(Instant::now() + Duration::from_millis(100)), ..Default::default() };
+    let failure = crate::run_import(cancel, &importer_manifest(false), &old, "convert", &json!({}), &request).1.unwrap_err();
+    assert_eq!(failure, HostError::Cancelled);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2515,9 +2603,6 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     assert_eq!(std::fs::read(root.join("Part.BIN")).unwrap(), b"abcdef");
     assert!(make().read("library".into(), "Part.BIN".into(), 0, 0).is_err());
     assert!(make().read("library".into(), "Part.BIN".into(), 0, MAX_IMPORT_CHUNK_BYTES as u32 + 1).is_err());
-    let mut exhausted = make();
-    exhausted.folder_bytes = MAX_IMPORT_INPUT_BYTES;
-    assert!(exhausted.read("library".into(), "Part.BIN".into(), 0, 1).is_err());
     let mut exhausted = make();
     exhausted.folder_files = (0..MAX_IMPORT_FILES).map(|i| ("library".into(), PathBuf::from(format!("file{i}")))).collect();
     assert!(exhausted.size("library".into(), "Part.BIN".into()).is_err());
@@ -3187,4 +3272,59 @@ fn precompile_writes_marker_and_fresh_compile_uses_cached_cranelift() {
     assert!(disk.cache_hits() > 0);
     assert!(precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+use craft_plugin::screen::Input;
+
+fn screen_manifest(fuel: u64) -> Manifest {
+    craft_plugin::parse_manifest(
+        json!({"id":"screen","name":"Screen","version":"1","capabilities":["screen@0.1"],"runtime":{
+            "module":"screen.wasm","entries":[],"commands":[],
+            "screen":{"title":"Play","width":4,"height":4,"aspect":[4,3],"rate_hz":30},
+            "limits":{"fuel":fuel,"memory_mib":4,"deadline_ms":5000}
+        }})
+        .to_string()
+        .as_bytes(),
+        "screen",
+    )
+    .unwrap()
+}
+
+fn screen_component(tick: &str) -> Vec<u8> {
+    wat::parse_str(include_str!("../screen_fixture.wat").replace("__TICK__", tick)).unwrap()
+}
+
+#[test]
+fn a_screen_keeps_its_instance_between_ticks_and_gets_its_input_in_order() {
+    let manifest = screen_manifest(1_000_000);
+    let component = screen_component("");
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let input = [Input::KeyDown("KeyW".into()), Input::Focus(true), Input::KeyUp("KeyW".into())];
+    let first = screen.tick(40, &input).unwrap().unwrap();
+    assert_eq!((first.width, first.height), (2, 2));
+    assert_eq!(&first.rgba[..4], &[3, 40, 1, 255], "three inputs, at 40 ms, the first tick");
+    let second = screen.tick(300, &[]).unwrap().unwrap();
+    assert_eq!(&second.rgba[..4], &[0, 44, 2, 255], "the same instance counts its second tick (300 = 0x12c)");
+}
+
+#[test]
+fn a_screen_tick_that_never_returns_is_stopped_at_its_deadline_and_not_called_again() {
+    let manifest = screen_manifest(u64::MAX / 2);
+    let component = screen_component("(loop $spin br $spin)");
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let started = std::time::Instant::now();
+    let error = screen.tick(0, &[]).unwrap_err();
+    assert!(matches!(&error, HostError::Exhausted { limit, .. } if limit == "deadline_ms"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "a tick ends at its own short deadline");
+    assert!(matches!(screen.tick(0, &[]), Err(HostError::Trap { .. })), "a stopped instance stays stopped");
+}
+
+#[test]
+fn a_screen_component_imports_nothing_but_log_and_source() {
+    let manifest = screen_manifest(1_000_000);
+    // The command fixture imports app commands: as a screen it is refused before it runs.
+    let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
+    assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
+    assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
 }

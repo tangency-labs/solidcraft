@@ -16,6 +16,7 @@ fn design() -> Document {
             height: "10".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         assert_eq!(doc.add_feature(kind, None).unwrap(), i + 1);
     }

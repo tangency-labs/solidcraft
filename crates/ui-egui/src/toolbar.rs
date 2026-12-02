@@ -748,6 +748,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
+    // Package writes a new file on disk; the browser build has no folder to write it in.
+    if !cfg!(target_arch = "wasm32") {
+        rows.push(row("package", &format!("{}…", tr!(app, "cmd.file.package")), "", "save", shown));
+    }
     if app.services.download_design.is_some() {
         rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
     }
@@ -878,6 +882,7 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
         "file.export_obj" => "file.export_obj",
         "file.export_urdf" => "file.export_urdf",
         "file.save_as" => "save_as",
+        "file.package" => "package",
         "doc.open" => "open",
         _ => return None,
     })
@@ -929,6 +934,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
+        "package" => crate::dialogs_package::open(app),
         "revert" => FileAction::Revert.run(app),
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
@@ -2015,7 +2021,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 "ws_design"
             },
             tip: tr!(app, "ui.change_workspace"),
-            open: app.viewport.context_menu.is_some() && app.menu.target == crate::context_menu::Target::Workspace,
+            open: app.viewport.context_menu.is_some()
+                && matches!(app.menu.target, crate::context_menu::Target::Workspace | crate::context_menu::Target::WorkspaceOptions),
             floating,
             labels,
             folded,
@@ -2024,8 +2031,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             handle_rect: "workspace_switcher",
             handle_target: "ribbon:workspace",
         };
-        if app_bar::switcher(ui, &switcher, ws) {
+        let click = app_bar::switcher(ui, &switcher, ws);
+        if click.picked {
             crate::context_menu::toggle_for(app, ws, ws.left_bottom(), crate::context_menu::Target::Workspace);
+        }
+        if let Some(at) = click.options {
+            crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
         }
         crate::scenario::publish_rect("toolbar", r);
         if crate::plugin_workspaces::active_id(app).is_some() {

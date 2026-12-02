@@ -3208,17 +3208,17 @@ fn plane_matches_form(
         .fold(0.0_f64, |a, pt| a.max(pt.length()))
         .max(origin.length());
     let tol = gamma(8 + p + q) * size;
+    if !tol.is_finite() {
+        return Ok(false);
+    }
     for (i, row) in net.iter().enumerate() {
         for (j, pt) in row.iter().enumerate() {
             let (Some(&u), Some(&v)) = (gu.get(i), gv.get(j)) else {
                 return Ok(false);
             };
             let affine = origin + x * (u * su) + y * (v * sv);
-            let within = matches!(
-                (*pt - affine).length().partial_cmp(&tol),
-                Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
-            );
-            if !within {
+            let err = (*pt - affine).length();
+            if !err.is_finite() || err > tol {
                 return Ok(false);
             }
         }

@@ -609,15 +609,31 @@ fn corner_faces(b: &Brep, kind: CornerKind) -> Vec<Surface> {
         .collect()
 }
 
-/// `rec`'s NURBS form moved by `by` along x, y and z.
+/// `rec`'s NURBS form (and any stored analytic placement) moved by `by` along x, y and z.
 fn moved(rec: &SupportRecord, by: f64) -> SupportRecord {
     let mut rec = rec.clone();
-    if let SupportRecord::Nurbs { form, .. } = &mut rec {
+    if let SupportRecord::Nurbs {
+        form,
+        revolution,
+        plane,
+        ..
+    } = &mut rec
+    {
         let w = form.weights.clone();
         for (i, p) in form.points.iter_mut().enumerate() {
             let wi = w.as_ref().map_or(1.0, |w| w[i]);
             for x in p.iter_mut() {
                 *x += by * wi;
+            }
+        }
+        if let Some(r) = revolution {
+            for x in r.origin.iter_mut() {
+                *x += by;
+            }
+        }
+        if let Some(p) = plane {
+            for x in p.origin.iter_mut() {
+                *x += by;
             }
         }
     }

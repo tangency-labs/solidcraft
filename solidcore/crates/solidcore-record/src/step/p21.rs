@@ -668,16 +668,20 @@ impl Lexer<'_> {
             }
         }
     }
-    fn param(&mut self, depth: usize) -> Result<Param, Error> {
-        if depth > MAX_DEPTH {
-            return self.fail("parameters nested too deeply");
-        }
+    fn count_param(&mut self) -> Result<(), Error> {
         if self.params >= self.max_params {
             return Err(Error::TooManyParams {
                 limit: self.max_params,
             });
         }
         self.params += 1;
+        Ok(())
+    }
+    fn param(&mut self, depth: usize) -> Result<Param, Error> {
+        if depth > MAX_DEPTH {
+            return self.fail("parameters nested too deeply");
+        }
+        self.count_param()?;
         self.ws()?;
         let Some(c) = self.peek() else {
             return self.fail("unexpected end of file");
@@ -769,10 +773,20 @@ impl Lexer<'_> {
         self.records += 1;
         let name = long_name(self.keyword()?);
         self.expect(b'(')?;
-        Ok(Record {
-            name,
-            params: self.list_rest(1)?,
-        })
+        let params = if name == "FILL_AREA_STYLE" && self.eat(b',')? {
+            // KOMPAS-3D can leave the name blank before the fill styles aggregate.
+            self.count_param()?;
+            self.ws()?;
+            if self.peek() != Some(b'(') {
+                return self.fail("expected fill styles list");
+            }
+            let styles = self.param(1)?;
+            self.expect(b')')?;
+            vec![Param::Str(String::new()), styles]
+        } else {
+            self.list_rest(1)?
+        };
+        Ok(Record { name, params })
     }
 }
 
@@ -1312,6 +1326,34 @@ ENDSEC;END-ISO-10303-21;",
     /// A DATA section holding `data`, with no header.
     fn data(data: &str) -> String {
         format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;")
+    }
+
+    #[test]
+    fn omitted_fill_area_style_name_preserves_the_fill_styles() {
+        let text = data("#1=FILL_AREA_STYLE(/* unnamed */, (#2,#3));");
+        let explicit = parse(&data("#1=FILL_AREA_STYLE('',(#2,#3));")).unwrap();
+        let expected = explicit.get(1).unwrap().params();
+        assert_eq!(parse(&text).unwrap().get(1).unwrap().params(), expected);
+        assert_eq!(
+            parse_limited(
+                &text,
+                None,
+                Limits {
+                    params: 3,
+                    ..LIMITS
+                }
+            )
+            .unwrap_err(),
+            Error::TooManyParams { limit: 3 }
+        );
+        for invalid in [
+            "#1=CARTESIAN_POINT(,(0.,0.,0.));",
+            "#1=FILL_AREA_STYLE(,);",
+            "#1=FILL_AREA_STYLE(,#2);",
+            "#1=FILL_AREA_STYLE(,(,#2));",
+        ] {
+            assert!(parse(&data(invalid)).is_err(), "{invalid}");
+        }
     }
 
     #[test]

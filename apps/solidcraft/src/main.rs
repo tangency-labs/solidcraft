@@ -20,6 +20,8 @@
 
 #[cfg(not(target_os = "macos"))]
 use solidcraft_viewport::app_icon;
+#[cfg(target_os = "windows")]
+mod cli_console;
 #[cfg(test)]
 mod clipboard_tests;
 mod come_forward;
@@ -57,6 +59,7 @@ mod system_quit;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
+mod winit_pointers;
 
 use solidcraft_engine::{Session, io};
 use solidcraft_ui_egui::{Services, SolveApp};
@@ -141,6 +144,8 @@ struct App {
     native_menu: Option<native_menu::NativeMenu>,
     /// A device's own app moving the view (Preferences › Navigation, off by default).
     nav_bridge: nav_bridge::NavBridge,
+    /// The main window's pointer events with their source, for the app's raw input stream.
+    pointers: winit_pointers::WinitPointers,
     /// Where the next file dialog opens: it follows the open design (#7756).
     dialog_folder: DialogFolder,
     /// Settings go to `app.ron` in the frame they change (#8275).
@@ -402,6 +407,9 @@ impl eframe::App for App {
     /// eframe's answer, as does every event of another window (eframe asks about the main
     /// window's alone).
     fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        // Every pointer event goes to the raw input stream first, source and all; the answer below
+        // is only about painting.
+        self.pointers.note(event, self.ctx.pixels_per_point());
         let winit::event::WindowEvent::CursorMoved { position, .. } = event else {
             return None;
         };
@@ -447,7 +455,7 @@ impl eframe::App for App {
             // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
         }
-        self.solve.raw_input_hook(raw);
+        self.solve.raw_input_hook_with_pointers(raw, self.pointers.take());
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1764,7 +1772,6 @@ impl Drop for DriverClient {
 ///
 /// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
 /// `process::exit` skips the flush the runtime does when `main` returns.
-#[cfg(unix)]
 fn cli_exit(code: std::process::ExitCode) -> ! {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -1779,12 +1786,13 @@ fn main() -> eframe::Result {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
     }
-    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
-    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
-    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
-    // it has no window to lose and no design to restore.
-    #[cfg(unix)]
+    // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
+    // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
+    // window to lose and no design to restore. On Windows it loads none of the window's libraries
+    // (they are delay-loaded, build.rs), so it also runs on Server Core.
     if solidcraft_cli::invoked_as_cli() {
+        #[cfg(target_os = "windows")]
+        cli_console::attach_to_the_launchers_console();
         cli_exit(solidcraft_cli::run());
     }
     // macOS: the helper that starts the app again after a crash; it never shows anything.
@@ -1803,6 +1811,11 @@ fn main() -> eframe::Result {
     mark("main");
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
+    // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
+    solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
     solidcraft_ui_egui::i18n::install();
@@ -2557,6 +2570,7 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge,
+            pointers: winit_pointers::WinitPointers::default(),
             dialog_folder,
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "windows")]

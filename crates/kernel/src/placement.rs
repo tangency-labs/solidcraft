@@ -289,8 +289,16 @@ impl Rigid {
     /// The plane moved. `None` when the moved axes are not a frame: the support then keeps
     /// no stored plane and reopens from its label.
     fn plane(&self, p: &PlaneSupportRecord) -> Option<PlaneSupportRecord> {
-        let [x_axis, y_axis] = solidcore_ops::affine::orthonormal_axes(self.direction(p.x_axis), self.direction(p.y_axis)).ok()?;
-        Some(PlaneSupportRecord { origin: self.point(p.origin), x_axis, y_axis, uv_scale: p.uv_scale })
+        let moved_x = self.direction(p.x_axis);
+        let moved_y = self.direction(p.y_axis);
+        let x_len = dot(moved_x, moved_x).sqrt();
+        let y_len = dot(moved_y, moved_y).sqrt();
+        let [x_axis, y_axis] = solidcore_ops::affine::orthonormal_axes(moved_x, moved_y).ok()?;
+        let uv_scale = [p.uv_scale[0] * x_len, p.uv_scale[1] * y_len];
+        if !uv_scale.iter().all(|s| s.is_finite() && *s != 0.0) {
+            return None;
+        }
+        Some(PlaneSupportRecord { origin: self.point(p.origin), x_axis, y_axis, uv_scale })
     }
 
     fn support(&self, s: &SupportRecord) -> Option<SupportRecord> {

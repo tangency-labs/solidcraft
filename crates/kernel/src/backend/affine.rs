@@ -137,6 +137,18 @@ impl Affine for Solidcore {
         ops::plane_onto_line(origin, x, y, at, dir)
     }
 
+    fn rectangle_corner(&self, a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]> {
+        ops::rectangle_corner(a, h, centered, square, width, height)
+    }
+
+    fn rectangle_three_point_dimensions(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)> {
+        ops::rectangle_three_point_dimensions(a, b, h)
+    }
+
+    fn rectangle_three_point(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]> {
+        ops::rectangle_three_point(a, b, h, square)
+    }
+
     fn fit_aspect(&self, bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {
         ops::fit_aspect(bl, br, tl, aspect)
     }
