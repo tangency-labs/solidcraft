@@ -34,22 +34,22 @@
 
 use std::collections::HashMap;
 
-use crate::surface3::Surf;
+use crate::patches::surface3::Surf;
 
-use crate::algebraic::{Algebraic, Fitter, MAX_DEGREE};
-use crate::coincide::{self, Spacing};
-use crate::field::Field;
-use crate::field::{relate, Relation};
-use crate::invert::Side;
-use crate::patch::Patch;
-use crate::piece::{
+use crate::patches::algebraic::{Algebraic, Fitter, MAX_DEGREE};
+use crate::patches::coincide::{self, Spacing};
+use crate::patches::field::Field;
+use crate::patches::field::{relate, Relation};
+use crate::patches::invert::Side;
+use crate::patches::patch::Patch;
+use crate::patches::piece::{
     boxes_apart, cross, curve_at, curve_hull, dot, loop_free, norm, pieces_apart, scale,
     slab_apart, split_curve, sub, unit, Eval, Piece, H, V3,
 };
-use crate::quadric;
-use crate::small::{newton_step, solve_damped, solve_regularized, System};
-use crate::trace2d;
-use crate::Error;
+use crate::patches::quadric;
+use crate::patches::small::{newton_step, solve_damped, solve_regularized, System};
+use crate::patches::trace2d;
+use crate::patches::Error;
 use solidcore::math::det;
 
 /// Every option [`intersect_bodies`] takes. Lengths are fractions of the bodies' size.

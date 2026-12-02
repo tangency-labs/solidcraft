@@ -9,11 +9,11 @@
 //! (a coincident region's boundary, sampled finely where it was made) has no
 //! such tangent and is left as it is.
 
-use crate::intersect::{Curve, CurvePoint, Intersection, Param};
-use crate::patch::Patch;
-use crate::piece::{cross, dot, norm, scale, sub, unit, Piece, V3};
-use crate::small::{solve_regularized, System};
-use crate::Error;
+use crate::patches::intersect::{Curve, CurvePoint, Intersection, Param};
+use crate::patches::patch::Patch;
+use crate::patches::piece::{cross, dot, norm, scale, sub, unit, Piece, V3};
+use crate::patches::small::{solve_regularized, System};
+use crate::patches::Error;
 use solidcore::math::det;
 
 /// Each patch's pieces, to evaluate derivatives at patch parameters.
