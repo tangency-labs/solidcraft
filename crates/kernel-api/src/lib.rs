@@ -33,7 +33,6 @@ pub use solidcore_record as record;
 pub mod affine;
 pub mod cell_grid;
 pub mod curves;
-pub mod develop;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
@@ -68,7 +67,7 @@ pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal,
 pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane,
-    HeldRegion, HeldShell, HeldSurface, HeldTopology, StoredBody, Validity,
+    HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
 };
 pub use hole_stacks::{HoleStacks, HoleStacksRefused};
 pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
@@ -148,7 +147,7 @@ pub enum OpKind {
     /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
-    /// ([`develop::Develop`]).
+    /// (`solidcraft_develop::api::Develop`).
     Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,

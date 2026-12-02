@@ -166,7 +166,7 @@ fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
 }
 
 /// Closed forms recorded in
-/// `plan/findings/blend.fillet_solver_p5--neighbouring-chamfers-closed-forms.md`.
+/// finding `blend.fillet_solver_p5--neighbouring-chamfers-closed-forms`.
 /// The overlap of the two removed triangular prisms is integrated over depth w.
 fn neighbouring_chamfer_measures(l: f64, a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
     let m = b.min(d);
@@ -6920,7 +6920,7 @@ fn both_flat_face_loops_of_a_notched_half_torus_round() {
         solidcore_ops::measure::PointClass::Inside
     );
     // Meridian-area and circle-intersection integration, independently derived in
-    // plan/findings/acid1-half-torus-flat-rim-round.md.
+    // finding `acid1-half-torus-flat-rim-round`.
     let expected = 18892.19338975647;
     let actual = body.volume(1e-10).unwrap();
     assert!(rel(actual, expected) < 1e-8, "{actual} vs {expected}");
@@ -11787,5 +11787,231 @@ fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
         blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
             .unwrap_or_else(|error| panic!("arc rim {d}: {error}"));
         tube_chamfered(&b, before, area, d, "arc rim");
+    }
+}
+
+/// A chord round on a closed edge is one smooth ring: across its own seam its surface meets
+/// itself in position and in normal (#20446). Its skin was interpolated as an open strip, so the
+/// two seam sides took their u tangents from two independent end conditions and met at a kink
+/// (6.9e-5 rad here), which a shell's offset of the round opened into a gap of the wall times
+/// the kink. A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75,
+/// united, the junction chord-rounded 3.
+#[test]
+fn a_closed_chord_round_is_smooth_across_its_seam() {
+    use solidcore_ops::face_surface::FaceSurface;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::brep::Surface;
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let length = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    let angle = |a: [f64; 3], b: [f64; 3]| {
+        let cross = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        length(cross).atan2(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+    };
+    all_fixes();
+    let pipe = make_cylinder([0.0; 3], 20.0, 240.0).unwrap();
+    pipe.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-120.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let branch = make_cylinder([0.0; 3], 8.0, 75.0).unwrap();
+    let body = boolean(pipe, branch, BooleanOp::Union).unwrap().unwrap();
+    // the junction passes through (8, 0, 20), on top of the pipe beside the branch
+    let junction = edge_at(&body, [8.0, 0.0, 20.0]);
+    blend(
+        &body,
+        Blend::Chord,
+        &[junction],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let rings: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            matches!(
+                f.surface,
+                Surface::Spline { .. } | Surface::RationalSpline { .. }
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(rings.len(), 1, "one skinned chord face");
+    let ring = FaceSurface::of(&record, rings[0]).unwrap();
+    let [[u0, u1], [v0, v1]] = ring.domain();
+    let mut worst_gap: f64 = 0.0;
+    let mut worst_kink: f64 = 0.0;
+    for i in 1..8 {
+        let v = v0 + (v1 - v0) * f64::from(i) / 8.0;
+        let start = ring.point([u0, v]).unwrap();
+        let end = ring.point([u1, v]).unwrap();
+        let kink = angle(ring.normal([u0, v]).unwrap(), ring.normal([u1, v]).unwrap());
+        worst_gap = worst_gap.max(length(sub(start, end)));
+        worst_kink = worst_kink.max(kink);
+    }
+    assert!(
+        worst_gap <= 1e-9,
+        "the ring opens by {worst_gap:e} at its seam"
+    );
+    assert!(
+        worst_kink <= 1e-9,
+        "the ring kinks by {worst_kink:e} rad at its seam"
+    );
+}
+
+/// SolidCraft #24773: a 4 × 3 pocket with r = 0.5 rounded corners cut 1 mm deep into a
+/// cylinder of radius 10 along Z has an 8-edge tangent-chain rim whose pocket walls wrap
+/// around +Z and −Z while the outer cylinder stays perpendicular to Z. `chamfer_sides_facing`
+/// must propagate one coherent side around the tangent chain rather than flipping per edge,
+/// so distance+angle chamfers (45°, 30°, 60°, both +Z and −Z) and asymmetric two-distance
+/// chamfers build cleanly — including when seeded from a vertical side edge.
+#[test]
+fn distance_angle_chamfer_on_rounded_pocket_in_cylinder_keeps_coherent_chain_side() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, DraftCorner};
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let make_part = || {
+        let cyl = make_cylinder([0.0, 0.0, -15.0], 10.0, 30.0).unwrap();
+        // Rounded 4 x 3 rectangle (u in [-2, 2] along -Z, v in [-1.5, 1.5] along +Y) with r = 0.5
+        // corners at x = -11, extruded 2 mm in +X so the pocket floor sits at x = -9 (1 mm deep,
+        // opposite the cylinder's +X seam).
+        let x = -11.0;
+        let pt = |u: f64, v: f64| [x, v, -u];
+        let arc = |cu: f64, cv: f64, start_deg: f64, end_deg: f64| Curve::Arc {
+            center: pt(cu, cv),
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 0.5,
+            start: start_deg.to_radians(),
+            end: end_deg.to_radians(),
+        };
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let profile = [
+            arc(1.5, 1.0, 0.0, 90.0),
+            line(pt(1.5, 1.5), pt(-1.5, 1.5)),
+            arc(-1.5, 1.0, 90.0, 180.0),
+            line(pt(-2.0, 1.0), pt(-2.0, -1.0)),
+            arc(-1.5, -1.0, 180.0, 270.0),
+            line(pt(-1.5, -1.5), pt(1.5, -1.5)),
+            arc(1.5, -1.0, 270.0, 360.0),
+            line(pt(2.0, -1.0), pt(2.0, 1.0)),
+        ];
+        let tool = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            2.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        boolean(cyl, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    let base = make_part();
+    let v_base = base.volume(1e-8).unwrap();
+    // Reference: equal-distance 0.1 + 0.1 chamfer on the same 8-edge rim.
+    let eq = make_part();
+    let eq_seed = nearest_edge(&eq, [-10.0, 0.0, -2.0]);
+    let eq_chain = tangent_chain(&eq, None, &[eq_seed], &[], 2.0 * PI / 180.0)
+        .unwrap()
+        .members;
+    assert_eq!(eq_chain.len(), 8, "expected 8-edge rounded pocket rim");
+    chamfer_sides_facing(
+        &eq,
+        &eq_chain,
+        0.1,
+        ChamferSecond::Distance(0.1),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    let v_eq = eq.volume(1e-8).unwrap();
+    assert!(
+        rel(v_eq, 9_413.363_382_056) < 1e-6,
+        "equal-distance reference volume {v_eq}"
+    );
+
+    // 45°, 30°, 60° distance-and-angle + asymmetric two-distance, with both +Z and -Z facing,
+    // plus seeding on a vertical tie edge (y = +1.5, z = 0).
+    let cases: [(&str, [f64; 3], ChamferSecond, [f64; 3]); 8] = [
+        (
+            "45deg_+z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Angle(45.0_f64.to_radians()),
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            "45deg_-z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Angle(45.0_f64.to_radians()),
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            "30deg_+z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Angle(30.0_f64.to_radians()),
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            "30deg_-z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Angle(30.0_f64.to_radians()),
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            "60deg_+z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Angle(60.0_f64.to_radians()),
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            "60deg_-z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Angle(60.0_f64.to_radians()),
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            "two_dist_0.1_0.15_+z",
+            [-10.0, 0.0, -2.0],
+            ChamferSecond::Distance(0.15),
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            "45deg_vertical_seed",
+            [-9.887, 1.5, 0.0],
+            ChamferSecond::Angle(45.0_f64.to_radians()),
+            [0.0, 0.0, 1.0],
+        ),
+    ];
+
+    for (label, pick, second, facing) in cases {
+        let part = make_part();
+        let seed = nearest_edge(&part, pick);
+        let chain = tangent_chain(&part, None, &[seed], &[], 2.0 * PI / 180.0)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 8, "{label}: expected 8-edge rim");
+        chamfer_sides_facing(&part, &chain, 0.1, second, facing)
+            .unwrap_or_else(|e| panic!("{label}: chamfer failed: {e:?}"));
+        let rep = part.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: invalid body: {rep}");
+        assert!(part.is_manifold_solid().unwrap(), "{label}: not manifold");
+        let v = part.volume(1e-8).unwrap();
+        assert!(
+            v < v_base && v > v_base - 0.5,
+            "{label}: unexpected volume {v} vs base {v_base}"
+        );
     }
 }

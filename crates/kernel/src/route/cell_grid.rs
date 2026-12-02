@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn the_routed_grid_is_solidcores() {
-        use solidcore_ops::cell_grid as ops;
+        use solidcraft_features_cell_grid::ops::cell_grid as ops;
         assert_eq!(CELL_GRID_LIMITS, CellGridLimits { min_size: ops::MIN_SIZE, max_sides: ops::MAX_SIDES, max_snap_inset: ops::MAX_SNAP_INSET });
         let spec = default_cell_grid();
         assert_eq!(spec, ops::default_spec());
@@ -72,8 +72,8 @@ mod tests {
 
     #[test]
     fn the_routed_sketched_grid_is_solidcores() {
-        use solidcore_ops::cell_grid as ops;
         use solidcore_record::cell_grid::{Clip, SketchCell};
+        use solidcraft_features_cell_grid::ops::cell_grid as ops;
         // a sketched cell has no chords of its own to snap along, so it takes whole cells
         let spec = CellGridSpec { clip: Clip::Whole, ..default_cell_grid() };
         let field = [square(60.0)];
