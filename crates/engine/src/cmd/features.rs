@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "position: [x,y,z] on a face of a body (numbers, or length expressions the hole follows; a position on no face is refused: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
-            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is mirrored into it; ignored with sketch points unless single); ",
+            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
             "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
@@ -347,7 +347,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the wall first set to the thread's minor diameter (the middle of thread_class's limits, else the basic one; a taper thread's wall stays as drilled), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited)",
+            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
+            "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
         )),
     CommandSpec::new("solid.pipe", "Pipe", crate::checked!("solid.pipe", pipe)).begins_edit()
         .at("SOLID", "CREATE")
@@ -2391,6 +2392,18 @@ fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft
     dir_expr_now(s, d, "direction", cmd)
 }
 
+/// Whether a hole redefined with `given` as its `direction` points another way than the
+/// `stored` one, both as they evaluate now. Two directions are the same when their unit vectors
+/// point one way to within the kernel's `same_direction` (about 0.008 degrees): a direction sent
+/// back as stored is the same, one the user typed differently is not. No direction, or one that
+/// cannot be read (the command refuses it itself), is not a change.
+pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirExpr, given: Option<&Value>) -> bool {
+    let Some(given) = given.filter(|v| !v.is_null()) else { return false };
+    let Ok((_, new)) = hole_direction_param(s, given, "solid.hole") else { return false };
+    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return false };
+    !solidcraft_kernel::points::same_direction([new.x, new.y, new.z], [old.x, old.y, old.z])
+}
+
 /// The direction `d` gives with the parameters now, each component a number without a unit;
 /// `key` names it in a refusal. One that uses no parameter is kept as numbers, normalized.
 fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
@@ -3920,6 +3933,16 @@ fn add_copy_of_features(
     reply
 }
 
+fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
+    s.doc
+        .feature(reply["feature"].as_u64().unwrap_or(0))
+        .and_then(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116). Path
 /// occurrences stay one-shot beside the picked placement (main).
@@ -3955,6 +3978,15 @@ fn finish_pattern(
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
     if comps.is_empty() && paths.is_empty() {
+        let is_comp_pattern = bodies.is_empty()
+            && !features.is_empty()
+            && s.doc.classify_pattern_features(&features, s.doc.marker).map_err(|e| bad("pattern", e.to_string()))?;
+        if join && is_comp_pattern {
+            return Err(bad("pattern", "`join` joins bodies: a pattern of components places occurrences, which are not joined"));
+        }
+        if body_name_template.is_some() && is_comp_pattern {
+            return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
+        }
         let copied = bodies.clone();
         let sources = features.clone();
         let kind = FeatureKind::Pattern {
@@ -3980,6 +4012,9 @@ fn finish_pattern(
         // and they keep no look, as before. (Appearance copy from main.)
         if !copied.is_empty() && (!join || copied.len() == 1) {
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
+        }
+        if is_comp_pattern {
+            reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         }
         if let Some(note) = warning {
             append_reply_warning(&mut reply, &note);
@@ -4022,15 +4057,7 @@ fn finish_pattern(
                 join: false,
             },
         )?;
-        let made = s
-            .doc
-            .feature(reply["feature"].as_u64().unwrap_or(0))
-            .and_then(|f| match &f.kind {
-                FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        reply["occurrences"] = json!(made);
+        reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         return Ok(reply);
     }
     // A placement picked by its path is placed again beside itself, in the component holding it,
@@ -5499,6 +5526,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         Some(_) => Some(req_expr(cmd, p, "thread_depth")?),
     };
     let old_surface_start = p.get("old_surface_start").and_then(Value::as_bool).unwrap_or(false);
+    let mirror_outward = p.get("mirror_outward").and_then(Value::as_bool).unwrap_or(false);
     let measure_from = match p.get("measure_from") {
         None | Some(Value::Null) => solidcraft_doc::HoleMeasure::EntryFace,
         Some(Value::String(m)) if m == "entry_face" => solidcraft_doc::HoleMeasure::EntryFace,
@@ -5777,6 +5805,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            mirror_outward,
             measure_from,
             auto_thread_diameter,
             // Never given: a hole made now is drilled as the command decides. Only the format note

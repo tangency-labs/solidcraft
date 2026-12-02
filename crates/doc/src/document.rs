@@ -1653,6 +1653,13 @@ pub enum FeatureKind {
         /// Hole keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_surface_start: bool,
+        /// A direction that leaves the face the hole starts on is mirrored into that face, as
+        /// every hole did in designs saved before an explicit direction was kept. The format
+        /// upgrade sets it on those holes so they drill as they did; new holes leave it off,
+        /// drill where their direction says, and Edit Hole keeps it. The last release does not
+        /// know the field: it mirrors every such direction, as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mirror_outward: bool,
         /// Where `depth` and a counterbore's `cb_depth` are measured from: the entry face (the
         /// default, as before) or the hole's `position` along its axis (#21556).
         #[serde(default, skip_serializing_if = "HoleMeasure::is_default")]
@@ -5608,6 +5615,10 @@ pub struct DesignLink {
     /// local overrides and survive a source update. Older links start with no baseline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited: Vec<LinkedBodyProperties>,
+    /// Raw source body names as last read from the linked file (before local assembly
+    /// disambiguation or renames). Empty in older designs saved before this field was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_names: Vec<String>,
     /// The linked design's properties (its `metadata`) as the component last took them. A
     /// component property that still has its value here follows the design through Update Links
     /// and Relink Source; one changed in this design differs from it and stays. Older links
@@ -5791,6 +5802,13 @@ pub struct Document {
     pub name: String,
     #[serde(default = "default_units")]
     pub units: String,
+    /// "Certify geometry": the design's blends, corner patches and offset sheets are built with
+    /// their bounds proved (on), or decided by sampling their exact definitions (off, several
+    /// times faster; the faces so built are marked uncertified and proved when something reads
+    /// them as proved). Off for new designs and for designs saved before the setting
+    /// (`format/pending/certify-geometry.rs`); written only when on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub certify_geometry: bool,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -6261,6 +6279,7 @@ impl Document {
             format_pending: crate::format::pending_names(),
             name: name.into(),
             units: default_units(),
+            certify_geometry: false,
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),

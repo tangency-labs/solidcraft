@@ -2879,6 +2879,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
         measure_from: Default::default(),
         hardware: None,
         far: None,
@@ -3432,6 +3433,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
         measure_from: Default::default(),
         auto_thread_diameter: false,
         saved_drill_for: None,
@@ -3582,6 +3584,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        mirror_outward: false,
         measure_from: Default::default(),
         auto_thread_diameter: false,
         saved_drill_for: None,
@@ -9422,6 +9425,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 to: None,
                 references: Vec::new(),
                 old_surface_start: false,
+                mirror_outward: false,
                 measure_from: Default::default(),
                 hardware: None,
                 face_as_drawn: false,
@@ -10852,10 +10856,10 @@ fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_no
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Cone".into(), cone, 0));
     let dir = Vec3::Z;
-    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
     assert!((got - dir).len2() < 1e-18, "a cone apex alone keeps the direction: {got:?}");
     let block = kernel::box_solid(Vec3::new(-1.0, 9.0, -10.0), Vec3::new(1.0, 11.0, 0.0)).unwrap();
     state.bodies.push(ModelBody::new("Under".into(), block, 1));
-    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    let got = super::hole_dir_into_face(&state, apex, dir, &[], true).unwrap();
     assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
 }

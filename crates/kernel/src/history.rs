@@ -86,7 +86,7 @@ impl BodyHistory for History {
 
 /// The faces each edge separates, in the record's edge order: each face it bounds, once, in the
 /// order of the edge's uses.
-pub(crate) fn edge_faces(record: &Brep) -> Vec<Vec<usize>> {
+pub fn edge_faces(record: &Brep) -> Vec<Vec<usize>> {
     record.edges.iter().map(faces_of).collect()
 }
 
