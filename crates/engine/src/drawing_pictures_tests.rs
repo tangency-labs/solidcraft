@@ -78,7 +78,7 @@ fn an_image_draws_under_the_views_on_its_rectangle() {
     let built = crate::drawing_scene::build(&s, &d, sheet).unwrap();
     assert_eq!(kinds(&built.scene), [ObjectKind::DrawingBorder, ObjectKind::SheetImage, ObjectKind::View]);
     let group = built.scene.groups.iter().find(|group| group.kind == ObjectKind::SheetImage).unwrap();
-    let picture = Picture { source: id, rect: Aabb2 { min: Vec2::new(10.0, 20.0), max: Vec2::new(35.4, 32.7) }, opacity: 1.0 };
+    let picture = Picture { source: id, rect: Aabb2 { min: Vec2::new(10.0, 20.0), max: Vec2::new(35.4, 32.7) }, opacity: 1.0, clip: None };
     assert_eq!((group.object, &group.items), (id, &vec![Item::Picture(picture)]));
     let empty = crate::drawing_scene::build(&s, &d, elsewhere).unwrap();
     assert!(!empty.scene.groups.iter().any(|group| group.kind == ObjectKind::SheetImage));

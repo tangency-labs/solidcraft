@@ -860,7 +860,7 @@ fn a_move_and_its_undo_project_nothing() {
 /// opacity as they were.
 #[test]
 fn a_moved_group_moves_its_picture() {
-    let picture = |min: Vec2, max: Vec2| Item::Picture(Picture { source: 3, rect: Aabb2 { min, max }, opacity: 0.5 });
+    let picture = |min: Vec2, max: Vec2| Item::Picture(Picture { source: 3, rect: Aabb2 { min, max }, opacity: 0.5, clip: None });
     let group = Group { object: 7, kind: ObjectKind::View, items: vec![picture(Vec2::new(1.0, 2.0), Vec2::new(11.0, 7.0))] };
     assert_eq!(moved(&group, Vec2::new(50.0, -2.0)).items, [picture(Vec2::new(51.0, 0.0), Vec2::new(61.0, 5.0))]);
 }
@@ -2789,7 +2789,7 @@ fn a_views_box_is_what_it_draws() {
     let corners = [rect.min, Vec2::new(rect.max.x, rect.min.y), rect.max, Vec2::new(rect.min.x, rect.max.y)];
     let segs = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
     let fill = Item::Fill { region: Region2 { outer: Loop2 { segs }, holes: Vec::new() } };
-    let picture = Item::Picture(Picture { source: 1, rect, opacity: 1.0 });
+    let picture = Item::Picture(Picture { source: 1, rect, opacity: 1.0, clip: None });
     let moved = [101.0, 102.0];
     let moved_to = [105.0, 107.0];
     for (items, min, max) in [(vec![], [70.0, 80.0], [130.0, 120.0]), (vec![fill], moved, moved_to), (vec![picture], moved, moved_to)] {
@@ -3749,7 +3749,8 @@ fn a_point_finds_the_nearest_stroke_within_the_band() {
     let stroke = |seg: Seg2| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None };
     let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU };
     let line = Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) };
-    let picture = Item::Picture(Picture { source: 0, rect: Aabb2 { min: Vec2::new(-20.0, -20.0), max: Vec2::new(20.0, 20.0) }, opacity: 1.0 });
+    let picture =
+        Item::Picture(Picture { source: 0, rect: Aabb2 { min: Vec2::new(-20.0, -20.0), max: Vec2::new(20.0, 20.0) }, opacity: 1.0, clip: None });
     let items = [picture, stroke(circle), stroke(line), stroke(line)];
     let near = |x: f64, y: f64, band: f64| nearest_stroke(&items, Vec2::new(x, y), band);
     let close = |got: Option<(usize, f64)>, at: usize, distance: f64| got.is_some_and(|(a, d)| a == at && (d - distance).abs() < 1e-6);
@@ -8314,7 +8315,8 @@ fn a_fine_sheet_draws_the_page_picture_coarser() {
     }
     let picture = only_picture(&answer);
     assert!((picture.grid.pitch - 25.4 / 1200.0).abs() < 1e-12 && picture.grid.pixels() <= WINDOW_PICTURE_PIXELS, "{:?}", picture.grid);
-    let rect = |side: f64, tall: f64| Picture { source: 1, rect: Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(side, tall) }, opacity: 1.0 };
+    let rect =
+        |side: f64, tall: f64| Picture { source: 1, rect: Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(side, tall) }, opacity: 1.0, clip: None };
     for (dpi, k) in [(2400.0, 2.0), (1200.0, 1.0), (25.0, 1.0)] {
         assert_eq!(window_grid(&rect(100.0, 20.0), dpi).unwrap().pitch, 25.4 / (dpi / k), "{dpi}");
     }
@@ -8439,10 +8441,10 @@ fn a_detail_view_draws_its_region_cut_to_its_window_and_its_mark_on_the_parent()
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
-/// same view; what isn't a region, a detail of a detail and a shaded detail are refused, or fail.
+/// same view; what isn't a region and a detail of a detail are refused.
 #[test]
 fn a_detail_views_region_and_what_it_refuses() {
-    let (mut s, sheet, [front, _]) = front_and_top();
+    let (mut s, _, [front, _]) = front_and_top();
     let on_plane = run(
         &mut s,
         "drawing.view.detail",
@@ -8482,9 +8484,51 @@ fn a_detail_views_region_and_what_it_refuses() {
         let message = s.execute("drawing.view.detail", &p).unwrap_err().to_string();
         assert!(message.contains(why), "{p}: {message}");
     }
-    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(first), "set": {"visual_style": "shaded"}}));
-    let status = built(&s, sheet).views.into_iter().find(|v| v.view == first).map(|v| v.status);
-    assert_eq!(status, Some(Status::Failed("not supported yet: a shaded detail view".into())));
+}
+
+/// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;
+/// its picture fills the window's box and carries the window as its own clip, a circle of 10 mm
+/// round (300, 100) or the 10 mm square round (300, 220), so every writer cuts its pixels to the
+/// region. Its lines and its mark on the parent still draw.
+#[test]
+fn a_shaded_detail_view_draws_its_picture_cut_to_its_region() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "shaded_visible"}}));
+    let mut detail = |boundary: Value, at: [f64; 2]| {
+        let made = run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(front), "boundary": boundary, "place": {"at": at}}));
+        ids::decode(made["view"].as_str().unwrap()).unwrap()
+    };
+    let round = detail(json!({"circle": {"centre": [100.0, 20.0], "radius": 10.0}}), [300.0, 100.0]);
+    let square = detail(json!({"rectangle": {"min": [90.0, 10.0], "max": [100.0, 20.0]}}), [300.0, 220.0]);
+    let scene = built(&s, sheet);
+    let near = |a: Vec2, b: Vec2| (a - b).len() < 1e-9;
+    let windows = [
+        (round, Clip::Circle { center: Vec2::new(300.0, 100.0), radius: 10.0 }),
+        (square, Clip::Rect { min: Vec2::new(295.0, 215.0), max: Vec2::new(305.0, 225.0) }),
+    ];
+    for (view, window) in windows {
+        let status = scene.views.iter().find(|v| v.view == view).map(|v| v.status.clone());
+        assert_eq!(status, Some(Status::Drawn), "{window:?}");
+        let ours: Vec<&Item> = scene.scene.groups.iter().filter(|g| g.object == view && g.kind == ObjectKind::View).flat_map(|g| &g.items).collect();
+        let pictures: Vec<&Picture> = ours.iter().filter_map(|item| if let Item::Picture(p) = item { Some(p) } else { None }).collect();
+        assert!(!pictures.is_empty(), "its picture: {ours:?}");
+        for picture in pictures {
+            let same = match (picture.clip, window) {
+                (Some(Clip::Circle { center, radius }), Clip::Circle { center: c, radius: r }) => near(center, c) && (radius - r).abs() < 1e-9,
+                (Some(Clip::Rect { min, max }), Clip::Rect { min: a, max: b }) => near(min, a) && near(max, b),
+                _ => false,
+            };
+            assert!(same, "cut to its window: {picture:?}");
+            let bounds = window.bounds();
+            assert!(near(picture.rect.min, bounds.min) && near(picture.rect.max, bounds.max), "over the window's box: {picture:?}");
+        }
+        assert!(ours.iter().any(|item| matches!(item, Item::Stroke { .. })), "its lines over the picture");
+        let mark =
+            scene.scene.groups.iter().any(|g| {
+                g.object == view && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Stroke { closed: true, .. }))
+            });
+        assert!(mark, "its mark on the parent");
+    }
 }
 
 /// One part with two bodies (#22107), the way woodwork makes a cabinet's boards: Carcass, 100 x 50 x

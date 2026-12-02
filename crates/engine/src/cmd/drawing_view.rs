@@ -407,7 +407,7 @@ fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let parts = crate::drawing_picture::view_parts(&set, styles);
     let scene = if request.scene {
         let mut group = crate::drawing_view::paper_group(&drawn, 0, solidcraft_geom::paper::line::LineGroup::DEFAULT);
-        group.items.splice(0..0, crate::drawing_picture::picture_items(0, &parts, boundary));
+        group.items.splice(0..0, crate::drawing_picture::picture_items(0, &parts, boundary, None));
         let scene = solidcraft_geom::paper::Scene::new(paper, vec![group]);
         scene.validate().map_err(|e| bad(CMD, format!("{e}: raise chord_mm, or choose a smaller view")))?;
         Some(SceneResult(scene))
@@ -2274,7 +2274,7 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
 /// limit.
 fn picture(rect: Aabb2, dpi: f64) -> Result<PictureResult> {
     let dpi = dpi.min(MAX_PICTURE_DPI);
-    let grid = Picture { source: 0, rect, opacity: 1.0 }.grid(dpi).map_err(|e| bad(CMD, e.to_string()))?;
+    let grid = Picture { source: 0, rect, opacity: 1.0, clip: None }.grid(dpi).map_err(|e| bad(CMD, e.to_string()))?;
     Ok(PictureResult { pixels: [grid.width, grid.height], dpi, rect_mm: BoxResult { min: rect.min.into(), max: rect.max.into() } })
 }
 

@@ -73,7 +73,7 @@ fn each_kind_of_line_is_on_its_own_layer() {
         stroke(30.0, 0.25, Some(vec![3.0, 0.75])),
         stroke(40.0, 0.25, Some(vec![12.0, 3.0, 0.5, 3.0])),
         Item::Fill { region: Region2 { outer: square, holes: vec![] } },
-        Item::Picture(Picture { source: 1, rect: Aabb2 { min: p(150.0, 10.0), max: p(170.0, 30.0) }, opacity: 1.0 }),
+        Item::Picture(Picture { source: 1, rect: Aabb2 { min: p(150.0, 10.0), max: p(170.0, 30.0) }, opacity: 1.0, clip: None }),
     ];
     let scene = Scene::new(p(297.0, 210.0), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     let (text, report) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
