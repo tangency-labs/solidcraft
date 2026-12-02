@@ -4790,3 +4790,85 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
+
+#[test]
+fn dome_body_drives_a_command_without_desktop_widgets() {
+    use super::tool_body::{Picks, ToolBody, describe};
+    use solidcraft_panel_layout::form::{Element, Field, Quantity, validate};
+
+    struct Host {
+        face: Option<Sel>,
+        reverse: bool,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, mut picks: Picks<'_>) {
+            let [face] = picks.inputs() else { panic!("a single pick role") };
+            assert_eq!(face.label, "Face");
+            assert!(!face.multi);
+            if let Some(face) = self.face.take() {
+                assert!(picks.choose(0, face));
+            }
+        }
+
+        fn fields(&mut self, mut fields: Vec<Field<'_>>) {
+            validate(&fields).unwrap();
+            let [height, shape, options] = fields.as_mut_slice() else { panic!("a complete Dome body") };
+            assert_eq!([height.id, shape.id, options.id], ["height", "shape", "feature_options"]);
+            let Element::Expression { value, quantity: Some(Quantity::Length), .. } = &mut height.element else { panic!("a length") };
+            **value = "3 mm".into();
+            let Element::Binary { value, .. } = &mut shape.element else { panic!("a shape choice") };
+            **value = true;
+            let Element::Section { children, .. } = &mut options.element else { panic!("the Options section") };
+            let [reverse] = children.as_mut_slice() else { panic!("the reverse option") };
+            assert_eq!(reverse.id, "reverse");
+            let Element::Toggle(_, value) = &mut reverse.element else { panic!("a toggle") };
+            **value = self.reverse;
+        }
+    }
+
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    app.run("solid.cylinder", json!({"radius":6,"height":12,"body_name":"Cylinder"})).unwrap();
+    let point = Vec3::new(0.0, 0.0, 12.0);
+    let world = crate::open_meshing::session_world(&app.session);
+    let index = world.body("Cylinder").unwrap().body.face_at_point(point).unwrap().unwrap();
+    let mut dialog = Dialog::for_command(&app, "solid.dome").unwrap();
+    let mut host = Host { face: Some(Sel::Face { body: "Cylinder".into(), index, point }), reverse: true };
+    assert!(describe(&mut app, &mut dialog, &mut host));
+    let [(command, parameters)]: [(String, Value); 1] = apply_commands(&app, &dialog).unwrap().try_into().unwrap();
+    assert_eq!(command, "solid.dome");
+    assert_eq!(parameters["height"], "3 mm");
+    assert_eq!(parameters["shape"], "spherical");
+    assert_eq!(parameters["reverse"], true);
+    assert!(app.run(&command, parameters).is_err(), "the engine rejects an inward dome");
+    host.reverse = false;
+    assert!(describe(&mut app, &mut dialog, &mut host));
+    let [(command, parameters)]: [(String, Value); 1] = apply_commands(&app, &dialog).unwrap().try_into().unwrap();
+    assert_eq!(parameters["reverse"], false);
+    app.run(&command, parameters).unwrap();
+    assert!(matches!(app.session.doc.features.last().map(|f| &f.kind), Some(FeatureKind::Dome { shape: DomeShape::Spherical, reverse: false, .. })));
+}
+
+#[test]
+fn dome_desktop_panel_exposes_its_height_editor() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.start("solid.dome");
+    h.frames(6);
+    assert!(scenario::handle_at("dialog:Height").is_some(), "Height is reachable in the form");
+    if let Ok(path) = std::env::var("SOLIDCRAFT_DOME_DIALOG_EVIDENCE") {
+        let ctx = crate::fonts::test_context();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut textures = Default::default();
+        for frame in 0..6 {
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+            if frame == 5 {
+                crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(&path).unwrap();
+            }
+        }
+    }
+}

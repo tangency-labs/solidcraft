@@ -2,6 +2,14 @@
 use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 
+pub(super) fn dome_fields<'a>(height: &'a mut String, spherical: &'a mut bool, reverse: &'a mut bool) -> Vec<Field<'a>> {
+    vec![
+        Field::positive("height", "Height", height, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length),
+        Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
+        Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+    ]
+}
+
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
@@ -28,10 +36,6 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Dome { spherical, reverse, .. } => vec![
-            Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-            Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
-        ],
         Kind::Rib { thickness, depth, flip, normal, extend, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip)];
             if !*normal {
@@ -164,6 +168,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
         | Kind::FramePlate { .. }
+        | Kind::Dome { .. }
         | Kind::CapturePosition { .. }
         | Kind::Appearance { .. }
         | Kind::Motion { .. }

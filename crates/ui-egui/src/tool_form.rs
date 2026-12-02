@@ -70,7 +70,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             if !enabled {
                 ui.disable();
             }
-            if let (Element::Expression { label, value, hint: "", positive: false }, Some(handle)) =
+            if let (Element::Expression { label, value, hint: "", positive: false, .. }, Some(handle)) =
                 (&mut element, target.and_then(|key| key.strip_prefix("dialog:")))
             {
                 kit::expr_row_as(ui, label, handle, value)
@@ -120,7 +120,7 @@ fn show(
     scoped: Option<&str>,
 ) -> bool {
     match element {
-        Element::Expression { label, value, hint, positive } => match (positive, hint.is_empty()) {
+        Element::Expression { label, value, hint, positive, .. } => match (positive, hint.is_empty()) {
             (false, true) => kit::expr_row(ui, label, value),
             (true, true) => kit::expr_row_positive(ui, label, value),
             (false, false) => kit::hint_row(ui, label, value, hint),

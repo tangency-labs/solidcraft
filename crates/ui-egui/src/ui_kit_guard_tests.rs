@@ -1640,17 +1640,19 @@ fn vec_fields(mac: &syn::Macro) -> Option<syn::punctuated::Punctuated<syn::Expr,
     mac.path.is_ident("vec").then(|| mac.parse_body_with(syn::punctuated::Punctuated::parse_terminated).ok()).flatten()
 }
 
-/// Definitions must be readable without constructing a window or mutating the draft.
+/// A controller may update its draft after the host returns. Neither a controller
+/// nor a field declaration may construct desktop widgets.
 #[derive(Default)]
-struct ToolDefinitionGuard(Vec<String>);
+struct ToolDefinitionGuard {
+    controller: bool,
+    violations: Vec<String>,
+}
 
 impl<'ast> Visit<'ast> for ToolDefinitionGuard {
-    fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
-        let ident = segment.ident.to_string();
-        if matches!(ident.as_str(), "egui" | "ui_kit" | "solidcraft_ui_kit" | "render" | "Painter" | "Ui" | "SolveApp") {
-            self.0.push(ident);
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        if named("egui ui_kit solidcraft_ui_kit kit render Painter Ui", ident) || (!self.controller && ident == "SolveApp") {
+            self.violations.push(ident.to_string());
         }
-        visit::visit_path_segment(self, segment);
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         for expr in vec_fields(mac).into_iter().flatten() {
@@ -1677,8 +1679,8 @@ impl<'ast> Visit<'ast> for ToolDefinitionGuard {
             Expr::MethodCall(m) => matches!(*m.receiver, Expr::Field(_)) && named("clear insert remove swap truncate take", &m.method),
             _ => false,
         };
-        if mutation {
-            self.0.push("a declaration changes a draft value".into());
+        if !self.controller && mutation {
+            self.violations.push("a declaration changes a draft value".into());
         }
         visit::visit_expr(self, expr);
     }
@@ -1687,7 +1689,7 @@ impl<'ast> Visit<'ast> for ToolDefinitionGuard {
 fn definition_violations(source: &str) -> Vec<String> {
     let mut guard = ToolDefinitionGuard::default();
     guard.visit_file(&syn::parse_file(source).unwrap());
-    guard.0
+    guard.violations
 }
 
 #[test]
@@ -1701,6 +1703,33 @@ fn tool_panel_definitions_only_describe_fields() {
         "fn fields(d: &mut Dialog) { d.draft.take(); }",
     ] {
         assert!(!definition_violations(source).is_empty());
+    }
+}
+
+#[test]
+fn complete_tool_bodies_are_independent_of_desktop_widgets() {
+    let mut guard = ToolDefinitionGuard { controller: true, ..Default::default() };
+    guard.visit_file(&syn::parse_file(include_str!("dialogs/tool_body.rs")).unwrap());
+    let sheet = syn::parse_file(include_str!("dialogs_sheet.rs")).unwrap();
+    let flange = sheet
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == "flange_fields" => Some(f),
+            _ => None,
+        })
+        .expect("Flange field producer");
+    guard.visit_item_fn(flange);
+    assert!(guard.violations.is_empty(), "complete bodies must present their fields through ToolBody: {:?}", guard.violations);
+
+    guard.visit_file(&syn::parse_quote!(
+        use crate::ui_kit as widgets;
+        fn flange_fields(ui: &mut egui::Ui) {
+            render(ui, fields);
+        }
+    ));
+    for forbidden in ["ui_kit", "egui", "Ui", "render"] {
+        assert!(guard.violations.iter().any(|id| id == forbidden), "missed {forbidden}");
     }
 }
 

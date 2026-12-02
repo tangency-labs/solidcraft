@@ -29,6 +29,7 @@ mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
 mod pick_list;
+pub mod tool_body;
 #[path = "tool_definitions.rs"]
 mod tool_definitions;
 pub(crate) use auto::Auto;

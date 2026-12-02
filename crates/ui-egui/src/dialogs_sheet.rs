@@ -15,6 +15,7 @@ use solidcraft_engine::doc::sheet::SheetRule;
 use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
+use solidcraft_panel_layout::form::Quantity;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, face_sel, profile_indices};
@@ -316,7 +317,7 @@ impl Default for DxfExportOptions {
 
 /// One stretch of a picked edge in the Flange dialog: `from`…`to` as fractions of the stretch the
 /// sheet still has of the edge, and the stretch's own angle, height and side (text, as typed).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SegmentRow {
     /// A stretch keeps its field identities when another stretch is removed.
     id: u64,
@@ -672,14 +673,6 @@ fn rule_combo(app: &SolveApp, ui: &mut egui::Ui, id: &str, rule: &mut usize) {
     render(ui, [Field::choice(id, "Rule", rule, &refs)]);
 }
 
-/// The Flange window's rule box with a note under it, wrapped in the control column, that says where the rule's values are
-/// changed: the window itself has no thickness or K-factor (#17421).
-fn flange_rule_combo(app: &SolveApp, ui: &mut egui::Ui, rule: &mut usize) {
-    rule_combo(app, ui, "sm_rule", rule);
-    let hint = tr!("ui.sheet_flange_rule_values");
-    render(ui, [Field::accessory("sheet_flange_rule_values", Accessory::BelowNote { label: "Rule", text: hint })]);
-}
-
 /// The flange type the picks make: edges an edge flange, sketch lines a contour, else base.
 fn flange_type(inputs: &[SelInput]) -> usize {
     let items = inputs.first().map(|i| i.items.as_slice()).unwrap_or(&[]);
@@ -842,7 +835,9 @@ fn corner_fields<'a>(
             }),
         },
     )];
-    fields.push(Field::expr("sm_corner_gap", "ui.surface_corner_gap", gap, solidcraft_ui_text::tr_label("from the rule")));
+    fields.push(
+        Field::expr("sm_corner_gap", "ui.surface_corner_gap", gap, solidcraft_ui_text::tr_label("from the rule")).with_quantity(Quantity::Length),
+    );
     if overlap_selected {
         fields.push(Field::accessory(
             "sm_corner_overlap",
@@ -897,35 +892,24 @@ pub(crate) fn discover_flange_corners(app: &SolveApp, dialog: &mut Dialog) {
     *corner_query = Some(Box::new(query));
 }
 
-fn flange_corner_rows(
-    app: &mut SolveApp,
-    ui: &mut egui::Ui,
-    corners: &mut Vec<FlangeCorner>,
-    discovered: &[[SheetEdgeName; 2]],
-    thickness: Option<f64>,
-) -> bool {
+struct CornerRow {
+    id: String,
+    label: String,
+    saved: Option<usize>,
+    flipped: bool,
+    corner: FlangeCorner,
+    error: Option<String>,
+    hovered: bool,
+    swapped: bool,
+}
+fn corner_rows(app: &SolveApp, corners: &[FlangeCorner], discovered: &[[SheetEdgeName; 2]], thickness: Option<f64>) -> Vec<CornerRow> {
     let mut pairs = discovered.to_vec();
     for corner in corners.iter() {
         if !pairs.iter().any(|pair| same_corner(pair, &corner.sources)) {
             pairs.push(corner.sources.clone());
         }
     }
-    if pairs.is_empty() {
-        return false;
-    }
-    struct CornerRow {
-        id: String,
-        label: String,
-        saved: Option<usize>,
-        flipped: bool,
-        corner: FlangeCorner,
-        error: Option<String>,
-        hovered: bool,
-        swapped: bool,
-    }
-
-    let default_open = pairs.len() <= 4;
-    let mut rows: Vec<_> = pairs
+    pairs
         .into_iter()
         .enumerate()
         .map(|(index, sources)| {
@@ -952,7 +936,11 @@ fn flange_corner_rows(
                 swapped: false,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
+    let default_open = rows.len() <= 4;
     let cards = rows
         .iter_mut()
         .map(|row| {
@@ -962,13 +950,16 @@ fn flange_corner_rows(
                 corner_fields(&mut corner.kind, &mut corner.overlap, &mut corner.gap, row.error.as_deref(), true, row.flipped, &mut row.swapped);
             Field::reference_card(&row.id, &row.label, icon, default_open, children)
                 .with_card_hover(&mut row.hovered)
-                .enabled(row.saved.is_some() || corners.len() < 2000)
+                .enabled(row.saved.is_some() || can_add)
         })
         .collect();
-    let enter = render(ui, [Field::section("flange_corners", "ui.surface_corners", true, cards)]);
+    Field::section("flange_corners", "ui.surface_corners", true, cards)
+}
+
+fn apply_corner_rows(app: &mut SolveApp, corners: &mut Vec<FlangeCorner>, rows: Vec<CornerRow>) {
     for row in rows {
         let mut corner = row.corner;
-        if row.swapped {
+        if row.swapped && corner.kind != 0 {
             corner.sources.swap(0, 1);
         }
         if row.hovered {
@@ -980,7 +971,6 @@ fn flange_corner_rows(
             corners.push(corner);
         }
     }
-    enter
 }
 
 /// Source names are the same persistent rim references that Sheet Flange writes into its feature.
@@ -1104,61 +1094,53 @@ impl StretchFields {
                     hints: ["0", "1"],
                 },
             ),
-            Field::expr(angle, "Angle", &mut row.angle, "").target(angle_name),
-            Field::expr(height, "Height", &mut row.height, "").target(height_name),
+            Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
+            Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
             Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
         ]
     }
 }
 
-fn flange_edge_cards(
-    app: &SolveApp,
-    ui: &mut egui::Ui,
-    inputs: &[SelInput],
-    refs: &mut FlangeReferences,
-    angle: &str,
-    height: &str,
-    flip: bool,
-    own: &mut Vec<(Vec3, String, String)>,
-    segments: &mut Vec<(Vec3, Vec<SegmentRow>)>,
-) -> bool {
-    let picks = items(inputs, 0);
-    refs.refresh(app, picks, own, segments);
-    refs.hovered = None;
-    if !crate::tool_form::expanded(ui, "flange_edges", "Per Edge", true) {
-        return false;
-    }
-    let edges = picks.iter().filter_map(|s| if let Sel::Edge { body, index, point } = s { Some((body, index, *point)) } else { None });
-    let mut enter = false;
-    for (position, ((body, index, point), key)) in edges.zip(&refs.keys).enumerate() {
-        let own_index = own_slot(own, point);
-        let segment_index = segments_slot(segments, point);
-        let Some((_, own_angle, own_height)) = own.get_mut(own_index) else { continue };
-        let Some((_, list)) = segments.get_mut(segment_index) else { continue };
-        let expanded = picks.len() == 1 || !list.is_empty() || !own_angle.is_empty() || !own_height.is_empty();
-        let mut stretches: Vec<_> = list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, flip)).collect();
-        let mut split = false;
-        let mut hovered = false;
-        let number = position + 1;
-        let card_target = format!("dialog:flange:edge:{number}");
-        let angle_target = format!("dialog:Edge {number} angle");
-        let height_target = format!("dialog:Edge {number} height");
+// A picked edge owns its model drafts for the duration of one complete form visit.
+// Taking the strings and stretches keeps their allocations across frames.
+struct EdgeRow<'a> {
+    pick: &'a Sel,
+    key: &'a str,
+    label: String,
+    targets: [String; 3],
+    own: usize,
+    segments: usize,
+    // Legacy edits can contain coincident pick points. Only write a shared draft when its control changed.
+    alias: Option<(String, String, Vec<SegmentRow>)>,
+    angle: String,
+    height: String,
+    list: Vec<SegmentRow>,
+    stretches: Vec<StretchFields>,
+    expanded: bool,
+    split: bool,
+    hovered: bool,
+}
+
+impl EdgeRow<'_> {
+    fn card<'a>(&'a mut self, angle: &'a str, height: &'a str) -> Field<'a> {
+        let [card_target, angle_target, height_target] = &self.targets;
         let mut children = vec![
-            Field::expr("override_angle", "sheet.flange.edge_angle", own_angle, angle).target(&angle_target),
-            Field::expr("override_height", "sheet.flange.edge_height", own_height, height).target(&height_target),
-            Field::labeled_action("split", "Segments", "Split Edge", list.len() < 64, &mut split)
+            Field::expr("override_angle", "sheet.flange.edge_angle", &mut self.angle, angle).with_quantity(Quantity::Angle).target(angle_target),
+            Field::expr("override_height", "sheet.flange.edge_height", &mut self.height, height)
+                .with_quantity(Quantity::Length)
+                .target(height_target),
+            Field::labeled_action("split", "Segments", "Split Edge", self.list.len() < 64, &mut self.split)
                 .with_help(solidcraft_ui_text::tr_label("One more stretch of the picked edge, each with its own angle, height and turns")),
         ];
-        for (fields, row) in stretches.iter_mut().zip(list.iter_mut()) {
+        for (fields, row) in self.stretches.iter_mut().zip(&mut self.list) {
             children.extend(fields.fields(row));
         }
-        let label = tr!("sheet.flange.reference_edge", body = body, edge = &index.to_string());
-        enter |= render(ui, [Field::reference_card(key, &label, "flange", expanded, children).with_card_hover(&mut hovered).target(&card_target)]);
-        if hovered {
-            refs.hovered = Some(Sel::Edge { body: body.clone(), index: *index, point });
-        }
+        Field::reference_card(self.key, &self.label, "flange", self.expanded, children).with_card_hover(&mut self.hovered).target(card_target)
+    }
+
+    fn finish(&mut self, flip: bool) {
         let mut remove = None;
-        for (i, (fields, row)) in stretches.iter().zip(list.iter_mut()).enumerate() {
+        for (i, (fields, row)) in self.stretches.iter().zip(&mut self.list).enumerate() {
             row.equal &= row.from == fields.from && row.to == fields.to;
             if fields.way == 1 {
                 row.flip = Some(!flip);
@@ -1169,60 +1151,234 @@ fn flange_edge_cards(
                 remove = Some(i);
             }
         }
-        if let Some(index) = remove {
-            remove_segment(list, index);
+        if let Some(i) = remove {
+            remove_segment(&mut self.list, i);
         }
-        if split {
-            add_segment(list);
+        if self.split && self.list.len() < 64 {
+            add_segment(&mut self.list);
         }
     }
-    enter
+}
+
+fn edge_rows<'a>(
+    picks: &'a [Sel],
+    keys: &'a [String],
+    own: &mut Vec<(Vec3, String, String)>,
+    segments: &mut Vec<(Vec3, Vec<SegmentRow>)>,
+    flip: bool,
+) -> Vec<EdgeRow<'a>> {
+    let mut rows: Vec<EdgeRow<'_>> = Vec::new();
+    let mut first = std::collections::BTreeMap::<(usize, usize), usize>::new();
+    for (n, (pick, key)) in picks.iter().filter(|pick| matches!(pick, Sel::Edge { .. })).zip(keys).enumerate() {
+        let Sel::Edge { body, index, point } = pick else { continue };
+        let oi = own_slot(own, *point);
+        let si = segments_slot(segments, *point);
+        let alias = first.get(&(oi, si)).and_then(|&i| rows.get(i)).map(|prior| (prior.angle.clone(), prior.height.clone(), prior.list.clone()));
+        let (angle, height, list) = if let Some(shared) = &alias {
+            shared.clone()
+        } else {
+            first.insert((oi, si), rows.len());
+            let (_, a, h) = &mut own[oi];
+            (std::mem::take(a), std::mem::take(h), std::mem::take(&mut segments[si].1))
+        };
+        let expanded = picks.len() == 1 || !list.is_empty() || !angle.is_empty() || !height.is_empty();
+        let number = n + 1;
+        rows.push(EdgeRow {
+            pick,
+            key,
+            label: tr!("sheet.flange.reference_edge", body = body, edge = &index.to_string()),
+            targets: [format!("dialog:flange:edge:{number}"), format!("dialog:Edge {number} angle"), format!("dialog:Edge {number} height")],
+            alias,
+            own: oi,
+            segments: si,
+            angle,
+            height,
+            stretches: list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, flip)).collect(),
+            list,
+            expanded,
+            split: false,
+            hovered: false,
+        });
+    }
+    rows
 }
 
 /// Each further bend extends the preceding bend on every selected edge.
-fn further_bend_rows(ui: &mut egui::Ui, then: &mut Vec<(String, String, bool)>) -> bool {
-    let mut enter = false;
-    let mut add_bend = false;
-    render(
-        ui,
-        [Field::action("sm_add_bend", "Add bend", then.len() < 16, &mut add_bend)
-            .with_help(solidcraft_ui_text::tr_label("Another bend on the far edge of the last flange"))],
+struct BendRow {
+    ids: [String; 4],
+    targets: [String; 2],
+    title: String,
+    way: usize,
+    removed: bool,
+}
+impl BendRow {
+    fn new(index: usize, other: bool) -> Self {
+        let title = format!("Bend {}", index + 2);
+        Self {
+            ids: ["remove_bend", "sm_then_angle", "sm_then_height", "sm_then_way"].map(|role| format!("{role}_{index}")),
+            targets: [format!("dialog:{title} angle"), format!("dialog:{title} height")],
+            title,
+            way: usize::from(other),
+            removed: false,
+        }
+    }
+    fn fields<'a>(&'a mut self, angle: &'a mut String, height: &'a mut String) -> [Field<'a>; 4] {
+        let [heading, a, h, way] = &self.ids;
+        let [at, ht] = &self.targets;
+        [
+            Field::accessory(
+                heading,
+                Accessory::RemovableHeading {
+                    title: &self.title,
+                    action_name: &self.title,
+                    tooltip: solidcraft_ui_text::tr_label("Remove this bend"),
+                    removed: &mut self.removed,
+                },
+            ),
+            Field::expr(a, "Angle", angle, "").with_quantity(Quantity::Angle).target(at),
+            Field::expr(h, "Height", height, "").with_quantity(Quantity::Length).target(ht),
+            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+        ]
+    }
+}
+
+pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput], body: &mut impl crate::dialogs::tool_body::ToolBody) {
+    let Sm::Flange {
+        ty,
+        height,
+        angle,
+        radius,
+        position,
+        height_from,
+        offset,
+        ends,
+        orientation,
+        symmetric,
+        flip,
+        distance,
+        reverse,
+        rule,
+        own,
+        relief,
+        relief_size,
+        bend_relief,
+        then,
+        segments,
+        corners,
+        corner_pairs,
+        references,
+        ..
+    } = k
+    else {
+        return;
+    };
+    *ty = flange_type(inputs);
+    let kind = FLANGE_TYPES.get(*ty).copied().map(solidcraft_ui_text::tr_by_id).unwrap_or("");
+    let mut fields = vec![Field::value("sm_flange_type", "Type", kind)];
+    let from_rule = solidcraft_ui_text::tr_label("from the rule");
+    let none = solidcraft_ui_text::tr_label("none");
+    app.preview.hovered_corner = None;
+    references.hovered = None;
+    if *ty != 1 {
+        let names = rule_names(app);
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        if *ty == 2 {
+            fields.push(Field::expr("sm_flange_distance", "Distance", distance, "").with_quantity(Quantity::Length));
+        }
+        fields.push(Field::choice("sm_rule", "Rule", rule, &names));
+        fields.push(Field::accessory("sheet_flange_rule_values", Accessory::BelowNote { label: "Rule", text: tr!("ui.sheet_flange_rule_values") }));
+        let mut direction = usize::from(*symmetric);
+        if *ty == 2 {
+            fields.push(Field::section(
+                "sheet_contour_options",
+                "Options",
+                true,
+                vec![
+                    Field::choice("sm_contour_orientation", "ui.orientation", orientation, &CONTOUR_ORIENTATIONS),
+                    Field::choice("sm_contour_direction", "ui.direction", &mut direction, &CONTOUR_DIRECTIONS),
+                    Field::expr("sm_contour_radius", "Bend Radius", radius, from_rule).with_quantity(Quantity::Length),
+                    Field::toggle("sm_contour_flip", "Flip", flip),
+                    Field::toggle("sm_contour_other_side", "Other side", reverse),
+                ],
+            ));
+        } else {
+            fields.push(Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)]));
+        }
+        body.fields(fields);
+        *symmetric = direction == 1;
+        return;
+    }
+    let picks = items(inputs, 0);
+    let was_flipped = *flip;
+    let mut edges = edge_rows(picks, &references.keys, own, segments, was_flipped);
+    let mut bends: Vec<_> = then.iter().enumerate().map(|(index, (_, _, other))| BendRow::new(index, *other)).collect();
+    let mut joins = corner_rows(app, corners, corner_pairs, corner_sheet_thickness(app, inputs, false, None));
+    // Overrides display the inherited value until a reference has its own draft.
+    let inherited_angle = angle.clone();
+    let inherited_height = height.clone();
+    fields.extend([
+        Field::expr("sm_flange_height", "Height", height, "").with_quantity(Quantity::Length),
+        Field::expr("sm_flange_angle", "Angle", angle, "").with_quantity(Quantity::Angle),
+        Field::choice("sm_pos", "Bend Position", position, &POSITION_LABELS),
+        Field::choice("sm_height_from", "Height From", height_from, &HEIGHT_FROM_LABELS),
+    ]);
+    let mut add = false;
+    let mut further = vec![
+        Field::action("sm_add_bend", "Add bend", then.len() < 16, &mut add)
+            .with_help(solidcraft_ui_text::tr_label("Another bend on the far edge of the last flange")),
+    ];
+    for (row, (a, h, _)) in bends.iter_mut().zip(then.iter_mut()) {
+        further.extend(row.fields(a, h));
+    }
+    fields.push(Field::section("sm_further_bends", "Further Bends", true, further));
+    fields.push(Field::section(
+        "flange_edges",
+        "Per Edge",
+        true,
+        edges.iter_mut().map(|edge| edge.card(&inherited_angle, &inherited_height)).collect(),
+    ));
+    let mut advanced = vec![
+        Field::expr("sm_flange_radius", "Bend Radius", radius, from_rule).with_quantity(Quantity::Length),
+        Field::expr("sm_flange_offset", "Bend Offset", offset, none).with_quantity(Quantity::Length),
+        Field::choice("sm_flange_bend_relief", "Bend Relief Shape", bend_relief, &FLANGE_BEND_RELIEF_LABELS),
+        Field::choice("sm_flange_relief", "Corner Relief Shape", relief, &FLANGE_RELIEF_LABELS),
+        Field::expr("sm_flange_relief_size", "Corner Relief", relief_size, from_rule).with_quantity(Quantity::Length),
+    ];
+    advanced.extend(
+        FLANGE_ENDS.iter().zip(ends.iter_mut()).map(|((id, label), value)| Field::expr(id, label, value, none).with_quantity(Quantity::Length)),
     );
-    if add_bend {
+    fields.push(Field::section("flange_advanced", "Advanced", false, advanced));
+    if !joins.is_empty() {
+        fields.push(corner_section(&mut joins, corners.len() < 2000));
+    }
+    fields.push(Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)]));
+    body.fields(fields);
+
+    for (entry, row) in then.iter_mut().zip(&bends) {
+        entry.2 = row.way == 1;
+    }
+    if let Some(index) = bends.iter().position(|row| row.removed) {
+        then.remove(index);
+    }
+    if add && then.len() < 16 {
         then.push(("45 deg".into(), "20 mm".into(), false));
     }
-    let mut drop = None;
-    for (n, (a, h, other)) in then.iter_mut().enumerate() {
-        let bend = n + 2;
-        let title = format!("Bend {bend}");
-        let mut remove = false;
-        let mut way = usize::from(*other);
-        enter |= render(
-            ui,
-            [
-                Field::accessory(
-                    &format!("remove_bend_{n}"),
-                    Accessory::RemovableHeading {
-                        title: &title,
-                        action_name: &title,
-                        tooltip: solidcraft_ui_text::tr_label("Remove this bend"),
-                        removed: &mut remove,
-                    },
-                ),
-                Field::expr(&format!("sm_then_angle_{n}"), "Angle", a, "").target(&format!("dialog:Bend {bend} angle")),
-                Field::expr(&format!("sm_then_height_{n}"), "Height", h, "").target(&format!("dialog:Bend {bend} height")),
-                Field::choice(&format!("sm_then_way_{n}"), "ui.fillet_turn", &mut way, &BEND_WAY_LABELS),
-            ],
-        );
-        if remove {
-            drop = Some(n);
+    for mut edge in edges {
+        edge.finish(was_flipped);
+        if edge.alias.as_ref().is_none_or(|(a, _, _)| edge.angle != *a) {
+            own[edge.own].1 = edge.angle;
         }
-        *other = way == 1;
+        if edge.alias.as_ref().is_none_or(|(_, h, _)| edge.height != *h) {
+            own[edge.own].2 = edge.height;
+        }
+        if edge.alias.as_ref().is_none_or(|(_, _, list)| edge.list != *list) {
+            segments[edge.segments].1 = edge.list;
+        }
+        if edge.hovered {
+            references.hovered = Some(edge.pick.clone());
+        }
     }
-    if let Some(n) = drop {
-        then.remove(n);
-    }
-    enter
+    apply_corner_rows(app, corners, joins);
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
@@ -1249,95 +1405,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                 *flipped = !*flipped;
             }
         }
-        Sm::Flange {
-            ty,
-            height,
-            angle,
-            radius,
-            position,
-            height_from,
-            offset,
-            ends,
-            orientation,
-            symmetric,
-            flip,
-            distance,
-            reverse,
-            rule,
-            own,
-            relief,
-            relief_size,
-            bend_relief,
-            then,
-            segments,
-            corners,
-            corner_pairs,
-            references,
-            ..
-        } => {
-            *ty = flange_type(inputs);
-            let flange_type_label = FLANGE_TYPES.get(*ty).copied().map(solidcraft_ui_text::tr_by_id).unwrap_or("");
-            render(ui, [Field::value("sm_flange_type", "Type", flange_type_label)]);
-            match *ty {
-                1 => {
-                    enter |= render(
-                        ui,
-                        [
-                            Field::expr("sm_flange_height", "Height", height, ""),
-                            Field::expr("sm_flange_angle", "Angle", angle, ""),
-                            Field::choice("sm_pos", "Bend Position", position, &POSITION_LABELS),
-                            Field::choice("sm_height_from", "Height From", height_from, &HEIGHT_FROM_LABELS),
-                        ],
-                    );
-                    if crate::tool_form::expanded(ui, "sm_further_bends", "Further Bends", true) {
-                        enter |= further_bend_rows(ui, then);
-                    }
-                    enter |= flange_edge_cards(app, ui, inputs, references, angle, height, *flip, own, segments);
-                    let from_rule = solidcraft_ui_text::tr_label("from the rule");
-                    let mut advanced = vec![
-                        Field::expr("sm_flange_radius", "Bend Radius", radius, from_rule),
-                        Field::expr("sm_flange_offset", "Bend Offset", offset, solidcraft_ui_text::tr_label("none")),
-                        Field::choice("sm_flange_bend_relief", "Bend Relief Shape", bend_relief, &FLANGE_BEND_RELIEF_LABELS),
-                        Field::choice("sm_flange_relief", "Corner Relief Shape", relief, &FLANGE_RELIEF_LABELS),
-                        Field::expr("sm_flange_relief_size", "Corner Relief", relief_size, from_rule),
-                    ];
-                    advanced.extend(
-                        FLANGE_ENDS
-                            .iter()
-                            .zip(ends.iter_mut())
-                            .map(|((id, label), value)| Field::expr(id, label, value, solidcraft_ui_text::tr_label("none"))),
-                    );
-                    enter |= render(ui, [Field::section("flange_advanced", "Advanced", false, advanced)]);
-                    enter |= flange_corner_rows(app, ui, corners, corner_pairs, thickness);
-                }
-                2 => {
-                    enter |= render(ui, [Field::expr("sm_flange_distance", "Distance", distance, "")]);
-                    flange_rule_combo(app, ui, rule);
-                }
-                _ => flange_rule_combo(app, ui, rule),
-            }
-            if *ty == 2 {
-                let mut direction = usize::from(*symmetric);
-                enter |= render(
-                    ui,
-                    [Field::section(
-                        "sheet_contour_options",
-                        "Options",
-                        true,
-                        vec![
-                            Field::choice("sm_contour_orientation", "ui.orientation", orientation, &CONTOUR_ORIENTATIONS),
-                            Field::choice("sm_contour_direction", "ui.direction", &mut direction, &CONTOUR_DIRECTIONS),
-                            Field::expr("sm_contour_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),
-                            Field::toggle("sm_contour_flip", "Flip", flip),
-                            Field::toggle("sm_contour_other_side", "Other side", reverse),
-                        ],
-                    )],
-                );
-                *symmetric = direction == 1;
-            } else {
-                render(ui, [Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)])]);
-            }
-        }
+        Sm::Flange { .. } => {} // The shared tool body emits the complete Flange declaration.
         Sm::Perforate { diameter, pitch, margin, pattern, cut } => {
             enter |= render(
                 ui,

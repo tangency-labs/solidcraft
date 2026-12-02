@@ -56,23 +56,26 @@ An illustrated choice selects one value. A secondary operation on that choice oc
 
 Use the same text field with an optional placeholder or edit notification. Use the shared numeric, checkbox and status controls for ordinary inputs and feedback. A reference card requests hover feedback only when it can highlight viewport geometry. The Hole, Shaft and Weld diagrams and the Motion Study timeline carry data the ordinary controls cannot express.
 
-### Example: Dome
+### Complete tool bodies
 
-The Dome controller binds the visible fields to its draft. The declaration uses the same IDs for focus and automation regardless of locale. The shared renderer supplies the selector, disclosure, and checkbox.
+Dome and Flange use `dialogs::tool_body::describe`. A host visits the command’s geometry roles, then receives the complete field tree for the resulting draft. The desktop host uses the shared picker and form renderer. A headless host reads the same roles and binds values and intents without creating widgets. The shared tool shell supplies the title, edit name, validation feedback, and completion actions.
+
+#### Example: Dome
+
+Dome provides its fields in one function. Height carries its length dimension so a host can select the right editor. The IDs remain stable across locales.
 
 ```rust
-Kind::Dome { spherical, reverse, .. } => vec![
-    Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-    Field::section(
-        "feature_options",
-        "Options",
-        true,
-        vec![Field::toggle("reverse", "ui.dome_reverse", reverse)],
-    ),
-],
+pub(super) fn dome_fields<'a>(height: &'a mut String, spherical: &'a mut bool, reverse: &'a mut bool) -> Vec<Field<'a>> {
+    vec![
+        Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
+        Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
+        Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+    ]
+}
 ```
 
-The command defines its geometry picks and arguments. The tool host derives the header and completion actions from the active command, and validates the draft before applying it.
+Flange selects its branch from the geometry roles. Each edge and corner uses a stable reference card key. The controller acts on a split, segment removal, or swap only after the host visits the fields. Headless regression tests exercise both bodies through the production command builder, including Flange reorder, segment removal, and corner swap.
+
 
 ## Renderer cost
 

@@ -554,8 +554,54 @@ fn variable_fillet_rows(
     enter
 }
 
+struct DesktopToolBody<'a> {
+    ui: &'a mut egui::Ui,
+    names: crate::prefs::OriginPlaneNames,
+    allow_focus: bool,
+    enter: bool,
+}
+
+impl super::tool_body::ToolBody for DesktopToolBody<'_> {
+    fn picks(&mut self, picks: super::tool_body::Picks<'_>) {
+        self.ui.scope(|ui| input_rows(picks.dialog, ui, picks.session, self.names));
+        advance_form_focus(picks.dialog, self.ui, self.allow_focus);
+    }
+
+    fn fields(&mut self, fields: Vec<Field<'_>>) {
+        self.enter = render(self.ui, fields);
+    }
+}
+
+fn advance_form_focus(d: &Dialog, ui: &mut egui::Ui, allow_focus: bool) {
+    let ctx = ui.ctx();
+    // When a pick field is active (no widget holds keyboard focus), Tab enters the first
+    // control after the pick inputs (e.g. Direction in Extrude) instead of jumping to the app bar.
+    let prior_focus = d.had_keyboard_focus || ctx.memory(|m| m.focused().is_some_and(|id| m.had_focus_last_frame(id)));
+    if !prior_focus
+        && !ui.is_sizing_pass()
+        && allow_focus
+        && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+    {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+            m.move_focus(egui::FocusDirection::Next);
+        });
+        ctx.request_repaint();
+    }
+}
+
 /// The dialog's form: its hints, inputs and value rows. True when Enter was pressed in a field.
 pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+    let mut body =
+        DesktopToolBody { ui: &mut *ui, names: app.preferences.origin_plane_names, allow_focus: app.issue_report.draft.is_none(), enter: false };
+    if super::tool_body::describe(app, d, &mut body) {
+        let enter = body.enter | edit_name_row(d, ui);
+        error_rows(app, ctx, d, ui);
+        return enter;
+    }
     if matches!(d.kind, Kind::Weld(_)) {
         crate::dialogs_weld::rows(app, d, ui);
         error_rows(app, ctx, d, ui);
@@ -677,23 +723,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             crate::command_sketch::offer_row(app, d, ui);
         });
     }
-    // When a pick field is active (no widget holds keyboard focus), Tab enters the first
-    // control after the pick inputs (e.g. Direction in Extrude) instead of jumping to the app bar.
-    let prior_focus = d.had_keyboard_focus || ctx.memory(|m| m.focused().is_some_and(|id| m.had_focus_last_frame(id)));
-    if !prior_focus
-        && !ui.is_sizing_pass()
-        && app.issue_report.draft.is_none()
-        && ui.memory(|m| m.allows_interaction(ui.layer_id()))
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
-    {
-        ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() {
-                m.surrender_focus(id);
-            }
-            m.move_focus(egui::FocusDirection::Next);
-        });
-        ctx.request_repaint();
-    }
+    advance_form_focus(d, ui, app.issue_report.draft.is_none());
     d.sync_material(&app.session);
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
@@ -1150,18 +1180,24 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         }
         _ => enter |= additional_rows(app, d, ui),
     }
+    enter |= edit_name_row(d, ui);
+    crate::hole_presets::options(app, ui, d);
+    enter |= body_name_row(d, ui);
+    error_rows(app, ctx, d, ui);
+    enter
+}
+
+fn edit_name_row(d: &mut Dialog, ui: &mut egui::Ui) -> bool {
     if d.editing.is_some()
         && !matches!(d.kind, Kind::Extrude { .. })
         && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
     {
         let mut name = name.to_string();
-        enter |= render(ui, [Field::text("name", "Name", &mut name, "")]);
+        let enter = render(ui, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
+        return enter;
     }
-    crate::hole_presets::options(app, ui, d);
-    enter |= body_name_row(d, ui);
-    error_rows(app, ctx, d, ui);
-    enter
+    false
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
@@ -1819,15 +1855,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 d.extra.insert("up_to".into(), Value::Null);
             }
         }
-        Kind::Sheet(_) => {
-            crate::dialogs_sheet::discover_flange_corners(app, d);
-            if let Kind::Sheet(k) = &mut d.kind {
-                enter |= crate::dialogs_sheet::rows(app, ui, k, &mut d.inputs, &d.extra);
-                if let Some(edge) = crate::dialogs_sheet::hovered_edge(k) {
-                    d.list_hover = Some((0, edge.clone()));
-                }
-            }
-        }
+        Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, ui, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, ui, k, &d.inputs),
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, ui, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, ui, k, &d.inputs),

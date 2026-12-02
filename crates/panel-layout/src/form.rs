@@ -17,6 +17,14 @@ pub struct Field<'a> {
     pub target: Option<&'a str>,
 }
 
+/// The dimension of a bound expression. Hosts use the same label, value and unit semantics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Quantity {
+    Length,
+    Angle,
+    Unitless,
+}
+
 /// The complete vocabulary a host handles. Every editable control borrows an explicit draft
 /// value. Choices and action buttons write only their selected value or event output.
 pub enum Element<'a> {
@@ -25,6 +33,7 @@ pub enum Element<'a> {
         value: &'a mut String,
         hint: &'a str,
         positive: bool,
+        quantity: Option<Quantity>,
     },
     Step {
         label: &'a str,
@@ -110,10 +119,16 @@ impl<'a> Field<'a> {
         self
     }
     pub fn expr(id: &'a str, label: &'a str, value: &'a mut String, hint: &'a str) -> Self {
-        Self::new(id, Element::Expression { label, value, hint, positive: false })
+        Self::new(id, Element::Expression { label, value, hint, positive: false, quantity: None })
     }
     pub fn positive(id: &'a str, label: &'a str, value: &'a mut String, hint: &'a str) -> Self {
-        Self::new(id, Element::Expression { label, value, hint, positive: true })
+        Self::new(id, Element::Expression { label, value, hint, positive: true, quantity: None })
+    }
+    pub fn with_quantity(mut self, dimension: Quantity) -> Self {
+        if let Element::Expression { quantity, .. } = &mut self.element {
+            *quantity = Some(dimension);
+        }
+        self
     }
     pub fn binary(id: &'a str, label: &'a str, value: &'a mut bool, options: [&'a str; 2]) -> Self {
         Self::new(id, Element::Binary { label, value, options })
