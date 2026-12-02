@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 
 [features]
+# Test helpers the unit tests of the layer crates above use.
+test-support = []
 # The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
 # written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
 profile = []
