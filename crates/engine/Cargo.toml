@@ -132,9 +132,6 @@ craft-plugin-wasm = { workspace = true, optional = true }
 # demangle the names it holds.
 flate2 = "1"
 rustc-demangle = "0.1"
-# Shared GitHub fetches for plugin installation and desktop updates.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 craft-plugin-wasm = { workspace = true, features = ["test-support"] }
@@ -143,6 +140,9 @@ craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 wat = "1"
 
 [target.'cfg(all(any(unix, windows), not(target_os = "ios")))'.dependencies]
+# Desktop downloads are not available in the iPad host; do not link their TLS implementation.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The symbol-index helper uses desktop dyld APIs unavailable in libc on iOS.
 # iPad uses std::backtrace for its ordinary unstripped development binary.
 backtrace = "0.3"

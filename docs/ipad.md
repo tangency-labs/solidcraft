@@ -1,8 +1,10 @@
-# Native iPad development app
+# Native iPad app and TestFlight preparation
 
 `apps/solidcraft-ios` runs the existing Rust modelling engine and egui interface directly
 through UIKit's winit event loop and wgpu's Metal backend. It does not load a web page.
-This is a local development target, not an App Store or TestFlight release.
+This is an early iPad prototype. The packaging scripts prepare a local archive and, with an
+existing distribution identity and App Store provisioning profile, export an IPA for TestFlight.
+Building or exporting does not upload the app or make it available to testers.
 
 The vendored winit iOS backend observes UIKit scene notifications, attaches its window to the
 current `UIWindowScene`, and retains disconnected windows for reattachment. The bundle declares
@@ -47,11 +49,11 @@ libraries are found. Run from the repository root:
 
 ```sh
 rustup target add --toolchain 1.99.1 aarch64-apple-ios-sim aarch64-apple-ios
-packaging/ios/build.sh simulator
+IPAD_OUTPUT_DIR="$PWD/target/ipad/local-simulator" packaging/ios/build.sh simulator
 xcrun simctl list devices available
 xcrun simctl boot <your-shut-down-ipad-uuid>
 xcrun simctl bootstatus <your-ipad-uuid> -b
-xcrun simctl install <your-ipad-uuid> target/ipad/simulator/SolidCraft.app
+xcrun simctl install <your-ipad-uuid> target/ipad/local-simulator/simulator/SolidCraft.app
 xcrun simctl launch <your-ipad-uuid> io.solidcraft.ipad.dev
 ```
 
@@ -61,13 +63,112 @@ finger: with the fresh host's Pencil mode enabled, tap to select an edge or drag
 Switch to Finger in the tablet header to draw with simulated finger input; real Pencil
 source/pressure testing requires an iPad.
 
-Choose an iPad Simulator explicitly; avoid changing someone else's booted device. The default
-build uses the `ci` profile, two jobs and reduced process priority. Set `CARGO_BUILD_JOBS` or
-`IPAD_BUILD_PROFILE` when appropriate. The deployment target is iPadOS 17.0.
+Choose an iPad Simulator explicitly; avoid changing someone else's booted device. Simulator and
+device bundles use the `ci` profile, two jobs and reduced process priority by default. Archives
+use `release`. The deployment target is iPadOS 17.0. Existing output bundles and archives are
+never replaced: choose a fresh output directory or archive build number for another build.
 
-`packaging/ios/build.sh device` produces an **unsigned** arm64 device bundle. Installing on a
-physical iPad requires the owner's Apple developer team, provisioning profile and signing.
-The script does not create credentials, distribute the app or publish anything.
+`packaging/ios/build.sh device` produces an **unsigned** arm64 device bundle. It cannot be
+installed directly on an iPad. A locally installed build needs separate device provisioning;
+the distribution export below is for App Store Connect and TestFlight.
+
+## Archive, sign and export for TestFlight
+
+Use the repository's pinned Rust toolchain, selected full Xcode installation and a fresh build
+number for each uploaded build. `CARGO_TARGET_DIR` is respected, including an external drive.
+The scripts compile the existing Icon Composer master
+`assets/icons/app/macos/source/SolidCraft.icon` with the selected SDK's `actool`; no parallel
+artwork source is maintained. The app includes the BIZ UDPGothic font's existing OFL notice
+and an unchanged copy of `THIRD-PARTY-LICENSES.txt` with the repository's font and library
+license notices.
+
+```sh
+export CARGO_TARGET_DIR="/Volumes/YourBuildDrive/solidcraft-target"
+export IPAD_VERSION="0.54.0"
+export IPAD_BUILD_NUMBER="1"
+packaging/ios/build.sh archive
+```
+
+The default result is
+`$CARGO_TARGET_DIR/ipad/SolidCraft-0.54.0-1.xcarchive`, containing the unsigned iPad app and
+its matching dSYM. Keep this archive for crash symbolication. The bundle records the selected
+Xcode/SDK versions and OS build; checks compare the executable's arm64 architecture, iOS
+platform, deployment target and SDK with its metadata and compare executable/dSYM UUIDs.
+Validate each exported archive with App Store Connect before distributing it to testers.
+
+| Environment variable | Default / purpose |
+| --- | --- |
+| `CARGO_TARGET_DIR` | Repository `target`; compiler artifacts can be kept on an external drive |
+| `IPAD_OUTPUT_DIR` | `$CARGO_TARGET_DIR/ipad`; local bundle/archive output |
+| `IPAD_BUNDLE_ID` | `com.solidcraft.app` for device/archive; `io.solidcraft.ipad.dev` for Simulator to preserve development data |
+| `IPAD_VERSION` | Workspace version; three numeric components, without a prerelease suffix |
+| `IPAD_BUILD_NUMBER` | `1`; increment before uploading another build |
+| `IPAD_BUILD_PROFILE` | `release` for archive, `ci` otherwise |
+| `CARGO_BUILD_JOBS` | `2` |
+| `IPHONEOS_DEPLOYMENT_TARGET` | `17.0` |
+| `DEVELOPER_DIR` | Xcode selected by the system; may select an installed full Xcode |
+
+The owner supplies an **existing Apple Distribution certificate with its private key** in the
+local keychain and a downloaded **App Store distribution provisioning profile** for the exact
+bundle identifier. This flow does not create a certificate, key, team, device registration or
+profile. Keep those local files outside the repository. Find the existing certificate SHA-1
+with `security find-identity -v -p codesigning`, then:
+
+```sh
+export IPAD_TEAM_ID="<your-team-id>"
+export IPAD_SIGNING_IDENTITY="<existing-distribution-certificate-sha1>"
+packaging/ios/sign-export.sh \
+  "$CARGO_TARGET_DIR/ipad/SolidCraft-0.54.0-1.xcarchive" \
+  "/path/outside/repository/SolidCraft-AppStore.mobileprovision"
+```
+
+Signing operates on a copy and preserves the unsigned archive. The default output is beside
+the archive with an `-export` suffix; override it with `IPAD_EXPORT_DIR`. It contains the signed
+archive, exact `ExportOptions.plist`, entitlements and exported IPA under `ipa/`. The selected
+profile is also installed into Xcode's local provisioning-profile directory. The script refuses
+expired, wrong-team, wrong-app, wildcard, development, ad-hoc and enterprise profiles, and a
+certificate not listed in the profile. It verifies the actual signing certificate and
+entitlements before and after export.
+
+Export uses `app-store-connect`, manual signing, `manageAppVersionAndBuildNumber=false` and
+`testFlightInternalTestingOnly=false`, so it preserves the chosen versions and permits later
+external TestFlight distribution. It never uses automatic provisioning or uploads. External
+testing still requires App Store Connect metadata and Apple's beta review.
+
+Upload is a separate, explicit owner action. Open the signed archive in Xcode Organizer, or
+use the exported IPA with Transporter. With an **already configured** App Store Connect API
+key, the command-line equivalent is:
+
+```sh
+xcrun altool --upload-app -f "/path/to/export/ipa/SolidCraft.ipa" \
+  --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+```
+
+Follow the selected Xcode's `xcrun altool --help` for local key discovery; do not put private
+keys, passwords or provisioning profiles into the repository. Check App Store Connect
+processing, export-compliance questions and beta review before assigning the build to testers.
+The bundle deliberately has no encryption-exemption key until the final binary/dependency
+audit determines the correct declaration.
+
+The bundled privacy manifest declares no tracking or app-collected data for this offline host,
+whose native HTTP/download paths are excluded. It declares file timestamp access for files
+inside the app container (`C617.1`) and elapsed-time measurement (`35F9.1`). Recheck these claims
+if the host gains services. Apple TestFlight feedback and diagnostics are separate Apple
+services; see [the iPad privacy notes](ipad-privacy.md) and Apple's
+[required-reason API documentation](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api).
+
+Before widening beta access, test on a physical iPad: first launch, Pencil/finger switching,
+palm rejection, edge selection and sketch finish/cancel; portrait/landscape and narrow windows;
+save/reopen through Files, recovery after background termination and an update over existing
+data. Check a device crash report against the archived dSYM. Simulator success does not establish
+Pencil feel, device memory/performance or background recovery. Use copies of important designs
+while evaluating this prototype. Packaging checks run without credentials:
+
+```sh
+python3 packaging/tests/ios_test.py
+bash -n packaging/ios/build.sh packaging/ios/sign-export.sh
+plutil -lint packaging/ios/Info.plist packaging/ios/PrivacyInfo.xcprivacy
+```
 
 ## Files and current limits
 
@@ -79,7 +180,7 @@ a new name and rejects paths and existing directory entries, including symbolic 
 The picker lists up to 512 directory entries and does not traverse subfolders.
 
 This first host does **not** implement `UIDocumentPicker`, direct access to other Files providers,
-share sheets, system picture/text clipboard integration, device signing, Apple Pencil hover or
+share sheets, system picture/text clipboard integration, automatic provisioning, Apple Pencil hover or
 squeeze, or a complete iPad lifecycle integration. Desktop subprocess agents, native plugins and
 the Wasmtime JIT are unavailable. The host supplies no updater, agent HTTP, ticket HTTP, secret
 storage or usage-statistics service. Native plugin execution follows the engine's existing

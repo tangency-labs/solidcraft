@@ -10,7 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-eframe = { workspace = true, features = ["default_fonts", "wgpu_no_default_features"] }
+eframe = { workspace = true, features = ["default_fonts", "links", "wgpu_no_default_features"] }
 egui = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-look = { workspace = true }

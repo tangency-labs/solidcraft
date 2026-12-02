@@ -254,7 +254,7 @@ impl AppState {
     }
     /// The installed plugins' folder, if this platform has one.
     pub fn plugins_dir(&self) -> Option<PathBuf> {
-        if cfg!(target_arch = "wasm32") {
+        if cfg!(any(target_arch = "wasm32", target_os = "ios")) {
             return None;
         }
         self.plugins_dir.clone().or_else(|| crate::recovery::data_dir().map(|p| p.join("plugins")))
@@ -1049,7 +1049,7 @@ pub(crate) use events::{record_changed_link_reads, record_link_change, record_li
 pub mod folders;
 mod form;
 pub mod github;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;

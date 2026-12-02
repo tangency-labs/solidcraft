@@ -140,13 +140,13 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 .into());
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             {
                 let client = s.plugin_state.http.clone().unwrap_or_default();
                 let (zip, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
                 (zip, Some((source, offer.version)))
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
             {
                 let _ = source;
                 return Err(failed(InstallError::NoPluginsFolder));
