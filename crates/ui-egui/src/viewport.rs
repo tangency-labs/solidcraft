@@ -5645,7 +5645,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let external_points = wants_points
         || only_other_points
         || other_sketch_points
-        || (app.dialog.is_none() && app.tool.as_ref().is_none_or(|tool| tool.cmd == "sketch.project"));
+        || (app.dialog.is_none()
+            && app.tool.as_ref().is_none_or(|tool| matches!(tool.cmd, "sketch.project" | "sketch.include_3d" | "sketch.repair_link")));
     let point_sketches: Vec<u64> = if crate::render_workspace::active(app) {
         Vec::new()
     } else if external_points {
@@ -5688,6 +5689,19 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                         if dd < 8.0 && best.wants(rank) {
                             best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
                         }
+                    }
+                }
+                if wire.fit.is_empty()
+                    && wire.pts.len() == 1
+                    && !ss.sketch.view.hide_projected
+                    && !wire.link.as_deref().and_then(|l| ss.sketch.link(l)).is_some_and(|l| l.hidden)
+                    && let Some(&at) = wire.pts.first()
+                    && let Some(sp) = proj.to_screen(at)
+                {
+                    let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                    let rank = (dd, false);
+                    if dd < 8.0 && best.wants(rank) {
+                        best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:0", wire.id), at });
                     }
                 }
             }
@@ -12537,6 +12551,19 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
         let mut points = Vec::new();
         if app.preferences.select_3d_curve_points {
             points.extend(sk.wires.iter().filter(|wire| wire.ink_diameter.is_none()).flat_map(|wire| wire.fit.iter().copied()));
+        }
+        if !sk.view.hide_projected {
+            points.extend(
+                sk.wires
+                    .iter()
+                    .filter(|wire| {
+                        wire.ink_diameter.is_none()
+                            && wire.fit.is_empty()
+                            && wire.pts.len() == 1
+                            && !wire.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
+                    })
+                    .filter_map(|wire| wire.pts.first().copied()),
+            );
         }
         let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
         let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);

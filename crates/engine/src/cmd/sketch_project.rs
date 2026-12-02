@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("include")
         .enabled(in_sketch)
-        .contract(&INCLUDE_3D_CONTRACT).output(output_schema_for::<ProjectResult>).params(concat!("refs: like Project (edges, vertices, sketch curves and points); curves out of the sketch plane are flattened onto it; construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!())),
+        .contract(&INCLUDE_3D_CONTRACT).output(output_schema_for::<ProjectResult>).params(concat!("refs: like Project (edges, faces, vertices, sketch curves and points); references off the sketch plane stay in 3D space as linked 3D geometry; construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!())),
     CommandSpec::new("sketch.project_to_surface", "Project To Surface", crate::checked!("sketch.project_to_surface", project_to_surface))
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
@@ -1244,7 +1244,8 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
-    let links = sketch_store::update(s, id, |_, _, sk| {
+    let links = sketch_store::update(s, id, |s, doc, sk| {
+        refresh(s, doc, id, sk);
         let mut links: Vec<String> = Vec::new();
         if let Some(l) = str_(p, "link") {
             if sk.link(l).is_none() {
@@ -1259,6 +1260,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
                 .find(|c| c.id == e)
                 .and_then(|c| c.link.clone())
                 .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
+                .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
                 .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
             if !links.contains(&l) {
                 links.push(l);

@@ -2157,6 +2157,7 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let mut id: Option<String> = None;
+        let mut has_link = false;
         let mut link_bad = false;
         let mut space_bad = false;
         let mut pts: Option<(bool, usize)> = None;
@@ -2175,7 +2176,11 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));
                     }
-                    if raw.get() != "null" && !serde_json::from_str::<String>(raw.get()).is_ok_and(|s| !s.is_empty() && s.len() <= 512) {
+                    if raw.get() == "null" {
+                        has_link = false;
+                    } else if serde_json::from_str::<String>(raw.get()).is_ok_and(|s| !s.is_empty() && s.len() <= 512) {
+                        has_link = true;
+                    } else {
                         link_bad = true;
                     }
                 }
@@ -2220,7 +2225,14 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
         };
         let fit_len = fit.map_or(0, |(_, n)| n);
         *self.work = self.work.saturating_add(pts_len).saturating_add(fit_len);
-        if !id_ok || link_bad || space_bad || !pts_ok || !fit_ok || *self.work > 1_000_000 || (pts_len == 1 && fit_len != 1) {
+        if !id_ok
+            || link_bad
+            || space_bad
+            || !pts_ok
+            || !fit_ok
+            || *self.work > 1_000_000
+            || (pts_len == 1 && fit_len != 1 && !(fit_len == 0 && has_link))
+        {
             self.mark_invalid();
         }
         Ok(())

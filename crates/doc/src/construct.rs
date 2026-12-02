@@ -775,9 +775,18 @@ pub fn sketch_point_position(st: &ModelState, sketch: u64, point: &str) -> Optio
     if let Some(p) = ss.sketch.point_index(point).and_then(|i| ss.sketch.point(i)) {
         return Some(ss.plane.to_world(p));
     }
+    if let Some(w) = ss.sketch.wire_index(point).and_then(|i| ss.sketch.wires.get(i))
+        && w.pts.len() == 1
+    {
+        return w.pts.first().copied();
+    }
     let (wire, index) = point.rsplit_once(':')?;
     let index = index.parse::<usize>().ok()?;
-    ss.sketch.wires.get(ss.sketch.wire_index(wire)?)?.fit.get(index).copied()
+    let wire = ss.sketch.wires.get(ss.sketch.wire_index(wire)?)?;
+    if let Some(p) = wire.fit.get(index).copied() {
+        return Some(p);
+    }
+    (index == 0 && wire.pts.len() == 1).then(|| wire.pts.first().copied()).flatten()
 }
 
 /// The point a Scale grows its bodies about, from its pick as the model is now: a flat face's
