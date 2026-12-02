@@ -745,7 +745,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// `regions` on `plane` extruded from `start` to `end` along its normal, side faces as
     /// `sides` says: one body per region that stays apart, in the regions' order, each held by
     /// this kernel with its history over no operands (the side faces swept from the profile's
-    /// segments, the caps). `None`: the router runs solidcore's.
+    /// segments, numbered outer loop then holes, the caps), which the router names the faces'
+    /// construction sources by. `None`: the router runs solidcore's.
     fn extrude(
         &self,
         _plane: &crate::Plane,

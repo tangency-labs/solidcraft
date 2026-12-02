@@ -1,15 +1,15 @@
 //! Living hinge calls (a kerf-bending pattern of staggered slots over a sketch area in a flat
-//! plate): solidcore's planner and the plate's outline ([`solidcore_ops::living_hinge`]), each
+//! plate): the planner and the plate's outline ([`solidcraft_features_fabrication::ops::living_hinge`]), each
 //! inside [`guard`], with its refusals as [`KernelError::Invalid`]. Computes nothing itself.
 
-use solidcore_ops::living_hinge as ops;
 use solidcore_record::living_hinge::HingeSlot;
 use solidcore_record::{Plane, Region2};
+use solidcraft_features_fabrication::ops::living_hinge as ops;
 
 pub use solidcore_record::living_hinge::{HingeClip, LivingHingePlan, LivingHingeSpec, SlotKind};
 pub use solidcore_record::{Loop2, Vec2, Vec3};
 
-pub use solidcore_ops::living_hinge::{MAX_SLOTS, PlateFace, PlateOutline};
+pub use solidcraft_features_fabrication::ops::living_hinge::{MAX_SLOTS, PlateFace, PlateOutline};
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};

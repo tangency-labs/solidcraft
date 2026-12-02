@@ -33,19 +33,13 @@
 //! [`brep`] converts the record's B-rep to the kernel's body and back; [`cell_grid`] the cell
 //! grid's spec and plan; [`develop`] a sheet metal part's surfaces and its flat pattern; [`frame`]
 //! frame-stock pieces, members and gusset supports; [`shaft_spline`] a shaft spline's numbers,
-//! plan and outlines; [`living_hinge`] the living hinge's.
+//! plan and outlines.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_methods)]
 
 pub mod blend;
 pub mod brep;
-pub mod cell_grid;
-pub mod develop;
-pub mod frame;
-pub mod living_hinge;
-pub mod round_face;
-pub mod shaft_spline;
 pub mod sweep;
 pub mod threads;
 

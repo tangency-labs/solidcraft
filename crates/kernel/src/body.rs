@@ -973,7 +973,7 @@ impl Body {
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the
     /// record says.
-    pub(crate) fn from_record(record: Brep) -> Result<Body> {
+    pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
@@ -1851,7 +1851,7 @@ impl Body {
     /// query tries again: a call from inside a kernel call or from solidcore-ops' failure
     /// callback ([`solidcore_ops::Error::Reentered`]), a cancelled one, or one that ran out of
     /// the fuel its caller gave it. None for a mesh body.
-    pub(crate) fn ops_body(&self) -> Option<OpsForm> {
+    pub fn ops_body(&self) -> Option<OpsForm> {
         self.ops_body_result("", || KernelError::Invalid(String::new())).ok()
     }
 
@@ -2258,7 +2258,7 @@ impl Body {
 
     /// Error for operations that need a B-rep.
     #[track_caller]
-    pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+    pub fn require_brep(&self, what: &str) -> Result<()> {
         if let Some(own) = self.own() {
             return own.require_brep(what);
         }
