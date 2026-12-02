@@ -29,7 +29,7 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::mesh;
+    use solidcraft_mesh_fit::ops::mesh;
 
     #[test]
     fn routed_mesh_rebuilding_is_solidcores() {
