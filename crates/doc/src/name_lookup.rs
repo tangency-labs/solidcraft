@@ -583,17 +583,15 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
 }
 
-/// The pieces of a saved whole closed edge that a later feature split by putting a vertex on it
+/// The pieces of a saved whole edge that a later feature split by putting a vertex on it
 /// (#21997: a whole-turn revolve join's turned seam does): the saved name then answers to the
 /// numbered edges between its faces (`…~1`, `…~2`). Every such piece is returned when they join
-/// end to end, through the vertices they share in the B-rep, into the one closed curve the saved
-/// edge was, every edge between the name's faces belongs to that curve, and the reference's
-/// point lies on one of them, measured on its exact curve: the pieces together are that edge, as
-/// a pick made today stores one name per piece of it. Pieces that do not close again (a later
-/// feature took part of the curve), a point on none of them, or another edge between the same
-/// faces outside that curve (a second intersection, split or whole), and the name asks to be
+/// end to end, through the vertices they share in the B-rep, into one unbranched chain. Every
+/// edge between the name's faces must belong to that chain: the pieces together are that edge, as
+/// a pick made today stores one name per piece of it. A branched chain or another edge between
+/// the same faces outside that curve (a second intersection, split or whole) asks to be
 /// picked again.
-pub(crate) fn recover_split_closed_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec<EdgeHit>> {
+pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec<EdgeHit>> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
@@ -613,8 +611,9 @@ pub(crate) fn recover_split_closed_edge(b: &ModelBody, name: &str, near: Vec3) -
     }
     let reach = pick_reach(b);
     let on_curve = |i: usize| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach);
-    // The piece the reference's point lies on, on its exact curve.
-    let start = cands.iter().copied().find(|&i| on_curve(i))?;
+    // Exact face names identify the complete chain even when a parameter edit moves it
+    // away from the saved point. The connectivity check below must include every candidate.
+    let start = *cands.first()?;
     // The pieces that join with it through the vertices they share in the B-rep.
     let mut pieces = vec![start];
     let mut grew = true;
@@ -633,15 +632,16 @@ pub(crate) fn recover_split_closed_edge(b: &ModelBody, name: &str, near: Vec3) -
             }
         }
     }
-    // The one closed curve the saved edge was: more than one piece, every vertex of it the end
-    // of exactly two of them, and no edge between the same faces outside it: another such curve
-    // makes the name ambiguous, and it asks to be picked again.
+    // One connected chain, open or closed: internal vertices have degree two and an open
+    // chain has exactly two ends. A branch or another chain makes the name ambiguous.
     if pieces.len() < 2 {
         return None;
     }
     let mut ends: Vec<u32> = pieces.iter().filter_map(|&i| topology.edge_vertices(i)).flatten().collect();
     ends.sort_unstable();
-    if !ends.chunk_by(|a, b| a == b).all(|group| group.len() == 2) {
+    let degrees: Vec<usize> = ends.chunk_by(|a, b| a == b).map(|group| group.len()).collect();
+    let tips = degrees.iter().filter(|&&degree| degree == 1).count();
+    if degrees.iter().any(|&degree| degree > 2) || !matches!(tips, 0 | 2) {
         return None;
     }
     if cands.iter().any(|i| !pieces.contains(i)) {
@@ -2696,6 +2696,54 @@ mod tests {
         let mid2 = edge_mid(&m, e2).unwrap();
         assert_eq!(retied_edge(&retied_body, &m, &ridx.names[e1], Some(e1), mid2), Some(e2));
         assert!(Arc::ptr_eq(&edge_name_index(&retied_body), &ridx));
+    }
+
+    #[test]
+    fn a_whole_edge_recovers_every_piece_of_an_open_chain() {
+        // Synthetic face names isolate the lookup rule: the top meets two adjacent side
+        // faces named alike, giving two connected edges and two free ends.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Chain".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = vec![String::new(); faces.len()];
+        for face in &faces {
+            let n = face.plane_normal.unwrap();
+            names[face.index] = if n.z > 0.9 {
+                "F1:top".into()
+            } else if n.x > 0.9 || n.y > 0.9 {
+                "F2:side".into()
+            } else {
+                format!("F3:face:{}", face.index)
+            };
+        }
+        body.names = NameCell::known(Arc::new(names));
+        let name = "F1:top|F2:side";
+        // The corner lies on both pieces, the interior pick on one, and the old pick
+        // on neither after an edit moves the chain. Each still names the complete chain.
+        for pick in [Vec3::new(10., 6., 4.), Vec3::new(10., 3., 4.), Vec3::new(62., 0., 10.)] {
+            let hits = recover_split_edge(&body, name, pick).expect("the whole connected chain");
+            assert_eq!(hits.len(), 2);
+            assert_ne!(hits[0].edge, hits[1].edge);
+            for hit in hits {
+                assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).unwrap().unwrap() < 1e-6);
+            }
+        }
+        assert!(recover_split_edge(&body, name, Vec3::new(f64::NAN, 0., 0.)).is_none());
+        assert!(recover_split_edge(&body, "F1:top|F2:side~1", Vec3::new(10., 3., 4.)).is_none());
+        // Two opposite top edges have the same face names but do not form one chain.
+        let mut names = vec![String::new(); faces.len()];
+        for face in &faces {
+            let n = face.plane_normal.unwrap();
+            names[face.index] = if n.z > 0.9 {
+                "F1:top".into()
+            } else if n.x.abs() > 0.9 {
+                "F2:side".into()
+            } else {
+                format!("F3:face:{}", face.index)
+            };
+        }
+        body.names = NameCell::known(Arc::new(names));
+        assert!(recover_split_edge(&body, name, Vec3::new(10., 3., 4.)).is_none());
     }
 
     #[test]
