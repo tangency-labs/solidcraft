@@ -33,6 +33,33 @@ copy the report and keep the text to submit later. Opening GitHub requests a cli
 short reports. SolidCraft cannot confirm browser launch, clipboard delivery or submission; the draft
 stays editable for retrying. Copying or opening a report does not modify the design or its undo history.
 
+## Starting again after a crash
+
+When the app dies outright while you work (a crash inside a graphics driver, say), it starts
+again at once into the designs that were open, with a one-line note such as "SolidCraft
+restarted after a graphics driver crash; nothing was lost". Unsaved designs come back from their
+recovery copies, which the desktop app writes after every change: on a worker thread, one write
+at a time and at most every 200 ms, starting a frame after the change. So a copy can lag the
+latest changes by about one write; after a failed write, copies wait 30 seconds before trying
+again. The note says "nothing was lost" only when no copy was behind and the crashed session's
+journal shows no change after its copy; otherwise it says changes may be missing. It also names a
+command that was running and didn't finish.
+
+- On Windows and Linux the normal launch is a small watchdog process that runs the app and
+  waits. A crash (a crash signal, a Windows exception code, a Rust panic's exit code) starts it
+  again. A quit, closing the window, `kill`, Task Manager's End task or a shutdown ends the
+  watchdog too, with the app's exit code; a stop signal sent to the watchdog goes on to the app.
+  A crash while the app is closing starts nothing again. On macOS the app itself starts a helper, so files from
+  Finder still reach it; the helper starts the app again when its crash handler recorded a crash.
+- A second crash within 10 minutes starts again on the software renderer (unless the crash was
+  known to be outside the graphics). A third starts normally instead: the Recover unsaved design?
+  window offers the designs and Crash Reports opens. After that it stops. A restart that crashes
+  before its designs are back hands them on to the next one.
+- `SOLIDCRAFT_WATCHDOG=0` turns this off. A launch with the control channel (`--control` or
+  `SOLIDCRAFT_CONTROL_PORT`) runs without it, so scripts and agents see the crash;
+  `SOLIDCRAFT_WATCHDOG=1` keeps it on there too.
+- The crash still leaves its report, listed in Crash Reports as any other.
+
 ## Where they are
 
 `<data dir>/solidcraft/crashes/`, next to the recovery folder:
@@ -88,8 +115,10 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
     - `kernel_panic_recovered`: the third-party geometry kernel panicked and was caught. This is harmless on the desktop, but it would crash the web build. A panic on a Rayon worker during a command is recorded this way, with that command and design, when the worker was inside the kernel guard or the command fails with a kernel error.
     - `panic`: an internal error outside any command. A Rayon worker panic while no command is running is still this kind, written at once.
     - `unclean_exit`: a previous session ended without recording a clean exit. It is detected at the next start, which may be days later. Possible causes include an abort, a stack overflow, a segfault, a crash inside a graphics driver, a power loss, a system shutdown, or the process being forcibly stopped (SIGKILL, or a second stop signal). On Linux and macOS, once the window has opened, the first SIGTERM (what a shutdown or restart sends), SIGHUP or Ctrl+C in a terminal closes the app as a forced quit does, keeping unsaved designs for recovery, and the session ends cleanly if the close finishes before the system stops the process. A macOS logout's quit event is not handled this way yet. This kind alone does not identify the cause. When the app died while starting up, the message and `location` name the startup step (see below). On Windows and macOS, a captured native crash also says the exception or signal, the module it happened in and the offset into it.
+    - `device_lost`: the graphics device was lost after the window opened (the driver stopped responding or was reset, or the GPU went away). The app closes and starts again by itself; the run that lost the device writes this report first, with the driver's reason in `message`, so the next start opens Crash Reports with it as it does after a crash. The same reason again is counted.
   - `message`, `location` (file:line), `thread`
-  - `backtrace`: frames `symbol (file:line)`, without the panic machinery, std internals or the user's home folder
+  - `run`: `{pid, start}` of the run the report is about. The app's log starts with the same run on its first line (`SolidCraft log of process <pid>, started <start>`), so Report… attaches the end of that run's own log, even several starts later: each start keeps the last 5 runs' logs (`solidcraft.previous.log`, `solidcraft.previous.2.log` … `.5.log`, the older ones within 8 MB together).
+  - `backtrace`: frames `symbol (file:line)`, without the panic machinery, std internals or the user's home folder. The symbol comes from the package's symbol index on macOS, Linux and FreeBSD (see the end of this page; Windows has none yet); the line from line tables, when the build keeps them.
   - `app` (version, commit, build date), `system` (OS, architecture, renderer and GPU), `session.uptime_s`
   - `command`: the command that crashed, with its parameters
   - `recent_commands`: up to 32, with ok or error
@@ -104,6 +133,13 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
     behind that page: `viewport pipelines (shader compile)`, `design`, `recovery`, `first frame`)
     and how many milliseconds after launch it began. `system.environment` names the renderer (backend, GPU,
     driver) as soon as the adapter is picked, so it is there even when the device never started.
+    A ticket filed from such a report describes this run's GPU, driver and graphics API in its
+    system info, not those of the start that sends it (often safe mode on the software renderer),
+    which it names under `reported_from`.
+  - After a graphics failure (`device_lost`, a death in one of the graphics steps above, or a native
+    crash in a graphics driver), the Crash Reports window that opens at the next start also offers
+    to start with another graphics API (Direct3D 12 on Windows, OpenGL on Linux; nothing on macOS,
+    which has Metal alone). It saves the choice as Preferences › Graphics does and restarts.
   - `native` (Windows and macOS): what the native crash handler caught: `code`, `name`,
     `address` (of the faulting instruction), `module`, `offset` (into the module), `detail` (for
     an access violation or a segfault, the address read or written) and `thread`. The `backtrace`
@@ -153,3 +189,21 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
 
 Release builds keep line tables (`debug = "line-tables-only"`), so backtraces name the file
 and line. Stripping a binary (`strip`) removes them, and the function names too.
+
+The shipped app is stripped: on macOS its symbol table was 104 MB of each architecture inside
+SolidCraft.app, and on Linux and FreeBSD the packages strip it too. Those packages carry a symbol
+index instead, written at packaging time by `cargo xtask symbols` from the unstripped
+executable (about 6 MB per architecture). The crash reporter names the frames
+from it (`crates/engine/src/crash_symbols.rs`); a development build, or any build without the
+index, names them from the running binary's own symbol table. A stripped binary without its index
+may have none of those names left: such a report names no frame (macOS prints
+`__mh_execute_header`).
+
+| Package | The index |
+|---|---|
+| macOS `SolidCraft.app` | `Contents/Resources/SolidCraft-<arch>.sym.gz` |
+| Linux deb, rpm, tar, AppImage | `usr/lib/solidcraft/SolidCraft.sym.gz` |
+| FreeBSD tar | `share/solidcraft/SolidCraft.sym.gz` next to `bin/` |
+
+Windows packages carry no index yet, so a Windows report names no frame; a follow-up can read the
+names from the `solidcraft.pdb` the release already publishes.
