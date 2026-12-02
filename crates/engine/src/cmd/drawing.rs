@@ -445,7 +445,7 @@ pub(super) fn view_label(d: &Drawing, view: &View) -> String {
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
             }
-            ViewKind::Auxiliary { parent, .. } => {
+            ViewKind::Auxiliary { parent, .. } | ViewKind::Looking { parent, .. } => {
                 label.push_str("Auxiliary of ");
                 let Some(next) = d.view(*parent) else { break };
                 at = next;
