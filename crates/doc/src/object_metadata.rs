@@ -167,6 +167,8 @@ impl MetadataValue {
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     Self::Int { value: i }
+                } else if n.is_u64() {
+                    Self::Json { value: Value::Number(n) }
                 } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
                     Self::Float { value: f, unit: None }
                 } else {
@@ -540,9 +542,9 @@ pub fn check_timestamp(ts: &str) -> Result<()> {
         }
     }
 
-    match b.get(idx) {
-        Some(b'Z' | b'z') if idx + 1 == b.len() => Ok(()),
-        Some(b'+' | b'-') if idx + 6 == b.len() => {
+    let offset_minutes: i32 = match b.get(idx) {
+        Some(b'Z' | b'z') if idx + 1 == b.len() => 0,
+        Some(&sign @ (b'+' | b'-')) if idx + 6 == b.len() => {
             let Some(tz_hour) = parse_digits(b, idx + 1, 2) else {
                 return Err(invalid_timestamp(ts));
             };
@@ -555,10 +557,58 @@ pub fn check_timestamp(ts: &str) -> Result<()> {
             if tz_hour > 23 || tz_min > 59 {
                 return Err(invalid_timestamp(ts));
             }
-            Ok(())
+            let mins = (tz_hour * 60 + tz_min) as i32;
+            if sign == b'+' { mins } else { -mins }
         }
-        _ => Err(invalid_timestamp(ts)),
+        _ => return Err(invalid_timestamp(ts)),
+    };
+
+    if second == 60 && !is_valid_leap_second_boundary(year, month, day, hour, minute, offset_minutes) {
+        return Err(invalid_timestamp(ts));
     }
+    Ok(())
+}
+
+/// RFC 3339 permits second `60` only at a UTC leap-second boundary (`23:59:60Z` on the last day of
+/// a month), adjusted for the timestamp's timezone offset.
+fn is_valid_leap_second_boundary(year: u32, month: u32, day: u32, hour: u32, minute: u32, offset_minutes: i32) -> bool {
+    let local_minutes = (hour * 60 + minute) as i32;
+    let total = local_minutes - offset_minutes;
+    let (day_delta, utc_minutes) = if total < 0 {
+        (-1i32, total + 1440)
+    } else if total >= 1440 {
+        (1i32, total - 1440)
+    } else {
+        (0i32, total)
+    };
+    if utc_minutes != 23 * 60 + 59 {
+        return false;
+    }
+    let (utc_year, utc_month, utc_day) = match day_delta {
+        -1 => {
+            if day > 1 {
+                (year, month, day - 1)
+            } else if month > 1 {
+                (year, month - 1, days_in_month(year, month - 1))
+            } else if year > 0 {
+                (year - 1, 12, 31)
+            } else {
+                return false;
+            }
+        }
+        1 => {
+            let dim = days_in_month(year, month);
+            if day < dim {
+                (year, month, day + 1)
+            } else if month < 12 {
+                (year, month + 1, 1)
+            } else {
+                (year + 1, 1, 1)
+            }
+        }
+        _ => (year, month, day),
+    };
+    utc_day == days_in_month(utc_year, utc_month)
 }
 
 /// Validate a structured JSON metadata value: nesting depth `<= MAX_VALUE_DEPTH` and compact
@@ -700,9 +750,15 @@ mod tests {
         }
         assert!(check_unit(&"u".repeat(MAX_UNIT_BYTES + 1)).is_err());
 
-        for ok_ts in
-            ["2026-12-01T10:00:00Z", "2026-12-01t10:00:00z", "2024-02-29T23:59:59+02:30", "2026-06-15T00:00:00.123456-07:00", "2026-12-31T23:59:60Z"]
-        {
+        for ok_ts in [
+            "2026-12-01T10:00:00Z",
+            "2026-12-01t10:00:00z",
+            "2024-02-29T23:59:59+02:30",
+            "2026-06-15T00:00:00.123456-07:00",
+            "2016-12-31T23:59:60Z",
+            "2017-01-01T00:59:60+01:00",
+            "2016-12-31T18:59:60-05:00",
+        ] {
             assert!(check_timestamp(ok_ts).is_ok(), "{ok_ts}");
         }
         for bad_ts in [
@@ -714,6 +770,10 @@ mod tests {
             "2026-04-31T00:00:00Z",
             "2026-12-01T24:00:00Z",
             "2026-12-01T10:60:00Z",
+            "2026-12-01T10:00:60Z",
+            "2026-12-30T23:59:60Z",
+            "2026-12-31T23:58:60Z",
+            "2016-12-31T23:59:60+01:00",
             "2026-12-01T10:00:61Z",
             "2026-12-01T10:00:00",
             "2026-12-01T10:00:00.Z",
@@ -796,6 +856,10 @@ mod tests {
         let view = legacy.to_metadata_map();
         assert_eq!(view.get(AUTHOR).unwrap().value, MetadataValue::string("Jane"));
         assert_eq!(view.get("com.acme.woodwork").unwrap().value, MetadataValue::json(json!({"role": "board", "cabinet": "Base 1"})));
+
+        // Unsigned integers above i64::MAX stay exact as Json instead of rounding to f64.
+        let big = 9_223_372_036_854_775_809u64;
+        assert_eq!(MetadataValue::from_legacy_json(json!(big)), MetadataValue::json(json!(big)));
 
         let mut override_map = MetadataMap::new();
         override_map.set(MetadataEntry::new(AUTHOR, MetadataValue::string("Bob"))).unwrap();

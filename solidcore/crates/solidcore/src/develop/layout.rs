@@ -1886,7 +1886,7 @@ fn add_zone(
         let side = |relief: &Relief, u: f64, way: f64| match relief {
             Relief::Outline if tail == Tail::Keep => {
                 side_reach(sheet, panel, place, frame, (line, depth), u, way)
-                    .map(|x| x + way * REACH_TOL)
+                    .map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL))
             }
             _ => None,
         };
@@ -1898,8 +1898,8 @@ fn add_zone(
             (Tail::Trim, _) => (u0.min(u1) - reach, u0.max(u1) + reach),
             (Tail::Keep, None) => continue,
             (Tail::Keep, Some((lo, hi))) => (
-                if let Some(x) = sides.0 {
-                    x
+                if let Some((x, y)) = sides.0 {
+                    x.min(y)
                 } else if lo >= u0 - EDGE_TOL
                     || relieved(&bend.relief.0)
                     || narrow(&bend.relief.0, u0 - lo)
@@ -1908,8 +1908,8 @@ fn add_zone(
                 } else {
                     u0
                 },
-                if let Some(x) = sides.1 {
-                    x
+                if let Some((x, y)) = sides.1 {
+                    x.max(y)
                 } else if hi <= u1 + EDGE_TOL
                     || relieved(&bend.relief.1)
                     || narrow(&bend.relief.1, hi - u1)
@@ -1921,19 +1921,28 @@ fn add_zone(
             ),
         };
         if s1 > s0 {
-            // Past each end by what the tail asks, along the end's own line; square across just
-            // past a side the end follows.
+            // Past each end by what the tail asks, along the end's own line; just past a side
+            // the end follows, on each of the band's lines (`far` its far one).
             let (e0, e1) = (s0 - u0, s1 - u1);
-            let at_end = |e: usize, across: f64| match (e, sides) {
-                (0, (Some(x), _)) | (1, (_, Some(x))) => x,
-                (0, _) => end_at(0, across) + e0,
-                _ => end_at(1, across) + e1,
+            let at_end = |e: usize, far: bool| {
+                let across = if far { line + depth } else { line };
+                match (e, sides) {
+                    (0, (Some((x, y)), _)) | (1, (_, Some((x, y)))) => {
+                        if far {
+                            y
+                        } else {
+                            x
+                        }
+                    }
+                    (0, _) => end_at(0, across) + e0,
+                    _ => end_at(1, across) + e1,
+                }
             };
             let corners = [
-                frame.at(at_end(0, line), line),
-                frame.at(at_end(1, line), line),
-                frame.at(at_end(1, line + depth), line + depth),
-                frame.at(at_end(0, line + depth), line + depth),
+                frame.at(at_end(0, false), line),
+                frame.at(at_end(1, false), line),
+                frame.at(at_end(1, true), line + depth),
+                frame.at(at_end(0, true), line + depth),
             ];
             let region = Region2 {
                 outer: ccw(polygon(&corners)),
@@ -2360,14 +2369,15 @@ fn with_ends(s: &Seg2, a: Option<Vec2>, b: Option<Vec2>) -> Seg2 {
     }
 }
 
-/// Panel `panel`'s outline, placed by `place`, from where it crosses its tangent line at `at`
-/// along the joint on to the sharp, carried into the zone by `map` (see [`outline_end`]): the
+/// Panel `panel`'s outline, or the hole of it the crossing lies on (see [`walk_region`]), placed
+/// by `place`, from where it crosses its tangent line at `at` along the joint on to the sharp,
+/// carried into the zone by `map` (see [`outline_end`]): the
 /// `b` panel's when `on_b`. The outline is walked from the crossing the way that runs into the band
 /// between the tangent line and the sharp, up to where it first meets either line again, found
 /// on the segments' own crossings with them (see [`first_meeting`]). A stretch square across the
 /// joint (a line whose place along the joint does not change) stays a line; any other is carried
 /// by cubic pieces each proved within [`TEAR_TOL`] of its image (see [`follow`]).
-/// [`Carried::Off`] where the crossing is not on the outline: a sheet some change has left before
+/// [`Carried::Off`] where the crossing is on no loop of it: a sheet some change has left before
 /// its bends' ends are settled again, whose given ends no longer mark its outlines.
 /// [`Carried::Astray`] where the outline runs along the tangent line there, meets it again before
 /// it reaches the sharp, or never reaches it; [`Carried::Unfit`] where no cubic pieces are proved
@@ -2384,13 +2394,9 @@ fn carried(
     let Some(p) = sheet.panels.get(panel) else {
         return Carried::Astray;
     };
-    let segs: Vec<Seg2> = p.region.outer.segs.iter().map(|s| place.seg(s)).collect();
-    if segs.is_empty() {
-        return Carried::Off;
-    }
     let (tangent, way) = map.side(on_b);
     let sharp = tangent + way * map.setback;
-    let walk = match walk_from(&segs, frame.at(at, tangent), |q: Vec2| {
+    let walk = match walk_region(&p.region, place, frame.at(at, tangent), |q: Vec2| {
         ((q - frame.origin).dot(frame.toward_b) - tangent) * way
     }) {
         Walk::Round(walk) => walk,
@@ -2431,6 +2437,24 @@ fn carried(
         }
     }
     Carried::Along(out)
+}
+
+/// The loop of `region` (placed by `place`) that `from` lies on, its outline or one of its holes,
+/// walked from there as [`walk_from`] walks it: a bend on a hole's edge ends on the hole's loop,
+/// beside a slit run out from the hole's corner for one (#11903). [`Walk::NotOn`] where `from`
+/// lies on none.
+fn walk_region(region: &Region2, place: &Rigid2, from: Vec2, into: impl Fn(Vec2) -> f64) -> Walk {
+    for l in std::iter::once(&region.outer).chain(&region.holes) {
+        let segs: Vec<Seg2> = l.segs.iter().map(|s| place.seg(s)).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let walk = walk_from(&segs, from, &into);
+        if !matches!(walk, Walk::NotOn) {
+            return walk;
+        }
+    }
+    Walk::NotOn
 }
 
 /// The loop `segs` walked from the point of it at `from` the way `into` grows (the way into a
@@ -2621,13 +2645,19 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
     })
 }
 
-/// How far along the joint panel `panel`'s side at a bend's end reaches inside its band, the
-/// band running from `line` to `line + depth` across the joint: the side is the panel's outline
-/// from where it crosses its tangent line (`line`) at `at` along the joint, walked on through the
-/// band until it first meets either of its lines again ([`first_meeting`]), and its reach is its
-/// furthest point the way `way` (−1 past the zone's start, 1 past its end), never short of `at`,
-/// read off the points that hold each segment ([`extremes`]). `None` where the crossing is not on
-/// the outline (a sheet whose ends are not settled yet, see [`carried`]).
+/// Where along the joint panel `panel`'s side at a bend's end bounds its band, the band running
+/// from `line` to `line + depth` across the joint: on `line` and on `line + depth`. The side is
+/// the loop of the panel's outline or of one of its holes (a bend on a hole's edge beside a slit,
+/// see [`walk_region`]) from where it crosses its tangent line (`line`) at `at` along the joint,
+/// walked on through the band until it first meets either of its lines again
+/// ([`first_meeting`]). A side that runs straight across the band, out through its far line (a
+/// slanted slit or a slanted edge), bounds it where it crosses each line: the band's end follows
+/// it, so that a slit's far side, which a square end there would cross, keeps its band (#11903).
+/// A straight side split at vertices of its loop is one side there ([`straight_start`]).
+/// Any other side bounds it square across at its reach, its furthest point the way `way` (−1
+/// past the zone's start, 1 past its end), never short of `at`, read off the points that hold
+/// each segment ([`extremes`]). `None` where the crossing is on no loop of the panel (a sheet
+/// whose ends are not settled yet, see [`carried`]).
 fn side_reach(
     sheet: &Sheet,
     panel: usize,
@@ -2636,39 +2666,70 @@ fn side_reach(
     (line, depth): (f64, f64),
     at: f64,
     way: f64,
-) -> Option<f64> {
-    let segs: Vec<Seg2> = sheet
-        .panels
-        .get(panel)?
-        .region
-        .outer
-        .segs
-        .iter()
-        .map(|s| place.seg(s))
-        .collect();
-    if segs.is_empty() {
-        return None;
-    }
+) -> Option<(f64, f64)> {
+    let region = &sheet.panels.get(panel)?.region;
     let sign = depth.signum();
-    let walk = match walk_from(&segs, frame.at(at, line), |q: Vec2| {
+    let walk = match walk_region(region, place, frame.at(at, line), |q: Vec2| {
         ((q - frame.origin).dot(frame.toward_b) - line) * sign
     }) {
-        Walk::Round(walk) => walk,
+        Walk::Round(walk) => straight_start(walk),
         Walk::Along => Vec::new(),
         Walk::NotOn => return None,
     };
+    let along = |q: Vec2| (q - frame.origin).dot(frame.along);
     let mut reach = 0.0f64;
-    for s in walk {
-        let exit = first_meeting(&s, frame, &[line, line + depth]).map(|(t, _)| t);
-        let inside = part(&s, 0.0, exit.unwrap_or(1.0));
-        for q in extremes(&inside, &[frame.along]) {
-            reach = reach.max(((q - frame.origin).dot(frame.along) - at) * way);
+    for (k, s) in walk.iter().enumerate() {
+        let met = first_meeting(s, frame, &[line, line + depth]);
+        // Straight across: its first segment, a line, leaves through the far line, or ends on it.
+        if let (0, Seg2::Line { .. }) = (k, s) {
+            let ends_on_far =
+                ((s.end() - frame.origin).dot(frame.toward_b) - (line + depth)).abs() <= EDGE_TOL;
+            match met {
+                Some((t, 1)) => return Some((at, along(s.point_at(t)))),
+                None if ends_on_far => return Some((at, along(s.end()))),
+                _ => {}
+            }
         }
-        if exit.is_some() {
+        let inside = part(s, 0.0, met.map_or(1.0, |(t, _)| t));
+        for q in extremes(&inside, &[frame.along]) {
+            reach = reach.max((along(q) - at) * way);
+        }
+        if met.is_some() {
             break;
         }
     }
-    Some(at + way * reach)
+    let x = at + way * reach;
+    Some((x, x))
+}
+
+/// `walk` with the lines it starts with read as one where they run on in line, each from where
+/// the last ended to a point further along their line, within [`EDGE_TOL`] of it: a straight
+/// side split at vertices of its loop (an edge of the part split there) is one side.
+fn straight_start(walk: Vec<Seg2>) -> Vec<Seg2> {
+    let Some(&Seg2::Line { a, b }) = walk.first() else {
+        return walk;
+    };
+    let mut end = b;
+    let mut k = 1;
+    while let Some(&Seg2::Line { a: p, b: q }) = walk.get(k) {
+        let Some(dir) = (end - a).normalized() else {
+            break;
+        };
+        if p.dist(end) > EDGE_TOL
+            || dir.cross(q - a).abs() > EDGE_TOL
+            || (q - end).dot(dir) <= EDGE_TOL
+        {
+            break;
+        }
+        end = q;
+        k += 1;
+    }
+    if k == 1 {
+        return walk;
+    }
+    std::iter::once(Seg2::Line { a, b: end })
+        .chain(walk.into_iter().skip(k))
+        .collect()
 }
 
 /// What [`carried`] makes of a panel's outline at a bend's end.

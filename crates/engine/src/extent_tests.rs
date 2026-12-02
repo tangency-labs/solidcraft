@@ -2084,9 +2084,7 @@ fn a_plain_to_on_an_edge_whose_face_the_profile_never_reaches_is_refused() {
 fn a_design_saved_before_exact_picks_marks_its_to2_extrude_too() {
     let s = posts_on_a_block();
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).expect("json");
-    if let Some(pending) = saved["format_pending"].as_array_mut() {
-        pending.retain(|step| step != "extrude-exact-object-pick");
-    }
+    crate::format_test_util::saved_without(&mut saved, "extrude-exact-object-pick");
     for f in saved["features"].as_array_mut().into_iter().flatten() {
         if let Some(extent) = f["extent"].as_object_mut() {
             extent.remove("pick_clamped");
@@ -2144,9 +2142,7 @@ fn extend_to_face_on_an_edge_keeps_the_snapped_face_in_an_old_design() {
     run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": to, "body_name": "Tool", "extend_to_face": true}));
     let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     // The file as a build before this change saved it: without the change, and without face names.
-    if let Some(pending) = json["format_pending"].as_array_mut() {
-        pending.retain(|change| change != "extend-to-face-edge-picks");
-    }
+    crate::format_test_util::saved_without(&mut json, "extend-to-face-edge-picks");
     for f in json["features"].as_array_mut().unwrap() {
         if f["type"] == "extrude" {
             f["face_names"] = json!([]);
