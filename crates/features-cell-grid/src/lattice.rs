@@ -14,10 +14,10 @@
 //! The dot lattices (circles and regular polygons on a hexagonal or square grid of centres)
 //! don't tile, have no lattice lines and never snap.
 
-use solidcore::math::det;
+use crate::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI, SQRT_2};
 
-use solidcore::math::Vec2;
+use crate::Vec2;
 
 use super::region::{Bounds, clip_halfplane, poly_area};
 use super::{CellGridError, CellShape, DotGrid, MAX_SIDES};

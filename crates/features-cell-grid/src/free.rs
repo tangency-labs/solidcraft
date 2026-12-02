@@ -7,11 +7,11 @@
 //! stays when both run the same way. The kept pieces chain into loops: outer loops counter-clockwise,
 //! holes clockwise.
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
+use crate::Vec2;
+use crate::det;
 
 use super::vec::ring_next;
-use solidcore::prism::profile::cross2;
+use crate::cross2;
 
 use super::region::{Bounds, Convex, EPS, Loop, Prim, Region, circle_segment_points};
 

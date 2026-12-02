@@ -74,7 +74,7 @@ mod tests;
 
 use solidcore::math::Vec2;
 use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, cross2};
 
 use free::Cell as FreeCell;
 use lattice::Lattice;

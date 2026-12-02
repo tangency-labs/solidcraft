@@ -22,9 +22,9 @@
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, Seg2};
+use crate::Vec2;
+use crate::det;
+use crate::{Loop2, Seg2};
 
 use super::{CellGridError, CellGridSpec, CellKind, CellShape, GridCell, MAX_COORD, MIN_SIZE, cell_center, plan};
 

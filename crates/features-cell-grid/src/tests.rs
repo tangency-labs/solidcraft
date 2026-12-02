@@ -3,18 +3,18 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore::math::det;
+use crate::det;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use crate::Vec2;
+use crate::{Loop2, Seg2};
 
+use crate::cross2;
 use crate::lattice::{CIRCLE_SIDES, Lattice};
 use crate::region::{Bounds, Convex, EPS, Loop, Prim, Region, clip_halfplane, poly_area};
 use crate::snap::{piece_hits, simple, snap_loop as snap_loop_by};
 use crate::vec::{Vec2Ext, ring_next, ring_prev};
 use crate::*;
-use solidcore::prism::profile::cross2;
 
 /// A vector turned a quarter turn counter-clockwise (tests only).
 trait Perp {
@@ -3211,9 +3211,9 @@ mod wall_tests {
     use std::collections::BTreeSet;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, TAU};
 
+    use crate::Vec2;
     use crate::wall::*;
     use crate::{CellGridError, CellGridSpec, CellShape, Clip};
-    use solidcore::math::Vec2;
 
     const SQRT3: f64 = 1.732_050_807_568_877_2;
 
@@ -3257,7 +3257,7 @@ mod wall_tests {
 
     /// `v` turned right-handed by `angle` about the unit `k`.
     fn turn(k: [f64; 3], v: [f64; 3], angle: f64) -> [f64; 3] {
-        let (s, c) = solidcore::math::det::sin_cos(angle);
+        let (s, c) = crate::det::sin_cos(angle);
         let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
         let kxv = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
         [0, 1, 2].map(|n| v[n] * c + kxv[n] * s + k[n] * kv * (1.0 - c))
@@ -3455,9 +3455,9 @@ mod wall_tests {
     fn a_bore_unrolls_the_other_way_round_and_its_sectors_follow() {
         let (outside, inside) = (tube(), bore());
         let a = 0.1_f64;
-        let [x, z] = unroll_point(&outside, [30.0 * solidcore::math::det::cos(a), 30.0 * solidcore::math::det::sin(a), 5.0]).unwrap();
+        let [x, z] = unroll_point(&outside, [30.0 * crate::det::cos(a), 30.0 * crate::det::sin(a), 5.0]).unwrap();
         assert!((x - 3.0).abs() < 1e-12 && (z - 5.0).abs() < 1e-12);
-        let [x, _] = unroll_point(&inside, [27.0 * solidcore::math::det::cos(a), 27.0 * solidcore::math::det::sin(a), 5.0]).unwrap();
+        let [x, _] = unroll_point(&inside, [27.0 * crate::det::cos(a), 27.0 * crate::det::sin(a), 5.0]).unwrap();
         assert!((x - (TAU * 27.0 - 2.7)).abs() < 1e-9, "{x}");
         let spec = closing_spec(&inside);
         let plan = plan_wall(&inside, &spec, WallDepth::Through).unwrap();

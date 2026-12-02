@@ -168,7 +168,7 @@ pub fn record_plan(p: &k::CellGridPlan) -> CellGridPlan {
 
 /// The record's field loops as the kernel's.
 #[must_use]
-pub fn field(loops: &[solidcore_record::Loop2]) -> Vec<solidcore::prism::profile::Loop2> {
+pub fn field(loops: &[solidcore_record::Loop2]) -> Vec<crate::Loop2> {
     loops.iter().map(loop2).collect()
 }
 

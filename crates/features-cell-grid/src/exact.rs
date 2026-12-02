@@ -15,11 +15,11 @@
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
 
-use solidcore::math::det;
+use crate::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Seg2, cross2};
+use crate::Vec2;
+use crate::{Seg2, cross2};
 
 use super::gap;
 use super::region::{Bounds, Convex, EPS, Prim};
