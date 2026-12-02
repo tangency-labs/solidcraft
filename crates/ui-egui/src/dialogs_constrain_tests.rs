@@ -403,7 +403,7 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
     assert!(commands(&app, &f, &inputs).is_err());
     f.center = false;
     switch_inputs(&app, &mut f, &mut inputs, &mut active, (true, true));
-    assert_eq!(inputs[0].items, [round.clone()], "the ordinary pick survives the planar modes");
+    assert_eq!(inputs[0].items.as_slice(), std::slice::from_ref(&round), "the ordinary pick survives the planar modes");
     assert_eq!(inputs.iter().map(|i| (i.label, i.accept)).collect::<Vec<_>>(), [("Reference 1", SNAPS), ("Reference 2", SNAPS)]);
     assert!(active < inputs.len());
     f.center = true;

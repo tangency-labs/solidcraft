@@ -203,7 +203,7 @@ fn dxf_profile_rows(app: &mut SolveApp, ui: &mut egui::Ui, profile: &mut Option<
     let mut dropped = false;
     let label = tr!("sheet.dxf_profile.label");
     let shown = profile.as_ref().map(DxfProfileChoice::shown);
-    let value = Field::value("sheet_dxf_profile", label, shown.as_deref().unwrap_or(tr!("sheet.dxf_profile.none")));
+    let value = Field::value("sheet_dxf_profile", label, shown.unwrap_or(tr!("sheet.dxf_profile.none")));
     let value = match profile.as_ref() {
         Some(choice) => value.with_help(choice.path.as_str()),
         None => value,

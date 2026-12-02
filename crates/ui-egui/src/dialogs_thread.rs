@@ -477,7 +477,7 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
             // A text parameter or expression is no custom size being typed.
             opts.custom_thread = None;
         } else if opts.custom_thread.is_some() {
-            opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread));
+            opts.custom_thread = Some(Box::new(HoleThreadDraft::new(&opts.thread)));
         }
     }
     // The thread the designation names now (a text parameter or expression by the size it comes
@@ -575,7 +575,7 @@ fn size_rows(ui: &mut egui::Ui, doc: &Document, series: ThreadItem, opts: &mut H
         && !expression
         && (opts.custom_thread.as_ref().is_some_and(|draft| draft.source != opts.thread) || (opts.custom_thread.is_none() && at.is_none()))
     {
-        opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread));
+        opts.custom_thread = Some(Box::new(HoleThreadDraft::new(&opts.thread)));
     }
     {
         let typed = evaluated.trim().to_string();
@@ -592,7 +592,7 @@ fn size_rows(ui: &mut egui::Ui, doc: &Document, series: ThreadItem, opts: &mut H
                     opts.thread.clone_from(size);
                     opts.custom_thread = None;
                 }
-                None if custom_sizes => opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread)),
+                None if custom_sizes => opts.custom_thread = Some(Box::new(HoleThreadDraft::new(&opts.thread))),
                 None => {}
             }
         }
@@ -1934,7 +1934,7 @@ mod contribution_tests {
         assert!(draft.error.is_none());
         let t = thread(&opts.thread).unwrap();
         assert!((t.major_diameter - 6.35).abs() < 1e-9 && (t.pitch - 1.27).abs() < 1e-9, "{t:?}");
-        opts.custom_thread = Some(draft);
+        opts.custom_thread = Some(Box::new(draft));
         let commands = apply_commands(&app, &dialog).unwrap();
         app.run(&commands[0].0, commands[0].1.clone()).unwrap();
         let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("not a hole") };
@@ -2019,7 +2019,7 @@ mod contribution_tests {
         assert!(crate::scenario::handle_at("dialog:Nominal diameter").is_none());
         // Choosing Custom is persistent even at a now-catalogued fine pitch.
         if let Some(Dialog { kind: Kind::Hole { opts, .. }, .. }) = h.app.dialog.as_mut() {
-            opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread));
+            opts.custom_thread = Some(Box::new(HoleThreadDraft::new(&opts.thread)));
         }
         h.frames(3);
         assert!(h.widget("Custom").is_some());

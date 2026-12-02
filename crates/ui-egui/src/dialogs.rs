@@ -714,7 +714,7 @@ pub struct HoleOpts {
     /// new head or size fills them again and typed values stay otherwise.
     pub head_filled: Option<(usize, String)>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
-    pub custom_thread: Option<crate::dialogs_thread::HoleThreadDraft>,
+    pub custom_thread: Option<Box<crate::dialogs_thread::HoleThreadDraft>>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
     /// which make its designation; none for another series. Boxed, so that the Hole dialog's
     /// [`Kind`] variant stays near its other variants' size.

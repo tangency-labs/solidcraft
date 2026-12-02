@@ -1191,7 +1191,7 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
                 &format!("missing_corner_{k}"),
                 crate::tool_form::Accessory::Removable {
                     label: &label,
-                    summary: &text,
+                    summary: text,
                     tip: solidcraft_ui_text::tr_label("Remove this corner"),
                     remove: &mut remove,
                 },

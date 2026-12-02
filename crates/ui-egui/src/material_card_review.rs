@@ -72,7 +72,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     )
     .width((solidcraft_theme::Tokens::get().form_card_width * 3.0).min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
     use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
-    let header = ToolHeader { icon: solidcraft_engine::find_command("material.properties.validate").map_or("", |c| c.icon), title: title };
+    let header = ToolHeader { icon: solidcraft_engine::find_command("material.properties.validate").map_or("", |c| c.icon), title };
     let host = ToolHost::new(panel, header, ToolActions::confirm(true), "material_card_review", moved, docked);
     let mut close = false;
     host.panel.window(ctx).show(ctx, |ui| {

@@ -2578,7 +2578,7 @@ fn a_corner_picked_again_starts_as_the_features_type() {
 }
 
 /// The accessibility subtree of an individual selected corner, independent of the card's position.
-fn corner_nodes<'a>(h: &'a crate::scenario::Harness, n: usize) -> impl Iterator<Item = &'a egui::accesskit::Node> {
+fn corner_nodes(h: &crate::scenario::Harness, n: usize) -> impl Iterator<Item = &egui::accesskit::Node> {
     let rect = crate::scenario::rect_of(&format!("dialog:card:Corner {n}")).unwrap();
     h.output.accesskit_update.as_ref().unwrap().nodes.iter().filter_map(move |(_, node)| {
         let bounds = node.bounds()?;

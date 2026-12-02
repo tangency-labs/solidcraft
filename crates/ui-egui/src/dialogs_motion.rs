@@ -949,7 +949,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        render(ui, [Field::hint("ms_no_moving_joints", &solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+        render(ui, [Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
         return enter;
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
@@ -1034,7 +1034,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
             fields.push(Field::expr(&value_id, "Value", value, ""));
         }
         fields.extend([
-            Field::action("add_key", "Key here", true, &mut add_key).with_help(&add_help),
+            Field::action("add_key", "Key here", true, &mut add_key).with_help(add_help),
             Field::action("delete_key", "Delete key", true, &mut delete_key),
         ]);
         enter |= render(
@@ -1076,9 +1076,9 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         ui,
         [
             Field::action("ms_add_track", "Add Key", true, &mut add_track)
-                .with_help(&solidcraft_ui_text::tr_label("Key a joint's value at this step")),
+                .with_help(solidcraft_ui_text::tr_label("Key a joint's value at this step")),
             Field::action("ms_export_animation", "Export Animation…", true, &mut export)
-                .with_help(&solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
+                .with_help(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
         ],
     );
     if add_track && let Some((ji, _, kind)) = moving.first() {

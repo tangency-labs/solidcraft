@@ -1641,7 +1641,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::ScaleInk { factor, .. } => {
             enter |= render(ui, [Field::positive("scale_factor", "Scale factor", factor, "")]);
             if let Err(message) = ink_scale_factor(app, factor) {
-                render(ui, [Field::accessory("scale_warning", crate::tool_form::Accessory::Warning(&message))]);
+                render(ui, [Field::accessory("scale_warning", crate::tool_form::Accessory::Warning(message))]);
             }
         }
         Kind::EditInk(edit) => edit.show(app, ui),

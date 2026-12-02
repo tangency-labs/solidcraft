@@ -460,8 +460,8 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, 
                     drafts.surface_directions[usize::from(old_extent == 2)] = Some(*direction);
                 }
                 if extent != 1 {
-                    *direction = drafts.surface_directions[usize::from(extent == 2)]
-                        .unwrap_or_else(|| if extent == 2 && *direction != 2 { 0 } else { *direction });
+                    *direction =
+                        drafts.surface_directions[usize::from(extent == 2)].unwrap_or(if extent == 2 && *direction != 2 { 0 } else { *direction });
                 }
             }
             if *to_object {

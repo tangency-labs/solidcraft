@@ -112,13 +112,13 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         // Classify new dialog kinds explicitly so they cannot inherit an empty form.
         Kind::Shell { .. }
         | Kind::AnglePlane { .. }
-        | Kind::Sketch { .. }
+        | Kind::Sketch
         | Kind::ScaleInk { .. }
         | Kind::EditInk { .. }
         | Kind::Extrude { .. }
         | Kind::Revolve { .. }
         | Kind::Fillet { .. }
-        | Kind::Mirror { .. }
+        | Kind::Mirror
         | Kind::PatternRect { .. }
         | Kind::PatternCirc { .. }
         | Kind::Loft { .. }
