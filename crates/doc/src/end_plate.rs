@@ -406,9 +406,12 @@ pub fn end_frame(
     let onto = |v: Vec3| v - axis * (v.dot(n) / axis.dot(n));
     let origin = pivot + axis * ((face.origin - pivot).dot(n) / axis.dot(n));
     let at = (origin - sec.origin).dot(axis);
-    // Which end: the nearer one; the face's normal looks out of the member there.
+    // Which end: the nearer one; the face's normal must look out of the member there.
     let out = if at < len / 2.0 { -axis } else { axis };
-    let n = if n.dot(out) < 0.0 { -n } else { n };
+    // Not clearly away from the member: a face across its middle (a notch, a cope) or along it.
+    if n.dot(out) <= 1e-3 {
+        return Err(invalid("the picked face is not an end of the member".into()));
+    }
     let (tilt, tilt_axis, sign) = tilt_of(axis, n, sec.x, sec.y)?;
     if !(at.is_finite() && (-len / 2.0..=1.5 * len).contains(&at)) {
         return Err(lost());
@@ -706,12 +709,15 @@ mod tests {
                     let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
                     let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
                     let member = crate::end_cap::member(&doc, &st, &plane).unwrap();
-                    Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1 }).unwrap())
+                    Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1 }))
                 })
                 .unwrap()
         };
-        let square = end_at(Vec3::X);
-        let mitre = end_at(Vec3::new(1.0, 1.0, 0.0).normalized().unwrap());
+        let square = end_at(Vec3::X).unwrap();
+        let mitre = end_at(Vec3::new(1.0, 1.0, 0.0).normalized().unwrap()).unwrap();
+        // A side of the tube is no end.
+        let err = end_at(Vec3::Z).unwrap_err().to_string();
+        assert!(err.contains("the picked face is not an end of the member"), "{err}");
         assert!(square.plane.origin.dist(Vec3::ZERO) < 1e-6, "{:?}", square.plane.origin);
         assert!(mitre.plane.origin.dist(Vec3::new(600.0, 0.0, 0.0)) < 1e-6, "{:?}", mitre.plane.origin);
         assert_eq!(square.hand, -mitre.hand);
