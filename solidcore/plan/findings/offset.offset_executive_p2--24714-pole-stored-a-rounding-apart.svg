@@ -3,7 +3,7 @@
   <title>24714-pole-stored-a-rounding-apart</title>
   <g id="Layer_1" data-name="Layer 1">
     <rect id="background" x="0" y="0" width="1000" height="500" fill="#ffffff"/>
-    <text transform="matrix(1 0 0 1 40 44)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A pole stored one rounding apart was not read as a pole</tspan></text>
+    <text transform="matrix(1 0 0 1 40 44)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A lofted corner face stored its pole as two points</tspan></text>
     <text transform="matrix(1 0 0 1 40 84)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Face 3: ruled between a quarter circle and a line</tspan></text>
     <path id="face_3" data-name="face 3" d="M52 400 C150 432 262 398 330 330 L70 130 Z" fill="#f0f0f0" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
     <line id="ruling_1" data-name="ruling 1" x1="127.219" y1="412.125" x2="135" y2="180" fill="none" stroke="#555555" stroke-miterlimit="10"/>
@@ -22,13 +22,12 @@
     <circle id="line_s_end_as_stored" data-name="line&apos;s end as stored" cx="502" cy="226" r="4" fill="#000000"/>
     <text transform="matrix(1 0 0 1 420 300)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">arc&apos;s end</tspan></text>
     <text transform="matrix(1 0 0 1 478 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">line&apos;s end</tspan></text>
-    <text transform="matrix(1 0 0 1 392 152)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">V as stored: two points</tspan></text>
+    <text transform="matrix(1 0 0 1 392 152)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">V as the loft stored it:</tspan></text>
     <text transform="matrix(1 0 0 1 392 352)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">1.06e-12 mm apart:</tspan></text>
     <text transform="matrix(1 0 0 1 392 370)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">x 2.7e-13, y 4.5e-13,</tspan></text>
     <text transform="matrix(1 0 0 1 392 388)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">z 9.1e-13 (one unit in</tspan></text>
     <text transform="matrix(1 0 0 1 392 406)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the last place of 7000)</tspan></text>
-    <text transform="matrix(1 0 0 1 610 84)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">The gap in z against what a pole is allowed (mm)</tspan></text>
-    <rect id="one_point_at_the_net_s_size" data-name="one point at the net&apos;s size" x="626" y="224.625" width="28" height="215.375" fill="#dce9f5"/>
+    <text transform="matrix(1 0 0 1 610 84)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">The gap in z on a scale of powers of ten (mm)</tspan></text>
     <line id="scale" x1="640" y1="440" x2="640" y2="112" fill="none" stroke="#000000" stroke-miterlimit="10"/>
     <line id="_1e-30" data-name="1e-30" x1="636" y1="440" x2="644" y2="440" fill="none" stroke="#000000" stroke-miterlimit="10"/>
     <text transform="matrix(1 0 0 1 588 444)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">1e-30</tspan></text>
@@ -47,16 +46,14 @@
     <line id="the_vertex_s_tolerance" data-name="the vertex&apos;s tolerance" x1="626" y1="133.001" x2="654" y2="133.001" fill="none" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
     <line id="leader" x1="658" y1="133.001" x2="680" y2="133.001" fill="none" stroke="#999999" stroke-miterlimit="10"/>
     <text transform="matrix(1 0 0 1 686 137.001)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">1.2e-2: the vertex&apos;s tolerance</tspan></text>
-    <line id="the_allowance_now" data-name="the allowance now" x1="626" y1="224.625" x2="654" y2="224.625" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
-    <line id="leader-2" data-name="leader" x1="658" y1="224.625" x2="680" y2="224.625" fill="none" stroke="#999999" stroke-miterlimit="10"/>
-    <text transform="matrix(1 0 0 1 686 212.625)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">5.0e-11: allowed now, the rounding of the net&apos;s</tspan></text>
-    <text transform="matrix(1 0 0 1 686 228.625)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">largest coordinate (32 roundings of 2 x 7000)</tspan></text>
     <circle id="the_gap_in_z" data-name="the gap in z" cx="640" cy="243.648" r="4.5" fill="#000000"/>
-    <line id="leader-3" data-name="leader" x1="658" y1="245.648" x2="680" y2="263.648" fill="none" stroke="#999999" stroke-miterlimit="10"/>
-    <text transform="matrix(1 0 0 1 686 269.648)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">9.1e-13: the gap in z</tspan></text>
-    <line id="the_allowance_before" data-name="the allowance before" x1="626" y1="401.677" x2="654" y2="401.677" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
-    <line id="leader-4" data-name="leader" x1="658" y1="401.677" x2="680" y2="401.677" fill="none" stroke="#999999" stroke-miterlimit="10"/>
-    <text transform="matrix(1 0 0 1 686 389.677)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">3.2e-27: allowed before, the rounding of the</tspan></text>
-    <text transform="matrix(1 0 0 1 686 405.677)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">coordinate itself (z is 9.1e-13 at V)</tspan></text>
+    <line id="leader-2" data-name="leader" x1="658" y1="245.648" x2="680" y2="263.648" fill="none" stroke="#999999" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 686 269.648)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">9.1e-13: the gap in z as stored before;</tspan></text>
+    <text transform="matrix(1 0 0 1 686 285.648)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">at it the stored normal is 6.9 to 9.1 degrees off</tspan></text>
+    <line id="what_a_pole_may_differ_by" data-name="what a pole may differ by" x1="626" y1="401.677" x2="654" y2="401.677" fill="none" stroke="#000000" stroke-width="1.5" stroke-miterlimit="10"/>
+    <line id="leader-3" data-name="leader" x1="658" y1="401.677" x2="680" y2="401.677" fill="none" stroke="#999999" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 686 389.677)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">3.2e-27: what a side may differ by and be a pole,</tspan></text>
+    <text transform="matrix(1 0 0 1 686 405.677)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the rounding of the coordinate itself</tspan></text>
+    <text transform="matrix(1 0 0 1 610 474)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" font-weight="bold" fill="#000000"><tspan x="0" y="0">Now the loft stores V once: the gap is 0, an exact pole.</tspan></text>
   </g>
 </svg>
