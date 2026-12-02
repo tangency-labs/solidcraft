@@ -1,0 +1,17 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-features-holes"
+description = "SolidCraft holes: entry rise, spacing, bore copies, board drilling and hole stacks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcore = { workspace = true }
+solidcore-convert = { workspace = true }
+solidcore-ops = { workspace = true }
+solidcore-record = { workspace = true }
