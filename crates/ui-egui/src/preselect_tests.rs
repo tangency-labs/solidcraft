@@ -1930,6 +1930,72 @@ fn a_hole_is_mirrored_as_a_feature() {
     assert_eq!(cmds[0].1["features"], json!(["Hole1"]));
 }
 
+/// #25338: selecting a feature and a construction plane together (in either order) before Mirror
+/// puts the plane in Mirror Plane and only the feature in Features; patterns likewise send a
+/// construction axis to Direction/Axis and never dump construction features into Features.
+#[test]
+fn mirror_and_patterns_split_preselected_construction_features_from_features() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 60, "width": 40, "height": 10}},
+        {"command": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5}},
+        {"command": "construct.plane.midplane", "params": {"a": {"face": [0, 20, 5]}, "b": {"face": [60, 20, 5]}, "name": "MidPlane"}},
+        {"command": "construct.axis.two_points", "params": {"a": {"point": [30, 20, 0]}, "b": {"point": [30, 20, 10]}, "name": "CenterAxis"}}
+    ]));
+    let hole = app.session.doc.find_feature("Hole1").unwrap().id;
+    let plane = app.session.doc.find_feature("MidPlane").unwrap().id;
+    let axis = app.session.doc.find_feature("CenterAxis").unwrap().id;
+
+    // Exact #25338 flow in both selection orders: feature + midplane -> Mirror succeeds.
+    for sel in [vec![Sel::Feature { id: plane }, Sel::Feature { id: hole }], vec![Sel::Feature { id: hole }, Sel::Feature { id: plane }]] {
+        let d = start(&mut app, sel.clone(), "solid.mirror");
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: hole }], "plane must not enter Features: {sel:?}");
+        assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into() }], "plane fills Mirror Plane: {sel:?}");
+        let cmds = apply_commands(&app, &d).unwrap();
+        assert_eq!(cmds[0].0, "solid.mirror");
+        assert_eq!(cmds[0].1["plane"], json!("MidPlane"));
+        assert_eq!(cmds[0].1["features"], json!(["Hole1"]));
+        app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+        app.session.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    // Body + History-selected construction plane keeps Bodies mode and fills Mirror Plane.
+    let d = start(&mut app, vec![Sel::Body { name: "Body1".into() }, Sel::Feature { id: plane }], "solid.mirror");
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Body1".into() }]);
+    assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into() }]);
+
+    // Rectangular & circular patterns split a History-selected construction axis to Direction/Axis,
+    // and never put an unused construction plane into Features.
+    for cmd in ["solid.pattern.rectangular", "solid.pattern.circular"] {
+        let d = start(&mut app, vec![Sel::Feature { id: hole }, Sel::Feature { id: axis }], cmd);
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: hole }], "{cmd}: axis must not enter Features");
+        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CenterAxis".into() }], "{cmd}: axis fills Direction/Axis");
+    }
+    let rect_with_plane = start(&mut app, vec![Sel::Feature { id: hole }, Sel::Feature { id: plane }], "solid.pattern.rectangular");
+    assert_eq!(rect_with_plane.inputs[0].items, vec![Sel::Feature { id: hole }]);
+    assert!(rect_with_plane.inputs[1].items.is_empty());
+
+    // Clicking a construction plane in History while Mirror is open never adds it to Features, and
+    // fills Mirror Plane when that input is active.
+    let mut mirror = start(&mut app, vec![Sel::Feature { id: hole }], "solid.mirror");
+    mirror.active = 0;
+    app.dialog = Some(mirror);
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
+    assert_eq!(app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: hole }]);
+    app.dialog.as_mut().unwrap().active = 1;
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
+    assert_eq!(app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Plane { name: "MidPlane".into() }]);
+
+    // Clicking a construction plane in History while Extrude's Profiles input is empty starts a
+    // sketch on that plane, matching a viewport click instead of putting a plane into Profiles.
+    let extrude = start(&mut app, vec![], "solid.extrude");
+    app.dialog = Some(extrude);
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
+    assert!(app.session.active_sketch.is_some(), "empty Extrude + History plane click starts a sketch");
+}
+
 /// The canvas names the G2 size correctly and edits the same value when the feature is reopened.
 #[test]
 fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
@@ -5098,6 +5164,18 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
     h
 }
 
+/// Frames until a conversion OK started beside the window is in and applied. It waits for the
+/// worker however long it takes; the deadline only reports a worker that is stuck.
+fn until_conversion_applied(h: &mut crate::scenario::Harness) {
+    let stuck = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while h.app.applying.is_some() {
+        assert!(std::time::Instant::now() < stuck, "the conversion's worker is stuck");
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.frames(1);
+}
+
 #[test]
 fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     use crate::context_menu::{Target, items, run_item};
@@ -5142,7 +5220,7 @@ fn convert_mesh_asks_for_the_body_and_converts_the_selected_one() {
     h.frames(1);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: "Mesh".into() }]);
     h.step(&json!({"key":"Enter"})).unwrap();
-    assert!(h.app.applying.is_none(), "new mesh conversions apply synchronously");
+    until_conversion_applied(&mut h);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     let state = h.app.session.model.state();
     assert!(!state.body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
@@ -5242,7 +5320,7 @@ fn mesh_conversion_direct_and_dialog_commands_use_source_bound_names() {
     assert_eq!(commands[0].0, "mesh.convert");
     assert_eq!(commands[0].1, json!({"body":"Mesh","tolerance":"0.05 mm"}));
     dialog.step(&json!({"key":"Enter"})).unwrap();
-    assert!(dialog.app.applying.is_none(), "Convert Mesh applies synchronously");
+    until_conversion_applied(&mut dialog);
     assert!(dialog.app.dialog.is_none());
     let state = dialog.app.session.model.state();
     assert!(solidcraft_engine::doc::naming::face_names(state.body("Mesh").unwrap()).iter().all(|name| name.contains(":mesh:")));
@@ -5276,8 +5354,13 @@ fn failed_convert_mesh_submissions_keep_the_dialog_and_original_mesh() {
     h.app.start("mesh.convert");
     h.frames(1);
     for _ in 0..3 {
+        let (finish, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
         h.step(&json!({"key":"Enter"})).unwrap();
-        assert!(h.app.applying.is_none(), "each retry applies synchronously");
+        assert!(h.app.applying.is_some(), "each retry computes beside the window");
+        assert_eq!(h.app.session.doc.to_json(), before, "the pending conversion leaves the imported design alone");
+        finish.send(()).unwrap();
+        until_conversion_applied(&mut h);
         let dialog = h.app.dialog.as_ref().expect("failed conversion stays open");
         assert!(dialog.error.as_ref().is_some_and(|e| e.contains("mesh conversion")), "{:?}", dialog.error);
         assert_eq!(h.app.session.doc.to_json(), before);

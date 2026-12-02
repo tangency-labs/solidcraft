@@ -45,6 +45,10 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::Thread { .. }
         | FeatureKind::Draft { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
+        FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
+            .into_iter()
+            .map(|(body, path)| Some(body_key(&body.name, path.unwrap_or_default())))
+            .collect()),
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }

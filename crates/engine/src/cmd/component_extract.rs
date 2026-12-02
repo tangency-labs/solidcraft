@@ -889,13 +889,14 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
         let f = d.features.remove(i);
         d.features.insert(at.min(d.features.len()), f);
     }
+    let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
         f.component = comp;
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces;
     }
     let path = stored(s.path.as_deref(), &file);
-    s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, ..Default::default() });
+    s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {

@@ -18,6 +18,19 @@ use solidcraft_engine::doc::Document;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+/// Whether the History timeline bar is open now. The panel layout holds the effective state (a
+/// panel closed from its host menu keeps its instance with `requested_open` false), and the
+/// window's flag is the fallback for a layout without a History instance yet. While History is
+/// shown inside the Browser, the separate timeline bar is hidden.
+pub(crate) fn panel_open(app: &SolveApp) -> bool {
+    if app.preferences.history_in_browser {
+        return false;
+    }
+    app.panel_runtime()
+        .and_then(|runtime| runtime.layout().layout().instances.iter().find(|panel| panel.id.0 == "history").map(|panel| panel.requested_open))
+        .unwrap_or(app.ui.show_timeline)
+}
+
 /// Apply transport actions from the current marker; endpoints stay bounded, including an
 /// empty design. All orientations reach the same rollback command.
 pub(crate) fn run_transport(app: &mut SolveApp, control: crate::ui_kit::HistoryTransport) {
@@ -219,20 +232,59 @@ fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u
     face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
 }
 
-/// The feature of the face, edge or vertex under the pointer in the view.
+/// The sketch feature `id`, when the design has one.
+fn sketch_feature(app: &SolveApp, id: u64) -> Option<u64> {
+    app.session.doc.feature(id).filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).map(|feature| feature.id)
+}
+
+/// The construction plane, axis or point feature named `name`; an origin plane or axis has none.
+fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
+    app.session
+        .doc
+        .features
+        .iter()
+        .find(|feature| {
+            feature.name == name
+                && matches!(
+                    feature.kind,
+                    FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. }
+                )
+        })
+        .map(|feature| feature.id)
+}
+
+/// The feature of what is under the pointer in the view: the feature that made a face, edge or
+/// vertex, the sketch of a sketch curve, point or profile, or a construction plane, axis or point.
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
+    use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(crate::viewport::Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
+        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(
+            Hit::SketchPoint { sketch, .. }
+            | Hit::SketchPoint3d { sketch, .. }
+            | Hit::PlacedSketchPoint { sketch, .. }
+            | Hit::SketchMidpoint { sketch, .. }
+            | Hit::SketchCurve { sketch, .. }
+            | Hit::Profile { sketch, .. },
+        ) => sketch_feature(app, *sketch),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name } | Hit::ConstructionPoint { name }) => construction_feature(app, name),
         _ => None,
     }
 }
 
-/// The feature of the first face or edge picked in the view.
+/// The feature of the first face, edge, sketch profile or curve, or construction plane, axis or
+/// point picked in the view.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
+    use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        solidcraft_engine::Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        solidcraft_engine::Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
+        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Profile { sketch, .. }
+        | Sel::ExternalSketchCurve { sketch, .. }
+        | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -992,6 +1044,36 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
     // The chat's picker takes the step into Features whichever list is active (#11318).
     if let Some(d) = app.dialog.as_mut() {
         d.activate_input_taking(crate::selection::FEATURES);
+    }
+    // A construction plane, axis or point clicked in History or Browser Features stands for its
+    // construction geometry for non-Chat dialogs (#25338): route it through `Dialog::candidate`
+    // like a Browser Construction click, and never put it in a pattern/mirror's Features list.
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, crate::dialogs::Kind::ChatContext))
+        && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
+    {
+        let hit = match &construction {
+            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default() }),
+            solidcraft_engine::Sel::Axis { name } => Some(crate::viewport::Hit::Axis { name: name.clone() }),
+            solidcraft_engine::Sel::ConstructionPoint { name } => Some(crate::viewport::Hit::ConstructionPoint { name: name.clone() }),
+            _ => None,
+        };
+        if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
+            if matches!(sel, solidcraft_engine::Sel::Plane { .. })
+                && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
+                && let Some(d) = app.dialog.take()
+            {
+                crate::command_sketch::begin(app, d, Some(sel));
+                return true;
+            }
+            if let Some(d) = app.dialog.as_mut() {
+                let toggle = modifiers.command || modifiers.ctrl;
+                if toggle || !d.active_input().is_some_and(|i| i.items.contains(&sel)) {
+                    d.pick(&app.session, sel);
+                }
+            }
+            return true;
+        }
+        return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
@@ -3077,6 +3159,36 @@ mod tests {
             assert!(shown(&h), "left={left}: Find in Timeline scrolled the found feature into the timeline");
             assert!(h.app.tree.timeline_reveal.is_none(), "left={left}: the request is done once drawn");
         }
+    }
+
+    /// A sketch or construction plane under the pointer or picked in the view lights its own
+    /// timeline item, as a face lights the feature that made it (#25290); an origin plane has none.
+    #[test]
+    fn a_sketch_or_construction_plane_hovered_or_picked_in_the_view_lights_its_timeline_item() {
+        use crate::viewport::Hit;
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Outline").unwrap().id;
+        let shelf = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.viewport.hover_feature = None;
+
+        h.app.viewport.hover = Some(Hit::Profile { sketch, index: 0 });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered profile lights its sketch");
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "x".into(), straight: true, point: Default::default(), ink_frame: None });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(sketch), "a hovered curve lights its sketch");
+        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default() });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(shelf), "a hovered construction plane lights itself");
+        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default() });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), None, "an origin plane is in no timeline");
+        h.app.viewport.hover = None;
+
+        h.app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a picked profile lights its sketch");
+        h.app.run("select.set", json!({"items": [{"type": "plane", "name": "Shelf"}]})).unwrap();
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(shelf), "a picked construction plane lights itself");
     }
 
     /// A face picked in the view lights the feature that made it, the hole rather than the block

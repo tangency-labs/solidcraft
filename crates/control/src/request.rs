@@ -10,6 +10,14 @@ use serde_json::{Value, json};
 
 pub type ControlResponse = Value;
 
+/// Design state and editing context a person saw when approving an edit.
+#[derive(Clone)]
+pub struct DesignGuard {
+    pub document_id: String,
+    pub design_revision: u64,
+    pub session_revision: u64,
+}
+
 pub struct ControlRequest {
     pub method: String,
     pub params: Value,
@@ -19,6 +27,9 @@ pub struct ControlRequest {
     /// Chat requests already admitted by the gate may outlive a tab switch. This turn's
     /// validity follows them through queues, computation and cursor animation.
     pub chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// A reviewed edit may only land on the design and revision it was previewed on.
+    /// This is set by the host after approval, never taken from wire parameters.
+    pub design_guard: Option<DesignGuard>,
     /// Sent for a model that reaches files only through the app (an endpoint's model in the agent
     /// chat, not an agent program or an MCP client, which have the machine already): a design it
     /// opens keeps its folder limits for the linked designs it reads again later by itself.
@@ -45,6 +56,7 @@ impl ControlRequest {
                 reply: tx,
                 started: Default::default(),
                 chat_turn: None,
+                design_guard: None,
                 app_only: false,
                 connection: None,
                 ticket: Default::default(),

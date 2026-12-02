@@ -124,12 +124,12 @@ fn fill_of(body: &Body, rec: &Faces, e: usize, radius: f64) -> Result<Option<Fil
         match with_wall(body, rec, e, wall, floor, (a, b, along), radius, tol) {
             Ok(Some(fill)) => return Ok(Some(fill)),
             Ok(None) => {}
-            Err(KernelError::Failed(w)) => why = Some(w),
+            Err(e @ (KernelError::Failed(_) | KernelError::Wrapper { .. })) => why = Some(e),
             Err(other) => return Err(other),
         }
     }
     match why {
-        Some(w) => Err(KernelError::Failed(w)),
+        Some(e) => Err(e),
         None => Ok(None),
     }
 }
