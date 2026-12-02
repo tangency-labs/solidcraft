@@ -1427,6 +1427,33 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     assert!(!crate::drawing_workspace::placing_balloon(&h.app), "the next Esc leaves the tool");
 }
 
+/// The Center Mark tool marks the centre of the circle or arc clicked (#25430): one mark in one undo
+/// step, on that edge of that view, with the automatic marks' overshoot, and the tool stays in hand
+/// for the next. A click on a straight edge adds nothing and says why. Esc leaves the tool.
+#[test]
+fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
+    let (mut h, front) = holed_plate_dimensioning();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Center Mark");
+    let undo = h.app.session.undo.len();
+    let marks = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_marks.iter().map(|m| (**m).clone()).collect::<Vec<_>>();
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(marks(&h).is_empty(), "a straight edge has no centre");
+    assert_eq!(status(&h), Some("Pick a circle or arc."));
+    assert_eq!(h.app.session.undo.len(), undo);
+    click_paper(&mut h, 143.0, 180.0);
+    let made = marks(&h);
+    assert_eq!(made.len(), 1, "the hole's edge is marked");
+    let view = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    assert_eq!((made[0].view, made[0].overshoot_mm), (view, solidcraft_engine::drawing_scene::CENTRE_MARK_OVERSHOOT_MM));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the tool stays in hand");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Esc leaves the tool");
+}
+
 /// A balloon numbers a part placed as a component. On a body of the design itself the place is
 /// refused with the engine's reason on the status line, nothing is added and the pick is dropped.
 #[test]

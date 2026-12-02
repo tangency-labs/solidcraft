@@ -2024,6 +2024,7 @@ mod tests {
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
+            ("DRAWING ANNOTATE", "drawing.centre_mark", Tool::CentreMark),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
             ("DRAWING REVIEW", "drawing.revision.tag.add.planned", Tool::RevisionTag(None)),
