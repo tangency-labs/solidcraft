@@ -1329,6 +1329,10 @@ impl Surface {
         // If both surfaces are bilinear, we're done.  (Four positions uniquely determine
         // a bilinear surface.)
         if self.is_bilinear(k) && other.is_bilinear(k) {
+            // not upstream: four corners on a pole give no u (see below)
+            if new_domain.min().x > new_domain.max().x {
+                return Ok(failure);
+            }
             // We're done: finish up and return.  Union the projection of Other surface on
             // our domain with our original domain, and update our domain to it.
             let orig_domain = self.step_uv_domain();
@@ -1611,6 +1615,13 @@ impl Surface {
                 guess_at_pole = at_pole;
             } // end for jj, along this boundary
         } // end for ii, each boundary
+
+        // Not upstream: drops that all fell on a pole give no u, so no domain: what they
+        // cover is the pole alone, and the cover is refused as upstream refused every drop
+        // there.
+        if new_domain.min().x > new_domain.max().x {
+            return Ok(failure);
+        }
 
         // Since we created the new domain just by dropping points, as opposed to dropping
         // boundary curves, we should expand it a bit. A pole the drops reached bounds the
@@ -2379,7 +2390,7 @@ fn add_drop(domain: &mut Extent2d, pole_v: &mut Extent1d, drop: Point2, at_pole:
 /// Not upstream: `domain` grown in v to the poles in `pole_v` ([`add_drop`]); unchanged when
 /// no drop reached a pole, or when only poles were reached (no u to keep).
 fn with_pole_v(domain: Extent2d, pole_v: &Extent1d) -> Extent2d {
-    if !pole_v.is_defined() || !domain.u_interval().is_defined() {
+    if pole_v.has_negative_length() || domain.min().x > domain.max().x {
         return domain;
     }
     Extent2d::from_bounds(
