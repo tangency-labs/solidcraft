@@ -19,7 +19,7 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandlePoint, LoftHandles};
+use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleEnd, LoftHandlePoint, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -51,11 +51,12 @@ const ANGLE: f64 = 85.0;
 /// with a command.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoftShape {
-    /// The command and parameters the handles were last asked for.
-    asked: Option<(String, Value)>,
+    /// What the handles were last asked for: the command, its parameters, and the design's
+    /// revision, active component and open sketch they were read against.
+    asked: Option<Asked>,
     /// The last handles the engine gave, kept while it refuses newer parameters.
     shown: Option<Arc<Shown>>,
-    /// The sections of the last parameters seen: other sections drop the stored connectors.
+    /// The sections of the last parameters seen: a drag ends when they change.
     sections: Option<Value>,
     /// Where a press takes a handle, from the last frame drawn: navigation leaves those alone.
     grips: Vec<egui::Rect>,
@@ -66,11 +67,23 @@ pub(crate) struct LoftShape {
     near: Option<(Pos2, usize, f64)>,
     /// The outline place a right-click opened the menu for.
     menu_at: Option<(usize, f64)>,
-    /// Which ends showed their arrows in the last frame: their rows show with them.
-    ends_shown: [bool; 2],
+    /// Which arrows showed in the last frame (`[end][0 angle, 1 strength]`): their rows show with
+    /// them.
+    ends_shown: [[bool; 2]; 2],
     /// Each end's typed angle and strength (`[end][0 angle, 1 strength]`), with the value each
     /// text was last written for: the text follows the value while it is not what was typed.
     typed: [[(String, Option<f64>); 2]; 2],
+}
+
+/// The question the handles answer: the loft command and its parameters, read against the
+/// design's revision, active component and open sketch.
+#[derive(Clone, Debug, PartialEq)]
+struct Asked {
+    command: String,
+    params: Value,
+    revision: u64,
+    component: u64,
+    sketch: Option<u64>,
 }
 
 /// A drag in progress.
@@ -92,6 +105,9 @@ struct Shown {
     outlines: Vec<Outline>,
     /// Each connector's place along each section's outline (`[connector][section]`).
     places: Vec<Vec<f64>>,
+    /// The closed sketch curves (circles, ellipses, periodic splines) of each section's sketch:
+    /// only their fraction comes round from 1 to 0.
+    closed: Vec<Vec<String>>,
 }
 
 /// A section's outline as points with the length along it at each.
@@ -131,10 +147,11 @@ impl Outline {
     /// The segment place `s` lies on (from point `i` to `i + 1`) and how far along it.
     fn segment(&self, s: f64) -> Option<(usize, f64)> {
         let n = self.lengths.len();
-        if n < 2 {
+        let total = self.total();
+        if n < 2 || !(total >= 0.0 && total.is_finite()) || !s.is_finite() {
             return None;
         }
-        let s = s.clamp(0.0, self.total());
+        let s = s.clamp(0.0, total);
         let i = self.lengths.partition_point(|l| *l <= s).saturating_sub(1).min(n - 2);
         let (a, b) = (*self.lengths.get(i)?, *self.lengths.get(i + 1)?);
         let t = if b > a { ((s - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
@@ -176,14 +193,14 @@ impl Outline {
 }
 
 impl Shown {
-    fn new(handles: LoftHandles) -> Shown {
+    fn new(handles: LoftHandles, closed: Vec<Vec<String>>) -> Shown {
         let outlines: Vec<Outline> = handles.sections.iter().map(|s| Outline::new(&s.outline)).collect();
         let places: Vec<Vec<f64>> = handles
             .connectors
             .iter()
             .map(|c| c.points.iter().zip(&outlines).map(|(p, o)| o.place_of(Vec3::from(p.at))).collect::<Vec<f64>>())
             .collect();
-        Shown { handles, outlines, places }
+        Shown { handles, outlines, places, closed }
     }
 
     /// The sketch curve and the fraction of its parameter at place `s` of section `k`, as a
@@ -198,12 +215,15 @@ impl Shown {
         let fraction = match &b.before {
             Some(end) if &end.curve == curve => a.fraction + (end.fraction - a.fraction) * t,
             _ if b.curve.as_ref() == Some(curve) => {
-                // Across the seam of a closed curve the fraction comes round from 1 to 0.
+                // Across the seam of a closed curve the fraction comes round from 1 to 0; an open
+                // curve's runs straight from one label to the other (a whole line: 0 to 1).
                 let (mut fa, mut fb) = (a.fraction, b.fraction);
-                if fb - fa > 0.5 {
-                    fa += 1.0;
-                } else if fa - fb > 0.5 {
-                    fb += 1.0;
+                if self.closed.get(k).is_some_and(|c| c.contains(curve)) {
+                    if fb - fa > 0.5 {
+                        fa += 1.0;
+                    } else if fa - fb > 0.5 {
+                        fb += 1.0;
+                    }
                 }
                 let f = fa + (fb - fa) * t;
                 if f > 1.0 { f - 1.0 } else { f }
@@ -338,6 +358,9 @@ impl Bounds {
         let lo = if self.lower_dot { self.lower + margin } else { self.lower };
         let hi = if self.upper_dot { self.upper - margin } else { self.upper };
         let (lo, hi) = (lo.min(hi), hi.max(lo));
+        if !(lo.is_finite() && hi.is_finite() && s.is_finite()) {
+            return s;
+        }
         let outside = |x: f64| {
             if x < lo {
                 lo - x
@@ -471,12 +494,13 @@ pub(crate) fn add_from_menu(app: &mut SolveApp) {
 pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     let doc = &app.session.doc;
     let mut enter = false;
+    notes(ui, d);
     for end in 0..2 {
-        if !d.loft_shape.ends_shown.get(end).copied().unwrap_or(false) {
-            continue;
-        }
         let labels = if end == 0 { ["ui.loft_start_angle", "ui.loft_start_strength"] } else { ["ui.loft_end_angle", "ui.loft_end_strength"] };
         for field in 0..2 {
+            if !d.loft_shape.ends_shown.get(end).and_then(|f| f.get(field)).copied().unwrap_or(false) {
+                continue;
+            }
             let (angle, strength) = leave_of(&d.extra, end);
             let current = if field == 0 { angle } else { strength };
             // A text that is empty is the default; anything else must be a value in range.
@@ -528,12 +552,34 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     enter
 }
 
+/// What the dialog says about its connectors: that the stored ones do not fit the sections now
+/// picked and are not used (Undo of the pick brings them back), and why the engine left any out.
+fn notes(ui: &mut egui::Ui, d: &Dialog) {
+    let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
+    let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
+    if let Some(n) = sections
+        && stored
+        && connector_list(&d.extra, n).is_empty()
+    {
+        crate::ui_kit::status_line(ui, tr!("ui.loft_connectors_unused"), crate::ui_kit::StatusTone::Warning);
+    }
+    for problem in d.loft_shape.shown.iter().flat_map(|s| &s.handles.problems) {
+        crate::ui_kit::status_line(ui, problem, crate::ui_kit::StatusTone::Warning);
+    }
+}
+
 /// A value as its row shows it: an angle in degrees with its unit, a strength as a number, with
 /// no trailing zeros.
 fn shown_value(field: usize, v: f64) -> String {
     let number = format!("{v:.2}");
     let number = number.trim_end_matches('0').trim_end_matches('.');
     if field == 0 { format!("{number} deg") } else { number.to_string() }
+}
+
+/// Whether an end takes an angle: the kernel gave its section's plane and outward side (a
+/// section that is not planar has neither).
+fn angle_allowed(end: &LoftHandleEnd) -> bool {
+    end.normal.is_some() && end.outward.is_some()
 }
 
 /// The stored connectors, when each has a point on every one of `sections` sections; else none.
@@ -565,23 +611,45 @@ fn set_leave(extra: &mut Map<String, Value>, end: usize, angle: f64, strength: f
 }
 
 /// The loft command and parameters the dialog would run now (the edited feature's, unwrapped).
-fn loft_params(app: &SolveApp, d: &Dialog) -> Option<(String, Value)> {
+fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
     let (cmd, p) = crate::dialogs::preview_commands(app, d).ok()?.into_iter().next()?;
     let (cmd, p) = if cmd == "timeline.redefine" { (p.get("command")?.as_str()?.to_string(), p.get("params")?.clone()) } else { (cmd, p) };
-    matches!(cmd.as_str(), "solid.loft" | "surface.loft").then_some((cmd, p))
+    let s = &app.session;
+    matches!(cmd.as_str(), "solid.loft" | "surface.loft").then_some(Asked {
+        command: cmd,
+        params: p,
+        revision: s.revision,
+        component: s.active_component,
+        sketch: s.active_sketch,
+    })
 }
 
-/// The handles for the dialog's parameters `asked`: asked of the engine when they changed and no
-/// handle is being dragged (a drag moves its handle itself until it ends). A refusal keeps the
-/// last handles while the sections are as many; the dialog shows the loft's refusal from its
-/// preview.
-fn refresh(app: &SolveApp, d: &mut Dialog, asked: &(String, Value)) -> Option<Arc<Shown>> {
+/// The closed curves of each of a loft's `count` sections, from the sketch its parameters name.
+fn closed_curves(app: &SolveApp, params: &Value, count: usize) -> Vec<Vec<String>> {
+    let world = crate::open_meshing::session_world(&app.session);
+    let sections = params.get("sections").and_then(Value::as_array);
+    (0..count)
+        .map(|k| {
+            let sketch = sections.and_then(|s| s.get(k)).and_then(|s| s.get("sketch")).and_then(Value::as_u64).and_then(|id| world.sketch(id));
+            sketch.map_or_else(Vec::new, |ss| ss.sketch.curves.iter().filter(|c| c.kind.ends().is_none()).map(|c| c.id.clone()).collect())
+        })
+        .collect()
+}
+
+/// The handles for `asked`: asked of the engine (on the window thread, a scratch copy of the
+/// design) only when the parameters or the design changed and no handle is being dragged (a drag
+/// moves its handle itself until it ends). A refusal keeps the last handles while the sections
+/// are as many; the dialog shows the loft's refusal from its preview.
+fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> {
     let state = &mut d.loft_shape;
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
-        match app.session.loft_handles(&asked.0, &asked.1) {
-            Ok(handles) => state.shown = Some(Arc::new(Shown::new(handles))),
+        match app.session.loft_handles(&asked.command, &asked.params) {
+            Ok(handles) => {
+                let closed = closed_curves(app, &asked.params, handles.sections.len());
+                state.shown = Some(Arc::new(Shown::new(handles, closed)));
+            }
             Err(_) => {
-                let count = asked.1.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
+                let count = asked.params.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
                 if state.shown.as_ref().is_some_and(|s| s.handles.sections.len() != count) {
                     state.shown = None;
                 }
@@ -637,22 +705,20 @@ fn readout(painter: &egui::Painter, at: Pos2, text: String) {
 pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     d.loft_shape.grips.clear();
     d.loft_shape.near = None;
-    d.loft_shape.ends_shown = [false; 2];
+    d.loft_shape.ends_shown = [[false; 2]; 2];
     let Some(asked) = loft_params(app, d) else {
         d.loft_shape.drag = None;
         return;
     };
-    // Other sections: the stored connectors name points of the old ones. An empty list, so an
-    // edit does not bring back the feature's either.
-    let sections_now = asked.1.get("sections").cloned();
+    // Other sections end a drag. The stored connectors stay in the dialog: the command gets
+    // none while they do not fit the sections (the rows say so), and Undo of the pick that
+    // changed them finds them as they were.
+    let sections_now = asked.params.get("sections").cloned();
     if d.loft_shape.sections.is_some() && d.loft_shape.sections != sections_now {
-        if d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty()) {
-            d.extra.insert(CONNECTORS.into(), json!([]));
-        }
         d.loft_shape.drag = None;
     }
     d.loft_shape.sections = sections_now;
-    let ends_ok = ends_allowed(&asked.1, None);
+    let ends_ok = ends_allowed(&asked.params, None);
     let Some(shown) = refresh(app, d, &asked) else {
         d.loft_shape.drag = None;
         return;
@@ -661,7 +727,12 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     }
-    d.loft_shape.ends_shown = [0, 1].map(|e| ends_ok.get(e).copied().unwrap_or(false) && shown.handles.ends.get(e).is_some());
+    // An end's angle needs its section's plane and outward side from the kernel: a section that
+    // is not planar has neither, and takes no angle.
+    d.loft_shape.ends_shown = [0, 1].map(|e| {
+        let end = shown.handles.ends.get(e).filter(|_| ends_ok.get(e).copied().unwrap_or(false));
+        [end.is_some_and(angle_allowed), end.is_some()]
+    });
     let mut held = false;
     connectors(ui, painter, proj, d, &shown, &mut held);
     arrows(ui, painter, proj, d, &shown, ends_ok, &mut held);
@@ -865,8 +936,12 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
             (Some(s), None) => Some(if centre.is_some_and(|c| (foot - c).dot(s) < 0.0) { -s } else { s }),
             (None, None) => None,
         };
-        let Some(o) = side else { continue };
+        // Without the kernel's plane the end takes no angle: its arrow is not drawn and the
+        // strength arrow stands along the leaving direction.
+        let angle_ok = angle_allowed(end);
+        let Some(o) = side.or_else(|| (!angle_ok).then(|| l.any_perp().normalized()).flatten()) else { continue };
         let (angle, strength) = leave_of(&d.extra, e);
+        let angle = if angle_ok { angle } else { 0.0 };
         let turn = angle.to_radians();
         let dir = l * turn.cos() + o * turn.sin();
         let across = o * turn.cos() - l * turn.sin();
@@ -874,7 +949,9 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let shown_len = (base * strength).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
         crate::scenario::publish_handle(&format!("loft.strength.{e}"), st);
-        crate::scenario::publish_handle(&format!("loft.angle.{e}"), at);
+        if angle_ok {
+            crate::scenario::publish_handle(&format!("loft.angle.{e}"), at);
+        }
         // Strength: dragged along its own line.
         let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
         d.loft_shape.grips.push(srect);
@@ -914,53 +991,57 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
             }
         }
         // Angle: turned about the section's tangent at the foot, in the plane of the two arrows.
-        let arect = egui::Rect::from_center_size(at, vec2(GRIP + 4.0, GRIP + 4.0));
-        d.loft_shape.grips.push(arect);
-        let ar = ui.interact(arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
-        let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
-        let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
-        if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {
-            let before = d.extra.clone();
-            set_leave(&mut d.extra, e, 0.0, strength_now);
-            crate::dialog_drag_undo::record(d, before);
-        }
-        let pointer_angle = |p: Pos2| -> Option<f64> {
-            let m = l.cross(o);
-            let (origin, ray) = proj.ray(p);
-            let den = ray.dot(m);
-            // Edge-on, a plane through the pointer magnifies its smallest move.
-            if den.abs() <= 0.05 {
-                return None;
-            }
-            let q = origin + ray * ((foot - origin).dot(m) / den) - foot;
-            Some((-q.dot(l)).atan2(q.dot(o)).to_degrees())
-        };
-        if ar.drag_started_by(egui::PointerButton::Primary)
-            && let Some(p) = ar.interact_pointer_pos()
-        {
-            let grab = pointer_angle(p).map_or(0.0, |a| a - angle);
-            d.loft_shape.drag = Some(Drag::Angle { end: e, grab });
-        }
         let mut angle_now = angle;
-        if a_dragging
-            && let Some(Drag::Angle { end: de, grab }) = d.loft_shape.drag.clone()
-            && de == e
-        {
-            *held = true;
-            crate::tool_modifiers::set_manipulator_dragging(true);
-            if let Some(p) = ar.interact_pointer_pos()
-                && let Some(raw) = pointer_angle(p)
+        let mut a_hot = false;
+        if angle_ok {
+            let arect = egui::Rect::from_center_size(at, vec2(GRIP + 4.0, GRIP + 4.0));
+            d.loft_shape.grips.push(arect);
+            let ar = ui.interact(arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
+            let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
+            let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
+            if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {
+                let before = d.extra.clone();
+                set_leave(&mut d.extra, e, 0.0, strength_now);
+                crate::dialog_drag_undo::record(d, before);
+            }
+            let pointer_angle = |p: Pos2| -> Option<f64> {
+                let m = l.cross(o);
+                let (origin, ray) = proj.ray(p);
+                let den = ray.dot(m);
+                // Edge-on, a plane through the pointer magnifies its smallest move.
+                if den.abs() <= 0.05 {
+                    return None;
+                }
+                let q = origin + ray * ((foot - origin).dot(m) / den) - foot;
+                Some((-q.dot(l)).atan2(q.dot(o)).to_degrees())
+            };
+            if ar.drag_started_by(egui::PointerButton::Primary)
+                && let Some(p) = ar.interact_pointer_pos()
             {
-                // Within half a turn of where it is, then snapped (5°) unless free.
-                let a = (raw - grab - angle + 180.0).rem_euclid(360.0) - 180.0 + angle;
-                let a = if crate::tool_modifiers::manipulator_free() { (a * 10.0).round() / 10.0 } else { (a / 5.0).round() * 5.0 };
-                let a = a.clamp(-ANGLE, ANGLE);
-                let a = if a.abs() < 0.05 { 0.0 } else { a };
-                if a.is_finite() && a != angle {
-                    set_leave(&mut d.extra, e, a, strength_now);
-                    angle_now = a;
+                let grab = pointer_angle(p).map_or(0.0, |a| a - angle);
+                d.loft_shape.drag = Some(Drag::Angle { end: e, grab });
+            }
+            if a_dragging
+                && let Some(Drag::Angle { end: de, grab }) = d.loft_shape.drag.clone()
+                && de == e
+            {
+                *held = true;
+                crate::tool_modifiers::set_manipulator_dragging(true);
+                if let Some(p) = ar.interact_pointer_pos()
+                    && let Some(raw) = pointer_angle(p)
+                {
+                    // Within half a turn of where it is, then snapped (5°) unless free.
+                    let a = (raw - grab - angle + 180.0).rem_euclid(360.0) - 180.0 + angle;
+                    let a = if crate::tool_modifiers::manipulator_free() { (a * 10.0).round() / 10.0 } else { (a / 5.0).round() * 5.0 };
+                    let a = a.clamp(-ANGLE, ANGLE);
+                    let a = if a.abs() < 0.05 { 0.0 } else { a };
+                    if a.is_finite() && a != angle {
+                        set_leave(&mut d.extra, e, a, strength_now);
+                        angle_now = a;
+                    }
                 }
             }
+            a_hot = ar.hovered() || a_dragging;
         }
         // Drawn as they are after this frame's drag.
         let turn = angle_now.to_radians();
@@ -969,9 +1050,10 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let shown_len = (base * strength_now).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
         let s_hot = sr.hovered() || s_dragging;
-        let a_hot = ar.hovered() || a_dragging;
         let ink = |hot: bool, rest: Color32, lit: Color32| if hot { lit } else { rest };
-        crate::canvas::arrow_wide(painter, fs, at, ink(a_hot, angle_ink, angle_hot), if a_hot { 2.5 } else { 2.0 });
+        if angle_ok {
+            crate::canvas::arrow_wide(painter, fs, at, ink(a_hot, angle_ink, angle_hot), if a_hot { 2.5 } else { 2.0 });
+        }
         crate::canvas::arrow_wide(painter, fs, st, ink(s_hot, strength_ink, strength_hot), if s_hot { 2.5 } else { 2.0 });
         painter.circle(fs, 3.5, t.overlay, Stroke::new(1.5, strength_ink));
         if s_hot || a_hot {
