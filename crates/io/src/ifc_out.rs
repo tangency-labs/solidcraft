@@ -90,6 +90,24 @@ fn export_with_brep(
         model.project.name.clone_from(&doc.name);
         model
     });
+    let mut ids = IdGen::new(solidcraft_doc::ids::IdSource::from_entropy().next(&BTreeSet::new())?);
+    // Identities this export gives for the first time: the design keeps them only once the file
+    // is made, so an export refused part way leaves it as it was.
+    let mut allocated: Vec<(String, solidcraft_ifc::GlobalId)> = Vec::new();
+    // A design that never was an IFC file keeps the project identity its first export gave
+    // it: the site, building and relationships are numbered from it, so they stay the same
+    // from one export to the next and differ from another design's of the same name.
+    if model.project.global_id.is_none() {
+        let id = match doc.ifc_proxy_ids.get(solidcraft_doc::ifc::PROJECT_KEY) {
+            Some(id) => id.clone(),
+            None => {
+                let id = ids.next_id();
+                allocated.push((solidcraft_doc::ifc::PROJECT_KEY.to_string(), id.clone()));
+                id
+            }
+        };
+        model.project.global_id = Some(id);
+    }
     // The bodies by the names the model knows them under; a component placed more than once
     // shows its body in each place, and the element takes them in turn.
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -133,7 +151,6 @@ fn export_with_brep(
     // Bodies no element shows: proxies under their own names, with ids that stay the same from
     // one export to the next.
     let frames: BTreeMap<String, Vec<u64>> = doc.body_frames_with_source(state).into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
-    let mut ids = IdGen::new(solidcraft_doc::ids::IdSource::from_entropy().next(&BTreeSet::new())?);
     let mut written_ids: HashSet<_> = model
         .project
         .global_id
@@ -165,7 +182,7 @@ fn export_with_brep(
                     .map(|_| ids.next_id())
                     .find(|id| used_ids.insert(id.clone()))
                     .ok_or_else(|| IoError::Invalid("no free IFC proxy identity".into()))?;
-                doc.ifc_proxy_ids.insert(key, id.clone());
+                allocated.push((key, id.clone()));
                 id
             }
         };
@@ -189,6 +206,7 @@ fn export_with_brep(
     }
     let text =
         solidcraft_ifc::export_ifc(&ExportInput { model: &model, geometry, version, file_name: file_name.to_string() }).map_err(IoError::Invalid)?;
+    doc.ifc_proxy_ids.extend(allocated);
     Ok((text.into_bytes(), warnings))
 }
 

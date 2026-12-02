@@ -7,5 +7,7 @@
 //!
 //! `"ifc_proxy_ids"` also keeps the GlobalIds allocated by a successful IFC export for
 //! unmapped bodies. Keys use the saved feature, body slot or frame line, and occurrence path,
-//! not labels. Older designs have no entries; their first export allocates them. The last
-//! release preserves this unknown section too.
+//! not labels. A design with no building model also keeps its project's GlobalId there, under
+//! the key `project`; its site, building and relationship ids are derived from it. Older designs
+//! have no entries; their first export allocates them. The last release preserves this unknown
+//! section too.

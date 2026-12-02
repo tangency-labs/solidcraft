@@ -17,8 +17,15 @@ type V2 = [f64; 2];
 
 /// Numeric coincidence tolerance in millimetres, not a minimum material thickness.
 const SLACK: f64 = 1e-6;
+/// How far an opening may lie off the box or the hole it is cut as (mm): the import's
+/// positional tolerance, the one corners are welded within. One turned further is no plain case.
+const ALIGNED: f64 = 1e-3;
 const MAX_GRID_WORK: usize = 1_000_000;
 const WORK_LIMIT: &str = "opening grid work limit exceeded";
+/// Pairs of edges compared to see that the holes of an extrusion lie inside it and apart: many
+/// round shafts through one slab are within it, outlines of many thousand corners each are not.
+const MAX_CONTAINMENT_WORK: usize = 50_000_000;
+const CONTAINMENT_LIMIT: &str = "opening outline comparison limit exceeded";
 
 struct Work<'a> {
     left: usize,
@@ -101,9 +108,19 @@ fn block(solid: &Extrusion) -> Option<Block> {
 
 impl Block {
     /// Where another box lies along this one's axes, lowest and highest,
-    /// if the two are turned the same way.
+    /// if the two are turned the same way: each of its edges along one of
+    /// this box's axes, over its whole length within [`ALIGNED`], so that
+    /// the span is the box itself and not one around it.
     fn span_of(&self, other: &Block) -> Option<([f64; 3], [f64; 3])> {
         if !other.axes.iter().all(|axis| self.axes.iter().any(|own| parallel(*own, *axis))) {
+            return None;
+        }
+        let turned = other.axes.iter().zip(other.size).any(|(axis, size)| {
+            let mut along = self.axes.map(|own| (dot(*axis, own) * size).abs());
+            along.sort_by(f64::total_cmp);
+            along[0].hypot(along[1]) > ALIGNED
+        });
+        if turned {
             return None;
         }
         let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -433,33 +450,39 @@ fn segments_meet(a: V2, b: V2, c: V2, d: V2) -> bool {
 }
 
 /// Whether ring `a` lies wholly inside ring `b` (`Some(true)`), wholly
-/// apart from it (`Some(false)`), or neither.
-fn within(a: &[V2], b: &[V2]) -> Option<bool> {
+/// apart from it (`Some(false)`), or neither. Each pair of edges compared is
+/// charged to `work`, which is asked whether to stop at each edge of `a`.
+fn within(a: &[V2], b: &[V2], work: &mut Work) -> Result<Option<bool>, &'static str> {
     for k in 0..a.len() {
+        work.spend(b.len())?;
         for m in 0..b.len() {
             if segments_meet(a[k], a[(k + 1) % a.len()], b[m], b[(m + 1) % b.len()]) {
-                return None;
+                return Ok(None);
             }
         }
     }
-    match (inside(b, a[0]), inside(a, b[0])) {
+    work.spend(a.len() + b.len())?;
+    Ok(match (inside(b, a[0]), inside(a, b[0])) {
         (true, _) => Some(true),
         (false, false) => Some(false),
         (false, true) => None,
-    }
+    })
 }
 
 /// A straight extrusion with holes taken right through it along its own
-/// sweep: each opening's outline becomes a hole in the profile.
-fn pierce_along(host: &Extrusion, openings: &[Extrusion]) -> Option<Vec<Extrusion>> {
-    let w = sweep(host)?;
-    let (x, y) = (unit(host.placement.x_axis)?, unit(host.placement.y_axis())?);
+/// sweep: each opening's outline becomes a hole in the profile. `None` when
+/// that is not the case; the reason when `work` runs out or is cancelled.
+fn pierce_along(host: &Extrusion, openings: &[Extrusion], work: &mut Work) -> Result<Option<Vec<Extrusion>>, &'static str> {
+    let (Some(w), Some(x), Some(y)) = (sweep(host), unit(host.placement.x_axis), unit(host.placement.y_axis())) else { return Ok(None) };
     let mut pierced = host.clone();
     for opening in openings {
-        if !opening.holes.is_empty() || !parallel(sweep(opening)?, w) {
-            return None;
+        work.spend(1)?;
+        let Some(o) = sweep(opening).filter(|o| opening.holes.is_empty() && parallel(*o, w)) else { return Ok(None) };
+        // Its hole is its outline taken straight through: one pulled at a slant drifts off it.
+        let drift = dot(cross(o, w), cross(o, w)).sqrt() * host.depth_mm / dot(o, w).abs();
+        if drift > ALIGNED {
+            return Ok(None);
         }
-        let o = sweep(opening)?;
         // Its outline in the host's plane, and how far it reaches along
         // the host's sweep.
         let base = sub(opening.placement.transform_point([0.0, 0.0, 0.0]), host.placement.origin);
@@ -474,26 +497,29 @@ fn pierce_along(host: &Extrusion, openings: &[Extrusion]) -> Option<Vec<Extrusio
             })
             .collect();
         if ring.len() < 3 {
-            return None;
+            return Ok(None);
         }
-        match within(&ring, &host.profile)? {
+        match within(&ring, &host.profile, work)? {
+            None => return Ok(None),
             // Beside the host: nothing is taken out of it.
-            false => continue,
-            true if high <= SLACK || low >= host.depth_mm - SLACK => continue,
-            true => {}
+            Some(false) => continue,
+            Some(true) if high <= SLACK || low >= host.depth_mm - SLACK => continue,
+            Some(true) => {}
         }
         if low > SLACK || high < host.depth_mm - SLACK {
-            return None;
+            return Ok(None);
         }
         // Clear of every hole there is already.
-        if pierced.holes.iter().any(|hole| within(&ring, hole) != Some(false)) {
-            return None;
+        for hole in &pierced.holes {
+            if within(&ring, hole, work)? != Some(false) {
+                return Ok(None);
+            }
         }
         pierced.holes.push(ring);
         pierced.analytic_rings.resize(pierced.holes.len(), false);
         pierced.analytic_rings.push(opening.analytic_rings.first().copied().unwrap_or(false));
     }
-    Some(vec![pierced])
+    Ok(Some(vec![pierced]))
 }
 
 /// What is left of a straight extrusion with the openings taken out of
@@ -509,7 +535,8 @@ pub fn try_pierce(host: &Extrusion, openings: &[Extrusion]) -> Result<Vec<Extrus
     try_pierce_watched(host, openings, &crate::watch::Unwatched)
 }
 
-/// [`try_pierce`] with cancellation checkpoints and a shared bound on all grid work.
+/// [`try_pierce`] with cancellation checkpoints, a shared bound on all grid work and one on the
+/// edges compared to see that holes lie apart.
 pub fn try_pierce_watched(host: &Extrusion, openings: &[Extrusion], watch: &dyn crate::watch::Watch) -> Result<Vec<Extrusion>, &'static str> {
     let mut work = Work { left: MAX_GRID_WORK, watch };
     work.spend(1)?;
@@ -524,8 +551,11 @@ pub fn try_pierce_watched(host: &Extrusion, openings: &[Extrusion], watch: &dyn 
             Ok(pieces) => Ok(pieces),
             // Of the two reasons, the one about this host's own shape.
             Err(slanted) => {
-                work.spend(0)?;
-                pierce_along(host, openings).ok_or(if why == "the host is no box" { slanted } else { why })
+                let mut compared = Work { left: MAX_CONTAINMENT_WORK, watch };
+                match pierce_along(host, openings, &mut compared).map_err(|stop| if stop == WORK_LIMIT { CONTAINMENT_LIMIT } else { stop })? {
+                    Some(pieces) => Ok(pieces),
+                    None => Err(if why == "the host is no box" { slanted } else { why }),
+                }
             }
         },
     }
@@ -737,5 +767,53 @@ mod tests {
         assert!(pierce(&floor, &[shaft([1000.0, 1000.0], 2900.0, 400.0)]).is_none());
         assert!(pierce(&floor, &[shaft([0.0, 1000.0], 2700.0, 400.0)]).is_none());
         assert!(pierce(&floor, &[shaft([1000.0, 1000.0], 2700.0, 400.0), shaft([1300.0, 1000.0], 2700.0, 400.0)]).is_none());
+
+        // A shaft pulled half a degree off the floor's sweep drifts 1.7 mm across it: not its
+        // outline straight through, so for a CAD.
+        let (s, c) = 0.5_f64.to_radians().sin_cos();
+        let leaning = Extrusion {
+            placement: Placement { origin: [1000.0, 1000.0, 2700.0], x_axis: [c, 0.0, -s], z_axis: [s, 0.0, c] },
+            ..shaft([0.0, 0.0], 0.0, 400.0)
+        };
+        assert!(pierce(&floor, &[leaning]).is_none());
+
+        // Comparing the outlines is charged, and asked whether to stop at each edge: too little
+        // to compare with is the limit, not a case for a CAD; one asked to stop stops in the loop.
+        let fine: Vec<V2> = (0..64).map(|k| (k as f64 * std::f64::consts::TAU / 64.0).sin_cos()).map(|(s, c)| [300.0 * c, 300.0 * s]).collect();
+        let fine_shaft = |x: f64| Extrusion { profile: fine.clone(), ..shaft([x, 1000.0], 2700.0, 400.0) };
+        let both = [fine_shaft(1000.0), fine_shaft(2000.0)];
+        let plenty = pierce_along(&floor, &both, &mut Work { left: MAX_CONTAINMENT_WORK, watch: &crate::watch::Unwatched });
+        assert_eq!(plenty.map(|pieces| pieces.map(|p| p[0].holes.len())), Ok(Some(2)));
+        let short = pierce_along(&floor, &both, &mut Work { left: 100, watch: &crate::watch::Unwatched });
+        assert_eq!(short.err(), Some(WORK_LIMIT));
+        struct Stop(std::sync::atomic::AtomicUsize);
+        impl crate::watch::Watch for Stop {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let stop = Stop(0.into());
+        let stopped = pierce_along(&floor, &both, &mut Work { left: MAX_CONTAINMENT_WORK, watch: &stop });
+        assert_eq!(stopped.err(), Some(crate::watch::CANCELLED));
+        assert_eq!(stop.0.load(std::sync::atomic::Ordering::Relaxed), 5, "stopped at the fourth edge of the first outline");
+    }
+
+    #[test]
+    fn an_opening_turned_in_the_wall_is_cut_as_itself_not_the_box_around_it() {
+        // Half a degree in the wall's face: its corners lie 10 mm off the box around it, which
+        // would take that much more out of the wall.
+        let turned = |angle: f64| {
+            let (s, c) = angle.sin_cos();
+            Extrusion {
+                placement: Placement { origin: [1000.0, 250.0, 900.0], x_axis: [c, 0.0, s], z_axis: [0.0, -1.0, 0.0] },
+                ..opening(0.0, 1200.0, 0.0, 1200.0)
+            }
+        };
+        assert!(pierce(&wall(), &[turned(0.5_f64.to_radians())]).is_none());
+        // Turned within the positional tolerance it is the plain case, off by at most that.
+        let pieces = pierce(&wall(), &[turned(1e-7)]).expect("a plain case");
+        let want = (4000.0 * 2700.0 - 1200.0 * 1200.0) * 200.0;
+        assert!((volume(&pieces) - want).abs() < 4.0 * 1200.0 * ALIGNED * 200.0, "{} against {want}", volume(&pieces));
     }
 }

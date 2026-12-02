@@ -267,6 +267,11 @@ pub fn import_ifc_watched(text: &str, watch: &dyn Watch) -> Result<ImportedModel
     let element_id = |entity: &StepEntity| gid(entity).unwrap_or_else(|| GlobalId::from_u128(entity.id as u128));
 
     let mut used_names = UniqueNames::default();
+    // Layer sets by their definition in the file: the model names each build-up once, a
+    // different one of the same label with a suffix, as storeys are.
+    let mut layer_set_names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut layer_sets_by_label: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut layer_set_labels = UniqueNames::default();
     // Elements whose shape the file's own cuts take away completely, by name and number.
     let mut vanished: Vec<(String, u64)> = Vec::new();
     // Elements with an opening that could not be read, so it is not cut.
@@ -344,14 +349,28 @@ pub fn import_ifc_watched(text: &str, watch: &dyn Watch) -> Result<ImportedModel
                 model.materials.push(Material::named(name));
             }
         };
-        if let Some(layers) = rels.layer_sets.get(&entity.id) {
-            el.layer_set = Some(layers.name.clone());
+        if let Some((set, layers)) = rels.layer_sets.get(&entity.id) {
             for layer in &layers.layers {
                 known(&mut out.model, &layer.material);
             }
-            if out.model.layer_set_named(&layers.name).is_none() {
-                out.model.layer_sets.push(layers.clone());
-            }
+            let name = match layer_set_names.get(set) {
+                Some(name) => name.clone(),
+                None => {
+                    let read = layer_sets_by_label.entry(layers.name.clone()).or_default();
+                    let name = match read.iter().map(|at| &out.model.layer_sets[*at]).find(|known| known.layers == layers.layers) {
+                        Some(known) => known.name.clone(),
+                        None => {
+                            let name = layer_set_labels.take(&layers.name);
+                            read.push(out.model.layer_sets.len());
+                            out.model.layer_sets.push(LayerSet { name: name.clone(), layers: layers.layers.clone() });
+                            name
+                        }
+                    };
+                    layer_set_names.insert(*set, name.clone());
+                    name
+                }
+            };
+            el.layer_set = Some(name);
         } else if let Some(mat) = rels.materials.get(&entity.id) {
             el.material = Some(mat.clone());
             known(&mut out.model, mat);
@@ -835,8 +854,8 @@ struct Relations {
     psets: std::collections::HashMap<u64, Vec<PropertySet>>,
     quantities: std::collections::HashMap<u64, Vec<crate::quantities::QuantitySet>>,
     materials: std::collections::HashMap<u64, String>,
-    /// Layered build-ups by element id.
-    layer_sets: std::collections::HashMap<u64, LayerSet>,
+    /// Layered build-ups by element id, with the id of the layer set that defines each.
+    layer_sets: std::collections::HashMap<u64, (u64, LayerSet)>,
 }
 
 impl Relations {
@@ -849,22 +868,35 @@ impl Relations {
         };
 
         for rel in file.of_type("IFCRELDEFINESBYPROPERTIES") {
-            let Some(def) = file.deref(rel.attr(5)) else { continue };
             let related: Vec<u64> = rel.attr(4).as_list().unwrap_or(&[]).iter().filter_map(|v| v.as_ref_id()).collect();
-            match def.name.as_str() {
-                "IFCPROPERTYSET" => {
-                    let ps = read_pset(file, units, def, issues);
-                    for id in related {
-                        rels.psets.entry(id).or_default().push(ps.clone());
+            // IFC4 may relate several definitions at once, as a set of them.
+            let defined = match rel.attr(5) {
+                StepValue::Typed(_, set) => set.as_list().unwrap_or(&[]),
+                StepValue::List(set) => set.as_slice(),
+                one => std::slice::from_ref(one),
+            };
+            for at in defined {
+                let Some(def) = file.deref(at) else {
+                    if let Some(missing) = at.as_ref_id() {
+                        issues.push(format!("#{}: property definition #{missing} not found; left out", rel.id));
                     }
-                }
-                "IFCELEMENTQUANTITY" => {
-                    let q = read_quantities(file, units, def, issues);
-                    for id in related {
-                        rels.quantities.entry(id).or_default().push(q.clone());
+                    continue;
+                };
+                match def.name.as_str() {
+                    "IFCPROPERTYSET" => {
+                        let ps = read_pset(file, units, def, issues);
+                        for id in &related {
+                            rels.psets.entry(*id).or_default().push(ps.clone());
+                        }
                     }
+                    "IFCELEMENTQUANTITY" => {
+                        let q = read_quantities(file, units, def, issues);
+                        for id in &related {
+                            rels.quantities.entry(*id).or_default().push(q.clone());
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -889,8 +921,8 @@ impl Relations {
     }
 }
 
-/// A layered build-up, from a layer set or the usage of one.
-fn layer_set(file: &StepFile, units: &UnitScales, mat: &StepEntity) -> Option<LayerSet> {
+/// A layered build-up, from a layer set or the usage of one, with the id of the set.
+fn layer_set(file: &StepFile, units: &UnitScales, mat: &StepEntity) -> Option<(u64, LayerSet)> {
     let set = match mat.name.as_str() {
         "IFCMATERIALLAYERSETUSAGE" => file.deref(mat.attr(0))?,
         "IFCMATERIALLAYERSET" => mat,
@@ -909,7 +941,7 @@ fn layer_set(file: &StepFile, units: &UnitScales, mat: &StepEntity) -> Option<La
         // Unnamed, it is known by what it is made of.
         None => layers.iter().map(|l| format!("{} {}", l.material, l.thickness_mm)).collect::<Vec<_>>().join(" + "),
     };
-    Some(LayerSet { name, layers })
+    Some((set.id, LayerSet { name, layers }))
 }
 
 /// The name of the material `mat` is, or of the first it is made of. A file reaches a material in
@@ -1326,11 +1358,24 @@ fn read_geometry(
             continue;
         }
         for item_ref in rep.attr(3).as_list().unwrap_or(&[]) {
-            let Some(item) = file.deref(item_ref) else { continue };
+            let Some(item) = file.deref(item_ref) else {
+                missing_item(element.id, item_ref, issues, &mut out);
+                continue;
+            };
             read_items(file, units, styles, item, &frame, None, element.id, profile_hint, issues, (0, &mut budget), &mut out);
         }
     }
     out
+}
+
+/// A body item the file names but does not hold: the body is read without it, and said to be
+/// incomplete.
+fn missing_item(element_id: u64, item: &StepValue, issues: &mut Vec<String>, out: &mut Body) {
+    match item.as_ref_id() {
+        Some(id) => issues.push(format!("#{element_id}: body item #{id} not found; geometry incomplete")),
+        None => issues.push(format!("#{element_id}: body item is no reference; geometry incomplete")),
+    }
+    out.incomplete = true;
 }
 
 /// The most representation items one element's shape is read from, mapped and boolean items
@@ -1407,7 +1452,10 @@ fn read_items(
             };
             let mapped = Frame::mapped(base, map, map_origin);
             for item_ref in mapped_rep.attr(3).as_list().unwrap_or(&[]) {
-                let Some(inner) = file.deref(item_ref) else { continue };
+                let Some(inner) = file.deref(item_ref) else {
+                    missing_item(element_id, item_ref, issues, out);
+                    continue;
+                };
                 read_items(file, units, styles, inner, &mapped, look.as_ref(), element_id, profile_hint, issues, (depth + 1, &mut *budget), out);
             }
         }
@@ -1549,7 +1597,10 @@ fn read_items(
                                 issues.push(format!("#{element_id}: cavity boundary refused: {why}; retaining cut pieces"));
                                 break;
                             }
-                            Err(why) => issues.push(format!("#{element_id}: subtraction refused: {why}; this cut was not applied")),
+                            Err(why) => {
+                                issues.push(format!("#{element_id}: subtraction refused: {why}; this cut was not applied"));
+                                out.incomplete = true;
+                            }
                         }
                     }
                     // Nothing left of it: it is no part of the element.
@@ -1870,8 +1921,10 @@ fn extrusion(prism: RightPrism) -> Extrusion {
 }
 
 fn extrusion_of(mesh: &Mesh) -> Option<Extrusion> {
+    // Eight corners of a box are one only where its faces close it, however they are turned:
+    // a box with a face missing is no solid to take away.
     if let Some(prism) = geometry::box_from_corners(mesh.positions()) {
-        return Some(extrusion(prism));
+        return crate::csg::is_solid(mesh).then(|| extrusion(prism));
     }
     if mesh.is_empty() || mesh.triangles().len() > geometry::MAX_PRISM_FACES {
         return None;

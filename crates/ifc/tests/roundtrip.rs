@@ -705,3 +705,118 @@ END-ISO-10303-21;
     assert!(back.issues.is_empty(), "{:?}", back.issues);
     assert!(!back.issues.iter().any(|i| i.contains("IFCPOLYLINE")), "{:?}", back.issues);
 }
+
+#[test]
+fn equal_storey_names_in_two_buildings_keep_each_element_in_its_own_building() {
+    let id = |n: u32| format!("'{n:0>22}'");
+    let text = format!(
+        "ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1= IFCPROJECT({},$,'P',$,$,$,$,$,#3);
+#2= IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#3= IFCUNITASSIGNMENT((#2));
+#4= IFCSITE({},$,'Site',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);
+#5= IFCBUILDING({},$,'House',$,$,$,$,$,.ELEMENT.,$,$,$);
+#6= IFCBUILDING({},$,'Garage',$,$,$,$,$,.ELEMENT.,$,$,$);
+#7= IFCBUILDINGSTOREY({},$,'L1',$,$,$,$,$,.ELEMENT.,0.);
+#8= IFCBUILDINGSTOREY({},$,'L1',$,$,$,$,$,.ELEMENT.,0.);
+#9= IFCRELAGGREGATES({},$,$,$,#1,(#4));
+#10= IFCRELAGGREGATES({},$,$,$,#4,(#5,#6));
+#11= IFCRELAGGREGATES({},$,$,$,#5,(#7));
+#12= IFCRELAGGREGATES({},$,$,$,#6,(#8));
+#13= IFCCOLUMN({},$,'House column',$,$,$,$,$,$);
+#14= IFCCOLUMN({},$,'Garage column',$,$,$,$,$,$);
+#15= IFCRELCONTAINEDINSPATIALSTRUCTURE({},$,$,$,(#13),#7);
+#16= IFCRELCONTAINEDINSPATIALSTRUCTURE({},$,$,$,(#14),#8);
+ENDSEC;
+END-ISO-10303-21;
+",
+        id(1),
+        id(2),
+        id(3),
+        id(4),
+        id(5),
+        id(6),
+        id(7),
+        id(8),
+        id(9),
+        id(10),
+        id(11),
+        id(12),
+        id(13),
+        id(14)
+    );
+    let in_building = |model: &IfcModel, column: &str| {
+        let element = model.elements.iter().find(|e| e.name == column).unwrap();
+        let storey = model.storey_named(element.storey.as_deref().unwrap()).unwrap();
+        (model.buildings[storey.building].name.clone(), storey.global_id.clone())
+    };
+    let first = import_ifc(&text).unwrap().model;
+    let expected = [in_building(&first, "House column"), in_building(&first, "Garage column")];
+    assert_eq!((expected[0].0.as_str(), expected[1].0.as_str()), ("House", "Garage"));
+    assert_ne!(expected[0].1, expected[1].1);
+    for version in [IfcVersion::Ifc2x3, IfcVersion::Ifc4, IfcVersion::Ifc4x3] {
+        let text = export_ifc(&ExportInput { model: &first, geometry: Vec::new(), version, file_name: "two.ifc".into() }).unwrap();
+        let back = import_ifc(&text).unwrap().model;
+        assert_eq!([in_building(&back, "House column"), in_building(&back, "Garage column")], expected, "{version:?}");
+    }
+}
+
+/// Two build-ups of one name are two build-ups: the second keeps its own layers under a name
+/// of its own, and walls that share a definition, or one of the same layers, share the name.
+#[test]
+fn layer_sets_of_one_name_keep_their_own_layers() {
+    let text = "ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1= IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,#3);
+#2= IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#3= IFCUNITASSIGNMENT((#2));
+#4= IFCSITE('0000000000000000000002',$,'Site',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);
+#5= IFCBUILDING('0000000000000000000003',$,'House',$,$,$,$,$,.ELEMENT.,$,$,$);
+#6= IFCBUILDINGSTOREY('0000000000000000000004',$,'L1',$,$,$,$,$,.ELEMENT.,0.);
+#7= IFCRELAGGREGATES('0000000000000000000005',$,$,$,#1,(#4));
+#8= IFCRELAGGREGATES('0000000000000000000006',$,$,$,#4,(#5));
+#9= IFCRELAGGREGATES('0000000000000000000007',$,$,$,#5,(#6));
+#10= IFCWALL('0000000000000000000008',$,'Thin',$,$,$,$,$,$);
+#11= IFCWALL('0000000000000000000009',$,'Thick',$,$,$,$,$,$);
+#12= IFCWALL('0000000000000000000010',$,'Thin too',$,$,$,$,$,$);
+#13= IFCWALL('0000000000000000000011',$,'Thin again',$,$,$,$,$,$);
+#14= IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000012',$,$,$,(#10,#11,#12,#13),#6);
+#20= IFCMATERIAL('Beton',$,$);
+#21= IFCMATERIALLAYER(#20,100.,$,$,$,$,$);
+#22= IFCMATERIALLAYERSET((#21),'External',$);
+#23= IFCMATERIALLAYERSETUSAGE(#22,.AXIS2.,.POSITIVE.,0.,$);
+#24= IFCRELASSOCIATESMATERIAL('0000000000000000000013',$,$,$,(#10,#12),#23);
+#25= IFCMATERIALLAYER(#20,200.,$,$,$,$,$);
+#26= IFCMATERIALLAYERSET((#25),'External',$);
+#27= IFCRELASSOCIATESMATERIAL('0000000000000000000014',$,$,$,(#11),#26);
+#28= IFCMATERIALLAYER(#20,100.,$,$,$,$,$);
+#29= IFCMATERIALLAYERSET((#28),'External',$);
+#30= IFCRELASSOCIATESMATERIAL('0000000000000000000015',$,$,$,(#13),#29);
+ENDSEC;
+END-ISO-10303-21;
+";
+    let layers_of = |model: &IfcModel, wall: &str| {
+        let name = model.elements.iter().find(|e| e.name == wall).unwrap().layer_set.clone().unwrap();
+        let thickness: Vec<f64> = model.layer_set_named(&name).unwrap().layers.iter().map(|l| l.thickness_mm).collect();
+        (name, thickness)
+    };
+    let walls = ["Thin", "Thick", "Thin too", "Thin again"];
+    let first = import_ifc(text).unwrap().model;
+    let read: Vec<(String, Vec<f64>)> = walls.iter().map(|w| layers_of(&first, w)).collect();
+    let external = |name: &str, mm: f64| (name.to_string(), vec![mm]);
+    assert_eq!(read, [external("External", 100.0), external("External-2", 200.0), external("External", 100.0), external("External", 100.0)]);
+    assert_eq!(first.layer_sets.len(), 2, "{:?}", first.layer_sets);
+    for version in [IfcVersion::Ifc2x3, IfcVersion::Ifc4, IfcVersion::Ifc4x3] {
+        let text = export_ifc(&ExportInput { model: &first, geometry: Vec::new(), version, file_name: "layers.ifc".into() }).unwrap();
+        let back = import_ifc(&text).unwrap().model;
+        assert_eq!(walls.iter().map(|w| layers_of(&back, w)).collect::<Vec<_>>(), read, "{version:?}");
+        assert_eq!(back.layer_sets.len(), 2, "{version:?}: {:?}", back.layer_sets);
+    }
+}

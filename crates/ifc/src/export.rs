@@ -451,8 +451,12 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
     let mut written: Vec<(&GlobalId, u64)> = Vec::new();
     let mut holes: Vec<(u64, &GlobalId)> = Vec::new();
     let mut styler = Styler::default();
+    let mut geometry_of: std::collections::HashMap<&str, &ExportElement> = std::collections::HashMap::with_capacity(input.geometry.len());
+    for g in &input.geometry {
+        geometry_of.entry(g.source.as_str()).or_insert(g);
+    }
     for el in &m.elements {
-        let geo = input.geometry.iter().find(|g| g.source == el.source);
+        let geo = geometry_of.get(el.source.as_str()).copied();
         // Each body in its own look, or in its material's.
         let follows = m.material_look(el);
         let look = |body: usize| el.look_of_body(body).or(follows);
@@ -641,8 +645,9 @@ pub fn export_ifc(input: &ExportInput) -> Result<String, String> {
 /// The model's length unit (millimetre) in metres, the map unit.
 const MODEL_UNIT_M: f64 = 0.001;
 
-/// Sequential GUIDs for relationship/spatial entities, seeded off the model
-/// contents so repeated exports of the same design stay stable.
+/// Sequential GUIDs for relationship/spatial entities, seeded off the project's GlobalId, so
+/// repeated exports of the same design stay stable and two designs differ. A project without
+/// one seeds off its name: a producer gives it one to keep designs of equal names apart.
 struct GuidSeq {
     ids: crate::ids::IdGen,
     last: String,
@@ -652,7 +657,8 @@ struct GuidSeq {
 impl GuidSeq {
     fn new(m: &IfcModel) -> Self {
         let mut seed = 0xC0FFEEu64;
-        for b in m.project.name.bytes() {
+        let identity = m.project.global_id.as_ref().map_or(m.project.name.as_str(), GlobalId::as_str);
+        for b in identity.bytes() {
             seed = seed.wrapping_mul(31).wrapping_add(b as u64);
         }
         let used = m
@@ -925,6 +931,8 @@ fn write_shape<'a>(
                 let roots = write_native_brep(w, &native.brep, origin).ok_or("invalid native boundary representation")?;
                 items.extend(roots.into_iter().map(|(item, rep_type)| (native.body_index, item, rep_type)));
             }
+        } else if !g.breps.is_empty() {
+            return Err(format!("{}: IFC2X3 has no advanced B-rep, so its native bodies must be given as meshes", g.source));
         }
         for (at, mesh) in g.meshes.iter().enumerate().filter(|(_, m)| !m.positions().is_empty() && !m.is_empty()) {
             let body_index = g.mesh_body_indices.get(at).copied().unwrap_or(at);

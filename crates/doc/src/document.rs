@@ -5964,7 +5964,8 @@ pub struct Document {
     /// shape of its elements ([`crate::ifc`]).
     #[serde(default, skip_serializing_if = "crate::ifc::IfcData::is_empty")]
     pub ifc: crate::ifc::IfcData,
-    /// IFC identities allocated on export for bodies no imported element represents.
+    /// IFC identities allocated on export for bodies no imported element represents. Undo, redo
+    /// and checkpoints keep them for the objects they name ([`crate::ifc::keep_proxy_ids`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub ifc_proxy_ids: std::collections::BTreeMap<String, solidcraft_ifc::GlobalId>,
 }

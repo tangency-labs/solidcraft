@@ -89,6 +89,47 @@ fn shows(element: &Element, body: &str) -> bool {
     if element.bodies.is_empty() { element.source == body } else { element.bodies.iter().any(|b| b == body) }
 }
 
+/// The key under which [`crate::Document::ifc_proxy_ids`] keeps the project GlobalId of a design
+/// that has no building model of its own. A proxy's key always holds a `:`.
+pub const PROJECT_KEY: &str = "project";
+
+/// `step`, another state of the design `now` is, with the proxy identities `now` has for objects
+/// `step` has too. They name bodies in files already written, so going back or forward keeps
+/// them: a body an unrelated undo leaves alone, or one undone and redone, exports with its
+/// GlobalId. Undo rolls the design's id counter back, so an id a step lacks can name another
+/// object later: an identity goes only where its feature and every occurrence on its path are.
+/// `along_history` says `step` is on the same line of history as `now` (undo and redo), where
+/// an id both have names the same object. Otherwise (a checkpoint, which may lie on a line
+/// undone since) the feature must be unchanged and each occurrence have the same component and
+/// parent. A frame line belongs to a sketch, so its identity always asks for an unchanged
+/// feature. The project's identity names the design and is always kept.
+pub fn keep_proxy_ids(step: &mut Arc<crate::Document>, now: &crate::Document, along_history: bool) {
+    let same_occurrence = |id: u64| {
+        let placed = |doc: &crate::Document| doc.occurrences.iter().find(|o| o.id == id).map(|o| (o.component, o.parent));
+        placed(step).is_some_and(|there| along_history || placed(now) == Some(there))
+    };
+    let kept = |key: &str| {
+        if key == PROJECT_KEY {
+            return true;
+        }
+        let (Some((feature, role)), Some((_, path))) = (key.split_once(':'), key.rsplit_once(":occ:")) else { return false };
+        let Some(feature) = crate::ids::decode(feature) else { return false };
+        let Some(there) = step.feature(feature) else { return false };
+        let unchanged = now.feature(feature) == Some(there);
+        let path = if path.is_empty() { Some(Vec::new()) } else { path.split(':').map(crate::ids::decode).collect::<Option<Vec<_>>>() };
+        (unchanged || (along_history && !role.starts_with("line:"))) && path.is_some_and(|path| path.into_iter().all(same_occurrence))
+    };
+    let missing: Vec<_> = now
+        .ifc_proxy_ids
+        .iter()
+        .filter(|(key, id)| step.ifc_proxy_ids.get(*key) != Some(*id) && kept(key))
+        .map(|(k, id)| (k.clone(), id.clone()))
+        .collect();
+    if !missing.is_empty() {
+        Arc::make_mut(step).ifc_proxy_ids.extend(missing);
+    }
+}
+
 /// A proxy's saved key: its producing feature, body slot (or frame sketch line), and full
 /// occurrence path. Labels locate the stored slot but are never part of its identity.
 pub fn proxy_key(doc: &crate::Document, body: &crate::ModelBody, path: &[u64]) -> crate::Result<String> {

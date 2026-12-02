@@ -4137,6 +4137,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         if !string_list(cmd, p, "bodies")?.is_empty() {
             return Err(bad(cmd, "ifc exports the whole building model; omit bodies"));
         }
+        mesh_parts(s, p, cmd, format)?;
         return super::ifc::export_ifc(s, path, version, mesh_quality(p, cmd)?);
     }
     let quality = mesh_quality(p, cmd)?;

@@ -142,7 +142,7 @@ impl ProfileExtrusion<'_> {
 
     /// The solid as a closed triangle mesh in parent coordinates, its faces looking outwards.
     /// Refuses invalid rings, placements or sweeps instead of returning walls without their caps.
-    pub fn to_mesh(&self) -> Result<Mesh, Refusal> {
+    pub fn to_mesh(self) -> Result<Mesh, Refusal> {
         let mut rings = Vec::new();
         for source in std::iter::once(self.profile).chain(self.holes.iter().map(Vec::as_slice)) {
             if !source.iter().flatten().all(|x| x.is_finite()) {

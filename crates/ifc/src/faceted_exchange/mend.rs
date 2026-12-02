@@ -79,10 +79,10 @@ fn zip_with<A: Copy, B: Copy, T>(a: [A; 3], b: [B; 3], f: impl Fn(A, B) -> T) ->
 
 /// The item at `at` taken out, the last one put in its place.
 fn swap_out<T>(items: &mut Vec<T>, at: usize) {
-    if let Some(last) = items.pop() {
-        if let Some(slot) = items.get_mut(at) {
-            *slot = last;
-        }
+    if let Some(last) = items.pop()
+        && let Some(slot) = items.get_mut(at)
+    {
+        *slot = last;
     }
 }
 
@@ -241,12 +241,12 @@ fn flat_faces(points: &[V3], triangles: &[[u32; 3]], part: &[u32], keep: &[bool]
         if way == other {
             continue;
         }
-        if let (Some(Some(n)), Some(Some(m))) = (normals.get(first), normals.get(second)) {
-            if dot(*n, *m) > 1.0 - 1e-9 {
-                let (a, b) = (root(&mut group, first), root(&mut group, second));
-                if let Some(slot) = group.get_mut(a) {
-                    *slot = b;
-                }
+        if let (Some(Some(n)), Some(Some(m))) = (normals.get(first), normals.get(second))
+            && dot(*n, *m) > 1.0 - 1e-9
+        {
+            let (a, b) = (root(&mut group, first), root(&mut group, second));
+            if let Some(slot) = group.get_mut(a) {
+                *slot = b;
             }
         }
     }
@@ -344,7 +344,7 @@ const TURN: f64 = 67_108_864.0;
 /// has it behind. `None` when they do not go in such pairs: a surface with a fin.
 fn pairs_about(points: &[V3], triangles: &[[u32; 3]], (low, high): (u32, u32), faces: &[(usize, bool)]) -> Option<Vec<(usize, usize)>> {
     let forward = faces.iter().filter(|(_, forward)| *forward).count();
-    if faces.len() % 2 != 0 || forward * 2 != faces.len() {
+    if !faces.len().is_multiple_of(2) || forward * 2 != faces.len() {
         return None;
     }
     let (from, to) = (*points.get(low as usize)?, *points.get(high as usize)?);
@@ -718,7 +718,14 @@ fn weld_open(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) 
                     return false;
                 }
                 let (u, v) = (u / a, v / b);
-                u.dot(v) > 0. && u.cross(v).length() * a.min(b) <= ON_EDGE
+                // One seam: over the shorter edge the two run along each other, turned by little
+                // enough, or each ending as near the other's line as it starts, as the edges of a
+                // lid turned slightly on its box do.
+                let reach = a.min(b);
+                let off = |from: Vec3, way: Vec3, end: Vec3| (end - from).cross(way).length();
+                let (p, q) = (Vec3::from(p), Vec3::from(q));
+                u.dot(v) > 0.
+                    && (u.cross(v).length() * reach <= ON_EDGE || (off(p, u, q + v * reach) <= ON_EDGE && off(q, v, p + u * reach) <= ON_EDGE))
             })
         })
     };
@@ -1693,6 +1700,29 @@ mod tests {
         }
         assert!(!shown_closed(&cracked));
         let joined = join(&[cracked]);
+        assert!(shown_closed(&joined));
+        assert_eq!(joined.triangles().len(), 12);
+    }
+
+    #[test]
+    fn a_lid_turned_slightly_on_its_box_still_closes_it() {
+        // Turned 0.0026 rad about its middle, a 10 mm lid's corners lie 0.018 mm off the box's,
+        // within ON_EDGE, though its edges turn 0.026 mm away from the box's over their length.
+        let box_mesh = block(0., 0., 0., [10., 10., 10.]);
+        let (s, c) = 0.0026_f64.sin_cos();
+        let mut turned = Mesh::default();
+        for t in box_mesh.triangles() {
+            let mut points = t.map(|i| box_mesh.positions()[i as usize]);
+            if points.iter().all(|p| p[2] == 10.) {
+                for p in &mut points {
+                    let (x, y) = (p[0] - 5., p[1] - 5.);
+                    *p = [5. + c * x - s * y, 5. + s * x + c * y, 10.];
+                }
+            }
+            turned.push_face(&points, &[[0, 1, 2]]);
+        }
+        assert!(!shown_closed(&turned));
+        let joined = join(&[turned]);
         assert!(shown_closed(&joined));
         assert_eq!(joined.triangles().len(), 12);
     }

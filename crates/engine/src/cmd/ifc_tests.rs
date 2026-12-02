@@ -333,7 +333,12 @@ fn a_design_without_a_model_exports_its_bodies_as_proxies_and_has_nothing_to_rea
             .contains("`representation` applies")
     );
 
-    run(&mut s, "file.export", json!({"path": path}));
+    let part = dir.join("part.ifc");
+    assert!(
+        refused(&mut s, "file.export", json!({"path": part.to_string_lossy(), "objects": "component"})).contains("`objects: component` is for 3MF")
+    );
+    assert!(!part.exists());
+    run(&mut s, "file.export", json!({"path": path, "objects": "body"}));
     let back = solidcraft_ifc::import_ifc(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(back.model.elements.len(), 1);
     assert_eq!((back.model.elements[0].name.as_str(), back.model.elements[0].class), ("Block", ElementClass::Proxy));
@@ -363,7 +368,8 @@ fn proxy_ids_survive_renaming_save_and_reopen_and_distinguish_placements() {
     run(&mut s, "file.export", json!({"path": path("before.ifc")}));
     let before = read_ids("before.ifc");
     assert_eq!(before.len(), 2, "each placement is a distinct proxy");
-    assert_eq!(s.doc.ifc_proxy_ids.len(), 2);
+    assert_eq!(s.doc.ifc_proxy_ids.keys().filter(|key| key.as_str() != solidcraft_doc::ifc::PROJECT_KEY).count(), 2);
+    assert!(s.doc.ifc_proxy_ids.contains_key(solidcraft_doc::ifc::PROJECT_KEY), "the project's identity is kept too");
     assert!(s.doc.ifc.is_empty(), "export does not invent an imported building model");
 
     run(&mut s, "body.rename", json!({"body": "Block", "name": "Renamed"}));
@@ -382,6 +388,80 @@ fn proxy_ids_survive_renaming_save_and_reopen_and_distinguish_placements() {
     run(&mut other, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
     run(&mut other, "file.export", json!({"path": path("other.ifc")}));
     assert!(before.is_disjoint(&read_ids("other.ifc")), "unrelated designs with equal labels are not the same element");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_ids_survive_undo_redo_and_a_checkpoint_from_before_the_export() {
+    let dir = scratch("proxy-history");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let id_of = |name: &str, body: &str| {
+        let model = solidcraft_ifc::import_ifc(&std::fs::read_to_string(path(name)).unwrap()).unwrap().model;
+        model.elements.into_iter().find(|e| e.name == body).map(|e| e.global_id.as_str().to_string())
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "A"}));
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    let second = json!({"length": 10, "width": 20, "height": 30, "corner": [50, 0, 0], "operation": "new", "body_name": "B"});
+    run(&mut s, "solid.box", second.clone());
+    run(&mut s, "file.export", json!({"path": path("both.ifc")}));
+    let (a, b) = (id_of("both.ifc", "A").unwrap(), id_of("both.ifc", "B").unwrap());
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "file.export", json!({"path": path("undone.ifc")}));
+    assert_eq!((id_of("undone.ifc", "A"), id_of("undone.ifc", "B")), (Some(a.clone()), None), "undoing B leaves A's identity");
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "file.export", json!({"path": path("redone.ifc")}));
+    assert_eq!((id_of("redone.ifc", "A"), id_of("redone.ifc", "B")), (Some(a.clone()), Some(b.clone())), "redone B is the same element");
+
+    // Undo hands B's feature id to the next feature: that body is a new element.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.box", second.clone());
+    run(&mut s, "file.export", json!({"path": path("again.ifc")}));
+    assert_eq!(id_of("again.ifc", "A"), Some(a.clone()));
+    let again = id_of("again.ifc", "B").unwrap();
+    assert!(again != a && again != b, "a body made after the undo is a new element");
+
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    run(&mut s, "solid.box", second);
+    run(&mut s, "file.export", json!({"path": path("restored.ifc")}));
+    assert_eq!(id_of("restored.ifc", "A"), Some(a.clone()), "a checkpoint from before the export keeps A's identity");
+    let restored = id_of("restored.ifc", "B").unwrap();
+    assert!(![a, b, again].contains(&restored), "a body made after the restore is a new element");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn designs_of_one_name_share_no_ifc_id_and_each_keeps_its_own() {
+    let dir = scratch("spatial-identities");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let ids = |name: &str| {
+        let parsed = solidcraft_ifc::step::parse(&std::fs::read_to_string(path(name)).unwrap()).unwrap();
+        let mut by_class = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for entity in parsed.entities.values() {
+            if let Some(id) = entity.attr(0).as_str().and_then(GlobalId::parse) {
+                by_class.entry(entity.name.clone()).or_default().push(id.as_str().to_string());
+            }
+        }
+        by_class
+    };
+    let (mut first, mut second) = (Session::default(), Session::default());
+    assert_eq!(first.doc.name, second.doc.name);
+    for s in [&mut first, &mut second] {
+        run(s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    }
+    run(&mut first, "file.export", json!({"path": path("first.ifc")}));
+    run(&mut first, "body.rename", json!({"body": "Block", "name": "Renamed"}));
+    run(&mut first, "file.export", json!({"path": path("first-again.ifc")}));
+    run(&mut second, "file.export", json!({"path": path("second.ifc")}));
+    let (one, again, other) = (ids("first.ifc"), ids("first-again.ifc"), ids("second.ifc"));
+    for class in ["IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGELEMENTPROXY"] {
+        assert_eq!(one.get(class).map(Vec::len), Some(1), "{class}");
+        assert_eq!(one.get(class), again.get(class), "{class} keeps its id from one export to the next");
+    }
+    let all =
+        |by_class: &std::collections::BTreeMap<String, Vec<String>>| by_class.values().flatten().cloned().collect::<std::collections::BTreeSet<_>>();
+    assert!(all(&one).is_disjoint(&all(&other)), "two designs named alike are different objects: {one:?} {other:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

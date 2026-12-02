@@ -107,7 +107,7 @@ fn ifc2x3_uses_open_surface_models_for_open_meshes_and_breps_for_closed_parts() 
 }
 
 #[test]
-fn ifc4_writes_native_breps_as_analytic_geometry() {
+fn native_breps_are_analytic_in_ifc4_and_refused_by_name_in_ifc2x3() {
     let entities = vec![
         StepEntity { id: 1, name: "MANIFOLD_SOLID_BREP".into(), attrs: vec![StepValue::Str("Cylinder".into()), StepValue::Ref(2)] },
         StepEntity { id: 2, name: "CLOSED_SHELL".into(), attrs: vec![StepValue::Str(String::new()), StepValue::List(vec![StepValue::Ref(3)])] },
@@ -134,13 +134,12 @@ fn ifc4_writes_native_breps_as_analytic_geometry() {
     ];
     let brep = NativeBrep::from_entities(entities).expect("native B-rep graph");
     let model = model_of(&[ElementClass::Member]);
-    let text = export_ifc(&ExportInput {
-        model: &model,
-        geometry: vec![ExportElement { source: "member-1".into(), breps: vec![ExportBrep { body_index: 0, brep }], ..Default::default() }],
-        version: IfcVersion::Ifc4,
-        file_name: "brep.ifc".into(),
-    })
-    .expect("valid IFC fixture");
+    let geometry = vec![ExportElement { source: "member-1".into(), breps: vec![ExportBrep { body_index: 0, brep }], ..Default::default() }];
+    let error = export_ifc(&ExportInput { model: &model, geometry: geometry.clone(), version: IfcVersion::Ifc2x3, file_name: "brep.ifc".into() })
+        .expect_err("IFC2X3 cannot write a native B-rep");
+    assert!(error.contains("member-1") && error.contains("IFC2X3"), "{error}");
+    let text =
+        export_ifc(&ExportInput { model: &model, geometry, version: IfcVersion::Ifc4, file_name: "brep.ifc".into() }).expect("valid IFC fixture");
 
     let file = parse(&text).expect("exported IFC parses");
     assert_eq!(file.of_type("IFCADVANCEDBREP").count(), 1);

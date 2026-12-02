@@ -197,6 +197,26 @@ fn numbers_too_large_to_hold_are_left_out_of_the_model() {
     assert!(json.contains("2.5"), "the finite property is kept: {json}");
 }
 
+/// IFC4 relates several definitions at once as a set of them: each is read, and one the file
+/// does not hold is said to be left out.
+#[test]
+fn property_and_quantity_sets_related_as_a_set_are_each_read() {
+    let text = small_file(
+        ".MILLI.",
+        "#100=IFCWALL('0000000000000000000002',$,'Wall',$,$,#8,$,$,$);\n\
+         #101=IFCPROPERTYSINGLEVALUE('Kept',$,IFCREAL(2.5),$);\n\
+         #102=IFCPROPERTYSET('0000000000000000000003',$,'Pset_Test',$,(#101));\n\
+         #103=IFCQUANTITYLENGTH('Length',$,$,1500.,$);\n\
+         #104=IFCELEMENTQUANTITY('0000000000000000000004',$,'Qto_Test',$,$,(#103));\n\
+         #105=IFCRELDEFINESBYPROPERTIES('0000000000000000000005',$,$,$,(#100),IFCPROPERTYSETDEFINITIONSET((#102,#104,#999)));\n",
+    );
+    let back = solidcraft_ifc::import_ifc(&text).unwrap();
+    let wall = &back.model.elements[0];
+    assert_eq!(wall.psets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pset_Test"]);
+    assert_eq!(wall.quantity_sets.iter().map(|q| q.name.as_str()).collect::<Vec<_>>(), ["Qto_Test"]);
+    assert!(back.issues.iter().any(|i| i.contains("#105") && i.contains("#999")), "{:?}", back.issues);
+}
+
 /// A circle trimmed by parameters far beyond one turn is at most one turn of points, not a
 /// request for more than memory holds.
 #[test]
@@ -270,6 +290,133 @@ fn bodies_of_elements_with_one_name_are_numbered_past_names_in_use() {
     let built = build(&text).unwrap();
     let names: Vec<&str> = built.bodies.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["Wall", "Wall (2)", "Wall (3)", "Wall (4)", "Wall (3) (2)"]);
+}
+
+/// A body that lists an item the file does not hold, directly or in a representation it maps,
+/// is read without it and said to be incomplete: the rest is not shown as the whole element.
+#[test]
+fn a_body_item_the_file_does_not_hold_leaves_the_body_incomplete() {
+    let text = small_file(
+        ".MILLI.",
+        "#100=IFCWALL('0000000000000000000002',$,'Direct',$,$,#8,#101,$,$);\n\
+         #101=IFCPRODUCTDEFINITIONSHAPE($,$,(#102));\n\
+         #102=IFCSHAPEREPRESENTATION(#9,'Body','SweptSolid',(#103,#999));\n\
+         #103=IFCEXTRUDEDAREASOLID(#104,#7,#105,100.);\n\
+         #104=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,100.,100.);\n\
+         #105=IFCDIRECTION((0.,0.,1.));\n\
+         #110=IFCWALL('0000000000000000000003',$,'Mapped',$,$,#8,#111,$,$);\n\
+         #111=IFCPRODUCTDEFINITIONSHAPE($,$,(#112));\n\
+         #112=IFCSHAPEREPRESENTATION(#9,'Body','MappedRepresentation',(#113));\n\
+         #113=IFCMAPPEDITEM(#114,#115);\n\
+         #114=IFCREPRESENTATIONMAP(#7,#116);\n\
+         #115=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#6,$,$);\n\
+         #116=IFCSHAPEREPRESENTATION(#9,'Body','SweptSolid',(#103,#998));\n",
+    );
+    let back = solidcraft_ifc::import_ifc(&text).unwrap();
+    for (name, wall, missing) in [("Direct", "#100", "#999"), ("Mapped", "#110", "#998")] {
+        let element = back.elements.iter().find(|e| e.source == name).unwrap();
+        assert_eq!(element.geometry.len(), 1, "{name}: the item the file holds is read");
+        assert!(element.incomplete, "{name}");
+        assert!(back.issues.iter().any(|i| i.contains(wall) && i.contains(missing)), "{name}: {:?}", back.issues);
+    }
+}
+
+/// An opening given as the eight corners of a box is cut as that box only where its faces close
+/// it: one with a face missing is no solid, so the wall is left whole and said to be.
+#[test]
+fn an_opening_box_with_a_face_missing_is_not_cut_as_a_box() {
+    let closed = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(3,4,8),(3,8,7),(1,5,8),(1,8,4),(2,3,7),(2,7,6)";
+    let open = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(3,4,8),(3,8,7),(1,5,8),(1,8,4)";
+    let text = small_file(
+        ".MILLI.",
+        &format!(
+            "#101=IFCPRODUCTDEFINITIONSHAPE($,$,(#102));\n\
+             #102=IFCSHAPEREPRESENTATION(#9,'Body','SweptSolid',(#103));\n\
+             #103=IFCEXTRUDEDAREASOLID(#104,#7,#105,1000.);\n\
+             #104=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1000.,200.);\n\
+             #105=IFCDIRECTION((0.,0.,1.));\n\
+             #106=IFCCARTESIANPOINTLIST3D(((100.,-110.,100.),(300.,-110.,100.),(300.,110.,100.),(100.,110.,100.),\
+             (100.,-110.,300.),(300.,-110.,300.),(300.,110.,300.),(100.,110.,300.)));\n\
+             #110=IFCWALL('0000000000000000000110',$,'Closed',$,$,#8,#101,$,$);\n\
+             #111=IFCOPENINGELEMENT('0000000000000000000111',$,$,$,$,#8,#112,$,.OPENING.);\n\
+             #112=IFCPRODUCTDEFINITIONSHAPE($,$,(#113));\n\
+             #113=IFCSHAPEREPRESENTATION(#9,'Body','Tessellation',(#114));\n\
+             #114=IFCTRIANGULATEDFACESET(#106,$,$,({closed}),$);\n\
+             #115=IFCRELVOIDSELEMENT('0000000000000000000115',$,$,$,#110,#111);\n\
+             #120=IFCWALL('0000000000000000000120',$,'Open',$,$,#8,#101,$,$);\n\
+             #121=IFCOPENINGELEMENT('0000000000000000000121',$,$,$,$,#8,#122,$,.OPENING.);\n\
+             #122=IFCPRODUCTDEFINITIONSHAPE($,$,(#123));\n\
+             #123=IFCSHAPEREPRESENTATION(#9,'Body','Tessellation',(#124));\n\
+             #124=IFCTRIANGULATEDFACESET(#106,$,$,({open}),$);\n\
+             #125=IFCRELVOIDSELEMENT('0000000000000000000125',$,$,$,#120,#121);\n"
+        ),
+    );
+    let back = solidcraft_ifc::import_ifc(&text).unwrap();
+    let wall = |name: &str| back.elements.iter().find(|e| e.source == name).unwrap();
+    assert_eq!((wall("Closed").openings.len(), wall("Closed").cutters.len()), (1, 0), "a closed box is cut as one");
+    assert!(wall("Open").openings.is_empty() && wall("Open").cutters.is_empty(), "an open box is no solid");
+    assert!(back.issues.iter().any(|i| i.contains("could not be read") && i.contains("Open")), "{:?}", back.issues);
+}
+
+/// A cut the import refuses (here: a cutter of more faces than it takes on) leaves the result
+/// incomplete, even when an earlier cut of the same result was made: what is shown is not the
+/// finished Boolean.
+#[test]
+fn a_refused_cut_leaves_the_boolean_result_incomplete() {
+    // A closed box of 200 mm, each face 23 by 23 squares: 6348 triangles.
+    let (n, low, high) = (23, [100.0, -150.0, 400.0], [300.0, 150.0, 600.0]);
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    for k in 0..3 {
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+        for side in [low, high] {
+            let first = points.len() + 1;
+            for i in 0..=n {
+                for j in 0..=n {
+                    let mut p = side;
+                    p[u] = low[u] + (high[u] - low[u]) * i as f64 / n as f64;
+                    p[v] = low[v] + (high[v] - low[v]) * j as f64 / n as f64;
+                    points.push(format!("({:?},{:?},{:?})", p[0], p[1], p[2]));
+                }
+            }
+            let at = |i: usize, j: usize| first + i * (n + 1) + j;
+            for i in 0..n {
+                for j in 0..n {
+                    let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                    let turned = |t: [usize; 3]| if side == high { t } else { [t[0], t[2], t[1]] };
+                    for [x, y, z] in [turned([a, b, c]), turned([a, c, d])] {
+                        triangles.push(format!("({x},{y},{z})"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(triangles.len() > solidcraft_ifc::csg::MOST_TRIANGLES);
+    let text = small_file(
+        ".MILLI.",
+        &format!(
+            "#100=IFCWALL('0000000000000000000002',$,'Wall',$,$,#8,#101,$,$);\n\
+             #101=IFCPRODUCTDEFINITIONSHAPE($,$,(#102));\n\
+             #102=IFCSHAPEREPRESENTATION(#9,'Body','CSG',(#130));\n\
+             #103=IFCEXTRUDEDAREASOLID(#104,#7,#105,1000.);\n\
+             #104=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1000.,200.);\n\
+             #105=IFCDIRECTION((0.,0.,1.));\n\
+             #130=IFCBOOLEANRESULT(.DIFFERENCE.,#131,#150);\n\
+             #131=IFCBOOLEANRESULT(.DIFFERENCE.,#103,#140);\n\
+             #140=IFCEXTRUDEDAREASOLID(#141,#142,#105,200.);\n\
+             #141=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,100.,400.);\n\
+             #142=IFCAXIS2PLACEMENT3D(#143,$,$);\n\
+             #143=IFCCARTESIANPOINT((-300.,0.,100.));\n\
+             #150=IFCTRIANGULATEDFACESET(#151,$,$,({}),$);\n\
+             #151=IFCCARTESIANPOINTLIST3D(({}));\n",
+            triangles.join(","),
+            points.join(",")
+        ),
+    );
+    let back = solidcraft_ifc::import_ifc(&text).unwrap();
+    let wall = &back.elements[0];
+    assert!(back.issues.iter().any(|i| i.contains("#100") && i.contains("subtraction refused")), "{:?}", back.issues);
+    assert!(wall.incomplete, "the refused cut is said");
+    assert!(!wall.geometry.is_empty(), "what was read is kept");
 }
 
 #[test]
