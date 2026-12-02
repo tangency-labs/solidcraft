@@ -561,15 +561,12 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         && super::targets::own_inputs_end(&d.inputs) > 5
     {
         // More than four rails: the rail rows share one list that scrolls, about four in view (#12185).
-        // Target Bodies follows the list.
         let rail_list_height = Tokens::get().control_height * 4.5;
         let end = super::targets::own_inputs_end(&d.inputs);
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..1);
         egui::ScrollArea::vertical().id_salt("loft_rails").max_height(rail_list_height).show(ui, |ui| {
             input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..end);
         });
-        let n = d.inputs.len();
-        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, end..n);
     } else if d.inputs.is_empty() {
         crate::command_sketch::offer_row(app, d, ui);
     } else {
@@ -1365,6 +1362,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     // Picked components moved earlier and not captured: Revert Position puts just them back.
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
+    // Whether a window drew its Target Bodies among its own rows, under Operation.
+    let mut targets_drawn = false;
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));
@@ -1708,22 +1707,31 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc);
         }
-        Kind::Loft { operation, rail_fit, rail_type, tip } => {
+        Kind::Loft { operation, .. } => {
             crate::op_auto::op_row(ui, "lf_op", operation);
-            // How the loft closes at a sketch point, once one is among the profiles (#12195).
-            if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
-                choice_row(ui, "ui.loft_tip", "lf_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"]);
-            }
-            crate::dialogs_sweep::rail_type_row(ui, "lf", rail_type);
-            // A centerline carries the sections as they are: it has no fit.
-            if !crate::dialogs_sweep::is_centerline(*rail_type) {
-                crate::dialogs_sweep::rail_fit_row(ui, "lf", rail_fit);
+            // Target Bodies under Operation, as in every window with one.
+            target_bodies_row(d, ui, &app.session, app.preferences.origin_plane_names);
+            targets_drawn = true;
+            if let Kind::Loft { rail_fit, rail_type, tip, .. } = &mut d.kind {
+                // How the loft closes at a sketch point, once one is among the profiles (#12195).
+                if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
+                    choice_row(ui, "ui.loft_tip", "lf_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"]);
+                }
+                crate::dialogs_sweep::rail_type_row(ui, "lf", rail_type);
+                // A centerline carries the sections as they are: it has no fit.
+                if !crate::dialogs_sweep::is_centerline(*rail_type) {
+                    crate::dialogs_sweep::rail_fit_row(ui, "lf", rail_fit);
+                }
             }
         }
         Kind::Sweep { operation, opts } => {
-            enter |= crate::dialogs_sweep::rows_with(ui, opts, "sw", |ui| {
-                crate::op_auto::op_row(ui, "sw_op", operation);
-            });
+            crate::dialogs_sweep::orientation_row(ui, opts, "sw");
+            crate::op_auto::op_row(ui, "sw_op", operation);
+            target_bodies_row(d, ui, &app.session, app.preferences.origin_plane_names);
+            targets_drawn = true;
+            if let Kind::Sweep { opts, .. } = &mut d.kind {
+                enter |= crate::dialogs_sweep::advanced_rows(ui, opts, "sw");
+            }
         }
         k @ Kind::Move { .. } => {
             enter |= crate::dialogs_move::rows(ui, k);
@@ -1910,7 +1918,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         _ => {}
     }
     // Target Bodies pick bodies in any component, so a Cut can reach another component's (#20647).
-    target_bodies_row(d, ui, &app.session, app.preferences.origin_plane_names);
+    if !targets_drawn {
+        target_bodies_row(d, ui, &app.session, app.preferences.origin_plane_names);
+    }
     enter
 }
 

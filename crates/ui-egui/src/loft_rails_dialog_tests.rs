@@ -652,7 +652,7 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
 
 /// The Loft window shows the bodies a Join joins, and joins the body picked there (#17895).
 /// With none picked (All), a Join takes every body the material meets. Target Bodies stays after
-/// the rail rows, however many there are.
+/// the rail picks, however many there are, and its row sits under Operation, above Rail Type.
 #[test]
 fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
     for picked in [vec![], vec!["Left"]] {
@@ -676,6 +676,8 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
         assert_eq!(shown(&h), Some(vec![]), "sections on no body: All");
         let labels = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
+        let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
+        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Rail Type"), "Target Bodies under Operation");
         if !picked.is_empty() {
             crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
             h.frames(2);

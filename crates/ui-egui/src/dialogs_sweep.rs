@@ -212,15 +212,19 @@ pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
 
 /// The option rows; true when Enter was pressed in a field.
 pub fn rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
-    rows_with(ui, o, id, |_| {})
+    orientation_row(ui, o, id);
+    advanced_rows(ui, o, id)
 }
 
-/// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
-/// feature's own rows (such as its operation) stay above the section.
-pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut egui::Ui)) -> bool {
-    let mut enter = false;
+/// The Orientation row, first of [`rows`]: a feature's own rows (its operation) go between it
+/// and [`advanced_rows`], above the collapsed section.
+pub fn orientation_row(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) {
     choice_row(ui, "Orientation", &format!("{id}_orient"), &mut o.orientation, &ORIENTATIONS);
-    between(ui);
+}
+
+/// The collapsed Advanced section of [`rows`]; true when Enter was pressed in a field.
+pub fn advanced_rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
+    let mut enter = false;
     crate::ui_kit::section(ui, id, "Advanced", false, |ui| {
         enter |= expr_row(ui, "Twist", &mut o.twist);
         enter |= expr_row_positive(ui, "End Scale", &mut o.scale);

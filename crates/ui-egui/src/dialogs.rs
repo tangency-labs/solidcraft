@@ -4561,8 +4561,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     pick_rows(d, ui, s, names, range, false);
 }
 
-/// The Target Bodies row of a window other than Extrude, drawn under the window's own rows, after
-/// its Operation. Extrude shows it among its picks.
+/// The Target Bodies row of a window other than Extrude, drawn under its Operation: after the
+/// window's own rows, or among them where rows follow Operation (Loft, Sweep). Extrude shows it
+/// among its picks.
 pub(crate) fn target_bodies_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: crate::prefs::OriginPlaneNames) {
     if matches!(d.kind, Kind::Extrude { .. }) {
         return;

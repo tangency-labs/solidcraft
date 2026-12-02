@@ -520,7 +520,8 @@ fn double_click_selects_connected_sweep_path_curves() {
 }
 
 /// The Sweep window shows the bodies a Join joins, and joins the body picked there (#17895).
-/// With none picked (All), a Join takes every body the material meets.
+/// With none picked (All), a Join takes every body the material meets. Its row sits under
+/// Operation, above the Advanced section.
 #[test]
 fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
     for picked in [vec![], vec!["Left"]] {
@@ -543,6 +544,8 @@ fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
         h.frames(2);
         let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
         assert_eq!(shown(&h), Some(vec![]), "a sketch on no body: All");
+        let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
+        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Advanced"), "Target Bodies under Operation");
         if !picked.is_empty() {
             crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
             h.frames(2);
