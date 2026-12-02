@@ -392,17 +392,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
+    // Only what has options of its own shows them: a selected centre mark shows nothing.
     let kind = one.and_then(|object| {
         let drawing = app.session.drawing("drawing.inspect").ok()?;
-        if drawing.view(object).is_some() {
-            Some("view")
-        } else if drawing.dimension(object).is_some() {
-            Some("dimension")
-        } else if drawing.notes.by_id(object).is_some() {
-            Some("note")
-        } else {
-            None
-        }
+        opens(drawing, object).filter(|(_, whose)| *whose == object).map(|(kind, _)| kind)
     });
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
@@ -498,18 +491,6 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
 /// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
 /// with `at` where the menu was opened).
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
-    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
-    let kind = if drawing.view(object).is_some() {
-        "view"
-    } else if drawing.dimension(object).is_some() {
-        "dimension"
-    } else if drawing.notes.by_id(object).is_some() {
-        "note"
-    } else if drawing.tables.by_id(object).is_some() {
-        "parts_list"
-    } else {
-        return;
-    };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,
     // so the box opens where the menu was opened.
     // From a row of the browser there is no place on the sheet to put the box: its options open.
@@ -517,7 +498,42 @@ pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
     if on_sheet && edit_in_place(app, object, at) {
         return;
     }
-    edit_object(app, kind, object);
+    open(app, object);
+}
+
+/// What opens for drawing object `object`, and whose options they are: its own for a view, a
+/// dimension, a note or a parts list; its view's for a mark drawn on a view with no options of its
+/// own (a centre mark, a centre line, a balloon). A view's label and its automatic marks are drawn
+/// as the view itself. The one rule a double-click on the sheet, the menu's Edit and the selected
+/// object's panel follow (#25506). None for anything else.
+pub(crate) fn opens(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<(&'static str, u64)> {
+    use solidcraft_engine::doc::drawing::table::Kind;
+    let own = if drawing.view(object).is_some() {
+        Some("view")
+    } else if drawing.dimension(object).is_some() {
+        Some("dimension")
+    } else if drawing.notes.by_id(object).is_some() {
+        Some("note")
+    } else if drawing.tables.by_id(object).is_some_and(|table| matches!(table.kind, Kind::PartsList(_))) {
+        Some("parts_list")
+    } else {
+        None
+    };
+    if let Some(kind) = own {
+        return Some((kind, object));
+    }
+    let view = (drawing.centre_mark(object).map(|mark| mark.view))
+        .or_else(|| drawing.centre_line(object).map(|line| line.view))
+        .or_else(|| drawing.balloons.by_id(object).map(|balloon| balloon.view))?;
+    Some(("view", view))
+}
+
+/// Opens what [`opens`] says for `object`, if anything.
+pub(crate) fn open(app: &mut SolveApp, object: u64) {
+    let target = app.session.drawing("drawing.inspect").ok().and_then(|drawing| opens(drawing, object));
+    if let Some((kind, whose)) = target {
+        edit_object(app, kind, whose);
+    }
 }
 
 /// A double-click on a dimension or a one-line note edits its text where it is, in the box a
