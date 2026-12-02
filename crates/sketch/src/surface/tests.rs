@@ -3,7 +3,7 @@
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use solidcore_record::Vec2;
+use crate::model::Vec2;
 
 use crate::surface::solver::{first_refusal, surface_solve};
 use crate::surface::{SurfaceChart, SurfaceGeodesic, SurfaceGeodesicError, SurfaceRegion};
@@ -364,7 +364,7 @@ fn every_unsupported_kind_is_refused() {
 
     for kind in kinds {
         let mut sk = base.clone();
-        sk.constraints.push(Constraint { id: "k".to_string(), kind, param: None, driven: false, text: None });
+        sk.constraints.push(Constraint { id: "k".to_string(), kind, param: None, driven: false, driven_param: None, text: None });
         let refusal = first_refusal(&sk).expect("a refusal");
         assert!(refusal.message().contains("not supported on a curved face"), "{refusal:?}");
     }

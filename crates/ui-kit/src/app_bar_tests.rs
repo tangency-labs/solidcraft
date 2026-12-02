@@ -506,6 +506,13 @@ fn app_bar_edit_mode_changes_only_separator_widths() {
 
 #[test]
 fn app_bar_separator_mode_changes_glide_and_resize_still_snaps() {
+    // The bar's helpers and these checks never lock the context inside its own lock: a worker's
+    // repaint between the two reads froze the window (#21091).
+    let ((), nested) = egui::Context::record_nested_locks(separator_mode_changes_glide_and_resize_still_snaps);
+    assert!(nested.is_empty(), "{} nested context locks, the first:\n{}", nested.len(), nested.first().map_or("", String::as_str));
+}
+
+fn separator_mode_changes_glide_and_resize_still_snaps() {
     let mut rig = BarRig::new(1920.0);
     let mut style = rig.ctx.global_style().as_ref().clone();
     style.animation_time = 0.15;
@@ -517,7 +524,8 @@ fn app_bar_separator_mode_changes_glide_and_resize_still_snaps() {
             Rect::from_min_size(pos2(item.left, (height(editing_active(&rig.ctx)) - ITEM_HEIGHT) / 2.0), vec2(item.right - item.left, ITEM_HEIGHT));
         // Outside a frame cumulative_frame_nr already points to the next frame, so
         // inspect the completed paint state rather than calling the in-frame helper.
-        let painted = rig.ctx.data(|data| data.get_temp::<BarMotion>(motion_key(&rig.ctx)).unwrap().items.get("save").unwrap().drawn);
+        let key = motion_key(&rig.ctx);
+        let painted = rig.ctx.data(|data| data.get_temp::<BarMotion>(key).unwrap().items.get("save").unwrap().drawn);
         (final_rect, Rect::from_min_size(painted, final_rect.size()))
     };
     let separator_gap = |rig: &BarRig| {
@@ -529,8 +537,9 @@ fn app_bar_separator_mode_changes_glide_and_resize_still_snaps() {
                 pos2(item.left, (height(editing_active(&rig.ctx)) - ITEM_HEIGHT) / 2.0),
                 vec2(item.right - item.left, ITEM_HEIGHT),
             );
+            let key = motion_key(&rig.ctx);
             rig.ctx.data(|data| {
-                let state = data.get_temp::<BarMotion>(motion_key(&rig.ctx)).unwrap();
+                let state = data.get_temp::<BarMotion>(key).unwrap();
                 let item = state.items.get(id).unwrap();
                 Rect::from_min_size(item.drawn, vec2(if id.starts_with("separator:") { item.drawn_width } else { rect.width() }, rect.height()))
             })
@@ -627,7 +636,7 @@ fn app_bar_displacement_changes_paint_only_and_skips_resizing_and_appearing_item
     assert_eq!(render(0.35, 510.0, 900.0, true).0.min, previous.min, "retargeting starts where the last frame was painted");
     assert_eq!(render(0.55, 510.0, 900.0, true).0.left(), 510.0);
     let key = motion_key(&ctx);
-    assert!(!ctx.data(|data| data.get_temp::<BarMotion>(key).unwrap().items.get("save").unwrap().active));
+    assert!(!ctx.data(|data| { data.get_temp::<BarMotion>(key).unwrap().items.get("save").unwrap().active }));
 }
 
 #[test]
@@ -931,6 +940,9 @@ fn home_follows_a_long_app_name() {
 /// Five widths exercise fitting, compression and overflow; variants include none, each bit,
 /// all bits and desktop defaults (28). Pairs cover search with/without pills, report/version,
 /// quick/captions and long-name/quick; crowded mixes (188, 254, 255) cover space pressure.
+/// Re-captured for #22642: the closed field's shortcut cap pads at `space_10` like every other
+/// cap, so the field is `space_10 - space_4` = 6 pt wider; it is fixed right, so its left edge
+/// and everything left of it move 6 pt left (its cap's centre 3 pt, half the padding growth).
 #[test]
 fn app_bar_old_show_golden() {
     let recapture = std::env::var_os("SOLIDCRAFT_RECAPTURE_APP_BAR").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -1066,32 +1078,44 @@ const TAB_HANDLES: TabHandles<'static> = TabHandles {
     view_new: "t:vnew",
     view_more: "t:vmore",
     switcher: "t:switcher",
+    view_collapse: "t:vcollapse",
+    file_drop: "t:file_drop",
 };
 
-const VIEW_MENU: [TabMenuRow<'static>; 4] = [
-    TabMenuRow::new("move_to_window", "Move to window", "").for_local_view().with_children(&[TabMenuRow::new("move_new", "New window", "")]),
-    TabMenuRow::new("vclose", "Close view", "Ctrl+W"),
-    TabMenuRow::new("vothers", "Close other views", "").needing_others().separated(),
-    TabMenuRow::new("vright", "Close views to the right", "").needing_others(),
-];
-const PLUS_MENU: [TabMenuRow<'static>; 4] = [
-    TabMenuRow::heading("Open as a view"),
-    TabMenuRow::new("plus_render", "Render", "").with_icon("render", Some(egui::Color32::GREEN)),
-    TabMenuRow::new("plus_dup", "Duplicate this view", "").with_icon("duplicate", None).separated(),
-    TabMenuRow::new("plus_reopen", "Reopen closed view", "Ctrl+Shift+T").with_icon("reopen", None),
-];
-const SWITCHER_MENU: [TabMenuRow<'static>; 1] = [TabMenuRow::new("as_tabs", "Show views as tabs", "")];
-
-const LAYOUT_MENU: [TabMenuRow<'static>; 8] = [
-    TabMenuRow::new("layout.single", "Single view", ""),
-    TabMenuRow::new("layout.side_by_side", "Two side by side", ""),
-    TabMenuRow::new("layout.stacked", "Two stacked", ""),
-    TabMenuRow::new("layout.large_and_two", "One large and two small", ""),
-    TabMenuRow::new("layout.grid", "Two by two", ""),
-    TabMenuRow::new("fill.angle", "A new angle of this view", ""),
-    TabMenuRow::new("fill.standard", "Standard angles", ""),
-    TabMenuRow::new("fill.ask", "A choice in each empty cell", ""),
-];
+static VIEW_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
+    vec![
+        crate::Item::submenu("move_to_window", "Move to window", "", vec![crate::Item::action("move_new", "New window", "")])
+            .with(serde_json::json!({"_tab_menu":{"needs_local_view":true}})),
+        crate::Item::action("vclose", "Close view", "").key("Ctrl+W"),
+        crate::Item::sep(),
+        crate::Item::action("vothers", "Close other views", "").with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
+        crate::Item::action("vright", "Close views to the right", "").with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
+        crate::Item::action("view.compass", "Compass", ""),
+    ]
+});
+static PLUS_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
+    vec![
+        crate::Item::heading("Open as a view"),
+        crate::Item::action("plus_render", "Render", "render"),
+        crate::Item::sep(),
+        crate::Item::action("plus_dup", "Duplicate this view", "duplicate"),
+        crate::Item::action("plus_reopen", "Reopen closed view", "reopen").key("Ctrl+Shift+T"),
+    ]
+});
+static SWITCHER_MENU: std::sync::LazyLock<Vec<crate::Item>> =
+    std::sync::LazyLock::new(|| vec![crate::Item::action("as_tabs", "Show views as tabs", "")]);
+static LAYOUT_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
+    vec![
+        crate::Item::action("layout.single", "Single view", ""),
+        crate::Item::action("layout.side_by_side", "Two side by side", ""),
+        crate::Item::action("layout.stacked", "Two stacked", ""),
+        crate::Item::action("layout.large_and_two", "One large and two small", ""),
+        crate::Item::action("layout.grid", "Two by two", ""),
+        crate::Item::action("fill.angle", "A new angle of this view", ""),
+        crate::Item::action("fill.standard", "Standard angles", ""),
+        crate::Item::action("fill.ask", "A choice in each empty cell", ""),
+    ]
+});
 
 const VIEWS: [ViewTab<'static>; 3] = [
     ViewTab {
@@ -1141,30 +1165,43 @@ const VIEWS: [ViewTab<'static>; 3] = [
     },
 ];
 
-const TAB_MENU: [TabMenuRow<'static>; 2] = [TabMenuRow::new("close", "Close", ""), TabMenuRow::new("others", "Close Others", "").needing_others()];
+static TAB_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
+    vec![
+        crate::Item::action("close", "Close", ""),
+        crate::Item::action("others", "Close Others", "").with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
+    ]
+});
 
 /// Three document tabs, the first selected, in a strip 600 wide.
 struct TabsRig {
     ctx: egui::Context,
     time: std::cell::Cell<f64>,
     screen_height: f32,
+    compass: [Option<bool>; 3],
+    layout_details: bool,
     /// The first design has the three [`VIEWS`], shown as sub-tabs (`Some(true)`) or behind a
     /// switcher (`Some(false)`); the strip then has more room.
     views: Option<bool>,
     room: Option<f32>,
     single_view: bool,
     name: &'static str,
+    /// The first design has unsaved changes.
+    dirty: bool,
     detached: bool,
     clear: bool,
     layout: Option<(usize, usize)>,
     pop_out: bool,
     /// The + has a menu.
     plus: bool,
-    plus_rows: &'static [TabMenuRow<'static>],
+    plus_rows: &'static [crate::Item],
     /// The name of this view is being typed: its place, and the text and focus the strip edits.
     rename: Option<usize>,
     text: std::cell::RefCell<String>,
     focused: std::cell::Cell<bool>,
+    /// The first design's sub-tabs are folded into its tab.
+    collapsed: std::cell::Cell<bool>,
+    /// A double-click renames ([`TabStrip::double_click_renames`]); on unless a test turns it off.
+    renames: std::cell::Cell<bool>,
 }
 
 impl TabsRig {
@@ -1183,10 +1220,13 @@ impl TabsRig {
             ctx: crate::test_support::context(),
             time: std::cell::Cell::new(0.0),
             screen_height: 400.0,
+            compass: [None; 3],
+            layout_details: false,
             views,
             room: None,
             single_view: false,
             name: "One",
+            dirty: false,
             detached: false,
             clear: false,
             layout: None,
@@ -1196,6 +1236,8 @@ impl TabsRig {
             rename: rename.map(|(k, _)| k),
             text: std::cell::RefCell::new(text),
             focused: std::cell::Cell::new(false),
+            collapsed: std::cell::Cell::new(false),
+            renames: std::cell::Cell::new(true),
         };
         rig.frame(Vec::new());
         rig
@@ -1215,8 +1257,12 @@ impl TabsRig {
             focused: true,
             ..Default::default()
         };
-        let tab = |name: &'static str| DocTab { name, list_name: name, dirty: false, place: "Not saved yet", security: None, views: &[] };
+        let tab =
+            |name: &'static str| DocTab { name, list_name: name, dirty: false, place: "Not saved yet", security: None, views: &[], collapsed: false };
         let mut views = VIEWS;
+        for (view, compass) in views.iter_mut().zip(self.compass) {
+            view.compass = compass;
+        }
         if self.detached {
             views[1].to_window = Some(1);
             views[1].window_name = Some("Window 2");
@@ -1229,8 +1275,23 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, ..tab(self.name) };
-        let layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
+        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, ..tab(self.name) };
+        let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
+        if self.layout_details
+            && let Some(data) = &mut layout
+        {
+            data.link = "both".into();
+            data.can_link = false;
+            data.text.this_window = "This window".into();
+            data.text.link = "Link cameras".into();
+            data.text.off = "Off".into();
+            data.text.orientation = "Orientation".into();
+            data.text.zoom = "Zoom".into();
+            data.text.both = "Both".into();
+            for window in &mut data.windows {
+                window.display = Some(format!("Display {}", window.id + 1));
+            }
+        }
         let (mut text, mut focused) = (self.text.borrow().clone(), self.focused.get());
         let mut strip = TabStrip {
             tabs: if self.pop_out { vec![first] } else { vec![first, tab("Two"), tab("Three")] },
@@ -1238,7 +1299,7 @@ impl TabsRig {
             shown_selected: Some(0),
             pop_out: self.pop_out,
             title_bar: false,
-            double_click_renames: true,
+            double_click_renames: self.renames.get(),
             rename: None,
             menu: &TAB_MENU,
             close_name: "Close tab",
@@ -1256,6 +1317,8 @@ impl TabsRig {
                 new_view: "Open another view",
                 more: "{n} more",
                 switch_view: "Switch view",
+                collapse_views: "Hide views",
+                expand_views: "Show views",
             },
             view_menu: &VIEW_MENU,
             view_right_row: "vright",
@@ -1267,7 +1330,7 @@ impl TabsRig {
             layout_current: "layout.single",
             layout_tip: "Layout",
             layout_fill: "fill.angle",
-            layout_fill_heading: "",
+            layout_fill_heading: "Empty cells show",
             switcher_menu: &SWITCHER_MENU,
             tear_off_below: 40.0,
         };
@@ -1288,6 +1351,18 @@ impl TabsRig {
         let mut actions = self.frame(vec![egui::Event::PointerMoved(at)]);
         actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(true)]));
         actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(false)]));
+        actions
+    }
+
+    /// Two clicks at `at` close enough together to be a double-click.
+    fn double_press(&self, at: Pos2) -> Vec<TabAction> {
+        self.time.set(self.time.get() + 1.0);
+        let event = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut actions = self.frame(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(true)]));
+            actions.extend(self.frame(vec![egui::Event::PointerMoved(at), event(false)]));
+        }
         actions
     }
 
@@ -1317,6 +1392,20 @@ fn app_bar_document_and_view_tabs_use_the_shared_hover_and_held_cursors() {
     }
 }
 
+/// The × on a design tab is a button, not part of the tab's drag handle: over it the pointer is the
+/// plain arrow, on the shown design's tab and on the others alike.
+#[test]
+fn a_design_tabs_close_button_shows_the_arrow_not_the_drag_hand() {
+    for close in ["t:close:0", "t:close:1"] {
+        let rig = TabsRig::new();
+        let at = rig.at(close);
+        for _ in 0..3 {
+            let (_, output) = rig.frame_output(vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Default, "{close}");
+        }
+    }
+}
+
 /// A click selects a tab, its × closes it, + asks for a new one, a row of a tab's menu returns its
 /// id, and a tab dragged past another is moved there.
 #[test]
@@ -1342,17 +1431,23 @@ fn the_tab_strip_returns_what_was_clicked_and_dragged() {
 }
 
 fn file_item(id: &str, enabled: bool) -> FileItem {
-    FileItem { id: id.to_string(), label: format!("Item {id}"), key: String::new(), icon: "open".to_string(), enabled }
+    FileItem { id: id.to_string(), label: format!("Item {id}"), icon: "open".into(), enabled, ..Default::default() }
 }
 
 /// The File menu drawn for a frame with `events`: what it returned, and where each text was.
-fn file_menu_frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> (FileMenuOut, Vec<(String, Pos2)>) {
-    let rows = vec![FileRow::Item(file_item("new", true)), FileRow::Item(file_item("save", false)), FileRow::Separator];
+fn file_menu_frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> (crate::MenuOutput, Vec<(String, Pos2)>) {
+    let rows = vec![file_item("new", true), file_item("save", false), crate::Item::sep()];
     file_menu_frame_of(ctx, &rows, 600.0, time, events)
 }
 
 /// The File menu with `rows` in an 800 by `height` window, drawn for a frame with `events`.
-fn file_menu_frame_of(ctx: &egui::Context, rows: &[FileRow], height: f32, time: f64, events: Vec<egui::Event>) -> (FileMenuOut, Vec<(String, Pos2)>) {
+fn file_menu_frame_of(
+    ctx: &egui::Context,
+    rows: &[FileRow],
+    height: f32,
+    time: f64,
+    events: Vec<egui::Event>,
+) -> (crate::MenuOutput, Vec<(String, Pos2)>) {
     let input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, height))),
         time: Some(time),
@@ -1360,9 +1455,9 @@ fn file_menu_frame_of(ctx: &egui::Context, rows: &[FileRow], height: f32, time: 
         focused: true,
         ..Default::default()
     };
-    let mut out = FileMenuOut::default();
+    let mut out = crate::MenuOutput::default();
     let output = crate::test_support::raw_frame(ctx, input, |ui| {
-        out = file_menu(ui.ctx(), rows, pos2(100.0, HEIGHT), egui::Id::unique("test_file_menu"), false);
+        out = crate::Menu::popup(ui.ctx(), egui::Id::unique("test_file_menu"), crate::MenuAnchor::Point(pos2(100.0, HEIGHT)), rows, false);
     });
     let texts = crate::test_support::text_shapes(&output).map(|s| (s.galley.text().to_string(), s.visual_bounding_rect().center())).collect();
     (out, texts)
@@ -1372,11 +1467,11 @@ fn file_menu_frame_of(ctx: &egui::Context, rows: &[FileRow], height: f32, time: 
 #[test]
 fn a_file_menu_taller_than_the_window_scrolls_its_rows() {
     let ctx = crate::test_support::context();
-    let rows: Vec<FileRow> = (0..40).map(|i| FileRow::Item(file_item(&format!("r{i}"), true))).collect();
+    let rows: Vec<FileRow> = (0..40).map(|i| file_item(&format!("r{i}"), true)).collect();
     let height = 360.0;
     file_menu_frame_of(&ctx, &rows, height, 0.0, Vec::new());
-    file_menu_frame_of(&ctx, &rows, height, 0.1, Vec::new());
-    let menu = ctx.memory(|m| m.area_rect(egui::Id::unique("test_file_menu"))).expect("the menu is laid out");
+    let (out, _) = file_menu_frame_of(&ctx, &rows, height, 0.1, Vec::new());
+    let menu = out.rect.expect("the menu is laid out");
     assert!(menu.bottom() <= height, "the menu ends at {} inside a {height} high window", menu.bottom());
     let shown = |texts: &[(String, Pos2)], text: &str| texts.iter().any(|(t, p)| t == text && menu.contains(*p));
     let over = menu.center();
@@ -1403,11 +1498,11 @@ fn the_file_menu_returns_the_row_chosen() {
     let mut time = 0.0;
     let mut click = |at: Pos2| {
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        let mut last = FileMenuOut::default();
+        let mut last = crate::MenuOutput::default();
         for events in [vec![egui::Event::PointerMoved(at)], vec![egui::Event::PointerMoved(at), press(true)], vec![press(false)]] {
             time += 0.5;
             let (out, _) = file_menu_frame(&ctx, time, events);
-            if out.chosen.is_some() || out.close {
+            if out.picked.is_some() || out.close {
                 last = out;
             }
         }
@@ -1418,9 +1513,13 @@ fn the_file_menu_returns_the_row_chosen() {
     let (_, texts) = file_menu_frame(&ctx, 0.1, Vec::new());
     let at = |text: &str| texts.iter().find(|(t, _)| t == text).map(|(_, p)| *p).unwrap_or_else(|| panic!("{text} is painted"));
     let (new, save) = (at("Item new"), at("Item save"));
-    assert_eq!(click(save), FileMenuOut::default(), "a disabled row chooses nothing and the menu stays");
-    assert_eq!(click(new), FileMenuOut { chosen: Some("new".into()), close: true });
-    assert_eq!(click(pos2(700.0, 500.0)), FileMenuOut { chosen: None, close: true }, "a click elsewhere closes it");
+    let disabled = click(save);
+    assert!(disabled.picked.is_none() && !disabled.close, "a disabled row chooses nothing and the menu stays");
+    let picked = click(new);
+    assert_eq!(picked.picked.as_ref().map(|item| item.id.as_str()), Some("new"));
+    assert!(picked.close);
+    let outside = click(pos2(700.0, 500.0));
+    assert!(outside.picked.is_none() && outside.close, "a click elsewhere closes it");
 }
 
 /// The switcher returns its click and publishes where it is.
@@ -1449,12 +1548,33 @@ fn the_workspace_switcher_returns_its_click() {
         let input = egui::RawInput { time: Some(i as f64 * 0.1), events, focused: true, ..Default::default() };
         crate::test_support::raw_frame(&ctx, input, |ui| clicked.push(switcher(ui, &data, ws)));
     }
-    assert_eq!(clicked, [false, false, true]);
+    assert_eq!(clicked.iter().map(|c| c.picked).collect::<Vec<_>>(), [false, false, true]);
+    assert!(clicked.iter().all(|c| c.options.is_none()), "a left click never asks for the options");
     assert_eq!(solidcraft_ui_registry::rect_of("t:ws"), Some(ws));
+    // A right click asks for the workspace's options where it was, and picks nothing.
+    let at = ws.center() + vec2(5.0, 9.0);
+    let mut right = Vec::new();
+    for (i, events) in [
+        vec![egui::Event::PointerMoved(at)],
+        vec![press_with(at, true, egui::PointerButton::Secondary)],
+        vec![press_with(at, false, egui::PointerButton::Secondary)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = egui::RawInput { time: Some(1.0 + i as f64 * 0.1), events, focused: true, ..Default::default() };
+        crate::test_support::raw_frame(&ctx, input, |ui| right.push(switcher(ui, &data, ws)));
+    }
+    assert!(right.iter().all(|c| !c.picked), "a right click does not open the workspace menu");
+    assert_eq!(right.last().and_then(|c| c.options), Some(at));
 }
 
 fn press(pos: Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    press_with(pos, pressed, egui::PointerButton::Primary)
+}
+
+fn press_with(pos: Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
 }
 
 /// A design with several views is a pill where the app asks for sub-tabs and the bar has room for
@@ -1624,6 +1744,175 @@ fn a_view_drop_slot_shifts_only_neighbours_at_or_after_the_local_index() {
     assert!(view_drag_gap(&rig.ctx, strip, 1).is_none());
 }
 
+/// The chevron right after the selected design's + folds its sub-tabs into its tab, in both
+/// sub-tab styles: folded, the tab is a plain tab with its count, its + and the chevron (now
+/// between the + and ×), which shows them again. A pop-out's strip has no chevron.
+#[test]
+fn the_chevron_folds_a_designs_sub_tabs_into_its_tab() {
+    for clear in [false, true] {
+        let mut rig = TabsRig::with(Some(true));
+        rig.clear = clear;
+        rig.frame(Vec::new());
+        let plus = solidcraft_ui_registry::rect_of("t:vnew").expect("the + is drawn");
+        let chevron = solidcraft_ui_registry::rect_of("t:vcollapse").expect("clear={clear}: the chevron is drawn");
+        assert!(chevron.left() >= plus.right() - 0.5, "clear={clear}: the chevron is right after the +");
+        assert_eq!(rig.press(chevron.center(), egui::PointerButton::Primary), vec![TabAction::CollapseViews(true)]);
+        rig.collapsed.set(true);
+        rig.frame(Vec::new());
+        assert!(solidcraft_ui_registry::rect_of("t:view:0").is_none(), "clear={clear}: folded, no sub-tabs");
+        let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
+        let chevron = solidcraft_ui_registry::rect_of("t:vcollapse").expect("folded, the chevron stays to show them again");
+        let plus = solidcraft_ui_registry::rect_of("t:vnew").expect("and its +");
+        let close = solidcraft_ui_registry::rect_of("t:close:0").expect("and its ×");
+        assert!(tab.contains_rect(chevron) && plus.right() <= chevron.left() + 0.5 && chevron.right() <= close.left() + 0.5, "between the + and ×");
+        assert_eq!(rig.press(chevron.center(), egui::PointerButton::Primary), vec![TabAction::CollapseViews(false)]);
+    }
+    // In a narrow strip the folded tab keeps the room for its +, chevron and ×.
+    let mut rig = TabsRig::with(Some(true));
+    rig.room = Some(260.0);
+    rig.collapsed.set(true);
+    rig.frame(Vec::new());
+    let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
+    for handle in ["t:vnew", "t:vcollapse", "t:close:0"] {
+        let rect = solidcraft_ui_registry::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn"));
+        assert!(tab.contains_rect(rect), "{handle} fits in the folded tab {tab:?}: {rect:?}");
+    }
+    let mut rig = TabsRig::with(Some(true));
+    rig.pop_out = true;
+    rig.frame(Vec::new());
+    assert!(solidcraft_ui_registry::rect_of("t:vcollapse").is_none(), "a pop-out's strip has no chevron");
+}
+
+/// A double-click on a sub-tab shows the view (its first click) and then asks to rename it through
+/// the view menu's Rename row, in both sub-tab styles; with double-click renaming off, both clicks
+/// only show the view, as before.
+#[test]
+fn a_double_click_on_a_sub_tab_renames_its_view() {
+    for clear in [false, true] {
+        for renames in [true, false] {
+            let mut rig = TabsRig::with(Some(true));
+            rig.clear = clear;
+            rig.renames.set(renames);
+            rig.frame(Vec::new());
+            let second = if renames { TabAction::ViewMenu { view: 1, id: "vrename".into() } } else { TabAction::SelectView(1) };
+            assert_eq!(rig.double_press(rig.at("t:view:1")), vec![TabAction::SelectView(1), second], "clear={clear}, renames={renames}");
+        }
+    }
+}
+
+/// A folded design's tab with room to spare gives its name the full room a tab's name gets: its
+/// count, + and chevron come on top of the name's room, not out of it. The name is the longest a
+/// design can have (128 characters, what `component.rename` takes).
+#[test]
+fn a_folded_tab_with_room_keeps_its_names_full_room() {
+    let mut rig = TabsRig::with(Some(true));
+    rig.name = Box::leak("W".repeat(128).into_boxed_str());
+    rig.collapsed.set(true);
+    rig.frame(Vec::new());
+    let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
+    let mut needed = 0.0;
+    crate::test_support::raw_frame(&rig.ctx, egui::RawInput::default(), |ui| {
+        needed = TAB_NAME_MAX + 30.0 + SMALL_PLUS + CHEVRON + 7.0 + badge_width(ui, VIEWS.len());
+    });
+    assert!(tab.width() >= needed, "the folded tab {tab:?} keeps the name's room beside its count, +, chevron and × ({needed})");
+    // In a strip without that room the name gives way: the tabs and the strip's + stay inside
+    // the strip, and the folded tab's buttons stay inside the tab.
+    rig.room = Some(394.0);
+    rig.frame(Vec::new());
+    let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
+    assert!(tab.width() < needed, "the name gives way in a narrow strip: {tab:?}");
+    assert!(rig.at("t:new").x <= 20.0 + 394.0, "the strip's + stays inside the strip");
+    for handle in ["t:vnew", "t:vcollapse", "t:close:0"] {
+        let rect = solidcraft_ui_registry::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn"));
+        assert!(tab.contains_rect(rect), "{handle} fits in the folded tab {tab:?}: {rect:?}");
+    }
+}
+
+/// The text a frame drew for `text`, as it shows: with "…" where it was cut.
+fn shown_text(output: &egui::FullOutput, text: &str) -> Option<String> {
+    fn find(shape: &egui::Shape, text: &str, found: &mut Option<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, text, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                *found = Some(shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect());
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, text, &mut found));
+    found
+}
+
+/// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
+/// than being chopped mid-letter, and an unsaved design keeps its mark after the "…".
+#[test]
+fn a_cut_tab_name_ends_in_an_ellipsis_and_keeps_its_unsaved_mark() {
+    let mut rig = TabsRig::with(Some(true));
+    rig.collapsed.set(true);
+    rig.name = "Plastic Enclosure";
+    let (_, output) = rig.frame_output(Vec::new());
+    assert_eq!(shown_text(&output, rig.name).as_deref(), Some("Plastic Enclosure"), "a name that fits shows whole");
+    rig.name = Box::leak("W".repeat(128).into_boxed_str());
+    for room in [None, Some(394.0)] {
+        rig.room = room;
+        let (_, output) = rig.frame_output(Vec::new());
+        let shown = shown_text(&output, rig.name).unwrap_or_else(|| panic!("room {room:?}: the name is drawn"));
+        assert!(shown.ends_with('\u{2026}') && shown.starts_with('W') && shown.chars().count() < 128, "room {room:?}: cut with an ellipsis: {shown}");
+    }
+    rig.dirty = true;
+    let (_, output) = rig.frame_output(Vec::new());
+    assert!(shown_text(&output, rig.name).is_some_and(|shown| shown.ends_with('\u{2026}')), "the cut name still ends in an ellipsis");
+    assert_eq!(shown_text(&output, " •").as_deref(), Some(" •"), "the unsaved mark stays after it");
+}
+
+/// In a bar too crowded for every design, the other designs go behind the » button before the
+/// selected one is squeezed: its name block, view and buttons stay apart inside the strip, no
+/// other tab is drawn over them, and its name shows at least its first letter and "…".
+#[test]
+fn a_crowded_bar_keeps_the_selected_tab_whole() {
+    for single_view in [true, false] {
+        // Below 300 points a design with several views has no room even alone for its shown
+        // view and its "N more" button side by side.
+        let rooms: &[f32] = if single_view { &[260.0, 300.0, 360.0, 420.0] } else { &[300.0, 360.0, 420.0] };
+        for &room in rooms {
+            let mut rig = TabsRig::with(Some(true));
+            rig.clear = true;
+            rig.single_view = single_view;
+            rig.name = "Plastic Enclosure";
+            rig.room = Some(room);
+            let (_, output) = rig.frame_output(Vec::new());
+            let case = format!("{} view(s), room {room}", if single_view { 1 } else { 3 });
+            // The selected tab's name block (what selects and drags it) and its pieces after it.
+            let block = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the selected tab is drawn"));
+            let mut pieces: Vec<_> = ["t:view:", "t:vnew", "t:vcollapse", "t:vmore", "t:close:0"]
+                .into_iter()
+                .flat_map(solidcraft_ui_registry::rects)
+                .filter(|(name, _)| !name.starts_with("t:close:") || name == "t:close:0")
+                .collect();
+            assert!(!pieces.is_empty(), "{case}: the tab's pieces are drawn");
+            pieces.push(("t:tab:0".to_string(), block));
+            let others: Vec<_> = solidcraft_ui_registry::rects("t:tab:").into_iter().filter(|(name, _)| name != "t:tab:0").collect();
+            for (k, (name, rect)) in pieces.iter().enumerate() {
+                assert!(rect.left() >= 20.0 - 0.5 && rect.right() <= 20.0 + room + 0.5, "{case}: {name} {rect:?} stays in the strip");
+                for (other, other_rect) in pieces.iter().skip(k + 1).chain(&others) {
+                    assert!(rect.intersect(*other_rect).width() <= 0.5, "{case}: {name} {rect:?} is not drawn over {other} {other_rect:?}");
+                }
+            }
+            // Narrower, the tab's pieces alone take the room the strip has once every other design
+            // is behind the »: they still stay apart, and the name gives way altogether.
+            if room < if single_view { 300.0 } else { 360.0 } {
+                continue;
+            }
+            let shown = shown_text(&output, rig.name).unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!(
+                shown.starts_with('P') && (shown == rig.name || shown.ends_with('\u{2026}')),
+                "{case}: a letter of the name and \"…\": {shown:?}"
+            );
+        }
+    }
+}
+
 /// With a view switcher the views list in a menu: a row picks a view, the footer's rows are the app's.
 #[test]
 fn the_view_switcher_lists_every_view() {
@@ -1700,8 +1989,14 @@ fn the_plus_menu_has_a_header_icon_rows_and_a_separator() {
     assert_eq!(rig.press(rig.at("t:menu:plus_reopen"), egui::PointerButton::Primary), vec![TabAction::PlusMenu { id: "plus_reopen".into() }]);
 }
 
-const SHEET_PLUS_MENU: [TabMenuRow<'static>; 1] = [TabMenuRow::new("sheet", "Sheet", "")
-    .with_children(&[TabMenuRow::new("sheet.new", "New sheet", ""), TabMenuRow::new("sheet.open:drawing/sheet", "Drawing / Sheet 1", "")])];
+static SHEET_PLUS_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::new(|| {
+    vec![crate::Item::submenu(
+        "sheet",
+        "Sheet",
+        "",
+        vec![crate::Item::action("sheet.new", "New sheet", ""), crate::Item::action("sheet.open:drawing/sheet", "Drawing / Sheet 1", "")],
+    )]
+});
 
 #[test]
 fn plus_sheet_submenu_hover_survives_the_gap_and_returns_the_child_action() {
@@ -1763,12 +2058,13 @@ fn plus_sheet_submenu_arrow_right_and_enter_choose_the_child_action() {
 /// The row builders set only what they say, and the glyphs the menus use exist.
 #[test]
 fn menu_row_builders_and_glyphs() {
-    let plain = TabMenuRow::new("a", "A", "Ctrl+A");
-    assert!(!plain.heading && !plain.separator_before && !plain.needs_others && plain.icon.is_empty() && plain.accent.is_none());
-    let head = TabMenuRow::heading("H");
-    assert!(head.heading && head.id == "H" && head.label == "H");
-    let row = plain.separated().needing_others().with_icon("close", None);
-    assert!(row.separator_before && row.needs_others && row.icon == "close");
+    let plain = crate::Item::action("a", "A", "").key("Ctrl+A");
+    assert!(!plain.is_heading() && !plain.is_sep() && plain.icon.is_empty() && plain.accent.is_none());
+    let head = crate::Item::heading("H");
+    assert!(head.is_heading() && head.label == "H");
+    let row = crate::Item::action("a", "A", "close").with(serde_json::json!({"_tab_menu":{"needs_others":true}}));
+    assert_eq!(row.params.as_ref().and_then(|params| params.pointer("/_tab_menu/needs_others")).and_then(serde_json::Value::as_bool), Some(true));
+    assert!(row.icon == "close");
     for glyph in ["model", "sheet", "render", "animation", "rename", "close", "duplicate", "tiles", "reopen"] {
         assert!(!glyph_lines(glyph).is_empty(), "{glyph} has strokes");
     }
@@ -1795,6 +2091,57 @@ fn a_view_menu_opens_under_its_view_and_turns_off_rows_that_do_not_apply() {
     rig.frame(Vec::new());
     rig.frame(Vec::new());
     assert_eq!(rig.press(rig.at("t:menu:vothers"), egui::PointerButton::Primary), vec![TabAction::ViewMenu { view: 2, id: "vothers".into() }]);
+}
+
+#[test]
+fn switcher_context_actions_use_the_target_views_availability_and_compass() {
+    for (index, compass) in [(2, None), (1, Some(false)), (0, Some(true))] {
+        let mut rig = TabsRig::with(Some(false));
+        rig.ctx.enable_accesskit();
+        rig.compass[index] = compass;
+        rig.frame(Vec::new());
+        rig.press(rig.at("t:switcher"), egui::PointerButton::Primary);
+        rig.frame(Vec::new());
+        rig.frame(Vec::new());
+        rig.press(rig.at(&format!("t:switcher:row:{index}")), egui::PointerButton::Secondary);
+        rig.frame(Vec::new());
+        let (_, output) = rig.frame_output(Vec::new());
+        let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let right = nodes.iter().find(|(_, node)| node.label() == Some("Close views to the right")).unwrap();
+        assert_eq!(right.1.is_disabled(), index == 2);
+        if let Some(on) = compass {
+            let row = nodes.iter().find(|(_, node)| node.label() == Some("Compass")).unwrap();
+            assert_eq!(row.1.toggled(), Some(if on { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }));
+            assert_eq!(
+                rig.press(rig.at("t:menu:view.compass"), egui::PointerButton::Primary),
+                vec![TabAction::ViewMenu { view: index, id: "view.compass".into() }]
+            );
+        } else {
+            assert!(solidcraft_ui_registry::rect_of("t:menu:view.compass").is_none());
+            assert!(rig.press(rig.at("t:menu:vright"), egui::PointerButton::Primary).is_empty());
+        }
+    }
+}
+
+#[test]
+fn legacy_layout_rows_keep_their_grid_glyph_and_fill_heading() {
+    let mut rig = TabsRig::with(Some(true));
+    rig.screen_height = 800.0;
+    rig.layout = Some((2, 1));
+    rig.frame(Vec::new());
+    rig.press(rig.at("view:layout"), egui::PointerButton::Primary);
+    rig.frame(Vec::new());
+    let (_, output) = rig.frame_output(Vec::new());
+    let row = solidcraft_ui_registry::rect_of("t:menu:layout.grid").unwrap();
+    fn cells(shape: &egui::Shape, row: Rect) -> usize {
+        match shape {
+            egui::Shape::Rect(rect) => usize::from(row.contains_rect(rect.rect) && rect.rect.right() <= row.left() + Tokens::get().control_height),
+            egui::Shape::Vec(shapes) => shapes.iter().map(|shape| cells(shape, row)).sum(),
+            _ => 0,
+        }
+    }
+    assert!(output.shapes.iter().map(|shape| cells(&shape.shape, row)).sum::<usize>() >= 4, "the grid choice retains its four miniature cells");
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "EMPTY CELLS SHOW")));
 }
 
 #[test]
@@ -1879,8 +2226,14 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     rig.frame(Vec::new());
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").expect("switcher remains available");
     let close = solidcraft_ui_registry::rect_of("t:close:0").expect("close remains available");
-    assert!(switcher.is_positive() && switcher.left() >= 20.0 && switcher.right() <= 108.0);
-    assert!(close.right() <= 108.0 && !close.intersects(switcher));
+    // The other designs make way behind the » before the selected one is squeezed: its name
+    // block, switcher and × stay apart, inside the strip, and clear of every other tab.
+    let block = solidcraft_ui_registry::rect_of("t:tab:0").expect("the selected tab's name block");
+    assert!(switcher.is_positive() && switcher.left() >= block.right() - 0.5 && close.left() >= switcher.right() - 0.5);
+    assert!(block.left() >= 20.0 && close.right() <= 20.0 + 304.0);
+    for (name, other) in solidcraft_ui_registry::rects("t:tab:").into_iter().filter(|(name, _)| name != "t:tab:0") {
+        assert!(!other.intersects(switcher) && !other.intersects(close), "{name} {other:?} is drawn over the switcher or ×");
+    }
     assert!(rig.press(switcher.center(), egui::PointerButton::Primary).is_empty());
     rig.frame(Vec::new());
     rig.frame(Vec::new());
@@ -1911,7 +2264,8 @@ fn renaming_a_view_remains_editable_in_the_switcher_fallback() {
 
 #[test]
 fn changing_the_design_discards_its_open_view_popup() {
-    let rig = TabsRig::with(Some(true));
+    let rig = TabsRig::build(Some(true), true, None);
+    rig.press(rig.at("t:view:1"), egui::PointerButton::Primary);
     rig.press(rig.at("t:view:1"), egui::PointerButton::Secondary);
     rig.frame(Vec::new());
     rig.frame(Vec::new());
@@ -1919,6 +2273,10 @@ fn changing_the_design_discards_its_open_view_popup() {
     clear_view_popup(&rig.ctx, egui::Id::unique("test_tabs"));
     rig.frame(Vec::new());
     assert!(solidcraft_ui_registry::handle_at("t:menu:vclose").is_none());
+    rig.press(rig.at("t:vnew"), egui::PointerButton::Primary);
+    let opener = rig.ctx.memory(|memory| memory.focused());
+    rig.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    assert_eq!(rig.ctx.memory(|memory| memory.focused()), opener, "closing Plus cannot restore a previous design's view focus");
 }
 
 // The layout engine: pure arithmetic over a spec, no egui.
@@ -1938,7 +2296,9 @@ fn index_of(spec: &Spec, id: &str) -> usize {
 /// Every placement lies in the bar's room, none has a negative or non-finite width, and no two
 /// overlap (the overflow button and the centre item included).
 fn assert_sound(spec: &Spec, placed: &Placed) {
-    let clamp = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, crate::app_bar_layout::MAX_WIDTH) };
+    let clamp = |v: f32| {
+        if v.is_nan() { 0.0 } else { v.clamp(0.0, crate::app_bar_layout::MAX_WIDTH) }
+    };
     let (left, right) = (clamp(spec.captions_left), clamp(spec.width) - clamp(spec.captions_right));
     assert_eq!(placed.placements.len(), spec.items.len());
     let mut spans: Vec<(f32, f32, String)> = Vec::new();
@@ -2525,13 +2885,13 @@ fn app_bar_more_menu_returns_the_original_action_and_closes() {
     let report = rows.iter().find(|r| r.id == "report").expect("report overflowed");
     assert_eq!(report.action, BarAction::Report);
     assert_eq!(rig.click("menu:appbar:overflow:report"), [BarAction::Report]);
-    assert!(!rig.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false)));
+    assert!(!rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
     rig.click("appbar:overflow");
     rig.frame(Vec::new());
     assert!(rig.click("menu:appbar:overflow:action:1").is_empty(), "disabled undo cannot run");
-    assert!(rig.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false)));
+    assert!(rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
     rig.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
-    assert!(!rig.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false)));
+    assert!(!rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
     rig.click("appbar:overflow");
     rig.frame(Vec::new());
     // The uniform layout may put more rows in this menu, including at its bottom edge.
@@ -2543,7 +2903,7 @@ fn app_bar_more_menu_returns_the_original_action_and_closes() {
             egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
         ]);
     }
-    assert!(!rig.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false)));
+    assert!(!rig.ctx.data(|d| { d.get_temp::<bool>(egui::Id::unique("sc_appbar_overflow_open")).unwrap_or(false) }));
 }
 
 mod app_bar_items {
@@ -2759,7 +3119,7 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 358844, 4000, 384844, 30000, 2, 371844, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 195281, 9000, 196281, 25000, 0, 0, 0, 4, 388844, 7000, 498000, 27000, 2, 443422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 328844, 4000, 354844, 30000, 2, 341844, 17000, 0, 0, 0, 4, 328844, 7000, 328844, 27000, 1, 0, 2, 200281, 328844, 0, 0, 0, 4, 65000, 4000, 101281, 30000], // 640 / 128
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 472000, 4000, 498000, 30000, 2, 485000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 442000, 4000, 468000, 30000, 2, 455000, 17000, 0, 0, 2, 203281, 30000, 4, 412000, 7000, 412000, 27000, 1, 0, 2, 280281, 412000, 0, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 255
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 496844, 4000, 522844, 30000, 2, 509844, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 526844, 7000, 636000, 27000, 2, 581422, 17000, 0, 0, 0, 0, 4, 384844, 7000, 410844, 27000, 2, 397844, 17000, 4, 410844, 10000, 424844, 24000, 2, 417844, 17000, 4, 466844, 4000, 492844, 30000, 2, 479844, 17000, 0, 0, 0, 4, 354844, 7000, 354844, 27000, 1, 0, 2, 190281, 354844, 0, 4, 436844, 4000, 462844, 30000, 0, 4, 60000, 4000, 96281, 30000], // 640 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 586000, 4000, 612000, 30000, 2, 599000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 369000, 4000, 552000, 30000, 2, 460500, 17000, 4, 616000, 7000, 636000, 27000, 2, 626000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 556000, 4000, 582000, 30000, 2, 569000, 17000, 0, 0, 0, 4, 369000, 7000, 369000, 27000, 1, 0, 2, 229594, 369000, 4, 369000, 4000, 552000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 640 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 586000, 4000, 612000, 30000, 2, 599000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 363000, 4000, 552000, 30000, 2, 457500, 17000, 4, 616000, 7000, 636000, 27000, 2, 626000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 556000, 4000, 582000, 30000, 2, 569000, 17000, 0, 0, 0, 4, 363000, 7000, 363000, 27000, 1, 0, 2, 229594, 363000, 4, 363000, 4000, 552000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 640 / 3
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 496844, 4000, 522844, 30000, 2, 509844, 17000, 0, 0, 0, 0, 0, 0, 4, 436844, 4000, 462844, 30000, 2, 449844, 17000, 4, 526844, 7000, 636000, 27000, 2, 581422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 466844, 4000, 492844, 30000, 2, 479844, 17000, 0, 0, 0, 4, 406844, 7000, 406844, 27000, 1, 0, 2, 190281, 406844, 4, 436844, 4000, 462844, 30000, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 537594, 4000, 563594, 30000, 2, 550594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 567594, 7000, 587594, 27000, 2, 577594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 507594, 4000, 533594, 30000, 2, 520594, 17000, 4, 591594, 4000, 636000, 30000, 2, 613797, 17000, 0, 4, 507594, 7000, 507594, 27000, 1, 0, 2, 229594, 507594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 640 / 6
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 496844, 4000, 522844, 30000, 2, 509844, 17000, 0, 0, 0, 0, 0, 0, 4, 436844, 4000, 462844, 30000, 2, 449844, 17000, 4, 526844, 7000, 636000, 27000, 2, 581422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 466844, 4000, 492844, 30000, 2, 479844, 17000, 0, 0, 0, 4, 406844, 7000, 406844, 27000, 1, 0, 2, 190281, 406844, 4, 436844, 4000, 462844, 30000, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 9
@@ -2773,7 +3133,7 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 472000, 4000, 498000, 30000, 2, 485000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 442000, 4000, 468000, 30000, 2, 455000, 17000, 0, 0, 2, 203281, 30000, 4, 412000, 7000, 412000, 27000, 1, 0, 2, 280281, 412000, 0, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 188
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 472000, 4000, 498000, 30000, 2, 485000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 442000, 4000, 468000, 30000, 2, 455000, 17000, 0, 0, 2, 203281, 30000, 4, 412000, 7000, 412000, 27000, 1, 0, 2, 280281, 412000, 0, 0, 0, 4, 60000, 4000, 96281, 30000], // 640 / 254
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 229594, 826844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 0
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 639844, 7000, 639844, 27000, 1, 0, 2, 229594, 639844, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 1
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 633844, 7000, 633844, 27000, 1, 0, 2, 229594, 633844, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 1
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 946000, 4000, 972000, 30000, 2, 959000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 976000, 7000, 996000, 27000, 2, 986000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 916000, 4000, 942000, 30000, 2, 929000, 17000, 0, 0, 0, 4, 916000, 7000, 916000, 27000, 1, 0, 2, 229594, 916000, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 2
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 778438, 7000, 778438, 27000, 1, 0, 2, 229594, 778438, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 4
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 634531, 7000, 704250, 27000, 2, 669391, 17000, 4, 704250, 10000, 718250, 24000, 2, 711250, 17000, 4, 730250, 7000, 800844, 27000, 2, 765547, 17000, 4, 800844, 10000, 814844, 24000, 2, 807844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 634531, 7000, 634531, 27000, 1, 0, 2, 229594, 634531, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 8
@@ -2781,23 +3141,23 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 237594, 30000, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 379594, 826844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 32
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 418031, 826844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 64
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 0, 4, 688844, 7000, 688844, 27000, 1, 0, 2, 229594, 688844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 128
-    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 808000, 4000, 834000, 30000, 2, 821000, 17000, 0, 0, 0, 0, 0, 0, 4, 591000, 4000, 774000, 30000, 2, 682500, 17000, 4, 838000, 7000, 858000, 27000, 2, 848000, 17000, 0, 0, 0, 0, 4, 509000, 7000, 535000, 27000, 2, 522000, 17000, 4, 535000, 10000, 549000, 24000, 2, 542000, 17000, 4, 778000, 4000, 804000, 30000, 2, 791000, 17000, 0, 0, 2, 203281, 30000, 4, 479000, 7000, 479000, 27000, 1, 0, 2, 340281, 479000, 4, 591000, 4000, 774000, 30000, 4, 561000, 4000, 587000, 30000, 0, 4, 60000, 4000, 96281, 30000], // 1000 / 255
+    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 808000, 4000, 834000, 30000, 2, 821000, 17000, 0, 0, 0, 0, 0, 0, 4, 585000, 4000, 774000, 30000, 2, 679500, 17000, 4, 838000, 7000, 858000, 27000, 2, 848000, 17000, 0, 0, 0, 0, 4, 503000, 7000, 529000, 27000, 2, 516000, 17000, 4, 529000, 10000, 543000, 24000, 2, 536000, 17000, 4, 778000, 4000, 804000, 30000, 2, 791000, 17000, 0, 0, 2, 203281, 30000, 4, 473000, 7000, 473000, 27000, 1, 0, 2, 340281, 473000, 4, 585000, 4000, 774000, 30000, 4, 555000, 4000, 581000, 30000, 0, 4, 60000, 4000, 96281, 30000], // 1000 / 255
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 4, 556125, 7000, 625844, 27000, 2, 590984, 17000, 4, 625844, 10000, 639844, 24000, 2, 632844, 17000, 4, 651844, 7000, 722438, 27000, 2, 687141, 17000, 4, 722438, 10000, 736438, 24000, 2, 729438, 17000, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 556125, 7000, 556125, 27000, 1, 0, 2, 229594, 556125, 0, 4, 748438, 4000, 774438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 946000, 4000, 972000, 30000, 2, 959000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 729000, 4000, 912000, 30000, 2, 820500, 17000, 4, 976000, 7000, 996000, 27000, 2, 986000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 916000, 4000, 942000, 30000, 2, 929000, 17000, 0, 0, 0, 4, 729000, 7000, 729000, 27000, 1, 0, 2, 229594, 729000, 4, 729000, 4000, 912000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 3
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 591438, 4000, 774438, 30000, 2, 682938, 17000, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 591438, 7000, 591438, 27000, 1, 0, 2, 229594, 591438, 4, 591438, 4000, 774438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 5
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 946000, 4000, 972000, 30000, 2, 959000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 723000, 4000, 912000, 30000, 2, 817500, 17000, 4, 976000, 7000, 996000, 27000, 2, 986000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 916000, 4000, 942000, 30000, 2, 929000, 17000, 0, 0, 0, 4, 723000, 7000, 723000, 27000, 1, 0, 2, 229594, 723000, 4, 723000, 4000, 912000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 808438, 4000, 834438, 30000, 2, 821438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 585438, 4000, 774438, 30000, 2, 679938, 17000, 4, 838438, 7000, 947594, 27000, 2, 893016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 778438, 4000, 804438, 30000, 2, 791438, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 585438, 7000, 585438, 27000, 1, 0, 2, 229594, 585438, 4, 585438, 4000, 774438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 897594, 4000, 923594, 30000, 2, 910594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 927594, 7000, 947594, 27000, 2, 937594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 867594, 4000, 893594, 30000, 2, 880594, 17000, 4, 951594, 4000, 996000, 30000, 2, 973797, 17000, 0, 4, 867594, 7000, 867594, 27000, 1, 0, 2, 229594, 867594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 6
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 447531, 7000, 517250, 27000, 2, 482391, 17000, 4, 517250, 10000, 531250, 24000, 2, 524250, 17000, 4, 543250, 7000, 613844, 27000, 2, 578547, 17000, 4, 613844, 10000, 627844, 24000, 2, 620844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 447531, 7000, 447531, 27000, 1, 0, 2, 229594, 447531, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 9
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 609844, 7000, 609844, 27000, 1, 0, 2, 229594, 609844, 4, 639844, 4000, 822844, 30000, 4, 609844, 4000, 635844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 17
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 441531, 7000, 511250, 27000, 2, 476391, 17000, 4, 511250, 10000, 525250, 24000, 2, 518250, 17000, 4, 537250, 7000, 607844, 27000, 2, 572547, 17000, 4, 607844, 10000, 621844, 24000, 2, 614844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 441531, 7000, 441531, 27000, 1, 0, 2, 229594, 441531, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 9
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 603844, 7000, 603844, 27000, 1, 0, 2, 229594, 603844, 4, 633844, 4000, 822844, 30000, 4, 603844, 4000, 629844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 17
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 4, 604531, 7000, 674250, 27000, 2, 639391, 17000, 4, 674250, 10000, 688250, 24000, 2, 681250, 17000, 4, 700250, 7000, 770844, 27000, 2, 735547, 17000, 4, 770844, 10000, 784844, 24000, 2, 777844, 17000, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 604531, 7000, 604531, 27000, 1, 0, 2, 229594, 604531, 0, 4, 796844, 4000, 822844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 24
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 237594, 30000, 4, 639844, 7000, 639844, 27000, 1, 0, 2, 379594, 639844, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 33
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 639844, 4000, 822844, 30000, 2, 731344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 639844, 7000, 639844, 27000, 1, 0, 2, 418031, 639844, 4, 639844, 4000, 822844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 65
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 237594, 30000, 4, 633844, 7000, 633844, 27000, 1, 0, 2, 379594, 633844, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 33
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 633844, 4000, 822844, 30000, 2, 728344, 17000, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 0, 4, 633844, 7000, 633844, 27000, 1, 0, 2, 418031, 633844, 4, 633844, 4000, 822844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 65
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 856844, 4000, 882844, 30000, 2, 869844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 886844, 7000, 996000, 27000, 2, 941422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 826844, 4000, 852844, 30000, 2, 839844, 17000, 0, 0, 2, 426031, 30000, 4, 826844, 7000, 826844, 27000, 1, 0, 2, 568031, 826844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1000 / 96
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 501844, 4000, 684844, 30000, 2, 593344, 17000, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 0, 4, 501844, 7000, 501844, 27000, 1, 0, 2, 229594, 501844, 4, 501844, 4000, 684844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 129
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 495844, 4000, 684844, 30000, 2, 590344, 17000, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 0, 4, 495844, 7000, 495844, 27000, 1, 0, 2, 229594, 495844, 4, 495844, 4000, 684844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 129
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 2, 237594, 30000, 4, 688844, 7000, 688844, 27000, 1, 0, 2, 379594, 688844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1000 / 160
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 60000, 4000, 96281, 30000, 2, 78141, 17000, 4, 100281, 4000, 126281, 30000, 2, 113281, 17000, 4, 130281, 4000, 156281, 30000, 2, 143281, 17000, 4, 160281, 4000, 186281, 30000, 2, 173281, 17000, 4, 718844, 4000, 744844, 30000, 2, 731844, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 748844, 7000, 858000, 27000, 2, 803422, 17000, 4, 510250, 7000, 536250, 27000, 2, 523250, 17000, 4, 536250, 10000, 550250, 24000, 2, 543250, 17000, 4, 562250, 7000, 632844, 27000, 2, 597547, 17000, 4, 632844, 10000, 646844, 24000, 2, 639844, 17000, 4, 688844, 4000, 714844, 30000, 2, 701844, 17000, 0, 0, 2, 203281, 30000, 4, 480250, 7000, 480250, 27000, 1, 0, 2, 340281, 480250, 0, 4, 658844, 4000, 684844, 30000, 0, 4, 60000, 4000, 96281, 30000], // 1000 / 188
     &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 759594, 4000, 785594, 30000, 2, 772594, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 345281, 9000, 346281, 25000, 0, 0, 0, 4, 789594, 7000, 809594, 27000, 2, 799594, 17000, 4, 507281, 7000, 577000, 27000, 2, 542141, 17000, 4, 577000, 10000, 591000, 24000, 2, 584000, 17000, 4, 603000, 7000, 673594, 27000, 2, 638297, 17000, 4, 673594, 10000, 687594, 24000, 2, 680594, 17000, 4, 729594, 4000, 755594, 30000, 2, 742594, 17000, 4, 813594, 4000, 858000, 30000, 2, 835797, 17000, 2, 208281, 30000, 4, 507281, 7000, 507281, 27000, 1, 0, 2, 350281, 507281, 0, 4, 699594, 4000, 725594, 30000, 0, 4, 65000, 4000, 101281, 30000], // 1000 / 254
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 229594, 1106844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 0
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 919844, 7000, 919844, 27000, 1, 0, 2, 229594, 919844, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 1
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 913844, 7000, 913844, 27000, 1, 0, 2, 229594, 913844, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 1
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1226000, 4000, 1252000, 30000, 2, 1239000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1256000, 7000, 1276000, 27000, 2, 1266000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1196000, 4000, 1222000, 30000, 2, 1209000, 17000, 0, 0, 0, 4, 1196000, 7000, 1196000, 27000, 1, 0, 2, 229594, 1196000, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 2
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 1058438, 7000, 1058438, 27000, 1, 0, 2, 229594, 1058438, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 4
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 914531, 7000, 984250, 27000, 2, 949391, 17000, 4, 984250, 10000, 998250, 24000, 2, 991250, 17000, 4, 1010250, 7000, 1080844, 27000, 2, 1045547, 17000, 4, 1080844, 10000, 1094844, 24000, 2, 1087844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 914531, 7000, 914531, 27000, 1, 0, 2, 229594, 914531, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 8
@@ -2805,23 +3165,23 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 237594, 30000, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 379594, 1106844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 32
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 418031, 1106844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 64
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 0, 4, 968844, 7000, 968844, 27000, 1, 0, 2, 229594, 968844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 128
-    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 1039594, 4000, 1065594, 30000, 2, 1052594, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 345281, 9000, 346281, 25000, 0, 4, 822594, 4000, 1005594, 30000, 2, 914094, 17000, 4, 1069594, 7000, 1089594, 27000, 2, 1079594, 17000, 4, 600281, 7000, 670000, 27000, 2, 635141, 17000, 4, 670000, 10000, 684000, 24000, 2, 677000, 17000, 4, 696000, 7000, 766594, 27000, 2, 731297, 17000, 4, 766594, 10000, 780594, 24000, 2, 773594, 17000, 4, 1009594, 4000, 1035594, 30000, 2, 1022594, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 208281, 30000, 4, 600281, 7000, 600281, 27000, 1, 0, 2, 350281, 600281, 4, 822594, 4000, 1005594, 30000, 4, 792594, 4000, 818594, 30000, 0, 4, 65000, 4000, 101281, 30000], // 1280 / 255
+    &[4, 30000, 4000, 56000, 30000, 2, 43000, 17000, 4, 65000, 4000, 101281, 30000, 2, 83141, 17000, 4, 105281, 4000, 131281, 30000, 2, 118281, 17000, 4, 135281, 4000, 161281, 30000, 2, 148281, 17000, 4, 165281, 4000, 191281, 30000, 2, 178281, 17000, 4, 1039594, 4000, 1065594, 30000, 2, 1052594, 17000, 4, 60000, 9000, 61000, 25000, 0, 0, 0, 4, 345281, 9000, 346281, 25000, 0, 4, 816594, 4000, 1005594, 30000, 2, 911094, 17000, 4, 1069594, 7000, 1089594, 27000, 2, 1079594, 17000, 4, 594281, 7000, 664000, 27000, 2, 629141, 17000, 4, 664000, 10000, 678000, 24000, 2, 671000, 17000, 4, 690000, 7000, 760594, 27000, 2, 725297, 17000, 4, 760594, 10000, 774594, 24000, 2, 767594, 17000, 4, 1009594, 4000, 1035594, 30000, 2, 1022594, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 208281, 30000, 4, 594281, 7000, 594281, 27000, 1, 0, 2, 350281, 594281, 4, 816594, 4000, 1005594, 30000, 4, 786594, 4000, 812594, 30000, 0, 4, 65000, 4000, 101281, 30000], // 1280 / 255
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 4, 836125, 7000, 905844, 27000, 2, 870984, 17000, 4, 905844, 10000, 919844, 24000, 2, 912844, 17000, 4, 931844, 7000, 1002438, 27000, 2, 967141, 17000, 4, 1002438, 10000, 1016438, 24000, 2, 1009438, 17000, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 836125, 7000, 836125, 27000, 1, 0, 2, 229594, 836125, 0, 4, 1028438, 4000, 1054438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1226000, 4000, 1252000, 30000, 2, 1239000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1009000, 4000, 1192000, 30000, 2, 1100500, 17000, 4, 1256000, 7000, 1276000, 27000, 2, 1266000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1196000, 4000, 1222000, 30000, 2, 1209000, 17000, 0, 0, 0, 4, 1009000, 7000, 1009000, 27000, 1, 0, 2, 229594, 1009000, 4, 1009000, 4000, 1192000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 3
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 871438, 4000, 1054438, 30000, 2, 962938, 17000, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 871438, 7000, 871438, 27000, 1, 0, 2, 229594, 871438, 4, 871438, 4000, 1054438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 5
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1226000, 4000, 1252000, 30000, 2, 1239000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1003000, 4000, 1192000, 30000, 2, 1097500, 17000, 4, 1256000, 7000, 1276000, 27000, 2, 1266000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1196000, 4000, 1222000, 30000, 2, 1209000, 17000, 0, 0, 0, 4, 1003000, 7000, 1003000, 27000, 1, 0, 2, 229594, 1003000, 4, 1003000, 4000, 1192000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1088438, 4000, 1114438, 30000, 2, 1101438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 865438, 4000, 1054438, 30000, 2, 959938, 17000, 4, 1118438, 7000, 1227594, 27000, 2, 1173016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1058438, 4000, 1084438, 30000, 2, 1071438, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 865438, 7000, 865438, 27000, 1, 0, 2, 229594, 865438, 4, 865438, 4000, 1054438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1177594, 4000, 1203594, 30000, 2, 1190594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1207594, 7000, 1227594, 27000, 2, 1217594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1147594, 4000, 1173594, 30000, 2, 1160594, 17000, 4, 1231594, 4000, 1276000, 30000, 2, 1253797, 17000, 0, 4, 1147594, 7000, 1147594, 27000, 1, 0, 2, 229594, 1147594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 6
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 727531, 7000, 797250, 27000, 2, 762391, 17000, 4, 797250, 10000, 811250, 24000, 2, 804250, 17000, 4, 823250, 7000, 893844, 27000, 2, 858547, 17000, 4, 893844, 10000, 907844, 24000, 2, 900844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 727531, 7000, 727531, 27000, 1, 0, 2, 229594, 727531, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 9
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 889844, 7000, 889844, 27000, 1, 0, 2, 229594, 889844, 4, 919844, 4000, 1102844, 30000, 4, 889844, 4000, 915844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 17
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 721531, 7000, 791250, 27000, 2, 756391, 17000, 4, 791250, 10000, 805250, 24000, 2, 798250, 17000, 4, 817250, 7000, 887844, 27000, 2, 852547, 17000, 4, 887844, 10000, 901844, 24000, 2, 894844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 721531, 7000, 721531, 27000, 1, 0, 2, 229594, 721531, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 9
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 883844, 7000, 883844, 27000, 1, 0, 2, 229594, 883844, 4, 913844, 4000, 1102844, 30000, 4, 883844, 4000, 909844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 17
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 4, 884531, 7000, 954250, 27000, 2, 919391, 17000, 4, 954250, 10000, 968250, 24000, 2, 961250, 17000, 4, 980250, 7000, 1050844, 27000, 2, 1015547, 17000, 4, 1050844, 10000, 1064844, 24000, 2, 1057844, 17000, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 884531, 7000, 884531, 27000, 1, 0, 2, 229594, 884531, 0, 4, 1076844, 4000, 1102844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 24
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 237594, 30000, 4, 919844, 7000, 919844, 27000, 1, 0, 2, 379594, 919844, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 33
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 919844, 4000, 1102844, 30000, 2, 1011344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 919844, 7000, 919844, 27000, 1, 0, 2, 418031, 919844, 4, 919844, 4000, 1102844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 65
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 237594, 30000, 4, 913844, 7000, 913844, 27000, 1, 0, 2, 379594, 913844, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 33
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 913844, 4000, 1102844, 30000, 2, 1008344, 17000, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 0, 4, 913844, 7000, 913844, 27000, 1, 0, 2, 418031, 913844, 4, 913844, 4000, 1102844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 65
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1136844, 4000, 1162844, 30000, 2, 1149844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1166844, 7000, 1276000, 27000, 2, 1221422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1106844, 4000, 1132844, 30000, 2, 1119844, 17000, 0, 0, 2, 426031, 30000, 4, 1106844, 7000, 1106844, 27000, 1, 0, 2, 568031, 1106844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 96
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 781844, 4000, 964844, 30000, 2, 873344, 17000, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 0, 4, 781844, 7000, 781844, 27000, 1, 0, 2, 229594, 781844, 4, 781844, 4000, 964844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 129
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 775844, 4000, 964844, 30000, 2, 870344, 17000, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 0, 4, 775844, 7000, 775844, 27000, 1, 0, 2, 229594, 775844, 4, 775844, 4000, 964844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 129
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 998844, 4000, 1024844, 30000, 2, 1011844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1028844, 7000, 1138000, 27000, 2, 1083422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 968844, 4000, 994844, 30000, 2, 981844, 17000, 0, 0, 2, 237594, 30000, 4, 968844, 7000, 968844, 27000, 1, 0, 2, 379594, 968844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 160
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 950438, 4000, 976438, 30000, 2, 963438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 980438, 7000, 1089594, 27000, 2, 1035016, 17000, 4, 698125, 7000, 767844, 27000, 2, 732984, 17000, 4, 767844, 10000, 781844, 24000, 2, 774844, 17000, 4, 793844, 7000, 864438, 27000, 2, 829141, 17000, 4, 864438, 10000, 878438, 24000, 2, 871438, 17000, 4, 920438, 4000, 946438, 30000, 2, 933438, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 237594, 30000, 4, 698125, 7000, 698125, 27000, 1, 0, 2, 379594, 698125, 0, 4, 890438, 4000, 916438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1280 / 188
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1039594, 4000, 1065594, 30000, 2, 1052594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1069594, 7000, 1089594, 27000, 2, 1079594, 17000, 4, 787281, 7000, 857000, 27000, 2, 822141, 17000, 4, 857000, 10000, 871000, 24000, 2, 864000, 17000, 4, 883000, 7000, 953594, 27000, 2, 918297, 17000, 4, 953594, 10000, 967594, 24000, 2, 960594, 17000, 4, 1009594, 4000, 1035594, 30000, 2, 1022594, 17000, 4, 1093594, 4000, 1138000, 30000, 2, 1115797, 17000, 2, 426031, 30000, 4, 787281, 7000, 787281, 27000, 1, 0, 2, 568031, 787281, 0, 4, 979594, 4000, 1005594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1280 / 254
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 229594, 1746844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 0
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1559844, 7000, 1559844, 27000, 1, 0, 2, 229594, 1559844, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 1
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1553844, 7000, 1553844, 27000, 1, 0, 2, 229594, 1553844, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 1
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1866000, 4000, 1892000, 30000, 2, 1879000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1896000, 7000, 1916000, 27000, 2, 1906000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1836000, 4000, 1862000, 30000, 2, 1849000, 17000, 0, 0, 0, 4, 1836000, 7000, 1836000, 27000, 1, 0, 2, 229594, 1836000, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 2
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1698438, 7000, 1698438, 27000, 1, 0, 2, 229594, 1698438, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 4
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1554531, 7000, 1624250, 27000, 2, 1589391, 17000, 4, 1624250, 10000, 1638250, 24000, 2, 1631250, 17000, 4, 1650250, 7000, 1720844, 27000, 2, 1685547, 17000, 4, 1720844, 10000, 1734844, 24000, 2, 1727844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1554531, 7000, 1554531, 27000, 1, 0, 2, 229594, 1554531, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 8
@@ -2829,18 +3189,18 @@ const APP_BAR_ROWS: &[&[i32]] = &[
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 237594, 30000, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 379594, 1746844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 32
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 418031, 1746844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 64
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 0, 4, 1608844, 7000, 1608844, 27000, 1, 0, 2, 229594, 1608844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 128
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1679594, 4000, 1705594, 30000, 2, 1692594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 4, 1462594, 4000, 1645594, 30000, 2, 1554094, 17000, 4, 1709594, 7000, 1729594, 27000, 2, 1719594, 17000, 4, 1240281, 7000, 1310000, 27000, 2, 1275141, 17000, 4, 1310000, 10000, 1324000, 24000, 2, 1317000, 17000, 4, 1336000, 7000, 1406594, 27000, 2, 1371297, 17000, 4, 1406594, 10000, 1420594, 24000, 2, 1413594, 17000, 4, 1649594, 4000, 1675594, 30000, 2, 1662594, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 426031, 30000, 4, 1240281, 7000, 1240281, 27000, 1, 0, 2, 568031, 1240281, 4, 1462594, 4000, 1645594, 30000, 4, 1432594, 4000, 1458594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 255
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1679594, 4000, 1705594, 30000, 2, 1692594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 4, 1456594, 4000, 1645594, 30000, 2, 1551094, 17000, 4, 1709594, 7000, 1729594, 27000, 2, 1719594, 17000, 4, 1234281, 7000, 1304000, 27000, 2, 1269141, 17000, 4, 1304000, 10000, 1318000, 24000, 2, 1311000, 17000, 4, 1330000, 7000, 1400594, 27000, 2, 1365297, 17000, 4, 1400594, 10000, 1414594, 24000, 2, 1407594, 17000, 4, 1649594, 4000, 1675594, 30000, 2, 1662594, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 426031, 30000, 4, 1234281, 7000, 1234281, 27000, 1, 0, 2, 568031, 1234281, 4, 1456594, 4000, 1645594, 30000, 4, 1426594, 4000, 1452594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 255
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 4, 1476125, 7000, 1545844, 27000, 2, 1510984, 17000, 4, 1545844, 10000, 1559844, 24000, 2, 1552844, 17000, 4, 1571844, 7000, 1642438, 27000, 2, 1607141, 17000, 4, 1642438, 10000, 1656438, 24000, 2, 1649438, 17000, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1476125, 7000, 1476125, 27000, 1, 0, 2, 229594, 1476125, 0, 4, 1668438, 4000, 1694438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 28
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1866000, 4000, 1892000, 30000, 2, 1879000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1649000, 4000, 1832000, 30000, 2, 1740500, 17000, 4, 1896000, 7000, 1916000, 27000, 2, 1906000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1836000, 4000, 1862000, 30000, 2, 1849000, 17000, 0, 0, 0, 4, 1649000, 7000, 1649000, 27000, 1, 0, 2, 229594, 1649000, 4, 1649000, 4000, 1832000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 3
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1511438, 4000, 1694438, 30000, 2, 1602938, 17000, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1511438, 7000, 1511438, 27000, 1, 0, 2, 229594, 1511438, 4, 1511438, 4000, 1694438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 5
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1866000, 4000, 1892000, 30000, 2, 1879000, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1643000, 4000, 1832000, 30000, 2, 1737500, 17000, 4, 1896000, 7000, 1916000, 27000, 2, 1906000, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1836000, 4000, 1862000, 30000, 2, 1849000, 17000, 0, 0, 0, 4, 1643000, 7000, 1643000, 27000, 1, 0, 2, 229594, 1643000, 4, 1643000, 4000, 1832000, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 3
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1728438, 4000, 1754438, 30000, 2, 1741438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1505438, 4000, 1694438, 30000, 2, 1599938, 17000, 4, 1758438, 7000, 1867594, 27000, 2, 1813016, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1698438, 4000, 1724438, 30000, 2, 1711438, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1505438, 7000, 1505438, 27000, 1, 0, 2, 229594, 1505438, 4, 1505438, 4000, 1694438, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 5
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1817594, 4000, 1843594, 30000, 2, 1830594, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1847594, 7000, 1867594, 27000, 2, 1857594, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1787594, 4000, 1813594, 30000, 2, 1800594, 17000, 4, 1871594, 4000, 1916000, 30000, 2, 1893797, 17000, 0, 4, 1787594, 7000, 1787594, 27000, 1, 0, 2, 229594, 1787594, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 6
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1367531, 7000, 1437250, 27000, 2, 1402391, 17000, 4, 1437250, 10000, 1451250, 24000, 2, 1444250, 17000, 4, 1463250, 7000, 1533844, 27000, 2, 1498547, 17000, 4, 1533844, 10000, 1547844, 24000, 2, 1540844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1367531, 7000, 1367531, 27000, 1, 0, 2, 229594, 1367531, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 9
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1529844, 7000, 1529844, 27000, 1, 0, 2, 229594, 1529844, 4, 1559844, 4000, 1742844, 30000, 4, 1529844, 4000, 1555844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 17
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1361531, 7000, 1431250, 27000, 2, 1396391, 17000, 4, 1431250, 10000, 1445250, 24000, 2, 1438250, 17000, 4, 1457250, 7000, 1527844, 27000, 2, 1492547, 17000, 4, 1527844, 10000, 1541844, 24000, 2, 1534844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1361531, 7000, 1361531, 27000, 1, 0, 2, 229594, 1361531, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 9
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1523844, 7000, 1523844, 27000, 1, 0, 2, 229594, 1523844, 4, 1553844, 4000, 1742844, 30000, 4, 1523844, 4000, 1549844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 17
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 4, 1524531, 7000, 1594250, 27000, 2, 1559391, 17000, 4, 1594250, 10000, 1608250, 24000, 2, 1601250, 17000, 4, 1620250, 7000, 1690844, 27000, 2, 1655547, 17000, 4, 1690844, 10000, 1704844, 24000, 2, 1697844, 17000, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1524531, 7000, 1524531, 27000, 1, 0, 2, 229594, 1524531, 0, 4, 1716844, 4000, 1742844, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 24
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 237594, 30000, 4, 1559844, 7000, 1559844, 27000, 1, 0, 2, 379594, 1559844, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 33
-    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 1559844, 4000, 1742844, 30000, 2, 1651344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1559844, 7000, 1559844, 27000, 1, 0, 2, 418031, 1559844, 4, 1559844, 4000, 1742844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 65
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 237594, 30000, 4, 1553844, 7000, 1553844, 27000, 1, 0, 2, 379594, 1553844, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 33
+    &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 413031, 9000, 414031, 25000, 0, 4, 1553844, 4000, 1742844, 30000, 2, 1648344, 17000, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 0, 4, 1553844, 7000, 1553844, 27000, 1, 0, 2, 418031, 1553844, 4, 1553844, 4000, 1742844, 30000, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 65
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1776844, 4000, 1802844, 30000, 2, 1789844, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1806844, 7000, 1916000, 27000, 2, 1861422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1746844, 4000, 1772844, 30000, 2, 1759844, 17000, 0, 0, 2, 426031, 30000, 4, 1746844, 7000, 1746844, 27000, 1, 0, 2, 568031, 1746844, 0, 0, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 96
-    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1421844, 4000, 1604844, 30000, 2, 1513344, 17000, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 0, 4, 1421844, 7000, 1421844, 27000, 1, 0, 2, 229594, 1421844, 4, 1421844, 4000, 1604844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 129
+    &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 224594, 9000, 225594, 25000, 0, 4, 1415844, 4000, 1604844, 30000, 2, 1510344, 17000, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 0, 4, 1415844, 7000, 1415844, 27000, 1, 0, 2, 229594, 1415844, 4, 1415844, 4000, 1604844, 30000, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 129
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1638844, 4000, 1664844, 30000, 2, 1651844, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1668844, 7000, 1778000, 27000, 2, 1723422, 17000, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1608844, 4000, 1634844, 30000, 2, 1621844, 17000, 0, 0, 2, 237594, 30000, 4, 1608844, 7000, 1608844, 27000, 1, 0, 2, 379594, 1608844, 0, 0, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 160
     &[4, 59313, 4000, 85313, 30000, 2, 72313, 17000, 4, 94313, 4000, 130594, 30000, 2, 112453, 17000, 4, 134594, 4000, 160594, 30000, 2, 147594, 17000, 4, 164594, 4000, 190594, 30000, 2, 177594, 17000, 4, 194594, 4000, 220594, 30000, 2, 207594, 17000, 4, 1590438, 4000, 1616438, 30000, 2, 1603438, 17000, 4, 89313, 9000, 90313, 25000, 0, 0, 0, 4, 374594, 9000, 375594, 25000, 0, 0, 0, 4, 1620438, 7000, 1729594, 27000, 2, 1675016, 17000, 4, 1338125, 7000, 1407844, 27000, 2, 1372984, 17000, 4, 1407844, 10000, 1421844, 24000, 2, 1414844, 17000, 4, 1433844, 7000, 1504438, 27000, 2, 1469141, 17000, 4, 1504438, 10000, 1518438, 24000, 2, 1511438, 17000, 4, 1560438, 4000, 1586438, 30000, 2, 1573438, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 237594, 30000, 4, 1338125, 7000, 1338125, 27000, 1, 0, 2, 379594, 1338125, 0, 4, 1530438, 4000, 1556438, 30000, 0, 4, 94313, 4000, 130594, 30000], // 1920 / 188
     &[4, 247750, 4000, 273750, 30000, 2, 260750, 17000, 4, 282750, 4000, 319031, 30000, 2, 300891, 17000, 4, 323031, 4000, 349031, 30000, 2, 336031, 17000, 4, 353031, 4000, 379031, 30000, 2, 366031, 17000, 4, 383031, 4000, 409031, 30000, 2, 396031, 17000, 4, 1679594, 4000, 1705594, 30000, 2, 1692594, 17000, 4, 277750, 9000, 278750, 25000, 0, 0, 0, 4, 563031, 9000, 564031, 25000, 0, 0, 0, 4, 1709594, 7000, 1729594, 27000, 2, 1719594, 17000, 4, 1427281, 7000, 1497000, 27000, 2, 1462141, 17000, 4, 1497000, 10000, 1511000, 24000, 2, 1504000, 17000, 4, 1523000, 7000, 1593594, 27000, 2, 1558297, 17000, 4, 1593594, 10000, 1607594, 24000, 2, 1600594, 17000, 4, 1649594, 4000, 1675594, 30000, 2, 1662594, 17000, 4, 1733594, 4000, 1778000, 30000, 2, 1755797, 17000, 2, 426031, 30000, 4, 1427281, 7000, 1427281, 27000, 1, 0, 2, 568031, 1427281, 0, 4, 1619594, 4000, 1645594, 30000, 0, 4, 282750, 4000, 319031, 30000], // 1920 / 254
@@ -2989,35 +3349,23 @@ fn layout_menu_keeps_glyph_choices_open_and_escape_restores_the_button() {
 }
 
 #[test]
-fn sketch_header_keeps_the_editing_chip_inside_its_control_free_room() {
-    let ctx = crate::test_support::context();
-    for width in [240.0, 100.0, 70.0, 60.0, 42.0, 16.0] {
-        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, 28.0));
-        let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-            paint_sketch_header(ui.painter(), rect, "Model · Sketch 1", "Editing");
-        });
-        let texts: Vec<_> = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_string()).collect();
-        if width == 240.0 {
-            assert!(texts.iter().any(|text| text == "Model · Sketch 1"));
-        }
-        if width >= 70.0 {
-            assert!(texts.iter().any(|text| text == "Editing"), "width={width}: the state remains readable");
-        }
-        let chip = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Rect(shape) if shape.fill == Tokens::get().chip => Some(shape.rect),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(chip.height(), 18.0);
-        assert!(rect.contains_rect(chip), "width={width}: {chip:?} must leave header controls free");
-    }
-    for t in [Tokens::light(), Tokens::dark()] {
-        assert!(
-            solidcraft_theme::contrast_ratio(t.sketch_ink, t.sketch_soft) >= 4.5,
-            "sketch titles follow the theme's small-text contrast policy on their actual header surface"
-        );
-    }
+fn layout_menu_retains_window_details_and_unavailable_link_mode() {
+    let mut rig = TabsRig::with(Some(true));
+    rig.screen_height = 800.0;
+    rig.clear = true;
+    rig.layout = Some((2, 2));
+    rig.layout_details = true;
+    rig.frame(Vec::new());
+    rig.press(rig.at("view:layout"), egui::PointerButton::Primary);
+    rig.frame(Vec::new());
+    let (_, output) = rig.frame_output(Vec::new());
+    let text = |value: &str| output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == value));
+    assert!(text("This window — Window 1 · Display 1"));
+    assert!(text("Window 2 · Display 2"));
+    assert!(text("Both"), "the disabled camera-link mode remains visible before opening its choices");
+    rig.press(rig.at("menu:layout.link"), egui::PointerButton::Primary);
+    rig.frame(Vec::new());
+    rig.frame(Vec::new());
+    assert!(solidcraft_ui_registry::rect_of("layout.link.off").is_some(), "disabled choices remain inspectable");
+    assert!(rig.press(rig.at("layout.link.off"), egui::PointerButton::Primary).is_empty(), "inspection cannot change a disabled mode");
 }

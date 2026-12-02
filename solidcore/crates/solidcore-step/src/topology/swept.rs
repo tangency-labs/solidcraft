@@ -23,6 +23,7 @@ use solidcore_record::brep::{Curve as BCurve, Surface as BSurface};
 use super::{MAX_NESTING, R, frame, map_bspline_curve, unsupported, v3};
 use crate::assembly::SweptSurface;
 use crate::geom::{Axis1, Curve, P3, Placement, Surface};
+use solidcore::math::det;
 use solidcore_record::brep::Frame;
 use std::sync::Arc;
 
@@ -54,17 +55,17 @@ fn p3(v: Vec3) -> P3 {
 pub(super) fn hyperbola_spline(p: &Placement, a: f64, b: f64, t0: f64, t1: f64) -> BCurve {
     let n = (((t1 - t0) / HYPERBOLA_STEP).ceil() as usize).clamp(1, MAX_PIECES);
     let dt = (t1 - t0) / n as f64;
-    let w = (0.5 * dt).cosh();
+    let w = det::cosh(0.5 * dt);
     let at = |c: f64, s: f64| p.at(a * c, b * s, 0.0);
     let mut knots = vec![t0; 3];
-    let first = at(t0.cosh(), t0.sinh());
+    let first = at(det::cosh(t0), det::sinh(t0));
     let mut homogeneous = vec![[first[0], first[1], first[2], 1.0]];
     for i in 0..n {
         let ta = t0 + dt * i as f64;
         let (tm, tb) = (ta + 0.5 * dt, ta + dt);
-        let m = at(tm.cosh() / w, tm.sinh() / w);
+        let m = at(det::cosh(tm) / w, det::sinh(tm) / w);
         homogeneous.push([m[0] * w, m[1] * w, m[2] * w, w]);
-        let e = at(tb.cosh(), tb.sinh());
+        let e = at(det::cosh(tb), det::sinh(tb));
         homogeneous.push([e[0], e[1], e[2], 1.0]);
         let k = if i + 1 == n { t1 } else { tb };
         knots.extend([k, k]);
@@ -119,7 +120,7 @@ fn basis(c: &Curve) -> R<&Curve> {
 /// The conic angle of a point in the conic's plane.
 fn conic_angle(p: &Placement, radii: [f64; 2], q: Vec3) -> f64 {
     let d = q - v3(p.origin);
-    (d.dot(v3(p.y())) / radii[1]).atan2(d.dot(v3(p.ref_direction)) / radii[0])
+    det::atan2(d.dot(v3(p.y())) / radii[1], d.dot(v3(p.ref_direction)) / radii[0])
 }
 
 /// The STEP parameter of `q` (a point on, or projected into the plane of, a planar curve):
@@ -133,7 +134,7 @@ fn planar_param(c: &Curve, q: Vec3) -> Option<f64> {
         Curve::Line { origin, direction, magnitude } => (q - v3(*origin)).dot(v3(*direction)) / magnitude,
         Curve::Circle { position, radius } => conic_angle(position, [*radius; 2], q),
         Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => conic_angle(position, [*semi_axis_1, *semi_axis_2], q),
-        Curve::Hyperbola { position, semi_imag_axis, .. } => (local(position).1 / semi_imag_axis).asinh(),
+        Curve::Hyperbola { position, semi_imag_axis, .. } => det::asinh(local(position).1 / semi_imag_axis),
         Curve::Parabola { position, focal_dist } => local(position).1 / (2.0 * focal_dist),
         _ => return None,
     };
@@ -479,14 +480,14 @@ fn conic_side_arc(c: &Curve, o: Vec3, e: Vec3, near: f64, tube: Option<(f64, f64
     let (s0, m) = match tube {
         // The tube's centre lies along the circle's reference direction, on the side `e` is.
         Some((major, minor)) => (major * ca.signum(), minor.abs()),
-        None => ((v3(position.origin) - o).dot(e), ca.hypot(cb)),
+        None => ((v3(position.origin) - o).dot(e), det::hypot(ca, cb)),
     };
     let ratio = -s0 / m;
     if !(m > 0.0 && (-1.0..=1.0).contains(&ratio)) {
         return None;
     }
-    let half = ratio.acos();
-    let phi = cb.atan2(ca);
+    let half = det::acos(ratio);
+    let phi = det::atan2(cb, ca);
     let centre = phi + ((near - phi) / TAU).round() * TAU;
     (centre.is_finite() && half > 0.0).then_some((centre - half, centre + half))
 }
@@ -643,7 +644,7 @@ fn offset(s: BSurface, d: f64) -> R<BSurface> {
         BSurface::Cone { frame, radius_at_origin, half_angle } => {
             // The normal is (cos a, −sin a) in (radial, axial): the reference radius grows by
             // d / cos a, the angle stays.
-            let r = radius_at_origin + d / half_angle.cos();
+            let r = radius_at_origin + d / det::cos(half_angle);
             if !(r >= 0.0 && r.is_finite()) {
                 return bad("cone whose reference radius turns negative");
             }
@@ -726,18 +727,23 @@ fn step_profile(c: &BCurve) -> R<Option<Curve>> {
     }))
 }
 
-/// Samples a spline is checked at to be a circle.
+/// Samples a spline's angle round its circle is read at.
 const CIRCLE_SAMPLES: usize = 64;
 
 /// A rational B-spline that is exactly a circle or an arc of one, as that circle, its angle
 /// running the way the spline runs and starting at the spline's start, and the angle the spline
 /// sweeps (a full turn or more for one that closes); `None` for any other spline. The circle is
 /// the one through the spline's points at the start and a third and two thirds of the way along
-/// its parameter; every sample of the spline lies on it to within rounding (1e-9 of its size).
+/// its parameter. The whole spline lies on it, proved on its control points, not at samples
+/// ([`on_circle`]): to within 1e-9 of the spline's own size (its samples' spread, the same
+/// wherever the spline lies) plus the rounding of deciding it. The angle it sweeps is read at
+/// [`CIRCLE_SAMPLES`] + 1 samples a fraction of a turn apart. A non-finite sample, point or
+/// weight refuses.
 pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
-    b.weights.as_ref()?;
+    let weights = b.weights.as_ref()?;
     let (t0, t1) = b.domain()?;
     let at = |s: f64| b.point(t0 + (t1 - t0) * s).map(v3);
+    let samples: Vec<Vec3> = (0..=CIRCLE_SAMPLES).map(|k| at(k as f64 / CIRCLE_SAMPLES as f64)).collect::<Option<_>>()?;
     let (a, m, c) = (at(0.0)?, at(1.0 / 3.0)?, at(2.0 / 3.0)?);
     let (ab, ac) = (m - a, c - a);
     let n = ab.cross(ac);
@@ -751,14 +757,27 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
     let axis = n.normalized()?;
     let x = (a - centre).normalized()?;
     let y = axis.cross(x);
-    let reach = 1e-9 * (radius + centre.len());
-    let (mut swept, mut last) = (0.0, 0.0);
-    for k in 0..=CIRCLE_SAMPLES {
-        let d = at(k as f64 / CIRCLE_SAMPLES as f64)? - centre;
-        if !((d.len() - radius).abs() <= reach && d.dot(axis).abs() <= reach) {
+    // On the circle to 1e-9 of the spline's own size, its samples' spread, the same wherever it
+    // lies; not of the circle's radius and centre: three points of a spline that is nearly
+    // straight lie on a circle kilometres wide, 1e-9 of which is microns, and a sweep's straight
+    // seam microns off any circle was taken for one, about 4 µm off its face (#21379). The
+    // samples only measure the size; whether the spline is on the circle is proved on all of it.
+    let inf = f64::INFINITY;
+    let (mut lo, mut hi) = (Vec3 { x: inf, y: inf, z: inf }, Vec3 { x: -inf, y: -inf, z: -inf });
+    for p in &samples {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return None;
         }
-        let angle = d.dot(y).atan2(d.dot(x));
+        lo = Vec3 { x: lo.x.min(p.x), y: lo.y.min(p.y), z: lo.z.min(p.z) };
+        hi = Vec3 { x: hi.x.max(p.x), y: hi.y.max(p.y), z: hi.z.max(p.z) };
+    }
+    if !on_circle(b, weights, centre, axis, radius, 1e-9 * (hi - lo).len()) {
+        return None;
+    }
+    let (mut swept, mut last) = (0.0, 0.0);
+    for p in samples {
+        let d = p - centre;
+        let angle = det::atan2(d.dot(y), d.dot(x));
         let step = (angle - last + PI).rem_euclid(TAU) - PI;
         // Samples a fraction of a turn apart: a step back is not this spline's way round.
         if !(step >= -1e-9) {
@@ -767,7 +786,60 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
         swept += step;
         last = angle;
     }
+    // The arc must bow out of its chord by more than 1e-6 of the spline's size. A spline that
+    // straight lies within the proof's reach of a circle of almost any radius through three of
+    // its points, so that circle is not the spline's: a straight 3 mm edge was read as an arc
+    // of radius 8.8e8 mm, and its NURBS form's middle point, 1e9 mm out, made SMLib refuse the
+    // face (#20805). Refused, the spline stays the file's spline, which it is exactly.
+    let sagitta = 2.0 * radius * det::powi(det::sin(0.25 * swept.min(PI)), 2);
+    if !(sagitta > 1e-6 * (hi - lo).len()) {
+        return None;
+    }
     Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius }, swept))
+}
+
+/// Whether every point of the rational spline `b` (weights `weights`) lies within `reach` of the
+/// circle of `centre`, unit `axis` and `radius`, plus the rounding of deciding it, proved on the
+/// control points over the whole parameter range (`definitions-and-certificates.md` §7, "a check
+/// at sample points proves nothing"):
+/// - in the circle's plane: with positive weights each point of the spline is a convex
+///   combination of its control points, so none is further from the plane than the furthest of
+///   them; plus the rounding of that distance, γ_8 of the numbers it works on;
+/// - on the circle's sphere: by [`solidcore::eval::sphere::curve_on_sphere`], which proves
+///   `|H − C W|² − R² W²` on the Bézier pieces' Bernstein coefficients. A coefficient bound `F`
+///   holds the spline within `F / (W² R)` of the sphere, and `W` is at least the least weight
+///   `w_lo`, so its tolerance `rel_tol (R w_max)²` is set to hold it within `reach` (plus the
+///   rounding of the homogeneous points, γ_3 of the largest control point, and of the
+///   coefficients, which `curve_on_sphere` adds).
+///
+/// A weight that is not positive or a point that is not finite refuses.
+fn on_circle(b: &crate::geom::BSplineCurve, weights: &[f64], centre: Vec3, axis: Vec3, radius: f64, reach: f64) -> bool {
+    use solidcore::nurbs::math::gamma;
+    if weights.len() != b.points.len() || !weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+        return false;
+    }
+    let (mut w_lo, mut w_hi, mut far) = (f64::INFINITY, 0.0f64, 0.0f64);
+    for (p, w) in b.points.iter().zip(weights) {
+        let p = v3(*p);
+        let off = (p - centre).dot(axis).abs();
+        if !(off <= reach + gamma(8) * (p.len() + centre.len())) {
+            return false;
+        }
+        (w_lo, w_hi, far) = (w_lo.min(*w), w_hi.max(*w), far.max(p.len()));
+    }
+    let mut knots = Vec::new();
+    for (k, m) in b.knots.iter().zip(&b.multiplicities) {
+        knots.extend(std::iter::repeat_n(*k, *m));
+    }
+    let homogeneous = b.points.iter().zip(weights).map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w]).collect();
+    // The certificate takes clamped knots: an unclamped spline (a circle written periodically,
+    // its end knots single) is the same spline over its domain clamped there, exactly
+    // (tangency-labs/solidcore#3401).
+    let Ok((knots, homogeneous)) = crate::assembly::clamped(b.degree, knots, homogeneous) else { return false };
+    let curve = solidcore::eval::Curve::RationalSpline { knots, homogeneous };
+    let within = reach + gamma(3) * far * (w_hi / w_lo);
+    let rel_tol = within / radius * (w_lo / w_hi) * (w_lo / w_hi);
+    rel_tol.is_finite() && solidcore::eval::sphere::curve_on_sphere(&curve, p3(centre), radius, rel_tol).is_ok()
 }
 
 /// An extruded circle along its axis is a cylinder; a circle in a plane through the axis,
@@ -880,7 +952,7 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
 /// `rho tan a > 0`.
 fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
-    let cot = semi_angle.cos() / semi_angle.sin();
+    let cot = det::cos(semi_angle) / det::sin(semi_angle);
     let mut deviation = (radius * cot).abs();
     let mut widest: Option<(f64, f64)> = None;
     for p in &ext.points {
@@ -897,7 +969,7 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
         return None;
     }
     // The parameter radius at the widest boundary point (it keeps one sign off the apex).
-    *reversed ^= (radius + h * semi_angle.tan()) * semi_angle.tan() > 0.0;
+    *reversed ^= (radius + h * det::tan(semi_angle)) * det::tan(semi_angle) > 0.0;
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
 }
 

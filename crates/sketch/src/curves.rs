@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::record::Vec2;
 
 /// Polyline samples per spline span / conic / ellipse quarter.
 const SPAN_SAMPLES: usize = 24;
@@ -43,8 +43,8 @@ const ALONG_SAMPLES: usize = 64;
 /// the first one's start. Lines and arcs are measured exactly; other pieces over
 /// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
 /// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[solidcore_record::Seg2], at: f64) -> Option<Vec2> {
-    use solidcore_record::Seg2;
+pub fn point_along(segs: &[solidcraft_kernel::api::record::Seg2], at: f64) -> Option<Vec2> {
+    use solidcraft_kernel::api::record::Seg2;
     let first = segs.first()?;
     if !at.is_finite() {
         return None;
@@ -141,7 +141,7 @@ pub fn conic_polyline(a: Vec2, apex: Vec2, b: Vec2, rho: f64) -> Vec<Vec2> {
 /// Natural cubic interpolation through `p` (chord-length parameters): per span the cubic
 /// Hermite data (start, end, start tangent, end tangent) in span-parameter units.
 fn fit_spans(p: &[Vec2]) -> Vec<(Vec2, Vec2, Vec2, Vec2)> {
-    solidcore_ops::fit_projection::natural_spans(p).unwrap_or_default()
+    solidcraft_kernel::curves::natural_spans(p).unwrap_or_default()
 }
 
 fn hermite(p0: Vec2, p1: Vec2, t0: Vec2, t1: Vec2, s: f64) -> Vec2 {
@@ -190,7 +190,7 @@ pub fn spline_point(p: &[Vec2], control: bool, degree: u8, t: f64) -> Vec2 {
         return p.first().copied().unwrap_or_default();
     }
     if control {
-        return bspline_at(p, degree.clamp(1, solidcore_record::MAX_BEZIER_DEGREE as u8) as usize, t);
+        return bspline_at(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize, t);
     }
     let spans = fit_spans(p);
     let n = spans.len().max(1);
@@ -220,7 +220,7 @@ pub fn end_curvature(f: &dyn Fn(f64) -> Vec2, at_end: bool) -> Vec2 {
 
 /// The cubic Bézier pieces of a fit spline (exact: each span is a cubic Hermite).
 pub fn fit_beziers(p: &[Vec2]) -> Vec<[Vec2; 4]> {
-    solidcore_ops::fit_projection::fit_beziers(p, false).unwrap_or_default()
+    solidcraft_kernel::curves::fit_beziers(p, false).unwrap_or_default()
 }
 
 /// Fit pieces in the explicitly selected interpolation mode.
@@ -228,7 +228,7 @@ pub fn fit_beziers_mode(p: &[Vec2], periodic: bool) -> crate::model::Result<Vec<
     if periodic {
         crate::periodic_beziers(p)
     } else {
-        solidcore_ops::fit_projection::fit_beziers(p, false).map_err(|e| crate::SketchError::Invalid(e.to_string()))
+        solidcraft_kernel::curves::fit_beziers(p, false).map_err(|e| crate::SketchError::Invalid(e.to_string()))
     }
 }
 
@@ -707,7 +707,7 @@ pub fn spline_polyline(p: &[Vec2], control: bool, degree: u8) -> Vec<Vec2> {
         return p.to_vec();
     }
     if control {
-        return bspline_polyline(p, degree.clamp(1, solidcore_record::MAX_BEZIER_DEGREE as u8) as usize);
+        return bspline_polyline(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize);
     }
     let mut out = Vec::new();
     for (p0, p1, t0, t1) in fit_spans(p) {

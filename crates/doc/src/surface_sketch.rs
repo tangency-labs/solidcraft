@@ -66,7 +66,7 @@ pub enum SurfaceAttachment<'a> {
         /// The face, as an index in the attached body.
         face: usize,
         /// The chart, on the attached body's own record.
-        chart: Box<solidcore_ops::surface_chart::SurfaceChart<'a>>,
+        chart: Box<crate::kernel::surface_chart::SurfaceChart<'a>>,
     },
     /// The face is gone, or no longer carries this chart: why, for the user.
     Lost {
@@ -95,7 +95,7 @@ impl crate::Document {
             return lost("attached face no longer exists".into());
         };
         let chart = &surface.chart;
-        match solidcore_ops::surface_chart::SurfaceChart::from_axes(
+        match crate::kernel::surface_chart::SurfaceChart::from_axes(
             body.body.record(),
             face,
             chart.origin,
@@ -158,17 +158,14 @@ mod tests {
     /// and the same region, and a body that is gone is Lost rather than a stale chart.
     #[test]
     fn a_saved_chart_is_found_again_on_the_body() {
-        use crate::Dir;
         use crate::document::{FeatureKind, Operation};
-        use solidcore_ops::face_surface::{Exact, FaceSurface};
         use solidcore_record::Vec3;
-        use solidcore_record::brep::Surface;
 
         let mut doc = crate::Document::new("p");
         doc.add_feature(
             FeatureKind::Cylinder {
                 base: crate::point_expr(Vec3::ZERO),
-                axis: Dir(Vec3::Z),
+                axis: crate::dir_expr(Vec3::Z),
                 radius: "5".into(),
                 height: "10".into(),
                 operation: Operation::NewBody,
@@ -183,13 +180,11 @@ mod tests {
         let body = state.bodies.first().expect("a body");
         let record = body.body.record();
         let face = (0..record.faces.len())
-            .find(|&f| FaceSurface::of(record, f).is_ok_and(|s| matches!(s.exact(), Exact::Label(Surface::Cylinder { .. }))))
+            .find(|&f| matches!(crate::kernel::face_surface(&body.body, f), Some(crate::kernel::FaceSurface::Cylinder { .. })))
             .expect("a cylinder wall");
-        let on = FaceSurface::of(record, face).expect("a face surface");
-        let [[u0, u1], [v0, v1]] = on.domain();
-        let uv = [(u0 + u1) * 0.5, (v0 + v1) * 0.5];
-        let pick = on.point(uv).expect("a pick");
-        let built = solidcore_ops::surface_chart::SurfaceChart::build(record, face, pick, 1e-6).expect("a chart");
+        // A point on the wall of a radius-5, height-10 cylinder standing at the origin.
+        let pick = [5.0, 0.0, 5.0];
+        let built = crate::kernel::surface_chart::SurfaceChart::build(record, face, pick, 1e-6).expect("a chart");
         let axes = *built.chart();
         let target = doc.strong_face_target(body, face, Vec3::new(pick[0], pick[1], pick[2])).expect("a face target");
         let saved = SurfaceRef { target, chart: SurfaceChart { origin: axes.origin, u_axis: axes.u_axis, v_axis: axes.v_axis, tolerance: 1e-6 } };

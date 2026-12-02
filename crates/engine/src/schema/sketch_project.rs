@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::check::whole;
 use super::motion::require;
-use super::types::Point3;
+use super::types::{Direction3, Point3};
 use crate::cmd::{RefForm, ref_form};
 use crate::params;
 
@@ -176,6 +176,10 @@ fn refs_required(schema: &mut Schema) {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = refs_required)]
 pub struct ProjectParams {
+    /// Require a path for repeated sketch sources and refuse another placement of the receiving
+    /// component or a part inside it. Default: false, keep main's ordinary link for these inputs.
+    #[serde(default)]
+    pub strict_occurrence_references: bool,
     /// What to project: one reference or a list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProjectRefs")]
@@ -203,7 +207,12 @@ impl<'de> Deserialize<'de> for ProjectParams {
         let projection_link = read_link_flag(&o).map_err(|why| D::Error::custom(whole(why)))?;
         let (refs, reference) = read_refs(&o).map_err(|why| D::Error::custom(whole(why)))?;
         let construction = read_construction(&o).map_err(|why| D::Error::custom(whole(why)))?;
-        Ok(ProjectParams { refs, reference, projection_link, construction })
+        let strict_occurrence_references = match o.get("strict_occurrence_references") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(D::Error::custom(whole("`strict_occurrence_references` must be a boolean"))),
+        };
+        Ok(ProjectParams { strict_occurrence_references, refs, reference, projection_link, construction })
     }
 }
 
@@ -213,6 +222,10 @@ impl<'de> Deserialize<'de> for ProjectParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = refs_required)]
 pub struct IntersectParams {
+    /// Require a path for repeated sketch sources and refuse another placement of the receiving
+    /// component or a part inside it. Default: false, keep main's ordinary link for these inputs.
+    #[serde(default)]
+    pub strict_occurrence_references: bool,
     /// What to intersect with the sketch plane: one reference or a list (`{body}`, `{face}`,
     /// `{edge}` or `{sketch, curve}` are the forms that make sense here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,7 +253,12 @@ impl<'de> Deserialize<'de> for IntersectParams {
         let projection_link = read_link_flag(&o).map_err(|why| D::Error::custom(whole(why)))?;
         let (refs, reference) = read_refs(&o).map_err(|why| D::Error::custom(whole(why)))?;
         let construction = read_construction(&o).map_err(|why| D::Error::custom(whole(why)))?;
-        Ok(IntersectParams { refs, reference, projection_link, construction })
+        let strict_occurrence_references = match o.get("strict_occurrence_references") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(D::Error::custom(whole("`strict_occurrence_references` must be a boolean"))),
+        };
+        Ok(IntersectParams { strict_occurrence_references, refs, reference, projection_link, construction })
     }
 }
 
@@ -250,6 +268,10 @@ impl<'de> Deserialize<'de> for IntersectParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = refs_required)]
 pub struct Include3dParams {
+    /// Require a path for repeated sketch sources and refuse another placement of the receiving
+    /// component or a part inside it. Default: false, keep main's ordinary link for these inputs.
+    #[serde(default)]
+    pub strict_occurrence_references: bool,
     /// What to include: one reference or a list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProjectRefs")]
@@ -270,7 +292,12 @@ impl<'de> Deserialize<'de> for Include3dParams {
         let o = Map::<String, Value>::deserialize(d)?;
         let (refs, reference) = read_refs(&o).map_err(|why| D::Error::custom(whole(why)))?;
         let construction = read_construction(&o).map_err(|why| D::Error::custom(whole(why)))?;
-        Ok(Include3dParams { refs, reference, construction })
+        let strict_occurrence_references = match o.get("strict_occurrence_references") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(D::Error::custom(whole("`strict_occurrence_references` must be a boolean"))),
+        };
+        Ok(Include3dParams { strict_occurrence_references, refs, reference, construction })
     }
 }
 
@@ -284,7 +311,7 @@ macro_rules! point_with_message {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct $name(pub solidcore_record::Vec3);
+        pub struct $name(pub solidcraft_kernel::api::record::Vec3);
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -562,7 +589,11 @@ impl<'de> Deserialize<'de> for IsoDirection {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         let word = matches!(&v, Value::String(d) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v"));
-        if word || params::vec3(&v).is_some() { Ok(IsoDirection(v)) } else { Err(D::Error::custom(whole("`direction` must be u, v or [x,y,z]"))) }
+        if word || params::direction3(&v).is_some() {
+            Ok(IsoDirection(v))
+        } else {
+            Err(D::Error::custom(whole("`direction` must be u, v or [x,y,z]")))
+        }
     }
 }
 
@@ -571,10 +602,10 @@ impl JsonSchema for IsoDirection {
         "IsoDirection".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         json_schema!({
             "description": "u or v (any case): along the face's parametric direction; or a direction [x, y, z].",
-            "anyOf": [{"type": "string", "enum": ["u", "v", "U", "V"]}, point]
+            "anyOf": [{"type": "string", "enum": ["u", "v", "U", "V"]}, direction]
         })
     }
 }

@@ -67,6 +67,8 @@ pub enum StopReason {
     Stalled,
     /// The shared frame-work budget was exhausted after evaluating the initial residual.
     WorkBudget,
+    /// The work the solve ran for was cancelled ([`crate::cancel`]).
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -312,7 +314,7 @@ pub(crate) fn trial(record: Trial) {
 mod tests {
     use super::*;
     use crate::{Analysis, ConstraintKind, Hold, Sketch, solve_with};
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
 
     fn distance(x: f64) -> Sketch {
         let mut sk = Sketch::new();

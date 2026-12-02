@@ -7,14 +7,14 @@
 //! transliterated here rather than shared, so the planar solver's behaviour is untouched
 //! (`crates/sketch/src/solver.rs` receives no edits).
 
-use solidcore_ops::surface_chart::SurfaceChart as OpsChart;
+use solidcraft_kernel::surface_chart::SurfaceChart as OpsChart;
 
 /// Why a geodesic or an intrinsic length cannot be had: the seam crate's own type, so the sketch
 /// never re-declares the kernel's reasons and the words stay in one place.
-pub use solidcore_ops::GeodesicError as SurfaceGeodesicError;
+pub use solidcraft_kernel::GeodesicError as SurfaceGeodesicError;
 
 /// Where a chart point lies: the seam crate's own type, for the same reason.
-pub use solidcore_ops::surface_chart::Region as SurfaceRegion;
+pub use solidcraft_kernel::surface_chart::Region as SurfaceRegion;
 
 /// A geodesic between two chart points.
 #[derive(Clone, Debug, PartialEq)]

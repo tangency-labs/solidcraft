@@ -81,6 +81,9 @@ pub struct DetailSetting {
     pub label: String,
     pub value: DetailValue,
     pub enabled: bool,
+    /// The label on its own line above the control, which then takes the card's whole width: for
+    /// a label longer than the label column.
+    pub stacked: bool,
 }
 
 pub struct DetailKey {
@@ -151,9 +154,19 @@ pub fn patterned_swatch(ui: &mut Ui, colour: egui::Color32, pattern: bool, patte
 }
 
 pub fn setting(ui: &mut Ui, field: &DetailSetting, focus: bool) -> Option<DetailEvent> {
+    if field.stacked {
+        let t = Tokens::get();
+        ui.add(egui::Label::new(RichText::new(&field.label).size(t.font_label).color(t.form_ink)).wrap());
+        // No label column: the control takes the whole width under its label.
+        return super::settings_form(ui, 0.0, |ui| setting_row(ui, field, "", focus));
+    }
+    setting_row(ui, field, &field.label, focus)
+}
+
+fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> Option<DetailEvent> {
     let mut value = field.value.clone();
     let mut changed = false;
-    super::row(ui, &field.label, |ui| {
+    super::row(ui, label, |ui| {
         ui.add_enabled_ui(field.enabled, |ui| {
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
             let response = match &mut value {
@@ -268,7 +281,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 if !description.settings.is_empty() {
-                    heading(ui, solidcraft_ui_text::tr("ui.details_settings"));
+                    heading(ui, solidcraft_ui_text::tr_by_id("ui.details_settings"));
                     super::settings_form(ui, t.form_label_width, |ui| {
                         for field in &description.settings {
                             ui.push_id(&field.id, |ui| {
@@ -280,7 +293,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     });
                 }
                 if !description.key.is_empty() {
-                    heading(ui, solidcraft_ui_text::tr("ui.details_key"));
+                    heading(ui, solidcraft_ui_text::tr_by_id("ui.details_key"));
                     for row in &description.key {
                         ui.horizontal(|ui| {
                             patterned_swatch(ui, row.colour, row.pattern, row.pattern_colour);
@@ -317,7 +330,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                         let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
                                         let response = ui
                                             .push_id(&row.id, |ui| {
-                                                super::icon_button_at(ui, rect, "fit", solidcraft_ui_text::tr("ui.details_target"))
+                                                super::icon_button_at(ui, rect, "fit", solidcraft_ui_text::tr_by_id("ui.details_target"))
                                             })
                                             .inner;
                                         remember_control(ui, response.id);
@@ -344,7 +357,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                         }
                     }
                 } else if !description.readout.is_empty() {
-                    heading(ui, solidcraft_ui_text::tr("ui.details_readout"));
+                    heading(ui, solidcraft_ui_text::tr_by_id("ui.details_readout"));
                     let expanded_id = ui.make_persistent_id((id, "all_readout"));
                     let expanded = ui.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
                     let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.0).flex()];

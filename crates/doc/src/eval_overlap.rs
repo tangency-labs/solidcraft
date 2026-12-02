@@ -7,9 +7,24 @@
 //! cache entries are held until then, and a refusal takes the evaluation back to the refused
 //! feature, which then fails with the check's error and warnings, as it did when the check ran
 //! in line. The results are the same either way; only the time differs.
+//!
+//! A window's evaluation does not wait for the checks still running when its last feature is
+//! done ([`Pending`], `Model::set_background_checks`): the results show at once, and the checks
+//! end beside the window. Their cache entries are held until then, a save keeps no model while
+//! they run, and the next evaluation waits for them first. A refusal marks the refused feature and
+//! every result after it stale and is carried into the next evaluation ([`Carried`]), which fails
+//! that feature, on the same inputs, with the check's error and warnings, as the evaluation that
+//! waited would have.
+//!
+//! A window shows the checks as one operation with how far they are ([`Pending::progress`]) and a
+//! Cancel ([`Pending::cancel`]). A cancelled batch keeps nothing it found and holds no cache entry
+//! for the results that waited on it: the next evaluation checks those features again.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use solidcraft_kernel as kernel;
 
@@ -17,20 +32,25 @@ use super::{CacheEntry, EvalCache, FeatureResult, KeptSlot, ModelBody, ModelStat
 
 /// The evaluation's loop state just before a feature was evaluated: what a refusal of its check
 /// puts back before evaluating it again.
+#[derive(Default)]
 pub(super) struct Saved {
     pub state: Arc<ModelState>,
     pub reserved: std::collections::BTreeSet<String>,
     pub out_len: usize,
     pub reuse: bool,
     pub prev_fp: u64,
-    /// The features' own inputs so far, without where they are placed (#17310).
-    pub geo: u64,
     pub recomputed: usize,
     pub restored: usize,
     pub poses: HashMap<u64, u64>,
+    pub component_keys: HashMap<u64, u64>,
     pub moved: Vec<(u64, Vec<ModelBody>)>,
     pub failed: HashMap<u64, (String, String)>,
-    pub rolled_results: HashMap<u64, (u64, FeatureResult)>,
+    pub rolled_results: HashMap<u64, (u64, Option<u64>, FeatureResult)>,
+    pub occurrence_transforms: Option<Vec<crate::Mat>>,
+    pub joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
+    pub joints_dirty: bool,
+    pub all_joints_resolved: bool,
+    pub resolved_joints: std::collections::BTreeMap<u64, crate::CapturedJoint>,
 }
 
 /// How a feature whose check refused its bodies ends: as the check in line ended it.
@@ -46,15 +66,103 @@ pub(super) struct Failure {
 /// A check that refused feature `index`'s bodies.
 pub(super) struct Refused {
     pub index: usize,
+    /// The refused feature and its cache key: the inputs its check refused.
+    pub id: u64,
+    pub key: u64,
     pub saved: Saved,
     pub failure: Failure,
 }
 
 struct Running {
     index: usize,
+    id: u64,
+    key: u64,
     saved: Saved,
     failure: Failure,
     done: std::thread::JoinHandle<kernel::Result<()>>,
+}
+
+/// What settling a batch of feature checks found.
+pub(super) enum Settlement {
+    /// The first check that refused its feature's bodies.
+    Refused(Box<Refused>),
+    /// The window cancelled the checks: what they found is not kept, and the features are
+    /// checked again by the next evaluation.
+    Cancelled { from: usize },
+}
+
+/// What a batch of checks ended with, as the model takes it: nothing wrong, a refusal to carry
+/// into the next evaluation, or a cancel that makes those features be checked again.
+#[derive(Clone)]
+pub(super) enum Outcome {
+    Passed,
+    Refused(Box<Carried>),
+    Cancelled { from: usize },
+}
+
+/// A batch of checks' stop and progress, shared by the checks and the window's operations row.
+struct CheckCancel {
+    serial: u64,
+    /// When the batch began: its row waits a second before it shows (so a short batch does not
+    /// flash over the view after every edit).
+    started: web_time::Instant,
+    stop: kernel::Stop,
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+/// A new check batch's number, which names its row in the operations panel.
+static NEXT_CHECK_RUN: AtomicU64 = AtomicU64::new(1);
+
+impl CheckCancel {
+    fn new() -> CheckCancel {
+        CheckCancel {
+            serial: NEXT_CHECK_RUN.fetch_add(1, Ordering::Relaxed),
+            started: web_time::Instant::now(),
+            stop: kernel::Stop::new(),
+            done: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        }
+    }
+
+    /// A batch that began `age` ago: tests use one older than the row's threshold.
+    fn started_ago(age: std::time::Duration) -> CheckCancel {
+        CheckCancel { started: web_time::Instant::now() - age, ..CheckCancel::new() }
+    }
+
+    /// One feature's check started.
+    fn check_started(&self) {
+        self.total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One feature's check ended.
+    fn finished(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn cancel(&self) {
+        self.stop.stop();
+    }
+
+    fn cancelled(&self) -> bool {
+        self.stop.is_stopped()
+    }
+
+    /// (run number, checks done, checks started, cancelling, how long the batch has run).
+    fn progress(&self) -> (u64, usize, usize, bool, std::time::Duration) {
+        let total = self.total.load(Ordering::Relaxed);
+        (self.serial, self.done.load(Ordering::Relaxed).min(total), total, self.cancelled(), self.started.elapsed())
+    }
+}
+
+/// Counts a check as done when its worker ends, whether it passed, refused, was stopped or
+/// panicked. It is created only by the branch that runs the check, so it counts once.
+struct Finished(Arc<CheckCancel>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.finished();
+    }
 }
 
 pub(super) struct Checks {
@@ -66,42 +174,55 @@ pub(super) struct Checks {
     held: Vec<(usize, CacheEntry)>,
     /// Features whose check refused their bodies, to fail again as it did.
     refused: HashMap<usize, Failure>,
+    /// The batch's stop and progress, shared with the window once the evaluation returns.
+    cancel: Arc<CheckCancel>,
 }
+
+/// Most feature checks running beside the evaluation at once. Leaving one slot of SMLib's
+/// 8-kernel pool for the evaluation thread prevents high-core machines from multiplying peak live
+/// B-rep memory and thrashing the kernel pool by dropping warm `CheckMemo` instances.
+const MAX_OVERLAP_CHECKS: usize = 7;
 
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Checks {
             on: validation == kernel::Validation::EachFeature && cores > 1,
-            most: cores.saturating_sub(1).max(1),
+            most: cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS),
             running: VecDeque::new(),
             held: Vec::new(),
             refused: HashMap::new(),
+            cancel: Arc::new(CheckCancel::new()),
         }
     }
 
     /// The check of the bodies `after` adds to `before`, detached from them so it can run beside
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
     pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
+        // The detached checks keep this token, so the window's Cancel stops them too (and the
+        // evaluation's own token still does).
         self.on.then(|| {
-            after
-                .bodies
-                .iter()
-                .filter(|b| !before.bodies.iter().any(|old| old.body.same_shape(&b.body)))
-                .filter(|b| {
-                    let reused = super::checked_thread_output(&b.body);
-                    #[cfg(test)]
-                    if reused {
-                        super::cost_tests::count(|c| c.reused_checks += 1);
-                    }
-                    !reused
-                })
-                .map(|b| {
-                    #[cfg(test)]
-                    super::cost_tests::count(|c| c.detached_checks += 1);
-                    (b.name.clone(), kernel::detach_kept(&b.body))
-                })
-                .collect()
+            self.cancel.stop.within(|| {
+                let prior = super::ShapeIndex::new(&before.bodies);
+                after
+                    .bodies
+                    .iter()
+                    .filter(|b| !prior.contains(&b.body))
+                    .filter(|b| {
+                        let reused = super::checked_thread_output(&b.body);
+                        #[cfg(test)]
+                        if reused {
+                            super::cost_tests::count(|c| c.reused_checks += 1);
+                        }
+                        !reused
+                    })
+                    .map(|b| {
+                        #[cfg(test)]
+                        super::cost_tests::count(|c| c.detached_checks += 1);
+                        (b.name.clone(), kernel::detach_kept(&b.body))
+                    })
+                    .collect()
+            })
         })
     }
 
@@ -117,29 +238,43 @@ impl Checks {
 
     /// Runs `check`, feature `index`'s check, on a thread of its own. `Err`: no thread could
     /// start, and this is the check's own result, made here.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         index: usize,
+        id: u64,
+        key: u64,
         saved: Saved,
         failure: Failure,
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
+        self.cancel.check_started();
         // Taken by whichever runs it: the thread, or this one when the thread cannot start.
         let shared = Arc::new(Mutex::new(Some(check)));
         let taken = shared.clone();
-        let started = kernel::kernel_thread("feature-check").spawn(move || match taken.lock().ok().and_then(|mut c| c.take()) {
-            Some(check) => check(),
-            None => Ok(()),
+        let stop = self.cancel.stop.clone();
+        let finished = self.cancel.clone();
+        let started = kernel::kernel_thread("feature-check").spawn(move || {
+            stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                Some(check) => {
+                    let _finished = Finished(finished.clone());
+                    check()
+                }
+                None => Ok(()),
+            })
         });
         match started {
             Ok(done) => {
-                self.running.push_back(Running { index, saved, failure, done });
+                self.running.push_back(Running { index, id, key, saved, failure, done });
                 Ok(())
             }
-            Err(_) => match shared.lock().ok().and_then(|mut c| c.take()) {
-                Some(check) => check(),
+            Err(_) => self.cancel.stop.within(|| match shared.lock().ok().and_then(|mut c| c.take()) {
+                Some(check) => {
+                    let _finished = Finished(self.cancel.clone());
+                    check()
+                }
                 None => Ok(()),
-            },
+            }),
         }
     }
 
@@ -155,7 +290,20 @@ impl Checks {
     /// Takes the checks that ended (all of them with `wait`, or while too many run), in order:
     /// the first that refused, with what it puts back. Cache entries are stored as the checks
     /// before them pass.
-    pub fn settle(&mut self, wait: bool, cache: &Mutex<EvalCache>, kept: &KeptSlot) -> Option<Refused> {
+    pub fn settle(&mut self, wait: bool, cache: &Mutex<EvalCache>, kept: &KeptSlot) -> Option<Settlement> {
+        // Cancelled: wait for the checks to notice (when the caller waits, or once they have all
+        // ended), drop what they held, and tell the model to check those features again.
+        if self.cancel.cancelled() {
+            if !(wait || self.ended()) {
+                return None;
+            }
+            let from = self.running.front().map_or(0, |r| r.index);
+            while let Some(r) = self.running.pop_front() {
+                let _ = r.done.join();
+            }
+            self.held.clear();
+            return Some(Settlement::Cancelled { from });
+        }
         while let Some(front) = self.running.front() {
             if !(wait || self.running.len() > self.most || front.done.is_finished()) {
                 break;
@@ -165,12 +313,24 @@ impl Checks {
                 Ok(check) => check,
                 Err(_) => Err(kernel::KernelError::Internal(format!("{}: the check's thread stopped", r.index))),
             };
+            // A cancel that arrived while the check was being joined: it wins over a refusal.
+            if self.cancel.cancelled() {
+                self.running.clear();
+                self.held.clear();
+                return Some(Settlement::Cancelled { from: r.index });
+            }
             if let Err(error) = passed {
                 // What came after it was evaluated on bodies the check refuses: none of it stands.
                 // The checks still running are left to end on their own.
                 self.running.clear();
                 self.held.retain(|(i, _)| *i < r.index);
-                return Some(Refused { index: r.index, saved: r.saved, failure: Failure { error, ..r.failure } });
+                return Some(Settlement::Refused(Box::new(Refused {
+                    index: r.index,
+                    id: r.id,
+                    key: r.key,
+                    saved: r.saved,
+                    failure: Failure { error, ..r.failure },
+                })));
             }
             let upto = self.running.front().map_or(usize::MAX, |next| next.index);
             for (i, entry) in std::mem::take(&mut self.held) {
@@ -184,9 +344,165 @@ impl Checks {
         None
     }
 
+    /// A batch of one check that waits until the returned function runs, or the batch is
+    /// cancelled: for callers' tests of what happens while feature checks are under way.
+    #[doc(hidden)]
+    pub fn running_for_tests(age: std::time::Duration) -> (Checks, impl FnOnce() + Send) {
+        let mut checks = Checks::new(kernel::Validation::EachFeature);
+        checks.on = true;
+        checks.cancel = Arc::new(CheckCancel::started_ago(age));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let end = move || {
+            let _ = tx.send(());
+        };
+        let stop = checks.cancel.stop.clone();
+        let _ = checks.start(
+            0,
+            0,
+            0,
+            Saved::default(),
+            Failure { error: kernel::KernelError::Failed("test check".into()), warning: None, import_report: None, repair: None, ms: 0.0 },
+            move || loop {
+                if stop.is_stopped() {
+                    return Err(kernel::KernelError::Failed("the check was stopped".into()));
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            },
+        );
+        (checks, end)
+    }
+
     /// Feature `index`'s check refused its bodies: it ends with `failure` when evaluated again.
     pub fn refuse(&mut self, index: usize, failure: Failure) {
         self.refused.insert(index, failure);
+    }
+
+    /// A check is still running.
+    pub fn running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    /// Every check started has ended (its thread is done): settling them waits for nothing.
+    fn ended(&self) -> bool {
+        self.running.iter().all(|r| r.done.is_finished())
+    }
+}
+
+/// A check refusal an evaluation that did not wait for its checks left to the next one: the
+/// feature `id` on the inputs of cache key `key` ends with `failure`.
+#[derive(Clone)]
+pub(super) struct Carried {
+    pub id: u64,
+    pub key: u64,
+    pub failure: Failure,
+}
+
+impl std::fmt::Debug for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Carried {{ id: {}, key: {:x}, error: {} }}", self.id, self.key, self.failure.error)
+    }
+}
+
+/// The checks an evaluation left running when it returned ([`Checks::running`]), shared by the
+/// model and its copies: whichever settles them first stores the cache entries that waited for
+/// them, and each takes the same outcome.
+pub(super) struct Pending {
+    state: Mutex<PendingState>,
+    /// Woken when the settling ends ([`PendingState::Settling`]).
+    settled: std::sync::Condvar,
+    /// The batch's stop and progress, reachable while `Checks` is being settled outside the lock.
+    cancel: Arc<CheckCancel>,
+}
+
+enum PendingState {
+    Running(Checks),
+    /// A caller is settling them, outside the lock (it waits for checks still running).
+    Settling,
+    /// Every check ended: what they found.
+    Ended(Outcome),
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pending")
+    }
+}
+
+impl Pending {
+    pub fn new(checks: Checks) -> Arc<Pending> {
+        let cancel = checks.cancel.clone();
+        Arc::new(Pending { state: Mutex::new(PendingState::Running(checks)), settled: std::sync::Condvar::new(), cancel })
+    }
+
+    /// (run number, checks done, checks started, cancelling, how long the batch has run), or
+    /// `None` once the batch ended (its outcome is taken by [`Pending::outcome`]).
+    pub fn progress(&self) -> Option<(u64, usize, usize, bool, std::time::Duration)> {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            PendingState::Ended(_) => None,
+            PendingState::Running(_) | PendingState::Settling => Some(self.cancel.progress()),
+        }
+    }
+
+    /// Stop the batch at its next check: what it found is not kept, and the model checks those
+    /// features again by the next evaluation.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.cancelled()
+    }
+
+    /// Once every check has ended (waiting for them with `wait`): `Some` of the first refusal, if
+    /// one refused. `None` while a check runs and `wait` is false. The cache entries held for the
+    /// checks go into `cache` as the checks before them pass, as [`Checks::settle`] stores them.
+    ///
+    /// The lock is never held while a check is waited for: the caller that settles takes the
+    /// checks out and settles them outside it. Meanwhile a caller that does not wait is answered
+    /// at once (`None`), and one that waits waits for that settling to end, then takes its
+    /// outcome.
+    pub fn outcome(&self, wait: bool, cache: &Mutex<EvalCache>, kept: &KeptSlot) -> Option<Outcome> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let settling = match &*state {
+                PendingState::Ended(outcome) => return Some(outcome.clone()),
+                PendingState::Settling => {
+                    if !wait {
+                        return None;
+                    }
+                    true
+                }
+                PendingState::Running(checks) => {
+                    if !(wait || checks.ended()) {
+                        return None;
+                    }
+                    false
+                }
+            };
+            if settling {
+                state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let PendingState::Running(mut checks) = std::mem::replace(&mut *state, PendingState::Settling) else {
+                return None;
+            };
+            drop(state);
+            let outcome = match checks.settle(true, cache, kept) {
+                Some(Settlement::Refused(r)) => {
+                    let r = *r;
+                    Outcome::Refused(Box::new(Carried { id: r.id, key: r.key, failure: r.failure }))
+                }
+                Some(Settlement::Cancelled { from }) => Outcome::Cancelled { from },
+                None => Outcome::Passed,
+            };
+            let mut done = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *done = PendingState::Ended(outcome.clone());
+            self.settled.notify_all();
+            return Some(outcome);
+        }
     }
 }
 
@@ -203,13 +519,18 @@ mod tests {
             out_len: 0,
             reuse: false,
             prev_fp: 0,
-            geo: 0,
             recomputed: 0,
             restored: 0,
             poses: HashMap::new(),
+            component_keys: HashMap::new(),
             moved: Vec::new(),
             failed: HashMap::new(),
             rolled_results: HashMap::new(),
+            occurrence_transforms: None,
+            joint_states: None,
+            joints_dirty: false,
+            all_joints_resolved: true,
+            resolved_joints: Default::default(),
         }
     }
 
@@ -232,7 +553,7 @@ mod tests {
     }
 
     fn checks() -> Checks {
-        Checks { on: true, most: 4, running: VecDeque::new(), held: Vec::new(), refused: HashMap::new() }
+        Checks { on: true, most: 4, running: VecDeque::new(), held: Vec::new(), refused: HashMap::new(), cancel: Arc::new(CheckCancel::new()) }
     }
 
     /// Only an exact checked shape is excluded before detaching can copy its native form.
@@ -290,13 +611,16 @@ mod tests {
     fn a_refused_check_takes_back_what_came_after_it() {
         let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
         let mut c = checks();
-        assert!(c.start(0, saved(), failure(), later(Ok(()))).is_ok());
+        assert!(c.start(0, 100, 10, saved(), failure(), later(Ok(()))).is_ok());
         c.store(0, entry(10), &cache, &kept);
-        assert!(c.start(1, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
+        assert!(c.start(1, 101, 11, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
         c.store(1, entry(11), &cache, &kept);
         c.store(2, entry(12), &cache, &kept);
         assert!(cache.lock().unwrap().is_empty(), "held while the checks run");
-        let refused = c.settle(true, &cache, &kept).expect("the second check refuses");
+        let Settlement::Refused(refused) = c.settle(true, &cache, &kept).expect("the second check refuses") else {
+            panic!("the second check refuses")
+        };
+        let refused = *refused;
         assert_eq!(refused.index, 1);
         assert_eq!(refused.failure.error, KernelError::Failed("refused".into()));
         assert_eq!(refused.failure.warning.as_deref(), Some("kept"));
@@ -309,6 +633,182 @@ mod tests {
         assert!(c.settle(true, &cache, &kept).is_none());
     }
 
+    /// The batch counts the checks started and ended, for the operations panel's row.
+    #[test]
+    fn progress_counts_started_and_finished_checks() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let mut c = checks();
+        let (serial, done, total, cancelling, _) = c.cancel.progress();
+        assert!(serial > 0);
+        assert_eq!((done, total, cancelling), (0, 0, false));
+        assert!(c.start(0, 100, 10, saved(), failure(), later(Ok(()))).is_ok());
+        assert!(c.start(1, 101, 11, saved(), failure(), later(Ok(()))).is_ok());
+        let (_, done, total, cancelling, _) = c.cancel.progress();
+        assert_eq!((done, total, cancelling), (0, 2, false), "started, not ended");
+        assert!(c.settle(true, &cache, &kept).is_none());
+        let (_, done, total, cancelling, _) = c.cancel.progress();
+        assert_eq!((done, total, cancelling), (2, 2, false));
+    }
+
+    /// A cancelled batch is not a refusal: it stops the checks, drops what they held for the
+    /// features after them, and says from which feature the results are to be checked again.
+    #[test]
+    fn a_cancelled_batch_is_not_a_refusal_and_drops_held_results() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let mut c = checks();
+        let stop = c.cancel.stop.clone();
+        assert!(
+            c.start(0, 100, 10, saved(), failure(), move || {
+                while !stop.is_stopped() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(KernelError::Failed("the check was stopped".into()))
+            })
+            .is_ok()
+        );
+        c.store(0, entry(10), &cache, &kept);
+        assert!(c.running());
+        assert_eq!((c.cancel.progress().1, c.cancel.progress().2, c.cancel.progress().3), (0, 1, false));
+        c.cancel.cancel();
+        assert!(c.cancel.cancelled(), "the row says it is stopping");
+        let Settlement::Cancelled { from } = c.settle(true, &cache, &kept).expect("cancelled") else { panic!("cancelled") };
+        assert_eq!(from, 0);
+        assert!(cache.lock().unwrap().is_empty(), "the held result is dropped, to be checked again");
+        assert!(!c.running());
+        assert_eq!((c.cancel.progress().1, c.cancel.progress().2), (1, 1));
+    }
+
+    /// Checks an evaluation left running ([`Pending`]): nothing is settled while they run unless
+    /// asked to wait; then the results held for them are stored as the checks before them pass,
+    /// and the first refusal is the outcome, naming its feature and the inputs it refused, for
+    /// every model sharing them.
+    #[test]
+    fn checks_left_running_settle_once_with_the_first_refusal() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let mut c = checks();
+        let slow = |r: kernel::Result<()>| {
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                r
+            }
+        };
+        assert!(c.start(0, 100, 10, saved(), failure(), slow(Ok(()))).is_ok());
+        c.store(0, entry(10), &cache, &kept);
+        assert!(c.start(1, 101, 11, saved(), failure(), slow(Err(KernelError::Failed("refused".into())))).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        c.store(2, entry(12), &cache, &kept);
+        assert!(c.running());
+        let pending = Pending::new(c);
+        assert!(pending.outcome(false, &cache, &kept).is_none(), "still running: nothing settled");
+        assert!(cache.lock().unwrap().is_empty());
+        let Outcome::Refused(refused) = pending.outcome(true, &cache, &kept).expect("ended") else { panic!("the second check refuses") };
+        assert_eq!((refused.id, refused.key), (101, 11));
+        assert_eq!(refused.failure.error, KernelError::Failed("refused".into()));
+        assert_eq!(refused.failure.warning.as_deref(), Some("kept"));
+        {
+            let m = cache.lock().unwrap();
+            assert!(m.states.map.contains_key(&10) && !m.states.map.contains_key(&11) && !m.states.map.contains_key(&12));
+        }
+        // A copy sharing them takes the same outcome.
+        let Outcome::Refused(again) = pending.outcome(false, &cache, &kept).expect("ended") else { panic!("refused") };
+        assert_eq!((again.id, again.key), (101, 11));
+    }
+
+    /// A design whose join SMLib's check refuses: a box joined to an imported block with one
+    /// edge off its face (the block already fails the check).
+    fn refused_join() -> crate::Document {
+        let mut doc = crate::Document::new("refused join");
+        let step: Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+        let kind =
+            crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        doc.add_feature(kind, Some("Block")).unwrap();
+        doc
+    }
+
+    /// What an evaluation leaves to compare by: each feature's id, error and warning, and the
+    /// bodies after the last one with their volumes. An import's warning is left out: its own
+    /// check of the parts runs on after the import shows and joins the warning when settled,
+    /// whenever that is (`Model::settle_import_checks`), which is not what this compares.
+    fn outcome_of(m: &super::super::Model) -> Vec<String> {
+        let mut out: Vec<String> = m
+            .results
+            .iter()
+            .map(|r| {
+                let warning = if r.import_report.is_some() || r.warning.as_deref().is_some_and(|w| w.starts_with("solid '")) {
+                    None
+                } else {
+                    r.warning.clone()
+                };
+                format!("{} {:?} {warning:?} stale {}", r.id, r.error, r.stale)
+            })
+            .collect();
+        for b in &m.state().bodies {
+            let v = kernel::measure(&b.body).map(|p| format!("{:.9}", p.volume)).unwrap_or_default();
+            out.push(format!("{} {v}", b.name));
+        }
+        out
+    }
+
+    /// The window's evaluation shows its results before the checks of its last features end
+    /// (`Model::set_background_checks`). Settled, and evaluated again where a check refused,
+    /// it ends with the results, errors and warnings of the evaluation that waited for them,
+    /// for a design whose features pass and for one whose join the check refuses. While a check
+    /// runs, a save keeps no model.
+    #[test]
+    fn checks_left_running_end_as_the_evaluation_that_waited() {
+        use super::super::Model;
+        let good = {
+            let mut doc = crate::Document::new("good");
+            for i in 0..4 {
+                let kind = crate::FeatureKind::Box {
+                    corner: crate::point_expr(solidcore_record::Vec3::new(i as f64 * 5.0, 0.0, 0.0)),
+                    length: "8".into(),
+                    width: "8".into(),
+                    height: "8".into(),
+                    operation: if i == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
+                    centred: false,
+                    turn: None,
+                };
+                doc.add_feature(kind, None).unwrap();
+            }
+            doc
+        };
+        let mut refused = refused_join();
+        refused
+            .add_feature(
+                crate::FeatureKind::Box {
+                    corner: crate::point_expr(solidcore_record::Vec3::new(15.0, 25.0, 5.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::Join,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Join"),
+            )
+            .unwrap();
+        for (name, doc) in [("good", &good), ("refused", &refused)] {
+            let mut waited = Model::new();
+            waited.evaluate(doc);
+            let mut shown = Model::new();
+            shown.set_background_checks(true);
+            shown.evaluate(doc);
+            if shown.checking_features() {
+                assert!(shown.saved(doc).is_none(), "{name}: no model is kept while a check runs");
+            }
+            if shown.settle_feature_checks(true) {
+                assert!(shown.is_stale(), "{name}: a refusal leaves the results stale until evaluated");
+                shown.evaluate(doc);
+            }
+            assert!(!shown.checking_features() && !shown.settle_feature_checks(false));
+            assert_eq!(outcome_of(&shown), outcome_of(&waited), "{name}");
+            // The cache holds what the checks passed: evaluated again, nothing is computed.
+            shown.evaluate(doc);
+            assert_eq!(outcome_of(&shown), outcome_of(&waited), "{name}");
+        }
+    }
+
     /// With no check running a result is stored at once; once the checks pass, so is every
     /// result that waited for them.
     #[test]
@@ -317,10 +817,16 @@ mod tests {
         let mut c = checks();
         c.store(0, entry(10), &cache, &kept);
         assert_eq!(cache.lock().unwrap().len(), 1);
-        assert!(c.start(1, saved(), failure(), later(Ok(()))).is_ok());
+        assert!(c.start(1, 101, 11, saved(), failure(), later(Ok(()))).is_ok());
         c.store(1, entry(11), &cache, &kept);
         c.store(2, entry(12), &cache, &kept);
         assert!(c.settle(true, &cache, &kept).is_none());
         assert_eq!(cache.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn overlap_checks_are_capped_to_pool_size() {
+        let c = Checks::new(kernel::Validation::EachFeature);
+        assert!(c.most >= 1 && c.most <= MAX_OVERLAP_CHECKS, "most={} exceeds cap {}", c.most, MAX_OVERLAP_CHECKS);
     }
 }

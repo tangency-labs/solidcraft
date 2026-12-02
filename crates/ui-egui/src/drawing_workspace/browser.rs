@@ -20,6 +20,7 @@ use super::{active_sheet, edit_object, open_sheet_menu, select_sheet};
 pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let t = Tokens::get();
     rows.ui().add_space(t.space_4);
+    picker(app, rows.ui());
     if let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() {
         let key = format!("drawing:browser:{}", encode(drawing.id));
         if branch(app, rows, &key, Row { icon: "ws_drawing", label: &drawing.name, name: true, ..Row::default() }, true) {
@@ -46,6 +47,49 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
         }
     }
     rows.ui().add_space(t.space_4);
+}
+
+/// The design's drawings as a drop-down above the tree, once it has one: the open drawing's
+/// name (New drawing… while the setup page shows), listing every drawing to open in its place,
+/// and New drawing… to make another from the setup page.
+fn picker(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if app.session.doc.drawings.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    let drawings: Vec<(u64, String)> = app.session.doc.drawings.iter().map(|d| (d.id, d.name.clone())).collect();
+    let open = app.session.open_drawing;
+    let new = app.tr_label("ui.drawing_picker.new").to_string();
+    let current = drawings.iter().find(|(id, _)| Some(*id) == open).map_or(new.as_str(), |(_, name)| name.as_str()).to_string();
+    let mut picked = None;
+    let mut make = false;
+    let combo = ui
+        .horizontal(|ui| {
+            ui.add_space(t.space_8);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            crate::ui_kit::dropdown_menu(ui, "drawing_picker", &current, |ui| {
+                for (id, name) in &drawings {
+                    let key = encode(*id);
+                    let choice = crate::ui_kit::list_picker(ui, &key, name, open == Some(*id));
+                    crate::scenario::publish_target(&format!("drawing:picker:{key}"), choice.rect);
+                    if choice.clicked() {
+                        picked = Some(*id);
+                    }
+                }
+                ui.separator();
+                let choice = crate::ui_kit::list_picker(ui, "new", &new, false);
+                crate::scenario::publish_target("drawing:picker:new", choice.rect);
+                make |= choice.clicked();
+            })
+        })
+        .inner;
+    crate::scenario::publish_target("drawing:picker", combo.rect);
+    ui.add_space(t.space_4);
+    if let Some(id) = picked {
+        super::open_drawing(app, id);
+    } else if make {
+        super::new_drawing(app);
+    }
 }
 
 /// Whether `object` of `drawing` is part of the selection: its row is drawn selected, as a
@@ -150,7 +194,7 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         ("title-block", "ui.drawing_browser_title_block", "drawing_edit_table", sheet.title_block.is_some()),
     ] {
         if present {
-            let label = app.tr(label).to_string();
+            let label = app.tr_by_id(label).to_string();
             row(rows, &format!("{key}:{kind}"), Row { depth: 2, label: &label, icon, name: true, ..Row::default() }, NodeMenu::None);
         }
     }
@@ -168,8 +212,8 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         for (index, object) in ids.into_iter().enumerate() {
             let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
             let (label, editor) = match table_kind {
-                Some(table::Kind::PartsList(_)) => (app.tr("ui.drawing_browser_parts_list").to_string(), Some("parts_list")),
-                Some(table::Kind::Revision) => (app.tr("ui.drawing_browser_revision_table").to_string(), None),
+                Some(table::Kind::PartsList(_)) => (tr!(app, "ui.drawing_browser_parts_list").to_string(), Some("parts_list")),
+                Some(table::Kind::Revision) => (tr!(app, "ui.drawing_browser_revision_table").to_string(), None),
                 None => {
                     let msg = format!("ui.drawing_browser_{kind}");
                     let label = solidcraft_ui_text::format(&msg, &[("number", &(index + 1).to_string())]);
@@ -277,7 +321,7 @@ pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: 
             NamedView::Right => "cmd.view_right",
             _ => "cmd.view_isometric",
         };
-        return app.tr(key).to_string();
+        return app.tr_by_id(key).to_string();
     }
-    solidcraft_ui_text::format("ui.drawing_browser_view", &[("number", &number.to_string())])
+    tr!("ui.drawing_browser_view", number = &number.to_string())
 }
