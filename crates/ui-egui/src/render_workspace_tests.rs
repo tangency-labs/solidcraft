@@ -8885,6 +8885,34 @@ fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_set
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    assert!(live::has_picture(&h.app));
+
+    live::hold_navigation(&mut h.app);
+    assert!(!live::has_picture(&h.app), "a held drag shows the model even at the original camera angle");
+    h.app.cam.yaw += 0.3;
+    assert!(!live::has_picture(&h.app), "navigation is handled after the Live tick; never paint the old angle for that frame");
+    live::advance(&mut h.app, &h.ctx, 2.0);
+    assert!(!live::has_picture(&h.app), "a new request alone has no pixels");
+    live::hold_navigation(&mut h.app);
+    live::advance(&mut h.app, &h.ctx, 2.5);
+    assert_eq!(live::inspect(&h.app)["pending"], false, "resting during a drag must not start a capture");
+    wait_live_complete(&mut h, 2.6);
+    assert!(live::has_picture(&h.app));
+
+    h.app.run("view.render_live", json!({"paused":true})).unwrap();
+    h.app.cam.distance *= 1.5;
+    live::advance(&mut h.app, &h.ctx, 3.0);
+    assert!(live::has_picture(&h.app), "explicit Pause still shows the captured image");
+    h.app.run("view.render_live", json!({"paused":false})).unwrap();
+    assert!(!live::has_picture(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn returning_to_model_preview_clears_live_pixels_and_resumes_only_on_request() {
     use solidcraft_engine::render::job::{JobId, Phase};
     for (command, params) in [("render.result.close", json!({})), ("render.result.view", json!({"view":"model"}))] {
