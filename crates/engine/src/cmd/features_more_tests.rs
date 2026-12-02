@@ -6138,3 +6138,26 @@ fn the_square_to_circle_loft_shows_four_connectors_on_both_sections() {
     }
     assert!(h.ends[0].foot.at[2].abs() < 1e-9 && (h.ends[1].foot.at[2] - 20.0).abs() < 1e-9, "{:?}", h.ends);
 }
+
+/// Through a smooth closed spline between the square and the circle (a three-section loft),
+/// `inspect.loft_handles` shows the square's four corners, each with a point on all three
+/// sections and on a curve of each, and no problem (#16528).
+#[test]
+fn a_loft_through_a_closed_spline_shows_the_square_corners_on_every_section() {
+    let mut s = square_and_circle();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Spline"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 12], [-11.41, 3.71], [-7.05, -9.71], [7.05, -9.71], [11.41, 3.71]], "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"sections": [{"sketch": "Square"}, {"sketch": "Spline"}, {"sketch": "Circle"}], "operation": "new", "body_name": "Loft"});
+    let h = run(&mut s, "inspect.loft_handles", json!({"command": "solid.loft", "params": params}));
+    let connectors = h["connectors"].as_array().unwrap();
+    assert_eq!(connectors.len(), 4, "{h}");
+    for c in connectors {
+        let points = c["points"].as_array().unwrap();
+        assert_eq!(points.len(), 3, "{c}");
+        for (p, z) in points.iter().zip([0.0, 10.0, 20.0]) {
+            assert!((p["at"][2].as_f64().unwrap() - z).abs() < 1e-9 && p["curve"].is_string(), "{c}");
+        }
+    }
+    assert_eq!(h["problems"], json!([]), "{h}");
+}

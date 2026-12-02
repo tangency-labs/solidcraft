@@ -71,21 +71,42 @@ fn on_section_tolerance(segs: &[Seg2]) -> f64 {
 /// body's edges (not supported yet); [`DocError::LoftConnectorLost`] for a point whose curve the
 /// section no longer has.
 pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2], sections: &[ShapeSection]) -> Result<kernel::LoftShape> {
-    let mut out = Vec::with_capacity(connectors.len());
+    let connectors = connectors.iter().enumerate().map(|(c, connector)| resolved_connector(c, connector, sections)).collect::<Result<Vec<_>>>()?;
+    Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave) })
+}
+
+/// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
+/// place of each in `connectors`, and why each other one is left out.
+fn kernel_shape_kept(connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2], sections: &[ShapeSection]) -> (kernel::LoftShape, Vec<usize>, Vec<String>) {
+    let (mut kept, mut places, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     for (c, connector) in connectors.iter().enumerate() {
-        if connector.points.len() != sections.len() {
-            return Err(DocError::Invalid(format!(
-                "loft connector {} has {} points: it needs one on each of the {} sections, in order",
-                c + 1,
-                connector.points.len(),
-                sections.len()
-            )));
+        match resolved_connector(c, connector, sections) {
+            Ok(points) => {
+                kept.push(points);
+                places.push(c);
+            }
+            Err(e) => problems.push(e.to_string()),
         }
-        let points = connector.points.iter().zip(sections).enumerate().map(|(s, (point, sec))| resolved(c, s, point, sec)).collect::<Result<Vec<_>>>()?;
-        out.push(points);
     }
-    let end = |l: &Option<LoftEndLeave>| l.map_or_else(kernel::LoftLeave::default, |l| kernel::LoftLeave { angle: l.angle, strength: l.strength });
-    Ok(kernel::LoftShape { connectors: out, leave: [end(&leave[0]), end(&leave[1])] })
+    (kernel::LoftShape { connectors: kept, leave: kernel_leave(leave) }, places, problems)
+}
+
+/// The ends as the kernel takes them: none is angle 0 and strength 1.
+fn kernel_leave(leave: &[Option<LoftEndLeave>; 2]) -> [kernel::LoftLeave; 2] {
+    leave.map(|l| l.map_or_else(kernel::LoftLeave::default, |l| kernel::LoftLeave { angle: l.angle, strength: l.strength }))
+}
+
+/// Connector `c`'s points as the kernel takes them, one on each of `sections`.
+fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSection]) -> Result<Vec<kernel::LoftPoint>> {
+    if connector.points.len() != sections.len() {
+        return Err(DocError::Invalid(format!(
+            "loft connector {} has {} points: it needs one on each of the {} sections, in order",
+            c + 1,
+            connector.points.len(),
+            sections.len()
+        )));
+    }
+    connector.points.iter().zip(sections).enumerate().map(|(s, (point, sec))| resolved(c, s, point, sec)).collect()
 }
 
 /// Connector `c`'s point `point` on section `s`, `sec`, as the kernel takes it: the segment the
@@ -180,6 +201,10 @@ pub struct LoftHandles {
     pub connectors: Vec<LoftHandleConnector>,
     /// The first section's arrows, then the last's.
     pub ends: Vec<LoftHandleEnd>,
+    /// Why connectors are missing: each stored connector that does not resolve on its sections,
+    /// and the loft's refusal of the connectors when it does not match them (the stored ones
+    /// are then shown as stored, and none the loft would find by itself).
+    pub problems: Vec<String>,
 }
 
 /// A section's lookups for its handles: each segment's curve, and each curve's pieces.
@@ -212,10 +237,14 @@ impl<'a, 'b> Lookup<'a, 'b> {
         LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.to_world(p)), curve, fraction }
     }
 
-    /// The point of segment `piece` at the fraction `fraction` of its own parameter.
-    fn at(&self, piece: usize, fraction: f64) -> Option<LoftHandlePoint> {
-        let seg = self.sec.segs.get(piece)?;
-        Some(self.point(piece, seg.point_at(fraction.clamp(0.0, 1.0))))
+    /// The point of segment `piece` at the fraction `fraction` of its own parameter (a piece past
+    /// the section's last is its last, so a point is never lost; `curve` says where it is).
+    fn at(&self, piece: usize, fraction: f64) -> LoftHandlePoint {
+        let piece = piece.min(self.sec.segs.len().saturating_sub(1));
+        match self.sec.segs.get(piece) {
+            Some(seg) => self.point(piece, seg.point_at(fraction.clamp(0.0, 1.0))),
+            None => LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.origin), curve: None, fraction: 0.0 },
+        }
     }
 
     /// The section's outline as a polyline, each point placed on its curve.
@@ -289,9 +318,13 @@ fn handles_of(
     leave: &[Option<LoftEndLeave>; 2],
     frames: EndFrames,
 ) -> Result<LoftHandles> {
-    let shape = kernel_shape(connectors, leave, sections)?;
+    let (shape, places, mut problems) = kernel_shape_kept(connectors, leave, sections);
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
-    let shown = kernel::loft_shown(&secs, joins, rails, &shape)?;
+    // A loft that does not match its sections with these connectors still shows them, as stored.
+    let shown = kernel::loft_shown(&secs, joins, rails, &shape).unwrap_or_else(|e| {
+        problems.push(e.to_string());
+        shape.connectors.iter().enumerate().map(|(i, points)| kernel::LoftShown { connector: Some(i), points: points.clone() }).collect()
+    });
     let frames = frames(&shape, secs.as_slice());
     let [first, last] = match &frames {
         Some([a, b]) => [Some(a), Some(b)],
@@ -300,13 +333,13 @@ fn handles_of(
     let lookups: Vec<Lookup> = sections.iter().map(Lookup::new).collect();
     let connectors = shown
         .iter()
-        .filter_map(|c| {
-            let points = c.points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect::<Option<Vec<_>>>()?;
-            Some(LoftHandleConnector { stored: c.connector, points })
+        .map(|c| LoftHandleConnector {
+            stored: c.connector.and_then(|i| places.get(i).copied()),
+            points: c.points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect(),
         })
         .collect();
     let ends = [lookups.first().and_then(|l| l.end(first, leave[0])), lookups.last().and_then(|l| l.end(last, leave[1]))].into_iter().flatten().collect();
-    Ok(LoftHandles { sections: lookups.iter().map(Lookup::outline).collect(), connectors, ends })
+    Ok(LoftHandles { sections: lookups.iter().map(Lookup::outline).collect(), connectors, ends, problems })
 }
 
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or
