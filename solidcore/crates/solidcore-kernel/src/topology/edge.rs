@@ -2046,6 +2046,18 @@ fn cover_other_coincident_face(
     Ok((cover.max_dist, None, cover.merged_domain))
 }
 
+/// Whether the two faces' surfaces may go on to the cover test: both `extendable`
+/// (analytic, or planar within the test's tolerance), as upstream. Not upstream
+/// (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic` also exactly one
+/// analytic surface beside one that is not, which the cover then takes as the only covering
+/// surface (`Surface::cover_other_coincident_surface_in`). The admission is that same
+/// one-analytic test: a planar B-spline beside a curved B-spline is extendable on one side
+/// only, yet neither is analytic, so the cover would let the curved spline cover too, and an
+/// extension of that spline is no surface of the part.
+fn may_cover(cover_spline_by_analytic: bool, analytic: [bool; 2], extendable: [bool; 2]) -> bool {
+    extendable == [true, true] || (cover_spline_by_analytic && analytic[0] != analytic[1])
+}
+
 /// `IsTopological`: whether this manifold edge can be removed by merging its two
 /// faces: the faces are tangent and coincident along the edge at three samples, the
 /// edge does not run along a seam of a closed surface, and either both sides are one
@@ -2326,15 +2338,16 @@ fn is_topological_with(
         let mut approx_tol = gain.approx(half_min);
 
         // Do this only for Analytic surfaces, because they are extendable.
+        let analytic = [surf1.is_analytic()?, surf2.is_analytic()?];
         let extendable = [
-            surf1.is_analytic()? || surf1.is_planar(k, approx_tol)?.is_planar,
-            surf2.is_analytic()? || surf2.is_planar(k, approx_tol)?.is_planar,
+            analytic[0] || surf1.is_planar(k, approx_tol)?.is_planar,
+            analytic[1] || surf2.is_planar(k, approx_tol)?.is_planar,
         ];
-        // Not upstream (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic` one
-        // extendable face may cover the other (the cover then takes only it as the covering
-        // surface)
-        let one_extends = k.caches.cover_spline_by_analytic.get() && extendable.contains(&true);
-        if !(extendable == [true, true] || one_extends) {
+        if !may_cover(
+            k.caches.cover_spline_by_analytic.get(),
+            analytic,
+            extendable,
+        ) {
             return Ok(out);
         }
 
@@ -4008,6 +4021,33 @@ mod tests {
             .unwrap();
         }
         (b, e, [eus[0], eus[1]], [v[0], v[1]])
+    }
+
+    #[test]
+    fn a_spline_beside_a_spline_never_covers_under_cover_spline_by_analytic() {
+        // [analytic, extendable] of each side: a plane or revolution, a planar B-spline,
+        // a curved B-spline
+        let analytic_surface = (true, true);
+        let planar_spline = (false, true);
+        let curved_spline = (false, false);
+        let admits =
+            |flag: bool, a: (bool, bool), b: (bool, bool)| may_cover(flag, [a.0, b.0], [a.1, b.1]);
+        for flag in [false, true] {
+            // as upstream: both extendable go on, whatever the flag
+            assert!(admits(flag, analytic_surface, analytic_surface));
+            assert!(admits(flag, analytic_surface, planar_spline));
+            assert!(admits(flag, planar_spline, planar_spline));
+            // two curved splines never
+            assert!(!admits(flag, curved_spline, curved_spline));
+        }
+        // the corner pass: an analytic face covers a cove's refitted spline, either order
+        assert!(admits(true, analytic_surface, curved_spline));
+        assert!(admits(true, curved_spline, analytic_surface));
+        assert!(!admits(false, analytic_surface, curved_spline));
+        // a planar B-spline beside a curved one is extendable on one side only, but neither
+        // is analytic, so neither would be the only covering surface
+        assert!(!admits(true, planar_spline, curved_spline));
+        assert!(!admits(true, curved_spline, planar_spline));
     }
 
     #[test]
