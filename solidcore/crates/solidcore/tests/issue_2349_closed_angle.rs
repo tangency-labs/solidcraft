@@ -19,6 +19,7 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletEdgeType, FilletVertexType};
 use solidcore::curve::curve::Curve;
 use solidcore::kernel::UpstreamFixes;
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
@@ -302,7 +303,7 @@ fn gamma(t: f64) -> (f64, f64) {
 fn distance_to_profile(x: f64, y: f64, lo: f64, hi: f64) -> f64 {
     let d = |t: f64| {
         let (gx, gy) = gamma(t);
-        (gx - x).hypot(gy - y)
+        det::hypot(gx - x, gy - y)
     };
     let n = 20000;
     let h = (hi - lo) / f64::from(n);
@@ -388,7 +389,7 @@ fn closed_mitres_side_vertex_is_where_the_rail_crosses_the_seam() {
 /// true round (`off_the_ends`), to the mitre edge's own tolerance. The teardrop is
 /// symmetric about the plane y = 0, so the mitre also lies on that plane.
 ///
-/// Known failing (plan/findings/blend.fillet_corner_p3--issue-2349-closed-round-start-span.md):
+/// Known failing (finding `blend.fillet_corner_p3--issue-2349-closed-round-start-span`):
 /// the round's first span from the tip is off the true round by up to 7.9e-4 at r 0.5
 /// (its start derivative is tilted away from the profile's tangent between the rails),
 /// so the mitre, on the other end, is that far off this one.

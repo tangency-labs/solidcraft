@@ -109,7 +109,7 @@ pub struct PasteTranslation(pub Vec3);
 
 impl<'de> Deserialize<'de> for PasteTranslation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec3(&Value::deserialize(d)?).map(PasteTranslation).ok_or_else(|| D::Error::custom(whole("`translate` must be [x, y, z]")))
+        params::move3(&Value::deserialize(d)?).map(PasteTranslation).ok_or_else(|| D::Error::custom(whole("`translate` must be [x, y, z]")))
     }
 }
 

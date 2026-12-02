@@ -48,7 +48,7 @@ available. The Style guide link shows the bases and finished references.
 
 ## Change colours in one location
 
-Edit **`design/palette.toml`**: `accents` contains the light/dark ramps, `variants`
+Edit **`../../color/inputs/palette.toml`**: `accents` contains the light/dark ramps, `variants`
 the colour-vision overrides, and `icon-accents` the semantic defaults. `active-3`
 is the primary stroke. `source` hexes are stable artwork role identifiers; never
 change them to recolour an icon. Linked roles follow their referenced ramp entry.
@@ -79,7 +79,7 @@ Palette changes preserve accepted artwork and never update review hashes.
 | `design/svg/model/` | Modelling, construction, Sketch, analysis and utility masters |
 | `design/svg/flat/`, `workspace/` | Monochrome controls and workspace masters |
 | `design/svg/small/` | Optical variants of the same ids, used at 24 px and below |
-| `design/palette.toml`, `aliases.toml` | Shared theme roles, weights and semantic aliases |
+| `../../color/inputs/palette.toml`, `aliases.toml` | Shared theme roles, weights and semantic aliases |
 | `design/review.json` | Owner acceptance hashes and current notes |
 | `design/references.toml` | Curated style references; does not control discovery |
 | `design/requested_icons.txt` | Sorted runtime requests and placeholder flags, checked by the Harness audit |
@@ -129,3 +129,10 @@ method `ui.icon_audit` can diagnose requests in a running UI (see
 [control protocol](../../../docs/control-protocol.md)). Keep the Harness traversal
 current when adding menus. A successful traversal covers only the contexts it
 actually opens; document unreachable or untested contexts in the audit report.
+
+## Licence
+
+The SVG masters in `design/svg/` are SolidCraft's interface icon artwork, under the SolidCraft
+Brand Licence ([LICENSE-BRAND](../../../LICENSE-BRAND)) unless their row in ATTRIBUTION.md names
+another licence. The tools in `design/tools/`, the tables in `design/*.toml` and the code that
+compiles the masters are MIT OR Apache-2.0. ATTRIBUTION.md lists every file with its licence.

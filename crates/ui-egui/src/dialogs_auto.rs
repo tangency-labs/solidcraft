@@ -49,13 +49,13 @@ impl Auto {
 
 /// The line over the form: that the method was chosen from the picks, or what to pick.
 pub(super) fn hint(a: &Auto) -> String {
-    solidcraft_ui_text::tr(if a.picks.is_empty() { "ui.construct_auto.pick" } else { "ui.construct_auto.chosen" }).to_owned()
+    (if a.picks.is_empty() { tr!("ui.construct_auto.pick") } else { tr!("ui.construct_auto.chosen") }).to_owned()
 }
 
 /// Why OK does nothing while no method takes the picks.
 pub(super) fn refusal(d: &Dialog) -> String {
     let none = d.auto.as_ref().is_none_or(|a| a.picks.is_empty());
-    solidcraft_ui_text::tr(if none { "ui.construct_auto.select" } else { "ui.construct_auto.no_fit" }).to_owned()
+    (if none { tr!("ui.construct_auto.select") } else { tr!("ui.construct_auto.no_fit") }).to_owned()
 }
 
 /// What a hit picks for the tool.
@@ -87,8 +87,11 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         }
     }
     let tool = a.tool;
-    let was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
+    let mut was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
+    let undo = std::mem::take(&mut was.drag_undo);
     *d = choose(app, tool, picks, Some(&was));
+    // The same window, chosen again: its drags and picks still go back with Undo.
+    d.drag_undo = undo;
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.
@@ -158,6 +161,8 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     if let Some(w) = was {
         d.collapsed = w.collapsed;
         d.preview_enabled = w.preview_enabled;
+        // The same window, chosen again for its picks: it stays where it was dragged.
+        d.opened = w.opened;
     }
     d.advance();
     d.focus = true;
