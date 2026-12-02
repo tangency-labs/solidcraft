@@ -9,6 +9,7 @@
 //! only the drawing, as every drawing step does, and the numbers stay, which are the ones the view
 //! showed anyway.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -83,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "table: its id → {table, sheet, status: ok|failed, why?, outline_mm?: [x0, y0, x1, y1] on the sheet, rows?: [{key, \
              rect_mm, balloons?: how many point at it}] those it shows, listed: how many before its filter, overrides?: [{row, column, text, replaced}], warnings?: \
-             [{row?, column, warning: width|height|chars}]}, laid out in the drawing's font as the sheet draws it. Read-only; a parts \
+             [{row?, column, warning: width|height|chars}], fields?: the field names its rows have, sorted}, laid out in the drawing's font as the sheet draws it. Read-only; a parts \
              list showing a mass weighs the design.",
         ),
 ];
@@ -153,6 +154,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         listed: 0,
         overrides: Vec::new(),
         warnings: Vec::new(),
+        fields: Vec::new(),
     };
     // A command waits for a font search, as an export does, so the answer is final.
     match place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)) {
@@ -164,6 +166,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             let column = |at: usize| printed.get(at).map_or_else(String::new, |name| (*name).to_string());
             reply.outline_mm = Some(corners(placed.layout.outline));
             reply.listed = placed.rows.len();
+            let fields: BTreeSet<&String> = placed.rows.iter().flat_map(|row| row.fields.keys()).filter(|key| *key != BALLOONED).collect();
+            reply.fields = fields.into_iter().cloned().collect();
             for row in std::iter::once(&placed.layout.heading).chain(&placed.layout.rows) {
                 for (at, cell) in row.cells.iter().enumerate() {
                     if let Some(warning) = cell.warning {

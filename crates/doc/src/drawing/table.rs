@@ -197,15 +197,10 @@ impl Kind {
     /// row, for its editor alone: it isn't printed.
     pub fn default_table(&self) -> Table {
         let columns = match self {
-            Kind::PartsList(_) => vec![
-                column("item", "ITEM", HAlign::Centre),
-                column("quantity", "QTY", HAlign::Centre),
-                column("name", "NAME", HAlign::Left),
-                column("description", "DESCRIPTION", HAlign::Left),
-                column("material", "MATERIAL", HAlign::Left),
-                column("mass", "MASS", HAlign::Right),
-                Column { printed: false, ..column(BALLOONED, "BALLOONED", HAlign::Centre) },
-            ],
+            Kind::PartsList(_) => {
+                let fields = PARTS_LIST_FIELDS.iter().take(DEFAULT_FIELDS).map(|&(key, heading, align)| column(key, heading, align));
+                fields.chain([Column { printed: false, ..column(BALLOONED, "BALLOONED", HAlign::Centre) }]).collect()
+            }
             Kind::Revision => vec![
                 column("revision", "REV", HAlign::Centre),
                 column("description", "DESCRIPTION", HAlign::Left),
@@ -240,6 +235,75 @@ impl Kind {
 fn column(key: &str, heading: &str, align: HAlign) -> Column {
     let content = Content(vec![Part::Field { source: Source::Row, key: key.into(), format: Format::default() }]);
     Column { name: key.into(), heading: heading.into(), content, width_mm: None, align, printed: true }
+}
+
+/// The fields every parts list row has (see [`PartsList::rows`]), each with the heading and
+/// alignment a column of it starts with. A new list shows the first [`DEFAULT_FIELDS`].
+pub const PARTS_LIST_FIELDS: [(&str, &str, HAlign); 9] = [
+    ("item", "ITEM", HAlign::Centre),
+    ("quantity", "QTY", HAlign::Centre),
+    ("name", "NAME", HAlign::Left),
+    ("description", "DESCRIPTION", HAlign::Left),
+    ("material", "MATERIAL", HAlign::Left),
+    ("mass", "MASS", HAlign::Right),
+    ("part_number", "PART NUMBER", HAlign::Left),
+    ("revision", "REV", HAlign::Centre),
+    ("finish", "FINISH", HAlign::Left),
+];
+const DEFAULT_FIELDS: usize = 6;
+
+/// A new column for the built-in parts list field `key`, named after it; `None` for a key that
+/// isn't one of [`PARTS_LIST_FIELDS`].
+pub fn parts_list_field(key: &str) -> Option<Column> {
+    PARTS_LIST_FIELDS.iter().find(|field| field.0 == key).map(|&(key, heading, align)| column(key, heading, align))
+}
+
+/// A new column showing the row's free property `key` under `heading`, left-aligned and as wide as
+/// its text. Its name comes from the heading in snake case and is none of `taken` (nor
+/// [`BALLOONED`]): `_2`, `_3` on a clash, `column_N` when the heading has no ASCII letter or digit,
+/// `column_` before a leading digit, at most 64 bytes.
+pub fn column_for_property(key: &str, heading: &str, taken: &[&str]) -> Column {
+    // Short enough that "_" and a 7-digit number still fit in a name's 64 bytes.
+    const BASE_BYTES: usize = 56;
+    let mut base = String::new();
+    for word in heading.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        if base.len() + 1 + word.len() > BASE_BYTES {
+            break;
+        }
+        if !base.is_empty() {
+            base.push('_');
+        }
+        base.push_str(&word.to_ascii_lowercase());
+    }
+    if base.is_empty() && heading.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        // One word longer than the limit: its first bytes (all ASCII, so any cut is a char boundary).
+        let word = heading.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| !w.is_empty()).unwrap_or_default();
+        base = word.get(..BASE_BYTES).unwrap_or(word).to_ascii_lowercase();
+    }
+    if base.starts_with(|c: char| c.is_ascii_digit()) {
+        let prefixed = format!("column_{base}");
+        base = prefixed.get(..BASE_BYTES).unwrap_or(&prefixed).trim_end_matches('_').to_string();
+    }
+    let free = |name: &String| name != BALLOONED && !taken.contains(&name.as_str());
+    // One of `taken.len() + 2` candidates is free: the loop is bounded by the caller's list.
+    let name = if base.is_empty() {
+        (1..=taken.len() + 2).map(|n| format!("column_{n}")).find(free)
+    } else {
+        std::iter::once(base.clone()).chain((2..=taken.len() + 2).map(|n| format!("{base}_{n}"))).find(free)
+    }
+    .unwrap_or_default();
+    let content = Content(vec![Part::Field { source: Source::Row, key: key.into(), format: Format::default() }]);
+    Column { name, heading: heading.into(), content, width_mm: None, align: HAlign::Left, printed: true }
+}
+
+/// `table` without its column `name`, and without the overrides and text filters that name it, so
+/// it stays a table [`Table::validate`] accepts. A name the table doesn't have changes nothing.
+pub fn without_column(table: &Table, name: &str) -> Table {
+    let mut table = table.clone();
+    table.columns.retain(|c| c.name != name);
+    table.overrides.retain(|o| o.column != name);
+    table.filter.text.retain(|f| f.column != name);
+    table
 }
 
 impl Record for SheetTable {
