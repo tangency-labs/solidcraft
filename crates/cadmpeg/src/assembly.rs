@@ -16,7 +16,7 @@ use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, Prot
 use cadmpeg_ir::transform::Transform;
 use solidcraft_kernel::{IMPORT_MAX_BODIES, IMPORT_MAX_DEPTH, IMPORT_MAX_VISITS, RecordBody, StepNode};
 
-use super::validation::Origin;
+use crate::validation::Origin;
 
 type M4 = [[f64; 4]; 4];
 
@@ -24,7 +24,7 @@ const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0
 
 /// One body as read, before it is placed: its CADIR body and its record, placed by the body's own
 /// placement alone.
-pub(super) struct Unplaced {
+pub(crate) struct Unplaced {
     pub body: String,
     pub record: RecordBody,
 }
@@ -32,11 +32,11 @@ pub(super) struct Unplaced {
 /// The bodies and product tree of `ir`'s occurrences, from `read` (each body as read), with what
 /// could not be placed in `warnings`. `product` names the root that holds the bodies no
 /// occurrence reaches.
-pub(super) fn placed(
+pub(crate) fn placed(
     ir: &CadIr,
     product: &str,
     read: Vec<Unplaced>,
-    layers: &super::HiddenLayers,
+    layers: &crate::records::HiddenLayers,
     warnings: &mut Vec<String>,
 ) -> (Vec<RecordBody>, Vec<StepNode>, Vec<Origin>) {
     let mut walk = Walk {
@@ -133,7 +133,7 @@ struct Walk<'a, 'w> {
     /// Where each of `bodies` came from: its neutral-model body and its occurrence's placement.
     origins: Vec<Origin>,
     /// What the file's hidden layers hide.
-    layers: &'a super::HiddenLayers,
+    layers: &'a crate::records::HiddenLayers,
     /// The read bodies some occurrence placed, each with the body its first placement is: later
     /// placements are copies of that one.
     first: HashMap<usize, usize>,
@@ -279,7 +279,7 @@ fn local(o: &Occurrence) -> Result<Transform, &'static str> {
 }
 
 /// `t` as SolidCraft's column-major 4 × 4.
-pub(super) fn column_major(t: &Transform) -> M4 {
+pub(crate) fn column_major(t: &Transform) -> M4 {
     let r = t.rows();
     let mut m = IDENTITY;
     for (c, col) in m.iter_mut().enumerate() {

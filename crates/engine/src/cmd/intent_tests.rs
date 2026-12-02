@@ -914,6 +914,34 @@ fn move_from_hole_refuses_a_setup_that_does_not_cover_the_body_it_cuts() {
     assert_eq!(s.doc.to_json(), before, "the design is as it was");
 }
 
+/// A hole that cuts a body the setup covers and one it does not is refused whole: the coverage is
+/// read from every body the hole cuts, so the covered one cannot hide the other.
+#[test]
+fn move_from_hole_refuses_a_hole_that_cuts_a_covered_and_an_uncovered_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Twin"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 15, 0], "direction": [0, 0, 1], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}),
+    );
+    let mut v: Value = serde_json::from_str(&s.doc.to_json()).expect("the design's JSON");
+    for f in v["features"].as_array_mut().expect("features") {
+        if f["type"] == "hole" {
+            f["hole"]["bridge"] = json!("0.2 mm");
+        }
+    }
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&v.to_string()).expect("an old design opens"));
+    run(&mut s, "intent.setup.add", json!({"name": "Plate only", "process": "fdm", "body": "Plate"}));
+    let id = hole_id(&s);
+    let before = s.doc.to_json();
+    let refused = s.execute("intent.move_from_hole", &json!({"feature": id})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not cover") && refused.contains("Twin") && refused.contains("nothing was changed"), "{refused}");
+    assert!(!refused.contains("`Plate`"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "the design is as it was");
+}
+
 /// With an FDM setup already there, it takes the item (and is made active); a hole without a
 /// bridge is refused.
 #[test]

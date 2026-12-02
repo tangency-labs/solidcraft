@@ -75,6 +75,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)
     ("exchange", Class::Layer(3)),
+    // the one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into records
+    ("cadmpeg", Class::Layer(3)),
     ("engine", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
@@ -137,7 +139,8 @@ pub const TABLE: &[(&str, Class)] = &[
 /// The viewport draws display plans the GPU crate evaluates and draws with its pipelines; the MCP
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
 /// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
-/// exchange snapshot reads designs and meshes bodies through io.
+/// exchange snapshot reads designs and meshes bodies through io. io reads the CAD formats cadmpeg
+/// decodes through `crates/cadmpeg` (RFC 0021).
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -148,6 +151,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "develop"],
     &["kernel", "print-bridges"],
     &["io", "exchange"],
+    &["cadmpeg", "io"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {

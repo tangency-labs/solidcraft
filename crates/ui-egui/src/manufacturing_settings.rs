@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use solidcraft_engine::doc::{FabricationMode, IntentSetup, SetupTarget};
 
 use crate::SolveApp;
@@ -162,7 +162,16 @@ fn millimetres(text: &str) -> Option<f64> {
 
 /// Apply one setup's edited fields: one `intent.setup.set`, only when something differs.
 fn commit(app: &mut SolveApp, id: &str, d: &Fields, bodies: &[String]) -> Result<(), String> {
-    let Some(was) = app.session.doc.manufacturing_intent.setup(id).cloned() else { return Ok(()) };
+    if let Some(params) = prepare(app, id, d, bodies)? {
+        app.run("intent.setup.set", params)?;
+    }
+    Ok(())
+}
+
+/// The `intent.setup.set` parameters for one setup's edited fields, or `None` when nothing
+/// differs. Checks the fields only; the design is not touched.
+fn prepare(app: &SolveApp, id: &str, d: &Fields, bodies: &[String]) -> Result<Option<Value>, String> {
+    let Some(was) = app.session.doc.manufacturing_intent.setup(id).cloned() else { return Ok(None) };
     let process = FabricationMode::ALL.get(d.process).copied().unwrap_or_default();
     let mut params = json!({"setup": was.id});
     let mut changed = false;
@@ -203,10 +212,7 @@ fn commit(app: &mut SolveApp, id: &str, d: &Fields, bodies: &[String]) -> Result
             }
         }
     }
-    if changed {
-        app.run("intent.setup.set", params)?;
-    }
-    Ok(())
+    Ok(changed.then_some(params))
 }
 
 /// Apply the edits to the setup being shown, now (an export writes the saved setup).
@@ -226,15 +232,15 @@ fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
     }
 }
 
-/// Apply the edits and the choice of the active setup; the window stays open with the reason
-/// when they are refused.
+/// Apply the edits and the choice of the active setup, all or nothing; the window stays open with
+/// the reason when they are refused. Every draft is checked first, so a refused one changes
+/// nothing, and the changes themselves are undone together if the design refuses one.
 fn apply(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
     stash(app, d);
+    let mut sets = Vec::new();
     for (id, f) in d.drafts.clone() {
-        match commit(app, &id, &f, &d.bodies) {
-            Ok(()) => {
-                d.drafts.remove(&id);
-            }
+        match prepare(app, &id, &f, &d.bodies) {
+            Ok(params) => sets.extend(params),
             Err(e) => {
                 // Show the setup that was refused, with the reason.
                 let intent = &app.session.doc.manufacturing_intent;
@@ -248,17 +254,42 @@ fn apply(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
     }
     let intent = &app.session.doc.manufacturing_intent;
     let wanted = d.active.checked_sub(1).and_then(|i| intent.setups.get(i)).map(|s| s.id.clone());
-    if wanted != intent.active_setup {
-        let params = match &wanted {
-            Some(id) => json!({"setup": id}),
-            None => json!({}),
-        };
-        if let Err(e) = app.run("intent.setup.activate", params) {
-            d.error = Some(e);
-            return false;
+    let activate = (wanted != intent.active_setup).then(|| match &wanted {
+        Some(id) => json!({"setup": id}),
+        None => json!({}),
+    });
+    if sets.is_empty() && activate.is_none() {
+        d.drafts.clear();
+        return true;
+    }
+    let checkpoint = app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
+    let mut failure = None;
+    for params in sets {
+        if let Err(e) = app.run("intent.setup.set", params) {
+            failure = Some(e);
+            break;
         }
     }
-    true
+    if failure.is_none()
+        && let Some(params) = activate
+        && let Err(e) = app.run("intent.setup.activate", params)
+    {
+        failure = Some(e);
+    }
+    if let Some(id) = checkpoint {
+        let restore = if failure.is_some() { json!({"checkpoint": id}) } else { json!({"checkpoint": id, "forget": true}) };
+        let _ = app.run("edit.restore_checkpoint", restore);
+    }
+    match failure {
+        Some(e) => {
+            d.error = Some(e);
+            false
+        }
+        None => {
+            d.drafts.clear();
+            true
+        }
+    }
 }
 
 /// The file name offered for an export from `setup`: the design's name and the setup's, in the
@@ -455,5 +486,30 @@ mod tests {
         load(&h.app, &mut d, 2);
         assert!(apply(&mut h.app, &mut d), "{:?}", d.error);
         assert_eq!(h.app.session.doc.manufacturing_intent.setups[0].name, "A renamed");
+    }
+
+    /// OK is all or nothing: a later setup's draft that fails validation leaves an earlier valid
+    /// draft unsaved, and Cancel after the failed OK keeps nothing.
+    #[test]
+    fn a_refused_draft_leaves_every_setup_unchanged() {
+        let mut h = Harness::new();
+        h.app.run("intent.setup.add", json!({"name": "A", "process": "fdm"})).unwrap();
+        h.app.run("intent.setup.add", json!({"name": "B", "process": "fdm"})).unwrap();
+        let saved = h.app.session.doc.to_json();
+        open(&mut h.app);
+        let mut d = h.app.manufacturing_settings.take().expect("the window is open");
+        load(&h.app, &mut d, 1);
+        d.name = "A renamed".to_string();
+        load(&h.app, &mut d, 2);
+        d.layer_height = "not a number".to_string();
+        d.name = "B renamed".to_string();
+        assert!(!apply(&mut h.app, &mut d), "the invalid draft refuses OK");
+        assert!(d.error.is_some(), "the reason is shown");
+        assert_eq!(h.app.session.doc.to_json(), saved, "neither setup changed");
+        // Cancel drops the window: still nothing saved.
+        drop(d);
+        assert_eq!(h.app.session.doc.to_json(), saved);
+        let names: Vec<_> = h.app.session.doc.manufacturing_intent.setups.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["A", "B"]);
     }
 }

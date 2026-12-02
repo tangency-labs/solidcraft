@@ -764,11 +764,17 @@ fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
         let setup = s.doc.manufacturing_intent.setup(&setup_id).cloned().ok_or_else(|| bad(cmd, "the setup is gone"))?;
         let world = s.world_state()?;
         // Every body the hole cuts is looked at, not only the ones the setup covers: the flag
-        // took the layers out of all of them.
+        // took the layers out of all of them. The kind's own search is asked, not the report: the
+        // report lists at most the item limit, and a body past it must still be seen.
         let whole = IntentSetup { target: SetupTarget::Design, ..setup.clone() };
-        let found = report(s, cmd, &world, Some(&whole), Some("print_bridge"))?;
+        let kind = intent::kind("print_bridge").ok_or_else(|| bad(cmd, "the print bridge kind is not there"))?;
         let prefix = format!("F{id}:");
-        let mine: Vec<&Entry> = found.iter().filter(|f| f.target.first().is_some_and(|t| t.starts_with(&prefix))).collect();
+        let mine: Vec<intent::Suggestion> = kind
+            .detect(&intent::Ctx::of(&s.doc, &world, &whole))
+            .map_err(|e| bad(cmd, e))?
+            .into_iter()
+            .filter(|f| f.target.first().is_some_and(|t| t.starts_with(&prefix)))
+            .collect();
         if mine.is_empty() {
             return Err(bad(cmd, "no print bridge is found at the hole once its layers are taken out of the model: nothing was changed"));
         }

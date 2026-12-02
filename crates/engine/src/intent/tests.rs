@@ -279,5 +279,9 @@ fn a_saved_item_is_still_checked_when_the_search_fills_the_item_limit() {
     let lost = super::lost(&entries);
     assert_eq!(lost.len(), 1, "the detached item is lost even though the list is full");
     assert_eq!(lost[0].target.first().map(String::as_str), Some("Gone:1"));
-    assert!(entries.iter().all(|e| e.target.first() != Some(&last) || e.detected), "a found but unlisted item is not lost");
+    let kept = entries.iter().find(|e| e.target.first() == Some(&last)).expect("the saved item past the suggestion cap is still listed");
+    assert!(kept.detected && kept.active, "it is found and active, so an export applies it");
+    assert_eq!(kept.state, solidcraft_doc::IntentState::On);
+    let unsaved = entries.iter().filter(|e| e.detected && e.state == solidcraft_doc::IntentState::Auto).count();
+    assert!(unsaved <= solidcraft_doc::manufacturing_intent::MAX_ITEMS, "only the unsaved suggestions are capped");
 }

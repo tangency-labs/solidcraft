@@ -836,7 +836,8 @@ pub fn button(k: &SaveMesh) -> &'static str {
 /// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
 /// slicer with it, with no file dialog.
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
-    let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
+    // Intent is decided now, from the view as it is: the dialog may have been open a while.
+    let (_, params) = commands_now(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
         if !app.policy.locks("send_slicer") {
             app.preferences.send_slicer = k.slicer.clone();
@@ -941,6 +942,52 @@ fn report(app: &mut SolveApp, result: &Value) {
 mod tests {
     use super::*;
     use solidcraft_engine::Sel;
+
+    /// Save As Mesh through the real path (`run_dialog`, the file picker's answer, `file.save_mesh`):
+    /// the file holds the intent the view shows when OK is pressed, not what it showed when the
+    /// dialog opened, and "export the plain design instead" still wins.
+    #[test]
+    fn save_as_mesh_writes_the_intent_the_view_shows_at_ok_and_the_plain_override_wins() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-intent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        app.run(
+            "solid.hole",
+            json!({"diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "position": [15, 15, 0], "direction": [0, 0, 1]}),
+        )
+        .unwrap();
+        app.run("intent.setup.add", json!({"name": "FDM", "process": "fdm"})).unwrap();
+        app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+        // The dialog opens while the view does not show the intent, so it was read as off.
+        app.intent_shown.set(false);
+        app.start("file.save_mesh");
+        let Some(dialog) = app.dialog.clone() else { panic!("no dialog") };
+        let Kind::SaveMesh(k) = &dialog.kind else { panic!("not Save As Mesh") };
+        assert!(!k.intent);
+        let size_after = |app: &mut SolveApp, dialog: &crate::dialogs::Dialog, name: &str| -> u64 {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            let chosen = path.clone();
+            app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            crate::dialogs::run_dialog(app, dialog).unwrap();
+            crate::file_picker::tick(app, &egui::Context::default());
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        };
+        let plain = size_after(&mut app, &dialog, "plain.stl");
+        assert!(plain > 0, "the file was written");
+        // The view now shows the intent: the same open dialog writes it into the file.
+        app.intent_shown.set(true);
+        let with_intent = size_after(&mut app, &dialog, "intent.stl");
+        assert_ne!(with_intent, plain, "the intent the view shows now is in the file");
+        // "Export the plain design instead" is the per-export override, over the view.
+        let mut override_dialog = dialog.clone();
+        if let Kind::SaveMesh(k) = &mut override_dialog.kind {
+            k.plain = true;
+        }
+        assert_eq!(size_after(&mut app, &override_dialog, "override.stl"), plain, "plain wins over the view");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn without_a_program_dialog_send_to_slicer_is_unavailable_and_starts_nothing() {

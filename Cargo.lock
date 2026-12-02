@@ -6207,6 +6207,21 @@ name = "solidcraft-3dx-client"
 version = "0.53.0"
 
 [[package]]
+name = "solidcraft-cadmpeg"
+version = "0.53.0"
+dependencies = [
+ "cadmpeg-core",
+ "cadmpeg-ir",
+ "cadmpeg-registry",
+ "serde_json",
+ "solidcraft-color",
+ "solidcraft-doc",
+ "solidcraft-kernel",
+ "solidcraft-profile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-cli"
 version = "0.53.0"
 dependencies = [
@@ -6464,6 +6479,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
+ "solidcraft-cadmpeg",
  "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-format",

@@ -405,9 +405,9 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
             let choice = saved.map_or(IntentState::Auto, |x| x.state);
             let visible = saved.is_none_or(|x| x.visible);
             matched.insert((s.body.clone(), first));
-            // The limit caps what is listed from the search; the saved items below are still
-            // checked, and one whose thing was found but not listed is not lost.
-            if out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
+            // The limit caps the suggestions listed from the search. A thing the user saved a
+            // choice for is always listed, so an export can apply it (or report it lost).
+            if saved.is_none() && out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
                 continue;
             }
             let mut entry = Entry {
