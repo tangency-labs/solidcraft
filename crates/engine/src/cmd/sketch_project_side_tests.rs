@@ -3,9 +3,9 @@
 //! line, also past the place the point is stored at.
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::Session;
 
@@ -315,5 +315,40 @@ fn a_label_on_a_path_follows_its_source_far() {
         run(&mut s, "parameters.change", json!({"changes": {"x": format!("{x} mm"), "y": format!("{y} mm")}}));
         quiet(&s, &format!("moved to ({x}, {y})"));
         assert!(far_side(&s).dist(Vec2::new(x - 4.0, y)) < 1e-6, "({x}, {y}): {:?}", far_side(&s));
+    }
+}
+
+/// T-3841: a circle on the top face of an extruded disc, held 5 from the face's projected
+/// border by a distance between the two circles. The border's centre stays put while its radius
+/// follows the disc's diameter: the circle keeps its side of the border (outside stays outside,
+/// inside stays inside) when the disc grows past the circle's stored size as well as when it
+/// shrinks, with no "would flip" warning.
+#[test]
+fn a_circle_held_from_a_projected_face_border_keeps_its_side_when_the_border_grows() {
+    for (drawn, side) in [(44.0, 1.0), (12.0, -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "dim1 = 50", "text_at": [30, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [9.6, 10.2, 10]}, "project_edges": true, "name": "S"}));
+        let ring = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": drawn}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.dimension", json!({"entities": [ring, "c1"], "value": "5", "text_at": [36, 35], "scale_sketch": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        for dim in [60.0, 50.0, 80.0, 40.0, 61.0, 21.0, 100.0] {
+            run(&mut s, "parameters.change", json!({"name": "dim1", "expression": format!("{dim}")}));
+            let when = format!("drawn {drawn}, dim1 {dim}");
+            let st = s.model.state();
+            let sk = &st.sketch(s.doc.find_feature("S").unwrap().id).unwrap().sketch;
+            let radius = |id: &str| match sk.curves.iter().find(|c| c.id == id).map(|c| &c.kind) {
+                Some(solidcraft_sketch::CurveKind::Circle { r, .. }) => *r,
+                other => panic!("{when}: {id} {other:?}"),
+            };
+            assert!((radius("c1") - dim / 2.0).abs() < 1e-9, "{when}: border {}", radius("c1"));
+            assert!((radius(&ring) - (dim / 2.0 + 5.0 * side)).abs() < 1e-6, "{when}: ring {}", radius(&ring));
+            let feature = s.model.result(s.doc.find_feature("S").unwrap().id).unwrap();
+            assert_eq!((&feature.error, &feature.warning), (&None, &None), "{when}");
+        }
     }
 }

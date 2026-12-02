@@ -251,7 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FLAT_PATTERN_CONTRACT)
         .output(output_schema_for::<FlatPatternResult>)
         .params(
-            "body?, summary?: bool (default false; replace outline and cutout point lists with compact shapes) → flat size, outline loops and cut-outs (flat coordinates, as point lists), cutout_shapes (the same cut-outs exactly, in the same order: {circle: {center, radius}} for a round hole, else {segments: [{line: [a, b]} | {arc: {center, radius, start_deg, sweep_deg}} | {polyline: [...]}]}), pockets (with their own cutout_shapes), bend lines and the bend table",
+            "body?, summary?: bool (default false; replace outline and cutout point lists with compact shapes) → flat size (flat_size_mm), blank's own length × width (blank_size_mm), counter-clockwise turn in degrees to bring the blank's length horizontal (blank_angle_deg, kept to 0.01°), how its axes were chosen (blank_axes: bends|min_area), outline loops and cut-outs (flat coordinates, as point lists), cutout_shapes (the same cut-outs exactly, in the same order: {circle: {center, radius}} for a round hole, else {segments: [{line: [a, b]} | {arc: {center, radius, start_deg, sweep_deg}} | {polyline: [...]}]}), pockets (with their own cutout_shapes), bend lines and the bend table",
         ),
     CommandSpec::new("sheet.export_dxf", "Export Flat Pattern as DXF", crate::checked!("sheet.export_dxf", export_dxf)).icon("dxf")
         .noundo()
@@ -882,6 +882,7 @@ const LONGEST_HARDWARE: f64 = 1000.0;
 /// head, a tip, a thread, a clearance fit, reference edges. `sheet.hardware` takes none of them.
 const HOLE_SHAPE_KEYS: &[&str] = &[
     "depth",
+    "measure_from",
     "type",
     "to",
     "all",
@@ -894,6 +895,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "bridge",
     "thread_depth",
     "thread_class",
+    "series",
     "hand",
     "modeled",
     "ease_out",
@@ -1668,8 +1670,20 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
     let hole_shapes: Vec<FlatShape> = sk.regions.iter().flat_map(|r| &r.holes).map(loop_shape).collect();
-    let bends: Vec<Value> = sk
-        .bend_infos()
+    let bend_infos = sk.bend_infos();
+    let bend_lines: Vec<[Vec2; 2]> = bend_infos.iter().map(|b| [b.start, b.end]).collect();
+    let (blank_size_mm, blank_angle_deg, blank_axes) = match solidcraft_doc::develop::blank_bounds(&sk.regions, &bend_lines) {
+        Some(b) => (
+            [b.length, b.width],
+            b.angle_deg,
+            match b.axes {
+                solidcraft_doc::develop::BlankAxes::Bends => "bends",
+                solidcraft_doc::develop::BlankAxes::MinArea => "min_area",
+            },
+        ),
+        None => ([size.x.max(size.y), size.x.min(size.y)], 0.0, "min_area"),
+    };
+    let bends: Vec<Value> = bend_infos
         .iter()
         .map(|b| {
             json!({"bend": b.index, "angle_deg": b.angle_deg, "included_angle_deg": b.included_angle_deg(), "radius": b.radius, "direction": if b.up { "up" } else { "down" },
@@ -1708,7 +1722,8 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
         .iter()
         .map(|r| json!({"roll": r.index, "panel": r.panel, "radius": r.radius, "angle_deg": r.angle_deg, "length": r.length, "width": r.width}))
         .collect();
-    let mut out = json!({"body": sk.body, "rule": sk.rule, "thickness": sk.thickness, "k_factor": sk.k_factor, "flat_size_mm": [size.x, size.y, sk.thickness],
+    let mut out = json!({"body": sk.body, "rule": sk.rule, "thickness": sk.thickness, "k_factor": sk.k_factor,
+        "flat_size_mm": [size.x, size.y, sk.thickness], "blank_size_mm": blank_size_mm, "blank_angle_deg": blank_angle_deg, "blank_axes": blank_axes,
         "cutout_shapes": hole_shapes, "pockets": pockets, "bends": bends, "roll_lines": roll_lines, "roll_table": roll_table, "unfolded": sk.unfolded,
         "perforations": perforations, "bend_zones": bend_zones, "rolls": sk.rolls});
     if summary {
