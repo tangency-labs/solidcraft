@@ -1260,25 +1260,35 @@ mod tests {
         let tol = 1.0e-5;
 
         for out_of_bounds in [false, true] {
-            let mut surf = Surface::from(
-                BSplineSurface::from_data(2, 1, 2, 1, 5, 3, &net, &uk, &vk).unwrap(),
-            );
+            let mut surf =
+                Surface::from(BSplineSurface::from_data(2, 1, 2, 1, 5, 3, &net, &uk, &vk).unwrap());
             crate::surface::surface::p3::set_out_of_bounds_enabled(&mut surf, out_of_bounds);
             let c = surface_plane_curve(&k, &surf, &floor, start, end, None, tol, 0.1).unwrap();
             let ivl = c.curve_3d.natural_interval();
             assert!(
-                c.curve_3d.evaluate_point(&k, ivl.min()).unwrap().distance(start) <= 1.0e-10,
+                c.curve_3d
+                    .evaluate_point(&k, ivl.min())
+                    .unwrap()
+                    .distance(start)
+                    <= 1.0e-10,
                 "out_of_bounds={out_of_bounds}"
             );
             assert!(
-                c.curve_3d.evaluate_point(&k, ivl.max()).unwrap().distance(end) <= 1.0e-10,
+                c.curve_3d
+                    .evaluate_point(&k, ivl.max())
+                    .unwrap()
+                    .distance(end)
+                    <= 1.0e-10,
                 "out_of_bounds={out_of_bounds}"
             );
             for i in 0..=40 {
                 let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 40.0;
                 let p = c.curve_3d.evaluate_point(&k, t).unwrap();
                 let uv = c.uv_surface.evaluate_point(&k, t).unwrap();
-                assert!(p.z.abs() <= 0.1 * tol, "out_of_bounds={out_of_bounds} {i}: {p:?}");
+                assert!(
+                    p.z.abs() <= 0.1 * tol,
+                    "out_of_bounds={out_of_bounds} {i}: {p:?}"
+                );
                 assert!(
                     (-1.0e-9..=1.0 + 1.0e-9).contains(&uv.x)
                         && (-1.0e-9..=1.0 + 1.0e-9).contains(&uv.y),
