@@ -5,8 +5,7 @@
 //! stadium: the points within its radius of its centre segment. It reaches an outline segment
 //! when the distance between the two segments is at most that radius.
 
-use solidcore::geom::vector2d::Vec2;
-use solidcore::math::det;
+use crate::vec::{Vec2, det};
 
 /// The direction from `from` to `to`, in radians anticlockwise from +X, in `-π..=π`; `0` when
 /// the points coincide or a coordinate is not finite.

@@ -41,7 +41,6 @@ use solidcore::eval::geometry::{Curve, Surface};
 use solidcore::eval::query::{Face, Loop, Query, Record};
 use solidcore::eval::vec::{VecExt, v3};
 use solidcore::math::Vec3;
-use solidcraft_features_holes::hole_stacks::{edge_points, frame_axis};
 
 /// What [`analyse`] names in its refusals.
 const OP: &str = "machinability";
@@ -180,10 +179,25 @@ impl Skin {
     }
 }
 
+/// A frame's axis: its origin, on the axis, and its unit z (the x axis across the y axis).
+fn frame_axis(origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]) -> Option<(Vec3, Vec3)> {
+    let axis = v3(x_axis).cross(v3(y_axis)).normalized()?;
+    let point = v3(origin);
+    (point.is_finite() && axis.is_finite()).then_some((point, axis))
+}
+
+/// The ends of the line from `start` to `end` at its interval's ends, `start + t (end - start)`,
+/// with its middle's point checked finite as an edge's middle is; `None` where one is not finite.
+fn line_ends(start: Vec3, end: Vec3, interval: [f64; 2]) -> Option<[Vec3; 2]> {
+    let at = |t: f64| t.is_finite().then(|| start + (end - start) * t);
+    let (a, b, mid) = (at(interval[0])?, at(interval[1])?, at(interval[0] / 2.0 + interval[1] / 2.0)?);
+    (a.is_finite() && b.is_finite() && mid.is_finite()).then_some([a, b])
+}
+
 /// The skin of a face on `surface` that its shell uses along its natural normal when `forward`.
 fn skin_of(surface: &Surface, forward: bool) -> Option<Skin> {
     if let Surface::Cylinder { frame, radius } = surface {
-        let (origin, axis) = frame_axis(frame)?;
+        let (origin, axis) = frame_axis(frame.origin, frame.x_axis, frame.y_axis)?;
         if !(radius.is_finite() && *radius > 0.0) {
             return None;
         }
@@ -437,7 +451,7 @@ fn rounds(record: &Record, bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Optio
         if has_seam(face) {
             continue;
         }
-        let Some((point, axis)) = frame_axis(frame) else {
+        let Some((point, axis)) = frame_axis(frame.origin, frame.x_axis, frame.y_axis) else {
             continue;
         };
         let Some(setup) = along_setup(axis, setups) else {
@@ -493,10 +507,10 @@ fn corners(record: &Record, setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Corne
             [a, b] if a != b => [*a, *b],
             _ => continue,
         };
-        if !matches!(edge.curve, Some(Curve::Line { .. })) {
+        let Some(Curve::Line { start, end }) = edge.curve else {
             continue;
-        }
-        let Some(([start, end], _)) = edge_points(edge.curve.as_ref(), edge.interval) else {
+        };
+        let Some([start, end]) = line_ends(v3(start), v3(end), edge.interval) else {
             continue;
         };
         let Some(direction) = (end - start).normalized() else {

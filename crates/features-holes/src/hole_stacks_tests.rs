@@ -1,11 +1,13 @@
 //! Tests for [`super`]: bores read from a record's faces, and the stacks among bodies' bores.
 //! Every expected value is derived by hand from the fixture's geometry.
 
-use solidcore::eval::geometry::{Curve, Curve2, Frame, Surface};
-use solidcore::eval::query::{Edge, Face, Loop, Record, Use};
-use solidcore::math::Vec3;
+use solidcraft_kernel_api::record::brep::{Curve2, Frame, Surface};
 
-use super::{Bore, Options, Slot, bores, stacks};
+use super::{Bore, Face, Loop, Options, Record, Slot, Use, bores, stacks};
+use crate::vec::Vec3;
+
+/// An edge's ends and middle, as the record's reading gives them ([`Record::edges`]).
+type Edge = Option<([Vec3; 2], Vec3)>;
 
 /// A frame at `origin` with x and y the world's, so z is the world's +z.
 fn frame(origin: [f64; 3]) -> Frame {
@@ -14,16 +16,18 @@ fn frame(origin: [f64; 3]) -> Frame {
 
 /// The face's use of `edge`, with a pcurve spanning `v0` to `v1` (a rim's, `v0 == v1`).
 fn use_of(edge: usize, v0: f64, v1: f64) -> Use {
-    Use { edge, forward: true, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] } }
+    Use { edge, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] } }
 }
 
 fn line_edge(start: [f64; 3], end: [f64; 3]) -> Edge {
-    Edge { curve: Some(Curve::Line { start, end }), interval: [0.0, 1.0], faces: vec![0] }
+    let (a, b) = (Vec3::from_array(start), Vec3::from_array(end));
+    Some(([a, b], a + (b - a) * 0.5))
 }
 
 /// A circle of `radius` about `origin`'s z, from `interval`'s min to its max.
 fn arc_edge(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
-    Edge { curve: Some(Curve::Circle { frame: frame(origin), radius }), interval, faces: vec![0] }
+    let at = |t: f64| Vec3::new(origin[0] + radius * t.cos(), origin[1] + radius * t.sin(), origin[2]);
+    Some(([at(interval[0]), at(interval[1])], at(interval[0] / 2.0 + interval[1] / 2.0)))
 }
 
 /// A record of one round hole: a 2 mm plate with a Ø5 hole through it, the wall one cylinder
@@ -33,7 +37,6 @@ fn round_hole() -> Record {
     let bottom = arc_edge([0.0, 0.0, 0.0], 2.5, [0.0, std::f64::consts::TAU]);
     let top = arc_edge([0.0, 0.0, 2.0], 2.5, [0.0, std::f64::consts::TAU]);
     let face = Face {
-        parameters: None,
         surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
         domain: [[0.0, std::f64::consts::TAU * 2.5], [0.0, 2.0]],
         forward: Some(false),
@@ -47,7 +50,6 @@ fn round_hole() -> Record {
 /// at (0, 6, 0) bulges +y.
 fn slot() -> Record {
     let face = |origin: [f64; 3], uses: [usize; 4]| Face {
-        parameters: None,
         surface: Some(Surface::Cylinder { frame: frame(origin), radius: 3.0 }),
         domain: [[0.0, std::f64::consts::PI * 3.0], [0.0, 3.0]],
         forward: Some(false),
@@ -77,7 +79,6 @@ fn countersink() -> Record {
     let bottom = arc_edge([0.0, 0.0, 0.0], 2.5, [0.0, std::f64::consts::TAU]);
     let mid = arc_edge([0.0, 0.0, 0.5], 2.5, [0.0, std::f64::consts::TAU]);
     let wall = Face {
-        parameters: None,
         surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
         domain: [[0.0, std::f64::consts::TAU * 2.5], [0.0, 0.5]],
         forward: Some(false),
@@ -86,7 +87,6 @@ fn countersink() -> Record {
     // The cone: its frame at the top face with z the world's −z, radius 4 there, closing by 45°
     // a half turn to the wall's 2.5 at z = 0.5 (1.5 along its axis).
     let cone = Face {
-        parameters: None,
         surface: Some(Surface::Cone {
             frame: Frame { origin: [0.0, 0.0, 2.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] },
             radius_at_origin: 4.0,
@@ -109,7 +109,6 @@ fn bitten() -> Record {
         arc_edge([0.0, 0.0, 2.0], 3.0, [0.0, std::f64::consts::FRAC_PI_2]),
     ];
     let face = Face {
-        parameters: None,
         surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 3.0 }),
         domain: [[0.0, std::f64::consts::FRAC_PI_2 * 3.0], [0.0, 2.0]],
         forward: Some(false),
@@ -131,7 +130,6 @@ fn opts() -> Options {
 fn split_hole() -> Record {
     let half = |base: usize| -> Face {
         Face {
-            parameters: None,
             surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
             domain: [[0.0, std::f64::consts::PI * 2.5], [0.0, 2.5]],
             forward: Some(false),
@@ -233,13 +231,7 @@ fn a_bitten_wall_is_not_a_bore() {
 #[test]
 fn a_body_of_too_many_faces_is_refused() {
     let mut r = round_hole();
-    r.faces.resize_with(super::MAX_FACES + 1, || Face {
-        parameters: None,
-        surface: None,
-        domain: [[0.0, 1.0], [0.0, 1.0]],
-        forward: None,
-        loops: vec![],
-    });
+    r.faces.resize_with(super::MAX_FACES + 1, || Face { surface: None, domain: [[0.0, 1.0], [0.0, 1.0]], forward: None, loops: vec![] });
     // Refused, not an empty answer: an empty answer would read as a body without holes.
     let e = bores(&r).err();
     assert!(e.is_some(), "expected a refusal");

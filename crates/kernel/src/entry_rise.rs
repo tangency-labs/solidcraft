@@ -54,8 +54,8 @@ pub fn prism_min_height(height: f64, position: Vec3, base: Vec3, axis: Vec3, low
 /// re-entry height found.
 #[must_use]
 pub fn entry_lump_reentry(body: &Body, origin: Vec3, normal: Vec3, reach: f64, top: f64, slack: f64) -> Option<f64> {
-    let form = body.ops_body()?;
-    ops::entry_lump_reentry(&form.0, arr(origin), arr(normal), reach, top, slack).ok().flatten()
+    body.ops_body()?;
+    ops::entry_lump_reentry(&crate::backend::Solidcore, body, arr(origin), arr(normal), reach, top, slack).ok().flatten()
 }
 
 fn entry_face_outward_normal(body: &Body, face: usize, foot: Vec3, fallback: Option<[f64; 3]>) -> Option<[f64; 3]> {
@@ -150,13 +150,14 @@ fn curved_entry_rise(
     }
     let (d0, r_reach) = ops::effective_reach(arr(position), arr(foot), arr(normal), reach);
     let max_h = ops::max_box_rise(bb, arr(foot), arr(normal), tol);
-    let rise_from_foot = if let Some(form) = body.ops_body() {
+    let rise_from_foot = if body.ops_body().is_some() {
+        let kernel = crate::backend::Solidcore;
         let spline_rise = body.record().faces.get(face).and_then(|rec| {
-            ops::spline_face_entry_rise(&form.0, &form.1, &rec.surface, rec.domain, face, arr(foot), face_n, arr(normal), r_reach, tol).ok().flatten()
+            ops::spline_face_entry_rise(&kernel, body, &rec.surface, rec.domain, face, arr(foot), face_n, arr(normal), r_reach, tol).ok().flatten()
         });
         match spline_rise {
             Some(r) => r,
-            None => ops::ray_face_entry_rise(&form.0, &form.1, face, arr(foot), arr(normal), r_reach).unwrap_or(0.0),
+            None => ops::ray_face_entry_rise(&kernel, body, face, arr(foot), arr(normal), r_reach).unwrap_or(0.0),
         }
     } else {
         held_ray_curved_entry_rise(body, face, foot, normal, r_reach)

@@ -6,20 +6,14 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use solidcore::error::Result;
-use solidcore::eval::spline::MAX_SPLINE_DEGREE;
-use solidcore::eval::vec::VecExt;
-use solidcore::eval::{EvalSurface, Surface, SurfaceEval};
-use solidcore::geom::tol::{SmallTopoType, brep_zone_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
-use solidcore::geom::vector3d::{Point3, Vec3};
-use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::region_material;
-use solidcore::math::det;
-use solidcore::query::api_queries::{face_normal_at_uv, face_parameters_at_point};
-use solidcore::query::brep::{BrepClassifier, Ray, face_hits};
-use solidcore::query::face::p1::point_on_face;
-use solidcore::topology::face::p2::{face_side_regions, faceuses};
-use solidcore::topology::{Brep, FaceId, FaceuseId, RegionId};
+use solidcraft_kernel_api::record::brep::Surface;
+use solidcraft_kernel_api::{BodyProbe, Probes};
+
+use crate::vec::{Point3, Vec3, det};
+
+/// The highest degree the kernel's B-spline evaluator takes along either direction: a net past
+/// it is not subdivided here.
+const MAX_SPLINE_DEGREE: usize = 16;
 
 /// An analytic face surface in plain data for entry-rise queries.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -721,36 +715,14 @@ pub fn ray_sample_ring(foot: [f64; 3], n: [f64; 3], r_reach: f64, ring: f64, cou
     out
 }
 
-fn outer_faceuse(b: &Brep, f: FaceId) -> Option<FaceuseId> {
-    let (Some(x), Some(y)) = faceuses(b, f).ok()? else {
-        return None;
-    };
-    let material = |r: Option<RegionId>| match r {
-        Some(r) => region_material(b, r).ok(),
-        None => Some(false),
-    };
-    let [rx, ry] = face_side_regions(b, f).ok()?;
-    match (material(rx)?, material(ry)?) {
-        (true, false) => Some(y),
-        (false, _) => Some(x),
-        (true, true) => None,
-    }
+/// The unit outward normal of face `face` at `p`, as the probed body uses the face.
+fn face_normal_in_brep(probe: &mut dyn BodyProbe, face: usize, p: Point3) -> Option<Vec3> {
+    v3(probe.outward_normal(face, arr(p))?).normalized()
 }
 
-fn face_normal_in_brep(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Option<Vec3> {
-    let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-    let face_tol = zone_tol3d(k, b.face(f).ok()?.tolerance);
-    let xsect = xsect_tol_3d_from_zones(k, tol, face_tol);
-    let within = if xsect.is_finite() && xsect >= tol { xsect } else { tol };
-    let uv = face_parameters_at_point(k, b, f, p, within).ok()??;
-    let fu = outer_faceuse(b, f)?;
-    let n = face_normal_at_uv(k, b, f, uv, fu).ok()?;
-    n.value.normalized()
-}
-
-/// Ray-scanned entry rise on a single face inside `Brep`, keeping hits whose face normal has
+/// Ray-scanned entry rise on face `face` of the probed body, keeping hits whose face normal has
 /// `face_normal · n >= -1e-6`.
-pub fn ray_curved_entry_rise_in_brep(k: &Kernel, b: &mut Brep, face: FaceId, foot: [f64; 3], n: [f64; 3], r_reach: f64) -> f64 {
+pub fn ray_curved_entry_rise_in_brep(probe: &mut dyn BodyProbe, face: usize, foot: [f64; 3], n: [f64; 3], r_reach: f64) -> f64 {
     let (ft, n_v) = (v3(foot), v3(n));
     let x = any_perp(n_v);
     let y = n_v.cross(x);
@@ -758,18 +730,15 @@ pub fn ray_curved_entry_rise_in_brep(k: &Kernel, b: &mut Brep, face: FaceId, foo
     let mut best_ang = 0.0_f64;
     let mut hit_on_rim = false;
     let mut fire = |origin: Vec3| -> f64 {
-        let Ok(ray) = Ray::new(origin, n_v) else {
-            return 0.0;
-        };
-        let Ok(hits) = face_hits(k, b, ray) else {
+        let Some(hits) = probe.ray_hits(arr(origin), arr(n_v)) else {
             return 0.0;
         };
         let mut h_best = 0.0_f64;
         for hit in hits {
-            if hit.face != face || !(hit.distance > 0.0 && hit.distance.is_finite()) {
+            if hit.face != Some(face) || !(hit.distance > 0.0 && hit.distance.is_finite()) {
                 continue;
             }
-            let allow = match face_normal_in_brep(k, b, face, hit.point) {
+            let allow = match face_normal_in_brep(probe, face, v3(hit.point)) {
                 Some(fn_pt) => fn_pt.dot(n_v) >= -1e-6,
                 None => true,
             };
@@ -950,11 +919,12 @@ fn patch_bounds_in_hole(net: &[[f64; 4]], foot: Vec3, x: Vec3, y: Vec3, n: Vec3)
 
 /// Evaluates a spline or other curved face's entry rise, bounding NURBS knot spans via adaptive
 /// Bézier subdivision so narrow peaks between samples are not missed.
-pub fn spline_face_entry_rise(
-    k: &Kernel,
-    b: &mut Brep,
-    face: FaceId,
-    surface: &Surface,
+#[allow(clippy::too_many_arguments)]
+pub fn spline_face_entry_rise<K: Probes>(
+    kernel: &K,
+    eval: &K::SurfaceEval,
+    probe: &mut dyn BodyProbe,
+    face: usize,
     domain: [[f64; 2]; 2],
     foot: [f64; 3],
     face_n: [f64; 3],
@@ -968,17 +938,17 @@ pub fn spline_face_entry_rise(
     if !(u_min.is_finite() && u_max.is_finite() && v_min.is_finite() && v_max.is_finite() && u_min < u_max && v_min < v_max) {
         return None;
     }
-    let eval = SurfaceEval::new(surface).ok()?;
+    let derivs = |u: f64, v: f64| kernel.surface_derivs(eval, u, v).map(|(q, qu, qv)| (v3(q), v3(qu), v3(qv)));
     let (ft, fn_v, n_v) = (v3(foot), v3(face_n), v3(n));
-    let [u0, v0] = eval.project(ft, None, tol.max(1e-3))?;
+    let [u0, v0] = kernel.surface_project(eval, foot, tol.max(1e-3))?;
     let u0 = u0.max(u_min).min(u_max);
     let v0 = v0.max(v_min).min(v_max);
-    let (_, qu0, qv0) = eval.derivs(u0, v0)?;
+    let (_, qu0, qv0) = derivs(u0, v0)?;
     let orient = if qu0.cross(qv0).dot(fn_v) >= 0.0 { 1.0 } else { -1.0 };
     let x = any_perp(n_v);
     let y = n_v.cross(x);
     let eval_uv = |u: f64, v: f64| -> Option<(Vec3, Vec3, Vec3, f64, f64, f64)> {
-        let (q, qu, qv) = eval.derivs(u, v)?;
+        let (q, qu, qv) = derivs(u, v)?;
         let dq = q - ft;
         let h = dq.dot(n_v);
         let d_perp_sq = (dq.len2() - h * h).max(0.0);
@@ -1052,11 +1022,11 @@ pub fn spline_face_entry_rise(
 
     // Adaptive Bézier subdivision on B-spline / NURBS surfaces so a narrow peak between samples
     // inside `r_reach` cannot be missed.
-    if let SurfaceEval::Eval(EvalSurface::Nurbs(nurbs), _) = &eval {
-        let [pu, pv] = nurbs.degree();
-        let [nu, nv] = nurbs.count();
-        let [uk, vk] = nurbs.knots();
-        let ctrl = nurbs.ctrl();
+    if let Some(net) = kernel.surface_net(eval) {
+        let [pu, pv] = net.degree;
+        let [nu, nv] = net.count;
+        let [uk, vk] = &net.knots;
+        let ctrl = &net.ctrl;
         if pu <= MAX_SPLINE_DEGREE && pv <= MAX_SPLINE_DEGREE && uk.len() == nu + pu + 1 && vk.len() == nv + pv + 1 {
             let mut stack = Vec::new();
             for su in pu..nu {
@@ -1205,15 +1175,15 @@ pub fn spline_face_entry_rise(
 
     // If the unconstrained spline peak lies outside the face's trim, combine a ray scan on the
     // trimmed face with bisection toward `(u0, v0)`.
-    if best_h > 0.0 && !matches!(point_on_face(k, b, face, best_q, tol), Ok(Some(_))) {
-        let mut trimmed_best = ray_curved_entry_rise_in_brep(k, b, face, foot, n, r_reach);
+    if best_h > 0.0 && !probe.lies_on_face(face, arr(best_q), tol) {
+        let mut trimmed_best = ray_curved_entry_rise_in_brep(probe, face, foot, n, r_reach);
         let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
         for _ in 0..8 {
             let mid = 0.5 * (lo + hi);
             let u = u0 + (best_uv[0] - u0) * mid;
             let v = v0 + (best_uv[1] - v0) * mid;
             if let Some((q, _, _, h, d_sq, sn_n)) = eval_uv(u, v) {
-                if d_sq <= r_sq && sn_n >= -1e-6 && matches!(point_on_face(k, b, face, q, tol), Ok(Some(_))) {
+                if d_sq <= r_sq && sn_n >= -1e-6 && probe.lies_on_face(face, arr(q), tol) {
                     lo = mid;
                     trimmed_best = trimmed_best.max(h);
                 } else {
@@ -1228,18 +1198,18 @@ pub fn spline_face_entry_rise(
     Some(best_h)
 }
 
-/// Whether `b` (an entry-column lump touching `origin`) re-enters material along `+normal` after
-/// an air gap within `reach` of the axis (`z` in `[0, top]`), returning the lowest re-entry height
-/// found across a polar sample of the footprint.
-pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f64; 3], reach: f64, top: f64, slack: f64) -> Result<Option<f64>> {
+/// Whether the probed body (an entry-column lump touching `origin`) re-enters material along
+/// `+normal` after an air gap within `reach` of the axis (`z` in `[0, top]`), returning the lowest
+/// re-entry height found across a polar sample of the footprint.
+pub fn entry_lump_reentry(body: &mut dyn BodyProbe, origin: [f64; 3], normal: [f64; 3], reach: f64, top: f64, slack: f64) -> Option<f64> {
     if !(reach > 0.0 && reach.is_finite() && top > 0.0 && top.is_finite()) {
-        return Ok(None);
+        return None;
     }
     let (o, n) = (v3(origin), v3(normal));
     let x = any_perp(n);
     let y = n.cross(x);
     let probe = (10.0 * slack).max(1e-4);
-    let zone_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let zone_tol = body.zone_tolerance();
     let sep = (2.0 * slack).max(2.0 * zone_tol).max(1e-5);
 
     let mut samples = Vec::new();
@@ -1257,10 +1227,7 @@ pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f
     let mut ray_hits: Vec<(Point3, Vec<f64>)> = Vec::new();
     for p in samples {
         let start = p - n * probe;
-        let Ok(ray) = Ray::new(start, n) else {
-            continue;
-        };
-        let Ok(hits) = face_hits(k, b, ray) else {
+        let Some(hits) = body.ray_hits(arr(start), arr(n)) else {
             continue;
         };
         let mut zs = Vec::new();
@@ -1290,7 +1257,7 @@ pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f
         }
     }
 
-    let mut classifier = BrepClassifier::of_brep(b);
+    let mut classifier = body.classifier();
     let mut min_reentry: Option<f64> = None;
     for (p, zs) in ray_hits {
         let mut saw_air = false;
@@ -1303,12 +1270,7 @@ pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f
             }
             let mid = 0.5 * (za + zb);
             let pt = p + n * mid;
-            let Ok(pc) = classifier.point_3d_classify(k, pt, zone_tol, true) else {
-                continue;
-            };
-            if let Some(solidcore::error::EntityRef::Region(region)) = pc.object()
-                && let Ok(mat) = region_material(classifier.brep(), region)
-            {
+            if let Some(mat) = classifier.material_at(arr(pt), zone_tol) {
                 if !mat {
                     saw_air = true;
                 } else if saw_air {
@@ -1318,7 +1280,7 @@ pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f
             }
         }
     }
-    Ok(min_reentry)
+    min_reentry
 }
 
 #[cfg(test)]
@@ -1362,21 +1324,15 @@ mod tests {
             uk.push((i as f64) / ((nu - 3) as f64));
         }
         uk.extend(vec![1.0; 4]);
-        let vk = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-        let surf = Surface::Spline { u_knots: uk, v_knots: vk, points: rows };
-        let eval = SurfaceEval::new(&surf).unwrap();
-        let SurfaceEval::Eval(EvalSurface::Nurbs(nurbs), _) = &eval else {
-            panic!("expected nurbs");
-        };
-        let foot = eval.point([0.5, 0.5]).unwrap();
-        let [pu, _pv] = nurbs.degree();
-        let [nu_c, nv_c] = nurbs.count();
-        let [uk_n, vk_n] = nurbs.knots();
-        let ctrl = nurbs.ctrl();
+        let vk = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        // The kernel's net of a non-rational spline: each point with weight one, u fastest
+        // (control point (iu, iv) at iv * nu + iu).
+        let ctrl: Vec<[f64; 4]> = (0..nv).flat_map(|iv| rows.iter().map(move |col| [col[iv][0], col[iv][1], col[iv][2], 1.0])).collect();
+        let pu = 3;
         // Verify span (9, 3) blossoms cleanly and bounds the narrow spike.
-        let poles: Vec<[f64; 4]> = (0..=pu).map(|r| ctrl[nu_c + (9 - pu + r)]).collect();
-        let bez = blossom_span_1d(uk_n, pu, 9, uk_n[9], uk_n[10], &poles).unwrap();
+        let poles: Vec<[f64; 4]> = (0..=pu).map(|r| ctrl[nu + (9 - pu + r)]).collect();
+        let bez = blossom_span_1d(&uk, pu, 9, uk[9], uk[10], &poles).unwrap();
         assert_eq!(bez.len(), pu + 1);
-        assert!(nu_c == 17 && nv_c == 4 && vk_n.len() == 8 && foot.z >= 0.0);
+        assert!(ctrl.len() == 17 * 4 && vk.len() == 8);
     }
 }

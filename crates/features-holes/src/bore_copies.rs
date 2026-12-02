@@ -5,8 +5,7 @@
 //! axes are parallel and nearer than their radii together over a shared stretch, and are two holes
 //! otherwise. Directions are compared as unit vectors; lengths in the model's units.
 
-use solidcore::geom::geom_utility::p1::line_point_distance;
-use solidcore::geom::vector3d::Vec3;
+use crate::vec::{Vec3, line_point_distance};
 
 /// How far apart, relative to `1 + radius`, two axes may be and still be one.
 const COAXIAL: f64 = 1.0e-4;
