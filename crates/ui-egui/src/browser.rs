@@ -584,8 +584,8 @@ pub(crate) fn selected_component_bodies(app: &SolveApp, clicked: u64) -> Vec<Str
     ids.into_iter().flat_map(|id| bodies_of_component(app, id)).filter(|name| seen.insert(name.clone())).collect()
 }
 
-/// A placement row's visibility control also acts on the selected occurrences when the
-/// clicked row belongs to that selection. Paths distinguish independent copies (#18716).
+/// A selected placement row acts on the selected occurrences. An unselected row acts on its
+/// own placement. Full paths distinguish instances.
 pub(crate) fn selected_occurrence_paths(app: &SolveApp, clicked: &[u64]) -> Vec<Vec<u64>> {
     let selected: Vec<Vec<u64>> = app
         .session
@@ -2162,8 +2162,7 @@ fn component_rows_inner(
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
         acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone(), path: None });
     } else if let Some((d, _, source)) = r.dropped_as::<PlacementDrag>() {
-        let occurrence = d.path.last().copied().unwrap_or(0);
-        acts.drop_from(source, DropAction::Reparent { occurrence, path: d.path.clone(), parent: id, parent_path: None });
+        acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: id, parent_path: Vec::new() });
     }
     if !open {
         return;
@@ -2346,10 +2345,13 @@ fn occurrence_rows_inner(
             }
         });
     }
-    // Dragging the row moves the placement it stands for. A press on its fold arrow, eye or radio
-    // is not a drag of the row, so those controls keep their own jobs.
     if r.drag_started {
-        rows.drag_with(vec![node_id(key)], Some(Payload::new(PlacementDrag { path: path.to_vec(), component: placement.component })));
+        let mut paths = selected_occurrence_paths(app, path);
+        paths.sort_unstable();
+        // A selected ancestor carries its whole subtree. Keep only the first path in each subtree.
+        paths.dedup_by(|next, previous| next.starts_with(previous));
+        let ids = paths.iter().map(|p| node_id(&occurrence_key(p))).collect();
+        rows.drag_with(ids, Some(Payload::new(PlacementDrag { paths })));
     }
     if r.fold {
         toggle(app, key, true);
@@ -2408,20 +2410,25 @@ fn occurrence_rows_inner(
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
         acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone(), path: Some(path.to_vec()) });
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
-        let dragged = d.path.last().copied().unwrap_or(0);
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
-            (Zone::Before, Some(parent)) => {
-                let mut order: Vec<u64> =
-                    app.session.doc.occurrences.iter().filter(|o| o.parent == parent && o.id != dragged).map(|o| o.id).collect();
+            (Zone::Before, Some((parent, dragged))) => {
+                let mut order: Vec<u64> = app.session.doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.id).collect();
                 app.session.doc.sort_placements(parent, &mut order);
+                let mut moving = Vec::with_capacity(dragged.len());
+                order.retain(|id| {
+                    if dragged.contains(id) {
+                        moving.push(*id);
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let at = order.iter().position(|o| *o == placement.occurrence).unwrap_or(order.len());
-                order.insert(at, dragged);
+                order.splice(at..at, moving);
                 acts.drop_from(source, DropAction::OccurrenceOrder { parent, order });
             }
-            _ => acts.drop_from(
-                source,
-                DropAction::Reparent { occurrence: dragged, path: d.path.clone(), parent: placement.component, parent_path: Some(path.to_vec()) },
-            ),
+            (Zone::Into, _) => acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: component, parent_path: path.to_vec() }),
+            (Zone::Before, None) => {}
         }
     }
     if !open || !folds {
@@ -2782,14 +2789,16 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
     ]
 }
 
-/// The Analysis folder: a row per plane of the Section Analysis while it has any (shown or
-/// hidden), each with an eye to hide and show it, a double-click to edit it and a menu to delete
-/// it (#822).
+/// The Analysis folder: a row per saved section of the design, each with an eye to show it beside
+/// the others or hide it, a double-click to edit it, a slow second click to rename it and a menu
+/// to delete it; then a row per plane of the section that is no saved section (a temporary one,
+/// or made from a face's Section View), with its eye, double-click and menu (#822).
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut planes: Vec<(u64, bool)> =
-        app.session.section.iter().map(|c| (c.id, true)).chain(app.session.section_hidden.iter().map(|c| (c.id, false))).collect();
-    planes.sort_unstable();
-    if planes.is_empty() {
+    let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
+        app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
+    planes.sort_unstable_by_key(|(c, _)| c.id);
+    let saved: Vec<String> = app.session.doc.saved_sections.iter().map(|s| s.name.clone()).collect();
+    if planes.is_empty() && saved.is_empty() {
         return;
     }
     let folder_shown = app.session.section_folder.is_none();
@@ -2799,7 +2808,15 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Analysis", dim: !folder_shown, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: (!planes.is_empty()).then_some(folder_shown),
+            icon: "folder",
+            label: "Analysis",
+            dim: !folder_shown,
+            ..Default::default()
+        },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
@@ -2813,7 +2830,38 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     if !open {
         return;
     }
-    for (id, cutting) in planes {
+    for name in saved {
+        let shown = saved_section_shown(app, &name);
+        let key = format!("saved_section:{name}");
+        let r = node_row(
+            rows,
+            Spec { key: &key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(shown),
+                icon: "section",
+                label: &name,
+                name: true,
+                rename: true,
+                dim: !shown || !folder_shown,
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            set_saved_section_shown(app, &name, !shown);
+        } else if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::SavedSection(name.clone()), r.name_at());
+        } else if r.double {
+            crate::dialogs::edit_saved_section(app, &name);
+        }
+        inline_rename(app, rows.ui(), r.name_at(), &name);
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::SavedSection { name }));
+        }
+    }
+    let unsaved: Vec<_> = planes.into_iter().filter(|(c, _)| crate::dialogs::saved_section_of(app, c).is_none()).collect();
+    for (c, cutting) in unsaved {
+        let id = c.id;
         let shown = section_plane_shown(app, id, cutting);
         let label = section_row_label(id);
         let plane_key = format!("section_plane:{id}");
@@ -2832,6 +2880,60 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             acts.menu = Some((p, Target::Section { plane: id }));
         }
     }
+}
+
+/// Whether a saved section is on show: the section has its planes, and they cut (or come back
+/// with the hidden Analysis folder).
+pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
+    let planes = crate::dialogs::saved_section_planes(app, name);
+    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id, app.session.section.iter().any(|o| o.id == c.id)))
+}
+
+/// Show a saved section beside the planes on show, or take its planes out of the section.
+pub fn set_saved_section_shown(app: &mut SolveApp, name: &str, shown: bool) {
+    if shown {
+        if let Err(why) = app.run("inspect.section.show", json!({ "section": name, "add": true })) {
+            app.set_status(why, true);
+        }
+        return;
+    }
+    for c in crate::dialogs::saved_section_planes(app, name) {
+        drop(app.run("inspect.section", json!({ "remove": c.id })));
+    }
+}
+
+/// Delete a saved section, and take its planes out of the section.
+pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
+    set_saved_section_shown(app, name, false);
+    if let Err(why) = app.run("inspect.section.delete", json!({ "section": name })) {
+        app.set_status(why, true);
+    }
+}
+
+/// Keep one plane of the section as a saved section, named "Section N" (the first number free),
+/// and give back the name to rename it.
+pub fn save_section_plane(app: &mut SolveApp, plane: u64) -> Option<String> {
+    let name = crate::dialogs::next_section_name(&app.session);
+    if let Err(why) = app.run("inspect.section.save", json!({ "name": name, "plane": plane })) {
+        app.set_status(why, true);
+        return None;
+    }
+    app.tree.collapsed.remove("analysis");
+    app.tree.expanded.insert("analysis".into());
+    Some(name)
+}
+
+/// The menu of a saved section's row.
+pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    let shown = saved_section_shown(app, name);
+    vec![
+        Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
+        Item::sep(),
+        Item::action("ui.rename", "Rename", "rename").with(json!({ "section": name })),
+        Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
+        Item::sep(),
+        Item::action("ui.savedSectionVisible", "Show/Hide", "eye").key("V").with(json!({ "section": name, "visible": !shown })),
+    ]
 }
 
 /// A section plane's row in the Analysis folder (`row:Section 2`; shown translated).
@@ -2872,6 +2974,7 @@ pub fn section_items(app: &SolveApp, plane: u64) -> Vec<Item> {
     let visible = section_plane_shown(app, plane, cutting);
     vec![
         Item::action("ui.editSection", "Edit Section Analysis", "section").with(json!({ "plane": plane })),
+        Item::action("ui.saveSection", "Save", "section").with(json!({ "plane": plane })),
         Item::sep(),
         Item::action("ui.removeSectionPlane", "Delete", "delete").with(json!({ "plane": plane })),
         Item::sep(),
@@ -3324,14 +3427,10 @@ impl ItemDrag {
     }
 }
 
-/// What a drag of a placement row carries in the panel: the exact path it sits at, and the
-/// component it places.
+/// Selected placements to move, each identified through its exact occurrence path.
 #[derive(Clone, Debug)]
 struct PlacementDrag {
-    /// The placement's path from the design root (its own occurrence id last).
-    path: Vec<u64>,
-    /// The component the placement is an instance of.
-    component: u64,
+    paths: Vec<Vec<u64>>,
 }
 
 /// The items of a component folder, in model order.
@@ -4053,27 +4152,37 @@ fn selected_keys(app: &SolveApp, comp: u64, folder: &str) -> Vec<String> {
     entries(app, comp, folder).into_iter().filter(|e| e.selected).map(|e| e.key).collect()
 }
 
-/// Whether a placement dragged from `d` may land in component `parent`: not where it already is,
-/// and not in itself or a component it holds. The command refuses those too; this keeps the row
-/// from showing a drop mark it would refuse.
+/// At least one placement must change parent, and every move must have an unambiguous source and be cycle-free.
 fn occurrence_can_land(app: &SolveApp, d: &PlacementDrag, parent: u64) -> bool {
-    let Some(id) = d.path.last().copied() else { return false };
-    let Some(o) = app.session.doc.occurrences.iter().find(|o| o.id == id) else { return false };
-    if parent == 0 {
-        // The design row takes any placement not already at the design root: there is no cycle
-        // to make at the top, and everything is inside the design.
-        return o.parent != 0;
+    let doc = &app.session.doc;
+    let mut moving = false;
+    let mut seen = std::collections::BTreeSet::new();
+    for path in &d.paths {
+        let Some(&id) = path.last() else { return false };
+        let Some(o) = doc.occurrences.iter().find(|o| o.id == id) else { return false };
+        if o.parent == parent {
+            continue;
+        }
+        // A shared child seen through two instances has only one editable placement transform.
+        if !seen.insert(id) || (parent != 0 && doc.inside_component(parent, o.component)) {
+            return false;
+        }
+        moving = true;
     }
-    o.parent != parent && !app.session.doc.inside_component(parent, d.component)
+    moving
 }
 
-/// The component a placement shares with the placement under it, when both sit in the same one
-/// (and are two placements): the parent whose sub-components they are ordered among.
-fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<u64> {
-    let dragged = d.path.last().copied().filter(|o| *o != target)?;
+/// For placements dropped before a sibling, their shared parent and occurrence ids to reorder.
+fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<(u64, Vec<u64>)> {
     let occurrences = &app.session.doc.occurrences;
-    let parent = occurrences.iter().find(|o| o.id == dragged)?.parent;
-    occurrences.iter().any(|o| o.id == target && o.parent == parent).then_some(parent)
+    let parent = occurrences.iter().find(|o| o.id == target)?.parent;
+    let mut dragged = Vec::with_capacity(d.paths.len());
+    for path in &d.paths {
+        let id = path.last().copied().filter(|id| *id != target && !dragged.contains(id))?;
+        occurrences.iter().find(|o| o.id == id && o.parent == parent)?;
+        dragged.push(id);
+    }
+    (!dragged.is_empty()).then_some((parent, dragged))
 }
 
 /// A drop, applied after the tree is drawn.
@@ -4107,12 +4216,11 @@ enum DropAction {
         keys: Vec<String>,
         path: Option<Vec<u64>>,
     },
-    /// A placement moved into another component (or the design, `parent` 0).
+    /// Placements moved into another component (or the design, `parent` 0) as one edit.
     Reparent {
-        occurrence: u64,
-        path: Vec<u64>,
+        paths: Vec<Vec<u64>>,
         parent: u64,
-        parent_path: Option<Vec<u64>>,
+        parent_path: Vec<u64>,
     },
 }
 
@@ -4161,19 +4269,12 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
                 _ => Ok(serde_json::Value::Null),
             };
         }
-        DropAction::Reparent { occurrence, path, parent, parent_path } => {
-            let mut payload = json!({ "occurrence": occurrence, "path": path, "parent": parent });
-            if let Some(pp) = parent_path {
-                payload["parent_path"] = json!(pp);
-            }
-            match app.run("occurrence.reparent", payload) {
+        DropAction::Reparent { paths, parent, parent_path } => {
+            let params = json!({ "occurrences": paths, "component": parent, "component_path": parent_path });
+            match app.run("browser.reparent", params) {
                 Ok(out) => {
-                    let to: Vec<u64> = out
-                        .get("path")
-                        .and_then(serde_json::Value::as_array)
-                        .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
-                        .unwrap_or_default();
-                    if !to.is_empty() {
+                    for id in out["occurrences"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                        let to: Vec<u64> = parent_path.iter().copied().chain([id]).collect();
                         close_placement(app, &to);
                     }
                 }
