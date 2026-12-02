@@ -10,7 +10,7 @@
 //!
 //! | Rust                               | Kind                                          |
 //! |------------------------------------|-----------------------------------------------|
-//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch |
+//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch, linear sweep |
 //! | `NormalCone::angle_interval` (crate) | the normals' angles to a direction            |
 //! | [`intersection_reach`]             | a curve with a hull (`curve/proximity.rs`)    |
 //! | [`crossing_line_in_ball`]          | the two surfaces' crossing over a ball        |
@@ -36,6 +36,27 @@
 //!   plane, `u` the unit radial direction. `|u(p) - u(m)| <= phi` as above, so
 //!   `|(p - C(p)) - (m - C(m))| <= rho + R phi`, seen from the origin within the `asin` of
 //!   that over `|m - C(m)|`.
+//! - linear sweep `S(u, t) = A(u) + t D(u)`, `t` in `0..=1`, `D = B - A`: an extrusion
+//!   (`A` its generator, `D` its vector, `B` none) or a B-spline net of degree one in one
+//!   direction with two control rows `A` and `B` (an extrusion stored as a net), each pair
+//!   of control points of one weight, so `D(u)` is a convex combination of the pairs'
+//!   differences: within `beta` of the unit `e` (the first pair's direction; the largest
+//!   angle of another from it, rounded up), at most `sigma` long across `e` (zero for an
+//!   extrusion). The normal is `Su x D`, `Su = (1 - t) A' + t B'`. The points inside the
+//!   ball have `|P(A(u)) - P(m)| <= rho + sigma` (`P` the projection across `e`, which moves
+//!   no two points apart). `A` is cut at its hull breaks: a piece whose ball (its chord and
+//!   hull, [`Curve::piece_ball`]) lies farther than that from `m` across `e` holds no point
+//!   of the ball and is dropped; the others are halved while larger than the ball (a piece
+//!   far longer than the ball would bring the turn of the curve beyond it into the cone)
+//!   and then read by the tangent cones of `A` and `B` over it ([`Curve::tangent_cone`]).
+//!   `Su` is a combination of their tangents with non-negative weights, so it lies within
+//!   `alpha` of the first piece's axis `a`, `alpha` the largest angle of another piece's
+//!   axis from it plus that piece's half angle. With `theta` the angle between `a` and `e`
+//!   as lines less `alpha` and `beta` (a lower bound of the angle between `Su` and `D`),
+//!   the normal's line lies within `asin((alpha + beta) / sin theta)` of `a x e` (the bound
+//!   of [`crossing_line_in_ball`]). At most [`EXTRUSION_PIECES`] pieces are read; a curve
+//!   without a hull, a piece whose tangent cone is not known and cannot be halved, a ball
+//!   no piece reaches, or a bound of one or more, has none.
 //!
 //! A ball that reaches the axis (the centre), or whose cone would be a quarter turn or
 //! more, has none. Rounding: every length read at `m` is taken to
@@ -62,7 +83,8 @@
 //! most [`MAX_PIECES`] pieces in all. Where a piece no larger than `rho` proves no angle
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
-//! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, revolution,
+//! Deviations: not a port. Surfaces of other kinds (a B-spline net not linear in one
+//! direction, revolution,
 //! offset, blend, a torus without a hole, a ball patch whose net is not certified on its
 //! sphere) have no cone here, and nothing is proved for
 //! their curves. No recursion: the pieces wait on a stack bounded by [`MAX_PIECES`].
@@ -74,8 +96,13 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::det;
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::math::gamma;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::surface::ball_patch::{BallPatch, ON_SPHERE_REL_TOL};
+use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
@@ -90,6 +117,9 @@ pub const MAX_PIECES: usize = 4096;
 /// The two cones' half angles together (radians) below which a piece is not halved
 /// further: the angle read is then within this of the least angle over the piece.
 pub const FINE: f64 = 0.02;
+
+/// The most curve pieces the normal cone of a linear sweep reads (module docs).
+pub const EXTRUSION_PIECES: usize = 256;
 
 /// How many times a surface in its STEP parameterisation is unwrapped.
 const STEP_DEPTH: usize = 8;
@@ -151,6 +181,192 @@ fn cone_about(axis: Vec3, half_angle: f64) -> Option<NormalCone> {
     })
 }
 
+/// A linear sweep: the surface `A(u) + t D(u)`, `t` in `0..=1`, of the curve `A` swept by
+/// `D(u) = B(u) - A(u)`, whose directions all lie within `beta` of the unit `e` and whose
+/// parts across `e` are at most `sigma` long (module docs, "linear sweep"). An extrusion
+/// is one with `B` none (`A` moved along `e`, `beta` and `sigma` zero, `t` any).
+struct Sweep {
+    a: Curve,
+    b: Option<Curve>,
+    e: Vec3,
+    beta: f64,
+    sigma: f64,
+}
+
+impl Sweep {
+    /// The extrusion `x` as a sweep; `None` without a generator or a direction.
+    fn of_extrusion(x: &SurfOfExtrusion) -> Option<Self> {
+        let a = x.gen_curve.as_ref()?.clone();
+        let len = x.extrusion_vec.length();
+        (len.is_finite() && len > 0.0).then(|| Self {
+            a,
+            b: None,
+            e: x.extrusion_vec / len,
+            beta: 0.0,
+            sigma: 0.0,
+        })
+    }
+
+    /// The B-spline net `net` as a sweep, where it is linear in one direction (degree one,
+    /// two control rows: `A` and `B` the two, as curves of the other direction) and each
+    /// pair of control points has the same weight, so `D(u)` is a convex combination of
+    /// the pairs' differences: their directions give `e` (the first) and `beta` (the
+    /// largest angle from it, rounded up), their lengths across `e` give `sigma`. `None`
+    /// for any other net, a 2D net, or a difference of no length.
+    fn of_net(net: &NlSurface) -> Option<Self> {
+        let (p, q) = net.degrees();
+        let (pairs, degree, knots): (Vec<(CPoint, CPoint)>, usize, Vec<f64>) =
+            if q == 1 && net.m() == 1 {
+                let pairs = net
+                    .rows()
+                    .map(|row| Some((*row.first()?, *row.get(1)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                (pairs, p, net.u_knots().to_vec())
+            } else if p == 1 && net.n() == 1 {
+                let (r0, r1) = (net.row(0).ok()?, net.row(1).ok()?);
+                (
+                    r0.iter().copied().zip(r1.iter().copied()).collect(),
+                    q,
+                    net.v_knots().to_vec(),
+                )
+            } else {
+                return None;
+            };
+        let cart = |c: CPoint| {
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            Vec3::new(c.x / w, c.y / w, c.z / w)
+        };
+        let mut diffs = Vec::new();
+        for (s, t) in &pairs {
+            if s.z == NOZ || t.z == NOZ || s.w != t.w || !(s.w == NOW || s.w > 0.0) {
+                return None;
+            }
+            let (ps, pt) = (cart(*s), cart(*t));
+            let e = gamma(8) * (ps.length() + pt.length());
+            diffs.push((pt - ps, e));
+        }
+        let &(first, e0) = diffs.first()?;
+        let len = first.length();
+        if !(len.is_finite() && len > 2.0 * e0) {
+            return None;
+        }
+        let e = first / len;
+        let (mut beta, mut sigma) = (0.0_f64, 0.0_f64);
+        for &(d, err) in &diffs {
+            let dl = d.length();
+            if !(dl.is_finite() && dl > 2.0 * err) {
+                return None;
+            }
+            let off = det::atan2(e.cross(d).length(), e.dot(d))
+                + det::asin((2.0 * (err + e0) / dl).min(1.0))
+                + det::asin((2.0 * e0 / len).min(1.0));
+            beta = beta.max(off * (1.0 + gamma(8)) + gamma(8));
+            sigma = sigma.max((d - e * d.dot(e)).length() + 2.0 * err);
+        }
+        let curve = |pts: Vec<CPoint>| -> Option<Curve> {
+            let nurb = NlCurve::new(pts, degree, knots.clone()).ok()?;
+            Some(Curve::from(BSplineCurve::from_nurb(nurb, 3, false)))
+        };
+        let a = curve(pairs.iter().map(|x| x.0).collect())?;
+        let b = curve(pairs.iter().map(|x| x.1).collect())?;
+        (beta.is_finite() && sigma.is_finite()).then_some(Self {
+            a,
+            b: Some(b),
+            e,
+            beta,
+            sigma,
+        })
+    }
+
+    /// The cone of the sweep over the ball of `radius` about `centre` (module docs,
+    /// "linear sweep"); `None` where `A` has no hull, a piece reaching the ball has no known
+    /// tangent cone and cannot be halved, no piece reaches the ball, the pieces run out, or
+    /// the cone is a quarter turn or more.
+    fn cone(&self, centre: Vec3, radius: f64) -> Option<NormalCone> {
+        let e = self.e;
+        let across = |v: Vec3| v - e * v.dot(e);
+        let domain = self.a.natural_interval();
+        let cuts = self
+            .a
+            .hull_breaks(domain.min(), domain.max())
+            .ok()
+            .flatten()?;
+        let mut stack: Vec<(f64, f64)> = cuts
+            .windows(2)
+            .filter_map(|w| match *w {
+                [a, b] if a < b => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        // each piece reaching the ball: the unit axis of its tangents `Su`, and the angle
+        // within which they lie of it
+        let mut seen: Vec<(Vec3, f64)> = Vec::new();
+        let mut tried = 0_usize;
+        while let Some((a, b)) = stack.pop() {
+            tried += 1;
+            if tried > EXTRUSION_PIECES {
+                return None;
+            }
+            let (c, r) = self.a.piece_ball(a, b).ok().flatten()?;
+            let err = gamma(16) * (c.length() + centre.length() + r + radius);
+            let gap = across(c - centre).length() - r - radius - self.sigma - 2.0 * err;
+            if gap.is_nan() {
+                return None;
+            }
+            if gap > 0.0 {
+                continue;
+            }
+            let mid = 0.5 * (a + b);
+            let halves = a < mid && mid < b;
+            if r > radius && halves {
+                stack.push((mid, b));
+                stack.push((a, mid));
+                continue;
+            }
+            let cones = [Some(&self.a), self.b.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|curve| curve.tangent_cone(a, b).ok().flatten())
+                .collect::<Option<Vec<_>>>();
+            match cones {
+                Some(cones) => seen.extend(cones.iter().map(|tc| (tc.axis, tc.half_angle))),
+                None if halves => {
+                    stack.push((mid, b));
+                    stack.push((a, mid));
+                }
+                None => return None,
+            }
+        }
+        // `Su = (1 - t) A' + t B'` lies in the cone holding every piece's tangents (a convex
+        // cone below a quarter turn)
+        let &(axis, _) = seen.first()?;
+        let mut alpha = 0.0_f64;
+        for &(other, half) in &seen {
+            let between = det::atan2(axis.cross(other).length(), axis.dot(other));
+            alpha = alpha.max(between + half);
+        }
+        let alpha = alpha * (1.0 + gamma(8)) + gamma(8);
+        if !(alpha.is_finite() && alpha < 0.5 * std::f64::consts::PI) {
+            return None;
+        }
+        // the normal `Su x D`: `Su` within `alpha` of `axis`, `D` within `beta` of `e`
+        let gamma_ae = line_angle(axis, e) * (1.0 - gamma(8)) - gamma(8);
+        let theta = gamma_ae - alpha - self.beta;
+        let sine = det::sin(theta) * (1.0 - gamma(4));
+        if !(theta > 0.0 && sine > 0.0) {
+            return None;
+        }
+        let spread = (alpha + self.beta + gamma(8)) / sine * (1.0 + gamma(4));
+        if !(spread.is_finite() && spread < 1.0) {
+            return None;
+        }
+        let half = det::asin(spread) * (1.0 + gamma(8)) + gamma(8);
+        (half < 0.5 * std::f64::consts::PI)
+            .then(|| cone_about(axis.cross(e), half))
+            .flatten()
+    }
+}
+
 /// The cone of a sphere about `c` over the ball of `radius` about `centre` (module docs).
 fn sphere_cone(c: Vec3, centre: Vec3, radius: f64) -> Option<NormalCone> {
     let v = centre - c;
@@ -160,7 +376,9 @@ fn sphere_cone(c: Vec3, centre: Vec3, radius: f64) -> Option<NormalCone> {
 
 impl Surface {
     /// A cone holding the normal line of this surface at every point of it within
-    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus or
+    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus,
+    /// linear sweep (an extrusion, or a B-spline net linear in one direction, by its
+    /// curves' tangent cones) or
     /// ball patch (its sphere, where its net is certified on it), in closed form with its
     /// rounding. `None` for another kind, a ball patch whose net is not certified on its
     /// sphere, a ball that reaches the surface's axis, centre or apex height, or a cone of a
@@ -218,9 +436,68 @@ impl Surface {
                 let spread = radius + major * phi * (1.0 + gamma(4));
                 cone_about(from_circle, seen_within(spread, from_circle.length(), e)?)
             }
+            SurfaceKind::SurfOfExtrusion(x) => Sweep::of_extrusion(x)?.cone(centre, radius),
+            SurfaceKind::BSpline(s) => Sweep::of_net(s.gw_nurb()?)?.cone(centre, radius),
             _ => None,
         }
     }
+}
+
+/// A surface as [`Surface::normal_cone_in_ball`] reads it, made once for the many balls of
+/// one proof: a linear sweep's curves are made once ([`Sweep`]), any other kind is read in
+/// closed form at each ball.
+enum ConeSource<'s> {
+    Closed(&'s Surface),
+    Sweep(Box<Sweep>),
+    Nothing,
+}
+
+impl<'s> ConeSource<'s> {
+    /// The source of `surface` (unwrapped from its STEP parameterisation).
+    fn of(surface: &'s Surface) -> Self {
+        let mut s = surface;
+        for _ in 0..STEP_DEPTH {
+            match s.kind() {
+                SurfaceKind::Step(step) => match step.surface() {
+                    Some(inner) => s = inner,
+                    None => return Self::Nothing,
+                },
+                _ => break,
+            }
+        }
+        match s.kind() {
+            SurfaceKind::SurfOfExtrusion(x) => {
+                Sweep::of_extrusion(x).map_or(Self::Nothing, |s| Self::Sweep(Box::new(s)))
+            }
+            SurfaceKind::BSpline(net) => net
+                .gw_nurb()
+                .and_then(Sweep::of_net)
+                .map_or(Self::Nothing, |s| Self::Sweep(Box::new(s))),
+            _ => Self::Closed(s),
+        }
+    }
+
+    /// [`Surface::normal_cone_in_ball`] of the source.
+    fn cone(&self, centre: Vec3, radius: f64) -> Option<NormalCone> {
+        match self {
+            Self::Closed(s) => s.normal_cone_in_ball(centre, radius),
+            Self::Sweep(sweep) => {
+                if !(radius.is_finite() && radius >= 0.0 && centre.length().is_finite()) {
+                    return None;
+                }
+                sweep.cone(centre, radius)
+            }
+            Self::Nothing => None,
+        }
+    }
+}
+
+/// Not upstream (#19680): whether a normal cone may be read for each of `s1` and `s2` (a kind
+/// [`Surface::normal_cone_in_ball`] reads, or a linear sweep): a cheap test before a proof.
+#[must_use]
+pub(crate) fn may_have_normal_cones(s1: &Surface, s2: &Surface) -> bool {
+    !matches!(ConeSource::of(s1), ConeSource::Nothing)
+        && !matches!(ConeSource::of(s2), ConeSource::Nothing)
 }
 
 /// The angle between `a` and `b` as lines, by `atan2` of the cross and the dot products.
@@ -245,10 +522,13 @@ struct Crossing {
 /// between the two cones' axes (as lines) less both half angles, rounding included (module
 /// docs, "The angle"); `None` where either has no cone there or the angle is not proved
 /// above zero.
-fn crossing_over_ball(s1: &Surface, s2: &Surface, centre: Vec3, ball: f64) -> Option<Crossing> {
-    let (c1, c2) = s1
-        .normal_cone_in_ball(centre, ball)
-        .zip(s2.normal_cone_in_ball(centre, ball))?;
+fn crossing_over_ball(
+    s1: &ConeSource<'_>,
+    s2: &ConeSource<'_>,
+    centre: Vec3,
+    ball: f64,
+) -> Option<Crossing> {
+    let (c1, c2) = s1.cone(centre, ball).zip(s2.cone(centre, ball))?;
     let wide = c1.half_angle + c2.half_angle;
     let theta = line_angle(c1.axis, c2.axis) * (1.0 - gamma(8)) - wide;
     (theta > 0.0).then_some(Crossing {
@@ -293,7 +573,7 @@ pub fn crossing_line_in_ball(
     centre: Vec3,
     radius: f64,
 ) -> Option<CrossingLine> {
-    let crossing = crossing_over_ball(s1, s2, centre, radius)?;
+    let crossing = crossing_over_ball(&ConeSource::of(s1), &ConeSource::of(s2), centre, radius)?;
     let [a1, a2] = crossing.axes;
     let line = a1.cross(a2);
     let len = line.length();
@@ -315,7 +595,7 @@ fn least_crossing_sine(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
-    surfaces: [&Surface; 2],
+    surfaces: [&ConeSource<'_>; 2],
     rho: f64,
 ) -> Result<Option<f64>> {
     let Some(cuts) = curve.hull_breaks(interval.min(), interval.max())? else {
@@ -384,8 +664,13 @@ pub(crate) fn intersection_reach(
         return Ok(None);
     }
     let mut rho = 4.0 * tolerance;
+    let sources = [ConeSource::of(s1), ConeSource::of(s2)];
+    if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
+        return Ok(None);
+    }
     for _ in 0..REACH_WINDOWS {
-        let Some(sine) = least_crossing_sine(k, curve, interval, [s1, s2], rho)? else {
+        let Some(sine) = least_crossing_sine(k, curve, interval, [&sources[0], &sources[1]], rho)?
+        else {
             return Ok(None);
         };
         let reach = tolerance / sine * (1.0 + gamma(4));
@@ -395,6 +680,188 @@ pub(crate) fn intersection_reach(
         rho *= 4.0;
     }
     Ok(None)
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+fn to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.dot(ab);
+    let t = if len2 > 0.0 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (a + ab * t - p).length()
+}
+
+/// Not upstream (#19680): whether every point within `rho` of the segment `ends` lies
+/// within `band` of `surface`, proved with its rounding: a plane by the signed distance
+/// (affine, so read at the two ends); a cylinder by the distance from its axis and a
+/// sphere by the distance from its centre, each convex along the segment, so at most that
+/// at an end and at least the distance from the axis's (the centre's) foot to the segment;
+/// a linear sweep (an extrusion, or a B-spline net linear in one direction: module docs) by
+/// its ruling `A(u) + t D(u)` at a parameter `u` found by dropping the end `a` (moved along
+/// `e` to `A`'s start) onto `A`: each end of the segment is read against the point of the
+/// ruling its own `t` gives (within `0..=1` for a net), and the distance of a point of the
+/// segment from the point of the ruling at the interpolated `t` is convex along it, so at
+/// most that at an end. The drop only says where to look; the distances are read at the
+/// points it gives. `false` for any other kind.
+///
+/// # Errors
+///
+/// The kernel's cancellation and the generator's evaluation.
+fn tube_within_band(
+    k: &Kernel,
+    surface: &Surface,
+    ends: [Vec3; 2],
+    rho: f64,
+    band: f64,
+) -> Result<bool> {
+    let mut surface = surface;
+    for _ in 0..STEP_DEPTH {
+        match surface.kind() {
+            SurfaceKind::Step(s) => match s.surface() {
+                Some(inner) => surface = inner,
+                None => return Ok(false),
+            },
+            _ => break,
+        }
+    }
+    let [a, b] = ends;
+    // the band about a radius `r` held by distances `lo..=hi`, each read to `e`
+    let between = |lo: f64, hi: f64, r: f64, e: f64| {
+        let (lo, hi) = (lo - rho - e, hi + rho + e);
+        lo.is_finite() && hi.is_finite() && r - band <= lo && hi <= r + band
+    };
+    Ok(match surface.kind() {
+        SurfaceKind::Plane(p) => {
+            let (o, n) = (p.position().origin(), p.position().z_axis());
+            let e = gamma(16) * (a.length() + b.length() + o.length());
+            let far = (a - o).dot(n).abs().max((b - o).dot(n).abs());
+            between(0.0, far, 0.0, e)
+        }
+        SurfaceKind::Cone(c) if c.tan_semi_angle() == 0.0 => {
+            let (o, ax) = (c.rev.position.origin(), c.rev.position.z_axis());
+            let q = |p: Vec3| {
+                let v = p - o;
+                v - ax * v.dot(ax)
+            };
+            let (qa, qb) = (q(a), q(b));
+            let r = c.base_radius().abs();
+            let e = gamma(16) * (a.length() + b.length() + o.length() + r);
+            let lo = to_segment(Vec3::new(0.0, 0.0, 0.0), qa, qb);
+            between(lo, qa.length().max(qb.length()), r, e)
+        }
+        SurfaceKind::Sphere(sp) => {
+            let c = sp.base.position.origin();
+            let r = sp.radius().abs();
+            let e = gamma(16) * (a.length() + b.length() + c.length() + r);
+            let lo = to_segment(c, a, b);
+            between(lo, (a - c).length().max((b - c).length()), r, e)
+        }
+        SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::BSpline(_) => {
+            let sweep = match surface.kind() {
+                SurfaceKind::SurfOfExtrusion(x) => Sweep::of_extrusion(x),
+                SurfaceKind::BSpline(s) => s.gw_nurb().and_then(Sweep::of_net),
+                _ => None,
+            };
+            let Some(sweep) = sweep else {
+                return Ok(false);
+            };
+            let domain = sweep.a.natural_interval();
+            let first = sweep.a.evaluate_point(k, domain.min())?;
+            let start = a - sweep.e * (a - first).dot(sweep.e);
+            let Some((u, _)) = crate::curve::proximity::foot_on(k, &sweep.a, &domain, start)?
+            else {
+                return Ok(false);
+            };
+            let on = sweep.a.evaluate_point(k, u)?;
+            let d = match &sweep.b {
+                Some(curve) => curve.evaluate_point(k, u)? - on,
+                None => sweep.e,
+            };
+            let dd = d.dot(d);
+            if !(dd.is_finite() && dd > 0.0) {
+                return Ok(false);
+            }
+            // the ruling through `on` along `d`, within the sweep's `t` range
+            let t_of = |x: Vec3| {
+                let t = (x - on).dot(d) / dd;
+                if sweep.b.is_some() {
+                    t.clamp(0.0, 1.0)
+                } else {
+                    t
+                }
+            };
+            let far = [a, b]
+                .iter()
+                .map(|&x| (x - on - d * t_of(x)).length())
+                .fold(0.0_f64, f64::max);
+            let e = gamma(16) * (a.length() + b.length() + on.length() + d.length());
+            between(0.0, far, 0.0, e)
+        }
+        _ => false,
+    })
+}
+
+/// Not upstream (#19680): the width of a proved strip between the intersection curve
+/// `curve` of `own` and `crossing` (over `interval`) and the piece of `seam` over
+/// `seam_interval`, a seam of a face on `own` (docs/booleans.md, "Seams and poles").
+/// The strip is proved when the whole seam piece lies within `band`, the band of both
+/// tolerances, of `crossing` (enclosed by its tube, [`Curve::piece_tube`], and the closed
+/// form of [`tube_within_band`]: a plane, cylinder, sphere or extrusion), and the two surfaces are
+/// proved to cross along the curve, never tangent, by their normal cones: a point of `own`
+/// within `band` of `crossing` there lies within `band / sin theta` of the curve
+/// ([`intersection_reach`] at `band`), and that reach is the width returned. Between the
+/// curve and the seam the gap between the surfaces grows with the distance across the
+/// curve, so the whole strip lies within the band of both surfaces, and the seam, an edge
+/// within that band of both, is the curve's edge there, once the two are proved within the
+/// width of each other (`find_edge_proved_along`). `None` where any of it is not proved.
+///
+/// # Errors
+///
+/// The kernel's cancellation.
+#[allow(clippy::too_many_arguments)] // the curve, its two surfaces, the seam piece, the band
+pub(crate) fn seam_strip_width(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    own: &Surface,
+    crossing: &Surface,
+    seam: &Curve,
+    seam_interval: &Extent1d,
+    band: f64,
+) -> Result<Option<f64>> {
+    if !(band.is_finite() && band > 0.0) {
+        return Ok(None);
+    }
+    let Some((ends, rho)) = seam.piece_tube(seam_interval.min(), seam_interval.max())? else {
+        return Ok(None);
+    };
+    point_strip_width(k, curve, interval, own, crossing, ends, rho, band)
+}
+
+/// Not upstream (#19680): [`seam_strip_width`] for the segment `ends` widened by `rho` (a
+/// point on a seam: both ends that point, `rho` zero).
+///
+/// # Errors
+///
+/// The kernel's cancellation.
+#[allow(clippy::too_many_arguments)] // the curve, its two surfaces, the seam piece, the band
+pub(crate) fn point_strip_width(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    own: &Surface,
+    crossing: &Surface,
+    ends: [Vec3; 2],
+    rho: f64,
+    band: f64,
+) -> Result<Option<f64>> {
+    if !(band.is_finite() && band > 0.0 && tube_within_band(k, crossing, ends, rho, band)?) {
+        return Ok(None);
+    }
+    intersection_reach(k, curve, interval, own, crossing, band)
 }
 
 #[cfg(test)]
@@ -555,5 +1022,114 @@ mod tests {
         assert!(intersection_reach(&k, &c, &ivl, &plane, &sphere, 0.0)
             .unwrap()
             .is_none());
+    }
+
+    /// #19680: the parabola `y = x^2`, `x` in `[-1, 1]` (a quadratic Bezier), extruded
+    /// along `+z`: its normal at `(x, x^2, z)` runs along `(2 x, -1, 0)`. The exact normal
+    /// lines at points inside a ball about a point of it lie in the ball's cone, the cone is
+    /// no idle bound, a ball tipped along the extrusion has the same cone, and a ball that
+    /// no point of the surface reaches has none.
+    #[test]
+    fn an_extrusion_s_normal_cone_holds_the_normals_of_every_point_in_its_ball() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        let k = Kernel::default();
+        let pw = vec![
+            CPoint::new(-1.0, 1.0, 0.0, NOW),
+            CPoint::new(0.0, -1.0, 0.0, NOW),
+            CPoint::new(1.0, 1.0, 0.0, NOW),
+        ];
+        let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0]).unwrap();
+        let generator = Curve::from(BSplineCurve::from_nurb(cur, 3, false));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 1.0);
+        let e = SurfOfExtrusion::new(
+            &k,
+            generator,
+            Point3::new(-1.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            domain,
+            false,
+        )
+        .unwrap();
+        let surface = Surface::from(e);
+        let point = |x: f64, z: f64| (Vec3::new(x, x * x, z), Vec3::new(2.0 * x, -1.0, 0.0));
+        for (x0, radius) in [(0.3, 0.05), (-0.6, 0.01), (0.0, 0.2)] {
+            let (m, _) = point(x0, 0.5);
+            let held = surface.normal_cone_in_ball(m, radius).unwrap();
+            let mut widest = 0.0_f64;
+            for i in -100..=100 {
+                for j in -10..=10 {
+                    let (p, n) = point(x0 + 0.003 * f64::from(i), 0.5 + 0.02 * f64::from(j));
+                    if (p - m).length() > radius {
+                        continue;
+                    }
+                    let off = line_angle(held.axis, n);
+                    assert!(off <= held.half_angle, "{x0}: {off} > {}", held.half_angle);
+                    widest = widest.max(off);
+                }
+            }
+            assert!(widest > 0.2 * held.half_angle, "{x0}: {widest} {held:?}");
+            // the same over a ball moved along the extrusion
+            let tipped = surface
+                .normal_cone_in_ball(m + Vec3::new(0.0, 0.0, 7.0), radius)
+                .unwrap();
+            assert!(line_angle(tipped.axis, held.axis) <= 1e-12, "{x0}");
+            assert!((tipped.half_angle - held.half_angle).abs() <= 1e-12, "{x0}");
+        }
+        // a line along the extrusion 1e-5 off the surface (across it, at x = 0.3) is within
+        // a band of 2e-5, one 3e-5 off (2.6e-5 from it) is not
+        let off = |h: f64| {
+            let n = Vec3::new(0.6, -1.0, 0.0) / det::hypot(0.6, 1.0);
+            let p = Vec3::new(0.3, 0.09, 0.0) - n * h;
+            [p, p + Vec3::new(0.0, 0.0, 1.0)]
+        };
+        assert!(tube_within_band(&k, &surface, off(1e-5), 0.0, 2e-5).unwrap());
+        assert!(!tube_within_band(&k, &surface, off(3e-5 / 0.857), 0.0, 2e-5).unwrap());
+        // a ball no point of the surface reaches
+        assert!(surface
+            .normal_cone_in_ball(Point3::new(0.0, 0.5, 0.5), 0.1)
+            .is_none());
+    }
+
+    /// #19680: a strip is proved only where the seam lies within the band of the crossing
+    /// surface: a line 1e-5 outside a cylinder of radius 2 (along its axis) is within a band
+    /// of 2e-5, a line 3e-5 outside is not, nor one leaning off it, and a plane takes a
+    /// segment within the band at both ends.
+    #[test]
+    fn a_seam_is_within_the_band_of_a_surface_only_where_proved() {
+        let mut k = Kernel::default();
+        let cylinder = of_kind(
+            &api::create_cylinder(&mut k, Point3::ZERO, 2.0, 5.0).unwrap(),
+            |s| matches!(s, SurfaceKind::Cone(_)),
+        );
+        let line = |x0: f64, x1: f64| [Vec3::new(x0, 0.0, 0.0), Vec3::new(x1, 0.0, 5.0)];
+        assert!(tube_within_band(&k, &cylinder, line(2.00001, 2.00001), 0.0, 2e-5).unwrap());
+        assert!(tube_within_band(&k, &cylinder, line(1.99999, 1.99999), 0.0, 2e-5).unwrap());
+        assert!(!tube_within_band(&k, &cylinder, line(2.00003, 2.00003), 0.0, 2e-5).unwrap());
+        assert!(!tube_within_band(&k, &cylinder, line(2.00001, 2.00001), 1.5e-5, 2e-5).unwrap());
+        assert!(!tube_within_band(&k, &cylinder, line(2.00001, 2.0001), 0.0, 2e-5).unwrap());
+        // a chord of the circle dips inside it between its ends
+        let chord = [Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.99, 0.19975, 0.0)];
+        assert!(!tube_within_band(&k, &cylinder, chord, 0.0, 2e-5).unwrap());
+        let block = api::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let plane = surfaces(&block)
+            .into_iter()
+            .find(|s| match s.kind() {
+                SurfaceKind::Plane(p) => p.position().z_axis().z.abs() > 0.5,
+                _ => false,
+            })
+            .expect("the block has a face across z");
+        let height = match plane.kind() {
+            SurfaceKind::Plane(p) => p.position().origin().z,
+            _ => unreachable!(),
+        };
+        let flat = |dz: f64| {
+            [
+                Vec3::new(0.0, 0.0, height + dz),
+                Vec3::new(1.0, 1.0, height - dz),
+            ]
+        };
+        assert!(tube_within_band(&k, &plane, flat(1.5e-5), 0.0, 2e-5).unwrap());
+        assert!(!tube_within_band(&k, &plane, flat(2.5e-5), 0.0, 2e-5).unwrap());
     }
 }
