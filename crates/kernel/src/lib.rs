@@ -104,6 +104,7 @@ mod loft_rails;
 mod loft_rails_tests;
 #[cfg(test)]
 mod loft_region_tests;
+mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
 pub mod machinability;
@@ -414,6 +415,10 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_shape::{
+    LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
+    loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
+};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
@@ -534,13 +539,18 @@ pub use route::hatch;
 pub use route::held_kernel;
 pub use route::hole_stacks;
 pub use route::loft;
+pub use route::loft_end_frames;
 pub use route::loft_regions;
 pub use route::loft_regions_joined;
+pub use route::loft_regions_shaped;
+pub use route::loft_sheet_end_frames;
+pub use route::loft_shown;
 pub use route::loft_to_point;
 pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
+pub use route::loft_with_rails_shaped;
 pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
@@ -767,6 +777,7 @@ pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;

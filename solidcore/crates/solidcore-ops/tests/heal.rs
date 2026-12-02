@@ -1335,7 +1335,15 @@ fn slab_with_a_bowed_top_edge(bow: f64, depth: f64, tols: Tols) -> Record {
         &[3, 0, 4, 7],
     ];
     let mut rec = polyhedron(&corners, &cycles, tols);
-    let (p, q) = (corners[4], corners[5]);
+    bow_edge(&mut rec, corners[4], corners[5], bow);
+    rec
+}
+
+/// Bows the line edge from `p` to `q` (one of constant y and z, along x) into a quadratic
+/// B-spline in its face of constant y, its middle control point `2 bow` along z from the edge's
+/// midpoint (`bow` signed): its gap to its face of constant z is `|bow|`, at its middle. That face's
+/// pcurve is the straight foot, the other face's the quadratic in its parameters.
+fn bow_edge(rec: &mut Record, p: [f64; 3], q: [f64; 3], bow: f64) {
     let e = rec
         .edges
         .iter()
@@ -1394,6 +1402,39 @@ fn slab_with_a_bowed_top_edge(bow: f64, depth: f64, tols: Tols) -> Record {
         };
         edges[u.position as usize].pcurve = pcurve;
     }
+}
+
+/// A prism along x, 10 long and 10 high, whose cross-section is `bottom_depth` deep (in y) at its
+/// foot z = 0 and `top_depth` at z = 10, its back face the plane between; its front top edge
+/// bowed up by `top_bow` and its front bottom edge down by `bottom_bow` ([`bow_edge`]).
+fn prism_with_two_bowed_edges(
+    top_bow: f64,
+    bottom_bow: f64,
+    bottom_depth: f64,
+    top_depth: f64,
+    tols: Tols,
+) -> Record {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, bottom_depth, 0.0],
+        [0.0, bottom_depth, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, top_depth, 10.0],
+        [0.0, top_depth, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[0, 1, 5, 4],
+        &[1, 2, 6, 5],
+        &[2, 3, 7, 6],
+        &[3, 0, 4, 7],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, tols);
+    bow_edge(&mut rec, corners[4], corners[5], top_bow);
+    bow_edge(&mut rec, corners[0], corners[1], -bottom_bow);
     rec
 }
 
@@ -1560,6 +1601,113 @@ fn a_raise_whose_end_vertex_balls_would_reach_a_face_they_do_not_bound_is_not_ta
     assert!(
         bow / 990.0 <= body_tol && body_tol <= (bow + 1e-4) / 990.0,
         "body {body_tol}"
+    );
+}
+
+/// #21097 review: with two edges past the size class's limit, the larger sets the raise and the
+/// smaller keeps its own formula under the raised limit, not its certified bound. The prism's top
+/// edge bows 0.03 and raises the body to about 3.03e-5, a limit of about 0.0303. Its bottom edge
+/// bows 0.018: its bound is about 0.018, but its formula `1.1 g - def` is about 0.0198, under the
+/// raised limit, so it takes 0.0198 and its end vertices are floored at it. The back face is
+/// 0.019 behind those vertices (the prism is 0.019 deep at its foot, 0.1 at its top, where the
+/// top edge's 0.03 balls clear it). A ball proved at the bound, 0.018, clears the back face, and
+/// the heal raised the body; the ball the vertices got, 0.0198, reaches it, and the check, whose
+/// limit the raise lifted past it, passed it (validity-and-tolerances.md §8). The proof is now made
+/// at the tolerance the step gives: the body keeps its size class's 1e-5 and the check refuses
+/// the edges, as before the raise. At a foot 0.03 deep the body is raised and the check passes.
+#[test]
+fn a_raise_proves_each_end_vertex_ball_at_the_tolerance_its_edge_gets_under_it() {
+    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.019, 0.1, TOLS);
+    let (body, _) = Body::from_record(&rec, false).unwrap();
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
+    assert!(failed(&body).contains(&59), "{:?}", failed(&body));
+
+    let rec = prism_with_two_bowed_edges(0.03, 0.018, 0.03, 0.1, TOLS);
+    let (body, _) = Body::from_record(&rec, false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    let body_tol = body.tolerance().unwrap();
+    assert!(
+        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&body_tol),
+        "body {body_tol}"
+    );
+}
+
+/// #21097 review: a vertex is re-measured only where its tolerance was judged bad, by equality to
+/// its gap formula. A gapless corner read at its size class's tolerance (a zone of 1e-5, a record's
+/// 2e-5) is judged right; the raise lifts it to exactly the body's tolerance, so it is not below
+/// the body either, and it kept that while the bowed edge it ends took 0.0125: a vertex under its
+/// edge (validity-and-tolerances.md §9 invariant 5). The ends of the edges a raised body's step
+/// sets are now re-measured where they are below them, and the formula floors them at the edge.
+#[test]
+fn a_raised_edge_s_end_vertices_read_at_the_size_class_tolerance_are_floored_at_it() {
+    let tols = Tols {
+        vertex: 2e-5,
+        ..TOLS
+    };
+    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(0.0125, tols), false).unwrap();
+    assert_eq!(failed(&body), Vec::<u32>::new());
+    assert!(body.tolerance().unwrap() > 1e-5);
+    let (healed, _) = body.to_record().unwrap();
+    for e in &healed.edges {
+        for &v in &e.vertices {
+            let t = healed.vertices[v as usize].tolerance;
+            assert!(
+                t >= e.tolerance,
+                "vertex {v}: {t} under its edge's {}",
+                e.tolerance
+            );
+        }
+    }
+}
+
+/// #21097 review: the heal can be called on a list of vertices, edges and faces
+/// (`topology::brep::p1::heal_brep`), and `Fix_TolSizes` measures and proves only those. A
+/// vertex the list leaves out was not proved clear: the prism (top edge bowed 0.03, foot 0.015
+/// deep, top 0.1) with its corner at the origin read at a zone of 0.02, past the size class's
+/// limit (1e-2) and under the 0.0303 limit the raise gives the check, whose ball reaches the back
+/// face 0.015 away. Healed with every vertex but that one, the body was raised to about 3.03e-5,
+/// and the check, which proves no ball below its limit, would pass that vertex. A raise is now
+/// taken only when the targets are the whole body: on that list the body keeps its size class's
+/// 1e-5. Healed whole, the same body is raised (the corner is re-measured at its formula).
+#[test]
+fn a_heal_on_part_of_the_body_does_not_raise_its_tolerance() {
+    use solidcore::heal::face_props::HealerOpType;
+    use solidcore::topology::brep::p1::heal_brep;
+    let mut rec = prism_with_two_bowed_edges(0.03, 0.0, 0.015, 0.1, TOLS);
+    let corner = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [0.0, 0.0, 0.0])
+        .unwrap();
+    rec.vertices[corner].tolerance = 0.04;
+    let heal = |part: bool| {
+        let mut k = solidcore::Kernel::default();
+        let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let vertices: Vec<_> = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .filter(|&v| !part || v != order.vertices[corner])
+            .collect();
+        let edges = b.edge_list().to_vec();
+        let faces = b.face_list().to_vec();
+        heal_brep(
+            &mut k,
+            &mut b,
+            HealerOpType::All,
+            Some(&vertices),
+            Some(&edges),
+            Some(&faces),
+            false,
+        )
+        .unwrap();
+        b.tolerance()
+    };
+    assert_eq!(heal(true), 1e-5);
+    let whole = heal(false);
+    assert!(
+        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&whole),
+        "whole body: {whole}"
     );
 }
 

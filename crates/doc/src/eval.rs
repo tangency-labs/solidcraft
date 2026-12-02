@@ -2642,6 +2642,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.
         "loft-joined-sections".hash(&mut h);
+        // And lofts predating the pairing of #16528 (a circle on a tilted plane, a smooth closed
+        // section, tangent joints beside a corner, rails turning smooth sections), with or
+        // without rails.
+        "loft-pairing-16528".hash(&mut h);
     }
     let owned;
     let names: &[String] = match &cached {
@@ -16074,9 +16078,14 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } if sections.iter().any(|s| s.point.is_some()) => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } if sections.iter().any(|s| s.point.is_some()) => {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
+            }
+            if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                return Err(DocError::Invalid(
+                    "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
+                ));
             }
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
@@ -16307,7 +16316,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -16333,6 +16342,11 @@ fn feature_tools_with_constructor(
                 if !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
+                if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                    return Err(DocError::Invalid(
+                        "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
+                    ));
+                }
                 if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
                 }
@@ -16340,18 +16354,32 @@ fn feature_tools_with_constructor(
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
                 kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?)?
-            } else if rails.is_empty() {
-                kernel::loft_regions_joined(&secs, &joins)?
             } else {
-                // Rails shape the sections' outlines; sections with holes wait for rails that
-                // carry the holes too.
-                if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
-                    return Err(DocError::Invalid("not supported yet: guide rails on a loft whose sections have holes".into()));
+                // Connectors on the outlines, and how the loft leaves its ends (#16528).
+                let shaped: Vec<loft_shape::ShapeSection> =
+                    secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
+                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                if rails.is_empty() {
+                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                } else {
+                    if crate::LoftEndLeave::any_set(leave) {
+                        return Err(DocError::Invalid(
+                            "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                                .into(),
+                        ));
+                    }
+                    // Rails shape the sections' outlines; sections with holes wait for rails that
+                    // carry the holes too.
+                    if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
+                        return Err(DocError::Invalid("not supported yet: guide rails on a loft whose sections have holes".into()));
+                    }
+                    let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
+                    // The rails run from the end at the first section; they also turn the pairing of
+                    // smooth sections.
+                    let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
+                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, kernel_rail_fit(*rail_fit), &shape)?
                 }
-                let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
-                // The rails run from the end at the first section.
-                let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                kernel::loft_with_rails_joined(&outlines, &joins, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
             };
             let roles = crate::lineage::SectionRoles {
                 sections: sketches.into_iter().zip(secs.iter().map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes).collect())).collect(),
@@ -16470,6 +16498,8 @@ fn feature_tools_with_constructor(
             val(vals, height, Kind::Length)?,
         )?]),
         FeatureKind::Hole { .. } => Ok(hole_feature_tools(doc, vals, st, f)?.into_iter().map(|tool| tool.traced).collect()),
+        // A pattern's or mirror's copy of a Combine combines a copy of its tools.
+        FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
     }
 }
@@ -17474,6 +17504,117 @@ enum PatternPrepError {
 /// Whether `name` is made by a suppressed feature before `f` in the timeline.
 fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
     doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
+}
+
+/// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
+/// faces are picked. The tool bodies themselves are not changed: the grown copies cut.
+fn grown_cut_tools(
+    vals: &BTreeMap<String, Value>,
+    tools: Vec<Traced>,
+    offset: f64,
+    offset_edges: &crate::OffsetEdges,
+    offset_faces: &[crate::FacePick],
+    offset_radius: Option<&crate::Expr>,
+) -> Result<Vec<Traced>> {
+    if offset == 0.0 {
+        return Ok(tools);
+    }
+    let round = match (offset_edges, offset_radius) {
+        (crate::OffsetEdges::Sharp, None) => None,
+        (crate::OffsetEdges::Sharp, Some(_)) => {
+            return Err(DocError::Invalid("a rounding radius is only for an offset with round edges".into()));
+        }
+        (crate::OffsetEdges::Round, None) => Some(offset.abs()),
+        (crate::OffsetEdges::Round, Some(e)) => Some(val(vals, e, Kind::Length)?),
+    };
+    // Each picked face goes to the tool it lies on (exactly: its nearest face).
+    let mut picked: Vec<Vec<Vec3>> = vec![Vec::new(); tools.len()];
+    for p in offset_faces.iter().map(|p| p.0) {
+        let nearest = tools
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.body.nearest_face(p).map(|(d, _)| (d, i, t.body.size())))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match nearest {
+            Some((d, i, size)) if d <= size * 1e-3 + 1e-6 => {
+                if let Some(slot) = picked.get_mut(i) {
+                    slot.push(p);
+                }
+            }
+            _ => return Err(DocError::Invalid(format!("no tool face at ({:.3}, {:.3}, {:.3}) to offset", p.x, p.y, p.z))),
+        }
+    }
+    tools
+        .into_iter()
+        .zip(picked)
+        .map(|(t, at)| match (offset_faces.is_empty(), at.is_empty()) {
+            // Faces are picked, none of this tool's: it cuts as it is.
+            (false, true) => Ok(t),
+            (all, _) => {
+                let faces = if all { None } else { Some(at.as_slice()) };
+                Ok(Traced::step(kernel::offset_tool(&t.body, faces, offset, round)?, &[&t]))
+            }
+        })
+        .collect()
+}
+
+/// The tools Combine `f` combines with its target, as it finds them in `st` (the model before it
+/// ran: a Combine that does not keep its tools removes them), for the copies a pattern or mirror
+/// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
+/// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
+fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
+    let FeatureKind::Combine { target, tools, operation, offset, offset_edges, offset_faces, offset_radius, placement, .. } = &f.kind else {
+        return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
+    };
+    if !placement.is_empty() {
+        return Err(DocError::Invalid(format!("not supported yet: a pattern or mirror of {}, which places its tool with constraints", f.name)));
+    }
+    let offset = match offset {
+        Some(_) if *operation != Operation::Cut => return Err(DocError::Invalid("an offset is only for a cut".into())),
+        Some(e) => val(vals, e, Kind::Length)?,
+        None => 0.0,
+    };
+    let target_world = st.body(target).map(|b| body_world(doc, b));
+    // A tool of a further placement (`Drill (Hinge:2)`) is placed where its occurrence puts it, in
+    // the target's frame, as the Combine places it (#20040).
+    let missing: Vec<&str> = tools.iter().map(|t| t.0.as_str()).filter(|t| st.body(t).is_none()).collect();
+    let placed = match &target_world {
+        Some(w) if !missing.is_empty() => with_placed_copies(doc, st, std::borrow::Cow::Owned(ModelState::default()), w, &missing).into_owned(),
+        _ => ModelState::default(),
+    };
+    let mut found = Vec::new();
+    for t in tools {
+        let Some(b) = st.body(t) else {
+            if let Some(p) = placed.body(t) {
+                found.push(p.traced());
+                continue;
+            }
+            if body_made_by_suppressed_feature(doc, f, &t.0) {
+                continue;
+            }
+            return Err(DocError::Unknown(format!("body `{t}`, a tool of {}", f.name)));
+        };
+        let traced = b.traced();
+        let world = body_world(doc, b);
+        match target_world.filter(|w| *w != world) {
+            Some(w) => {
+                let into_target =
+                    crate::mat_inverse(&w).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
+                let rel = crate::mat_mul(&into_target, &world);
+                found.push(Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced]));
+            }
+            None => found.push(traced),
+        }
+    }
+    if tools.is_empty() {
+        return Err(DocError::Invalid(format!("{} has no tool body to copy", f.name)));
+    }
+    // Every tool left out because its feature is suppressed: the Combine changes nothing, and
+    // neither do its copies (the replay applies no copies of a Combine that has none).
+    if found.is_empty() {
+        return Ok(found);
+    }
+    grown_cut_tools(vals, found, offset, offset_edges, offset_faces, offset_radius.as_ref())
 }
 
 /// Find body `n` in `st` for an optional explicit placement `path`. When `path` resolves to a
@@ -20165,7 +20306,14 @@ fn replay_planned(
         // as the source's own tools do (#3383).
         let _frames = ToolFrames::install(doc, src, st);
         let in_tools: Vec<Mat>;
-        let mats: &[Mat] = match tools_component(doc, src).and_then(|c| component_in(doc, own, c)) {
+        let tools_at = match (&src.kind, tools_component(doc, src)) {
+            (_, Some(c)) => component_in(doc, own, c),
+            // A Combine's tools are moved into its target's frame (#3383), so its copies are made
+            // there: the target's component and its body offset.
+            (FeatureKind::Combine { target, .. }, None) => st.body(target).and_then(|b| body_in(doc, own, b)),
+            _ => None,
+        };
+        let mats: &[Mat] = match tools_at {
             Some(at) => {
                 in_tools = mats.iter().map(|m| moved_in(m, &at)).collect::<Result<_>>()?;
                 &in_tools
@@ -20359,9 +20507,10 @@ fn replay_planned(
             // extrude's copies reach the face where it is now, not where it was picked. They follow
             // them to where the feature found them, before it ran: a cut up to a face it splits has
             // left no one face of that name to find (#15054).
-            let tools = if matches!(src.kind, FeatureKind::Form { .. }) {
+            let tools = if matches!(src.kind, FeatureKind::Form { .. } | FeatureKind::Combine { .. }) {
                 // The saved Form is its original tool, not the body after it was
                 // combined. A face used to cap/match it may already be consumed.
+                // A Combine that does not keep its tools has removed them.
                 // Earlier evaluation results also survive saved-model reloads.
                 // The model as it was before the source ran: recorded for this pass, or else
                 // found in the earlier results.
@@ -20374,7 +20523,7 @@ fn replay_planned(
                             .results
                             .iter()
                             .position(|r| r.id == src.id)
-                            .ok_or_else(|| DocError::Invalid("the Form pattern source has no earlier evaluation state".into()))?;
+                            .ok_or_else(|| DocError::Invalid(format!("the pattern source {} has no earlier evaluation state", src.name)))?;
                         inputs
                             .history
                             .results
@@ -20510,6 +20659,11 @@ fn replay_planned(
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
         let ReplayBuilt { copies, instances, axes, reaches, .. } = built;
+        // A Combine whose tools are all left out (their features are suppressed) changes nothing,
+        // and neither do its copies.
+        if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
+            return Ok(());
+        }
         // A target copied by this pattern too is, for each copy, its copy of the same instance.
         let per_instance = if op == Operation::NewBody { None } else { instance_targets(st, f.id, &targets, first, instances.len()) };
         let scope_targets = match &per_instance {
@@ -21198,7 +21352,13 @@ fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, 
 /// `f`'s component has no body for it (#12996), those `f`'s earlier copies made aside: a join's
 /// copies join that component's bodies, as the join did, not new bodies of `f` (#19451).
 fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
-    let (op, targets) = feature_op(src);
+    let (op, targets) = match &src.kind {
+        // A Combine's copies change its target as the Combine did; a new body joins, as there.
+        FeatureKind::Combine { target, operation, .. } => {
+            (if *operation == Operation::NewBody { Operation::Join } else { *operation }, vec![target.0.clone()])
+        }
+        _ => feature_op(src),
+    };
     let targets = if targets.is_empty() { src.participants.clone() } else { targets };
     let own = copies_may_use_source_component(f, src, op, &targets) && !st.bodies.iter().any(|b| b.in_default_scope(f) && b.feature != f.id);
     let scope = if own { std::borrow::Cow::Owned(Feature { component: src.component, ..f.clone() }) } else { std::borrow::Cow::Borrowed(f) };
@@ -21336,6 +21496,8 @@ pub use model_cache::{PendingChecks, SavedModel};
 pub mod cell_grid;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
+#[path = "eval_loft_shape.rs"]
+pub(crate) mod loft_shape;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]
@@ -24625,46 +24787,7 @@ fn eval_feature_kind(
                 _ => {}
             }
             // The grown copies cut; the tool bodies stay as they are.
-            let tb = if offset == 0.0 {
-                tb
-            } else {
-                let round = match (offset_edges, offset_radius) {
-                    (crate::OffsetEdges::Sharp, None) => None,
-                    (crate::OffsetEdges::Sharp, Some(_)) => {
-                        return Err(DocError::Invalid("a rounding radius is only for an offset with round edges".into()));
-                    }
-                    (crate::OffsetEdges::Round, None) => Some(offset.abs()),
-                    (crate::OffsetEdges::Round, Some(e)) => Some(val(vals, e, Kind::Length)?),
-                };
-                // Each picked face goes to the tool it lies on (exactly: its nearest face).
-                let mut picked: Vec<Vec<Vec3>> = vec![Vec::new(); tb.len()];
-                for p in offset_faces.iter().map(|p| p.0) {
-                    let nearest = tb
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, t)| t.body.nearest_face(p).map(|(d, _)| (d, i, t.body.size())))
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    match nearest {
-                        Some((d, i, size)) if d <= size * 1e-3 + 1e-6 => {
-                            if let Some(slot) = picked.get_mut(i) {
-                                slot.push(p);
-                            }
-                        }
-                        _ => return Err(DocError::Invalid(format!("no tool face at ({:.3}, {:.3}, {:.3}) to offset", p.x, p.y, p.z))),
-                    }
-                }
-                tb.into_iter()
-                    .zip(picked)
-                    .map(|(t, at)| match (offset_faces.is_empty(), at.is_empty()) {
-                        // Faces are picked, none of this tool's: it cuts as it is.
-                        (false, true) => Ok(t),
-                        (all, _) => {
-                            let faces = if all { None } else { Some(at.as_slice()) };
-                            Ok(Traced::step(kernel::offset_tool(&t.body, faces, offset, round)?, &[&t]))
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let tb = grown_cut_tools(vals, tb, offset, offset_edges, offset_faces, offset_radius.as_ref())?;
             // The tool moved to where its placement puts it (#23542). Only this copy moves: the
             // tool body, a kept tool and a linked component's placement stay where they are.
             let tb = match (placement.is_empty(), target_world) {
