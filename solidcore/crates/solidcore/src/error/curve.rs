@@ -19,6 +19,7 @@
 //! | [`CurveFailure::InfiniteTangent`], [`CurveFailure::ZeroTangent`], [`CurveFailure::PointOnCurveWhenMaximising`] | `SM_ERR` |
 //! | [`CurveFailure::LengthBelowFloor`]   | `SM_ERR`                 |
 //! | [`CurveFailure::LengthPastPieceCap`] | `SM_ERR`                 |
+//! | [`CurveFailure::LengthNotEnclosed`]  | `SM_ERR`                 |
 //! | [`CurveFailure::Missing`]            | `SM_ERR_NULL_POINTER`    |
 //! | [`CurveFailure::PieceOutsideSpan`]   | `SM_ERR`                 |
 //! | [`CurveFailure::PointSolveOptionMissing`] | `SM_ERR_NULL_POINTER` |
@@ -101,6 +102,8 @@ pub enum CurveFailure {
         /// The break.
         at: f64,
     },
+    /// A point on a composite offset input curve exceeds the model coordinate ceiling. [`ErrorKind::InvalidInput`].
+    OffsetCurveOutsideModel,
     /// The span given to the span measure has `points` control points, fewer than the
     /// two its base line needs. [`ErrorKind::InvalidInput`].
     ControlPolygonTooShort {
@@ -218,6 +221,12 @@ pub enum CurveFailure {
         floor: f64,
         /// The pieces the halving used.
         pieces: usize,
+    },
+    /// No length bracket exists here: the evaluation of the curve has no rounding bound, so
+    /// none is certified (`why` says which). [`ErrorKind::NotWithinTolerance`].
+    LengthNotEnclosed {
+        /// Why no bracket is given.
+        why: &'static str,
     },
     /// A length bracket was asked `asked` wide, and the curve was halved into its most
     /// pieces, `pieces`, with its bracket still `reached` wide: it could narrow further but
@@ -730,6 +739,7 @@ impl CurveFailure {
             | Self::KnotPastBreaks { .. }
             | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::LineDistanceNotAboveTolerance { .. }
             | Self::LocalSolveFailed
             | Self::MidTangentOffChord { .. }
@@ -779,16 +789,17 @@ impl CurveFailure {
             | Self::PolarConversionNotSetUp
             | Self::SolutionWithoutCurve { .. }
             | Self::TargetDistanceMissing => SM_ERR_NULL_POINTER,
-            Self::ZeroDirection(_) | Self::AuxiliaryAlongProjection => SM_ERR_INVALID_INPUT,
+            Self::ZeroDirection(_)
+            | Self::AuxiliaryAlongProjection
+            | Self::OffsetCurveOutsideModel => SM_ERR_INVALID_INPUT,
         }
     }
 
     /// Its stable [`ErrorKind`]: [`ErrorKind::NotWithinTolerance`] for a length bracket's
     /// refusal (the accuracy asked is finer than the computation resolves); for a routine's
-    /// failure, the kind of the status it replaced ([`ErrorKind::Failed`],
-    /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`]) and that of the status of a typed
-    /// cause that replaced one; [`ErrorKind::StageFailed`] for a stage that failed, reviewed
-    /// or not, a defect;
+    /// failure, the kind the status it replaced had ([`ErrorKind::Failed`],
+    /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`]), named per variant;
+    /// [`ErrorKind::StageFailed`] for a stage that failed, reviewed or not, a defect;
     /// [`ErrorKind::PortInvariant`] for a piece outside its span, a port invariant broken;
     /// [`ErrorKind::InvalidInput`] for a check of the caller's argument or curve,
     /// [`ErrorKind::Unsupported`] for what the routine does not do,
@@ -802,11 +813,16 @@ impl CurveFailure {
             Self::AngleHasNoNurbParameter { .. }
             | Self::CacheNotBuilt
             | Self::CornerOnViewAxis
+            | Self::Failed(_)
             | Self::FunctionUndefined { .. }
+            | Self::InfiniteTangent { .. }
             | Self::LocalSolveFailed
             | Self::NurbNotTransformed
             | Self::PlacementNotSet
-            | Self::RootNotEvaluated { .. } => ErrorKind::Failed,
+            | Self::PointOnCurveWhenMaximising { .. }
+            | Self::RootNotEvaluated { .. }
+            | Self::SingleLinearCurve
+            | Self::ZeroTangent { .. } => ErrorKind::Failed,
             Self::AngleOutsideArc { .. }
             | Self::AuxiliaryAlongProjection
             | Self::AuxiliaryVectorZero
@@ -815,6 +831,7 @@ impl CurveFailure {
             | Self::CacheTypeNotCurve
             | Self::ContinuityUndefined { .. }
             | Self::ControlPolygonTooShort { .. }
+            | Self::OffsetCurveOutsideModel
             | Self::CurveNodeWithoutChild
             | Self::CurveNodeWithoutData
             | Self::IntervalOutsideBase
@@ -842,6 +859,7 @@ impl CurveFailure {
             | Self::TooFewBreakpoints { .. }
             | Self::TooManyDerivatives { .. }
             | Self::UnknownCurveType { .. }
+            | Self::ZeroDirection(_)
             | Self::ZeroScale { .. } => ErrorKind::InvalidInput,
             Self::BaseCurveMethod { .. }
             | Self::CornerByCurveExtension
@@ -864,15 +882,10 @@ impl CurveFailure {
             | Self::JoinOtherNotStraight { .. }
             | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::StartsApart { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
-            Self::Failed(_)
-            | Self::InfiniteTangent { .. }
-            | Self::Missing(_)
-            | Self::PointOnCurveWhenMaximising { .. }
-            | Self::SingleLinearCurve
-            | Self::ZeroDirection(_)
-            | Self::ZeroTangent { .. } => ErrorKind::of_status(self.comparison_status()),
+            Self::Missing(_) => ErrorKind::Missing,
             Self::PieceOutsideSpan { .. } => ErrorKind::PortInvariant,
             Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
             Self::TargetDidNotDrop => ErrorKind::NotFound,
@@ -964,7 +977,9 @@ impl CurveFailure {
             | Self::ZeroTangent { .. } => true,
             Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
-            | Self::PieceOutsideSpan { .. } => false,
+            | Self::LengthNotEnclosed { .. }
+            | Self::PieceOutsideSpan { .. }
+            | Self::OffsetCurveOutsideModel => false,
         }
     }
 }
@@ -972,6 +987,7 @@ impl CurveFailure {
 impl core::fmt::Display for CurveFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
+            Self::OffsetCurveOutsideModel => f.write_str("offset input curve coordinate above 1e150"),
             Self::LengthBelowFloor {
                 asked,
                 floor,
@@ -980,6 +996,7 @@ impl core::fmt::Display for CurveFailure {
                 f,
                 "a length bracket {asked:e} wide was asked, below the {floor:e} its rounding over {pieces} pieces allows"
             ),
+            Self::LengthNotEnclosed { why } => write!(f, "no certified length: {why}"),
             Self::LengthPastPieceCap {
                 asked,
                 reached,
@@ -1265,6 +1282,24 @@ mod tests {
         Failure::new(operation, CurveFailure::StageFailed)
             .with_status(status)
             .into_error()
+    }
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn curve_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (CurveFailure::Failed("x"), ErrorKind::Failed),
+            (CurveFailure::InfiniteTangent { t: 0.25 }, ErrorKind::Failed),
+            (CurveFailure::Missing("x"), ErrorKind::Missing),
+            (
+                CurveFailure::PointOnCurveWhenMaximising { t: 0.25 },
+                ErrorKind::Failed,
+            ),
+            (CurveFailure::SingleLinearCurve, ErrorKind::Failed),
+            (CurveFailure::ZeroDirection("x"), ErrorKind::InvalidInput),
+            (CurveFailure::ZeroTangent { t: 0.25 }, ErrorKind::Failed),
+        ]);
     }
 
     #[test]

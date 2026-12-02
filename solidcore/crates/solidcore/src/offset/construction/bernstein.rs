@@ -318,6 +318,64 @@ impl Bernstein2 {
         }
     }
 
+    /// `self(v, u)`: swaps the two parameters.
+    #[must_use]
+    pub fn transpose_uv(&self) -> Self {
+        self.transpose()
+    }
+
+    /// `self(u, 1 - v)`: reverses the second parameter.
+    #[must_use]
+    pub fn flip_v(&self) -> Self {
+        let mut c = Vec::new();
+        for row in self.rows() {
+            c.extend(row.iter().rev().copied());
+        }
+        Self {
+            du: self.du,
+            dv: self.dv,
+            c,
+        }
+    }
+
+    /// The linear polynomial `1 - v` on `[0, 1]^2`.
+    #[must_use]
+    pub fn one_minus_v() -> Self {
+        Self {
+            du: 0,
+            dv: 1,
+            c: vec![1.0, 0.0],
+        }
+    }
+
+    /// Exact quotient `self(u, v) / (1 - v)` when `self.dv >= 1` and every `v = 1`
+    /// coefficient is `0.0`: each surviving coefficient is `c[i][j] * dv / (dv - j)`.
+    #[must_use]
+    pub fn div_v1(&self) -> Option<Self> {
+        if self.dv == 0 {
+            return None;
+        }
+        let mut c = Vec::new();
+        #[allow(clippy::cast_precision_loss)]
+        let dv_f = self.dv as f64;
+        for row in self.rows() {
+            let (&last, head) = row.split_last()?;
+            if last != 0.0 {
+                return None;
+            }
+            for (j, &val) in head.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let denom = (self.dv - j) as f64;
+                c.push((val * dv_f) / denom);
+            }
+        }
+        Some(Self {
+            du: self.du,
+            dv: self.dv - 1,
+            c,
+        })
+    }
+
     /// The two halves of the polynomial split at `t` of the second parameter, each
     /// reparametrised to `[0, 1]` (de Casteljau).
     #[must_use]
@@ -454,6 +512,24 @@ pub fn cross(a: &Bernstein3, b: &Bernstein3, bi: &Binomials) -> Result<Bernstein
         az.mul(bx, bi)?.sub(&ax.mul(bz, bi)?, bi)?,
         ax.mul(by, bi)?.sub(&ay.mul(bx, bi)?, bi)?,
     ])
+}
+
+/// `a + b`, componentwise.
+///
+/// # Errors
+///
+/// Those of [`Bernstein2::add`].
+pub fn add3(a: &Bernstein3, b: &Bernstein3, bi: &Binomials) -> Result<Bernstein3> {
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    Ok([ax.add(bx, bi)?, ay.add(by, bi)?, az.add(bz, bi)?])
+}
+
+/// `x * a`, componentwise.
+#[must_use]
+pub fn scale3(a: &Bernstein3, x: f64) -> Bernstein3 {
+    let [ax, ay, az] = a;
+    [ax.scale(x), ay.scale(x), az.scale(x)]
 }
 
 /// `a - b`, componentwise.
@@ -655,6 +731,37 @@ impl Bounded {
         let err = rounded_up(self.err + gamma(du + dv) * self.f.max_abs_coefficient());
         Self { f, err }
     }
+
+    /// `self(v, u)` with the same error bound.
+    #[must_use]
+    pub fn transpose_uv(&self) -> Self {
+        Self {
+            f: self.f.transpose_uv(),
+            err: self.err,
+        }
+    }
+
+    /// `self(u, 1 - v)` with the same error bound.
+    #[must_use]
+    pub fn flip_v(&self) -> Self {
+        Self {
+            f: self.f.flip_v(),
+            err: self.err,
+        }
+    }
+
+    /// Exact quotient `self / (1 - v)` when the exact polynomial vanishes identically on `v = 1`
+    /// (every `v = 1` coefficient of `self.f` is `0.0`). Each surviving coefficient is multiplied
+    /// by `dv / (dv - j) <= dv`, so the carried error grows by at most `dv`, plus two roundings
+    /// of the quotient.
+    #[must_use]
+    pub fn div_v1(&self) -> Option<Self> {
+        let f = self.f.div_v1()?;
+        #[allow(clippy::cast_precision_loss)]
+        let dv = self.f.degrees().1 as f64;
+        let err = rounded_up(dv * self.err + gamma(2) * f.max_abs_coefficient());
+        Some(Self { f, err })
+    }
 }
 
 /// A vector of three [`Bounded`].
@@ -721,6 +828,52 @@ pub fn deriv_u3_bounded(a: &Bounded3) -> Bounded3 {
 pub fn deriv_v3_bounded(a: &Bounded3) -> Bounded3 {
     let [x, y, z] = a;
     [x.deriv_v(), y.deriv_v(), z.deriv_v()]
+}
+
+/// `a + b` componentwise with its error bound.
+///
+/// # Errors
+///
+/// Those of [`Bernstein2::add`].
+pub fn add3_bounded(a: &Bounded3, b: &Bounded3, bi: &Binomials) -> Result<Bounded3> {
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    Ok([ax.add(bx, bi)?, ay.add(by, bi)?, az.add(bz, bi)?])
+}
+
+/// `x * a` componentwise with its error bound.
+#[must_use]
+pub fn scale3_bounded(a: &Bounded3, x: f64) -> Bounded3 {
+    let [ax, ay, az] = a;
+    [ax.scale(x), ay.scale(x), az.scale(x)]
+}
+
+/// `a(u, 1 - v)` componentwise.
+#[must_use]
+pub fn flip_v3(a: &Bernstein3) -> Bernstein3 {
+    let [x, y, z] = a;
+    [x.flip_v(), y.flip_v(), z.flip_v()]
+}
+
+/// `a(v, u)` componentwise.
+#[must_use]
+pub fn transpose_uv3(a: &Bernstein3) -> Bernstein3 {
+    let [x, y, z] = a;
+    [x.transpose_uv(), y.transpose_uv(), z.transpose_uv()]
+}
+
+/// `a / (1 - v)` componentwise when every component vanishes on `v = 1`.
+#[must_use]
+pub fn div_v1_3(a: &Bernstein3) -> Option<Bernstein3> {
+    let [x, y, z] = a;
+    Some([x.div_v1()?, y.div_v1()?, z.div_v1()?])
+}
+
+/// `a / (1 - v)` componentwise with its error bound when every component vanishes on `v = 1`.
+#[must_use]
+pub fn div_v1_3_bounded(a: &Bounded3) -> Option<Bounded3> {
+    let [x, y, z] = a;
+    Some([x.div_v1()?, y.div_v1()?, z.div_v1()?])
 }
 
 /// The polynomials of `a`, without their bounds.
@@ -1002,6 +1155,67 @@ mod tests {
             assert!(
                 within(p.f.coefficients()[k], sum, *den, p.err),
                 "product {k}"
+            );
+        }
+    }
+
+    /// [`Bernstein2::transpose_uv`], [`Bernstein2::flip_v`], [`Bernstein2::one_minus_v`],
+    /// [`Bernstein2::div_v1`] and [`Bounded::div_v1`]: exact algebraic identities and counted
+    /// error propagation across pole factoring.
+    #[test]
+    fn pole_factoring_helpers_are_exact_with_counted_rounding() {
+        let b = Binomials::new();
+        let q = mixed(3, 2, 0.35);
+        let l = Bernstein2::one_minus_v();
+        let p = q.mul(&l, &b).unwrap();
+
+        // Exact quotient recovers q to rounding, and non-vanishing polynomials return None.
+        let q_back = p.div_v1().unwrap();
+        assert_eq!(q_back.degrees(), q.degrees());
+        for (&a, &c) in q_back.coefficients().iter().zip(q.coefficients()) {
+            assert!(
+                (a - c).abs() <= gamma(8) * q.max_abs_coefficient(),
+                "{a} vs {c}"
+            );
+        }
+        assert!(q.div_v1().is_none());
+        assert!(Bernstein2::constant(0.0).div_v1().is_none());
+
+        // Transpose and flip_v match parameter evaluation exactly.
+        let qt = q.transpose_uv();
+        let qf = q.flip_v();
+        for u in [0.0, 0.25, 0.7, 1.0] {
+            for v in [0.0, 0.3, 0.85, 1.0] {
+                assert!((qt.eval(u, v) - q.eval(v, u)).abs() < 1e-14);
+                assert!((qf.eval(u, v) - q.eval(u, 1.0 - v)).abs() < 1e-14);
+            }
+        }
+
+        // Bounded::div_v1 carries operand error through `dv / (dv - j)` and covers exact q.
+        let e = 8.0 * f64::EPSILON * p.max_abs_coefficient();
+        let (du, dv) = p.degrees();
+        let stride = dv + 1;
+        let perturbed = poly(du, dv, |i, j| {
+            let c = p.coefficients()[i * stride + j];
+            if j == dv {
+                0.0
+            } else if (i + j) % 2 == 0 {
+                c + 0.5 * e
+            } else {
+                c - 0.25 * e
+            }
+        });
+        let qb = Bounded {
+            f: perturbed,
+            err: e,
+        }
+        .div_v1()
+        .unwrap();
+        for (idx, (&got, &want)) in qb.f.coefficients().iter().zip(q.coefficients()).enumerate() {
+            assert!(
+                (got - want).abs() <= qb.err,
+                "coeff {idx}: {got} vs {want} (err {})",
+                qb.err
             );
         }
     }

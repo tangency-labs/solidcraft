@@ -2,7 +2,8 @@
 //! face, pick two edges (each distance is measured from the pick), type the distances (one in
 //! the dialog, one in its box on the canvas), OK. The hole sits at those distances; Edit Feature
 //! picks the edges again with their distances, and moving the hole's place measures them again.
-//! A Cylinder standing on a picked face takes reference edges the same way (#6380).
+//! A Cylinder standing on a picked face takes reference edges the same way (#6380). A round edge
+//! picked as Reference 1 puts the hole on its centre, moved by Offset X and Y (#18047).
 
 use serde_json::json;
 use solidcore_record::Vec3;
@@ -380,7 +381,7 @@ fn a_pick_field_clicked_into_waits_for_its_pick_and_says_what_it_takes() {
         assert_eq!(tips, [Some("dialog.primitive_point_tip")], "{cmd}");
     }
     for id in ["dialog.cylinder_face_tip", "dialog.reference_edge_tip", "dialog.primitive_point_tip"] {
-        assert_ne!(solidcraft_ui_text::tr(id), id, "{id} is in the catalog");
+        assert_ne!(solidcraft_ui_text::tr_by_id(id), id, "{id} is in the catalog");
     }
 }
 
@@ -467,4 +468,96 @@ fn floating_reference_fields_leave_hole_and_cylinder_placement_markers_clear() {
         assert_eq!(actual, "7 mm", "{command}: reference input keeps its own text target");
         assert_eq!(h.app.session.doc.to_json(), design, "typing into a preview does not commit the feature");
     }
+}
+
+/// The open Hole dialog's circle offsets.
+fn offsets(h: &Harness) -> [String; 2] {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Hole { opts, .. }) => opts.refs.offset.clone(),
+        _ => panic!("the hole dialog is open"),
+    }
+}
+
+#[test]
+fn a_round_edge_puts_the_hole_on_its_centre() {
+    let mut h = plate();
+    // A Ø16 boss 5 mm high on the plate, about (20, 15).
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(&mut h, Vec3::new(22.0, 17.0, 15.0));
+    h.step(&json!({"click": at})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Reference 1"}})).unwrap();
+    let rim = screen(&mut h, Vec3::new(28.0, 15.0, 15.0));
+    h.step(&json!({"click": rim})).unwrap();
+    h.frames(2);
+    assert!(picked_edge(&h, "Reference 1").is_some(), "the boss's top edge is Reference 1");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Reference 1", "the next edge pick goes to Reference 1, not to the hidden Reference 2");
+    // The hole jumps onto the centre; the offsets take the place of Distance 1 and Reference 2.
+    assert!(place(&h).dist(Vec3::new(20.0, 15.0, 15.0)) < 1e-6, "the hole is on the boss's centre: {:?}", place(&h));
+    assert_eq!(offsets(&h), ["0.00 mm", "0.00 mm"]);
+    assert!(h.at(&json!({"handle": "dialog:Offset Z"})).is_err(), "a hole starts on its face: no Z");
+    assert!(h.at(&json!({"handle": "dialog:Offset X"})).is_ok(), "Offset X has a row");
+    assert!(h.at(&json!({"handle": "dialog:Distance 1"})).is_err() && h.at(&json!({"handle": "dialog:Reference 2"})).is_err());
+    // A typed offset moves it.
+    type_into(&mut h, "dialog:Offset X", "3 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "the offset moved the hole: {:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Hole { position, references, .. } = &f.kind else { panic!("the last feature is a hole: {}", f.kind.type_name()) };
+    assert!(position.0.dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{position:?}");
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3 mm".into()), "{references:?}");
+
+    // Edit Feature: the circle picked again with its offsets, the hole where they put it.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    assert!(picked_edge(&h, "Reference 1").is_some());
+    assert_eq!(offsets(&h)[0], "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    // The hole moved on its face: the offsets are measured again.
+    if let Some(Sel::Face { point, .. }) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()).and_then(|i| i.items.first_mut()) {
+        *point = Vec3::new(18.0, 19.0, 15.0);
+    }
+    h.frames(2);
+    assert_eq!(offsets(&h), ["-2.00 mm", "4.00 mm"]);
+}
+
+#[test]
+fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
+    let mut h = plate();
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.app
+        .run(
+            "solid.hole",
+            json!({"position": [23.004, 15, 15], "diameter": 5, "depth": 4, "references": [{"circle": [28, 15, 15], "offset": ["3.004 mm", 0]}]}),
+        )
+        .unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    // The field shows the document's precision; the hole stays where the exact offset puts it.
+    assert_eq!(offsets(&h)[0], "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.004, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    // OK without an edit keeps 3.004 mm.
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.004 mm".into()), "{references:?}");
+
+    // Typed to 3.01 mm and back to 3.00 mm, the field is the user's: the hole is at 3 mm.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    type_into(&mut h, "dialog:Offset X", "3.01 mm");
+    type_into(&mut h, "dialog:Offset X", "3.00 mm");
+    assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
+    assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.00 mm".into()), "{references:?}");
 }

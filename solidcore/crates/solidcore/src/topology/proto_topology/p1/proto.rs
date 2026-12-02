@@ -2726,6 +2726,10 @@ pub struct ProtoTopologyManager<O> {
     /// Not upstream: the uncertainty regions of the points each listed proto vertex was
     /// made of or took in ([`ProtoTopologyManager::find_proto_vertex_within`]).
     regions: Vec<(ProtoVertexId, DeclaredContact)>,
+    /// Not upstream: the points a listed proto vertex took in on one face of a B-rep across
+    /// that face's seam from a definition of its own on the same objects
+    /// ([`ProtoTopologyManager::note_seam_straddle`]).
+    seam_straddles: Vec<SeamStraddle>,
     /// Not upstream (#15718): pairs (B-rep 1's edge, B-rep 2's edge) of line edges whose
     /// two ends lie within their intersection tolerance of each other, end for end: one
     /// coincident interval, so a point where the two cross is no event and gets no vertex
@@ -2736,6 +2740,21 @@ pub struct ProtoTopologyManager<O> {
     /// Boolean returns it once every proto edge is resolved
     /// ([`ProtoTopologyManager::take_self_loop_refusal`]).
     self_loop_refusal: Option<SolidError>,
+}
+
+/// Not upstream: a point a proto vertex took in on one face of a B-rep across that face's
+/// seam from a definition of its own on the same objects
+/// ([`ProtoTopologyManager::note_seam_straddle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamStraddle {
+    /// The proto vertex.
+    pub pv: ProtoVertexId,
+    /// Its definition on the same objects, on the other side of the seam.
+    pub vd: VertexDefId,
+    /// The B-rep (1 or 2) whose face the two points lie on.
+    pub side: i32,
+    /// The point taken in.
+    pub point: Point3,
 }
 
 /// Not upstream: a contact point that a rule of the intersector proves one point although
@@ -2954,6 +2973,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             skipped_speck_vertices: Vec::new(),
             declared_contacts: Vec::new(),
             regions: Vec::new(),
+            seam_straddles: Vec::new(),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
         })
@@ -3106,10 +3126,26 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn reset(&mut self) {
         self.declared_contacts.clear();
         self.regions.clear();
+        self.seam_straddles.clear();
         self.pvs.clear();
         self.pes.clear();
         self.pfs.clear();
         self.skipped_speck_vertices.clear();
+    }
+
+    /// Not upstream: notes that the proto vertex `straddle.pv` took in a point on one face of
+    /// B-rep `straddle.side` across that face's seam from its definition `straddle.vd` on
+    /// the same objects, which stands for both (the topology intersector's
+    /// `seam_straddle` gives such a proto vertex a definition on the seam).
+    pub fn note_seam_straddle(&mut self, straddle: SeamStraddle) {
+        self.seam_straddles.push(straddle);
+    }
+
+    /// Not upstream: the points noted by [`ProtoTopologyManager::note_seam_straddle`],
+    /// each at the proto vertex that holds it now.
+    #[must_use]
+    pub fn seam_straddles(&self) -> &[SeamStraddle] {
+        &self.seam_straddles
     }
 
     /// Not upstream: notes `region`, the uncertainty region of a point `pv` was made of or
@@ -3748,11 +3784,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // of the second hole's wall inside the first stayed in the result. A curve's midpoint
         // that lies farther than `TWO_BRANCHES_BEYOND_REACH` times the two curves' tolerances
         // (the stored definition's and the manager's, which the intersection curves are
-        // approximated to) together from the incoming curve, and outside both end proto
-        // vertices' balls, is another branch. Nearer, two curves of one loop are one edge as
-        // before: the end chamfer of a shaft, built twice, has its two circles 1.5e-5 apart
-        // along their whole lengths (a gap of 1.5 reaches), and splitting them into two edges
-        // changed the volume of the solid.
+        // approximated to) together from the incoming curve, farther than the smaller of the
+        // two end proto vertices' tolerances, and outside both their balls, is another branch.
+        // Nearer, two curves of one loop are one edge as before: the end chamfer of a shaft,
+        // built twice, has its two circles 1.5e-5 apart along their whole lengths (a gap of
+        // 1.5 reaches), and splitting them into two edges changed the volume of the solid. A
+        // screw seated 3.9e-4 off its hole of the same radius has the two circles 39 reaches
+        // apart under vertices of tolerance 5e-3: kept as two edges, the operands' edges were
+        // related twice and the boolean failed (#24058).
         if identical && d.xsect_curve_3d != tgt_curve {
             let reach = d.tolerance(k) + self.tolerance(k);
             let gap = midpoint_drop_distance(
@@ -3764,10 +3803,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 tgt_domain,
                 tol,
             )?;
-            if gap.is_some_and(|g| g > TWO_BRANCHES_BEYOND_REACH * reach)
-                && !self.midpoint_in_end_ball(k, geometry, d, start, end)?
-            {
-                return Ok((false, false));
+            // The end proto vertices are read only for a gap beyond the reach: curves that
+            // coincide are one edge whatever the ends hold.
+            if let Some(g) = gap.filter(|g| *g > TWO_BRANCHES_BEYOND_REACH * reach) {
+                let ball = self.pv(start)?.tolerance(k).min(self.pv(end)?.tolerance(k));
+                if g > ball && !self.midpoint_in_end_ball(k, geometry, d, start, end)? {
+                    return Ok((false, false));
+                }
             }
         }
         Ok((true, identical))
@@ -4015,6 +4057,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         for (of, _) in &mut self.regions {
             if *of == other {
                 *of = pv;
+            }
+        }
+        for straddle in &mut self.seam_straddles {
+            if straddle.pv == other {
+                straddle.pv = pv;
             }
         }
         Ok(())

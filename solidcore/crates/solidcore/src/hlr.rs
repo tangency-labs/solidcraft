@@ -40,7 +40,7 @@ mod silhouette;
 mod spline;
 pub(crate) mod surface;
 mod trim;
-mod vec;
+pub(crate) mod vec;
 
 use crate::math::det;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -53,6 +53,7 @@ use crate::math::{Vec2, Vec3};
 use crate::prism::profile::Seg2;
 pub use body::Brep;
 use curve::{as_circle, C3};
+pub use silhouette::SilhouetteClip;
 use surface::{Analytic, Hit, S3};
 use trim::Trim;
 
@@ -163,6 +164,8 @@ struct EdgeData {
     acc: CurveAccuracy,
     faces: Vec<usize>,
     kind: EdgeKind,
+    /// The part of the curve to draw, when limited. Empty means fully omitted.
+    ranges: Option<Vec<[f64; 2]>>,
 }
 
 struct FaceData {
@@ -175,12 +178,16 @@ struct FaceData {
     hi: Vec3,
     /// Neither a plane nor a recognised quadric or torus.
     freeform: bool,
+    /// The record face's [`body::Face::bound`]: how far `surface` may lie from the face's
+    /// definition.
+    bound: f64,
 }
 
 /// A body prepared once and shared by all of its placements.
 pub struct Prepared {
     edges: Vec<EdgeData>,
     faces: Vec<FaceData>,
+    silhouette_clips: Vec<SilhouetteClip>,
     /// The body's records are kept moved by `-offset` (to its own centre), so its coordinates
     /// stay small wherever it was modelled; placements add it back.
     offset: Vec3,
@@ -188,6 +195,50 @@ pub struct Prepared {
     hi: Vec3,
     /// What preparing found.
     pub report: PrepareReport,
+}
+
+impl Prepared {
+    /// Leave the named record edges out of the drawing. Their surfaces still trim and occlude
+    /// other lines. An omitted edge does not cover any coincident line.
+    pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
+        for i in edges {
+            if let Some(edge) = self.edges.get_mut(i) {
+                edge.ranges = Some(Vec::new());
+            }
+        }
+    }
+
+    /// Omit the portions of straight silhouettes that lie in the supplied coplanar strips.
+    /// These portions do not take part in projected crossings, visibility or coincidence.
+    pub fn clip_silhouettes(&mut self, clips: impl IntoIterator<Item = SilhouetteClip>) {
+        self.silhouette_clips
+            .extend(clips.into_iter().map(|mut clip| {
+                clip.origin -= self.offset;
+                clip
+            }));
+    }
+
+    /// Draw only the sorted, disjoint intervals of a straight edge. Each is measured from
+    /// zero at the edge's start to one at its end. Other curves and invalid ranges are rejected.
+    /// The omitted spans do not cover coincident lines, and the adjacent faces still occlude.
+    pub fn restrict_line_edge(&mut self, index: usize, ranges: &[[f64; 2]]) -> bool {
+        let Some(edge) = self.edges.get_mut(index) else {
+            return false;
+        };
+        if !matches!(edge.curve, C3::Line { .. })
+            || ranges.len() > MAX_ITEMS
+            || !ranges
+                .iter()
+                .all(|&[lo, hi]| 0.0 <= lo && lo < hi && hi <= 1.0)
+            || !ranges
+                .windows(2)
+                .all(|pair| matches!(pair, [[_, end], [start, _]] if end <= start))
+        {
+            return false;
+        }
+        edge.ranges = Some(ranges.to_vec());
+        true
+    }
 }
 
 /// What [`prepare`] found in a body.
@@ -287,6 +338,10 @@ pub fn prepare_cancellable(
 ) -> Result<Prepared, HlrError> {
     if !(1..=MAX_TRIM_SAMPLES).contains(&opts.trim_samples) {
         return Err(HlrError::Invalid("trim samples"));
+    }
+    // A bound is a distance: a negative or non-finite one says nothing.
+    if !b.faces.iter().all(|f| f.bound >= 0. && f.bound.is_finite()) {
+        return Err(HlrError::Invalid("face bound"));
     }
     // Work on the body moved to its own centre: rounding in ray and inversion formulas grows
     // with the coordinates, and a part may be modelled far from the origin (W05a finding 7).
@@ -425,6 +480,7 @@ pub fn prepare_cancellable(
             lo,
             hi,
             freeform,
+            bound: f.bound,
         });
     }
     for (ei, (c, acc)) in curves.into_iter().enumerate() {
@@ -476,6 +532,7 @@ pub fn prepare_cancellable(
             acc,
             faces: list,
             kind,
+            ranges: None,
         });
     }
     // Faces on one quadric or torus. Only surfaces of one kind whose size (radius, half angle,
@@ -546,6 +603,7 @@ pub fn prepare_cancellable(
     Ok(Prepared {
         edges,
         faces,
+        silhouette_clips: Vec::new(),
         offset,
         lo,
         hi,
@@ -802,6 +860,9 @@ struct Track<'a> {
     source: Source,
     acc: CurveAccuracy,
     own: Vec<usize>,
+    /// How far the surface a silhouette was traced on may lie from its faces' definition (the
+    /// largest [`body::Face::bound`] of the set); 0 for an edge, which is its own curve.
+    bound: f64,
     /// Own-face hits closer than this are the curve's own surface: a sampled silhouette's
     /// chord lies up to its deviation inside the surface, and a ray tangent there leaves it
     /// again after about sqrt(2 * radius * deviation).
@@ -1092,7 +1153,11 @@ pub fn hidden_lines_on(
     };
     let edge_counts: Vec<usize> = defs
         .iter()
-        .map(|d| d.edges.iter().filter(|e| drawable(e)).count())
+        .map(|d| {
+            d.edges.iter().filter(|e| drawable(e)).fold(0usize, |n, e| {
+                n.saturating_add(e.ranges.as_ref().map_or(1, Vec::len))
+            })
+        })
         .collect();
     let edge_tracks = scene.iter().fold(0usize, |n, p| {
         n.saturating_add(edge_counts.get(p.body).copied().unwrap_or(0))
@@ -1127,7 +1192,7 @@ pub fn hidden_lines_on(
         )?;
         let n = sets
             .iter()
-            .flat_map(|(_, _, sils)| sils)
+            .flat_map(|(_, _, _, sils)| sils)
             .fold(0usize, |n, s| n.saturating_add(s.ranges.len()))
             .saturating_mul(placements);
         if curves.fetch_add(n, Ordering::Relaxed).saturating_add(n) > opts.max_tracks {
@@ -1155,43 +1220,50 @@ pub fn hidden_lines_on(
                 .abs()
                 .max(def.offset.y.abs())
                 .max(def.offset.z.abs());
-        for (ei, e) in def.edges.iter().enumerate() {
-            if !drawable(e) {
+        for (ei, e) in def.edges.iter().enumerate().filter(|(_, e)| drawable(e)) {
+            let domain = e.curve.domain();
+            let ranges = e
+                .ranges
+                .as_deref()
+                .unwrap_or_else(|| std::slice::from_ref(&domain));
+            if ranges.is_empty() {
                 continue;
             }
-            tracks.push(Track {
-                placement: pi,
-                curve: &e.curve,
-                range: e.curve.domain(),
-                source: Source::Edge {
-                    edge: ei,
-                    tangent: e.kind == EdgeKind::Tangent,
-                },
-                acc: e.acc,
-                own: e.faces.clone(),
-                // Skip the ray's own start on its faces: rounding grows with the coordinates
-                // (1e-9 of the scene), the margin with the faces themselves (1e-6 of their
-                // size), never with the whole scene, so small parts in large scenes keep their
-                // self-occlusion.
-                own_eps: {
-                    let size = e
-                        .faces
-                        .iter()
-                        .filter_map(|f| def.faces.get(*f))
-                        .map(|f| (f.hi - f.lo).len())
-                        .fold(0., f64::max);
-                    let base = (1e-9 * ctx.scale).max(1e-6 * size).max(far);
-                    match e.acc {
-                        CurveAccuracy::Bounded {
-                            max_deviation_mm: tol,
-                        } => base.max(10. * tol),
-                        _ => base,
-                    }
-                },
-                samples: Vec::new(),
-                sags: Vec::new(),
-                splits: Vec::new(),
-            });
+            // Skip the ray's own start on its faces: rounding grows with the coordinates
+            // (1e-9 of the scene), the margin with the faces themselves (1e-6 of their
+            // size), never with the whole scene, so small parts in large scenes keep their
+            // self-occlusion.
+            let size = e
+                .faces
+                .iter()
+                .filter_map(|f| def.faces.get(*f))
+                .map(|f| (f.hi - f.lo).len())
+                .fold(0., f64::max);
+            let base = (1e-9 * ctx.scale).max(1e-6 * size).max(far);
+            let own_eps = match e.acc {
+                CurveAccuracy::Bounded {
+                    max_deviation_mm: tol,
+                } => base.max(10. * tol),
+                _ => base,
+            };
+            for &range in ranges {
+                tracks.push(Track {
+                    placement: pi,
+                    curve: &e.curve,
+                    range,
+                    source: Source::Edge {
+                        edge: ei,
+                        tangent: e.kind == EdgeKind::Tangent,
+                    },
+                    acc: e.acc,
+                    own: e.faces.clone(),
+                    bound: 0.,
+                    own_eps,
+                    samples: Vec::new(),
+                    sags: Vec::new(),
+                    splits: Vec::new(),
+                });
+            }
         }
         for (fi, f) in def.faces.iter().enumerate() {
             if f.freeform && !opts.freeform {
@@ -1208,7 +1280,7 @@ pub fn hidden_lines_on(
                 });
             }
         }
-        for (fi, size, sils) in traced.get(&key(p)).into_iter().flatten().flatten() {
+        for (fi, size, bound, sils) in traced.get(&key(p)).into_iter().flatten().flatten() {
             let Some(f) = def.faces.get(*fi) else {
                 continue;
             };
@@ -1222,6 +1294,7 @@ pub fn hidden_lines_on(
                         source: Source::Silhouette { face: *fi },
                         acc: s.acc,
                         own: f.group.clone(),
+                        bound: *bound,
                         own_eps: match s.acc {
                             CurveAccuracy::Sampled {
                                 max_sample_deviation_mm: dev,
@@ -1305,6 +1378,7 @@ pub fn hidden_lines_on(
             .ok_or(HlrError::Invalid("placement"))?;
         for piece in &mut l.pieces {
             let (geometry, accuracy) = piece_geometry(t, piece, p, view);
+            let accuracy = widened(accuracy, t.bound);
             piece.geometry = geometry.into_iter().map(|g| shift_seg(g, shift)).collect();
             piece.accuracy = accuracy;
             piece.points = piece.points.iter().map(|q| shifted(*q)).collect();
@@ -1373,7 +1447,7 @@ pub fn silhouettes(
     };
     let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx)?;
     let mut out = Vec::new();
-    for (face, _, sils) in &sets {
+    for (face, _, bound, sils) in &sets {
         for s in sils {
             for r in &s.ranges {
                 if out.len() >= opts.max_tracks {
@@ -1386,6 +1460,7 @@ pub fn silhouettes(
                     source: Source::Silhouette { face: *face },
                     acc: s.acc,
                     own: Vec::new(),
+                    bound: *bound,
                     own_eps: 0.,
                     samples: Vec::new(),
                     sags: Vec::new(),
@@ -1406,6 +1481,7 @@ pub fn silhouettes(
                     sag,
                 };
                 let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
+                let accuracy = widened(accuracy, track.bound);
                 out.push(Silhouette {
                     face: *face,
                     geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
@@ -1432,7 +1508,7 @@ fn body_silhouettes(
     dl: Vec3,
     opts: &Options,
     ctx: &Ctx,
-) -> Result<Vec<(usize, f64, Vec<silhouette::Sil>)>, HlrError> {
+) -> Result<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
     let supported: Vec<bool> = def
         .faces
         .iter()
@@ -1483,6 +1559,11 @@ fn body_silhouettes(
             .filter_map(|j| def.faces.get(*j))
             .map(|m| (m.hi - m.lo).len())
             .fold(0., f64::max);
+        let bound = members
+            .iter()
+            .filter_map(|j| def.faces.get(*j))
+            .map(|m| m.bound)
+            .fold(0., f64::max);
         let mut sils = Vec::new();
         // Once cancellation is seen the tracing stops and its partial curves are dropped, even
         // if the callback would answer false later.
@@ -1494,10 +1575,21 @@ fn body_silhouettes(
             stopped.get()
         };
         silhouette::silhouettes(&parts, f.analytic, dl, &mut sils, &stop);
+        if !def.silhouette_clips.is_empty() {
+            for sil in &mut sils {
+                if let C3::Line { a, b } = sil.curve {
+                    let mut ranges = std::mem::take(&mut sil.ranges);
+                    for clip in &def.silhouette_clips {
+                        ranges = clip.remaining(a, b, ranges);
+                    }
+                    sil.ranges = ranges;
+                }
+            }
+        }
         if stopped.get() {
             return Err(HlrError::Cancelled);
         }
-        out.push((fi, size, sils));
+        out.push((fi, size, bound, sils));
     }
     Ok(out)
 }
@@ -2224,6 +2316,32 @@ fn shift_seg(g: Seg2, d: [f64; 2]) -> Seg2 {
             w,
         },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(m) },
+    }
+}
+
+/// `accuracy` of a curve drawn on a surface that may lie `bound` from what its face is, widened
+/// by `bound`: each point drawn is the image of a point of that surface, and the face's point at
+/// the same parameters is within `bound` of it, so the curve lies within its deviation plus
+/// `bound` of the face's own image. For an outline that bounds how far the line lies from the
+/// face's image, not from the face's own outline, which a bound on positions alone does not
+/// place. An exact curve on such a surface is bounded by `bound`; nothing changes where `bound`
+/// is 0.
+fn widened(accuracy: CurveAccuracy, bound: f64) -> CurveAccuracy {
+    if !(bound > 0.) {
+        return accuracy;
+    }
+    match accuracy {
+        CurveAccuracy::Analytic => CurveAccuracy::Bounded {
+            max_deviation_mm: bound,
+        },
+        CurveAccuracy::Bounded { max_deviation_mm } => CurveAccuracy::Bounded {
+            max_deviation_mm: max_deviation_mm + bound,
+        },
+        CurveAccuracy::Sampled {
+            max_sample_deviation_mm,
+        } => CurveAccuracy::Sampled {
+            max_sample_deviation_mm: max_sample_deviation_mm + bound,
+        },
     }
 }
 
@@ -3154,9 +3272,53 @@ fn classify_point_counted(
                 *tests += 1;
                 hits.clear();
                 f.surface.ray_as(&f.analytic, p0, dl, range, &mut hits);
+                // A face drawn from a surface within ε of what it is crosses the ray within
+                // ε / |n · d| of a hit on that surface, to first order; `None` where there is no
+                // normal to cross along, and nothing is known of the face.
+                let margin_of = |h: &Hit| -> Option<f64> {
+                    if !(f.bound > 0.) {
+                        return Some(0.);
+                    }
+                    let c = f.surface.normal(h.uv)?.dot(dl).abs();
+                    (c > 0.).then(|| f.bound / c)
+                };
+                // The ray's point at `lam`, its signed distance from the surface along the normal
+                // at the surface's point nearest it from `h`; `None` where there is no normal.
+                let side = |lam: f64, h: &Hit| -> Option<f64> {
+                    let q = p0 + dl * lam;
+                    let uv = f.surface.inverse(q, Some(h.uv))?;
+                    Some((q - f.surface.point(uv)).dot(f.surface.normal(uv)?))
+                };
+                // Hits nearer the point than `start` are its own surface or rounding.
+                let start = if is_own { own_eps } else { ctx.eps_own };
                 for h in &hits {
                     let p = f.surface.point(h.uv);
-                    let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len();
+                    // Closer than its margin to the face's boundary, or to `start`, the hit
+                    // decides nothing: the face itself may pass on either side of the point, or
+                    // miss the ray. A ray within ε of a face's surface that never crosses it is
+                    // not seen here.
+                    let Some(margin) = margin_of(h) else {
+                        uncertain = true;
+                        continue;
+                    };
+                    // The face, within ε of its surface, crosses the ray between two of its
+                    // points only where those lie more than ε from the surface on its two sides.
+                    // They are measured twice the margin before the hit (not before `start`) and
+                    // after it, whatever the surface's shape between: a ray that passes it less
+                    // than ε deep, between two crossings or near one where first order fails, has
+                    // a point within ε of it there, and the face may miss the ray.
+                    if margin > 0. {
+                        let before = side((h.lam - 2. * margin).max(start), h);
+                        let after = side(h.lam + 2. * margin, h);
+                        let crosses = before.zip(after).is_some_and(|(a, b)| {
+                            a.abs() > f.bound && b.abs() > f.bound && (a < 0.) != (b < 0.)
+                        });
+                        if !crosses {
+                            uncertain = true;
+                            continue;
+                        }
+                    }
+                    let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len() + margin;
                     // A hit on the boundary is uncertain on either side of it, so the parity test
                     // is left out there: its cost grows with the boundary around the hit, all of a
                     // circle when bodies in line along the view meet each other on their circles.
@@ -3169,7 +3331,7 @@ fn classify_point_counted(
                         Some(inside) => {
                             // An unsupported freeform face never hides anything for certain.
                             let unsure = f.freeform && !ctx.freeform;
-                            if inside && (unsure || h.grazing || (!is_own && h.lam < ctx.eps_own)) {
+                            if inside && (unsure || h.grazing || h.lam < start + margin) {
                                 uncertain = true;
                             } else if inside {
                                 return true;

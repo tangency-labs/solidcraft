@@ -830,12 +830,20 @@ fn is_json_content_type(value: &str) -> bool {
     value.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
+fn accept_range(current: &mut Option<(u8, bool)>, specificity: u8, accepted: bool) {
+    match *current {
+        Some((previous, _)) if previous > specificity => {}
+        Some((previous, was_accepted)) if previous == specificity => *current = Some((specificity, was_accepted || accepted)),
+        _ => *current = Some((specificity, accepted)),
+    }
+}
+
 fn negotiate_post_format(accept: Option<&str>) -> Option<ResponseFormat> {
     let Some(raw) = accept.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(ResponseFormat::Json);
     };
-    let mut accepts_json = false;
-    let mut accepts_sse = false;
+    let mut accepts_json = None;
+    let mut accepts_sse = None;
     for part in raw.split(',') {
         let mut segments = part.split(';');
         let Some(range) = segments.next().map(str::trim) else {
@@ -844,19 +852,24 @@ fn negotiate_post_format(accept: Option<&str>) -> Option<ResponseFormat> {
         let zero_q = segments.any(|param| {
             param.split_once('=').is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("q") && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
         });
-        if zero_q {
-            continue;
-        }
-        if range.eq_ignore_ascii_case("application/json") || range.eq_ignore_ascii_case("application/*") || range == "*/*" {
-            accepts_json = true;
-        }
-        if range.eq_ignore_ascii_case("text/event-stream") || range.eq_ignore_ascii_case("text/*") || range == "*/*" {
-            accepts_sse = true;
+        // RFC 9110 section 12.5.1: the most specific matching range sets a type's
+        // quality. Keep exclusions too, so a wildcard cannot undo an explicit q=0.
+        if range == "*/*" {
+            accept_range(&mut accepts_json, 0, !zero_q);
+            accept_range(&mut accepts_sse, 0, !zero_q);
+        } else if range.eq_ignore_ascii_case("application/*") {
+            accept_range(&mut accepts_json, 1, !zero_q);
+        } else if range.eq_ignore_ascii_case("text/*") {
+            accept_range(&mut accepts_sse, 1, !zero_q);
+        } else if range.eq_ignore_ascii_case("application/json") {
+            accept_range(&mut accepts_json, 2, !zero_q);
+        } else if range.eq_ignore_ascii_case("text/event-stream") {
+            accept_range(&mut accepts_sse, 2, !zero_q);
         }
     }
-    if accepts_json {
+    if accepts_json.is_some_and(|(_, accepted)| accepted) {
         Some(ResponseFormat::Json)
-    } else if accepts_sse {
+    } else if accepts_sse.is_some_and(|(_, accepted)| accepted) {
         Some(ResponseFormat::Sse)
     } else {
         None
@@ -932,6 +945,12 @@ fn handle_connection(stream: TcpStream, shared: &HttpShared, work_tx: &mpsc::Sen
 
         let keep_alive = head.wants_keep_alive() && !shared.shutdown.load(Ordering::SeqCst);
 
+        // GET and DELETE do not use their request body, but its framing still determines
+        // where the next request on this connection starts.
+        if matches!(head.method.as_str(), "GET" | "DELETE") && read_request_body(&head, &mut reader, &mut writer, shared.max_body).is_none() {
+            break;
+        }
+
         match head.method.as_str() {
             "GET" => {
                 // Validate session ID if one was sent; otherwise return 405 per MCP Streamable
@@ -993,6 +1012,49 @@ fn handle_connection(stream: TcpStream, shared: &HttpShared, work_tx: &mpsc::Sen
     }
 }
 
+/// Read a framed request body, sending an error and requiring the connection to close if invalid.
+fn read_request_body(head: &RequestHead, reader: &mut BufReader<TimedStream>, writer: &mut TcpStream, max_body: usize) -> Option<Vec<u8>> {
+    let body_kind = match classify_body(head, max_body) {
+        Ok(kind) => kind,
+        Err(BodyError::BadRequest(msg)) => {
+            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
+            return None;
+        }
+        Err(BodyError::PayloadTooLarge) => {
+            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
+            return None;
+        }
+        Err(BodyError::UnsupportedTransferEncoding) => {
+            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
+            return None;
+        }
+        Err(BodyError::Io) => return None,
+    };
+
+    if head.header_values("expect").any(|v| v.eq_ignore_ascii_case("100-continue"))
+        && (writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || writer.flush().is_err())
+    {
+        return None;
+    }
+
+    match read_body(reader, body_kind, max_body) {
+        Ok(body) => Some(body),
+        Err(BodyError::BadRequest(msg)) => {
+            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
+            None
+        }
+        Err(BodyError::PayloadTooLarge) => {
+            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
+            None
+        }
+        Err(BodyError::UnsupportedTransferEncoding) => {
+            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
+            None
+        }
+        Err(BodyError::Io) => None,
+    }
+}
+
 /// Handle one `POST /mcp` request. Returns `true` if the connection stream remains clean and may
 /// be reused for HTTP keep-alive.
 fn handle_post(
@@ -1030,44 +1092,8 @@ fn handle_post(
         return false;
     }
 
-    let body_kind = match classify_body(head, shared.max_body) {
-        Ok(kind) => kind,
-        Err(BodyError::BadRequest(msg)) => {
-            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
-            return false;
-        }
-        Err(BodyError::PayloadTooLarge) => {
-            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
-            return false;
-        }
-        Err(BodyError::UnsupportedTransferEncoding) => {
-            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
-            return false;
-        }
-        Err(BodyError::Io) => return false,
-    };
-
-    if head.header_values("expect").any(|v| v.eq_ignore_ascii_case("100-continue"))
-        && (writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || writer.flush().is_err())
-    {
+    let Some(body) = read_request_body(head, reader, writer, shared.max_body) else {
         return false;
-    }
-
-    let body = match read_body(reader, body_kind, shared.max_body) {
-        Ok(body) => body,
-        Err(BodyError::BadRequest(msg)) => {
-            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
-            return false;
-        }
-        Err(BodyError::PayloadTooLarge) => {
-            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
-            return false;
-        }
-        Err(BodyError::UnsupportedTransferEncoding) => {
-            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
-            return false;
-        }
-        Err(BodyError::Io) => return false,
     };
 
     let text = match std::str::from_utf8(&body) {
@@ -1285,7 +1311,10 @@ mod tests {
         stream.write_all(request).unwrap();
         stream.flush().unwrap();
 
-        let mut reader = BufReader::new(stream);
+        read_raw_response(&mut BufReader::new(stream))
+    }
+
+    fn read_raw_response(reader: &mut impl BufRead) -> RawResponse {
         let mut status_line = String::new();
         reader.read_line(&mut status_line).unwrap();
         let status = status_line.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
@@ -1343,6 +1372,46 @@ mod tests {
             server.serve_http_listener(listener, config)
         });
         (addr, stop, handle)
+    }
+
+    #[test]
+    fn accept_exclusions_override_less_specific_wildcards() {
+        for (accept, expected) in [
+            ("application/json;q=0, */*;q=1", Some(ResponseFormat::Sse)),
+            ("*/*;q=1, application/json;q=0", Some(ResponseFormat::Sse)),
+            ("application/*;q=0, */*;q=1", Some(ResponseFormat::Sse)),
+            ("application/json;q=0, application/*;q=1", None),
+            ("application/json;q=0, text/event-stream;q=0, */*;q=1", None),
+            ("*/*;q=1, application/*;q=0, text/*;q=0", None),
+            ("application/*;q=0, application/json;q=1", Some(ResponseFormat::Json)),
+            ("application/json;q=1, application/*;q=0", Some(ResponseFormat::Json)),
+            ("*/*;q=0, text/*;q=1, text/event-stream;q=0", None),
+            ("*/*;q=0, text/*;q=0, text/event-stream;q=1", Some(ResponseFormat::Sse)),
+        ] {
+            assert!(negotiate_post_format(Some(accept)) == expected, "{accept}");
+        }
+    }
+
+    #[test]
+    fn post_does_not_send_an_explicitly_excluded_response_type() {
+        let token = "accept-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server(token);
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}).to_string();
+        let request = |accept: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: {accept}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        let sse = send_raw(addr, request("application/json;q=0, */*;q=1").as_bytes());
+        let refused = send_raw(addr, request("application/json;q=0, text/event-stream;q=0, */*;q=1").as_bytes());
+        stop.stop();
+        handle.join().unwrap().unwrap();
+
+        assert_eq!(sse.status, 200);
+        assert_eq!(sse.header("content-type"), Some("text/event-stream"));
+        assert!(sse.body.starts_with("event: message\ndata: "));
+        assert_eq!(refused.status, 406);
     }
 
     #[test]
@@ -1472,6 +1541,62 @@ mod tests {
             format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n");
         assert_eq!(send_raw(addr, del.as_bytes()).status, 204);
         assert_eq!(post_json(addr, Some(token), Some(&sid), &ping).status, 404);
+
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn get_and_delete_consume_framed_bodies_before_reusing_connection() {
+        let token = "keep-alive-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server(token);
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let payload = init.to_string();
+
+        for (method, status) in [("GET", 405), ("DELETE", 204)] {
+            for (framing, body) in [("Content-Length: 4", "body"), ("Transfer-Encoding: chunked", "4\r\nbody\r\n0\r\n\r\n")] {
+                let session = post_json(addr, Some(token), None, &init);
+                let sid = session.header("mcp-session-id").unwrap();
+                let request = format!(
+                    "{method} /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\n{framing}\r\nConnection: keep-alive\r\n\r\n{body}POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.write_all(request.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let mut reader = BufReader::new(stream);
+                let first = read_raw_response(&mut reader);
+                assert_eq!(first.status, status, "{method}, {framing}");
+                assert_eq!(first.header("connection"), Some("keep-alive"));
+                let second = read_raw_response(&mut reader);
+                assert_eq!(second.status, 200, "{method}, {framing}");
+                assert!(second.header("mcp-session-id").is_some());
+            }
+        }
+
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn malformed_get_and_delete_bodies_close_the_connection() {
+        let token = "bad-body-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server(token);
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let session = post_json(addr, Some(token), None, &init);
+        let sid = session.header("mcp-session-id").unwrap();
+
+        for method in ["GET", "DELETE"] {
+            let request = format!(
+                "{method} /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            );
+            let response = send_raw(addr, request.as_bytes());
+            assert_eq!(response.status, 400, "{method}");
+            assert_eq!(response.header("connection"), Some("close"));
+        }
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        assert_eq!(post_json(addr, Some(token), Some(sid), &ping).status, 200);
 
         stop.stop();
         handle.join().unwrap().unwrap();

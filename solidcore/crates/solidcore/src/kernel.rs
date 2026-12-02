@@ -137,20 +137,32 @@ impl Rng {
 pub struct Caches {
     /// Not upstream (#2568): the results of `SmBSplineCurve::AssertValid`'s global
     /// property analyses by the exact content of their inputs, so a curve checked again
-    /// is not solved again. A [`RefCell`] so the check can fill it through the `&Kernel`
-    /// it takes (the kernel stays `Send`; it is not shared between threads).
-    pub(crate) curve_analysis: RefCell<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>,
+    /// is not solved again. Behind a [`Mutex`] so the check can fill it through the
+    /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
+    /// hit is what the analysis computes, on any kernel.
+    pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
     /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-    /// changes no result, only speed.
-    pub(crate) trim_move_bounds: RefCell<crate::query::curve_surface_gap::TrimBoundMemo>,
+    /// changes no result, only speed. Shared as [`Self::curve_analysis`] is ([`SharedMemos`]).
+    pub(crate) trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
     /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
+    /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
+    /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
+    /// Not upstream (#25037): content-keyed memo of per-face tight bounding boxes
+    /// (`query::face::bounds_memo::FaceBoxMemo`), so unchanged faces after a local boolean reuse
+    /// their exact tight box instead of re-measuring every face from scratch. Shared as
+    /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
+    /// changes no result, only speed.
+    pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -163,7 +175,7 @@ pub struct Caches {
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
     /// which so takes `bValidateOnly` as its argument instead of setting and restoring the
     /// flag on the body it checks. Crate-private: not a kernel option.
-    pub(crate) hold_trim_raise: bool,
+    pub(crate) hold_trim_raise: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -180,18 +192,29 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
+    /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
+    /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
+    /// face is then the only one that may cover. Set only while
+    /// [`crate::topology::brep::p5::remove_splits_of_one_surface`] takes out the splits a blend
+    /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) cover_spline_by_analytic: Cell<bool>,
 }
 
 impl Default for Caches {
     fn default() -> Self {
         Self {
-            curve_analysis: RefCell::default(),
-            trim_move_bounds: RefCell::default(),
+            curve_analysis: Arc::default(),
+            trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
+            uv_drop_memo: Arc::default(),
+            face_box_memo: Arc::default(),
             prove_lazy_trim_raise: true,
-            hold_trim_raise: false,
+            hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            cover_spline_by_analytic: Cell::new(false),
         }
     }
 }
@@ -202,9 +225,10 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
-            hold_trim_raise: self.hold_trim_raise,
+            hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
         };
     }
@@ -272,6 +296,7 @@ pub struct WorkCounters {
     fitted_trim_bisections: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
+    band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -279,6 +304,7 @@ pub struct WorkCounters {
     move_trim_bisection_pieces: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    ball_sections: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -705,6 +731,15 @@ impl WorkCounters {
         self.band_edge_solves.get()
     }
 
+    /// Pairs of rails of two blends on one face whose points the band check samples to learn
+    /// whether one rail lies in the other's band
+    /// (`blend::fillet_executive::session::SessionObjects::geometry_bands_clear_other_rails`):
+    /// those its boxes do not prove apart. Not the fork's (#13611).
+    #[must_use]
+    pub fn band_pairs_sampled(&self) -> u64 {
+        self.band_pairs_sampled.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -762,6 +797,15 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Ball sections solved square to a blended edge
+    /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
+    /// check how many the refusals before a blend's construction solve per edge. Not the
+    /// fork's (#21435).
+    #[must_use]
+    pub fn ball_sections(&self) -> u64 {
+        self.ball_sections.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -815,6 +859,7 @@ impl WorkCounters {
         self.fitted_trim_bisections.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
+        self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.apart_unions.set(0);
@@ -822,6 +867,7 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.ball_sections.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -834,6 +880,12 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts one ball section solved square to a blended edge.
+    pub(crate) fn add_ball_section(&self) {
+        self.ball_sections
+            .set(self.ball_sections.get().saturating_add(1));
     }
 
     /// Counts one uncached edge/face gap calculation inside `fit_tolerance`.
@@ -852,6 +904,12 @@ impl WorkCounters {
     pub(crate) fn add_band_edge_solve(&self) {
         self.band_edge_solves
             .set(self.band_edge_solves.get().saturating_add(1));
+    }
+
+    /// Counts one pair of rails the band check samples.
+    pub(crate) fn add_band_pair_sampled(&self) {
+        self.band_pairs_sampled
+            .set(self.band_pairs_sampled.get().saturating_add(1));
     }
 
     /// Counts one shell of a whole body.
@@ -1306,6 +1364,8 @@ pub struct CancelToken {
     /// Not upstream: the polls counted, and the one it turns cancelled at
     /// ([`Self::after_polls`]); `None` for a token that counts nothing.
     polls: Option<Arc<PollCount>>,
+    /// Private query view; ordinary public tokens retain their old polling behavior.
+    proof_observer: Option<crate::geom::context::ProofWork>,
 }
 
 /// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts.
@@ -1417,6 +1477,63 @@ impl CancelToken {
             })),
             // a poll of the joined token is a poll of self: counted, and cancelling, as self's
             polls: self.polls.clone(),
+            proof_observer: self.proof_observer.clone(),
+        }
+    }
+
+    /// A query-only view of the same real cancellation signals, without polls.
+    /// Its optional allowance is independent of actual geometry's fuel counter.
+    pub(crate) fn observation_only(&self, work: &crate::geom::context::ProofWork) -> Option<Self> {
+        if !work.charge(Some(64)) {
+            return None;
+        }
+        Some(Self {
+            flag: Arc::clone(&self.flag),
+            also: self.also.clone(),
+            polls: self.polls.clone(),
+            proof_observer: Some(work.clone()),
+        })
+    }
+
+    // Visit the original flat chain without incrementing any PollCount. Real
+    // cancellation dominates already-spent fuel, as stopped_error does normally.
+    fn observed_stop(&self, operation: &'static str) -> Option<SolidError> {
+        let work = self.proof_observer.as_ref()?;
+        let mut token = Some(self);
+        let mut fuel = None;
+        let mut counted_stop = false;
+        while let Some(current) = token {
+            if current.flag.load(Ordering::Relaxed) {
+                return Some(SolidError::Cancelled { operation });
+            }
+            if !work.charge(Some(1)) {
+                // Real stop signals remain observable after optional analysis stops.
+                return Some(if current.flagged() {
+                    SolidError::Cancelled { operation }
+                } else {
+                    work.stopped(operation)
+                });
+            }
+            if let Some(polls) = &current.polls {
+                let made = polls.made.load(Ordering::Relaxed);
+                if made >= polls.from {
+                    if polls.fuel && fuel.is_none() {
+                        fuel = Some((made, polls.from.saturating_sub(1)));
+                    } else if !polls.fuel {
+                        counted_stop = true;
+                    }
+                }
+            }
+            token = current.also.as_deref();
+        }
+        match fuel {
+            Some((spent, limit)) => Some(SolidError::OutOfFuel {
+                operation,
+                spent,
+                limit,
+            }),
+            None if counted_stop => Some(SolidError::Cancelled { operation }),
+            None => None,
         }
     }
 
@@ -1435,6 +1552,9 @@ impl CancelToken {
     #[must_use]
     #[inline]
     pub fn is_cancelled(&self) -> bool {
+        if self.proof_observer.is_some() {
+            return self.observed_stop("kernel::optional_proof_poll").is_some();
+        }
         let counted = self.polls.as_deref().is_some_and(PollCount::poll);
         let also = self.also.as_deref().is_some_and(CancelToken::is_cancelled);
         counted || also || self.flag.load(Ordering::Relaxed)
@@ -1450,6 +1570,9 @@ impl CancelToken {
     /// [`SolidError::OutOfFuel`] when the token's fuel ran out.
     #[inline]
     pub fn check(&self, operation: &'static str) -> crate::Result<()> {
+        if self.proof_observer.is_some() {
+            return self.observed_stop(operation).map_or(Ok(()), Err);
+        }
         if self.is_cancelled() {
             return Err(stopped_error(self, operation));
         }
@@ -1490,6 +1613,13 @@ pub struct Kernel {
     /// shortcuts never change a result, only the time; `false` builds and runs
     /// everything in full, to check that.
     pub memoize_curve_caches: bool,
+    /// Not upstream: "Certify geometry" (`true` by default, every proof as before). Off, the
+    /// operations that build approximations of a definition (a blend's net, a corner patch, an
+    /// offset sheet) decide their refinement by sampling the definition instead of proving the
+    /// bound, mark what they build uncertified, and a record's stated bound is taken as it is
+    /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
+    /// call; the kernel never changes it.
+    pub certify_geometry: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -1544,14 +1674,15 @@ pub struct Kernel {
     /// stations and the definition solve through `&Kernel`; it is never borrowed across a
     /// solve, and a hit returns what a fresh solve of the same order and u gives.
     pub blend_w_memo: RefCell<crate::blend::fillet_section::section::ThumbweightMemo>,
-    /// Not upstream: the memo of the loop area signs this kernel certified
-    /// ([`crate::mass::loop_area::LoopAreaMemo`]), on with [`Kernel::memoize_curve_caches`].
+    /// Not upstream: the memo of the loop area signs this kernel certified, or the kernels
+    /// it shares it with ([`SharedMemos`]; [`crate::mass::loop_area::LoopAreaMemo`]), on
+    /// with [`Kernel::memoize_curve_caches`].
     /// A [`RefCell`]: the certificate runs through `&Kernel`; it is never borrowed across a
     /// certificate, and a hit returns what certifying the loop again returns.
     pub loop_area_memo: RefCell<crate::mass::loop_area::LoopAreaMemo>,
-    /// Not upstream: the memo of the vertex use parameters and edge use binormals worked
-    /// out on one unchanged B-rep value ([`crate::geom::check_memo::CheckMemo`]), on with
-    /// [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
+    /// Not upstream: the memo of the neighbourhoods a check found clean (its own, or a set
+    /// it shares: [`SharedMemos`]) and of the body its check is running on
+    /// ([`crate::geom::check_memo::CheckMemo`]), on with [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
     /// computation, and a hit returns what working it out again returns.
     pub check_memo: RefCell<crate::geom::check_memo::CheckMemo>,
     /// Not upstream: the memo of the procedural blends this kernel recertified as it gave a
@@ -1636,7 +1767,183 @@ impl Default for Kernel {
     }
 }
 
+/// Not upstream: the memos whose entries are facts about content, true on any kernel, so
+/// that kernels may share them: the procedural blends recertified
+/// ([`Kernel::recertify_memo`]), the loop area signs certified
+/// ([`crate::mass::loop_area::LoopAreaMemo`]), the neighbourhoods a check found clean
+/// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses, the trim
+/// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what its answer
+/// reads: the content it answers for, and the kernel inputs where it reads any (the trim gap
+/// bounds evaluate their pure NURBS pair only, and so carry none). A hit on a kernel that did
+/// not make it so returns what working it out again there returns. An application whose work moves between the kernels
+/// of a pool (an operation on one, the check of its result on another) gives each kernel
+/// the same [`SharedMemos`] ([`Kernel::share_memos`]); otherwise each kernel meets only what
+/// it happened to work out itself. A kernel's per-call state (the body its check is on, the
+/// stations a blend solved last) stays its own.
+#[derive(Debug, Default)]
+pub struct SharedMemos {
+    recertify: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
+    loop_area: crate::mass::loop_area::LoopAreaMemo,
+    check_clean: crate::geom::check_memo::CleanDigests,
+    curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
+    trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
+    fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
+    face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+}
+
+impl Clone for SharedMemos {
+    /// The same memos: what a kernel holding either works out, both answer.
+    fn clone(&self) -> Self {
+        SharedMemos {
+            recertify: Arc::clone(&self.recertify),
+            loop_area: self.loop_area.shared(),
+            check_clean: Arc::clone(&self.check_clean),
+            curve_analysis: Arc::clone(&self.curve_analysis),
+            trim_move_bounds: Arc::clone(&self.trim_move_bounds),
+            fit_gap_memo: Arc::clone(&self.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.uv_drop_memo),
+            face_box_memo: Arc::clone(&self.face_box_memo),
+        }
+    }
+}
+
 impl Kernel {
+    /// The memos this kernel shares or could share ([`SharedMemos`]): handing them to
+    /// another kernel ([`Kernel::share_memos`]) makes the two answer from the same entries.
+    #[must_use]
+    pub fn shared_memos(&self) -> SharedMemos {
+        SharedMemos {
+            recertify: Arc::clone(&self.recertify_memo),
+            loop_area: self.loop_area_memo.borrow().shared(),
+            check_clean: self.check_memo.borrow().clean_digests(),
+            curve_analysis: Arc::clone(&self.caches.curve_analysis),
+            trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
+            fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
+            face_box_memo: Arc::clone(&self.caches.face_box_memo),
+        }
+    }
+
+    /// Reads and keeps the entries of `memos` from now on, in place of this kernel's own
+    /// ([`SharedMemos`]). Its per-call state is untouched.
+    pub fn share_memos(&mut self, memos: &SharedMemos) {
+        self.recertify_memo = Arc::clone(&memos.recertify);
+        *self.loop_area_memo.get_mut() = memos.loop_area.shared();
+        self.check_memo.get_mut().share_clean(&memos.check_clean);
+        self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
+        self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
+        self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
+        self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
+        self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+    }
+
+    /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
+    #[must_use]
+    pub fn face_box_memo_stats(&self) -> (usize, u64, u64) {
+        crate::query::face::bounds_memo::stats(self)
+    }
+
+    /// Diagnostic `(entries, hits, misses)` of the per-curve tight bounding-box memo (#25037).
+    #[must_use]
+    pub fn curve_box_memo_stats(&self) -> (usize, u64, u64) {
+        crate::query::face::bounds_memo::curve_stats(self)
+    }
+}
+
+impl Kernel {
+    /// The existing read-only cache snapshot, preserving caller settings/seed.
+    /// Notification records, traversal identities and owned caches are local.
+    pub(crate) fn metadata_view(&self, context: &Context) -> Self {
+        let k = self;
+        Kernel {
+            tolerances: k.tolerances,
+            seed: k.seed,
+            caches: Caches {
+                fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
+                face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                // (shared with the parent, as the fit gaps: a hit is what working it out gives)
+                curve_analysis: Arc::clone(&k.caches.curve_analysis),
+                trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
+                prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                ..Caches::default()
+            },
+            context: context.metadata_copy(),
+            upstream_ub_passed: Vec::new(),
+            memoize_curve_caches: k.memoize_curve_caches,
+            certify_geometry: k.certify_geometry,
+            fixes: k.fixes,
+            cancel: k.cancel.clone(),
+            notify_records: crate::topology::topology::NotifyRecords::new(),
+            blend_net_tolerance: Cell::new(k.blend_net_tolerance.get()),
+            blend_counts: Cell::new(k.blend_counts.get()),
+            // (the memo is the kernel's own: a copy starts empty and solves afresh)
+            blend_station_memo: RefCell::default(),
+            // (a cache of the surfaces' own data: a copy starts empty)
+            station_nurbs: RefCell::default(),
+            arena_notify_records: (
+                std::sync::Weak::new(),
+                crate::topology::topology::NotifyRecords::new(),
+            ),
+            blend_w_memo: RefCell::default(),
+            // (shared with the parent, as the recertify memo below: a hit returns what
+            // certifying the loop again, or testing the clean neighbourhood again, returns)
+            loop_area_memo: RefCell::new(k.loop_area_memo.borrow().shared()),
+            check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
+                &k.check_memo.borrow().clean_digests(),
+            )),
+            // (shared with the parent: a hit returns what recertifying the same blend again
+            // returns, so the certificates the parent finished serve the copy's workers too)
+            recertify_memo: Arc::clone(&k.recertify_memo),
+            // (inside the caller's operation: a scope opened on the copy keeps its memo)
+            blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
+                k.blend_operation_scopes.load(Ordering::Relaxed),
+            )),
+            // (building cache trees does none of the counted work)
+            work_counters: WorkCounters::default(),
+            // (building cache trees makes no blend faces)
+            blend_face_log: None,
+            // (building cache trees makes no corner patches)
+            coons_tangency_log: RefCell::new(None),
+            // (the caller's profiler: the copy's scopes record into its tree)
+            #[cfg(feature = "profile")]
+            profiler: k.profiler.clone(),
+            // (the test seam is shared: the copy's drops are the operation's)
+            #[cfg(test)]
+            strip_probe: k.strip_probe.clone(),
+        }
+    }
+
+    /// A metered query snapshot observes cancellation without spending geometry fuel.
+    pub(crate) fn optional_proof_view(
+        &self,
+        work: &crate::geom::context::ProofWork,
+    ) -> Option<Self> {
+        // A fixed canonical envelope for this existing snapshot's initialized
+        // records and local Arc allocations; no input-sized cache is copied.
+        if !work.charge(Some(4096)) {
+            return None;
+        }
+        let cancel = match &self.cancel {
+            Some(token) => Some(token.observation_only(work)?),
+            None => None,
+        };
+        let mut view = self.metadata_view(&self.context);
+        view.cancel = cancel;
+        view.context.set_proof_work(Some(work.clone()));
+        Some(view)
+    }
+}
+
+impl Kernel {
+    /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
+    /// [`Kernel::certify_geometry`].
+    #[must_use]
+    pub const fn uncertified(&self) -> bool {
+        !self.certify_geometry
+    }
+
     /// Creates a kernel from options.
     #[must_use]
     pub fn new(options: &KernelOptions) -> Self {
@@ -1647,6 +1954,7 @@ impl Kernel {
             context: Context::default(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
+            certify_geometry: true,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -1702,11 +2010,24 @@ impl Kernel {
     /// value or an error: the validate-only tolerance pass's `bValidateOnly`, carried for the
     /// pass instead of written to the B-rep it checks (#21105).
     pub(crate) fn with_held_trim_raise<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
-        let held = self.caches.hold_trim_raise;
-        self.caches.hold_trim_raise = true;
+        let held = self.caches.hold_trim_raise.replace(true);
         let out = f(self);
-        self.caches.hold_trim_raise = held;
+        self.caches.hold_trim_raise.set(held);
         out
+    }
+
+    /// Runs `f` with [`Caches::hold_trim_raise`] set through `&Kernel`, restoring the
+    /// previous mode on return or unwind (#21105).
+    pub(crate) fn with_held_trim_raise_ref<T>(&self, f: impl FnOnce(&Kernel) -> T) -> T {
+        struct Guard<'a>(&'a Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let held = self.caches.hold_trim_raise.replace(true);
+        let _guard = Guard(&self.caches.hold_trim_raise, held);
+        f(self)
     }
 
     /// What the profiler recorded since the last call (feature `profile`;
@@ -1757,6 +2078,17 @@ impl Kernel {
     pub fn check_cancelled(&self, operation: &'static str) -> crate::Result<()> {
         if let Some(token) = &self.cancel {
             return token.check(operation);
+        }
+        Ok(())
+    }
+
+    /// Observes real cancellation flags without spending geometry fuel or optional work.
+    ///
+    /// # Errors
+    /// [`SolidError::Cancelled`] when a real cancellation flag has been set.
+    pub(crate) fn check_real_cancelled(&self, operation: &'static str) -> crate::Result<()> {
+        if self.cancel.as_ref().is_some_and(CancelToken::flagged) {
+            return Err(SolidError::Cancelled { operation });
         }
         Ok(())
     }
@@ -2055,5 +2387,114 @@ mod tests {
         assert_eq!((0..5).map(|_| second.next_u64()).collect::<Vec<_>>(), drawn);
         assert_eq!(Kernel::default().seed, Rng::DEFAULT_SEED);
         assert_ne!(Kernel::default().seeded_rng().next_u64(), drawn[0]);
+    }
+    #[test]
+    fn optional_query_observes_cancellation_without_spending_geometry_fuel() {
+        let original = CancelToken::with_fuel(3);
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.observation_only(&work).unwrap();
+        for _ in 0..100 {
+            assert!(query.check("query").is_ok());
+        }
+        assert_eq!(original.polls(), Some(0));
+        assert_eq!(original.out_of_fuel(), None);
+        assert!(original.check("geometry").is_ok());
+        assert_eq!(original.polls(), Some(1));
+        assert!(query.check("query").is_ok());
+        assert_eq!(original.polls(), Some(1));
+        original.cancel();
+        assert!(query
+            .check("query")
+            .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
+        assert_eq!(original.polls(), Some(1));
+    }
+
+    #[test]
+    fn optional_query_preserves_joined_real_stop_reasons_without_counting() {
+        let fuel = CancelToken::with_fuel(1);
+        let other = CancelToken::after_polls(2);
+        let original = fuel.either(&other);
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.observation_only(&work).unwrap();
+        assert!(query.check("query").is_ok());
+        assert_eq!(fuel.polls(), Some(0));
+        assert_eq!(other.polls(), Some(0));
+        assert!(fuel.check("geometry").is_ok());
+        assert!(fuel.check("geometry").is_err_and(|e| e.is_out_of_fuel()));
+        assert!(matches!(
+            query.check("query"),
+            Err(SolidError::OutOfFuel {
+                spent: 2,
+                limit: 1,
+                ..
+            })
+        ));
+        other.cancel();
+        assert!(query
+            .check("query")
+            .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
+        assert_eq!(fuel.polls(), Some(2));
+        assert_eq!(other.polls(), Some(0));
+    }
+
+    #[test]
+    fn optional_query_work_stop_does_not_cancel_or_spend_original_token() {
+        let original = CancelToken::with_fuel(3);
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.observation_only(&work).unwrap();
+        assert!(!work.charge(None));
+        assert!(query
+            .check("optional proof")
+            .is_err_and(|e| e.is_out_of_fuel()));
+        assert_eq!(original.polls(), Some(0));
+        assert_eq!(original.out_of_fuel(), None);
+        assert!(original.check("geometry").is_ok());
+        assert!(original.observation_only(&work).is_none());
+    }
+    #[test]
+    fn proof_kernel_view_observes_without_spending_original_fuel() {
+        let token = CancelToken::with_fuel(3);
+        let mut original = Kernel::default();
+        original.set_cancel_token(token.clone());
+        let work = crate::geom::context::ProofWork::new(crate::prism::sheet::READ_WORK);
+        let view = original.optional_proof_view(&work).unwrap();
+        assert_eq!(view.seed, original.seed);
+        assert_eq!(view.memoize_curve_caches, original.memoize_curve_caches);
+        for _ in 0..100 {
+            assert!(view.check_cancelled("query").is_ok());
+        }
+        assert_eq!(token.polls(), Some(0));
+        token.cancel();
+        assert!(view
+            .check_cancelled("query")
+            .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
+        assert_eq!(token.polls(), Some(0));
+    }
+
+    #[test]
+    fn extracted_ordinary_metadata_view_keeps_its_existing_polling_behavior() {
+        let token = CancelToken::with_fuel(3);
+        let mut original = Kernel::default();
+        original.set_cancel_token(token.clone());
+        let view = original.metadata_view(&original.context);
+        assert!(view.check_cancelled("ordinary cache").is_ok());
+        assert_eq!(token.polls(), Some(1));
+    }
+
+    #[test]
+    fn a_later_real_flag_dominates_a_spent_optional_poll_allowance() {
+        // Owner64 + observation token64 leave exactly0 or1 optional poll unit.
+        for allowance in [128, 129] {
+            let fuel = CancelToken::with_fuel(0);
+            assert!(fuel.check("geometry").unwrap_err().is_out_of_fuel());
+            let flag = CancelToken::new();
+            let joined = fuel.either(&flag);
+            let work = crate::geom::context::ProofWork::new(allowance);
+            let observed = joined.observation_only(&work).unwrap();
+            flag.cancel();
+            let error = observed.check("optional pair").unwrap_err();
+            assert!(matches!(error, SolidError::Cancelled { .. }));
+            assert_eq!(fuel.polls(), Some(1));
+        }
     }
 }

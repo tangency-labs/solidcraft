@@ -2,7 +2,9 @@
 //! its axis, in closed form (not upstream, #17496, #17498, #17499, #17500): the plane meets the
 //! surface in its meridians, the profile turned into the plane, which are lines for a cylinder
 //! or a cone and circles for a sphere or a torus. A face of the surface keeps the pieces of them
-//! between the points where its boundary crosses the plane that lie on the face.
+//! between the points where its boundary crosses the plane that lie on the face. A plane is
+//! revolved about any axis along its normal: a plane through such an axis meets it in one line.
+//! [`common_axis`] finds the axis a set of them share.
 
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
@@ -35,6 +37,14 @@ pub enum Revolved {
         centre: Point3,
         /// The radius.
         radius: f64,
+    },
+    /// A plane: revolved about any axis along its normal, so a plane through such an axis meets
+    /// it in one line.
+    Plane {
+        /// A point on the plane.
+        point: Point3,
+        /// Its normal (any length).
+        normal: Vec3,
     },
     /// A torus: its centre, axis, ring (major) and tube (minor) radii.
     Torus {
@@ -96,6 +106,21 @@ enum Meridian {
 }
 
 impl Meridian {
+    /// Whether every number of the meridian is finite (one computed from coordinates near the
+    /// largest float can overflow).
+    fn is_finite(&self) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        match *self {
+            Meridian::Line { base, dir, .. } => finite(base) && finite(dir),
+            Meridian::Circle {
+                centre,
+                radius,
+                e1,
+                e2,
+            } => finite(centre) && radius.is_finite() && finite(e1) && finite(e2),
+        }
+    }
+
     /// How far `p` lies from the meridian, and its parameter there.
     fn foot(&self, p: Point3) -> (f64, f64) {
         match *self {
@@ -213,6 +238,27 @@ fn meridians(
                 radius,
                 e1,
                 e2: n.cross(e1),
+            }]
+        }
+        Revolved::Plane { point, normal } => {
+            let m = normal.unitize().ok()?;
+            // The plane's normal lies in the cutting plane: the plane leans across it by no more
+            // than `tol` over the extent's reach from `plane_point`.
+            let reach = extent
+                .iter()
+                .map(|p| (*p - plane_point).length())
+                .fold(0.0, f64::max);
+            if m.dot(n).abs() * reach > tol {
+                return None;
+            }
+            let dir = n.cross(m).unitize().ok()?;
+            // `point` taken into the cutting plane, then along it to the plane.
+            let q = into_plane(point);
+            let e = (m - n * m.dot(n)).unitize().ok()?;
+            vec![Meridian::Line {
+                base: q + e * ((point - q).dot(m) / e.dot(m)),
+                dir,
+                from_base: false,
             }]
         }
         Revolved::Torus {
@@ -365,6 +411,105 @@ pub fn screw_speed_range(
     Some(range)
 }
 
+/// How `points` lie about the line through `axis_point` along `axis_dir`, with `normals` of the
+/// surfaces they lie on: their least and greatest distance from it, the widest turn about it
+/// between two of them next to each other in angle (radians, `2π` for a single direction; a set
+/// that winds right round the line, as a thread's flanks do, leaves no wide gap) and the most a
+/// normal leans along it (`|n · axis|` of the unit normal, 0 with none: a wall extruded along the
+/// line never leans, a thread's flank does). A point within `1e-12` of the line's scale of it
+/// counts for the distances only; a normal of no length is skipped. `None` for a number that is
+/// not finite, a direction of no length or no points.
+#[must_use]
+pub fn spread_about_axis(
+    axis_point: Point3,
+    axis_dir: Vec3,
+    points: &[Point3],
+    normals: &[Vec3],
+) -> Option<AxisSpread> {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(axis_point) && finite(axis_dir)) || points.is_empty() {
+        return None;
+    }
+    let [k, e1, e2] = axis_dir.make_unit_ortho_vectors(None).ok()?;
+    let (mut near, mut far) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut angles = Vec::new();
+    for &p in points {
+        if !finite(p) {
+            return None;
+        }
+        let w = p - axis_point;
+        let r = k.cross(w).length();
+        (near, far) = (near.min(r), far.max(r));
+        if r > 1e-12 * w.length().max(1.0) {
+            angles.push(det::atan2(w.dot(e2), w.dot(e1)).rem_euclid(2.0 * PI));
+        }
+    }
+    angles.sort_by(f64::total_cmp);
+    let gap = match (angles.first(), angles.last()) {
+        (Some(&a), Some(&b)) => angles
+            .iter()
+            .zip(angles.iter().skip(1))
+            .map(|(x, y)| y - x)
+            .fold(a + 2.0 * PI - b, f64::max),
+        _ => 2.0 * PI,
+    };
+    let mut lean: f64 = 0.0;
+    for &n in normals {
+        if !finite(n) {
+            return None;
+        }
+        if let Ok(n) = n.unitize() {
+            lean = lean.max(n.dot(k).abs());
+        }
+    }
+    Some(AxisSpread {
+        near,
+        far,
+        gap,
+        lean,
+    })
+}
+
+/// How a set of points lies about an axis ([`spread_about_axis`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisSpread {
+    /// The least distance of a point from the axis.
+    pub near: f64,
+    /// The greatest.
+    pub far: f64,
+    /// The widest turn about the axis with no point in it (radians).
+    pub gap: f64,
+    /// The most a normal leans along the axis: the greatest `|n · axis|` of the unit normals.
+    pub lean: f64,
+}
+
+/// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along
+/// it from `axis_point`, evenly round it: where to probe the material round a hole. `None` for a
+/// number that is not finite or a direction of no length.
+#[must_use]
+pub fn points_round_axis(
+    axis_point: Point3,
+    axis_dir: Vec3,
+    level: f64,
+    radius: f64,
+    count: usize,
+) -> Option<Vec<Point3>> {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(axis_point) && finite(axis_dir) && level.is_finite() && radius.is_finite()) {
+        return None;
+    }
+    let [k, e1, e2] = axis_dir.make_unit_ortho_vectors(None).ok()?;
+    let centre = axis_point + k * level;
+    Some(
+        (0..count)
+            .map(|i| {
+                let (sin, cos) = det::sin_cos(2.0 * PI * i as f64 / count as f64);
+                centre + e1 * (radius * cos) + e2 * (radius * sin)
+            })
+            .collect(),
+    )
+}
+
 /// Whether the plane through `plane_point` square to `plane_normal` (any length) holds the axis
 /// of `surface` within `tol` (the model's tolerance) wherever the axis passes the points
 /// `extent` (the corners of a box around the face), or for a sphere its centre: whether
@@ -384,6 +529,61 @@ pub fn holds_axis(
             .is_ok_and(|n| meridians(surface, plane_point, n, extent, tol).is_some())
 }
 
+/// The axis a set of surfaces share, as [`common_axis`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CommonAxis {
+    /// Every surface is revolved about the line through `origin` along the unit `axis`; `by` is
+    /// the surface whose axis it is (an index into the surfaces passed).
+    About {
+        /// A point on the axis.
+        origin: Point3,
+        /// The unit axis.
+        axis: Vec3,
+        /// The surface that gave it.
+        by: usize,
+    },
+    /// No surface gives an axis: only planes and spheres.
+    Undetermined,
+    /// Surface `surface` (an index into the surfaces passed) is not revolved about the first
+    /// axis tried, and no other surface's axis holds every surface.
+    NotAbout {
+        /// The surface.
+        surface: usize,
+    },
+}
+
+/// The axis every surface of `surfaces` (each with the corners of a box around its face) is
+/// revolved about within `tol`: each cylinder's, cone's and torus's axis is tried in turn, and
+/// the first that two planes through it, square to each other, both hold for every surface
+/// within `tol / √2` ([`holds_axis`]: each surface's axis, a sphere's centre, a plane's normal)
+/// is the answer, so every surface's axis lies within `tol` of it over its box.
+#[must_use]
+pub fn common_axis(surfaces: &[(Revolved, Vec<Point3>)], tol: f64) -> CommonAxis {
+    let t = tol / core::f64::consts::SQRT_2;
+    let mut first = None;
+    for (by, (surface, _)) in surfaces.iter().enumerate() {
+        let (origin, axis) = match *surface {
+            Revolved::Cylinder { origin, axis, .. } => (origin, axis),
+            Revolved::Cone { apex, axis, .. } => (apex, axis),
+            Revolved::Torus { centre, axis, .. } => (centre, axis),
+            Revolved::Sphere { .. } | Revolved::Plane { .. } => continue,
+        };
+        let Ok([axis, n1, n2]) = axis.make_unit_ortho_vectors(None) else {
+            continue;
+        };
+        let off = surfaces.iter().position(|(s, extent)| {
+            !(holds_axis(s, origin, n1, extent, t) && holds_axis(s, origin, n2, extent, t))
+        });
+        match off {
+            None => return CommonAxis::About { origin, axis, by },
+            Some(surface) => {
+                first.get_or_insert(CommonAxis::NotAbout { surface });
+            }
+        }
+    }
+    first.unwrap_or(CommonAxis::Undetermined)
+}
+
 /// Whether every number is finite and `tol` positive.
 fn usable(surface: &Revolved, plane_point: Point3, points: &[Point3], tol: f64) -> bool {
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
@@ -399,6 +599,7 @@ fn usable(surface: &Revolved, plane_point: Point3, points: &[Point3], tol: f64) 
             half_angle: r,
         } => finite(p) && finite(axis) && r.is_finite(),
         Revolved::Sphere { centre, radius } => finite(centre) && radius.is_finite(),
+        Revolved::Plane { point, normal } => finite(point) && finite(normal),
         Revolved::Torus {
             centre,
             axis,
@@ -443,6 +644,11 @@ pub fn axial_section<E>(
     let Some(lines) = meridians(surface, plane_point, n, extent, tol) else {
         return Ok(None);
     };
+    // A meridian whose numbers overflowed gives no section; `holds_axis` keeps its verdict, which
+    // is the axis test alone (CodeRabbit on #23751).
+    if !lines.iter().all(Meridian::is_finite) {
+        return Ok(None);
+    }
     // Each cut on the meridian it lies on (the nearest: every point of the boundary is on the
     // surface, so where it crosses the plane is on a meridian).
     let mut on: Vec<Vec<f64>> = vec![Vec::new(); lines.len()];

@@ -10,7 +10,8 @@
 //!
 //! | Rust                               | Kind                                          |
 //! |------------------------------------|-----------------------------------------------|
-//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus     |
+//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch |
+//! | `NormalCone::angle_interval` (crate) | the normals' angles to a direction            |
 //! | [`intersection_reach`]             | a curve with a hull (`curve/proximity.rs`)    |
 //! | [`crossing_line_in_ball`]          | the two surfaces' crossing over a ball        |
 //!
@@ -20,6 +21,10 @@
 //! - plane: its normal.
 //! - sphere about `c`: the normal at `p` runs along `p - c`, and every point of the ball
 //!   is seen from `c` within `asin(rho / |m - c|)` of `m - c`.
+//! - ball patch: its sphere, its definition (a patch every point of which is on the sphere,
+//!   `surface/ball_patch.rs`), only where its net is certified on that sphere
+//!   ([`BallPatch::is_on_sphere`] at [`ON_SPHERE_REL_TOL`], read at each call): the sphere's
+//!   cone. Its net's own `S_u x S_v` vanishes at a pole; the sphere's normal does not.
 //! - cylinder and cone about the axis `(o, a)`: with `q(p)` the part of `p - o` across
 //!   `a` (a projection, so `|q(p) - q(m)| <= rho`), the radial direction of `p` lies
 //!   within `phi = asin(rho / |q(m)|)` of that of `m`. The normal is the radial direction
@@ -37,6 +42,13 @@
 //! `e = gamma_16 (|m| + |o| + |R|)`, added to the ball and taken off the distance it is
 //! divided by, and the angle grows by `gamma_8` relative and absolute.
 //!
+//! **The normals' angles to a direction.** In one sense of the cone's axis `a` (the nappe a
+//! normal at a point inside the ball lies in: the cone is a quarter turn or narrower, so a
+//! continuous normal field stays in one), every normal is within the half angle `h` of `a`,
+//! so its angle to a unit `d` lies within `h` of the angle `theta` between `a` and `d`
+//! (the triangle inequality on the sphere): `[theta - h, theta + h]` within `[0, pi]`, with
+//! `theta` rounded down and up by `gamma_8` relative and absolute.
+//!
 //! **The angle.** Over a ball, the two surfaces cross at no less than the angle between
 //! the two cones' axes (as lines) less both half angles.
 //!
@@ -51,16 +63,19 @@
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
 //! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, revolution,
-//! offset, blend, a torus without a hole) have no cone here, and nothing is proved for
+//! offset, blend, a torus without a hole, a ball patch whose net is not certified on its
+//! sphere) have no cone here, and nothing is proved for
 //! their curves. No recursion: the pieces wait on a stack bounded by [`MAX_PIECES`].
 
 use crate::curve::curve::Curve;
 use crate::error::Result;
+use crate::geom::certified::above;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::math::gamma;
+use crate::surface::ball_patch::{BallPatch, ON_SPHERE_REL_TOL};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
@@ -88,6 +103,32 @@ pub(crate) struct NormalCone {
     pub(crate) half_angle: f64,
 }
 
+impl NormalCone {
+    /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between the unit
+    /// `d` and every normal in the nappe of the cone that holds `toward`, a normal of the same
+    /// field at a point inside the ball (module docs); `None` where `toward` decides no nappe
+    /// (square to the axis, or not finite).
+    pub(crate) fn angle_interval(&self, toward: Vec3, d: Vec3) -> Option<[f64; 2]> {
+        let sense = self.axis.dot(toward);
+        if !above(sense.abs(), 0.0) {
+            return None;
+        }
+        let a = if sense < 0.0 {
+            self.axis * -1.0
+        } else {
+            self.axis
+        };
+        let theta = det::atan2(a.cross(d).length(), a.dot(d));
+        if !theta.is_finite() {
+            return None;
+        }
+        let pi = std::f64::consts::PI;
+        let lo = theta * (1.0 - gamma(8)) - gamma(8) - self.half_angle;
+        let hi = theta * (1.0 + gamma(8)) + gamma(8) + self.half_angle;
+        Some([lo.max(0.0), hi.min(pi)])
+    }
+}
+
 /// The angle within which every point of a ball of radius `rho` is seen from a point at
 /// the distance `len` (read to `e`) of its centre, rounding included; `None` where the
 /// ball reaches that point or a number is not finite.
@@ -110,11 +151,20 @@ fn cone_about(axis: Vec3, half_angle: f64) -> Option<NormalCone> {
     })
 }
 
+/// The cone of a sphere about `c` over the ball of `radius` about `centre` (module docs).
+fn sphere_cone(c: Vec3, centre: Vec3, radius: f64) -> Option<NormalCone> {
+    let v = centre - c;
+    let e = gamma(16) * (centre.length() + c.length());
+    cone_about(v, seen_within(radius, v.length(), e)?)
+}
+
 impl Surface {
     /// A cone holding the normal line of this surface at every point of it within
-    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere or ring torus,
-    /// in closed form with its rounding. `None` for another kind, a ball that reaches the
-    /// surface's axis, centre or apex height, or a cone of a quarter turn or more.
+    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus or
+    /// ball patch (its sphere, where its net is certified on it), in closed form with its
+    /// rounding. `None` for another kind, a ball patch whose net is not certified on its
+    /// sphere, a ball that reaches the surface's axis, centre or apex height, or a cone of a
+    /// quarter turn or more.
     #[must_use]
     pub(crate) fn normal_cone_in_ball(&self, centre: Vec3, radius: f64) -> Option<NormalCone> {
         if !(radius.is_finite() && radius >= 0.0 && centre.length().is_finite()) {
@@ -129,11 +179,14 @@ impl Surface {
         }
         match surface.kind() {
             SurfaceKind::Plane(p) => cone_about(p.position().z_axis(), gamma(8)),
-            SurfaceKind::Sphere(s) => {
-                let c = s.base.position.origin();
-                let v = centre - c;
-                let e = gamma(16) * (centre.length() + c.length());
-                cone_about(v, seen_within(radius, v.length(), e)?)
+            SurfaceKind::Sphere(s) => sphere_cone(s.base.position.origin(), centre, radius),
+            SurfaceKind::BallPatch(bp) => {
+                let on =
+                    BallPatch::is_on_sphere(bp.net(), bp.centre(), bp.radius(), ON_SPHERE_REL_TOL);
+                if !matches!(on, Ok(true)) {
+                    return None;
+                }
+                sphere_cone(bp.centre(), centre, radius)
             }
             SurfaceKind::Cone(c) => {
                 let (o, a) = (c.rev.position.origin(), c.rev.position.z_axis());

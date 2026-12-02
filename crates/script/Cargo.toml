@@ -1,0 +1,14 @@
+[package]
+name = "craft-script"
+description = "The one embedded script runtime: Rhai in a sandbox, with limits, Stop and typed errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rhai = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

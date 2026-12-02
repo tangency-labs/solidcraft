@@ -469,6 +469,41 @@ pub fn check_face_coordinates(
     Ok(())
 }
 
+pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    (0..3).any(|i| {
+        let (lo, hi) = (e.min_at(i), e.max_at(i));
+        lo <= hi && (beyond(lo) || beyond(hi))
+    })
+}
+
+pub(crate) fn check_face_coordinates_checked(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+    operation: &'static str,
+) -> Result<()> {
+    if !verts_and_edges_checked {
+        return check_face_coordinates(k, b, f, operation);
+    }
+    let Ok(face) = b.face(f) else {
+        return Ok(());
+    };
+    if let Some(s) = face.surface.as_ref() {
+        let uv_domain = face.uv_domain;
+        if surface_bounding_box(k, b, f, s, &uv_domain)
+            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
+        {
+            return Err(SolidError::invalid_input(
+                operation,
+                "face geometry coordinate above 1e150 (HANG-29)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ---- SmFace::CalculateTightBoundingBox --------------------------------------------------------
 
 /// `SmFace::CalculateTightBoundingBox`: the box of the face's vertices, grown by the
@@ -491,9 +526,51 @@ pub fn calculate_tight_bounding_box<'a>(
     b: impl Into<LazyBrep<'a>>,
     f: FaceId,
 ) -> Result<Extent3d> {
+    let mut lb = b.into();
+    let prepared_only = matches!(lb, LazyBrep::Prepared(_));
+    let salt = super::bounds_memo::salt(k, lb.get());
+    if !prepared_only {
+        if let Some(d) = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s)) {
+            if let Some(super::bounds_memo::FaceBox::Exact(exact)) =
+                super::bounds_memo::lookup(k, d)
+            {
+                return Ok(exact);
+            }
+        }
+    }
     let mut face_bbox = Extent3d::new();
-    calculate_tight_bounding_box_into(k, &mut b.into(), f, &mut face_bbox)?;
+    calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
+    if let Some(after) = salt.and_then(|s| super::bounds_memo::face_digest(lb.get(), f, s)) {
+        super::bounds_memo::insert(k, after, super::bounds_memo::FaceBox::Exact(face_bbox));
+    }
     Ok(face_bbox)
+}
+
+/// Fast path for an analytic planar face (`SurfaceKind::Plane`) with at least one edge carrying a
+/// curve: its vertices and edges are already in the B-rep's tight box, so it adds nothing beyond
+/// them while still enforcing the HANG-29 coordinate bound on its surface.
+pub(crate) fn analytic_plane_adds_nothing(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+) -> Result<bool> {
+    let Ok(face) = b.face(f) else {
+        return Ok(false);
+    };
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(false);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
+    for e in face_edges(b, f)? {
+        if b.edge(e)?.curve.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether [`calculate_tight_bounding_box_into`] of `f` could add nothing to its B-rep's
@@ -506,14 +583,212 @@ pub fn calculate_tight_bounding_box<'a>(
 /// # Errors
 ///
 /// Those of the checks, the face's edges and the planarity test.
-pub(crate) fn adds_nothing_to_brep_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
-    check_face_coordinates(k, b, f, OP_TIGHT)?;
+pub(crate) fn adds_nothing_to_brep_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+) -> Result<bool> {
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
     let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
     let mut has_curve = false;
     for e in face_edges(b, f)? {
-        has_curve |= b.edge(e)?.curve.is_some();
+        if b.edge(e)?.curve.is_some() {
+            has_curve = true;
+            break;
+        }
     }
     Ok(has_curve && surface_is_planar(k, b, f, &surface, EFF_ZERO)?)
+}
+
+/// The loose box of an edge's curve, as the B-rep's edge pass asks for it.
+const EDGE_LOOSE_BOX: crate::nurbs::b_spline_curve::BoundingBoxRequest =
+    crate::nurbs::b_spline_curve::BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+
+/// Grows `brep_bbox` by what the tight box of the cone or cylinder face `f` holds outside
+/// it, without solving the tight boxes of the face's edges: `true` when done, `false` (and
+/// `brep_bbox` as it was) when `f` is not a cone face whose edges all have curves, or when
+/// the cone's check falls back, so that the caller solves the face (#23166's holes).
+///
+/// `brep_bbox` must hold every vertex of the B-rep and, for each edge, its tight box or a
+/// loose box of its curve, as the vertex and edge passes of
+/// [`crate::query::brep::calculate_tight_bounding_box`] leave it. For such a face,
+/// [`calculate_tight_bounding_box_into`] is its vertices and its edges' tight boxes, which
+/// `brep_bbox` holds already (an edge's tight box lies in its curve's loose box, with its
+/// vertices), and the candidate points of [`cone_tight_box_complete`] that classify inside
+/// the face (#22664: a linear coordinate on a ruling is affine, so its extremes over the
+/// face lie on the face's edges, its UV domain's ends or the apex). Those candidates are
+/// tested here against `brep_bbox`: a point inside it adds nothing to it, and a point
+/// outside it is classified as the face's own box would classify it. The face's axial
+/// levels are read from its vertices and its edges' loose boxes, not their tight boxes;
+/// for a rim square to the cone's axis that is the same level, as its control points lie
+/// in its plane. Each candidate is a point of the surface, added only when it classifies
+/// inside the face, so the box holds no point the face does not reach.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`], the face's edges and vertices, the edges' loose
+/// boxes, and [`cone_tight_box_complete`]'s conversions and point classifications.
+/// Outcome of an analytic cone/sphere shortcut in [`crate::query::brep::calculate_tight_bounding_box`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AnalyticFaceBox {
+    /// Not applicable or fell back; caller should solve the face normally.
+    NotHandled,
+    /// Face handled and merged into `brep_bbox`; not memoized as a contained upper bound.
+    Handled,
+    /// Face handled and merged into `brep_bbox`, with certified upper bound `upper` (`face_tight_box ⊆ upper`)
+    /// suitable for [`super::bounds_memo::FaceBox::Contained`].
+    Contained(Extent3d),
+}
+
+pub(crate) fn cone_face_into_brep_box(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+    edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
+    brep_bbox: &mut Extent3d,
+) -> Result<AnalyticFaceBox> {
+    let b = lb.get();
+    if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Cone(_)) {
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    let mut levels = Extent3d::new();
+    for v in face_vertices(b, f, false, None)? {
+        levels.add_point(b.vertex(v)?.point);
+    }
+    for e in edges {
+        if b.edge(e)?.curve.is_none() {
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        if let Some(&cached) = edge_boxes.get(&e) {
+            levels = levels.union(&cached);
+        } else if let Some(loose) =
+            qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal
+        {
+            levels = levels.union(&loose);
+        }
+    }
+    // (a copy that keeps the owning face: the point classifications may edit the B-rep)
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(AnalyticFaceBox::NotHandled);
+    };
+    let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
+    let uv_domain = b.face(f)?.uv_domain;
+    if levels.is_contained_by(brep_bbox, 0.0) {
+        let mut own = levels;
+        if !cone_tight_box_complete(
+            k,
+            lb,
+            f,
+            cone,
+            &uv_domain,
+            face_zone_tol_3d,
+            &levels,
+            &mut own,
+        )? {
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        *brep_bbox = brep_bbox.union(&own);
+        return Ok(AnalyticFaceBox::Contained(own));
+    }
+    let mut grown = *brep_bbox;
+    if !cone_tight_box_complete(
+        k,
+        lb,
+        f,
+        cone,
+        &uv_domain,
+        face_zone_tol_3d,
+        &levels,
+        &mut grown,
+    )? {
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    *brep_bbox = grown;
+    Ok(AnalyticFaceBox::Handled)
+}
+
+/// Grows `brep_bbox` by what the tight box of the sphere face `f` holds outside it, without
+/// solving the tight boxes of the face's edges: `true` when done, `false` (and `brep_bbox`
+/// as it was) when `f` is not a sphere face whose edges all have curves, or when the
+/// sphere's check falls back, so that the caller solves the face (#24861).
+///
+/// `brep_bbox` must hold every vertex of the B-rep and, for each edge, its tight box or a
+/// loose box of its curve, as the vertex and edge passes of
+/// [`crate::query::brep::calculate_tight_bounding_box`] leave it. Every interior extremum
+/// of a linear coordinate on a sphere is one of the six cardinal points `O ± r e_i`, and
+/// any other extremum lies on the face's boundary edges (already in `brep_bbox`) or its
+/// untrimmed UV domain boundary ([`sphere_tight_box_complete`]). Each candidate is added
+/// only when it classifies inside the face, so the box holds no point the face does not
+/// reach.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`], the face's edges, and [`sphere_tight_box_complete`].
+pub(crate) fn sphere_face_into_brep_box(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    verts_and_edges_checked: bool,
+    edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
+    brep_bbox: &mut Extent3d,
+) -> Result<AnalyticFaceBox> {
+    let b = lb.get();
+    if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Sphere(_)) {
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    check_face_coordinates_checked(k, b, f, verts_and_edges_checked, OP_TIGHT)?;
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    let mut levels = Extent3d::new();
+    for v in face_vertices(b, f, false, None)? {
+        levels.add_point(b.vertex(v)?.point);
+    }
+    for e in edges {
+        if b.edge(e)?.curve.is_none() {
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        if let Some(&cached) = edge_boxes.get(&e) {
+            levels = levels.union(&cached);
+        } else if let Some(loose) =
+            qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal
+        {
+            levels = levels.union(&loose);
+        }
+    }
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(AnalyticFaceBox::NotHandled);
+    };
+    let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
+    let uv_domain = b.face(f)?.uv_domain;
+    if levels.is_contained_by(brep_bbox, 0.0) {
+        let mut own = levels;
+        if !sphere_tight_box_complete(k, lb, f, sphere, &uv_domain, face_zone_tol_3d, &mut own)? {
+            return Ok(AnalyticFaceBox::NotHandled);
+        }
+        *brep_bbox = brep_bbox.union(&own);
+        return Ok(AnalyticFaceBox::Contained(own));
+    }
+    let mut grown = *brep_bbox;
+    if !sphere_tight_box_complete(k, lb, f, sphere, &uv_domain, face_zone_tol_3d, &mut grown)? {
+        return Ok(AnalyticFaceBox::NotHandled);
+    }
+    *brep_bbox = grown;
+    Ok(AnalyticFaceBox::Handled)
 }
 
 /// [`calculate_tight_bounding_box`] into the caller's `face_bbox` (`rFaceBBox`), for
@@ -624,25 +899,40 @@ pub fn calculate_tight_bounding_box_into(
         return Ok(());
     }
 
-    // #22664: a cone or cylinder is a ruled surface whose rulings are straight line
-    // segments, so any linear coordinate attains its extrema on the face's boundary edges
-    // or at the cone's apex. When every edge already contributed its tight box and the
-    // apex is accounted for, no `face_directed_max` global surface solve is needed.
+    // #22664 / #24861: a cone, cylinder or sphere face has an exact closed-form finite set
+    // of interior and UV-boundary extrema. When every edge already contributed its tight
+    // box and those candidates are accounted for, no `face_directed_max` global surface
+    // solve is needed.
     let uv_domain = b.face(f)?.uv_domain;
     if all_edges_boxed {
-        if let SurfaceKind::Cone(cone) = surface.kind() {
-            if cone_tight_box_complete(
+        let levels = face_bbox;
+        let mut grown = face_bbox;
+        let done = match surface.kind() {
+            SurfaceKind::Cone(cone) => cone_tight_box_complete(
                 k,
                 lb,
                 f,
                 cone,
                 &uv_domain,
                 face_zone_tol_3d,
-                &mut face_bbox,
-            )? {
-                *out = face_bbox;
-                return Ok(());
-            }
+                &levels,
+                &mut grown,
+            )?,
+            SurfaceKind::Sphere(sphere) => sphere_tight_box_complete(
+                k,
+                lb,
+                f,
+                sphere,
+                &uv_domain,
+                face_zone_tol_3d,
+                &mut grown,
+            )?,
+            _ => false,
+        };
+        if done {
+            face_bbox = grown;
+            *out = face_bbox;
+            return Ok(());
         }
     }
 
@@ -736,9 +1026,13 @@ fn is_empty_box(e: &Extent3d) -> bool {
 /// or seam), or at the cone's apex (#22664).
 ///
 /// Checks only the finite set of analytic candidate points on the UV domain ends (and the
-/// apex) that would enlarge `face_bbox`, classifying each against the face's trim. Returns
-/// `Ok(true)` when `face_bbox` is complete, or `Ok(false)` to fall back to
-/// [`face_directed_max`] when a required conversion or classification fails.
+/// apex) that would enlarge `face_bbox`, classifying each against the face's trim. The
+/// face's own axial levels are read from `levels`, a box of the face's vertices and edges
+/// (the face's box so far, or with the edges' loose boxes in
+/// [`cone_face_into_brep_box`]). Returns `Ok(true)` when `face_bbox` is complete, or
+/// `Ok(false)` to fall back to [`face_directed_max`] when a required conversion or
+/// classification fails.
+#[allow(clippy::too_many_arguments)] // the face, its cone and domain, and the two boxes
 fn cone_tight_box_complete(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
@@ -746,6 +1040,7 @@ fn cone_tight_box_complete(
     cone: &crate::surface::cone::Cone,
     uv_domain: &Extent2d,
     face_zone_tol_3d: f64,
+    levels: &Extent3d,
     face_bbox: &mut Extent3d,
 ) -> Result<bool> {
     let step_a = match ignored(cone.convert_uv_from_nurbs_to_step(k, uv_domain.min()))? {
@@ -840,11 +1135,11 @@ fn cone_tight_box_complete(
     }
 
     // Candidate v-levels: the UV domain ends plus the face's own axial extent from
-    // `face_bbox` (covers seam-straddling loops whose UV closing segment lies at the
+    // `levels` (covers seam-straddling loops whose UV closing segment lies at the
     // loop's v-bounds strictly inside [v_lo, v_hi]).
     let origin = cone.rev.position.origin();
     let z_axis = cone.rev.position.z_axis();
-    let (bmin, bmax) = (face_bbox.min(), face_bbox.max());
+    let (bmin, bmax) = (levels.min(), levels.max());
     let mut v_box_lo = f64::INFINITY;
     let mut v_box_hi = f64::NEG_INFINITY;
     for &x in &[bmin.x, bmax.x] {
@@ -890,6 +1185,214 @@ fn cone_tight_box_complete(
             if v_apex >= v_lo - face_zone_tol_3d && v_apex <= v_hi + face_zone_tol_3d {
                 let u_mid = 0.5 * (u_lo + u_hi);
                 if !classify_and_add(lb, Point2::new(u_mid, v_apex), apex.point, face_bbox)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// For a [`crate::surface::sphere::Sphere`] face whose edges all have tight boxes, any linear height `S(u, v) . dir`
+/// on the sphere `O + r n(u, v)` has unique interior critical points where the surface normal
+/// aligns with `±dir` — i.e., the six cardinal points `O ± r e_i` for the coordinate axes —
+/// so every extremum over the face lies either at one of those six cardinal points, on the
+/// face's boundary edges (already held by `face_bbox`), or on the face's untrimmed UV domain
+/// boundary (constant-latitude arcs, constant-longitude meridian arcs, and poles) (#24861).
+///
+/// Checks only that finite set of analytic candidates against `face_bbox`, classifying each
+/// point outside it against the face's trim and adding it only when it lies inside the face
+/// (`PointClassType::Face`). Returns `Ok(true)` when `face_bbox` is complete, or `Ok(false)`
+/// to fall back to [`face_directed_max`] when a required conversion or classification fails.
+fn sphere_tight_box_complete(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    sphere: &crate::surface::sphere::Sphere,
+    uv_domain: &Extent2d,
+    face_zone_tol_3d: f64,
+    face_bbox: &mut Extent3d,
+) -> Result<bool> {
+    let step_a = match ignored(sphere.convert_uv_from_nurbs_to_step(k, uv_domain.min()))? {
+        Some(uv) if uv.x.is_finite() && uv.y.is_finite() => uv,
+        _ => return Ok(false),
+    };
+    let step_b = match ignored(sphere.convert_uv_from_nurbs_to_step(k, uv_domain.max()))? {
+        Some(uv) if uv.x.is_finite() && uv.y.is_finite() => uv,
+        _ => return Ok(false),
+    };
+    let v_lo = step_a.y.min(step_b.y);
+    let v_hi = step_a.y.max(step_b.y);
+    let sweep_len = if sphere.base.swap_uv {
+        uv_domain.y_length()
+    } else {
+        uv_domain.x_length()
+    };
+    let (u_lo, u_hi) = if (step_b.x - step_a.x).abs() <= 1e-6 && sweep_len > EFF_ZERO_SQRT {
+        let dom_u = sphere.base.anal_uv_domain.u_interval();
+        (dom_u.min(), dom_u.max())
+    } else {
+        (step_a.x.min(step_b.x), step_a.x.max(step_b.x))
+    };
+    if !(u_lo.is_finite() && u_hi.is_finite() && v_lo.is_finite() && v_hi.is_finite()) {
+        return Ok(false);
+    }
+
+    let rx = sphere.base.position.x_axis();
+    let ry = sphere.base.position.y_axis();
+    let rz = sphere.base.position.z_axis();
+    let r = sphere.radius();
+    if !(r.is_finite() && r > 0.0) {
+        return Ok(false);
+    }
+
+    let classify_and_add = |lb: &mut LazyBrep<'_>,
+                            step_uv: Point2,
+                            pt: Point3,
+                            face_bbox: &mut Extent3d|
+     -> Result<bool> {
+        if !(pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite()) {
+            return Ok(false);
+        }
+        if face_bbox.contains_point(pt, EFF_ZERO) {
+            return Ok(true);
+        }
+        let Some(nurb_uv) = ignored(sphere.convert_uv_from_step_to_nurbs(k, step_uv))? else {
+            return Ok(false);
+        };
+        let mut pt_class = PointClassification::new(face_zone_tol_3d);
+        let options = PointClassifyOptions {
+            src_zone_tol_3d: face_zone_tol_3d,
+            do_boundary_intersections: false,
+            use_uv_classification: true,
+            ..PointClassifyOptions::default()
+        };
+        let classified = ignored(match lb {
+            LazyBrep::Prepared(b) => {
+                point_classify_prepared(k, b, f, nurb_uv, &mut pt_class, options).map_err(|e| {
+                    match e {
+                        SolidError::Unported { .. } => SolidError::PreparationRequired {
+                            operation: OP_TIGHT,
+                        },
+                        e => e,
+                    }
+                })
+            }
+            _ => point_classify(k, lb.get_mut()?, f, nurb_uv, &mut pt_class, options),
+        })?
+        .is_some();
+        if !classified {
+            return Ok(false);
+        }
+        if pt_class.point_class() == PointClassType::Face {
+            face_bbox.add_point(pt);
+        }
+        Ok(true)
+    };
+
+    let wrap_u = |raw: f64| -> Option<f64> {
+        let mut deg = u_lo + (raw - u_lo).rem_euclid(360.0);
+        if deg >= u_lo + 360.0 - 1e-9 {
+            deg -= 360.0;
+        }
+        (deg >= u_lo - 1e-9 && deg <= u_hi + 1e-9).then(|| deg.max(u_lo).min(u_hi))
+    };
+
+    // 1. Interior critical points: the six cardinal points O ± r e_i where the outward radial
+    // unit vector aligns with ±x, ±y, ±z.
+    let u_mid = 0.5 * (u_lo + u_hi);
+    for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+        let dx = rx.dot(dir);
+        let dy = ry.dot(dir);
+        let dz = rz.dot(dir);
+        let v_deg = det::asin(dz.clamp(-1.0, 1.0)).to_degrees();
+        if v_deg < v_lo - 1e-9 || v_deg > v_hi + 1e-9 {
+            continue;
+        }
+        let Some(u_deg) = (if dx * dx + dy * dy > EFF_ZERO_SQ {
+            wrap_u(det::atan2(dy, dx).to_degrees())
+        } else {
+            Some(u_mid)
+        }) else {
+            continue;
+        };
+        let step_uv = Point2::new(u_deg, v_deg.max(v_lo).min(v_hi));
+        let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+            return Ok(false);
+        };
+        if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+            return Ok(false);
+        }
+    }
+
+    // 2. Untrimmed UV domain boundary candidates: constant-latitude arcs at v_lo, v_hi (when
+    // not collapsed to a pole), constant-longitude meridian arcs at u_lo, u_hi (when open in
+    // U), and the poles when inside [v_lo, v_hi].
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut lat_u = Vec::new();
+    lat_u.push(u_lo);
+    lat_u.push(u_hi);
+    for dir in axes {
+        let a = rx.dot(dir);
+        let b = ry.dot(dir);
+        if a * a + b * b > 0.0 {
+            let base = det::atan2(b, a).to_degrees();
+            for shift in [0.0, 180.0] {
+                if let Some(deg) = wrap_u(base + shift) {
+                    lat_u.push(deg);
+                }
+            }
+        }
+    }
+    for v in [v_lo, v_hi] {
+        if v.abs() >= 90.0 - 1e-9 {
+            let step_uv = Point2::new(u_mid, v.max(v_lo).min(v_hi));
+            let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+                return Ok(false);
+            };
+            if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+                return Ok(false);
+            }
+        } else {
+            for &u in &lat_u {
+                let step_uv = Point2::new(u, v);
+                let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+                    return Ok(false);
+                };
+                if !classify_and_add(lb, step_uv, pt, face_bbox)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    if u_hi - u_lo < 360.0 - 1e-6 {
+        for u in [u_lo, u_hi] {
+            let u_rad = u * (PI / 180.0);
+            let eu = det::cos(u_rad) * rx + det::sin(u_rad) * ry;
+            let mut mer_v = Vec::new();
+            mer_v.push(v_lo);
+            mer_v.push(v_hi);
+            for dir in axes {
+                let a = eu.dot(dir);
+                let b = rz.dot(dir);
+                if a * a + b * b > 0.0 {
+                    let base = det::atan2(b, a).to_degrees();
+                    for shift in [0.0, 180.0] {
+                        let deg = (base + shift + 180.0).rem_euclid(360.0) - 180.0;
+                        if deg >= v_lo - 1e-9 && deg <= v_hi + 1e-9 {
+                            mer_v.push(deg.max(v_lo).min(v_hi));
+                        }
+                    }
+                }
+            }
+            for v in mer_v {
+                let step_uv = Point2::new(u, v);
+                let Some(pt) = ignored(sphere.evaluate_step_point(step_uv))? else {
+                    return Ok(false);
+                };
+                if !classify_and_add(lb, step_uv, pt, face_bbox)? {
                     return Ok(false);
                 }
             }
@@ -5928,6 +6431,149 @@ mod tests {
             assert_eq!(
                 used, 0,
                 "{label}: expected 0 face_extreme_control_points, got {used}"
+            );
+        }
+    }
+
+    /// #24861: a whole sphere's tight bounding box is `[O - r, O + r]^3` regardless of how
+    /// its axis is tilted (especially 1°..25° and 65°..89° where the coarse 5-point v grid
+    /// landed on the pole), and needs zero `face_directed_max` global surface solves.
+    /// Also checks a trimmed hemisphere and a partial sphere across arbitrary tilts.
+    #[test]
+    fn tight_box_of_tilted_and_partial_sphere_faces_is_exact_without_global_solves() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{create_partial_sphere, create_sphere};
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let r = 5.0;
+
+        // 1. Whole sphere tilted across 0..90 deg in the yz plane (including 1, 18, 20, 25,
+        // 65, 89 deg from #24861) plus a general 3D tilt (off every coordinate plane).
+        let mut frames = Vec::new();
+        for deg in [
+            0.0_f64, 1.0, 5.0, 18.0, 20.0, 25.0, 30.0, 45.0, 65.0, 89.0, 90.0,
+        ] {
+            let rad = deg.to_radians();
+            let x = Vec3::X;
+            let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+            let y = z.cross(x);
+            let mut f = Axis2Placement::default();
+            f.set_canonical(Point3::ZERO, x, y).unwrap();
+            frames.push((format!("tilt {deg} deg"), f));
+        }
+        {
+            let z = Vec3::new(0.2, 0.3, 0.9327379053088815).unitize().unwrap();
+            let x = Vec3::Y.cross(z).unitize().unwrap();
+            let y = z.cross(x);
+            let mut f = Axis2Placement::default();
+            f.set_canonical(Point3::new(10.0, -3.0, 4.0), x, y).unwrap();
+            frames.push(("3d tilted translated".to_string(), f));
+        }
+
+        for (label, frame) in &frames {
+            let mut b = create_sphere(&mut k, Point3::ZERO, r).unwrap();
+            transform(&mut k, &mut b, frame, None, false).unwrap();
+            let f = faces(&b, None).unwrap()[0];
+            let origin = frame.origin();
+
+            let before = k.work_counters.face_extreme_control_points();
+            let face_bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+            let brep_bx = crate::query::brep::calculate_tight_bounding_box(&k, &b).unwrap();
+            let used = k.work_counters.face_extreme_control_points() - before;
+
+            let want_lo = [origin.x - r, origin.y - r, origin.z - r];
+            let want_hi = [origin.x + r, origin.y + r, origin.z + r];
+            for (tag, bx) in [("face", face_bx), ("brep", brep_bx)] {
+                for axis in 0..3 {
+                    assert!(
+                        (bx.min_at(axis) - want_lo[axis]).abs() <= 1e-9,
+                        "{label} ({tag}) min[{axis}]: got {}, want {}",
+                        bx.min_at(axis),
+                        want_lo[axis]
+                    );
+                    assert!(
+                        (bx.max_at(axis) - want_hi[axis]).abs() <= 1e-9,
+                        "{label} ({tag}) max[{axis}]: got {}, want {}",
+                        bx.max_at(axis),
+                        want_hi[axis]
+                    );
+                }
+            }
+            assert_eq!(
+                used, 0,
+                "{label}: expected 0 face_extreme_control_points, got {used}"
+            );
+        }
+
+        // 2. Partial sphere sector (u in [0, 150], v in [-90, 90], radius 5) — must not
+        // include cardinal points outside the sector (e.g. -y or -x past 150°).
+        let b = create_partial_sphere(&mut k, Point3::ZERO, r, 0.0, 150.0).unwrap();
+        let side = faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Sphere(_))
+                )
+            })
+            .unwrap();
+        let before = k.work_counters.face_extreme_control_points();
+        let bx = calculate_tight_bounding_box(&k, &b, side).unwrap();
+        let used = k.work_counters.face_extreme_control_points() - before;
+        let want_lo = [r * det::cos(150.0_f64.to_radians()), 0.0, -r];
+        let want_hi = [r, r, r];
+        for axis in 0..3 {
+            assert!(
+                (bx.min_at(axis) - want_lo[axis]).abs() <= 1e-9,
+                "partial sphere min[{axis}]: got {}, want {}",
+                bx.min_at(axis),
+                want_lo[axis]
+            );
+            assert!(
+                (bx.max_at(axis) - want_hi[axis]).abs() <= 1e-9,
+                "partial sphere max[{axis}]: got {}, want {}",
+                bx.max_at(axis),
+                want_hi[axis]
+            );
+        }
+        assert_eq!(used, 0, "partial sphere used {used} control points");
+    }
+
+    /// #24861: `face_directed_max` on a tilted sphere (bypassing `sphere_tight_box_complete`)
+    /// also finds the exact maximum `5.0`, because `Signed3dDirectedMaximize` steps off the
+    /// singular north pole instead of returning it unconverged.
+    #[test]
+    fn face_directed_max_on_tilted_sphere_escapes_pole_to_find_maximum() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        for deg in [1.0_f64, 18.0, 20.0, 25.0] {
+            let rad = deg.to_radians();
+            let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+            let y = z.cross(Vec3::X);
+            let mut frame = Axis2Placement::default();
+            frame.set_canonical(Point3::ZERO, Vec3::X, y).unwrap();
+
+            let mut b = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+            transform(&mut k, &mut b, &frame, None, false).unwrap();
+            let f = faces(&b, None).unwrap()[0];
+            let surface = b.face(f).unwrap().surface.clone().unwrap();
+            let dom = b.face(f).unwrap().uv_domain;
+            let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+            let pole_z = 5.0 * det::cos(rad);
+
+            let mut lb = LazyBrep::from(&b);
+            let got =
+                face_directed_max(&k, &mut lb, f, &surface, &dom, tol, Vec3::Z, pole_z).unwrap();
+            assert!(
+                (got - 5.0).abs() <= 1e-9,
+                "deg={deg}: face_directed_max returned {got}, want 5.0"
             );
         }
     }

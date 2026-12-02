@@ -17,6 +17,7 @@
 //!   unchanged.
 
 pub mod arc;
+pub mod arc_length_enclosure;
 pub mod arc_of;
 pub mod blend;
 pub mod composite_curve;

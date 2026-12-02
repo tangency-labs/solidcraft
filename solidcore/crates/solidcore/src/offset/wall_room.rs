@@ -45,6 +45,10 @@ const ONE: BrepId = BrepId::from_index(0);
 /// Face samples per side of a face's domain.
 const GRID: usize = 5;
 
+/// The finest grid a face with no sample inside its trims is sampled on (sides double from
+/// [`GRID`]).
+const FINEST: usize = 40;
+
 /// The most face samples taken.
 const MAX_SAMPLES: usize = 2048;
 
@@ -158,7 +162,8 @@ pub enum WallRoom {
 /// leaves a cavity: a point inside `b` farther than `wall`, and a margin
 /// (`max(10 tol, 1e-3 wall)`, `tol` the body's), from every face that is offset. Samples: a
 /// 5 × 5 grid over each offset face's domain, the points inside its trims, each with the
-/// inward unit normal there (at most 2048); first the direct step of `wall + margin` inward
+/// inward unit normal there (a face with none: the same on 10 × 10, then 20 × 20, then
+/// 40 × 40 grids until one lands; at most 2048 in all); first the direct step of `wall + margin` inward
 /// from each, then up to 48 climbing steps from a small ball at each. Every face open is
 /// [`WallRoom::NoWalls`]; a face of a kind the bound cannot measure is
 /// [`WallRoom::Unmeasurable`], before any search; a face whose box or shape cannot be made is
@@ -239,37 +244,44 @@ pub fn shell_wall_room(
             1.0
         };
         let dom = b.face(f)?.uv_domain;
-        for i in 0..GRID {
-            for j in 0..GRID {
-                if samples.len() >= MAX_SAMPLES {
-                    break;
+        // a narrow face (the rim of a shelled cup) can fall between the points of a grid:
+        // a face that gets none is sampled again on a grid twice as fine
+        let first = samples.len();
+        let mut side = GRID;
+        'grids: while samples.len() == first && side <= FINEST {
+            for i in 0..side {
+                for j in 0..side {
+                    if samples.len() >= MAX_SAMPLES {
+                        break 'grids;
+                    }
+                    let uv = dom.evaluate(
+                        (i as f64 + 0.5) / side as f64,
+                        (j as f64 + 0.5) / side as f64,
+                    );
+                    match face_classify_uv(k, b, f, uv) {
+                        Ok(PointClassType::Face) => {}
+                        Ok(_) => continue,
+                        Err(e) if e.sm_status().is_some() => continue,
+                        Err(e) => return Err(e),
+                    }
+                    let Some(surf) = b.face(f)?.surface.as_ref() else {
+                        break 'grids;
+                    };
+                    let at = surf.evaluate_point(k, uv);
+                    let n = surf.evaluate_normal(k, uv, Side::Left, Side::Left);
+                    let (at, n) = match (at, n) {
+                        (Ok(at), Ok(n)) => (at, n),
+                        (Err(e), _) | (_, Err(e)) if e.sm_status().is_none() => return Err(e),
+                        _ => continue,
+                    };
+                    let len = n.length();
+                    if !above(len, 0.0) || !len.is_finite() {
+                        continue;
+                    }
+                    samples.push((at, n * (inward / len)));
                 }
-                let uv = dom.evaluate(
-                    (i as f64 + 0.5) / GRID as f64,
-                    (j as f64 + 0.5) / GRID as f64,
-                );
-                match face_classify_uv(k, b, f, uv) {
-                    Ok(PointClassType::Face) => {}
-                    Ok(_) => continue,
-                    Err(e) if e.sm_status().is_some() => continue,
-                    Err(e) => return Err(e),
-                }
-                let Some(surf) = b.face(f)?.surface.as_ref() else {
-                    break;
-                };
-                let at = surf.evaluate_point(k, uv);
-                let n = surf.evaluate_normal(k, uv, Side::Left, Side::Left);
-                let (at, n) = match (at, n) {
-                    (Ok(at), Ok(n)) => (at, n),
-                    (Err(e), _) | (_, Err(e)) if e.sm_status().is_none() => return Err(e),
-                    _ => continue,
-                };
-                let len = n.length();
-                if !above(len, 0.0) || !len.is_finite() {
-                    continue;
-                }
-                samples.push((at, n * (inward / len)));
             }
+            side *= 2;
         }
     }
     let query = BrepQuery::of_brep(b);
