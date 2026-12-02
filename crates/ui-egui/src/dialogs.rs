@@ -670,11 +670,24 @@ crate::dialog_descriptor::dialog_descriptors! {
 /// Holes go on any face (flat or curved; the engine drills against the face's normal there).
 pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
 
-/// The Single hole placement's inputs: the face, then up to two reference edges (#37).
+/// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
+/// hole cuts instead of leaving the choice to the command's automatic scope.
+fn hole_targets_input() -> SelInput {
+    SelInput::new(EXTRUDE_TARGETS, BODIES, true).tip("ui.hole_targets_tip")
+}
+
+/// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
+/// bodies to cut (#25466).
 fn single_hole_inputs() -> Vec<SelInput> {
     let mut v = vec![SelInput::new("Face", HOLE_FACES, true)];
     v.extend(crate::hole_refs::inputs());
+    v.push(hole_targets_input());
     v
+}
+
+/// The Multiple hole placement's inputs: sketch points and the optional bodies to cut (#25466).
+fn multiple_hole_inputs() -> Vec<SelInput> {
+    vec![SelInput::new("Points", selection::POINTS, true), hole_targets_input()]
 }
 
 /// The rest of the Hole dialog: placement, extents, tap type and drill point.
@@ -1242,7 +1255,7 @@ impl Dialog {
                 }
             }
         }
-        let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && (i.multi || i.items.is_empty())) else {
+        let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != EXTRUDE_TARGETS && (i.multi || i.items.is_empty())) else {
             return;
         };
         for name in names {
@@ -1702,7 +1715,7 @@ impl Dialog {
                 _ => None,
             };
             if let Some(b) = as_body
-                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && (i.multi || i.items.is_empty()))
+                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != EXTRUDE_TARGETS && (i.multi || i.items.is_empty()))
             {
                 if !inp.items.contains(&b) {
                     inp.items.push(b);
@@ -1712,7 +1725,7 @@ impl Dialog {
             // A selected component is its bodies when the command takes bodies. One selected
             // placement still starts component Move before this dialog is built.
             if let Sel::Occurrence { path } = sel
-                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && (i.multi || i.items.is_empty()))
+                && let Some(inp) = d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != EXTRUDE_TARGETS && (i.multi || i.items.is_empty()))
             {
                 if let Ok(names) = s.occurrence_bodies(path, true) {
                     let whole = names.clone();
@@ -4273,11 +4286,18 @@ fn placement_row(d: &mut Dialog, ui: &mut egui::Ui, app: &SolveApp) {
 }
 
 /// Switch a Hole dialog between Single (a face place) and Multiple (sketch points) placement:
-/// the placement inputs start over empty, and the direction taken from a face is dropped.
+/// the placement inputs start over empty, and the direction taken from a face is dropped. Any
+/// Target Bodies already chosen stay picked across the switch.
 fn set_hole_placement(d: &mut Dialog, multiple: bool) {
     let Kind::Hole { opts, .. } = &mut d.kind else { return };
     opts.multiple = multiple;
-    d.inputs = if multiple { vec![SelInput::new("Points", selection::POINTS, true)] } else { single_hole_inputs() };
+    let kept_targets = d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS).map(|i| i.items.clone()).unwrap_or_default();
+    d.inputs = if multiple { multiple_hole_inputs() } else { single_hole_inputs() };
+    if !kept_targets.is_empty()
+        && let Some(targets) = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS)
+    {
+        targets.items = kept_targets;
+    }
     if !multiple
         && d.editing.is_some()
         && let Some(face) = d.inputs.first_mut()
@@ -6534,7 +6554,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     if mode_inputs_key(&dialog.kind) != fresh_mode {
         let rebuilt = match &dialog.kind {
             Kind::Move { mode, .. } => Some(crate::dialogs_move::inputs(*mode)),
-            Kind::Hole { opts, .. } if opts.multiple => Some(vec![SelInput::new("Points", selection::POINTS, true)]),
+            Kind::Hole { opts, .. } if opts.multiple => Some(multiple_hole_inputs()),
             Kind::Hole { .. } => Some(single_hole_inputs()),
             _ => None,
         };
@@ -9081,6 +9101,17 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     }
                     _ => {}
                 }
+                if let Some(targets_input) = d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS) {
+                    if !targets_input.items.is_empty() {
+                        params["targets"] = json!(targets_input.items.body_names());
+                    } else if d.editing.is_some() {
+                        if let Some(wildcard) = d.extra.get("participants") {
+                            params["participants"] = wildcard.clone();
+                        } else {
+                            params["targets"] = json!([]);
+                        }
+                    }
+                }
                 out.push(("solid.hole".to_string(), params));
             }
             return Ok(out);
@@ -10860,7 +10891,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id}));
                 }
                 Some(sp) => {
-                    d.inputs = vec![SelInput::new("Points", selection::POINTS, true)];
+                    d.inputs = multiple_hole_inputs();
                     // Points gone from the sketch are left out (#8087), so OK drops them.
                     let st = crate::open_meshing::session_world(s);
                     let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|ss| ss.sketch.point_by_ref(id).is_some());
@@ -10906,6 +10937,16 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // A hole at every point of a sketch.
             if points.as_ref().is_some_and(|sp| sp.ids.is_empty()) {
                 d.extra.insert("all_points".into(), json!(true));
+            }
+            // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`
+            // (every body) is kept in `extra` so an unchanged edit preserves it while picking
+            // explicit bodies overrides it.
+            if f.participants.iter().any(|b| b == "*") {
+                d.extra.insert("participants".into(), json!(f.participants));
+            } else if !f.participants.is_empty()
+                && let Some(input) = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS)
+            {
+                input.items = f.participants.iter().map(|name| Sel::Body { name: name.clone() }).collect();
             }
             d
         }
@@ -12757,6 +12798,115 @@ mod refused_ok_tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some(), "a fixed-depth hole with a far seat shows it");
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
+    }
+
+    /// #25466: the Hole dialog exposes Target Bodies in both Single and Multiple placement,
+    /// letting a sketch-point hole drill through a wall into a part behind it, and restoring
+    /// API-set `participants` when editing the feature.
+    #[test]
+    fn hole_dialog_target_bodies_picks_multiple_bodies_and_round_trips_on_edit() {
+        let setup = || {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Wall"})).unwrap();
+            h.app
+                .run("solid.box", json!({"corner": [0, 0, -12], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Back"}))
+                .unwrap();
+            h.app
+                .run("solid.box", json!({"corner": [0, 0, -24], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Third"}))
+                .unwrap();
+            let sk = h.app.run("sketch.create", json!({"plane": {"face": [20, 20, 10]}, "name": "HoleSk"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.point", json!({"point": [20, 20], "id": "h1"})).unwrap();
+            let pt = "h1".to_string();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.frames(2);
+            (h, sk, pt)
+        };
+        let has_bore = |h: &Harness, body: &str| {
+            let st = h.app.session.model.state();
+            let b = &st.body(body).unwrap().body;
+            (0..b.face_count())
+                .any(|f| matches!(solidcraft_engine::kernel::face_surface(b, f), Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. })))
+        };
+        let target_names =
+            |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS)).map(|i| i.items.body_names());
+
+        // 1. Multiple (sketch-point) hole through Wall into Back, leaving Third intact;
+        //    switching Single <-> Multiple keeps Target Bodies picked.
+        let (mut h, sk, pt) = setup();
+        h.app.start("solid.hole");
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec![]), "Single Hole shows Target Bodies");
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            set_hole_placement(d, true);
+            d.inputs[0].items.push(Sel::SketchPoint { id: format!("{sk}:{pt}") });
+            let t = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS).unwrap();
+            t.items.push(Sel::Body { name: "Wall".into() });
+            t.items.push(Sel::Body { name: "Back".into() });
+            // Toggling Multiple -> Single -> Multiple retains the picked Target Bodies.
+            set_hole_placement(d, false);
+            assert_eq!(d.inputs.iter().find(|i| i.label == EXTRUDE_TARGETS).unwrap().items.body_names(), vec!["Wall", "Back"]);
+            set_hole_placement(d, true);
+            d.inputs[0].items.push(Sel::SketchPoint { id: format!("{sk}:{pt}") });
+            if let Kind::Hole { opts, .. } = &mut d.kind {
+                opts.all = true;
+            }
+        }
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec!["Wall".into(), "Back".into()]));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert!(has_bore(&h, "Wall"), "Wall must be drilled");
+        assert!(has_bore(&h, "Back"), "Back must be drilled");
+        assert!(!has_bore(&h, "Third"), "unpicked Third must remain uncut");
+        assert_eq!(h.app.session.doc.features.last().unwrap().participants, vec!["Wall", "Back"]);
+
+        // 2. API-created hole with explicit participants shows them on Edit Feature, updates them
+        //    when edited, and returns to automatic scoping when cleared.
+        let (mut h, sk, pt) = setup();
+        h.app.run("solid.hole", json!({"sketch": sk, "points": [pt], "diameter": 6, "participants": ["Wall", "Back"], "name": "ApiHole"})).unwrap();
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && !has_bore(&h, "Third"));
+        let id = h.app.session.doc.find_feature("ApiHole").unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec!["Wall".into(), "Back".into()]), "Edit Feature restores API participants");
+        // Restrict to Wall only.
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let t = d.inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS).unwrap();
+            t.items = vec![Sel::Body { name: "Wall".into() }];
+        }
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
+        assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back"));
+        // Undo restores Wall + Back.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back"));
+        // Clearing Target Bodies returns to automatic scoping (sketch's host Wall).
+        h.app.edit_feature(id);
+        h.frames(2);
+        h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == EXTRUDE_TARGETS).unwrap().items.clear();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
+        assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back"));
+
+        // 3. A wildcard `["*"]` hole keeps `["*"]` when edited without picking Target Bodies.
+        let (mut h, sk, pt) = setup();
+        h.app.run("solid.hole", json!({"sketch": sk, "points": [pt], "diameter": 6, "participants": ["*"], "name": "AllHole"})).unwrap();
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && has_bore(&h, "Third"));
+        let id = h.app.session.doc.find_feature("AllHole").unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(target_names(&h), Some(vec![]), "wildcard is not shown as a body chip");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["*"]);
+        assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && has_bore(&h, "Third"));
     }
 
     #[test]

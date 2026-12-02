@@ -522,8 +522,8 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
     }
     remember(&mut h.app, &hole);
     let recalled = Dialog::for_command(&h.app, "solid.hole").unwrap();
-    assert_eq!(recalled.inputs.len(), 1);
-    assert_eq!(recalled.inputs[0].label, "Points");
+    let hole_labels: Vec<&str> = recalled.inputs.iter().map(|i| i.label).collect();
+    assert_eq!(hole_labels, vec!["Points", "Target Bodies"]);
 }
 
 #[test]
