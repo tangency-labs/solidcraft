@@ -1142,9 +1142,15 @@ fn a_wall_flush_with_the_slot_plates_edge_is_read() {
     let base = box_solid(&mut k, base_lo, base_hi);
     for (x0, x1) in [(0.0, 70.0), (10.0, 80.0), (0.0, 80.0), (10.0, 70.0)] {
         let wall = box_solid(&mut k, [x0, 18.0, 4.0], [x1, 22.0, 34.0]);
-        let got = pair_at(&mut k, &wall, &base, plane(0.0, 0.0, 4.0, 0.0, 0.0, 1.0), TOL)
-            .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"))
-            .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"));
+        let got = pair_at(
+            &mut k,
+            &wall,
+            &base,
+            plane(0.0, 0.0, 4.0, 0.0, 0.0, 1.0),
+            TOL,
+        )
+        .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"))
+        .unwrap_or_else(|e| panic!("{x0}..{x1} on top: {e:?}"));
         assert_eq!(got.contact, Contact::Touch { delta: 0.0 });
         assert!((got.faces.thickness - 4.0).abs() < 1e-9, "{got:?}");
         for p in box_planes(base_lo, base_hi) {
@@ -1184,6 +1190,9 @@ fn a_panel_as_tall_as_its_slot_plate_is_read() {
     for z in [0.0, 30.0] {
         let at = frame_at([0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         let a = areas(&footprint_across(&k, &end, &at, TOL).expect("across"));
-        assert!(a.len() == 1 && (a[0] - 144.0).abs() < 1e-9, "z = {z}: {a:?}");
+        assert!(
+            a.len() == 1 && (a[0] - 144.0).abs() < 1e-9,
+            "z = {z}: {a:?}"
+        );
     }
 }

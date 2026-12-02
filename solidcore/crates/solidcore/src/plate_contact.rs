@@ -603,6 +603,38 @@ pub fn footprint_across(
             runs.push(pieces);
         }
     }
+    // T's faces lying in P (a T flush with it, #24937): the section there is the face itself.
+    // Upstream's section gives only some of such a face's edges, an open run; the runs along
+    // those faces' edges are left out and the faces taken whole.
+    let in_plane = crate::prism::sheet::planar_face_regions(k, t, frame, tol, |face, normal| {
+        if normal.is_none() {
+            return Ok(false);
+        }
+        let loops = crate::query::api_queries::face_get_boundary_loops(t, face)?;
+        for &e in &loops.edges {
+            let ends = [
+                crate::topology::edge::start_vertex(t, e)?,
+                crate::topology::edge::end_vertex(t, e)?,
+            ];
+            for v in ends.into_iter().flatten() {
+                let level = crate::prism::profile::height(frame, t.vertex(v)?.point);
+                if level.is_nan() || level.abs() > tol {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?
+    .regions;
+    let on_face_edge = |seg: &Seg2| {
+        let q = seg.point_at(0.5);
+        in_plane.iter().any(|r| {
+            std::iter::once(&r.outer)
+                .chain(&r.holes)
+                .any(|lp| lp.segs.iter().any(|s| seg_distance(s, q) <= tol))
+        })
+    };
+    runs.retain(|r| !r.iter().all(on_face_edge));
     let near =
         |a: crate::math::Point2, b: crate::math::Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
     let start = |r: &[Seg2]| r.first().map(|s| s.point_at(0.0));
@@ -697,6 +729,7 @@ pub fn footprint_across(
         hole.holes.push(lp.reversed());
     }
     let mut out: Vec<Region2> = regions.into_iter().flatten().collect();
+    out.extend(in_plane);
     crate::prism::sheet::canonical(&mut out, tol)?;
     Ok(out)
 }
