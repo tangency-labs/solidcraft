@@ -1051,3 +1051,33 @@ fn a_router_spacing_that_overflows_is_refused() {
     assert!(router_g_min(0.1, f64::MAX, f64::MAX).is_err());
     assert!((router_g_min(0.1, 0.5, 0.0).unwrap() - 0.7).abs() < 1e-12);
 }
+
+/// Review of PR 24576: a direction within `check_unit`'s tolerance but not exactly unit turns
+/// lines and arcs by one rotation, so every arc still meets its lines.
+#[test]
+fn a_nearly_unit_direction_keeps_the_arcs_on_their_lines() {
+    let r = relief(dogbone::Style::Normal, 1.5);
+    let e = 1.0 + 5e-10;
+    for (dx, dy) in [(e, 0.0), (0.6 * e, 0.8 * e), (0.0, -e)] {
+        let d = crate::math::Vec2::new(dx, dy);
+        let turned = relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, d)
+            .unwrap()
+            .unwrap();
+        let segs = &turned.outer.segs;
+        assert_eq!(segs.len(), 8);
+        for (s, next) in segs.iter().zip(segs.iter().cycle().skip(1)) {
+            let gap = s.end() - next.start();
+            assert!(
+                gap.x.abs() < 1e-12 && gap.y.abs() < 1e-12,
+                "{d:?}: {s:?} -> {next:?}"
+            );
+        }
+        let plain = slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, d).unwrap();
+        let unit = crate::math::Vec2::new(dx / e, dy / e);
+        let exact = slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, unit).unwrap();
+        for (s, t) in plain.outer.segs.iter().zip(&exact.outer.segs) {
+            let gap = s.start() - t.start();
+            assert!(gap.x.abs() < 1e-12 && gap.y.abs() < 1e-12, "{s:?} vs {t:?}");
+        }
+    }
+}

@@ -554,10 +554,14 @@ fn check_unit(d: crate::math::Vec2) -> Result<()> {
 }
 
 /// A slot outline laid out in a strip's `(u, w)` turned into P's frame by the unit `d` (`u` onto
-/// `d`): lines turn their ends, arcs their centre and their start angle (by `atan2(d)`).
+/// `d`): lines turn their ends, arcs their centre and their start angle (by `atan2(d)`). `d` is
+/// normalised once, so a `d` within [`check_unit`]'s tolerance turns every point by the same
+/// rotation the arcs' angles take and the arcs still meet their lines.
 fn turn_along(region: &Region2, d: crate::math::Vec2) -> Result<Region2> {
-    let turn = |p: Point2| Point2::new(p.x * d.x - p.y * d.y, p.x * d.y + p.y * d.x);
-    let angle = det::atan2(d.y, d.x);
+    let len = det::hypot(d.x, d.y);
+    let (ux, uy) = (d.x / len, d.y / len);
+    let turn = |p: Point2| Point2::new(p.x * ux - p.y * uy, p.x * uy + p.y * ux);
+    let angle = det::atan2(uy, ux);
     let segs = region
         .outer
         .segs
