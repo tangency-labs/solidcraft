@@ -17,7 +17,11 @@ use crate::prism::profile::{Region2, Seg2};
 /// are `x` and `y`, each dot product enclosed with outward rounding.
 #[must_use]
 pub fn projected_direction(x: Vec3, y: Vec3, onto: Vec3) -> (Ivl, Ivl) {
-    let dot = |v: Vec3| Ivl::from(v.x) * Ivl::from(onto.x) + Ivl::from(v.y) * Ivl::from(onto.y) + Ivl::from(v.z) * Ivl::from(onto.z);
+    let dot = |v: Vec3| {
+        Ivl::from(v.x) * Ivl::from(onto.x)
+            + Ivl::from(v.y) * Ivl::from(onto.y)
+            + Ivl::from(v.z) * Ivl::from(onto.z)
+    };
     (dot(x), dot(y))
 }
 
@@ -28,7 +32,9 @@ pub fn projected_direction(x: Vec3, y: Vec3, onto: Vec3) -> (Ivl, Ivl) {
 #[must_use]
 pub fn region_reach_lower(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Option<f64> {
     let mut lo = f64::INFINITY;
-    let project = |p: Point2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
+    let project = |p: Point2| {
+        (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy
+    };
     let extend = |p: Point2| {
         if !p.x.is_finite() || !p.y.is_finite() {
             return None;
@@ -41,7 +47,12 @@ pub fn region_reach_lower(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Opt
             Seg2::Line { a, b } => {
                 lo = lo.min(extend(a)?).min(extend(b)?);
             }
-            Seg2::Arc { center, radius, start, sweep } => {
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
                 if !radius.is_finite() || !start.is_finite() || !sweep.is_finite() {
                     return None;
                 }

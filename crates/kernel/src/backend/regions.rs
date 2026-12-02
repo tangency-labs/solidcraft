@@ -2,8 +2,8 @@
 //! [`crate::planar_regions_boolean`], the loop offset of [`crate::offset_loop`] and the point
 //! classification of [`crate::region_place`].
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcore_ops::prism;
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{BoolOp, PlaneDirection, RegionPlace, Regions};
 
 use super::Solidcore;
@@ -51,7 +51,10 @@ mod tests {
         assert!(below(k.region_reach_lower(&sq, at, PlaneDirection::Plane(Vec2::new(0.0, -1.0))), -6.0));
         let along_y = PlaneDirection::Projected { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], onto: [0.0, 1.0, 5.0] };
         assert!(below(k.region_reach_lower(&sq, at, along_y), 2.0));
-        let disc = Region2 { outer: Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(3.0, 0.0), radius: 1.0, start: 0.0, sweep: 0.5 }] }, holes: Vec::new() };
+        let disc = Region2 {
+            outer: Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(3.0, 0.0), radius: 1.0, start: 0.0, sweep: 0.5 }] },
+            holes: Vec::new(),
+        };
         assert!(below(k.region_reach_lower(&disc, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), 2.0));
         let bad = Region2 { outer: Loop2::polygon(&[Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
         assert_eq!(k.region_reach_lower(&bad, at, PlaneDirection::Plane(Vec2::new(1.0, 0.0))), None);

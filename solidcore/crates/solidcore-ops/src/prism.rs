@@ -805,14 +805,25 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
 /// finite, a conic whose weight is not finite and positive, or an empty loop.
 #[must_use]
 pub fn region_reach_lower(region: &Region2, from: Vec2, d: Vec2) -> Option<f64> {
-    reach::region_reach_lower(&convert::region2(region), convert::vec2(from), Ivl::from(d.x), Ivl::from(d.y))
+    reach::region_reach_lower(
+        &convert::region2(region),
+        convert::vec2(from),
+        Ivl::from(d.x),
+        Ivl::from(d.y),
+    )
 }
 
 /// [`region_reach_lower`] along the 3D direction `onto` as seen in the region's plane, whose axes
 /// are `x` and `y` ([`solidcore::prism::reach::projected_direction`]: each dot product enclosed
 /// with outward rounding).
 #[must_use]
-pub fn region_reach_lower_projected(region: &Region2, from: Vec2, x: [f64; 3], y: [f64; 3], onto: [f64; 3]) -> Option<f64> {
+pub fn region_reach_lower_projected(
+    region: &Region2,
+    from: Vec2,
+    x: [f64; 3],
+    y: [f64; 3],
+    onto: [f64; 3],
+) -> Option<f64> {
     let v = |a: [f64; 3]| solidcore::math::Vec3::new(a[0], a[1], a[2]);
     let (dx, dy) = reach::projected_direction(v(x), v(y), v(onto));
     reach::region_reach_lower(&convert::region2(region), convert::vec2(from), dx, dy)
