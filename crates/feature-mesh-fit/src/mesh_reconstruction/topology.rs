@@ -51,8 +51,8 @@ pub(super) struct Region {
 }
 
 type PointKey = (i64, i64, i64);
-const COINCIDENT: f64 = 1e-9;
-const ZONE: f64 = 5e-7;
+pub(super) const COINCIDENT: f64 = 1e-9;
+pub(super) const ZONE: f64 = 5e-7;
 
 /// Cell coordinates are relative to this body's source point and scaled only for integer
 /// representability. The actual coincidence decision remains the fixed COINCIDENT distance.
