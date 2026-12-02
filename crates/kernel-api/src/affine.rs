@@ -101,6 +101,16 @@ pub trait Affine: Backend {
     fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused>;
     /// The map that undoes `matrix`.
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
+    /// The map that undoes `matrix` by the kernel's own inversion, without [`Affine::inverse`]'s
+    /// check that the map is regular first: a nearly singular map the inversion accepts is inverted.
+    fn inverse_unchecked(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
+    /// The solution of `A x = right` for a banded `size` by `size` matrix of half-width `band`
+    /// (`rows`: `size` rows of `2 * band + 1` numbers, row `i` holding `A[i][j]` at `j - i + band`,
+    /// the cells outside the matrix ignored), by LU decomposition. The equations are scaled so
+    /// that the kernel's least pivot stands for the share `least_pivot` of the largest diagonal
+    /// number, and every pivot must be at least that and positive. `None` for no unknowns, a number
+    /// not finite, sizes that disagree, or a matrix not positive definite to within that share.
+    fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>>;
     /// `point` under `matrix`.
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3];
     /// The translation that brings `from` to `to`.
@@ -144,6 +154,22 @@ pub trait Affine: Backend {
     /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
     /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
     fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64;
+    /// The kernel's zone tolerance, in mm, for a model of size `size`: the distance below which
+    /// two points of such a model are one.
+    fn zone_tolerance_for_size(&self, size: f64) -> f64;
+    /// A proved lower bound, at most 0, of `(p - at) . (dx, dy)` over the outer outline of
+    /// `region`: the control hulls of its segments and the supporting circles of its arcs, in
+    /// outward-rounded interval arithmetic.
+    ///
+    /// # Errors
+    /// [`AffineRefused`]: a number not finite, or a segment the bound does not cover.
+    fn region_inward_bound(&self, region: &Region2, at: Vec2, dx: f64, dy: f64) -> Result<f64, AffineRefused>;
+    /// As `region_inward_bound` along the direction `(x . radial, y . radial)`, each dot product
+    /// taken in interval arithmetic so the bound holds for the rounding of its components.
+    ///
+    /// # Errors
+    /// As `region_inward_bound`.
+    fn region_inward_bound_dotted(&self, region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64, AffineRefused>;
     /// How far the box from `min` to `max` reaches from `origin` along `direction`, `[low,
     /// high]`.
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused>;

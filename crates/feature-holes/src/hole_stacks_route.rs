@@ -1,25 +1,22 @@
-//! The router's hole stacks ([`crate::hole_stacks_api::HoleStacks`]).
+//! Hole stacks for the crate's callers ([`hole_stacks`]).
 
-use solidcore_record::brep::Brep;
-use crate::hole_stacks_data::{Options, Stacks};
 use crate::hole_stacks_api::HoleStacksRefused;
-use crate::hole_stacks_api::HoleStacks;
-
-use solidcraft_kernel::backend::Solidcore;
+use crate::hole_stacks_data::{Options, Stacks};
+use solidcore_record::brep::Brep;
 
 /// The hole stacks among `records`: every set of coaxial holes through two or more touching
 /// bodies, and the holes in no stack, shaped by `o`.
 ///
 /// # Errors
-/// The kernel's refusal, in its words.
+/// The refusal, in its words.
 pub fn hole_stacks(records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksRefused> {
-    Solidcore.hole_stacks(records, o)
+    crate::ops::hole_stacks::hole_stacks(records, o)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn routed_hole_stacks_are_solidcores() {
@@ -32,3 +29,7 @@ mod tests {
         assert!(routed.stacks.is_empty() && routed.lone.is_empty(), "two plain blocks have no holes: {routed:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "hole_stacks_body_tests.rs"]
+mod body_tests;

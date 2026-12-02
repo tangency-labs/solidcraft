@@ -1,7 +1,7 @@
-//! Entry-face rise and run-on column re-entry queries forwarded to `solidcore-ops` / `solidcore`.
+//! Entry-face rise and run-on column re-entry queries on a body.
 
-use solidcore_record::Vec3;
-use crate::ops::entry_rise as ops;
+use crate::entry_rise as k;
+use cad_values::Vec3;
 use solidcraft_geom::PlaneGeom;
 
 use solidcraft_kernel::{Body, FaceLabel, FaceSurface, PointClass};
@@ -14,13 +14,13 @@ fn v3(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
 }
 
-fn to_ops_surface(s: &FaceSurface) -> ops::AnalyticSurface {
+fn analytic(s: &FaceSurface) -> k::AnalyticSurface {
     match *s {
-        FaceSurface::Plane { normal, point } => ops::AnalyticSurface::Plane { normal: arr(normal.vec()), point: arr(point) },
-        FaceSurface::Cylinder { origin, axis, radius } => ops::AnalyticSurface::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
-        FaceSurface::Cone { apex, axis, half_angle } => ops::AnalyticSurface::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
-        FaceSurface::Sphere { center, radius } => ops::AnalyticSurface::Sphere { center: arr(center), radius },
-        FaceSurface::Torus { center, axis, major, minor } => ops::AnalyticSurface::Torus { center: arr(center), axis: arr(axis.vec()), major, minor },
+        FaceSurface::Plane { normal, point } => k::AnalyticSurface::Plane { normal: arr(normal.vec()), point: arr(point) },
+        FaceSurface::Cylinder { origin, axis, radius } => k::AnalyticSurface::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
+        FaceSurface::Cone { apex, axis, half_angle } => k::AnalyticSurface::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
+        FaceSurface::Sphere { center, radius } => k::AnalyticSurface::Sphere { center: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } => k::AnalyticSurface::Torus { center: arr(center), axis: arr(axis.vec()), major, minor },
     }
 }
 
@@ -28,25 +28,25 @@ fn to_ops_surface(s: &FaceSurface) -> ops::AnalyticSurface {
 /// across the axis; `z` along `normal` above `origin`).
 #[must_use]
 pub fn hole_frame(origin: Vec3, normal: Vec3, x_axis: Vec3) -> [[f64; 4]; 4] {
-    ops::hole_frame(arr(origin), arr(normal), arr(x_axis))
+    k::hole_frame(arr(origin), arr(normal), arr(x_axis))
 }
 
 /// Whether all eight corners of `[min, max]` satisfy `(corner - origin) · normal <= limit`.
 #[must_use]
 pub fn box_all_corners_below(min: Vec3, max: Vec3, origin: Vec3, normal: Vec3, limit: f64) -> bool {
-    ops::box_all_corners_below(arr(min), arr(max), arr(origin), arr(normal), limit)
+    k::box_all_corners_below(arr(min), arr(max), arr(origin), arr(normal), limit)
 }
 
 /// `p + dir * dist`.
 #[must_use]
 pub fn offset_point(p: Vec3, dir: Vec3, dist: f64) -> Vec3 {
-    v3(ops::offset_point(arr(p), arr(dir), dist))
+    v3(k::offset_point(arr(p), arr(dir), dist))
 }
 
 /// Updated cylinder prism height clamped to `(position - base) · axis + low.max(0.0)`.
 #[must_use]
 pub fn prism_min_height(height: f64, position: Vec3, base: Vec3, axis: Vec3, low: f64) -> f64 {
-    ops::prism_min_height(height, arr(position), arr(base), arr(axis), low)
+    k::prism_min_height(height, arr(position), arr(base), arr(axis), low)
 }
 
 /// Whether `body` (an entry-column lump touching `origin`) re-enters material along `+normal`
@@ -54,13 +54,12 @@ pub fn prism_min_height(height: f64, position: Vec3, base: Vec3, axis: Vec3, low
 /// re-entry height found.
 #[must_use]
 pub fn entry_lump_reentry(body: &Body, origin: Vec3, normal: Vec3, reach: f64, top: f64, slack: f64) -> Option<f64> {
-    let form = body.ops_body()?;
-    ops::entry_lump_reentry(&form.0, arr(origin), arr(normal), reach, top, slack).ok().flatten()
+    solidcraft_kernel::query::material_reentry_along(body, arr(origin), arr(normal), reach, top, slack).ok().flatten()
 }
 
 fn entry_face_outward_normal(body: &Body, face: usize, foot: Vec3, fallback: Option<[f64; 3]>) -> Option<[f64; 3]> {
     if let Ok(Some(n)) = body.face_normal_at(face, foot)
-        && let Some(u) = ops::unit_direction(arr(n))
+        && let Some(u) = k::unit_direction(arr(n))
     {
         return Some(u);
     }
@@ -74,8 +73,8 @@ fn entry_face_outward_normal(body: &Body, face: usize, foot: Vec3, fallback: Opt
         }
     }
     let probe = (body.size() * 1e-5).max(1e-5);
-    let pos_in = matches!(body.classify_point(v3(ops::offset_point(arr(foot), sn, probe))), Ok(PointClass::Inside));
-    let neg_in = matches!(body.classify_point(v3(ops::offset_point(arr(foot), sn, -probe))), Ok(PointClass::Inside));
+    let pos_in = matches!(body.classify_point(v3(k::offset_point(arr(foot), sn, probe))), Ok(PointClass::Inside));
+    let neg_in = matches!(body.classify_point(v3(k::offset_point(arr(foot), sn, -probe))), Ok(PointClass::Inside));
     match (neg_in, pos_in) {
         (true, false) => Some(sn),
         (false, true) => Some([-sn[0], -sn[1], -sn[2]]),
@@ -86,7 +85,7 @@ fn entry_face_outward_normal(body: &Body, face: usize, foot: Vec3, fallback: Opt
 fn analytic_entry_rise(
     body: &Body,
     face: usize,
-    surf: ops::AnalyticSurface,
+    surf: k::AnalyticSurface,
     position: Vec3,
     foot: Vec3,
     normal: Vec3,
@@ -94,11 +93,11 @@ fn analytic_entry_rise(
     bb: Option<([f64; 3], [f64; 3])>,
     tol: f64,
 ) -> f64 {
-    let fallback = ops::analytic_surface_normal(surf, arr(foot));
+    let fallback = k::analytic_surface_normal(surf, arr(foot));
     let Some(face_n) = entry_face_outward_normal(body, face, foot, fallback) else {
         return 0.0;
     };
-    ops::analytic_entry_rise(surf, face_n, arr(position), arr(foot), arr(normal), reach, bb, tol)
+    k::analytic_entry_rise(surf, face_n, arr(position), arr(foot), arr(normal), reach, bb, tol)
 }
 
 fn held_ray_curved_entry_rise(body: &Body, face: usize, foot: Vec3, normal: Vec3, r_reach: f64) -> f64 {
@@ -114,7 +113,7 @@ fn held_ray_curved_entry_rise(body: &Body, face: usize, foot: Vec3, normal: Vec3
                 continue;
             }
             let pt = v3(hit.point);
-            if body.face_normal_at(face, pt).is_ok_and(|opt| opt.is_none_or(|fn_pt| ops::dot_at_least(arr(fn_pt), along, -1e-6))) {
+            if body.face_normal_at(face, pt).is_ok_and(|opt| opt.is_none_or(|fn_pt| k::dot_at_least(arr(fn_pt), along, -1e-6))) {
                 h_best = h_best.max(hit.distance);
             }
         }
@@ -122,7 +121,7 @@ fn held_ray_curved_entry_rise(body: &Body, face: usize, foot: Vec3, normal: Vec3
     };
     best = best.max(fire(arr(foot)));
     for ring in [0.5, 1.0] {
-        for origin in ops::ray_sample_ring(arr(foot), along, r_reach, ring, 16) {
+        for origin in k::ray_sample_ring(arr(foot), along, r_reach, ring, 16) {
             best = best.max(fire(origin));
         }
     }
@@ -140,24 +139,18 @@ fn curved_entry_rise(
     tol: f64,
 ) -> f64 {
     if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
-        return analytic_entry_rise(body, face, to_ops_surface(&surf), position, foot, normal, reach, bb, tol);
+        return analytic_entry_rise(body, face, analytic(&surf), position, foot, normal, reach, bb, tol);
     }
     let Some(face_n) = entry_face_outward_normal(body, face, foot, None) else {
         return 0.0;
     };
-    if !ops::dot_greater(face_n, arr(normal), 0.1) {
+    if !k::dot_greater(face_n, arr(normal), 0.1) {
         return 0.0;
     }
-    let (d0, r_reach) = ops::effective_reach(arr(position), arr(foot), arr(normal), reach);
-    let max_h = ops::max_box_rise(bb, arr(foot), arr(normal), tol);
-    let rise_from_foot = if let Some(form) = body.ops_body() {
-        let spline_rise = body.record().faces.get(face).and_then(|rec| {
-            ops::spline_face_entry_rise(&form.0, &form.1, &rec.surface, rec.domain, face, arr(foot), face_n, arr(normal), r_reach, tol).ok().flatten()
-        });
-        match spline_rise {
-            Some(r) => r,
-            None => ops::ray_face_entry_rise(&form.0, &form.1, face, arr(foot), arr(normal), r_reach).unwrap_or(0.0),
-        }
+    let (d0, r_reach) = k::effective_reach(arr(position), arr(foot), arr(normal), reach);
+    let max_h = k::max_box_rise(bb, arr(foot), arr(normal), tol);
+    let rise_from_foot = if body.ops_body().is_some() {
+        solidcraft_kernel::query::face_rise_in_cylinder(body, face, arr(foot), face_n, arr(normal), r_reach, tol).ok().flatten().unwrap_or(0.0)
     } else {
         held_ray_curved_entry_rise(body, face, foot, normal, r_reach)
     };
@@ -174,7 +167,7 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
     }
     let bb = body.exact_bounds().ok().map(|b| (arr(b.min), arr(b.max)));
     if let Some((min, max)) = bb
-        && !ops::box_contains(min, max, arr(position), tol)
+        && !k::box_contains(min, max, arr(position), tol)
     {
         return 0.0;
     }
@@ -183,7 +176,7 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
         match solidcraft_kernel::face_label(body, face) {
             FaceLabel::Plane => {
                 let Some(fp) = body.planar_face(face) else { continue };
-                let Some(rise) = ops::planar_if_on_plane(arr(fp.origin), arr(fp.normal()), arr(position), arr(normal), reach, tol) else {
+                let Some(rise) = k::planar_if_on_plane(arr(fp.origin), arr(fp.normal()), arr(position), arr(normal), reach, tol) else {
                     continue;
                 };
                 if rise <= best {
@@ -194,12 +187,12 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
                 }
             }
             FaceLabel::Spline => {
-                if !body.record().faces.get(face).is_some_and(|rec| ops::spline_hull_contains(&rec.surface, arr(position), tol)) {
+                if !body.record().faces.get(face).is_some_and(|rec| k::spline_hull_contains(&rec.surface, arr(position), tol)) {
                     continue;
                 }
                 let Ok(Some(foot)) = body.point_lies_on_face(face, position, tol) else { continue };
                 if let Some(fp) = body.planar_face(face) {
-                    if let Some(rise) = ops::planar_entry_rise(arr(fp.normal()), arr(normal), reach) {
+                    if let Some(rise) = k::planar_entry_rise(arr(fp.normal()), arr(normal), reach) {
                         best = best.max(rise);
                     }
                 } else {
@@ -209,7 +202,7 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
             FaceLabel::Other => {
                 if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
                     if let FaceSurface::Plane { normal: fn_n, point } = surf {
-                        let Some(rise) = ops::planar_if_on_plane(arr(point), arr(fn_n.vec()), arr(position), arr(normal), reach, tol) else {
+                        let Some(rise) = k::planar_if_on_plane(arr(point), arr(fn_n.vec()), arr(position), arr(normal), reach, tol) else {
                             continue;
                         };
                         if rise <= best {
@@ -220,14 +213,14 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
                         }
                         continue;
                     }
-                    let ops_surf = to_ops_surface(&surf);
-                    if let Some(dist) = ops::analytic_nearest_dist(ops_surf, arr(position))
+                    let surf = analytic(&surf);
+                    if let Some(dist) = k::analytic_nearest_dist(surf, arr(position))
                         && dist > tol
                     {
                         continue;
                     }
                     let Ok(Some(foot)) = body.point_lies_on_face(face, position, tol) else { continue };
-                    best = best.max(analytic_entry_rise(body, face, ops_surf, position, foot, normal, reach, bb, tol));
+                    best = best.max(analytic_entry_rise(body, face, surf, position, foot, normal, reach, bb, tol));
                 } else {
                     let Ok(Some(foot)) = body.point_lies_on_face(face, position, tol) else { continue };
                     best = best.max(curved_entry_rise(body, face, position, foot, normal, reach, bb, tol));

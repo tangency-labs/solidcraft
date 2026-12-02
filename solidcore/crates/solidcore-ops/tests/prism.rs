@@ -16,7 +16,7 @@ use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_regions_boolean, prism_equivalent, prism_section, region_area, region_place, Contour,
+    planar_faces_on, plane_section_regions, planar_regions_boolean, prism_equivalent, regions_overlap, prism_section, region_area, region_place, Contour,
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
@@ -3332,4 +3332,29 @@ fn region_place_tells_material_hole_outside_and_boundary() {
         region_place(&r, v(f64::NAN, 1.0)),
         Err(Error::Argument)
     ));
+}
+
+/// A box's top face is the one planar face on the plane through its top, facing up with the
+/// face's area; a mid-height plane sections it in its footprint; overlap tells apart squares that
+/// share area from squares that only touch.
+#[test]
+fn a_box_is_read_by_the_plane_through_its_top_and_a_plane_through_it() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let order = body.own_order();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    let top = planar_faces_on(&body, &order, &at(5.0), 1e-6).unwrap();
+    assert_eq!(top.len(), 1);
+    assert!((top[0].outward.z - 1.0).abs() < 1e-12 && top[0].outward.x.abs() < 1e-12);
+    assert!((top[0].regions.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+    assert!(planar_faces_on(&body, &order, &at(2.0), 1e-6).unwrap().is_empty());
+    let cut = plane_section_regions(&body, &at(2.0), 1e-6).unwrap();
+    assert!((cut.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
+    assert!(matches!(planar_faces_on(&body, &order, &at(5.0), 0.0), Err(Error::Argument)));
+    let (a, b) = (rectangle(v(0.0, 0.0), v(4.0, 4.0)), rectangle(v(2.0, 2.0), v(6.0, 6.0)));
+    assert_eq!(regions_overlap(&a, &b, 1e-9), Some(true));
+    assert_eq!(regions_overlap(&a, &rectangle(v(4.0, 0.0), v(8.0, 4.0)), 1e-9), Some(false));
 }

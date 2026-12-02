@@ -11,6 +11,18 @@ pub mod hole_stacks;
 pub mod ops;
 pub mod hole_stacks_data;
 pub mod hole_stacks_api;
-pub mod hole_stacks_backend;
 pub mod hole_stacks_route;
 pub mod entry_rise_body;
+
+/// Why a hole helper refuses its input: the helper and the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}: {reason}")]
+pub struct Refused {
+    /// The helper that refuses.
+    pub operation: &'static str,
+    /// Why.
+    pub reason: &'static str,
+}
+
+/// A hole helper's answer.
+pub type Result<T> = std::result::Result<T, Refused>;

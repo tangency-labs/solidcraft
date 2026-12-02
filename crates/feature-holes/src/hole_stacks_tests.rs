@@ -1,9 +1,8 @@
 //! Tests for [`super`]: bores read from a record's faces, and the stacks among bodies' bores.
 //! Every expected value is derived by hand from the fixture's geometry.
 
-use solidcore::eval::geometry::{Curve, Curve2, Frame, Surface};
-use solidcore::eval::query::{Edge, Face, Loop, Record, Use};
-use solidcore::math::Vec3;
+use cad_values::Vec3;
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
 
 use super::{Bore, Options, Slot, bores, stacks};
 
@@ -13,48 +12,65 @@ fn frame(origin: [f64; 3]) -> Frame {
 }
 
 /// The face's use of `edge`, with a pcurve spanning `v0` to `v1` (a rim's, `v0 == v1`).
-fn use_of(edge: usize, v0: f64, v1: f64) -> Use {
-    Use { edge, forward: true, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] } }
+fn use_of(edge: u32, v0: f64, v1: f64) -> OrientedEdge {
+    OrientedEdge { edge, forward: true, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] } }
+}
+
+fn edge_of(curve: Curve, interval: [f64; 2]) -> Edge {
+    Edge { curve, nurbs: None, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
 }
 
 fn line_edge(start: [f64; 3], end: [f64; 3]) -> Edge {
-    Edge { curve: Some(Curve::Line { start, end }), interval: [0.0, 1.0], faces: vec![0] }
+    edge_of(Curve::Line { start, end }, [0.0, 1.0])
+}
+
+/// A record of `edges` and `faces`, every face used by one shell against its natural normal
+/// (the material outside its surface).
+fn shelled(edges: Vec<Edge>, faces: Vec<Face>) -> Brep {
+    let used = (0..faces.len() as u32).map(|face| OrientedFace { face, forward: false }).collect();
+    Brep {
+        version: 1,
+        tolerance: 1e-6,
+        regions: Vec::new(),
+        shells: vec![Shell::Faces { faces: used, wires: Vec::new() }],
+        faces,
+        edges,
+        vertices: Vec::new(),
+    }
 }
 
 /// A circle of `radius` about `origin`'s z, from `interval`'s min to its max.
 fn arc_edge(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
-    Edge { curve: Some(Curve::Circle { frame: frame(origin), radius }), interval, faces: vec![0] }
+    edge_of(Curve::Circle { frame: frame(origin), radius }, interval)
 }
 
 /// A record of one round hole: a 2 mm plate with a Ø5 hole through it, the wall one cylinder
 /// face with a seam (this face's loop uses it twice) and closed rims.
-fn round_hole() -> Record {
+fn round_hole() -> Brep {
     let seam = line_edge([2.5, 0.0, 0.0], [2.5, 0.0, 2.0]);
     let bottom = arc_edge([0.0, 0.0, 0.0], 2.5, [0.0, std::f64::consts::TAU]);
     let top = arc_edge([0.0, 0.0, 2.0], 2.5, [0.0, std::f64::consts::TAU]);
     let face = Face {
-        parameters: None,
-        surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
+        nurbs: None,
+        surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 },
         domain: [[0.0, std::f64::consts::TAU * 2.5], [0.0, 2.0]],
-        forward: Some(false),
-        loops: vec![Loop::Edges(vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 2.0), use_of(2, 2.0, 2.0), use_of(0, 0.0, 2.0)])],
+        loops: vec![Loop::Edges { edges: vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 2.0), use_of(2, 2.0, 2.0), use_of(0, 0.0, 2.0)] }],
     };
-    Record { edges: vec![seam, bottom, top], faces: vec![face] }
+    shelled(vec![seam, bottom, top], vec![face])
 }
 
 /// A record of one obround slot: two half-cylinder ends, Ø6 and 3 mm thick, their centres 6 mm
 /// apart along +y, so the slot is 12 mm long overall. The end at the origin bulges −y, the end
 /// at (0, 6, 0) bulges +y.
-fn slot() -> Record {
-    let face = |origin: [f64; 3], uses: [usize; 4]| Face {
-        parameters: None,
-        surface: Some(Surface::Cylinder { frame: frame(origin), radius: 3.0 }),
+fn slot() -> Brep {
+    let face = |origin: [f64; 3], uses: [u32; 4]| Face {
+        nurbs: None,
+        surface: Surface::Cylinder { frame: frame(origin), radius: 3.0 },
         domain: [[0.0, std::f64::consts::PI * 3.0], [0.0, 3.0]],
-        forward: Some(false),
-        loops: vec![Loop::Edges(vec![use_of(uses[0], 0.0, 3.0), use_of(uses[1], 0.0, 3.0), use_of(uses[2], 0.0, 0.0), use_of(uses[3], 3.0, 3.0)])],
+        loops: vec![Loop::Edges { edges: vec![use_of(uses[0], 0.0, 3.0), use_of(uses[1], 0.0, 3.0), use_of(uses[2], 0.0, 0.0), use_of(uses[3], 3.0, 3.0)] }],
     };
-    Record {
-        edges: vec![
+    shelled(
+        vec![
             // The end at the origin, bulging −y: sides at angles 0 and π, arcs from π to 2π.
             line_edge([3.0, 0.0, 0.0], [3.0, 0.0, 3.0]),
             line_edge([-3.0, 0.0, 0.0], [-3.0, 0.0, 3.0]),
@@ -66,42 +82,40 @@ fn slot() -> Record {
             arc_edge([0.0, 6.0, 0.0], 3.0, [0.0, std::f64::consts::PI]),
             arc_edge([0.0, 6.0, 3.0], 3.0, [0.0, std::f64::consts::PI]),
         ],
-        faces: vec![face([0.0, 0.0, 0.0], [0, 1, 2, 3]), face([0.0, 6.0, 0.0], [4, 5, 6, 7])],
-    }
+        vec![face([0.0, 0.0, 0.0], [0, 1, 2, 3]), face([0.0, 6.0, 0.0], [4, 5, 6, 7])],
+    )
 }
 
 /// A record of one countersunk hole: the wall (Ø5) from z = 0 to 0.5, and above it a 90°
 /// countersink from Ø5 to Ø8 at the top face z = 2, which the wall's extent runs through.
-fn countersink() -> Record {
+fn countersink() -> Brep {
     let seam = line_edge([2.5, 0.0, 0.0], [2.5, 0.0, 0.5]);
     let bottom = arc_edge([0.0, 0.0, 0.0], 2.5, [0.0, std::f64::consts::TAU]);
     let mid = arc_edge([0.0, 0.0, 0.5], 2.5, [0.0, std::f64::consts::TAU]);
     let wall = Face {
-        parameters: None,
-        surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
+        nurbs: None,
+        surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 },
         domain: [[0.0, std::f64::consts::TAU * 2.5], [0.0, 0.5]],
-        forward: Some(false),
-        loops: vec![Loop::Edges(vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 0.5), use_of(2, 0.5, 0.5), use_of(0, 0.0, 0.5)])],
+        loops: vec![Loop::Edges { edges: vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 0.5), use_of(2, 0.5, 0.5), use_of(0, 0.0, 0.5)] }],
     };
     // The cone: its frame at the top face with z the world's −z, radius 4 there, closing by 45°
     // a half turn to the wall's 2.5 at z = 0.5 (1.5 along its axis).
     let cone = Face {
-        parameters: None,
-        surface: Some(Surface::Cone {
+        nurbs: None,
+        surface: Surface::Cone {
             frame: Frame { origin: [0.0, 0.0, 2.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] },
             radius_at_origin: 4.0,
             half_angle: -std::f64::consts::FRAC_PI_4,
-        }),
+        },
         domain: [[0.0, std::f64::consts::TAU * 4.0], [0.0, 1.5]],
-        forward: Some(false),
         loops: vec![],
     };
-    Record { edges: vec![seam, bottom, mid], faces: vec![wall, cone] }
+    shelled(vec![seam, bottom, mid], vec![wall, cone])
 }
 
 /// A record whose one cylinder face has two sides that are not on one diameter (a hole another
 /// feature has bitten into), and no seam: not a bore.
-fn bitten() -> Record {
+fn bitten() -> Brep {
     let edges = vec![
         line_edge([3.0, 0.0, 0.0], [3.0, 0.0, 2.0]),
         line_edge([0.0, 3.0, 0.0], [0.0, 3.0, 2.0]),
@@ -109,17 +123,16 @@ fn bitten() -> Record {
         arc_edge([0.0, 0.0, 2.0], 3.0, [0.0, std::f64::consts::FRAC_PI_2]),
     ];
     let face = Face {
-        parameters: None,
-        surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 3.0 }),
+        nurbs: None,
+        surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 3.0 },
         domain: [[0.0, std::f64::consts::FRAC_PI_2 * 3.0], [0.0, 2.0]],
-        forward: Some(false),
-        loops: vec![Loop::Edges(vec![use_of(0, 0.0, 2.0), use_of(1, 0.0, 2.0), use_of(2, 0.0, 0.0), use_of(3, 2.0, 2.0)])],
+        loops: vec![Loop::Edges { edges: vec![use_of(0, 0.0, 2.0), use_of(1, 0.0, 2.0), use_of(2, 0.0, 0.0), use_of(3, 2.0, 2.0)] }],
     };
-    Record { edges, faces: vec![face] }
+    shelled(edges, vec![face])
 }
 
 fn hole(point: [f64; 3], t: [f64; 2], d: f64) -> Bore {
-    Bore { point: Vec3::from_array(point), axis: Vec3::new(0.0, 0.0, 1.0), d, t, slot: None }
+    Bore { point: Vec3::from(point), axis: Vec3::new(0.0, 0.0, 1.0), d, t, slot: None }
 }
 
 fn opts() -> Options {
@@ -128,23 +141,22 @@ fn opts() -> Options {
 
 /// A record of one hole whose wall comes as two half faces on one cylinder, the way the sheet
 /// model cuts it: no seam, two sides on one diameter per half, the halves' openings opposed.
-fn split_hole() -> Record {
-    let half = |base: usize| -> Face {
+fn split_hole() -> Brep {
+    let half = |base: u32| -> Face {
         Face {
-            parameters: None,
-            surface: Some(Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 }),
+            nurbs: None,
+            surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 2.5 },
             domain: [[0.0, std::f64::consts::PI * 2.5], [0.0, 2.5]],
-            forward: Some(false),
-            loops: vec![Loop::Edges(vec![
+            loops: vec![Loop::Edges { edges: vec![
                 use_of(base, 0.0, 2.5),
                 use_of(base + 1, 0.0, 2.5),
                 use_of(base + 2, 0.0, 0.0),
                 use_of(base + 3, 2.5, 2.5),
-            ])],
+            ] }],
         }
     };
-    Record {
-        edges: vec![
+    shelled(
+        vec![
             line_edge([2.5, 0.0, 0.0], [2.5, 0.0, 2.5]),
             line_edge([-2.5, 0.0, 0.0], [-2.5, 0.0, 2.5]),
             arc_edge([0.0, 0.0, 0.0], 2.5, [0.0, std::f64::consts::PI]),
@@ -154,8 +166,8 @@ fn split_hole() -> Record {
             arc_edge([0.0, 0.0, 0.0], 2.5, [std::f64::consts::PI, std::f64::consts::TAU]),
             arc_edge([0.0, 0.0, 2.5], 2.5, [std::f64::consts::PI, std::f64::consts::TAU]),
         ],
-        faces: vec![half(0), half(4)],
-    }
+        vec![half(0), half(4)],
+    )
 }
 
 #[test]
@@ -181,8 +193,10 @@ fn a_round_hole_is_one_bore_with_its_extent() {
 #[test]
 fn a_boss_is_not_a_bore() {
     let mut r = round_hole();
-    if let Some(f) = r.faces.first_mut() {
-        f.forward = Some(true);
+    if let Some(Shell::Faces { faces, .. }) = r.shells.first_mut()
+        && let Some(f) = faces.first_mut()
+    {
+        f.forward = true;
     }
     assert!(bores(&r).unwrap_or_default().is_empty());
 }
@@ -212,8 +226,8 @@ fn a_drill_point_does_not_extend_the_wall() {
     // A cone below the wall whose rim matches but which narrows away from it is the bore's
     // own closed tip, not an opening: the wall keeps its own extent.
     let mut r = countersink();
-    if let Some(f) = r.faces.iter_mut().find(|f| matches!(f.surface, Some(Surface::Cone { .. }))) {
-        if let Some(Surface::Cone { radius_at_origin, .. }) = f.surface.as_mut() {
+    if let Some(f) = r.faces.iter_mut().find(|f| matches!(f.surface, Surface::Cone { .. })) {
+        if let Surface::Cone { radius_at_origin, .. } = &mut f.surface {
             // Rim 2.5 at the wall's bottom (z=0, 2.0 along the cone's axis from its origin
             // at z=2), narrowing to 2.0 at z=-0.5 (2.5 along).
             *radius_at_origin = 4.5;
@@ -234,10 +248,9 @@ fn a_bitten_wall_is_not_a_bore() {
 fn a_body_of_too_many_faces_is_refused() {
     let mut r = round_hole();
     r.faces.resize_with(super::MAX_FACES + 1, || Face {
-        parameters: None,
-        surface: None,
+        nurbs: None,
+        surface: Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
         domain: [[0.0, 1.0], [0.0, 1.0]],
-        forward: None,
         loops: vec![],
     });
     // Refused, not an empty answer: an empty answer would read as a body without holes.

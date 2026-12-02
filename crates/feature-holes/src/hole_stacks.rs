@@ -1,7 +1,7 @@
 //! The bores of a body — the round holes and obround slots a fastener can pass through — and
 //! the stacks of bores that line up across touching bodies, for placing rivets, bolts and pins.
 //!
-//! Every answer comes from the record's own faces ([`query::Record`]): an inward cylindrical
+//! Every answer comes from the record's own faces (`Brep`): an inward cylindrical
 //! wall is a `Cylinder` face its shell reads against its natural normal, whose material side
 //! then lies outside the cylinder; a wall that closes round the axis has a seam, an edge its
 //! own loop uses twice, while a partial wall's sides are edges that run along the axis; two
@@ -29,15 +29,14 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::math::det;
 use std::collections::BTreeMap;
 
-use solidcore::error::{Result, SolidError};
-use solidcore::eval::curve::CurveEval;
-use solidcore::eval::geometry::{Curve, Curve2, Frame, Surface};
-use solidcore::eval::query::{Face, Loop, Record};
-use solidcore::eval::vec::{VecExt, v3};
-use solidcore::math::Vec3;
+use cad_values::Vec3;
+use solidcore_record::brep::{Brep, Curve, Curve2, Face, Frame, Loop, Shell, Surface};
+use solidcraft_math::prelude::*;
+
+pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};
+use crate::{Refused, Result};
 
 /// What [`stacks`] names in its refusals.
 const OP: &str = "hole_stacks";
@@ -73,15 +72,6 @@ pub struct Bore {
     pub slot: Option<Slot>,
 }
 
-/// An obround slot's shape across the axis.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Slot {
-    /// The overall length, end to end.
-    pub length: f64,
-    /// The unit direction of the length.
-    pub along: Vec3,
-}
-
 /// What shapes the stacks: the largest gap between layers, and the largest offset between hole
 /// axes, in mm.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,63 +80,6 @@ pub struct Options {
     pub touching: f64,
     /// The largest offset between the axes of one line of holes, in mm.
     pub axis_tolerance: f64,
-}
-
-/// One layer of a stack: the bores of one body that run together.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Layer {
-    /// The body, by its index into the `bodies` [`stacks`] took.
-    pub body: usize,
-    /// The layer's narrowest bore, by its index into that body's bores.
-    pub bore: usize,
-    /// The layer's narrowest diameter.
-    pub d: f64,
-    /// The extent from the stack's start.
-    pub t: [f64; 2],
-    /// The narrowest bore's slot shape.
-    pub slot: Option<Slot>,
-}
-
-/// Bores that line up through two or more touching bodies.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Stack {
-    /// Unit, from the start into the stack.
-    pub axis: Vec3,
-    /// The point on the axis the first layer starts at.
-    pub start: Vec3,
-    /// The clamped thickness.
-    pub grip: f64,
-    /// The point on the axis the last layer ends at.
-    pub end: Vec3,
-    /// The stack's layers, from its start along `axis`.
-    pub layers: Vec<Layer>,
-}
-
-/// The stacks among bodies' bores, and the bores in none, as `(body, bore)` indices.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Stacks {
-    /// The stacks, ordered by their start points.
-    pub stacks: Vec<Stack>,
-    /// The bores in no stack, oriented the stack's way round.
-    pub lone: Vec<Lone>,
-}
-
-/// A bore in no stack, oriented the stack's way round: the largest component of `axis`
-/// negative, `at` its entry point and `depth` its wall's extent.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Lone {
-    /// The body, by its index into `bodies`.
-    pub body: usize,
-    /// The bore's entry point.
-    pub at: Vec3,
-    /// Unit axis, from the entry point into the bore.
-    pub axis: Vec3,
-    /// The bore's diameter, in mm.
-    pub d: f64,
-    /// The wall's extent, in mm.
-    pub depth: f64,
-    /// The slot's shape.
-    pub slot: Option<Slot>,
 }
 
 /// One cylindrical wall of one face: a full turn (a round hole) or a partial one.
@@ -184,10 +117,11 @@ struct Line {
 /// An edge's two ends and its middle. `None` where the curve cannot be read or a point is not
 /// finite.
 pub fn edge_points(curve: Option<&Curve>, interval: [f64; 2]) -> Option<([Vec3; 2], Vec3)> {
-    let eval = CurveEval::new(curve?).ok()?;
-    let a = eval.point(interval[0])?;
-    let b = eval.point(interval[1])?;
-    let mid = eval.point(interval[0] / 2.0 + interval[1] / 2.0)?;
+    let curve = curve?;
+    let at = |t: f64| solidcraft_kernel::curves::curve_point(curve, t);
+    let a = at(interval[0])?;
+    let b = at(interval[1])?;
+    let mid = at(interval[0] / 2.0 + interval[1] / 2.0)?;
     (a.is_finite() && b.is_finite() && mid.is_finite()).then_some(([a, b], mid))
 }
 
@@ -197,6 +131,30 @@ fn material_outside(forward: Option<bool>) -> bool {
     forward == Some(false)
 }
 
+/// Each face's side as its label reads it: whether its shell uses the face along the natural
+/// normal of its surface. A shell's `forward` is about the face's NURBS form, and a mirrored
+/// body's form runs against its label, so it is turned to the label's. A face in no shell, or
+/// whose form does not evaluate, has no known side.
+fn label_forward(record: &Brep) -> Vec<Option<bool>> {
+    let mut forward = vec![None; record.faces.len()];
+    for shell in &record.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for of in faces {
+                if let Some(slot) = forward.get_mut(of.face as usize) {
+                    *slot = Some(of.forward);
+                }
+            }
+        }
+    }
+    for (i, slot) in forward.iter_mut().enumerate() {
+        *slot = match (*slot, solidcraft_kernel::query::face_form_turns(record, i)) {
+            (Some(forward), Some(turns)) => Some(forward != turns),
+            _ => None,
+        };
+    }
+    forward
+}
+
 /// The bores of one record: every round hole, and every obround slot, with its wall's extent.
 /// A countersink or chamfer at a hole's end counts towards its extent. Walls that close only
 /// part of the way round and are not a slot's end are left out: a fastener cannot follow them.
@@ -204,24 +162,24 @@ fn material_outside(forward: Option<bool>) -> bool {
 /// the answer is worth, and answering no bores would read as a body without holes.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] with `operation` [`OP`] when the record holds more than
-/// [`MAX_FACES`] faces.
-pub fn bores(record: &Record) -> Result<Vec<Bore>, SolidError> {
+/// [`Refused`] with `operation` [`OP`] when the record holds more than [`MAX_FACES`] faces.
+pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     if record.faces.len() > MAX_FACES {
-        return Err(SolidError::InvalidInput { operation: OP, reason: "a body of more than 20000 faces" });
+        return Err(Refused { operation: OP, reason: "a body of more than 20000 faces" });
     }
-    let edges: Vec<Option<([Vec3; 2], Vec3)>> = record.edges.iter().map(|e| edge_points(e.curve.as_ref(), e.interval)).collect();
+    let edges: Vec<Option<([Vec3; 2], Vec3)>> = record.edges.iter().map(|e| edge_points(Some(e.parameters()), e.interval)).collect();
+    let forward = label_forward(record);
     let mut walls = Vec::new();
     let mut cones = Vec::new();
-    for f in &record.faces {
-        match f.surface.as_ref() {
-            Some(Surface::Cylinder { frame, radius }) if material_outside(f.forward) => {
+    for (f, forward) in record.faces.iter().zip(forward) {
+        match &f.surface {
+            Surface::Cylinder { frame, radius } if material_outside(forward) => {
                 if let Some(w) = wall(f, frame, *radius, &edges) {
                     walls.push(w);
                 }
             }
-            Some(Surface::Cone { frame, radius_at_origin, half_angle })
-                if material_outside(f.forward) && radius_at_origin.is_finite() && half_angle.is_finite() =>
+            Surface::Cone { frame, radius_at_origin, half_angle }
+                if material_outside(forward) && radius_at_origin.is_finite() && half_angle.is_finite() =>
             {
                 if let Some((point, axis)) = frame_axis(frame)
                     && let Some(t) = frame_extent(f)
@@ -300,14 +258,14 @@ fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>
     }
     let (point, axis) = frame_axis(frame)?;
     let t = frame_extent(f)?;
-    let x = v3(frame.x_axis);
-    let y = v3(frame.y_axis);
+    let x = Vec3::from(frame.x_axis);
+    let y = Vec3::from(frame.y_axis);
     // The edges of the face's loops, each with how many times this face uses it.
     let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
     for l in &f.loops {
-        let Loop::Edges(edges) = l else { continue };
+        let Loop::Edges { edges } = l else { continue };
         for u in edges {
-            let n = uses.entry(u.edge).or_insert(0);
+            let n = uses.entry(u.edge as usize).or_insert(0);
             *n += 1;
         }
     }
@@ -336,7 +294,7 @@ fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>
     // The two sides on one diameter: the end of an obround slot.
     let angle = |p: Vec3| {
         let d = p - point;
-        det::atan2(d.dot(y), d.dot(x))
+        d.dot(y).atan2(d.dot(x))
     };
     let (Some(first), Some(second)) = (sides.first(), sides.get(1)) else {
         return None;
@@ -355,8 +313,8 @@ fn wall(f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec3; 2], Vec3)>
 
 /// The frame's axis: its origin, on the axis, and its unit z.
 pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
-    let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
-    let point = v3(frame.origin);
+    let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).normalized()?;
+    let point = Vec3::from(frame.origin);
     (point.is_finite() && axis.is_finite()).then_some((point, axis))
 }
 
@@ -376,7 +334,7 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     // needs positive) leaves the loops' bound to the domain alone.
     let mut whole = true;
     for l in &f.loops {
-        let Loop::Edges(edges) = l else { continue };
+        let Loop::Edges { edges } = l else { continue };
         for u in edges {
             let vs: Vec<Option<f64>> = match &u.pcurve {
                 Curve2::Spline { points, .. } => points.iter().map(|p| Some(p[1])).collect(),
@@ -464,7 +422,7 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
             let (lo, hi) = (m0.min(m1), m0.max(m1));
             let radius_at = |t: f64| {
                 let s = (w.point + w.axis * t - c.point).dot(c.axis);
-                c.radius_at_origin + s * det::tan(c.half_angle)
+                c.radius_at_origin + s * c.half_angle.tan()
             };
             let rim = NEAR.max(w.radius * 2e-3);
             // A countersink or chamfer opens out: the cone's far end is no narrower than its
@@ -495,7 +453,7 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
 /// through stack on the axis through the middle of the length they share.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] when the pass makes more than [`MAX_CROSSES`] comparisons:
+/// [`Refused`] when the pass makes more than [`MAX_CROSSES`] comparisons:
 /// there are too many nearly-coaxial holes for one answer, and the caller narrows the call
 /// with fewer bodies or diameter ranges.
 pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
@@ -674,10 +632,10 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         for run in runs {
             let mut layers: Vec<(Layer, Vec<usize>)> = Vec::new();
             for (t0, t1, m) in &run {
-                let (Some(h), Some(&(body, bi))) = (bore(*m), refs.get(*m)) else {
+                let (Some(h), Some(&(body, _))) = (bore(*m), refs.get(*m)) else {
                     continue;
                 };
-                let layer = Layer { body, bore: bi, d: h.d, t: [*t0, *t1], slot: h.slot };
+                let layer = Layer { body, d: h.d, t: [*t0, *t1], slot: h.slot };
                 match layers.last_mut() {
                     Some((l, ids)) if l.body == body => {
                         l.t[0] = l.t[0].min(layer.t[0]);
@@ -685,7 +643,6 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
                         if layer.d < l.d {
                             l.d = layer.d;
                             l.slot = layer.slot;
-                            l.bore = layer.bore;
                         }
                         ids.push(*m);
                     }
@@ -864,8 +821,8 @@ fn canonical(a: Vec3) -> Vec3 {
 }
 
 /// The refusal for too many comparisons.
-fn too_many() -> SolidError {
-    SolidError::invalid_input(OP, "too many nearly-coaxial holes: narrow the call with fewer bodies or diameter ranges")
+fn too_many() -> Refused {
+    Refused { operation: OP, reason: "too many nearly-coaxial holes: narrow the call with fewer bodies or diameter ranges" }
 }
 
 #[cfg(test)]
