@@ -2502,8 +2502,9 @@ impl OffsetExecutive {
     /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
     /// vertex the distance from it to the face's new surface (a point drop; a drop that
     /// finds nothing reads as no move, which keeps the vertex). (#24992) A touch whose walls
-    /// on both sides pass within the vertex's tolerance of the point of the new surface
-    /// nearest the vertex is kept whole, and noted (`kept_pinches`) for the edges' trims.
+    /// on both sides (a wall the operation moves too: its new surface) pass within the
+    /// vertex's tolerance of the point of the new surface nearest the vertex is kept whole,
+    /// and noted (`kept_pinches`) for the edges' trims.
     ///
     /// # Errors
     ///
@@ -2559,7 +2560,8 @@ impl OffsetExecutive {
         };
         // (#24992) whether the point of the new surface nearest the vertex lies on every wall
         // across the touch, each extended as the executive extends it far enough to reach
-        // that point (the walls stay; the face slides along them); the vertices where it does
+        // that point (a wall that stays: the face slides along it; a wall moved too: its new
+        // surface); the vertices where it does
         let mut met: Vec<VertexId> = Vec::new();
         let mut walls_meet =
             |k: &Kernel, b: &Brep, f: FaceId, v: VertexId, walls: &[FaceId]| -> Result<bool> {
@@ -2577,8 +2579,18 @@ impl OffsetExecutive {
                 let tolerance = b.vertex(v)?.tolerance;
                 let margin = 2.0 * foot.distance(p);
                 for &g in walls {
-                    let Some(wall) = crate::topology::face::p2::surface(b, g)? else {
-                        return Ok(false);
+                    // (#25285 review) a wall the operation moves too is checked on its new
+                    // surface, the one the result uses, not on the one it leaves
+                    let given = faces
+                        .iter()
+                        .position(|&h| h == g)
+                        .and_then(|i| surfaces.get(i));
+                    let wall = match given {
+                        Some(new) if moved.contains(&g) => new,
+                        _ => match crate::topology::face::p2::surface(b, g)? {
+                            Some(own) => own,
+                            None => return Ok(false),
+                        },
                     };
                     let extended = match super::reach::extended_by_margin(k, wall, margin) {
                         Ok(extended) => extended,
