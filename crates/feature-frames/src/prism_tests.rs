@@ -1,7 +1,7 @@
 //! The member and gusset tests that came with them from the kernel's prism tests.
 
-use solidcore::math::{Vec2, det};
-use solidcore::prism::profile::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2, Vec2};
+use solidcraft_math::prelude::*;
 
 /// The closed polygon through `pts` (the kernel prism tests' helper, which their other tests keep).
 fn polygon(pts: &[Vec2]) -> Loop2 {
@@ -14,12 +14,13 @@ mod member {
     use std::f64::consts::FRAC_1_SQRT_2;
 
     use crate::prism_member::{End, Member, Refusal, Side, axis, butt, extent, gap_moves, run_on, to_line, to_plane, to_point};
-    use solidcore::eval::Frame;
-    use solidcore::geom::vector3d::{Point3, Vec3};
-    use solidcore::math::Vec2;
+    use cad_values::{Plane as Frame, Vec2, Vec3};
+    use solidcraft_math::prelude::*;
+
+    type Point3 = Vec3;
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
-        Frame { origin: o, x_axis: x, y_axis: y }
+        Frame { origin: o.into(), x: x.into(), y: y.into() }
     }
 
     /// The plane through `o` with unit normal `n`: its x the unit vector square to `n` in the
@@ -27,7 +28,7 @@ mod member {
     fn plane(o: [f64; 3], n: [f64; 3]) -> Frame {
         let n = Vec3::new(n[0], n[1], n[2]);
         let up = if n.y.abs() > 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-        let x = (up - n * up.dot(n)).unitize().unwrap();
+        let x = (up - n * up.dot(n)).unitized().unwrap();
         let y = n.cross(x);
         frame(o, [x.x, x.y, x.z], [y.x, y.y, y.z])
     }
@@ -76,13 +77,13 @@ mod member {
         let far = Vec2::new(f64::NEG_INFINITY, m.lo.y);
         assert_eq!(parts(m.dir, m.length, far), Err(Refusal::Degenerate));
         let mut frame = m.frame.clone();
-        frame.origin[1] = f64::NAN;
+        frame.origin.y = f64::NAN;
         let r = Member::from_parts(frame, m.dir, m.length, m.lo, m.hi);
         assert_eq!(r, Err(Refusal::Degenerate));
         // a collapsed or skew section frame is refused, by along as by from_parts
         let mut flat = m.frame.clone();
-        flat.x_axis = [0.0; 3];
-        flat.y_axis = [0.0; 3];
+        flat.x = Vec3::ZERO;
+        flat.y = Vec3::ZERO;
         let r = Member::from_parts(flat.clone(), m.dir, m.length, m.lo, m.hi);
         assert_eq!(r, Err(Refusal::Degenerate));
         let (a, b) = (Point3::new(-20.0, 0.0, 0.0), Point3::new(80.0, 0.0, 0.0));
@@ -257,8 +258,7 @@ mod member {
 /// Curved face boundaries contribute their actual area and projected extent to contact checks.
 fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
     use crate::gusset::{conic_share, counter_clockwise, loop_signed_area, scalar_extent, seg_extent};
-    use solidcore::math::Vec2 as V;
-    use solidcore::prism::profile::{Loop2, Seg2};
+    use cad_values::Vec2 as V;
     use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
     // A clockwise circle is turned counter-clockwise and encloses exactly pi.
     let circle = Loop2 { segs: vec![Seg2::Arc { center: V::new(2., 0.), radius: 1., start: 0., sweep: -TAU }] };
@@ -287,7 +287,7 @@ fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
     // A parabola (w = 1) takes 2/3 of its control triangle; a hyperbola (w = cosh 1) takes
     // cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1; across w = 1 the share is continuous.
     assert!((conic_share(1.).unwrap() - 2. / 3.).abs() < 1e-15);
-    let (c, sh) = (det::cosh(1f64), det::sinh(1f64));
+    let (c, sh) = (1f64.cosh(), 1f64.sinh());
     assert!((conic_share(c).unwrap() - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12);
     for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
         assert!((conic_share(w).unwrap() - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8, "{w}");
@@ -304,40 +304,38 @@ fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
 
 #[test]
 fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
+    use crate::frame_data::SupportFrames;
     use crate::gusset::{self, Dimensions, Face, Placement};
-    use solidcore::eval::Frame;
-    use solidcore::math::Transform;
-    use solidcore::prism::profile::Region2;
+    use cad_values::{Plane as Frame, Region2, Vec3};
+
+    const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
     let rectangle =
         |x0, x1, y0, y1| Region2 { outer: polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]), holes: Vec::new() };
     let support = |plane: Frame, region| Face {
-        source: plane.clone(),
-        plane,
+        frames: SupportFrames { source: plane, plane, to_source: IDENTITY, to_author: IDENTITY, tolerance: 1e-7 },
         regions: vec![region],
-        to_source: Transform::IDENTITY,
-        to_author: Transform::IDENTITY,
-        tolerance: 1e-7,
     };
+    let frame = |x: [f64; 3], y: [f64; 3]| Frame { origin: Vec3::ZERO, x: x.into(), y: y.into() };
     // x = 0 faces +X; z = 0 faces +Z. Their joint runs along -Y.
-    let a = support(Frame { origin: [0.0; 3], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, rectangle(-20.0, 20.0, 0.0, 200.0));
-    let b = support(Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, rectangle(0.0, 200.0, -20.0, 20.0));
+    let a = support(frame([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), rectangle(-20.0, 20.0, 0.0, 200.0));
+    let b = support(frame([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), rectangle(0.0, 200.0, -20.0, 20.0));
     let dimensions = Dimensions { leg1: 100.0, leg2: 100.0, thickness: 6.0, relief: 0.0, clip: 0.0, offset: 5.0 };
     let plan = gusset::plan([&a, &b], dimensions, Placement::Center).unwrap();
-    assert_eq!(plan.plane.origin, [0.0, -5.0, 0.0]);
+    assert_eq!(plan.plane.origin, Vec3::new(0.0, -5.0, 0.0));
     assert_eq!((plan.start, plan.end), (-3.0, 3.0));
     // A right triangle of legs 100 has area 5000; each contact is 100 x 6.
-    assert!((plan.profile.signed_area().unwrap().value - 5000.0).abs() < 1e-9);
+    assert!((gusset::loop_signed_area(&plan.profile.outer).unwrap() - 5000.0).abs() < 1e-9);
     for contact in &plan.contacts {
-        assert!((contact.region.signed_area().unwrap().value - 600.0).abs() < 1e-9);
+        assert!((gusset::loop_signed_area(&contact.region.outer).unwrap() - 600.0).abs() < 1e-9);
     }
     let cut = gusset::plan([&a, &b], Dimensions { relief: 10.0, clip: 10.0, ..dimensions }, Placement::Positive).unwrap();
     assert_eq!((cut.start, cut.end), (0.0, 6.0));
     // Relief removes 10*10/2. Each tip removes 10*10/(2*sqrt(2)).
     let expected_area = 5000.0 - 50.0 - 100.0 / 2.0_f64.sqrt();
-    assert!((cut.profile.signed_area().unwrap().value - expected_area).abs() < 1e-9);
+    assert!((gusset::loop_signed_area(&cut.profile.outer).unwrap() - expected_area).abs() < 1e-9);
     for contact in &cut.contacts {
-        assert!((contact.region.signed_area().unwrap().value - 480.0).abs() < 1e-9);
+        assert!((gusset::loop_signed_area(&contact.region.outer).unwrap() - 480.0).abs() < 1e-9);
     }
     let negative = gusset::plan([&a, &b], dimensions, Placement::Negative).unwrap();
     assert_eq!((negative.start, negative.end), (-6.0, 0.0));

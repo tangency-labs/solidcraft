@@ -1,23 +1,19 @@
-//! The router's round-tube copes ([`crate::tube_cope_api::TubeCopes`]), as
-//! `solidcraft_kernel::tube_cope`: a tube's straight end cut to fit the outside cylinders of
-//! mating tubes, and the cut unwrapped as a 1:1 template.
+//! Round-tube copes on the record's values: a tube's straight end cut to fit the outside
+//! cylinders of mating tubes, and the cut unwrapped as a 1:1 template (`crate::tube_cope`).
 
-use solidcore_record::{Plane, Vec3};
-use solidcraft_kernel_api::OpKind;
-use crate::tube_cope_api::TubeCopes;
+use cad_values::{Plane, Vec3};
 
-pub use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
+use crate::ops::tube_cope as cope;
+
 pub use crate::tube_cope_api::{CopeFailed, CopeRefusal as Refusal, TemplateRefusal};
+pub use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
 
-use solidcraft_kernel::backend::Solidcore;
-
-/// The kernel that runs copes.
-fn kernel() -> Solidcore {
-    Solidcore
+fn failed(e: crate::Refused) -> CopeFailed {
+    CopeFailed(e.to_string())
 }
 
-/// The smallest joint sine a cope takes: the kernel's. This build holds solidcore only.
-pub const MIN_SINE: f64 = <Solidcore as TubeCopes>::MIN_SINE;
+/// The smallest joint sine a cope takes.
+pub const MIN_SINE: f64 = cope::MIN_SINE;
 
 /// The end of a swept path as a [`Terminal`]: from the section plane there (its normal along the
 /// path) and the straight length from it; `at_end` for the path's end.
@@ -25,31 +21,31 @@ pub const MIN_SINE: f64 = <Solidcore as TubeCopes>::MIN_SINE;
 /// # Errors
 /// The kernel's refusal of a plane that is not orthonormal or a length out of range.
 pub fn terminal_at(plane: &Plane, length: f64, at_end: bool) -> Result<Terminal, CopeFailed> {
-    kernel().terminal_at(plane, length, at_end)
+    cope::terminal_at(plane, length, at_end).map_err(failed)
 }
 
 /// Whether `t` is a usable end.
 #[must_use]
 pub fn terminal_ok(t: &Terminal) -> bool {
-    kernel().terminal_ok(t)
+    cope::terminal_ok(t)
 }
 
 /// Whether `m` is a usable mate cylinder.
 #[must_use]
 pub fn mate_ok(m: &Mate) -> bool {
-    kernel().mate_ok(m)
+    cope::mate_ok(m)
 }
 
 /// A box holding a straight swept piece from `a` to `b`, `pad` round it.
 #[must_use]
 pub fn line_box(a: Vec3, b: Vec3, pad: f64) -> Box3 {
-    kernel().line_box(a, b, pad)
+    cope::line_box(a, b, pad)
 }
 
 /// A box holding a circular bend from `a` about `center`, `pad` round it.
 #[must_use]
 pub fn arc_box(a: Vec3, center: Vec3, pad: f64) -> Box3 {
-    kernel().arc_box(a, center, pad)
+    cope::arc_box(a, center, pad)
 }
 
 /// Mate `m` fitted to end `t` of a tube of outside radius `radius` whose other swept pieces lie in
@@ -58,7 +54,7 @@ pub fn arc_box(a: Vec3, center: Vec3, pad: f64) -> Box3 {
 /// # Errors
 /// The kernel's refusal of an end, mate or radius out of range.
 pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<Result<Fit, Refusal>, CopeFailed> {
-    kernel().fit(t, radius, m, others)
+    cope::fit(t, radius, m, others).map_err(failed)
 }
 
 /// `cope` unwrapped from `seam` with at most `tolerance` mm of error in at most `max_segments`
@@ -67,20 +63,20 @@ pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<Resul
 /// # Errors
 /// The kernel's refusal of an end, radius, mate, seam or tolerance out of range.
 pub fn template(
-    cope: &Cope<'_>,
+    retained: &Cope<'_>,
     seam: f64,
     tolerance: f64,
     max_segments: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<Template, TemplateRefusal>, CopeFailed> {
-    kernel().template(cope, seam, tolerance, max_segments, cancelled)
+    cope::template(retained, seam, tolerance, max_segments, cancelled).map_err(failed)
 }
 
 /// Whether the two end cuts of one straight tube, reaching `start` and `end` mm in from its two
 /// ends, may cross within its straight `length`.
 #[must_use]
 pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
-    kernel().ends_cross(start, end, length)
+    cope::ends_cross(start, end, length)
 }
 
 #[cfg(test)]
