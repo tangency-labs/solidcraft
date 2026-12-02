@@ -179,8 +179,8 @@ The browser version of SolidCraft reads no policy.
 
 ## A settings profile for new people
 
-`SettingsProfile` deploys personal preferences that have no policy of their own, such as the view
-cube, the toolbar buttons, the Donate and Discord buttons, shortcuts and the theme. Set them up in
+`SettingsProfile` deploys personal preferences that have no policy of their own, such as the
+toolbar buttons, the Donate and Discord buttons, shortcuts and the theme. Set them up in
 SolidCraft, save them as a settings profile (Preferences, General, Settings profiles) and export
 it with `settings.profile.export` (or its Export button). Put the file where every computer can
 read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,

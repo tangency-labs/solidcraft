@@ -306,11 +306,11 @@ impl Layer {
 /// [`crate::theme_files::MAX_FOLLOW_PATH`] characters (the limit the template and the guide state,
 /// not bytes). None (with one log line) for anything else.
 fn profile_path(path: &str) -> Option<String> {
+    // Control characters (a newline included) are refused before trimming, as for `ThemeFile`.
+    let one_line = !path.chars().any(char::is_control);
     let path = path.trim();
-    let valid = !path.is_empty()
-        && path.chars().count() <= crate::theme_files::MAX_FOLLOW_PATH
-        && !path.chars().any(char::is_control)
-        && std::path::Path::new(path).is_absolute();
+    let valid =
+        one_line && !path.is_empty() && path.chars().count() <= crate::theme_files::MAX_FOLLOW_PATH && std::path::Path::new(path).is_absolute();
     if !valid {
         log::warn!("policy: {SETTINGS_PROFILE} is not an absolute path on one line; ignored");
         return None;
