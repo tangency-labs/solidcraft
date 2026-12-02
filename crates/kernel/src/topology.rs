@@ -363,6 +363,17 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// How many places round the faces' loops there are, over every face: each edge of an edge
+    /// loop, and one for a loop of one vertex.
+    pub fn loop_places(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => {
+                r.faces.iter().flat_map(|f| &f.loops).map(|l| if let brep::Loop::Edges { edges } = l { edges.len() } else { 1 }).sum()
+            }
+            BodyTopology::Held(t) => t.faces.iter().flatten().map(|l| if let TopoLoop::Edges(edges) = l { edges.len() } else { 1 }).sum(),
+        }
+    }
+
     /// Edge `e`'s uses: face, loop and position of each, the primary use first. `None` past the
     /// edges.
     pub fn edge_uses(self, e: usize) -> Option<Uses<'a>> {

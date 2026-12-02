@@ -21,7 +21,6 @@ impl AppearanceHost for SolveApp {
     fn appearance(&self) -> AppearanceSettings {
         let p = &self.preferences;
         AppearanceSettings {
-            accent: p.accent.clone(),
             color_vision: p.color_vision,
             theme: p.theme.clone(),
             theme_day: p.theme_day.clone(),
@@ -31,9 +30,8 @@ impl AppearanceHost for SolveApp {
         }
     }
     fn set_appearance(&mut self, settings: AppearanceSettings) {
-        let AppearanceSettings { accent, color_vision, theme, theme_day, theme_night, ui_font, ui_scale } = settings;
+        let AppearanceSettings { color_vision, theme, theme_day, theme_night, ui_font, ui_scale } = settings;
         let p = &mut self.preferences;
-        p.accent = accent;
         p.color_vision = color_vision;
         p.theme = theme;
         p.theme_day = theme_day;
@@ -97,17 +95,12 @@ impl AppearanceHost for SolveApp {
         theme_options_row(self, ui);
     }
     /// The theme options row edits a theme's options, so the browser badges the themes with some.
-    fn has_theme_options(&self) -> bool {
-        true
-    }
+    // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
     fn view_rows(&mut self, ui: &mut egui::Ui) {
         viewport_rows(self, ui);
     }
     fn has_view_rows(&self) -> bool {
         true
-    }
-    fn accent_accepted(&self) -> bool {
-        accent_accepted(active_theme_file(self))
     }
     /// A theme file another tool writes, reloaded when it changes (#7573); or the organization's
     /// (the `ThemeFile` policy), which the person cannot change. A locked `Theme` locks it too, so a

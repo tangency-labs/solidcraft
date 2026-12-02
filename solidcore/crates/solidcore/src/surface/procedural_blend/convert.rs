@@ -1174,6 +1174,11 @@ pub fn adopt_definitions(
             face: EntityRef::Face(face),
             eps,
         })?;
+        // the blend is its net with the definition over it, on the net's parameters: the UV
+        // trims the face's uses hold on the net (the record's, as the blend's own trims were
+        // written) are its trims still, so they are kept across the surface change, which
+        // drops them (`SetSurface`'s `ChangeGeometry`); the gaps it resets were the net's
+        let trims = take_uv_trims(b, face)?;
         crate::topology::face::p1::set_surface(
             k,
             b,
@@ -1182,6 +1187,40 @@ pub fn adopt_definitions(
             made,
             true,
         )?;
+        put_back_uv_trims(b, trims)?;
+    }
+    Ok(())
+}
+
+/// A face use's UV trim and the drop record beside it, as [`take_uv_trims`] takes them.
+type HeldTrim = (
+    crate::topology::EdgeuseId,
+    crate::curve::curve::Curve,
+    Option<Box<crate::surface::surface::p2::DropCurveFail<crate::topology::ObjectHandle>>>,
+);
+
+/// Takes the UV trims (and their drop records) off the uses of face `f`'s loops, on both of
+/// its face uses, for [`put_back_uv_trims`].
+fn take_uv_trims(b: &mut crate::topology::Brep, f: FaceId) -> Result<Vec<HeldTrim>> {
+    let mut held = Vec::new();
+    for eu in crate::topology::face::p4::upward_edgeuses(b, f, false, None)? {
+        let mate = crate::topology::edgeuse::p1::mate(b, eu)?;
+        for x in [Some(eu), mate].into_iter().flatten() {
+            let r = b.edgeuse_mut(x)?;
+            if let Some(c) = r.uv_trim_curve.take() {
+                held.push((x, c, r.drop_curve_fail.take()));
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// Gives each use the UV trim [`take_uv_trims`] took off it back, as it held it.
+fn put_back_uv_trims(b: &mut crate::topology::Brep, held: Vec<HeldTrim>) -> Result<()> {
+    for (eu, c, fail) in held {
+        let r = b.edgeuse_mut(eu)?;
+        r.uv_trim_curve = Some(c);
+        r.drop_curve_fail = fail;
     }
     Ok(())
 }

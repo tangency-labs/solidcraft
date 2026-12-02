@@ -251,7 +251,12 @@ Moore's test [9, 10]: if K(X) ⊆ X, X holds a root; if K(X) lies in the interio
 `blend::fillet_section::certificate::gn_enclose_over` runs this on the four foot parameters for
 every s in the span at once: the box starts from the hull of the guesses at the span's ends, the
 Jacobian is enclosed over the box, Y is the inverse of its midpoint (`inverse4`), and q is the row
-norm of I − Y F′(X) rounded up. When K(X) is strictly inside X and q < 1 the box is proved and
+norm of I − Y F′(X) rounded up; where that is not below 1, q is the same norm with each unknown
+weighed by its own scale (the reciprocal of its column's largest entry in the midpoint Jacobian,
+`geom::krawczyk::contraction_in`), where that is smaller. The unknowns can be on scales thousands
+apart (a torus's parameter a whole turn per unit beside a plane's in millimetres), and the plain
+row sums then add unlike units and stay over 1 however short the span. The theorem holds in any
+norm [9, 10], and the feet's coefficients are bounded in the norm q was taken in. When K(X) is strictly inside X and q < 1 the box is proved and
 intersected with K(X). When q < 1 but K(X) is not inside, the next box is sized from the
 contraction (radii (I − |C|)⁻¹ d, padded by half). When q ≥ 1 the span is too long for one
 preconditioner and nothing is proved. At most 8 Krawczyk steps run; there is no recursion.

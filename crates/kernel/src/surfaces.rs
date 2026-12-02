@@ -337,7 +337,8 @@ pub(crate) fn surface_body(r: &Brep) -> Result<Body> {
 /// `body` (made by an operation on `operands`) with the history that every face and edge is new to
 /// it.
 pub(crate) fn all_new(body: Body, operands: &[&Body]) -> Result<Body> {
-    let r = body.record();
+    // The operation's own record (solidcore's form of the body it made).
+    let r = body.kernel_record();
     let faces = vec![record::generated(Vec::new()); r.faces.len()];
     let h = record_history(r, operands.len(), faces, |_, _, _| Vec::new());
     body.with_history_counts(h, &record::counts(operands))
@@ -833,7 +834,8 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     if faces.is_empty() {
         return Err(invalid("no faces given"));
     }
-    let r = body.record();
+    // Solidcore's operation, on its own form of the body.
+    let r = body.kernel_record();
     let left: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !faces.contains(f)).map(|f| (f, false)).collect();
     if left.is_empty() {
         return Err(invalid("that would delete every face of the body"));
@@ -1011,7 +1013,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
-    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.record()) {
+    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.kernel_record()) {
         return Err(invalid(format!(
             "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
         )));
@@ -3153,6 +3155,70 @@ mod tests {
                         rings.len() == 2 && rings[0].abs() < 1e-9 && (rings[1] - 10.0).abs() < 1e-9 && strips == 2,
                         "{what}: rings at {rings:?}, {strips} strips"
                     );
+                }
+            }
+        }
+    }
+
+    /// A flat patch whose outline has a half circle: the 10 x 10 square with a half disc of radius 5
+    /// on its top side (the arc from (10, 10) over (5, 15) to (0, 10)). Thickened 2 (and half each
+    /// way), the solid is the prism of that outline, not of the chord polygon the arc spans.
+    /// Area A = 100 + 12.5 pi; volume = 2 A = 278.5398; centre of mass y = (100 * 5 + 12.5 pi *
+    /// (10 + 4 * 5 / (3 pi))) / A = 7.0082; surface = 2 A + 2 * (30 + 5 pi) = 369.9557 (two caps and
+    /// the walls, perimeter 30 + 5 pi); six faces (two caps, three line walls, one arc wall).
+    #[test]
+    fn thicken_a_patch_with_a_half_circle_edge_keeps_the_arc() {
+        use std::f64::consts::PI;
+        let (a, b, c) = (Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0));
+        let origin = Vec2::new(0.0, 0.0);
+        let segs = vec![
+            Seg2::Line { a: origin, b: a },
+            Seg2::Line { a, b },
+            Seg2::Arc { center: Vec2::new(5.0, 10.0), radius: 5.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: c, b: origin },
+        ];
+        let patch = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: Vec::new() }).unwrap();
+        let area = 100.0 + 12.5 * PI;
+        let cy = (100.0 * 5.0 + 12.5 * PI * (10.0 + 20.0 / (3.0 * PI))) / area;
+        for (symmetric, z0, z1) in [(true, -1.0, 1.0), (false, 0.0, 2.0)] {
+            let what = format!("symmetric {symmetric}");
+            let t = thicken(&patch, 2.0, symmetric).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(t.face_count(), 6, "{what}");
+            assert!(t.validity().is_empty(), "{what}: {:?}", t.validity());
+            let m = measure(&t).unwrap();
+            assert!(rel(m.volume, 2.0 * area) < 1e-9, "{what}: volume {} vs {}", m.volume, 2.0 * area);
+            assert!(rel(m.area, 2.0 * area + 2.0 * (30.0 + 5.0 * PI)) < 1e-9, "{what}: area {}", m.area);
+            assert!((m.centroid.y - cy).abs() < 1e-6 && (m.centroid.z - 0.5 * (z0 + z1)).abs() < 1e-9, "{what}: {:?}", m.centroid);
+            assert!(
+                (m.bbox.max.y - 15.0).abs() < 1e-6 && (m.bbox.min.z - z0).abs() < 1e-9 && (m.bbox.max.z - z1).abs() < 1e-9,
+                "{what}: {:?}",
+                m.bbox
+            );
+        }
+    }
+
+    /// A half-disc sector: radius 5, the arc of sweep pi from (5, 0) over (0, 5) to (-5, 0), closed by
+    /// the diameter through the centre. Area A = 12.5 pi = 39.2699. Thickened by t (one side, either
+    /// way, or half each way) the solid is the prism of the sector, volume t * A: 2 A = 78.5398 for 2
+    /// and 1e-3 A = 0.0392699 for 1e-3. Each variant is that volume or refused in words, never a
+    /// different volume reported valid.
+    #[test]
+    fn thicken_a_half_disc_sector_is_its_prism_or_refused() {
+        use std::f64::consts::PI;
+        let segs = vec![
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-5.0, 0.0), b: Vec2::new(5.0, 0.0) },
+        ];
+        let patch = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: Vec::new() }).unwrap();
+        let area = 12.5 * PI;
+        for (t, symmetric) in [(2.0, true), (2.0, false), (-2.0, false), (1e-3, true)] {
+            let what = format!("thickness {t} symmetric {symmetric}");
+            match thicken(&patch, t, symmetric) {
+                Err(e) => assert!(!e.to_string().is_empty(), "{what}: refused without words"),
+                Ok(body) => {
+                    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+                    let m = measure(&body).unwrap();
+                    assert!(rel(m.volume, t.abs() * area) < 1e-9, "{what}: volume {} vs {}", m.volume, t.abs() * area);
                 }
             }
         }

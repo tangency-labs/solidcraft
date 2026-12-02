@@ -5,7 +5,9 @@
 //! the reach found in neither order; faces meeting at an angle on one edge not flush; each
 //! contact's air direction, and a third part standing on a corner or lying over a butt joint
 //! cutting its run; a run passing a body closer than the tolerance asked but clear of it kept
-//! whole; an air direction of any finite size.
+//! whole; an air direction of any finite size; a blocker thinner than the tolerance cutting the
+//! run and one beside it leaving it whole; a thin blocker in the corner of large parts; the gap
+//! at a cut end.
 
 #![allow(
     clippy::unwrap_used,
@@ -332,7 +334,9 @@ fn a_third_part_standing_on_a_corner_cuts_its_run_and_one_clear_of_it_does_not()
             .unwrap()
     };
     let front = at_y(10.0);
-    let open = plate.open_stretches(front.run, front.air, TOL).unwrap();
+    let open = plate
+        .open_stretches(front.run, front.gap, front.air, TOL)
+        .unwrap();
     assert_eq!(open.len(), 2, "{open:?}");
     for (got, want) in sorted_lengths(open.iter().map(|o| o.run))
         .into_iter()
@@ -348,7 +352,9 @@ fn a_third_part_standing_on_a_corner_cuts_its_run_and_one_clear_of_it_does_not()
             .all(|p| p[0] <= -5.0 + 1e-6 || p[0] >= 5.0 - 1e-6));
     }
     let back = at_y(0.0);
-    let open = plate.open_stretches(back.run, back.air, TOL).unwrap();
+    let open = plate
+        .open_stretches(back.run, back.gap, back.air, TOL)
+        .unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     close(open[0].t[0], 0.0);
     close(open[0].t[1], 1.0);
@@ -367,7 +373,9 @@ fn a_part_lying_over_a_butt_joint_cuts_it_from_above() {
     for (got, want) in top.air.iter().zip([0.0, 0.0, 1.0]) {
         close(*got, want);
     }
-    let open = cover.open_stretches(top.run, top.air, TOL).unwrap();
+    let open = cover
+        .open_stretches(top.run, top.gap, top.air, TOL)
+        .unwrap();
     for (got, want) in sorted_lengths(open.iter().map(|o| o.run))
         .into_iter()
         .zip([10.0, 20.0])
@@ -376,7 +384,7 @@ fn a_part_lying_over_a_butt_joint_cuts_it_from_above() {
     }
     assert_eq!(open.len(), 2, "{open:?}");
     assert!(matches!(
-        cover.open_stretches(top.run, top.air, 0.0),
+        cover.open_stretches(top.run, top.gap, top.air, 0.0),
         Err(Error::Argument)
     ));
 }
@@ -387,7 +395,9 @@ fn a_run_passing_a_body_clear_of_it_is_open_however_close_the_tolerance_asked() 
     // it 0.005 off at x = 0, closer than tol but clear of the sphere: open all along.
     let sphere = make_sphere([0.0, 0.0, 0.0], 1.0).unwrap();
     let run = [[-10.0, 1.005, -0.1], [10.0, 1.005, -0.1]];
-    let open = sphere.open_stretches(run, [0.0, 0.0, 1.0], 0.01).unwrap();
+    let open = sphere
+        .open_stretches(run, [0.0, 0.0], [0.0, 0.0, 1.0], 0.01)
+        .unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     close(open[0].t[0], 0.0);
     close(open[0].t[1], 1.0);
@@ -398,11 +408,102 @@ fn an_air_direction_counts_for_its_way_only_whatever_its_size() {
     let (_, _, plate) = wall_and_plate();
     let run = [[-60.0, 10.0, 0.0], [60.0, 10.0, 0.0]];
     let h = std::f64::consts::FRAC_1_SQRT_2;
-    let unit = plate.open_stretches(run, [0.0, h, h], TOL).unwrap();
-    let huge = plate.open_stretches(run, [0.0, 1e200, 1e200], TOL).unwrap();
+    let unit = plate
+        .open_stretches(run, [0.0, 0.0], [0.0, h, h], TOL)
+        .unwrap();
+    let huge = plate
+        .open_stretches(run, [0.0, 0.0], [0.0, 1e200, 1e200], TOL)
+        .unwrap();
     assert_eq!((unit.len(), huge.len()), (2, 2), "{unit:?} {huge:?}");
     for (u, v) in unit.iter().zip(&huge) {
         close(u.t[0], v.t[0]);
         close(u.t[1], v.t[1]);
+    }
+}
+
+/// The front corner of the wall on the base (`wall_and_plate`): the wall's foot edge at y 10.
+fn front_corner() -> EdgeOnFace {
+    let (base, wall, _) = wall_and_plate();
+    *on_faces(&wall, &base, REACH)
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p[1] - 10.0).abs() < 1e-6))
+        .unwrap()
+}
+
+/// The stretches' extents along x, in order.
+fn xs(open: &[OpenStretch]) -> Vec<[f64; 2]> {
+    let mut v: Vec<[f64; 2]> = open
+        .iter()
+        .map(|o| {
+            let [a, b] = o.run;
+            [a[0].min(b[0]), a[0].max(b[0])]
+        })
+        .collect();
+    v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    v
+}
+
+#[test]
+fn a_blocker_thinner_than_the_tolerance_cuts_the_run_and_one_beside_it_does_not() {
+    // CodeRabbit on #24184: a body thinner than tol in the corner must not be passed over as a
+    // short piece; the same sliver standing 0.01 off the wall leaves the run whole.
+    let front = front_corner();
+    let tol = 1e-3;
+    let sliver = make_box([0.0, 10.0, 0.0], [1e-4, 10.0, 10.0]).unwrap();
+    let open = sliver
+        .open_stretches(front.run, front.gap, front.air, tol)
+        .unwrap();
+    let x = xs(&open);
+    assert_eq!(x.len(), 2, "{open:?}");
+    close(x[0][0], -60.0);
+    close(x[0][1], 0.0);
+    close(x[1][0], 1e-4);
+    close(x[1][1], 60.0);
+    let beside = make_box([0.0, 10.01, 0.0], [1e-4, 10.0, 10.0]).unwrap();
+    let open = beside
+        .open_stretches(front.run, front.gap, front.air, tol)
+        .unwrap();
+    let x = xs(&open);
+    assert_eq!(x.len(), 1, "{open:?}");
+    close(x[0][0], -60.0);
+    close(x[0][1], 60.0);
+}
+
+#[test]
+fn a_thin_blocker_in_the_corner_of_large_parts_cuts_the_run() {
+    // CodeRabbit on #24198: parts a million across take a tolerance near 1, and a blocker 1 wide
+    // and 3 high standing in their corner sits inside any standoff of 10 tol off the run.
+    let base = make_box([-1e6, -1e6, -1e4], [2e6, 2e6, 1e4]).unwrap();
+    let wall = make_box([-1e6, 0.0, 0.0], [2e6, 1e4, 1e5]).unwrap();
+    let blocker = make_box([-0.5, 1e4, 0.0], [1.0, 3.0, 3.0]).unwrap();
+    let front = *on_faces(&wall, &base, REACH)
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p[1] - 1e4).abs() < 1e-6))
+        .unwrap();
+    let open = blocker
+        .open_stretches(front.run, front.gap, front.air, 1.0)
+        .unwrap();
+    let x = xs(&open);
+    assert_eq!(x.len(), 2, "{open:?}");
+    close(x[0][1], -0.5);
+    close(x[1][0], 0.5);
+}
+
+#[test]
+fn a_cut_end_takes_the_run_s_gap_along_it() {
+    // The gap is linear along a straight contact: 1 at the run's start, 3 at its end; the plate
+    // cuts the 120 long run at x -5 and 5.
+    let (_, _, plate) = wall_and_plate();
+    let front = front_corner();
+    let [a, b] = front.run;
+    let gap = if a[0] < b[0] { [1.0, 3.0] } else { [3.0, 1.0] };
+    let open = plate
+        .open_stretches(front.run, gap, front.air, TOL)
+        .unwrap();
+    assert_eq!(open.len(), 2, "{open:?}");
+    for o in &open {
+        for (p, g) in o.run.iter().zip(o.gap) {
+            close(g, 1.0 + 2.0 * (p[0] + 60.0) / 120.0);
+        }
     }
 }

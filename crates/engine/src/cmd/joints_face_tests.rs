@@ -1,8 +1,9 @@
 //! Joint origins found by their face's name: a part jointed to a hole stays on it, on the same
 //! side and turned the same way, as the design's parameters change.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::{Snap, XRef};
 use solidcraft_geom::prelude::*;
 

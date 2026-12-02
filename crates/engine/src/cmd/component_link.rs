@@ -37,8 +37,12 @@ use crate::{EngineError, Result, Session};
 
 #[path = "component_extract.rs"]
 mod extract;
+pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
+
+#[path = "robot_links.rs"]
+pub(super) mod robot_links;
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
@@ -1306,6 +1310,8 @@ struct SourceProperties {
     /// Resolved authored overrides, by the face index in this imported body.
     faces: Vec<(usize, solidcraft_doc::appearance::Look)>,
     threads: Vec<solidcraft_doc::ThreadInfo>,
+    /// The design shows this body hidden: Insert Design places it hidden too (#25107).
+    hidden: bool,
 }
 
 /// What a linked file last gave, by the file: digests of its bytes, of the STEP text it gave and
@@ -2255,7 +2261,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 .filter_map(|(index, look)| names.get(index).map(|name| (name.clone(), look)))
                 .collect();
             let faces = carried.iter().enumerate().filter_map(|(index, name)| authored.get(name).map(|look| (index, look.clone()))).collect();
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new() }
+            let hidden = !part.body_visible(&source.name);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -2615,6 +2622,37 @@ fn inherit_faces(
     (inherited, changed)
 }
 
+/// The bodies the link feature `feature` made that are still in the model, each with the slot of
+/// the linked body it came from.
+fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
+    let state = s.model.state();
+    let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
+    if let Some(r) = s.model.result(feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale) {
+        let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+        let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
+        made.into_iter().zip(slots).filter(|(name, _)| alive.contains(name.as_str())).collect()
+    } else {
+        let names: Vec<String> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+        let slots = s.doc.feature(feature).map(|f| f.body_name_slots(names.len())).unwrap_or_default();
+        names.into_iter().zip(slots).collect()
+    }
+}
+
+/// Hides each body of a newly linked component whose source body the design saved hidden, as
+/// opening the design shows it (#25107). Only a new link: Update Links keeps the eyes set here.
+fn hide_hidden_sources(s: &mut Session, feature: u64, sources: &[SourceProperties]) {
+    let mut hid = false;
+    for (name, slot) in linked_body_slots(s, feature) {
+        if sources.get(slot).is_some_and(|source| source.hidden) && !s.visibility.hidden_bodies.contains(&name) {
+            s.visibility.hidden_bodies.push(name);
+            hid = true;
+        }
+    }
+    if hid {
+        s.refresh_display();
+    }
+}
+
 /// Apply properties after evaluation has resolved body-name collisions. Last inherited
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
@@ -2628,19 +2666,7 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     let mut changed = if has_linked_material_copy(&s.doc) { consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)? } else { false };
     prune_candidates.extend(link_inherited_linked_copies(&s.doc));
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
-    let body_slots: Vec<(String, usize)> = {
-        let state = s.model.state();
-        let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.as_str()).collect();
-        if let Some(r) = s.model.result(link.feature).filter(|r| r.error.is_none() && !r.skipped && !r.stale) {
-            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.clone()).collect();
-            let slots = s.doc.feature(link.feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
-            made.into_iter().zip(slots).filter(|(name, _)| alive.contains(name.as_str())).collect()
-        } else {
-            let names: Vec<String> = state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.clone()).collect();
-            let slots = s.doc.feature(link.feature).map(|f| f.body_name_slots(names.len())).unwrap_or_default();
-            names.into_iter().zip(slots).collect()
-        }
-    };
+    let body_slots = linked_body_slots(s, link.feature);
     let mut inherited = link.inherited.clone();
     inherited.resize(sources.len(), LinkedBodyProperties::default());
     let threads = if sources.iter().any(|source| !source.threads.is_empty()) {
@@ -3122,6 +3148,7 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         warnings.push("the linked design has no joints to carry: the occurrence is rigid".to_string());
     }
     inherit_properties(s, comp, &properties)?;
+    hide_hidden_sources(s, id, &properties);
     add_design_images(s, comp, &name, images)?;
     s.refresh();
     let st = s.model.state();
@@ -5903,6 +5930,34 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
         run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    /// #25107: a design inserted as a component keeps the bodies it saved hidden hidden, as
+    /// opening it does, and so does a copy of that component pasted from it.
+    #[test]
+    fn inserted_design_keeps_the_bodies_it_saved_hidden() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-hidden-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut source, "solid.box", json!({"length": 4, "width": 4, "height": 4, "x": 30, "body_name": "Helper"}));
+        run(&mut source, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut source, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        let bodies: Vec<String> = serde_json::from_value(inserted["bodies"].clone()).unwrap();
+        let shown: Vec<&String> = bodies.iter().filter(|b| s.body_visible(b)).collect();
+        assert_eq!(shown.len(), 1, "only the plate is shown: {bodies:?} {:?}", s.visibility.hidden_bodies);
+        let comp = inserted["component"].as_u64().unwrap();
+        for command in ["occurrence.copy", "component.paste_new"] {
+            let before: std::collections::HashSet<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            run(&mut s, command, json!({"component": comp, "translate": [0, 50, 0]}));
+            let added: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| !before.contains(n)).collect();
+            let shown: Vec<&String> = added.iter().filter(|b| s.body_visible(b)).collect();
+            assert_eq!((added.len(), shown.len()), (2, 1), "{command}: {added:?} {:?}", s.visibility.hidden_bodies);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn volume(s: &mut Session) -> f64 {
