@@ -141,8 +141,22 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
         return None;
     }
     let input = read(rec)?;
+    let (rounds, round_of) = picked_rounds(&input, picked, radii)?;
+    let (endings, ending_at) = endings(&input, &rounds, &round_of)?;
+    if !clear(&input, &rounds, &endings, &ending_at) {
+        return None;
+    }
+    build(k, &input, &rounds, &round_of, &endings, &ending_at)
+}
+
+/// The picked edges' rounds, and each input edge's place among them.
+fn picked_rounds(
+    input: &Input<'_>,
+    picked: &[u32],
+    radii: &[f64],
+) -> Option<(Vec<Picked>, Vec<Option<usize>>)> {
     let mut rounds: Vec<Picked> = Vec::with_capacity(picked.len());
-    let mut round_of: Vec<Option<usize>> = vec![None; rec.edges.len()];
+    let mut round_of: Vec<Option<usize>> = vec![None; input.rec.edges.len()];
     for (i, &e) in picked.iter().enumerate() {
         let radius = *radii.get(if radii.len() == 1 { 0 } else { i })?;
         let slot = round_of.get_mut(e as usize)?;
@@ -150,7 +164,7 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
             return None;
         }
         *slot = Some(i);
-        let edge = rec.edges.get(e as usize)?;
+        let edge = input.rec.edges.get(e as usize)?;
         if !matches!(edge.curve, r::Curve::Line { .. }) || edge.nurbs.is_some() {
             return None;
         }
@@ -186,11 +200,73 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
             round,
         });
     }
-    let (endings, ending_at) = endings(&input, &rounds, &round_of)?;
-    if !clear(&input, &rounds, &endings, &ending_at) {
+    Some((rounds, round_of))
+}
+
+/// (#23551) The places in `picked` of the rounds that have no length at `radii`: both ends are
+/// corners of three rounds whose balls are one ball (a plate's upright edge at half its
+/// thickness). `None` unless every round is one [`round`] reads, at least one is such a short
+/// round, each short is convex, no corner holds two, and the three planes at each short's
+/// corners are square to each other.
+pub(crate) fn full_round_shorts(
+    rec: &r::Brep,
+    picked: &[u32],
+    radii: &[f64],
+) -> Option<Vec<usize>> {
+    if picked.is_empty() || !(radii.len() == 1 || radii.len() == picked.len()) {
         return None;
     }
-    build(k, &input, &rounds, &round_of, &endings, &ending_at)
+    let input = read(rec)?;
+    let (rounds, round_of) = picked_rounds(&input, picked, radii)?;
+    let (endings, ending_at) = endings(&input, &rounds, &round_of)?;
+    let corner_at = |v: u32| -> Option<(&[usize; 3], x::V3)> {
+        match &endings
+            .get(ending_at.get(v as usize).copied().flatten()?)?
+            .end
+        {
+            EndAt::Corner { rounds, ball } => Some((rounds, *ball)),
+            EndAt::Open { .. } => None,
+        }
+    };
+    let mut shorts = Vec::new();
+    for (i, rd) in rounds.iter().enumerate() {
+        if let (Some((_, a)), Some((_, b))) = (corner_at(rd.va), corner_at(rd.vb)) {
+            if same_point(a, b, rd.round.radius()) {
+                shorts.push(i);
+            }
+        }
+    }
+    if shorts.is_empty() {
+        return None;
+    }
+    for &i in &shorts {
+        let rd = rounds.get(i)?;
+        if !rd.round.convex() {
+            return None;
+        }
+        for v in [rd.va, rd.vb] {
+            let (three, _) = corner_at(v)?;
+            if three.iter().filter(|q| shorts.contains(q)).count() > 1 {
+                return None;
+            }
+            // the three planes are square to each other exactly when each round's edge is
+            // square to the plane it does not lie on
+            let at = input.point(v)?;
+            for q in three {
+                let rq = rounds.get(*q)?;
+                let own = rq.uses.map(|u| u.face);
+                let third = three
+                    .iter()
+                    .filter_map(|o| rounds.get(*o))
+                    .flat_map(|o| o.uses)
+                    .map(|u| u.face)
+                    .find(|f| !own.contains(f))?;
+                let (plane, outward) = input.plane(third)?;
+                rq.round.open_end(at, plane, outward)?;
+            }
+        }
+    }
+    Some(shorts)
 }
 
 /// The record read for the rounds, `None` for anything but one solid of faces.
@@ -1068,6 +1144,53 @@ fn replane(
     Some(())
 }
 
+/// A body's copy, its record, the record's order and the picked edges' record indices.
+type Recorded = (Brep, r::Brep, solidcore_convert::brep::Order, Vec<u32>);
+
+/// `b`'s record, read off a copy (making it fills in missing trims, which the sessions would
+/// otherwise not see), with the copy, its order and `picked`'s record indices.
+///
+/// # Errors
+/// A cancellation, and the kernel's failures copying `b`.
+fn record_of(k: &mut Kernel, b: &Brep, picked: &[EdgeId]) -> solidcore::Result<Option<Recorded>> {
+    let mut copy = brep_copy(k, b)?;
+    if copy.edge_list().len() != b.edge_list().len() {
+        return Ok(None);
+    }
+    let (rec, order) = match to_record(k, &mut copy) {
+        Ok(x) => x,
+        Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    // the copy lists its edges as `b` does, each at the place of the one it copies
+    let at: Option<Vec<u32>> = picked
+        .iter()
+        .map(|e| {
+            let place = b.edge_list().iter().position(|x| x == e)?;
+            let copied = copy.edge_list().get(place)?;
+            order
+                .edges
+                .iter()
+                .position(|x| x == copied)
+                .and_then(|p| u32::try_from(p).ok())
+        })
+        .collect();
+    Ok(at.map(|at| (copy, rec, order, at)))
+}
+
+/// [`full_round_shorts`] on the kernel's body, `picked` its edges.
+///
+/// # Errors
+/// A cancellation while reading the body.
+pub(super) fn full_round_shorts_on(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    radii: &[f64],
+) -> solidcore::Result<Option<Vec<usize>>> {
+    Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| full_round_shorts(&rec, &at, radii)))
+}
+
 /// The rounds on the kernel's body `b`: the edges `picked` rounded with `radii` (one, or one per
 /// edge) as [`round`] builds them, every entity the result keeps from `b` carrying `b`'s
 /// attributes, and the faces the rounds made. `None` where [`round`] does not cover them, `b`
@@ -1081,31 +1204,7 @@ pub(super) fn round_on(
     picked: &[EdgeId],
     radii: &[f64],
 ) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
-    // the record is read off a copy: making it fills in missing trims, which the sessions
-    // would otherwise not see
-    let mut copy = brep_copy(k, b)?;
-    if copy.edge_list().len() != b.edge_list().len() {
-        return Ok(None);
-    }
-    let (rec, order) = match to_record(k, &mut copy) {
-        Ok(x) => x,
-        Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    // the copy lists its edges as `b` does, each at the place of the one it copies
-    let Some(at): Option<Vec<u32>> = picked
-        .iter()
-        .map(|e| {
-            let place = b.edge_list().iter().position(|x| x == e)?;
-            let copied = copy.edge_list().get(place)?;
-            order
-                .edges
-                .iter()
-                .position(|x| x == copied)
-                .and_then(|p| u32::try_from(p).ok())
-        })
-        .collect()
-    else {
+    let Some((copy, rec, order, at)) = record_of(k, b, picked)? else {
         return Ok(None);
     };
     let Some(rounded) = round(k, &rec, &at, radii) else {
