@@ -7,4 +7,9 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-pub use solidcore::prism::circles::{Circle, note_beside, same_circle};
+use cad_values::Vec2;
+
+pub use solidcraft_kernel::affine::{note_beside, same_circle};
+
+/// A circle in the flat: its centre and its radius.
+pub type Circle = (Vec2, f64);

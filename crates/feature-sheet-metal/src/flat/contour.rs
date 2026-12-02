@@ -215,7 +215,7 @@ fn shifted_crossing(a: Shifted, b: Shifted, corner: Vec2) -> Option<Vec2> {
             let along = (dd + r0 * r0 - r1 * r1) / (2.0 * dist);
             let h2 = r0 * r0 - along * along;
             (h2 >= 0.0).then(|| {
-                let u = between.over(dist);
+                let u = between / dist;
                 let (mid, across) = (c0 + u * along, u.perp() * h2.sqrt());
                 nearest([mid + across, mid - across])
             })

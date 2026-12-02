@@ -72,9 +72,9 @@ pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f
     let side = if (centre - m).dot(e.perp()) < 0.0 { -1.0 } else { 1.0 };
     let n = e.perp() * side;
     // Along `n`: where `a` ends, and where `common` begins and ends (holes lie inside an outline).
-    let (_, far) = a.extent_along(n, REACH)?;
+    let (_, far) = solidcraft_kernel::affine::region_extent_along(a, n, REACH)?;
     let (lo, hi) = common.iter().try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
-        let (l, h) = r.extent_along(n, REACH)?;
+        let (l, h) = solidcraft_kernel::affine::region_extent_along(r, n, REACH)?;
         Some((lo.min(l), hi.max(h)))
     })?;
     Some(((far - lo).max(0.0), (hi - lo).max(0.0)))

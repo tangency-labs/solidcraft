@@ -2,10 +2,10 @@
 //! affine maps as row-vector matrices, points, axes and lines through them, reaches along a
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind};
 
-pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, Matrix, OffsetQuad};
+pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -313,6 +313,22 @@ pub fn loop_circle(lp: &Loop2) -> Option<(Vec2, f64)> {
 pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.loop_holds(lp, p),
+    }
+}
+
+/// Where the closed loop `a` lies against `b`, two loops within `tol` of each other counting as
+/// meeting: `None` where the kernel cannot decide.
+pub fn loop_placement(a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_placement(a, b, tol),
+    }
+}
+
+/// How far `region` reaches along the unit `d`, each end within `eps`: `None` for a malformed
+/// region or direction.
+pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.region_extent_along(region, d, eps),
     }
 }
 

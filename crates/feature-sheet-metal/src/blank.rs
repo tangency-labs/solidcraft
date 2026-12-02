@@ -79,7 +79,7 @@ fn perp(v: Vec2) -> Vec2 {
     Vec2::new(-v.y, v.x)
 }
 
-fn Vec2::from_angle(rad: f64) -> Vec2 {
+fn from_angle(rad: f64) -> Vec2 {
     Vec2::new(rad.cos(), rad.sin())
 }
 

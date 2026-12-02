@@ -355,7 +355,7 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
         Seg2::Arc { center, radius, start, sweep } => {
             let mut pts = vec![s.start(), s.end()];
             // Any way of some length, however small: along one of none, the ends answer.
-            for w in ways.iter().filter(|w| w.len() > 0.0).map(|w| w.over(w.len())) {
+            for w in ways.iter().filter(|w| w.len() > 0.0).map(|w| w / w.len()) {
                 pts.extend([w, -w].into_iter().filter(|d| on_arc(*d, start, sweep)).map(|d| center + d * radius));
             }
             pts
@@ -1281,7 +1281,7 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
     if !qa.iter().copied().collect::<Box2>().inflated(margin).meets(&qb.iter().copied().collect::<Box2>()) {
         return true;
     }
-    let Some(across) = (e - s).normalized().map(Planar::perp) else {
+    let Some(across) = (e - s).normalized().map(Vec2Geom::perp) else {
         return false;
     };
     let side = |p: &Vec2| (*p - s).dot(across);
