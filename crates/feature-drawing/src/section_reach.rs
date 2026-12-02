@@ -12,9 +12,8 @@
 //! ([`covered_on_both_sides`]) and so which of a jog's edges is drawn, clipped or left out
 //! ([`jog_edge`]).
 
-use solidcraft_kernel_api::Vec3;
-
-use crate::vec::{PaperVec, cross3};
+use cad_values::Vec3;
+use solidcraft_math::prelude::*;
 
 /// How far a box with half sizes `half` (its centre at the origin, its sides along the axes)
 /// reaches along the direction `axis`: the sum of each half size times the size of the
@@ -71,20 +70,20 @@ impl CutPlane {
     /// The plane's normal, `x` x `y`.
     #[must_use]
     pub fn normal(&self) -> Vec3 {
-        cross3(self.x, self.y)
+        self.x.cross(self.y)
     }
 
     /// How far `p` lies along the cut's depth from the plane's origin.
     #[must_use]
     pub fn depth(&self, p: Vec3) -> f64 {
-        p.distance_along(self.origin, self.y)
+        (p - self.origin).dot(self.y)
     }
 
     /// Whether `p` lies past the middle of this plane's segment from its origin to `end`
     /// (measured along `x`): for a jog, whether `p` is on the side of the leg after it.
     #[must_use]
     pub fn past_middle(&self, p: Vec3, end: Vec3) -> bool {
-        p.distance_along(self.origin, self.x) > 0.5 * end.distance_along(self.origin, self.x)
+        (p - self.origin).dot(self.x) > 0.5 * (end - self.origin).dot(self.x)
     }
 
     /// The lowest height above the plane (along its normal) of the box with centre `centre`
@@ -92,7 +91,7 @@ impl CutPlane {
     #[must_use]
     pub fn box_lowest(&self, centre: Vec3, half: [f64; 3]) -> f64 {
         let n = self.normal();
-        centre.distance_along(self.origin, n) - box_reach(half, [n.x, n.y, n.z])
+        (centre - self.origin).dot(n) - box_reach(half, [n.x, n.y, n.z])
     }
 
     /// The depths the box with centre `centre` and half sizes `half` spans, low then high.
@@ -109,7 +108,7 @@ impl CutPlane {
 #[must_use]
 pub fn faces_out_of(cut: &CutPlane, face: &CutPlane, tol: f64) -> bool {
     let n = cut.normal();
-    face.normal().dot(n) <= -FACING && face.origin.distance_along(cut.origin, n).abs() <= tol
+    face.normal().dot(n) <= -FACING && (face.origin - cut.origin).dot(n).abs() <= tol
 }
 
 /// The depth span (on `first`, the cutting line's first plane) of the material a face of a
@@ -119,7 +118,7 @@ pub fn faces_out_of(cut: &CutPlane, face: &CutPlane, tol: f64) -> bool {
 /// span of depths, low then high. A wall can cover only part of the jog's edge.
 #[must_use]
 pub fn spans_at_jog(face: &CutPlane, segments: impl IntoIterator<Item = [[f64; 2]; 2]>, at: Vec3, first: &CutPlane, tol: f64) -> Vec<[f64; 2]> {
-    let x = at.distance_along(face.origin, face.x);
+    let x = (at - face.origin).dot(face.x);
     let shift = first.depth(face.origin);
     segments
         .into_iter()
@@ -263,7 +262,7 @@ pub fn jog_edge(ends: [f64; 2], covered: &[[f64; 2]], tol: f64) -> JogEdge {
 #[must_use]
 pub fn close_short_segments(points: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = points.to_vec();
-    let length = |a: [f64; 2], b: [f64; 2]| f64::hypot(b[0] - a[0], b[1] - a[1]);
+    let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
     let mut i = 1;
     // Segment `i - 1` to `i`; inner segments only (both ends are inner points).
     while i + 1 < out.len() {
@@ -295,7 +294,7 @@ pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
     inner
         .windows(2)
         .filter_map(|w| match *w {
-            [a, b] => Some(f64::hypot(b[0] - a[0], b[1] - a[1])),
+            [a, b] => Some((b[0] - a[0]).hypot(b[1] - a[1])),
             _ => None,
         })
         .filter(|length| *length <= tol)
@@ -318,7 +317,7 @@ pub fn accumulated_step(points: &[[f64; 2]], tol: f64) -> Option<f64> {
             .unwrap_or_default()
             .windows(2)
             .filter_map(|w| match *w {
-                [a, b] => Some(f64::hypot(b[0] - a[0], b[1] - a[1])),
+                [a, b] => Some((b[0] - a[0]).hypot(b[1] - a[1])),
                 _ => None,
             })
             .collect()
@@ -343,7 +342,7 @@ fn join_straight_runs(points: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
         if let [.., before, last] = out.as_slice() {
             let (u, v) = ([last[0] - before[0], last[1] - before[1]], [p[0] - last[0], p[1] - last[1]]);
             let along = u[0] * v[0] + u[1] * v[1];
-            let across = (u[0] * v[1] - u[1] * v[0]) / f64::hypot(u[0], u[1]).max(f64::MIN_POSITIVE);
+            let across = (u[0] * v[1] - u[1] * v[0]) / u[0].hypot(u[1]).max(f64::MIN_POSITIVE);
             if along > 0.0 && across.abs() <= tol {
                 out.pop();
             }
