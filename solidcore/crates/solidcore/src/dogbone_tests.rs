@@ -902,7 +902,7 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
 /// tangent within rounding touches the wall, and one wholly behind the corner still misses it.
 #[test]
 fn a_far_circle_keeps_its_chord_and_a_tangent_one_touches() {
-    let far = 2f64.powi(27);
+    let far = 134_217_728.0; // 2^27
     assert_eq!(
         wall_chord(Vec3::X * far, Vec3::X, 1.0),
         Some((far - 1.0, far + 1.0))
