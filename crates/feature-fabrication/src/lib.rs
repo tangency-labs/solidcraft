@@ -9,3 +9,7 @@ pub mod machinability;
 pub mod ops;
 pub mod plate_contact;
 pub mod tab_slot;
+pub mod dogbone_body;
+pub mod finger_joint_body;
+pub mod machinability_body;
+pub mod tab_slot_body;

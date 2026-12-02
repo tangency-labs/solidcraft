@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-math = { workspace = true }
+serde = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-convert = { workspace = true }
 solidcore = { workspace = true }
