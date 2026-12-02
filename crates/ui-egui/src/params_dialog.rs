@@ -62,6 +62,9 @@ pub struct ParamsDialog {
     /// Expressions applied and still computing off the window thread, by parameter name: their
     /// rows show them until the change is in.
     pub(crate) applying: std::collections::BTreeMap<String, String>,
+    /// OK was pressed while a deferred `parameters.change` is still computing: keep the dialog
+    /// open until it finishes so any refusal stays visible here, and close once it succeeds.
+    pub(crate) close_after_apply: bool,
     /// Comments being edited, by parameter name.
     pub comments: std::collections::BTreeMap<String, String>,
     /// A parameter being renamed: (old name, new name).
@@ -527,9 +530,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // put back what was applied live (#15377); the close button keeps it, as closing the window
     // the usual way never loses an edit.
     let (closed, action) = outcome;
-    let applied = commit_pending(app, &mut d, &all, live_choice, action);
+    let deferred_settled = d.close_after_apply && d.applying.is_empty() && app.computing_since().is_none() && app.deferred_queue.is_empty();
+    if deferred_settled {
+        d.close_after_apply = false;
+    }
+    let commit_action = if action == ui_kit::Action::None && deferred_settled && d.error.is_none() { ui_kit::Action::Ok } else { action };
+    let applied = commit_pending(app, &mut d, &all, live_choice, commit_action);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
-    let close = closed || cancelled || (action == ui_kit::Action::Ok && applied);
+    let close = closed || cancelled || (commit_action == ui_kit::Action::Ok && applied);
     // Each cell owns fresh Enter from raw events. The panel itself must not submit on
     // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
     // the filter, rename and comment fields still see Enter first to give up focus.
@@ -1221,18 +1229,36 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
 }
 
-/// Run a `parameters.change` as the timeline's commands run (#6777): a rebuild that takes a while
-/// computes off the window thread, which goes on drawing meanwhile, and its rows show the
-/// expressions being applied until the change is in.
-fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(), String> {
-    let applying: Vec<(String, String)> = match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
+fn change_entries(params: &Value) -> Vec<(String, String)> {
+    match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
         (Some(name), Some(expression)) => vec![(name.to_owned(), expression.to_owned())],
         _ => params
             .get("changes")
             .and_then(Value::as_object)
             .map(|changes| changes.iter().filter_map(|(name, e)| Some((name.clone(), e.as_str()?.to_owned()))).collect())
             .unwrap_or_default(),
-    };
+    }
+}
+
+/// Record the outcome of an off-thread `parameters.change` in the open dialog so a refusal keeps
+/// the dialog open with its error and restores the rejected drafts instead of closing silently.
+pub(crate) fn deferred_change_finished(app: &mut SolveApp, params: &Value, error: Option<&str>) {
+    let Some(d) = app.params.as_mut() else { return };
+    if let Some(error) = error {
+        d.error = Some(error.to_owned());
+        d.close_after_apply = false;
+        for (name, expr) in change_entries(params) {
+            d.editing.entry(name.clone()).or_insert(expr);
+            d.applying.remove(&name);
+        }
+    }
+}
+
+/// Run a `parameters.change` as the timeline's commands run (#6777): a rebuild that takes a while
+/// computes off the window thread, which goes on drawing meanwhile, and its rows show the
+/// expressions being applied until the change is in.
+fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(), String> {
+    let applying = change_entries(&params);
     app.run_heavy("parameters.change", params)?;
     if app.computing_since().is_some() || !app.deferred_queue.is_empty() {
         d.applying.extend(applying);
@@ -1356,6 +1382,10 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
     if action != ui_kit::Action::Ok {
         return true;
     }
+    if !d.applying.is_empty() {
+        d.close_after_apply = true;
+        return false;
+    }
     let comments: Vec<(String, String)> =
         rows.iter().filter_map(|r| d.comments.get(&r.name).filter(|c| **c != r.comment).map(|c| (r.name.clone(), c.clone()))).collect();
     for (name, comment) in comments {
@@ -1367,16 +1397,23 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
     }
     if let Some((old, new)) = d.renaming.clone() {
         let trimmed = new.trim();
-        if !trimmed.is_empty() && trimmed != old {
-            let mut steps = vec![("parameters.rename", json!({"name": old, "new_name": trimmed}))];
-            if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
-                steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
-            }
-            if let Err(error) = run_as_one(app, &steps) {
+        let promoting = d.redesign.naming.as_ref().is_some_and(|(name, _, _)| name == &old);
+        if trimmed != old || promoting {
+            if let Err(error) = redesign::validate_name(app, &old, trimmed, promoting) {
                 d.error = Some(error);
                 return false;
             }
-            redesign::renamed(app, d, &old, trimmed);
+            if trimmed != old {
+                let mut steps = vec![("parameters.rename", json!({"name": old, "new_name": trimmed}))];
+                if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
+                    steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
+                }
+                if let Err(error) = run_as_one(app, &steps) {
+                    d.error = Some(error);
+                    return false;
+                }
+                redesign::renamed(app, d, &old, trimmed);
+            }
         }
         d.renaming = None;
     }
@@ -2764,11 +2801,18 @@ mod tests {
         assert!(h.app.params.is_none());
         assert_eq!(h.app.session.doc.param("w").unwrap().comment, "main width");
 
-        // 4. Uncommitted Name edit committed on OK, or refused on duplicate name.
+        // 4. Uncommitted Name edit committed on OK, or refused on empty / duplicate name.
         reopen(&mut h);
         h.frames(30);
         h.run(&json!([
-            {"click":{"handle":"param:name:w"},"double":true}, {"key":"A","cmd":true}, {"text":"h"}
+            {"click":{"handle":"param:name:w"},"double":true}, {"key":"A","cmd":true}, {"key":"Backspace"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.error.is_some()), "empty rename keeps dialog open with error");
+        assert!(h.app.session.doc.param("w").is_some(), "original parameter kept when rename is empty");
+        h.run(&json!([
+            {"key":"A","cmd":true}, {"text":"h"}
         ]))
         .unwrap();
         invoke_ok_a11y(&mut h);
@@ -2780,6 +2824,56 @@ mod tests {
         invoke_ok_a11y(&mut h);
         assert!(h.app.params.is_none(), "valid rename commits and closes");
         assert!(h.app.session.doc.param("width_ok").is_some() && h.app.session.doc.param("w").is_none());
+
+        // Nonempty unchanged Name edit is a valid no-op on OK.
+        reopen(&mut h);
+        h.frames(30);
+        h.run(&json!([{"click":{"handle":"param:name:width_ok"},"double":true}])).unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "unchanged rename closes cleanly");
+        assert!(h.app.session.doc.param("width_ok").is_some());
+
+        // 5. Deferred off-thread expression edits on OK wait until settled: a refusal keeps the
+        // dialog open with its error and restores the draft, while a valid edit closes on finish.
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        reopen(&mut h);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        escape_type(&mut h, "param:width_ok", "missing_var * 2");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_some(), "dialog stays open while deferred change is computing");
+        assert!(h.app.computing_since().is_some(), "deferred change is in flight");
+        drop(release);
+        for _ in 0..80 {
+            h.frame();
+            if h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame();
+        let d = h.app.params.as_ref().expect("deferred refusal must keep dialog open");
+        assert!(d.error.is_some(), "deferred refusal surfaces in dialog banner");
+        assert_eq!(d.editing.get("width_ok").map(String::as_str), Some("missing_var * 2"), "refused draft kept for editing");
+        assert_eq!(expression(&h, "width_ok"), "35 mm", "document unchanged on deferred refusal");
+
+        // Correcting to a valid deferred edit closes once the off-thread rebuild completes.
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        escape_type(&mut h, "param:width_ok", "42 mm");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_some(), "dialog waits for valid deferred change to finish");
+        drop(release);
+        for _ in 0..80 {
+            h.frame();
+            if h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame();
+        assert!(h.app.params.is_none(), "dialog closes once valid deferred change completes");
+        assert_eq!(expression(&h, "width_ok"), "42 mm");
     }
 
     #[test]
