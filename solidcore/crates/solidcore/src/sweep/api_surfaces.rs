@@ -12,6 +12,7 @@
 //! | [`create_skin_primitive`], [`SkinPrimitive`] | `SmApiCreateSkinPrimitive`                     |
 //! | [`create_skin_primitive_with_sources`], [`SkinSources`], [`NotTraced`] | (not upstream: #3139) |
 //! | [`create_skin_primitive_with_ends`] | (not upstream: the skin with [`SkinEnd`]s) |
+//! | [`create_skin_primitive_with_sources_and_ends`] | (not upstream: both) |
 //! | [`create_skin_from_faces`], [`SkinFromFaces`] | `SmApiCreateSkinFromFaces`                    |
 //! | [`create_extrude`]                           | `SmApiCreateExtrude`                           |
 //! | [`create_sweep`]                             | `SmApiCreateSweep`                             |
@@ -245,6 +246,32 @@ pub fn create_skin_primitive_with_sources(
     degree: usize,
     cap_ends: bool,
 ) -> Result<(SkinPrimitive, SkinSources)> {
+    create_skin_primitive_with_sources_and_ends(
+        k,
+        curves_in_each_profile,
+        curves_3d,
+        degree,
+        cap_ends,
+        [SkinEnd::Free; 2],
+    )
+}
+
+/// [`create_skin_primitive_with_sources`] with how the skin leaves its first profile and
+/// arrives at its last, as [`create_skin_primitive_with_ends`] takes them (not upstream). With
+/// both ends [`SkinEnd::Free`] the skin and its sources are
+/// [`create_skin_primitive_with_sources`]'s.
+///
+/// # Errors
+///
+/// Those of [`create_skin_primitive_with_ends`]; the trace adds none.
+pub fn create_skin_primitive_with_sources_and_ends(
+    k: &mut Kernel,
+    curves_in_each_profile: &[usize],
+    curves_3d: &[Option<&Curve>],
+    degree: usize,
+    cap_ends: bool,
+    ends: [SkinEnd; 2],
+) -> Result<(SkinPrimitive, SkinSources)> {
     let mut trace = SkinTrace::default();
     let skin = skin_primitive(
         k,
@@ -252,7 +279,7 @@ pub fn create_skin_primitive_with_sources(
         curves_3d,
         degree,
         cap_ends,
-        [SkinEnd::Free; 2],
+        ends,
         Some(&mut trace),
     )?;
     Ok((skin, trace.into_sources()))

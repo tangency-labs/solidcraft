@@ -53,8 +53,8 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_skin_primitive, create_skin_primitive_with_ends, create_skin_primitive_with_sources,
-    SkinSources,
+    create_skin_primitive, create_skin_primitive_with_ends,
+    create_skin_primitive_with_sources_and_ends, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
@@ -1987,9 +1987,87 @@ pub fn unify_loft_curves(columns: &[Vec<LoftCurve>]) -> Result<Vec<Vec<LoftCurve
 /// [`Error::Argument`] for a section or number refused; the kernel's status; [`Error::Empty`],
 /// [`Error::NotSolid`].
 pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
+    loft_leaving(sections, degree, cap, [LoftLeave::default(); 2])
+}
+
+/// How a loft leaves its first section and arrives at its last, against the loft with no
+/// condition there: today's derivative across the section turned by `angle` (radians, within
+/// 85 degrees either way, positive from the section plane's normal towards the section's
+/// outward normal; only on a section in a plane) and scaled by `strength` (above 0, below 3).
+/// The default, `(0, 1)`, is the loft as without it (the kernel's `sweep::skin_ends::Leave`).
+pub use solidcore::sweep::skin_ends::Leave as LoftLeave;
+
+/// The kernel's ends for `leaves`: free where both are the default, else both conditioned.
+fn leave_ends(leaves: [LoftLeave; 2]) -> [SkinEnd; 2] {
+    if leaves.iter().all(LoftLeave::is_default) {
+        [SkinEnd::Free; 2]
+    } else {
+        leaves.map(SkinEnd::Leave)
+    }
+}
+
+/// The kernel's refusal of a loft's leaves as ops' error, in its words: which end, and why.
+fn leave_refused(e: &SolidError) -> Option<Error> {
+    use solidcore::error::sweep::SweepFailure as F;
+    use solidcore::error::Reason;
+    let SolidError::Failed(f) = e else {
+        return None;
+    };
+    let Reason::Sweep(failure) = f.reason else {
+        return None;
+    };
+    let reason = match failure {
+        F::LoftEndStrength { end: 0, .. } => {
+            "the first section's strength is not a number above 0 and below 3"
+        }
+        F::LoftEndStrength { .. } => {
+            "the last section's strength is not a number above 0 and below 3"
+        }
+        F::LoftEndAngle { end: 0, .. } => {
+            "the first section's angle is not a number within 85 degrees either way"
+        }
+        F::LoftEndAngle { .. } => {
+            "the last section's angle is not a number within 85 degrees either way"
+        }
+        F::LoftEndAngleOffPlane { end: 0 } => {
+            "an angle at the first section needs a section that lies in a plane"
+        }
+        F::LoftEndAngleOffPlane { .. } => {
+            "an angle at the last section needs a section that lies in a plane"
+        }
+        F::LoftEndTurnedFlat { end: 0 } => {
+            "the first section's angle turns the loft into the section's plane"
+        }
+        F::LoftEndTurnedFlat { .. } => {
+            "the last section's angle turns the loft into the section's plane"
+        }
+        _ => return None,
+    };
+    Some(Error::Refused {
+        operation: "loft",
+        reason,
+    })
+}
+
+/// [`loft`] leaving its first section and arriving at its last as `leaves` say: with either
+/// not the default, both ends are conditioned against the loft without them (as built, its
+/// parameters across the sections included) and the skin is cubic across the sections; with
+/// both the default it is [`loft`]'s.
+///
+/// # Errors
+/// As [`loft`]; [`Error::Refused`] for a leave the kernel refuses (a strength or an angle out
+/// of range, an angle at a section that does not lie in a plane or whose sections have holes,
+/// an angle that turns the loft into the section's plane), naming the end.
+pub fn loft_leaving(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    leaves: [LoftLeave; 2],
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
+    let ends = leave_ends(leaves);
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
     making("loft", |k| {
         let made = parsed!(parse(k, &all));
@@ -2000,12 +2078,15 @@ pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        if let Some(planar) = planar_sides(k, &counts, &made.curves, cap)? {
-            return Ok(planar);
+        if ends == [SkinEnd::Free; 2] {
+            if let Some(planar) = planar_sides(k, &counts, &made.curves, cap)? {
+                return Ok(planar);
+            }
         }
-        match create_skin_primitive(k, &counts, &made.refs(), degree as usize, cap) {
+        match create_skin_primitive_with_ends(k, &counts, &made.refs(), degree as usize, cap, ends)
+        {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
 }
@@ -2176,6 +2257,21 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// degree outside 1 to 3, more than [`MAX_CURVES`] curves in all or a curve refused; the
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    loft_sheet_leaving(sections, degree, [LoftLeave::default(); 2])
+}
+
+/// [`loft_sheet`] leaving its first section and arriving at its last as `leaves` say, as
+/// [`loft_leaving`] takes them (an angle needs an end section that lies in a plane: a straight
+/// open section has none).
+///
+/// # Errors
+/// As [`loft_sheet`]; [`Error::Refused`] for a leave the kernel refuses, as [`loft_leaving`].
+pub fn loft_sheet_leaving(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    leaves: [LoftLeave; 2],
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    let ends = leave_ends(leaves);
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
         || !(1..=3).contains(&degree)
@@ -2196,15 +2292,16 @@ pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<
                 }
             }
             let counts = vec![n; sections.len()];
-            let (skin, sources) = match create_skin_primitive_with_sources(
+            let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
                 &made.refs(),
                 degree as usize,
                 false,
+                ends,
             ) {
                 Ok(r) => r,
-                Err(e) => return Ok(Err(status(e))),
+                Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
             };
             let traced = match sources {
                 SkinSources::Traced(faces) => Some(faces),
