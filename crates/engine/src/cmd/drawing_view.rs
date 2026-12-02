@@ -2067,7 +2067,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
-        d.name_detail(id);
+        d.name_by_kind(id);
         Ok(())
     })?;
     created(s, DETAIL, id, request.scale.is_none())
@@ -2120,7 +2120,9 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(SECTION, |d| {
         d.add_views([Arc::new(view)]);
-        d.give_letter(id).map_err(|e| bad(SECTION, e.to_string()))
+        d.give_letter(id).map_err(|e| bad(SECTION, e.to_string()))?;
+        d.name_by_kind(id);
+        Ok(())
     })?;
     created(s, SECTION, id, false)
 }

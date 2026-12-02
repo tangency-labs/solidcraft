@@ -113,6 +113,8 @@ pub const MAX_LETTERS: usize = 3;
 pub const VIEW_WORDS: &str = "VIEW";
 /// What a detail view's label prints before its letter when made.
 pub const DETAIL_WORDS: &str = "DETAIL";
+/// What a section view's label prints before its letter when made.
+pub const SECTION_WORDS: &str = "SECTION";
 /// What a new label prints before its scale.
 pub const SCALE_WORDS: &str = "SCALE";
 
@@ -983,15 +985,18 @@ impl Drawing {
         Ok(())
     }
 
-    /// Names detail view `id`'s label [`DETAIL_WORDS`] in place of [`VIEW_WORDS`], as ISO 128-30
-    /// names a detail (`DETAIL A`); a label with words of its own keeps them.
-    pub fn name_detail(&mut self, id: u64) {
+    /// Names view `id`'s label by its kind in place of [`VIEW_WORDS`]: [`DETAIL_WORDS`] for a detail,
+    /// as ISO 128-30 names one (`DETAIL A`), and [`SECTION_WORDS`] for a section, as ISO 128-44 does
+    /// (`SECTION A-A`, [`Self::label_text`]). A label with words of its own keeps them.
+    pub fn name_by_kind(&mut self, id: u64) {
         let Some(view) = self.view_index(id).and_then(|at| self.views.get_mut(at)) else { return };
-        if !matches!(view.kind, ViewKind::Detail { .. }) {
-            return;
-        }
+        let words = match view.kind {
+            ViewKind::Detail { .. } => DETAIL_WORDS,
+            ViewKind::Section { .. } => SECTION_WORDS,
+            _ => return,
+        };
         if let Some(label) = Arc::make_mut(view).label.as_mut().filter(|label| label.words == VIEW_WORDS) {
-            label.words = DETAIL_WORDS.into();
+            label.words = words.into();
         }
     }
 
@@ -1005,7 +1010,11 @@ impl Drawing {
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let lines: Vec<String> = [
-            label.show_letter.then(|| after(&label.words, label.letter.clone())),
+            // A section is named by the letters at both ends of its cutting line: A-A.
+            label.show_letter.then(|| match view.kind {
+                ViewKind::Section { .. } => after(&label.words, format!("{0}-{0}", label.letter)),
+                _ => after(&label.words, label.letter.clone()),
+            }),
             Some(label.name.clone()).filter(|name| !name.is_empty()),
             scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
         ]
