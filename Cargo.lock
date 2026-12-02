@@ -6248,6 +6248,7 @@ dependencies = [
  "cadmpeg-ir",
  "cadmpeg-registry",
  "serde_json",
+ "solidcore-cadir",
  "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-kernel",
@@ -6638,7 +6639,6 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.54.0"
 dependencies = [
- "cadmpeg-ir",
  "log",
  "occt-capi",
  "proptest",
@@ -6646,7 +6646,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-cadir",
  "solidcore-ops",
  "solidcore-record",
  "solidcore-step",

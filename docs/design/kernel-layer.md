@@ -1224,7 +1224,7 @@ item, and how the rule is enforced.
 | `tools/bench/tess` (path dependency) | record, ops, tess |
 
 `xtask/solidcore-public.txt` currently lets SolidCraft use `-ops`, `-tess`, `-record`, `-step`
-(until RFC 0003 1.6) and `-cadir` (io only, until 1.6) directly. The seam list has two lines:
+(until RFC 0003 1.6) and `-cadir` (`crates/cadmpeg` only, the cadmpeg boundary of RFC 0021 §3.2) directly. The seam list has two lines:
 `crates/smlib -> solidcore` and `crates/geom -> solidcore`.
 
 ### Inventory below ops, with the plan for each
@@ -1295,7 +1295,7 @@ engine. They are all solidcore-adapter code or tests, so they move with it.
 | kernel `iges_out.rs:mapped_domain`, `shell`, `iges_export_bodies` | `solidcore_step::geom::*`, `write::topology::*` | **add** an IGES write entry point to `solidcore-ops` (or the STEP write op takes a format), then call it |
 | kernel `native.rs:encode_native_body`, `decode_native_body`; tests | `solidcore_record::native::{encode, decode, write_value, read_value, check, check_value}` | adapter code; it stays. The native encoding is the record's own serialisation. |
 | io `native_cad.rs:step_producer`; `native_cad/tests.rs` | `solidcore_record::step::p21::parse` | through `crates/kernel` (a header-read call next to `step_import`) |
-| io `native_cad.rs:traced_records`; `native_cad/cadir_out.rs:brep` | `solidcore_cadir::{read_bodies, write_body, Written}` | **add** a CADIR read and write entry point to `solidcore-ops` (RFC 0003 1.6), and call it through `crates/kernel` |
+| cadmpeg `records.rs:traced_records`; `staged.rs:write_body` | `solidcore_cadir::{read_bodies, write_body, Written}` | the cadmpeg boundary's (RFC 0021 §3.2): `crates/cadmpeg` is `solidcore-cadir`'s one caller, and the kernel carries no CADIR |
 | io `native_cad/convert/step_route.rs:name_unnamed_products` | `solidcore_step::write::string` | through `crates/kernel` (a STEP string-escape helper re-exported by the adapter) |
 | io `limits.rs:memory_short` and its test | `p21::{Error::NeedsMemory, PEAK_PER_BYTE}` | use `solidcraft_kernel::step_check_memory`, which already exists |
 
