@@ -25,6 +25,7 @@ mod modelling;
 mod occt;
 mod planar;
 mod points;
+mod probe;
 mod profiles;
 mod projection;
 mod query;
