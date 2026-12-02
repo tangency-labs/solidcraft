@@ -93,7 +93,7 @@ gates also use standard Rust backtraces in place of the desktop symbol-index hel
 
 The local Simulator build was checked with Rust 1.99.1, Xcode's iOS 27.2 SDK and an iOS 27.0
 iPad Pro 13-inch (M5) Simulator. The app launched as a native UIKit process and rendered the
-engine's Sample Plate using Metal GPU tessellation. Eight pointer/file unit tests and fourteen
+engine's Sample Plate using Metal GPU tessellation. Eight pointer/file unit tests and twenty
 shared-UI integration tests passed as native iOS test executables in that Simulator. They cover
 Pencil source tracking, hostile input and file names, tablet actions, 48-point touch targets,
 320-point-wide headers, document/view actions, and saved panel visibility in both tablet and
@@ -104,6 +104,10 @@ Ribbon checks cover the shared sketch creation/finish/cancel flow, undo/redo, la
 1280×720, 1024×768, 768×1024 and 800×600, folded menus across finger lifts and Pencil group menus
 with mouse hover-follow enabled. Finger taps on the navigation controls also work with Pencil
 mode enabled, in both portrait and landscape layouts.
+
+Review regressions also cover bundled fonts across all eight interface languages, cancelled
+3D brush strokes, a fresh Pencil contact after cancellation, joint and dimension-label touch
+picking, empty-space circular pattern centres, and tablet plugin split-button target sizes.
 
 Targeted iOS Clippy (`-p solidcraft-ios --all-targets -- -D warnings`) passed. Repository
 formatting, catalog/list ordering, crate layers, UI container checks, shell syntax and bundle

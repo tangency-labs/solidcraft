@@ -660,7 +660,7 @@ mod tests {
             let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
             let camera = h.app.cam;
             for (index, x) in [c.center.x - 20.0, c.center.x].into_iter().enumerate() {
-                let pos = proj.to_screen(plane.to_world(solidcore_record::Vec2::new(x, c.center.y))).unwrap();
+                let pos = proj.to_screen(plane.to_world(super::Vec2::new(x, c.center.y))).unwrap();
                 assert!(rect.contains(pos) && !crate::shell::covered(&h.app, pos), "the {operation} tap is on the image");
                 tap(&mut h, pos);
                 let panel = h.app.tree.canvas_panel.as_ref().unwrap();

@@ -523,7 +523,8 @@ fn override_dirs(dirs: Option<std::ffi::OsString>, pack: Option<std::ffi::OsStri
 /// The folders and system-registered files searched for installed fonts, in order: none in the browser, which has only the
 /// font the web app fetches ([`fallback::provide_web_font`]).
 pub fn font_dirs() -> Vec<PathBuf> {
-    if cfg!(target_arch = "wasm32") {
+    // iPad uses the bundled sketch font; do not treat it as a Unix desktop font installation.
+    if cfg!(any(target_arch = "wasm32", target_os = "ios")) {
         return Vec::new();
     }
     let mut dirs = font_override_dirs();

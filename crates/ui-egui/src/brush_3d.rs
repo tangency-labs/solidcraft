@@ -552,6 +552,12 @@ impl Freehand {
 }
 
 impl Brush {
+    /// Cancel an interrupted gesture without committing its preview or forgetting its depth.
+    pub(crate) fn cancel(&mut self) {
+        self.stroke = None;
+        self.erase = None;
+    }
+
     pub(crate) fn paint(&self, painter: &egui::Painter) {
         let Some(stroke) = &self.stroke else { return };
         let color = ink_color(stroke.color);

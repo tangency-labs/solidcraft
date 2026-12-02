@@ -5415,6 +5415,9 @@ impl SolveApp {
             // A press deferred behind text input must not return after UIKit cancels it.
             self.held_click.clear();
             self.held_pen_release = None;
+            if let Some(tool) = self.tool.as_mut() {
+                tool.brush.cancel();
+            }
         }
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.

@@ -4,6 +4,43 @@
 use serde_json::{Value, json};
 use solidcraft_ui_egui::scenario::{Harness, rect_of};
 
+#[cfg(target_os = "ios")]
+#[test]
+fn native_bundled_fonts_keep_interface_scripts_after_preference_changes() {
+    let ctx = egui::Context::default();
+    for ((language, sample), selected_font) in [
+        ("ar", "إعدادات العرض"),
+        ("de", "Größe ändern"),
+        ("en", "Settings tools"),
+        ("he", "הגדרות תצוגה"),
+        ("ja", "日本語テスト"),
+        ("ko", "설정 도구 모형"),
+        ("vi", "Thiết lập chế độ"),
+        ("zh", "设置专属工具缩略图"),
+    ]
+    .into_iter()
+    .flat_map(|sample| ["", solidcraft_engine::sketch::DEFAULT_FONT_FAMILY].into_iter().map(move |selected| (sample, selected)))
+    {
+        for wait in [true, false] {
+            if wait {
+                solidcraft_ui_egui::fonts::setup_fonts_for(&ctx, language, selected_font);
+            } else {
+                solidcraft_ui_egui::fonts::setup_fonts_without_waiting(&ctx, language, selected_font);
+            }
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            if !selected_font.is_empty() {
+                assert_eq!(
+                    ctx.fonts(|f| f.definitions().families[&egui::FontFamily::Proportional][0].clone()),
+                    solidcraft_ui_egui::ui_kit::type_face::UI_FONT,
+                );
+            }
+            for font in [egui::FontId::proportional(14.0), solidcraft_ui_egui::ui_kit::type_face::semibold(14.0), egui::FontId::monospace(14.0)] {
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, sample)), "{language}: {font:?}");
+            }
+        }
+    }
+}
+
 fn tablet_box() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -91,24 +128,31 @@ fn document_menu_pick(h: &mut Harness, id: &str) {
 }
 
 fn pencil_frame(h: &mut Harness, phase: egui::TouchPhase, pos: egui::Pos2, mirror: bool) {
+    pencil_events(h, &[(phase, pos)], mirror);
+}
+
+fn pencil_events(h: &mut Harness, contacts: &[(egui::TouchPhase, egui::Pos2)], mirror: bool) {
     use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, PointerFrame, Source};
-    let native_phase = match phase {
-        egui::TouchPhase::Start => Phase::Down,
-        egui::TouchPhase::Move => Phase::Move,
-        egui::TouchPhase::End => Phase::Up,
-        egui::TouchPhase::Cancel => Phase::Cancel,
-    };
     let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
-    let mut pen = PointerEvent::new(Source::Pen, 99, native_phase, pos, 0.0);
-    pen.buttons = u16::from(matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move));
-    pen.button = Some(0);
-    pen.sample.pressure = Some(0.5);
-    input.push(pen);
-    input.note_touch_source(egui::TouchId(99), Source::Pen);
-    let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(99), phase, pos, force: Some(0.5) }];
-    if mirror {
-        native_mouse_mirror(&mut events, phase, pos);
+    let mut events = Vec::new();
+    for &(phase, pos) in contacts {
+        let native_phase = match phase {
+            egui::TouchPhase::Start => Phase::Down,
+            egui::TouchPhase::Move => Phase::Move,
+            egui::TouchPhase::End => Phase::Up,
+            egui::TouchPhase::Cancel => Phase::Cancel,
+        };
+        let mut pen = PointerEvent::new(Source::Pen, 99, native_phase, pos, 0.0);
+        pen.buttons = u16::from(matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move));
+        pen.button = Some(0);
+        pen.sample.pressure = Some(0.5);
+        input.push(pen);
+        events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(99), phase, pos, force: Some(0.5) });
+        if mirror {
+            native_mouse_mirror(&mut events, phase, pos);
+        }
     }
+    input.note_touch_source(egui::TouchId(99), Source::Pen);
     h.frame_with_input(events, input);
 }
 
@@ -189,6 +233,82 @@ fn native_pencil_loss_cancels_the_press_and_allows_the_next_stroke() {
     pencil_frame(&mut h, egui::TouchPhase::End, at, true);
     h.frames(3);
     assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Edge { .. }]), "the next Pencil contact works normally");
+}
+
+#[test]
+fn native_pencil_cancellation_preserves_a_fresh_press_in_the_same_frame() {
+    let mut h = tablet_box();
+    let old = screen(&mut h, [10.0, 5.0, 10.0]);
+    let fresh = screen(&mut h, [5.0, 0.0, 10.0]);
+    pencil_frame(&mut h, egui::TouchPhase::Start, old, true);
+    pencil_events(&mut h, &[(egui::TouchPhase::Cancel, old), (egui::TouchPhase::Start, fresh)], true);
+    assert!(h.ctx.input(|input| input.pointer.primary_down()), "the new contact owns a fresh widget press");
+    assert_eq!(h.ctx.input(|input| input.pointer.press_origin()), Some(fresh));
+    assert!(!h.app.session.has_selection(), "cancellation does not click the old contact");
+    pencil_frame(&mut h, egui::TouchPhase::End, fresh, true);
+    h.frames(3);
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Edge { .. }]), "the new contact can click");
+}
+
+#[test]
+fn cancelled_native_brush_strokes_never_commit_on_a_later_release() {
+    use solidcraft_ui_egui::input_sources::PointerFrame;
+    for lost in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = false;
+        h.app.ui.show_timeline = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.preferences.pencil_mode = true;
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.frames(40);
+        h.app.start("sketch.brush_3d");
+        h.frames(3);
+        h.run(&json!([{"expect":{"tool":"sketch.brush_3d"}}])).unwrap();
+        let strokes = |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().wires.len();
+        let a = screen(&mut h, [0.0, 0.0, 0.0]);
+        let b = a + egui::vec2(80.0, 0.0);
+        // Ink is stored as wires, not the two-dimensional curves counted by sketch_curves.
+        // First prove that these native input events really start and commit a brush stroke.
+        pencil_frame(&mut h, egui::TouchPhase::Start, a, true);
+        pencil_frame(&mut h, egui::TouchPhase::Move, b, true);
+        pencil_frame(&mut h, egui::TouchPhase::End, b, true);
+        h.frames(3);
+        assert_eq!(strokes(&h), 1, "the positive control commits a native Pencil stroke");
+        let a = a + egui::vec2(0.0, 40.0);
+        let b = b + egui::vec2(0.0, 40.0);
+        pencil_frame(&mut h, egui::TouchPhase::Start, a, true);
+        pencil_frame(&mut h, egui::TouchPhase::Move, b, true);
+        h.frame();
+        let preview = |h: &Harness| {
+            h.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Path(path)
+                if path.points.first() == Some(&a) && path.points.last() == Some(&b))
+            })
+        };
+        assert!(preview(&h), "the interrupted contact has a visible pending brush stroke");
+        assert_eq!(strokes(&h), 1, "the preview is not committed yet");
+        if lost {
+            h.frame_with_input(Vec::new(), PointerFrame { lost: true, native_touch_pointer: true, ..Default::default() });
+        } else {
+            pencil_frame(&mut h, egui::TouchPhase::Cancel, b, true);
+        }
+        assert!(!preview(&h), "cancellation removes the pending stroke immediately");
+        h.frame_with(vec![egui::Event::PointerButton {
+            pos: b,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(strokes(&h), 1, "an unrelated release cannot commit the cancelled stroke");
+        pencil_frame(&mut h, egui::TouchPhase::Start, a, true);
+        pencil_frame(&mut h, egui::TouchPhase::Move, b, true);
+        pencil_frame(&mut h, egui::TouchPhase::End, b, true);
+        h.frames(3);
+        assert_eq!(strokes(&h), 2, "a fresh native contact still commits after cancellation");
+        h.run(&json!([{"expect":{"errors":0}}])).unwrap();
+    }
 }
 
 #[test]
@@ -282,6 +402,110 @@ fn tablet_touch_drag_cancel_and_multitouch_do_not_select_edges() {
         if gesture == "cancel" {
             assert_eq!(h.app.cam, before);
         }
+    }
+}
+
+#[test]
+fn tablet_finger_picks_joint_glyphs_before_the_geometry_beneath() {
+    for pencil_mode in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = false;
+        h.app.ui.show_timeline = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.preferences.pencil_mode = pencil_mode;
+        h.app.preferences.touchscreen_navigation = true;
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.ground", json!({"occurrence":"A:1","grounded":true})).unwrap();
+        h.app
+            .run(
+                "joint.create",
+                json!({
+                    "type":"revolute", "name":"Hinge",
+                    "a":{"occurrence":"A:1","face":[10,10,10]},
+                    "b":{"occurrence":"B:1","face":[40,10,0]}
+                }),
+            )
+            .unwrap();
+        h.app.animate_fit_all();
+        h.frames(40);
+        let joint = h.app.session.doc.assembly.joints[0].id;
+        let [x, y] = h.at(&json!({"handle":"joint-glyph:Hinge"})).unwrap();
+        let at = egui::pos2(x as f32, y as f32);
+        finger_tap(&mut h, at, 1);
+        assert_eq!(h.app.tree.picked_joints, [joint]);
+        assert!(!h.app.session.has_selection(), "the geometry beneath the glyph is not selected");
+        finger_tap(&mut h, at, 2);
+        assert!(h.app.tree.picked_joints.is_empty());
+        assert!(!h.app.session.has_selection(), "a repeated joint tap toggles it without selecting the body beneath");
+    }
+}
+
+#[test]
+fn tablet_finger_picks_sketch_dimension_labels() {
+    for pencil_mode in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = false;
+        h.app.ui.show_timeline = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.preferences.pencil_mode = pencil_mode;
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"infer":false})).unwrap();
+        let dimension = h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[10,4,0],"distance":80}));
+        h.frames(40);
+        let [x, y] = h.at(&json!({"dimension":dimension["param"]})).unwrap();
+        finger_tap(&mut h, egui::pos2(x as f32, y as f32), 1);
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::SketchConstraint { .. }]), "the label owns its tap");
+    }
+}
+
+#[test]
+fn tablet_finger_places_circular_pattern_centres_in_empty_sketch_space() {
+    for pencil_mode in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = false;
+        h.app.ui.show_timeline = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.preferences.pencil_mode = pencil_mode;
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[20,0],"radius":2,"id":"seed"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,0],"distance":120}));
+        h.frames(40);
+        h.app.start("sketch.pattern.circular");
+        let dialog = h.app.dialog.as_mut().unwrap();
+        dialog.inputs[0].items = vec![solidcraft_engine::Sel::SketchCurve { id: "seed".into(), sketch: None }];
+        h.frames(3);
+        h.run(&json!([{"click":{"handle":"dialog:Center"}}])).unwrap();
+        let at = screen(&mut h, [-10.0, 15.0, 0.0]);
+        finger_tap(&mut h, at, 1);
+        let centre = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        assert!(matches!(centre.as_slice(), [solidcraft_engine::Sel::Vertex { body, point }]
+            if body.is_empty() && (point.x + 10.0).abs() < 0.01 && (point.y - 15.0).abs() < 0.01));
+        h.app.dialog = None;
+        h.app.start("sketch.move");
+        let dialog = h.app.dialog.as_mut().unwrap();
+        dialog.inputs[0].items = vec![solidcraft_engine::Sel::SketchCurve { id: "seed".into(), sketch: None }];
+        let before = dialog.inputs.clone();
+        h.frames(3);
+        finger_tap(&mut h, at, 2);
+        let after = &h.app.dialog.as_ref().unwrap().inputs;
+        assert_eq!(
+            after.iter().map(|input| &input.items).collect::<Vec<_>>(),
+            before.iter().map(|input| &input.items).collect::<Vec<_>>(),
+            "empty space does not add a position to Sketch Move"
+        );
     }
 }
 

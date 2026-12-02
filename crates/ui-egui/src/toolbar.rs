@@ -1856,7 +1856,12 @@ impl RibbonPanels {
                 .iter()
                 .map(|b| {
                     if labels {
-                        ButtonSize { width: ribbon::button_width(painter, &b.label), min_width: BUTTON_MIN_WIDTH }
+                        let min_width = if crate::tablet::chrome(app) && b.id.starts_with(crate::plugin_menu::RIBBON_GROUP_PREFIX) {
+                            ribbon_target(app) * 2.0 + 1.0
+                        } else {
+                            BUTTON_MIN_WIDTH
+                        };
+                        ButtonSize { width: ribbon::button_width(painter, &b.label).max(min_width), min_width }
                     } else {
                         ButtonSize { width: 40.0, min_width: 40.0 }
                     }
@@ -5844,6 +5849,43 @@ mod dropdown_toggle_tests {
 #[cfg(test)]
 mod app_bar_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tablet_plugin_split_buttons_keep_both_targets_when_the_ribbon_fits() {
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("plugin-split-targets");
+        let package = root.join("gears");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id":"gears", "name":"Gears", "version":"1", "capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":["spur","bevel"],"ribbon_groups":[
+                    {"label":"Gears","entries":["spur","bevel"]}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        h.app.preferences.tablet_layout = true;
+        for width in [400.0, 130.0] {
+            crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
+                let panels = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let row = panels.row(crate::workspace::tab_accent(&solidcraft_theme::Tokens::get(), "MODEL"), true, None, "More");
+                let rect = Rect::from_min_size(ui.min_rect().min, vec2(width, 100.0));
+                let out = ribbon::show_with_minimum_target(ui, &row, rect, ribbon_target(&h.app), &mut |_| None);
+                let button = out.buttons.iter().find(|drawn| drawn.split.is_some()).expect("the plugin's split button fits");
+                let arrow = crate::scenario::rect_of("family:plugin_group:gears:0").unwrap();
+                for target in [button.rect, arrow] {
+                    assert!(target.width() >= 48.0 && target.height() >= 48.0, "each fitted target remains touch-sized: {target:?}");
+                }
+            });
+        }
+    }
 
     /// Plugin entries still appear in the menu after their individual buttons are removed.
     #[cfg(not(target_arch = "wasm32"))]

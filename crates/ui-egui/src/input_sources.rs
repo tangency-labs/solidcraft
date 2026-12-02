@@ -302,30 +302,52 @@ impl Pointers {
             }
         }
         raw.events.retain(|event| !matches!(event, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone));
-        let cancelled = frame.lost || finger_cancel || frame.events.iter().any(|e| e.is_pen() && e.phase == Phase::Cancel);
+        let last_cancel = frame
+            .events
+            .iter()
+            .rposition(|e| e.phase == Phase::Cancel && (e.is_pen() || (finger_cancel && e.source == Source::Touch && e.is_primary)));
+        let cancelled = frame.lost || last_cancel.is_some();
         if cancelled {
             // PointerGone alone does not release egui's held buttons. A cancellation must not
             // become a click (or a final drawing point), so discard the press instead of lifting it.
             ctx.input_mut(|input| input.pointer = Default::default());
             ctx.stop_dragging();
-            return true;
+            if frame.lost {
+                return true;
+            }
         }
-        for event in frame.events.iter().filter(|e| e.is_pen()) {
+        let mut fresh_press = !cancelled;
+        for (index, event) in
+            frame.events.iter().enumerate().filter(|(_, e)| e.is_pen() || (finger_cancel && e.source == Source::Touch && e.is_primary))
+        {
             let pos = event.sample.pos;
+            // Consume modifiers even for the discarded prefix: a new contact may reuse its id.
+            let event_modifiers = matches!(event.phase, Phase::Down | Phase::Up).then(|| {
+                touch_modifiers.get_mut(&(event.id, event.phase == Phase::Down)).and_then(std::collections::VecDeque::pop_front).unwrap_or(modifiers)
+            });
+            if last_cancel.is_some_and(|cancel| index <= cancel) {
+                continue;
+            }
+            if event.phase == Phase::Down {
+                fresh_press = true;
+            }
+            if !fresh_press {
+                continue;
+            }
             match event.phase {
                 Phase::Down | Phase::Move => raw.events.push(Event::PointerMoved(pos)),
                 _ => {}
             }
             if matches!(event.phase, Phase::Down | Phase::Up) {
                 let pressed = event.phase == Phase::Down;
-                let modifiers = touch_modifiers.get_mut(&(event.id, pressed)).and_then(std::collections::VecDeque::pop_front).unwrap_or(modifiers);
+                let modifiers = event_modifiers.unwrap_or(modifiers);
                 raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
                 if event.phase == Phase::Up {
                     raw.events.push(Event::PointerGone);
                 }
             }
         }
-        false
+        cancelled
     }
 
     /// The contacts down now.

@@ -7180,6 +7180,31 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
     Sel::Body { name: body.to_string() }
 }
 
+/// A dialog click with no accepted entity can still place a circular pattern's centre.
+fn dialog_empty_pick(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
+    let Some(mut dialog) = app.dialog.take() else { return };
+    // A pick field clicked into says what it is for when the click is not one (#10428).
+    if dialog.awaiting_pick {
+        dialog.pick_refused = dialog.active_input().and_then(|i| i.tip);
+    }
+    // A sketch clicked for a pattern's or Mirror's objects: say why it is not taken (#10057).
+    let sketch = hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
+        _ => None,
+    });
+    if let Some(sketch) = sketch {
+        dialog.refuse_sketch(&app.session, sketch);
+    }
+    let state = crate::open_meshing::shown_world(app);
+    if let Some(sketch) = crate::sketch_view::active_sketch(app).and_then(|id| state.sketch(id)) {
+        let (origin, direction) = proj.ray(pos);
+        if let Some(point) = sketch.plane.intersect_ray(origin, direction) {
+            crate::sketch_modify_ui::pick_position(&mut dialog, &app.session, point);
+        }
+    }
+    app.dialog = Some(dialog);
+}
+
 /// A pick for the open dialog's active input (a click, or a Select Other row).
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     // While OK computes, the dialog's inputs hold.
@@ -9986,7 +10011,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if let Some(p) = touch_tap {
         let hits = pick_touch(app, &proj, p);
-        if let Some((hit, selected)) = candidate(app, &hits) {
+        let picked = candidate(app, &hits);
+        let glyph = picks_joint_glyphs(app)
+            .then(|| crate::dialogs_assembly::joint_glyph_at(&crate::dialogs_assembly::joint_glyph_plan(app, &proj), p))
+            .flatten();
+        if let Some(id) = glyph {
+            app.viewport.fingers.double_tap = None;
+            pick_joint_glyph(app, id, true, true);
+        } else if app.dialog.is_none()
+            && let Some(annotation) = sketch_constraint_at(app, p, picked.as_ref().map(|(hit, _)| hit))
+        {
+            app.viewport.fingers.double_tap = None;
+            select(app, Some(annotation), true, true);
+        } else if let Some((hit, selected)) = picked {
             if matches!(hit, Hit::Edge { .. }) {
                 // Repeated edge taps toggle multi-selection; they must not sketch on the
                 // adjacent face through the separate finger double-tap gesture.
@@ -9998,6 +10035,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 select(app, Some(selected), true, true);
                 crate::brush_3d::remember_pick(app, &hit);
             }
+        } else if app.dialog.as_ref().is_some_and(|dialog| dialog.wants_picks()) {
+            dialog_empty_pick(app, &proj, p, &hits);
         } else if app.dialog.is_none() {
             select(app, None, false, false);
         }
@@ -10232,27 +10271,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) {
                         dialog_pick(app, &hit, sel);
                     }
-                } else if let Some(mut dialog) = app.dialog.take() {
-                    // A pick field clicked into says what it is for when the click is not one (#10428).
-                    if dialog.awaiting_pick {
-                        dialog.pick_refused = dialog.active_input().and_then(|i| i.tip);
-                    }
-                    // A sketch clicked for a pattern's or Mirror's objects: say why it is not taken (#10057).
-                    let sketch = hits.iter().find_map(|h| match h {
-                        Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
-                        _ => None,
-                    });
-                    if let Some(sketch) = sketch {
-                        dialog.refuse_sketch(&app.session, sketch);
-                    }
-                    let state = crate::open_meshing::shown_world(app);
-                    if let Some(sketch) = crate::sketch_view::active_sketch(app).and_then(|id| state.sketch(id)) {
-                        let (origin, direction) = proj.ray(p);
-                        if let Some(point) = sketch.plane.intersect_ray(origin, direction) {
-                            crate::sketch_modify_ui::pick_position(&mut dialog, &app.session, point);
-                        }
-                    }
-                    app.dialog = Some(dialog);
+                } else {
+                    dialog_empty_pick(app, &proj, p, &hits);
                 }
             } else if picks_joint_glyphs(app)
                 && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
