@@ -1,7 +1,7 @@
 //! The bores of a body — the round holes and obround slots a fastener can pass through — and
 //! the stacks of bores that line up across touching bodies, for placing rivets, bolts and pins.
 //!
-//! Every answer comes from the record's own faces ([`query::Record`]): an inward cylindrical
+//! Every answer comes from the record's own faces ([`Record`]): an inward cylindrical
 //! wall is a `Cylinder` face its shell reads against its natural normal, whose material side
 //! then lies outside the cylinder; a wall that closes round the axis has a seam, an edge its
 //! own loop uses twice, while a partial wall's sides are edges that run along the axis; two
@@ -29,15 +29,68 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::math::det;
 use std::collections::BTreeMap;
 
-use solidcore::error::{Result, SolidError};
-use solidcore::eval::curve::CurveEval;
-use solidcore::eval::geometry::{Curve, Curve2, Frame, Surface};
-use solidcore::eval::query::{Face, Loop, Record};
-use solidcore::eval::vec::{VecExt, v3};
-use solidcore::math::Vec3;
+use solidcraft_kernel_api::record::brep::{Curve2, Frame, Surface};
+
+use crate::vec::{Vec3, det};
+
+/// A refusal: the routine that refused and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}: {reason}")]
+pub struct Refused {
+    /// The routine that refused.
+    pub operation: &'static str,
+    /// Why.
+    pub reason: &'static str,
+}
+
+/// A face of a record as the bores read it: its surface, its parameter box, which way its shell
+/// uses its surface (`None` when unknown), and its loops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    /// The face's surface, as the record holds it.
+    pub surface: Option<Surface>,
+    /// The face's parameter box, `[[u0, u1], [v0, v1]]`.
+    pub domain: [[f64; 2]; 2],
+    /// Whether the shell uses the surface's own side; `None` where it is not known.
+    pub forward: Option<bool>,
+    /// The face's loops.
+    pub loops: Vec<Loop>,
+}
+
+/// A loop of a face ([`Face::loops`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Loop {
+    /// A loop of one vertex.
+    Vertex,
+    /// A loop of edge uses.
+    Edges(Vec<Use>),
+}
+
+/// A face's use of an edge in one of its loops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Use {
+    /// The record edge.
+    pub edge: usize,
+    /// The edge's curve on the face's parameters.
+    pub pcurve: Curve2,
+}
+
+/// A record as the bores read it: each edge's two ends and its middle on its own curve (`None`
+/// where the curve gives no point or one that is not finite), and the faces.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Record {
+    /// Each edge's ends and middle.
+    pub edges: Vec<Option<([Vec3; 2], Vec3)>>,
+    /// The faces.
+    pub faces: Vec<Face>,
+}
+
+/// The vector of `p`.
+fn v3(p: [f64; 3]) -> Vec3 {
+    Vec3::new(p[0], p[1], p[2])
+}
 
 /// What [`stacks`] names in its refusals.
 const OP: &str = "hole_stacks";
@@ -181,13 +234,17 @@ struct Line {
     members: Vec<usize>,
 }
 
-/// An edge's two ends and its middle. `None` where the curve cannot be read or a point is not
-/// finite.
-pub fn edge_points(curve: Option<&Curve>, interval: [f64; 2]) -> Option<([Vec3; 2], Vec3)> {
-    let eval = CurveEval::new(curve?).ok()?;
-    let a = eval.point(interval[0])?;
-    let b = eval.point(interval[1])?;
-    let mid = eval.point(interval[0] / 2.0 + interval[1] / 2.0)?;
+/// The parameters of an edge's two ends and its middle, for [`edge_points`].
+#[must_use]
+pub fn edge_parameters(interval: [f64; 2]) -> [f64; 3] {
+    [interval[0], interval[1], interval[0] / 2.0 + interval[1] / 2.0]
+}
+
+/// An edge's two ends and its middle from its curve's points at [`edge_parameters`]. `None`
+/// where a point is missing or not finite.
+#[must_use]
+pub fn edge_points(points: &[Option<[f64; 3]>]) -> Option<([Vec3; 2], Vec3)> {
+    let (a, b, mid) = (v3((*points.first()?)?), v3((*points.get(1)?)?), v3((*points.get(2)?)?));
     (a.is_finite() && b.is_finite() && mid.is_finite()).then_some(([a, b], mid))
 }
 
@@ -204,19 +261,19 @@ fn material_outside(forward: Option<bool>) -> bool {
 /// the answer is worth, and answering no bores would read as a body without holes.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] with `operation` [`OP`] when the record holds more than
+/// [`Refused`] with `operation` [`OP`] when the record holds more than
 /// [`MAX_FACES`] faces.
-pub fn bores(record: &Record) -> Result<Vec<Bore>, SolidError> {
+pub fn bores(record: &Record) -> Result<Vec<Bore>, Refused> {
     if record.faces.len() > MAX_FACES {
-        return Err(SolidError::InvalidInput { operation: OP, reason: "a body of more than 20000 faces" });
+        return Err(Refused { operation: OP, reason: "a body of more than 20000 faces" });
     }
-    let edges: Vec<Option<([Vec3; 2], Vec3)>> = record.edges.iter().map(|e| edge_points(e.curve.as_ref(), e.interval)).collect();
+    let edges = &record.edges;
     let mut walls = Vec::new();
     let mut cones = Vec::new();
     for f in &record.faces {
         match f.surface.as_ref() {
             Some(Surface::Cylinder { frame, radius }) if material_outside(f.forward) => {
-                if let Some(w) = wall(f, frame, *radius, &edges) {
+                if let Some(w) = wall(f, frame, *radius, edges) {
                     walls.push(w);
                 }
             }
@@ -495,10 +552,10 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
 /// through stack on the axis through the middle of the length they share.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] when the pass makes more than [`MAX_CROSSES`] comparisons:
+/// [`Refused`] when the pass makes more than [`MAX_CROSSES`] comparisons:
 /// there are too many nearly-coaxial holes for one answer, and the caller narrows the call
 /// with fewer bodies or diameter ranges.
-pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
+pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks, Refused> {
     let refs: Vec<(usize, usize)> = bodies.iter().enumerate().flat_map(|(b, bs)| (0..bs.len()).map(move |i| (b, i))).collect();
     let bore = |r: usize| -> Option<&Bore> { refs.get(r).and_then(|&(b, i)| bodies.get(b).and_then(|bs| bs.get(i))) };
     let mut crosses: u64 = 0;
@@ -864,8 +921,8 @@ fn canonical(a: Vec3) -> Vec3 {
 }
 
 /// The refusal for too many comparisons.
-fn too_many() -> SolidError {
-    SolidError::invalid_input(OP, "too many nearly-coaxial holes: narrow the call with fewer bodies or diameter ranges")
+fn too_many() -> Refused {
+    Refused { operation: OP, reason: "too many nearly-coaxial holes: narrow the call with fewer bodies or diameter ranges" }
 }
 
 #[cfg(test)]

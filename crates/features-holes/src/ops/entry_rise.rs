@@ -2,12 +2,8 @@
 //! ops adapts records, bodies, and orders without performing floating-point arithmetic.
 
 use crate::entry_rise as k;
-use solidcore_record::brep::Surface;
-
-use solidcore_ops::body::Body;
-use solidcore_ops::error::{Error, Result};
-use solidcore_ops::order::{self, Order};
-use solidcore_ops::session::with_body;
+use solidcraft_kernel_api::Probes;
+use solidcraft_kernel_api::record::brep::Surface;
 
 pub use k::AnalyticSurface;
 
@@ -120,10 +116,7 @@ pub fn analytic_entry_rise(
 /// Whether the control-point hull of `surface` (inflated by `tol`) contains `p`.
 #[must_use]
 pub fn spline_hull_contains(surface: &Surface, p: [f64; 3], tol: f64) -> bool {
-    let Ok(converted) = solidcore_convert::surface(surface) else {
-        return true;
-    };
-    k::spline_hull_contains(&converted, p, tol)
+    k::spline_hull_contains(surface, p, tol)
 }
 
 /// Sample points on a circle of radius `r_reach * ring` in the hole plane around `foot`.
@@ -132,14 +125,16 @@ pub fn ray_sample_ring(foot: [f64; 3], n: [f64; 3], r_reach: f64, ring: f64, cou
     k::ray_sample_ring(foot, n, r_reach, ring, count)
 }
 
-/// Evaluates a spline face's entry rise inside `body` using adaptive Bézier subdivision and
-/// trim verification.
+/// The entry rise of spline face `face` (one of `body`'s, its surface `surface` over `domain`),
+/// with the face's trim held by a ray scan where the surface's peak lies off the face; `None`
+/// where the surface does not evaluate there.
 ///
 /// # Errors
-/// [`Error::Argument`] for an invalid face index or non-convertible surface; kernel query errors.
-pub fn spline_face_entry_rise(
-    body: &Body,
-    order: &Order,
+/// The kernel's refusal of a body it cannot probe.
+#[allow(clippy::too_many_arguments)]
+pub fn spline_face_entry_rise<K: Probes>(
+    kernel: &K,
+    body: &K::Form,
     surface: &Surface,
     domain: [[f64; 2]; 2],
     face: usize,
@@ -148,21 +143,19 @@ pub fn spline_face_entry_rise(
     n: [f64; 3],
     r_reach: f64,
     tol: f64,
-) -> Result<Option<f64>> {
-    let f = order::face(order, face)?;
-    let converted = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
-    with_body("spline_face_entry_rise", body, |core_k, b| {
-        Ok(k::spline_face_entry_rise(core_k, b, f, &converted, domain, foot, face_n, n, r_reach, tol))
-    })
+) -> Result<Option<f64>, K::Error> {
+    let Some(eval) = kernel.surface_eval(surface) else {
+        return Ok(None);
+    };
+    kernel.probe(body, "spline_face_entry_rise", |probe| k::spline_face_entry_rise(kernel, &eval, probe, face, domain, foot, face_n, n, r_reach, tol))
 }
 
-/// Ray-scanned entry rise on record face `face` of `body`.
+/// Ray-scanned entry rise on face `face` of `body`.
 ///
 /// # Errors
-/// [`Error::Argument`] for an invalid face index; kernel query errors.
-pub fn ray_face_entry_rise(body: &Body, order: &Order, face: usize, foot: [f64; 3], n: [f64; 3], r_reach: f64) -> Result<f64> {
-    let f = order::face(order, face)?;
-    with_body("ray_face_entry_rise", body, |core_k, b| Ok(k::ray_curved_entry_rise_in_brep(core_k, b, f, foot, n, r_reach)))
+/// The kernel's refusal of a body it cannot probe.
+pub fn ray_face_entry_rise<K: Probes>(kernel: &K, body: &K::Form, face: usize, foot: [f64; 3], n: [f64; 3], r_reach: f64) -> Result<f64, K::Error> {
+    kernel.probe(body, "ray_face_entry_rise", |probe| k::ray_curved_entry_rise_in_brep(probe, face, foot, n, r_reach))
 }
 
 /// Whether `body` (an entry-column lump touching `origin`) re-enters material along `+normal`
@@ -170,7 +163,15 @@ pub fn ray_face_entry_rise(body: &Body, order: &Order, face: usize, foot: [f64; 
 /// re-entry height found.
 ///
 /// # Errors
-/// Kernel query errors from ray intersection or point classification.
-pub fn entry_lump_reentry(body: &Body, origin: [f64; 3], normal: [f64; 3], reach: f64, top: f64, slack: f64) -> Result<Option<f64>> {
-    with_body("entry_lump_reentry", body, |core_k, b| k::entry_lump_reentry(core_k, b, origin, normal, reach, top, slack))
+/// The kernel's refusal of a body it cannot probe.
+pub fn entry_lump_reentry<K: Probes>(
+    kernel: &K,
+    body: &K::Form,
+    origin: [f64; 3],
+    normal: [f64; 3],
+    reach: f64,
+    top: f64,
+    slack: f64,
+) -> Result<Option<f64>, K::Error> {
+    kernel.probe(body, "entry_lump_reentry", |probe| k::entry_lump_reentry(probe, origin, normal, reach, top, slack))
 }

@@ -4,8 +4,8 @@
 //! record's loops ([`face_loops`]). Ops adapts plain numbers and walks the record.
 
 use crate::bore_copies as k;
-use solidcore::Vec3;
-use solidcore_record::brep::{Brep, Loop};
+use crate::vec::Vec3;
+use solidcraft_kernel_api::record::brep::{Brep, Loop};
 
 pub use k::{PARALLEL_DEG, Relation};
 

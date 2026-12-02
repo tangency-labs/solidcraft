@@ -6473,7 +6473,6 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
- "solidcraft-features-holes",
 ]
 
 [[package]]
@@ -6490,10 +6489,8 @@ dependencies = [
 name = "solidcraft-features-holes"
 version = "0.54.0"
 dependencies = [
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
+ "solidcraft-kernel-api",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

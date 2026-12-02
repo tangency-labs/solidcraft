@@ -9,15 +9,12 @@
 //! plane's own frame with one point at the origin and one on the x axis.
 //!
 //! Coordinates are finite within ±1e9; a call takes 2..=[`MAX_ITEMS`] items. Distances are
-//! compared to the kernel's zone tolerance for a model of the pattern's size
-//! ([`size_estimate_to_zone_tol_3d`]).
+//! compared to the kernel's zone tolerance for a model of the pattern's size, which the caller
+//! passes in (`solidcraft_kernel_api::Probes::zone_tolerance_for_size`).
 
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use solidcore::error::{Result, SolidError};
-use solidcore::geom::tol::size_estimate_to_zone_tol_3d;
-use solidcore::geom::vector3d::Vec3;
+use crate::vec::{Vec3, det};
 
 /// The most items one call takes.
 pub const MAX_ITEMS: usize = 64;
@@ -75,8 +72,16 @@ pub struct Spacing {
     pub circle: Option<PitchCircle>,
 }
 
-fn refused(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput { operation: "geom::hole_spacing::spacing", reason }
+/// Round items whose spacing is not measured, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("geom::hole_spacing::spacing: {reason}")]
+pub struct Refused {
+    /// Why.
+    pub reason: &'static str,
+}
+
+fn refused(reason: &'static str) -> Refused {
+    Refused { reason }
 }
 
 fn valid(p: [f64; 3]) -> bool {
@@ -145,10 +150,10 @@ fn gaps_of(points: &[Vec3], order: &[usize], closed: bool) -> (Vec<f64>, Vec<[[f
 /// The axes must be parallel (either way round) and no two centres may project to one point.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for fewer than two or more than [`MAX_ITEMS`] items, a value
+/// [`Refused`] for fewer than two or more than [`MAX_ITEMS`] items, a value
 /// that is not finite or out of range, a zero axis, axes that are not parallel, and two items
 /// that share one centre.
-pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
+pub fn spacing(items: &[([f64; 3], [f64; 3])], zone_tolerance_for_size: impl Fn(f64) -> f64) -> Result<Spacing, Refused> {
     if items.len() < 2 || items.len() > MAX_ITEMS {
         return Err(refused("the spacing takes 2 to 64 round items"));
     }
@@ -176,7 +181,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
     // its zone tolerance (1e-5 for sizes from 0.5 to 500, growing with the square root of the
     // size, not with the size). Centres that close share one centre, and a centre that far from
     // a line or a circle is off it.
-    let tol = size_estimate_to_zone_tol_3d(size);
+    let tol = zone_tolerance_for_size(size);
     let shared = points.iter().enumerate().any(|(k, a)| points.iter().skip(k + 1).any(|b| a.distance(*b) <= tol));
     if shared {
         return Err(refused("two of the round items share one centre"));
@@ -244,6 +249,28 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
 mod tests {
     use super::*;
 
+    /// The kernel's zone tolerance for a model of a given size, as solidcore gives it, so the
+    /// tests measure as the application does.
+    fn zone(size: f64) -> f64 {
+        if (0.5..=500.0).contains(&size) {
+            1.0e-5
+        } else if (500.0..=50000.0).contains(&size) {
+            1.0e-4
+        } else if (0.005..=0.5).contains(&size) {
+            1.0e-6
+        } else if (50000.0..=5e6).contains(&size) {
+            1.0e-3
+        } else if (0.00005..=0.005).contains(&size) {
+            1.0e-7
+        } else {
+            10f64.powf((size.abs().log10() / 2.0).floor()) * 1.0e-5
+        }
+    }
+
+    fn spacing_of(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing, Refused> {
+        spacing(items, zone)
+    }
+
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
     fn close(a: f64, b: f64) -> bool {
@@ -254,7 +281,7 @@ mod tests {
     fn a_row_of_five_holes_is_even() {
         // Five M3 holes at 88.75 along a panel edge, the cylinders' middles at varying depths.
         let items: Vec<_> = (0..5).map(|k| ([22.5 + 88.75 * f64::from(k), 20.0, f64::from(k % 2)], Z)).collect();
-        let s = spacing(&items).unwrap();
+        let s = spacing_of(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert_eq!(s.order, vec![0, 1, 2, 3, 4]);
         assert_eq!(s.gaps.len(), 4);
@@ -270,7 +297,7 @@ mod tests {
     #[test]
     fn a_hole_left_out_of_a_row_is_the_odd_gap() {
         let items: Vec<_> = [0.0, 88.75, 266.25, 355.0].iter().map(|x| ([*x, 0.0, 0.0], Z)).collect();
-        let s = spacing(&items).unwrap();
+        let s = spacing_of(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert!(!s.even);
         assert!(close(s.pitch.unwrap(), 88.75));
@@ -283,7 +310,7 @@ mod tests {
     fn picks_in_any_order_are_sorted_along_the_row() {
         // A slanted row, given out of order: it runs from the end item given first.
         let at = |t: f64| ([3.0 * t, 4.0 * t, 7.0], [0.0, 0.0, -2.0]);
-        let s = spacing(&[at(2.0), at(3.0), at(0.0), at(1.0)]).unwrap();
+        let s = spacing_of(&[at(2.0), at(3.0), at(0.0), at(1.0)]).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert_eq!(s.order, vec![1, 0, 3, 2]);
         assert!(s.gaps.iter().all(|g| close(*g, 5.0)));
@@ -293,7 +320,7 @@ mod tests {
     #[test]
     fn gaps_with_no_two_alike_have_no_pitch() {
         let items: Vec<_> = [0.0, 10.0, 25.0, 45.0].iter().map(|x| ([*x, 0.0, 0.0], Z)).collect();
-        let s = spacing(&items).unwrap();
+        let s = spacing_of(&items).unwrap();
         assert!(!s.even && s.pitch.is_none() && s.odd_gaps.is_empty());
     }
 
@@ -304,7 +331,7 @@ mod tests {
             let t = (f64::from(k) * 60.0 + 15.0).to_radians();
             ([10.0 + 40.0 * det::cos(t), -5.0 + 40.0 * det::sin(t), 3.0], Z)
         };
-        let s = spacing(&[hole(0), hole(3), hole(1), hole(5), hole(2), hole(4)]).unwrap();
+        let s = spacing_of(&[hole(0), hole(3), hole(1), hole(5), hole(2), hole(4)]).unwrap();
         assert_eq!(s.pattern, Pattern::Circle);
         // Round the axis from the first: holes 0, 1, 2, 3, 4, 5.
         assert_eq!(s.order, vec![0, 2, 4, 1, 5, 3]);
@@ -326,7 +353,7 @@ mod tests {
             let t = deg.to_radians();
             ([40.0 * det::cos(t), 40.0 * det::sin(t), 0.0], Z)
         };
-        let s = spacing(&[hole(0.0), hole(60.0), hole(120.0), hole(180.0)]).unwrap();
+        let s = spacing_of(&[hole(0.0), hole(60.0), hole(120.0), hole(180.0)]).unwrap();
         assert_eq!(s.pattern, Pattern::Circle);
         let c = s.circle.unwrap();
         assert!(close(c.angles_deg[3], 180.0) && close(c.diameter, 80.0));
@@ -340,22 +367,22 @@ mod tests {
         // Holes 1 apart on a row 2 000 000 long: a tolerance that grew with the row's length
         // would take the first two for one hole.
         let items: Vec<_> = [0.0, 1.0, 2.0e6].iter().map(|x| ([*x, 0.0, 0.0], Z)).collect();
-        let s = spacing(&items).unwrap();
+        let s = spacing_of(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Line);
         assert!(close(s.gaps[0], 1.0) && close(s.gaps[1], 1_999_999.0) && close(s.span, 2.0e6));
         // The same centre twice is refused whatever the size.
-        assert!(spacing(&[([0.0; 3], Z), ([2.0e6, 0.0, 0.0], Z), ([0.0; 3], Z)]).is_err());
+        assert!(spacing_of(&[([0.0; 3], Z), ([2.0e6, 0.0, 0.0], Z), ([0.0; 3], Z)]).is_err());
     }
 
     #[test]
     fn a_short_axis_has_a_direction_and_a_circle_may_pass_the_coordinate_limit() {
-        let row = |axis: [f64; 3]| spacing(&[([0.0; 3], axis), ([5.0, 0.0, 0.0], Z), ([10.0, 0.0, 0.0], Z)]).unwrap();
+        let row = |axis: [f64; 3]| spacing_of(&[([0.0; 3], axis), ([5.0, 0.0, 0.0], Z), ([10.0, 0.0, 0.0], Z)]).unwrap();
         assert_eq!(row([0.0, 0.0, 5.0e-13]), row(Z));
         // Four centres at the limit: their circle's radius is sqrt(2) times it.
         let far = 1.0e9;
         let corners = [[far, far], [-far, far], [-far, -far], [far, -far]];
         let items: Vec<_> = corners.iter().map(|[x, y]| ([*x, *y, 0.0], Z)).collect();
-        let s = spacing(&items).unwrap();
+        let s = spacing_of(&items).unwrap();
         assert_eq!(s.pattern, Pattern::Circle);
         let c = s.circle.unwrap();
         assert!((c.diameter - 2.0 * far * 2f64.sqrt()).abs() < 1e-3);
@@ -365,7 +392,7 @@ mod tests {
     #[test]
     fn centres_on_no_line_or_circle_keep_their_order() {
         let items = [([0.0, 0.0, 0.0], Z), ([10.0, 0.0, 0.0], Z), ([10.0, 10.0, 0.0], Z), ([3.0, 4.0, 0.0], Z)];
-        let s = spacing(&items).unwrap();
+        let s = spacing_of(&items).unwrap();
         assert_eq!(s.pattern, Pattern::None);
         assert_eq!(s.order, vec![0, 1, 2, 3]);
         assert_eq!(s.gaps.len(), 3);
@@ -374,8 +401,8 @@ mod tests {
 
     #[test]
     fn coincident_non_parallel_and_hostile_items_are_refused() {
-        let reason = |items: &[([f64; 3], [f64; 3])]| match spacing(items) {
-            Err(SolidError::InvalidInput { reason, .. }) => reason,
+        let reason = |items: &[([f64; 3], [f64; 3])]| match spacing_of(items) {
+            Err(Refused { reason }) => reason,
             other => panic!("expected a refusal, got {other:?}"),
         };
         // Two picks on one hole's axis, at different depths.
@@ -384,12 +411,12 @@ mod tests {
         let skew = [([0.0; 3], Z), ([5.0, 0.0, 0.0], Z), ([9.0, 0.0, 0.0], [1.0, 0.0, 0.0])];
         assert_eq!(reason(&skew), "the round items must share one axis direction to measure their spacing");
         // Opposite axes are parallel.
-        assert!(spacing(&[([0.0; 3], Z), ([5.0, 0.0, 0.0], [0.0, 0.0, -1.0])]).is_ok());
-        assert!(spacing(&[([0.0; 3], Z)]).is_err());
-        assert!(spacing(&vec![([0.0; 3], Z); 65]).is_err());
-        assert!(spacing(&[([f64::NAN, 0.0, 0.0], Z), ([5.0, 0.0, 0.0], Z)]).is_err());
-        assert!(spacing(&[([f64::INFINITY, 0.0, 0.0], Z), ([5.0, 0.0, 0.0], Z)]).is_err());
-        assert!(spacing(&[([0.0; 3], [0.0; 3]), ([5.0, 0.0, 0.0], Z)]).is_err());
-        assert!(spacing(&[([0.0; 3], Z), ([5.0, 0.0, 0.0], [f64::NAN, 0.0, 1.0])]).is_err());
+        assert!(spacing_of(&[([0.0; 3], Z), ([5.0, 0.0, 0.0], [0.0, 0.0, -1.0])]).is_ok());
+        assert!(spacing_of(&[([0.0; 3], Z)]).is_err());
+        assert!(spacing_of(&vec![([0.0; 3], Z); 65]).is_err());
+        assert!(spacing_of(&[([f64::NAN, 0.0, 0.0], Z), ([5.0, 0.0, 0.0], Z)]).is_err());
+        assert!(spacing_of(&[([f64::INFINITY, 0.0, 0.0], Z), ([5.0, 0.0, 0.0], Z)]).is_err());
+        assert!(spacing_of(&[([0.0; 3], [0.0; 3]), ([5.0, 0.0, 0.0], Z)]).is_err());
+        assert!(spacing_of(&[([0.0; 3], Z), ([5.0, 0.0, 0.0], [f64::NAN, 0.0, 1.0])]).is_err());
     }
 }

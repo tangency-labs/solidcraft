@@ -153,8 +153,8 @@ pub const TABLE: &[(&str, Class)] = &[
 /// exchange snapshot reads designs and meshes bodies through io. io reads the CAD formats cadmpeg
 /// decodes through `crates/cadmpeg` (RFC 0021). The feature crates: geom draws the weld symbol mark;
 /// the kernel adapter's interface families call the feature crates below it; emboss, lip and dome
-/// build through the adapter and sheet development; machinability reads hole stacks and the
-/// round-face seat a frame's conversions.
+/// build through the adapter and sheet development; the round-face seat reads a frame's
+/// conversions.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -173,7 +173,6 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["features-holes", "kernel"],
     &["features-shaft-spline", "kernel"],
     &["mesh-fit", "kernel"],
-    &["features-holes", "features-fabrication"],
     &["features-frames", "features-shaft-spline"],
     &["kernel", "features-plastic"],
     &["develop", "features-plastic"],

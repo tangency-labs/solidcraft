@@ -9,3 +9,4 @@ pub mod entry_rise;
 pub mod hole_spacing;
 pub mod hole_stacks;
 pub mod ops;
+pub mod vec;

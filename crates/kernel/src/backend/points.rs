@@ -16,7 +16,7 @@ fn refused(e: solidcore_ops::Error) -> PointsRefused {
 
 impl Points for Solidcore {
     fn hole_spacing(&self, items: &[([f64; 3], [f64; 3])]) -> Result<HoleSpacing, PointsRefused> {
-        let s = hole_spacing::spacing(items).map_err(refused)?;
+        let s = hole_spacing::spacing(self, items).map_err(|e| PointsRefused(e.to_string()))?;
         Ok(HoleSpacing {
             pattern: match s.pattern {
                 hole_spacing::Pattern::Line => SpacingPattern::Line,
