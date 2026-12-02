@@ -512,7 +512,12 @@ them as they follow moved faces (`OffsetFacesExecutive::move_onto`): taken off, 
 put back at their sizes. A blend rolled on the old surface cannot be extended to meet the drafted
 one: a round of a cylinder's rim lies off the cone the side drafts to, and leaning in, the cone
 passes inside the round's torus, so there is no meeting to bound. With no blend to follow, the
-draft is the local operation alone.
+draft is the local operation alone. A boss or pad standing on a face that stays, across the
+contact line of such a round (a boss on a block's rounded top edge, the sides drafted), splits
+that contact line in pieces; it comes off first, its footprint capped with the top's plane, and
+goes back on where it was once the round has followed the sides (#24990): the body as drafted
+first, rounded after and the boss joined on. A moved face's feature (Offset Face, #22810) comes
+off the same way, its underside moved with the face.
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one
