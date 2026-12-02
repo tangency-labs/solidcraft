@@ -299,8 +299,11 @@ impl Pointers {
                 Phase::Down if e.source == Source::Pen && e.button == Some(0) && e.buttons == 1 && e.on_canvas => {
                     (now, tip) = (true, Some(e.id));
                 }
-                Phase::Down | Phase::Up | Phase::Cancel if mine => tip = None,
-                Phase::Move if mine && e.buttons & 1 == 0 => tip = None,
+                // The tip's own lift, as begin_frame ends the pen's contact: a barrel button let go
+                // while the tip stays down doesn't end it.
+                Phase::Cancel if mine => tip = None,
+                Phase::Up if mine && e.button == Some(0) => tip = None,
+                Phase::Down | Phase::Up | Phase::Move if mine && e.buttons & 1 == 0 => tip = None,
                 _ => {}
             }
         }
@@ -622,6 +625,13 @@ mod tests {
         step(vec![pen(7, Phase::Up, P, 0, true)], false);
         step(vec![pen(7, Phase::Down, P, 1, true)], false);
         assert_eq!(step(vec![pen(7, Phase::Up, P, 0, true), pen(7, Phase::Down, P, 1, true)], true), (true, true), "a bare press after the lift");
+        // A barrel button let go while the tip stays down: the bare press goes on.
+        let barrel_up = PointerEvent { buttons: 1, button: Some(2), ..PointerEvent::new(Source::Pen, 7, Phase::Up, P, 0.0) };
+        assert_eq!(step(vec![barrel_up], true), (true, true), "a barrel release with the tip down");
+        // egui has one pointer and one click distance: a mouse pressed while the pen is down gets
+        // the pen's room too.
+        let mouse = PointerEvent { buttons: 1, button: Some(0), ..PointerEvent::new(Source::Mouse, 1, Phase::Down, P, 0.0) };
+        assert_eq!(step(vec![mouse], true), (true, true), "a mouse press while the pen is down");
     }
 
     /// Through the app's hook and egui's own click rule: a bare pen tip that slides 10 points
