@@ -310,6 +310,7 @@ fn pair_skip_text(skip: &kernel_ts::PairSkip) -> String {
         P::Swapped => "is the other way round: its face meets the slot plate's edge (swap them)".into(),
         P::PassesThrough => "runs out past its far face".into(),
         P::SeveralContacts => "meets it in several places: pick the face".into(),
+        P::CornerOverlap => "overlaps it edge to edge at a corner: a slot would open its edge. For an edge-to-edge corner use Finger Joint".into(),
     }
 }
 
@@ -729,6 +730,8 @@ mod tests {
         assert!(joint_skip_text(&JointSkip::Pair(PairSkip::Swapped), &earlier).contains("swap"));
         assert!(joint_skip_text(&JointSkip::Pair(PairSkip::NotSquare(Some(45.0))), &earlier).contains("45.0°"));
         assert!(joint_skip_text(&JointSkip::Pair(PairSkip::NotSquare(None)), &earlier).contains("face to face"));
+        let corner = joint_skip_text(&JointSkip::Pair(PairSkip::CornerOverlap), &earlier);
+        assert!(corner.contains("edge to edge at a corner") && corner.contains("Finger Joint"), "{corner}");
         let meets = joint_skip_text(&JointSkip::MeetsOtherJoint(0), &earlier);
         assert!(meets.contains("Back → Bottom") && !meets.contains("MeetsOtherJoint"), "{meets}");
         assert!(joint_skip_text(&JointSkip::OtherDirection(0), &earlier).contains("another direction"));

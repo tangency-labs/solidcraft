@@ -833,3 +833,20 @@ fn a_panel_as_tall_as_its_slot_plate_is_read() {
         assert!(a.len() == 1 && (a[0] - 144.0).abs() < 1e-9, "z = {z}: {a:?}");
     }
 }
+
+/// #24937: two 12 mm walls sharing a 12 x 12 corner column (A along x, B along y) overlap edge
+/// to edge at a corner, either one as the tab plate. A wall through the middle of the other, a
+/// wall butting the other's face and one beside its end are not such corners.
+#[test]
+fn corner_overlap_only_for_walls_ending_in_each_other() {
+    let a = ([0.0, 0.0, 0.0], [200.0, 12.0, 100.0]);
+    let b = ([0.0, 0.0, 0.0], [12.0, 150.0, 100.0]);
+    assert!(corner_overlap(b, a, TOL) && corner_overlap(a, b, TOL));
+    let through = ([90.0, 0.0, 0.0], [102.0, 150.0, 100.0]);
+    assert!(!corner_overlap(through, a, TOL));
+    let butt = ([0.0, 12.0, 0.0], [12.0, 150.0, 100.0]);
+    assert!(!corner_overlap(butt, a, TOL) && !corner_overlap(a, butt, TOL));
+    let beside = ([-12.0, 0.0, 0.0], [0.0, 150.0, 100.0]);
+    assert!(!corner_overlap(beside, a, TOL));
+    assert_eq!(PairSkip::CornerOverlap.reason_id(), "corner_overlap");
+}

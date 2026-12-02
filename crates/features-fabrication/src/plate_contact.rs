@@ -23,6 +23,7 @@
 //! | [`PairSkip`], [`PairJoint`], [`pair`] | none |
 //! | [`with_swap`]          | none     |
 //! | [`pair_at`]            | none     |
+//! | [`corner_overlap`]     | none     |
 
 use solidcore::error::{Result, SolidError};
 use solidcore::math::det;
@@ -756,11 +757,15 @@ pub enum PairSkip {
     PassesThrough,
     /// T meets S in several planes and no face pick (`near`) chooses one (design v2 4.2, 5.3).
     SeveralContacts,
+    /// T and S overlap edge to edge at a corner ([`corner_overlap`], #24937): each ends inside
+    /// the other's thickness, so a slot would open S's edge. That corner is a finger joint's.
+    CornerOverlap,
 }
 
 impl PairSkip {
     /// The skip's reason id of design v2 11.3 (pair level): `no_contact`, `end_not_flat`,
-    /// `not_a_plate`, `not_square`, `swapped`, `passes_through` or `several_contacts`. A touch or
+    /// `not_a_plate`, `not_square`, `swapped`, `passes_through`, `several_contacts` or
+    /// `corner_overlap`. A touch or
     /// an overlap, which [`pair`] never gives as a skip, reads `not_a_plate`.
     #[must_use]
     pub const fn reason_id(&self) -> &'static str {
@@ -772,6 +777,7 @@ impl PairSkip {
             Self::Swapped => "swapped",
             Self::PassesThrough => "passes_through",
             Self::SeveralContacts => "several_contacts",
+            Self::CornerOverlap => "corner_overlap",
         }
     }
 }
@@ -1274,6 +1280,32 @@ pub fn pair_at(k: &mut solidcore::kernel::Kernel, t: &Brep, s: &Brep, p: Plane, 
 pub fn boxes_gap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), tol: f64) -> Option<f64> {
     let gap = a.0.iter().zip(&a.1).zip(b.0.iter().zip(&b.1)).map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0)).fold(0.0_f64, det::hypot);
     (gap > tol).then_some(gap)
+}
+
+/// Whether two plates' exact boxes (`t` the tab plate's, `s` the slot plate's, each least corner
+/// then greatest) overlap edge to edge at a corner (#24937): they share a volume (more than `tol`
+/// along every axis), and along one axis the overlap is all of T while S ends in it and runs on
+/// past its other side, and along another axis the overlap is all of S while T ends in it and
+/// runs on past its other side. Each plate's end then lies inside the other's thickness, as two
+/// walls meet at a box's corner, and a slot would open S's edge. A plate through the middle of
+/// the other (S runs on past both sides), a butt or a plate beside the other (no shared volume)
+/// is not such a corner.
+#[must_use]
+pub fn corner_overlap(t: ([f64; 3], [f64; 3]), s: ([f64; 3], [f64; 3]), tol: f64) -> bool {
+    let lo = [0, 1, 2].map(|i| t.0[i].max(s.0[i]));
+    let hi = [0, 1, 2].map(|i| t.1[i].min(s.1[i]));
+    if (0..3).any(|i| hi[i] - lo[i] <= tol) {
+        return false;
+    }
+    // Along axis `i` the overlap is all of `a`, and `b` ends at one side of it and runs on past
+    // the other.
+    let spans_and_ends = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), i: usize| {
+        let all_of_a = (a.0[i] - lo[i]).abs() <= tol && (a.1[i] - hi[i]).abs() <= tol;
+        let b_ends_low = (b.0[i] - lo[i]).abs() <= tol && b.1[i] > hi[i] + tol;
+        let b_ends_high = (b.1[i] - hi[i]).abs() <= tol && b.0[i] < lo[i] - tol;
+        all_of_a && (b_ends_low || b_ends_high)
+    };
+    (0..3).any(|i| spans_and_ends(t, s, i) && (0..3).any(|j| j != i && spans_and_ends(s, t, j)))
 }
 
 /// Which of several contacts a face pick `near` chooses (design v2 4.2): `distances` are each

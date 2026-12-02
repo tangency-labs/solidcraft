@@ -404,3 +404,20 @@ fn a_divider_with_a_rounded_hole_tabs_into_chamfer_tabbed_ends() {
     );
     assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
 }
+
+/// #24937 (cyppe): two 12 mm walls overlapping at a corner, each ending inside the other's
+/// thickness (A along X, B along Y, sharing the 12 x 12 corner column). A slot would open the
+/// slot plate's edge either way, so Tab and Slot says so and points to Finger Joint, both ways.
+#[test]
+fn two_walls_overlapping_at_a_corner_point_to_finger_joint() {
+    for (t, sl) in [("B", "A"), ("A", "B")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 12, "height": 100, "body_name": "A", "operation": "new"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 12, "width": 150, "height": 100, "body_name": "B", "operation": "new"}));
+        let n = s.doc.features.len();
+        let e = s.execute("solid.tab_slot", &json!({"tab_plates": [t], "slot_plates": [sl]})).expect_err(&format!("{t} → {sl}")).to_string();
+        assert!(e.contains("edge to edge at a corner") && e.contains("Finger Joint"), "{t} → {sl}: {e}");
+        assert!(!e.contains("face to face"), "{t} → {sl}: {e}");
+        assert_eq!(s.doc.features.len(), n, "{t} → {sl}: a refused tab and slot was added");
+    }
+}

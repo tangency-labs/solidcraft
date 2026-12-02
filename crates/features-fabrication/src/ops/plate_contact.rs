@@ -155,7 +155,9 @@ pub trait PlateBody {
     /// asked in turn; one joint is taken as it is; of several, the face pick `near` chooses by
     /// [`crate::plate_contact::choose_contact`] over each joint's
     /// [`crate::plate_contact::contact_distance`], else the pair is skipped
-    /// [`PairSkip::SeveralContacts`]. No joint: the first plane's skip. Bodies whose exact boxes
+    /// [`PairSkip::SeveralContacts`]. No joint: [`PairSkip::CornerOverlap`] for plates whose
+    /// exact boxes overlap edge to edge at a corner ([`crate::plate_contact::corner_overlap`])
+    /// and that meet on some plane, else the first plane's skip. Bodies whose exact boxes
     /// are more than `tol` apart are `no_contact` before any plane is asked. Neither body changes.
     ///
     /// # Errors
@@ -266,20 +268,27 @@ impl PlateBody for Body {
             let distance = self.boundary_distance(slot, tol).map_or(gap, |g| g.upper);
             return Ok(Err(PairSkip::Contact(Contact::NoContact { distance })));
         }
+        let corner = pc::corner_overlap(self.bounds()?, slot.bounds()?, tol);
         plain_on("plate_contact::pair_near", &[("t", self), ("s", slot)], |k| {
             let t = copy_of(k, self)?;
             let s = copy_of(k, slot)?;
             let mut joints = Vec::new();
             let mut first = None;
+            let mut met = false;
             for &p in planes {
                 match pc::pair_at(k, &t, &s, p, tol)? {
                     Ok(j) => joints.push((p, j)),
                     Err(why) => {
+                        met |= !matches!(why, PairSkip::Contact(Contact::NoContact { .. }));
                         first.get_or_insert(why);
                     }
                 }
             }
             match joints.as_slice() {
+                // Two plates overlapping edge to edge at a corner meet on no plane as a plate
+                // joint; the first plane's skip (often "face to face", on a plane both plates
+                // share an outer face in) would not say why (#24937).
+                [] if met && corner => Ok(Err(PairSkip::CornerOverlap)),
                 [] => Ok(Err(first.unwrap_or(PairSkip::SeveralContacts))),
                 [one] => Ok(Ok(*one)),
                 _ => {
@@ -1283,6 +1292,7 @@ mod tests {
     fn joint_skips_name_their_reason_ids() {
         assert_eq!(JointSkip::Pair(PairSkip::Swapped).reason_id(), "swapped");
         assert_eq!(JointSkip::Pair(PairSkip::PassesThrough).reason_id(), "passes_through");
+        assert_eq!(JointSkip::Pair(PairSkip::CornerOverlap).reason_id(), "corner_overlap");
         assert_eq!(JointSkip::MeetsOtherJoint(0).reason_id(), "meets_other_plate_joint");
         assert_eq!(JointSkip::OtherDirection(1).reason_id(), "other_direction");
     }
