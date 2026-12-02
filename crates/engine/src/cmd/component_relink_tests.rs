@@ -2363,7 +2363,8 @@ fn named_boxes(s: &mut Session) -> Vec<(String, Vec<f64>)> {
         .unwrap()
         .iter()
         .map(|b| {
-            let corners = ["min", "max"].iter().flat_map(|k| b["bbox"][k].as_array().unwrap().iter().map(|v| (v.as_f64().unwrap() * 1e6).round() / 1e6));
+            let corners =
+                ["min", "max"].iter().flat_map(|k| b["bbox"][k].as_array().unwrap().iter().map(|v| (v.as_f64().unwrap() * 1e6).round() / 1e6));
             (b["name"].as_str().unwrap().to_string(), corners.collect())
         })
         .collect();
