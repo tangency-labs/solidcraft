@@ -442,6 +442,33 @@ fn spread_keeps_the_views_clear_of_the_title_block() {
     }
 }
 
+/// The gap between the views on one axis is at most [`MAX_GAP_RATIO`] times the other's. The room that frees
+/// goes to that axis's two outside gaps in their proportion, so every view moves inward; the total is kept.
+/// With no outside gap it is split evenly.
+#[test]
+fn the_gaps_between_the_views_stay_within_a_ratio() {
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    // Across 100 between against 10 up: at 2.5 it keeps 25, and the 75 freed goes 10 : 30 to the outside.
+    let (gx, gy) = within_ratio([10.0, 100.0, 30.0], [5.0, 10.0, 5.0], 2.5);
+    assert!(near(gx, [28.75, 25.0, 86.25]) && near(gy, [5.0, 10.0, 5.0]), "{gx:?} {gy:?}");
+    // The other way round, and at 1 the two are equal.
+    let (gx, gy) = within_ratio([5.0, 10.0, 5.0], [0.0, 50.0, 0.0], 1.0);
+    assert!(near(gx, [5.0, 10.0, 5.0]) && near(gy, [20.0, 10.0, 20.0]), "{gx:?} {gy:?}");
+    // Within the ratio already: unchanged.
+    let (gx, gy) = within_ratio([10.0, 20.0, 10.0], [10.0, 30.0, 10.0], 2.0);
+    assert!(near(gx, [10.0, 20.0, 10.0]) && near(gy, [10.0, 30.0, 10.0]));
+    // Spread keeps it: 400 x 200 with no block puts 110 between across against 60 up before the ratio.
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    for r in [room((400.0, 200.0), None), room((900.0, 200.0), None), room((300.0, 600.0), None)] {
+        let (middles, edge) = spread(&g, r, 0.0).unwrap();
+        let b = g.boxes(middles);
+        let (across, up) = (b[2].min.x - b[0].max.x, b[1].min.y - b[0].max.y);
+        let case = format!("{:?}: across {across}, up {up}, edge {edge}", r.space);
+        assert!(across <= MAX_GAP_RATIO * up + 1e-9 && up <= MAX_GAP_RATIO * across + 1e-9, "{case}");
+        assert!(b.iter().all(|v| to_edges(v, &r.space) >= edge - 1e-9), "{case}");
+    }
+}
+
 /// The floor: met exactly, the views are spread; a hair over, they aren't. Hostile sizes and an empty room
 /// give nothing or a finite answer, never a panic.
 #[test]
