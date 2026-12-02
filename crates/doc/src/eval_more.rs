@@ -56,13 +56,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // A sketch tangent to a cylinder wall, outside or a bore, takes the wrap (whose
                 // refusals stand): a complete wall, or any other wall face bounded by two arcs and
                 // two lines (#12029); a sketch off the wall and every other face are projected.
-                let result = match kernel::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
-                    Ok(at) if kernel::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?.is_some() => {
-                        kernel::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?
+                let result = match solidcraft_features_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
+                    Ok(at) if solidcraft_features_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?.is_some() => {
+                        solidcraft_features_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?
                     }
                     _ => {
-                        let at = kernel::emboss_anchor(&mb.body, hit.face, hit.point)?;
-                        kernel::emboss_project_face(&mb.body, hit.face, at, &plane, &regions, signed)?
+                        let at = solidcraft_features_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
+                        solidcraft_features_plastic::emboss::emboss_project_face(&mb.body, hit.face, at, &plane, &regions, signed)?
                     }
                 };
                 if let Some(slot) = st.bodies.get_mut(i) {
@@ -3235,14 +3235,14 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             };
             // A lip: the band raised from the rim's own faces, its walls continuing the walls below.
             if !*groove {
-                let b = kernel::raise_band(&mb.body, face.0, w, h, *outside)?;
+                let b = solidcraft_features_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside)?;
                 let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
                 *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
                 return Ok(());
             }
             // A groove: the band along the chosen edge, inside the rim face, its gap included,
             // cut down from the face.
-            let (plane, band) = kernel::rim_band(&mb.body, face.0, w + g, 0.0, *outside)?;
+            let (plane, band) = solidcraft_features_plastic::lip::rim_band(&mb.body, face.0, w + g, 0.0, *outside)?;
             let tool = kernel::extrude(&plane, &[band], -(h + g), 0.0)?.into_iter().map(|b| crate::lineage::part_tool(b, "groove")).collect();
             apply_traced(doc, st, f, tool, Operation::Cut, std::slice::from_ref(&target))
         }

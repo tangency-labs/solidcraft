@@ -285,7 +285,7 @@ pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
 }
 
 /// Bodies (apart from each other) as one body of several pieces, their face sources carried.
-pub(crate) fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
     match pieces.len() {
         0 => Ok(None),
         1 => Ok(pieces.into_iter().next()),
