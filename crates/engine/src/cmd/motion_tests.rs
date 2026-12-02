@@ -3339,3 +3339,109 @@ fn export_animation_recreates_gpu_sequence_on_model_key_change_and_two_pass_gif(
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A grounded pivot `A` and an arm `B` on a revolute joint `Turn` about the z axis at the
+/// origin, the arm reaching to y 30: the numbers Route Check reports over a full turn of the arm
+/// follow by hand.
+fn arm() -> Session {
+    let mut s = Session::default();
+    for name in ["A", "B"] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -2], "radius": 4, "height": 12, "body_name": "Pivot"}));
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 3], "radius": 3, "height": 7, "body_name": "Bearing"}));
+    run(&mut s, "solid.box", json!({"corner": [-2.5, 0, 3], "length": 5, "width": 30, "height": 4, "body_name": "Arm"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "A:1", "grounded": true}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "flip": true, "name": "Turn", "a": {"occurrence": "A", "face": [0, 0, 10], "x": [1, 0, 0]}, "b": {"occurrence": "B", "face": [0, 0, 10], "x": [1, 0, 0]}}),
+    );
+    s
+}
+
+#[test]
+fn route_check_reports_the_length_envelope_over_a_full_turn() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    // The arm's anchor is 30 mm from the axis, the ground anchor 10 mm beside it: over a full
+    // turn their distance is sqrt(1000) at the ends and 40 and 20 mm at the sides, whichever way
+    // the joint turns.
+    let end = (1000.0f64).sqrt();
+    let at = |i: usize| checked["lengths_mm"][i].as_f64().unwrap_or(f64::NAN);
+    assert!((at(0) - end).abs() < 1e-6 && (at(4) - end).abs() < 1e-6, "{checked}");
+    for i in 0..5 {
+        assert!((at(i) - end).abs() < 1e-6 || (at(i) - 40.0).abs() < 1e-6 || (at(i) - 20.0).abs() < 1e-6, "{checked}");
+    }
+    assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+    assert!((checked["length"]["swing_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["anchors"].as_u64(), Some(2));
+    assert_eq!(checked["samples"].as_u64(), Some(5));
+    assert!(checked["worst"]["sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
+    assert!((checked["worst"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+    assert!(checked["turns"].as_array().is_some_and(std::vec::Vec::is_empty), "{checked}");
+    assert!(checked["stopped_at"].is_null(), "{checked}");
+}
+
+#[test]
+fn route_check_reports_the_turn_at_a_middle_anchor() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [10, 0, 5]},
+                {"occurrence": "B", "point": [0, 15, 5]},
+                {"occurrence": "B", "point": [0, 30, 5]}
+            ],
+            "radius": 10,
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    // The middle anchor and the arm's end are both on the arm, 15 mm apart; where the arm stands
+    // across the ground anchor, the route folds straight back: a 180° turn. The route's length
+    // runs from 20 mm (the anchors in line) to 40 mm (folded).
+    assert_eq!(checked["turns"].as_array().map(Vec::len), Some(1));
+    let turn = &checked["turns"][0];
+    assert_eq!(turn["anchor"].as_u64(), Some(1));
+    assert!((turn["max_deg"].as_f64().unwrap_or(f64::NAN) - 180.0).abs() < 1e-9, "{checked}");
+    assert!(turn["at_sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
+    assert!((turn["radius_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
+    assert!((turn["arc_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * std::f64::consts::PI).abs() < 1e-9, "{checked}");
+    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
+    assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+}
+
+#[test]
+fn route_check_refuses_what_is_no_route() {
+    let mut s = arm();
+    let a = json!({"occurrence": "A", "point": [10, 0, 5]});
+    let b = json!({"occurrence": "B", "point": [0, 30, 5]});
+    // One anchor is no route.
+    assert!(s.execute("route.check", &json!({"anchors": [a.clone()], "joint": "Turn", "from": 0, "to": 360})).is_err());
+    // An anchor without its point.
+    assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A"}, b], "joint": "Turn", "from": 0, "to": 360})).is_err());
+    // A bend radius that allows no bend.
+    assert!(s.execute("route.check", &json!({"anchors": [a, b], "radius": 0, "joint": "Turn", "from": 0, "to": 360})).is_err());
+    // An anchor on no occurrence.
+    assert!(
+        s.execute("route.check", &json!({"anchors": [a, {"occurrence": "No part", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360}))
+            .is_err()
+    );
+    // No motion to sample.
+    assert!(s.execute("route.check", &json!({"anchors": [a, b]})).is_err());
+}
