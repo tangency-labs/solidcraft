@@ -67,12 +67,8 @@ pub fn blend(d: &r::BlendDefinition) -> kb::FaceDefinition {
 #[must_use]
 pub fn net(s: &solidcore_record::brep::Surface) -> Option<kb::NurbsSurfaceRecord> {
     use solidcore_record::brep::Surface;
-    let (u_knots, v_knots, rows, weights): (
-        &Vec<f64>,
-        &Vec<f64>,
-        Vec<Vec<[f64; 3]>>,
-        Option<Vec<f64>>,
-    ) = match s {
+    // the knots, the points row by row (a rational net's weighted, as stored) and the weights
+    let (u_knots, v_knots, rows, weights) = match s {
         Surface::Spline {
             u_knots,
             v_knots,
@@ -87,14 +83,18 @@ pub fn net(s: &solidcore_record::brep::Surface) -> Option<kb::NurbsSurfaceRecord
             v_knots,
             homogeneous
                 .iter()
-                .map(|row| row.iter().map(|&[x, y, z, _]| [x, y, z]).collect())
+                .map(|row| {
+                    row.iter()
+                        .map(|&[x, y, z, _]| [x, y, z])
+                        .collect::<Vec<_>>()
+                })
                 .collect(),
             Some(
                 homogeneous
                     .iter()
                     .flatten()
                     .map(|&[_, _, _, w]| w)
-                    .collect(),
+                    .collect::<Vec<f64>>(),
             ),
         ),
         _ => return None,
