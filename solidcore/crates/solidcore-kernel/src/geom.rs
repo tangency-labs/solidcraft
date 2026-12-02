@@ -38,6 +38,7 @@ pub mod grid;
 pub mod hash_table;
 pub mod interval_vector;
 pub mod krawczyk;
+pub mod line_query;
 pub mod local_solve1d;
 pub mod local_solve_nd;
 pub mod matrix;

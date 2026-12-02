@@ -41,6 +41,7 @@ pub mod frames;
 pub mod hatch;
 pub mod held;
 pub mod hole_stacks;
+pub mod lines;
 pub mod mesh;
 pub mod modelling;
 pub mod planar;
@@ -73,6 +74,7 @@ pub use held::{
     HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
 };
 pub use hole_stacks::{HoleStacks, HoleStacksRefused};
+pub use lines::Lines;
 pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
