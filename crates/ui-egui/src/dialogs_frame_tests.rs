@@ -3491,6 +3491,8 @@ fn a_library_profile_and_a_named_point() {
     let m = member(&mut d);
     m.library = Some("lp1".into());
     m.point = Some("heel_inside".into());
+    // The named point hides Offset A and B: what they hold is not read, half typed or not.
+    m.offset = ["abc".into(), String::new()];
     let c = apply_commands(&app, &d).unwrap();
     let p = &c[0].1;
     assert_eq!((&p["library"], &p["point"]), (&json!("lp1"), &json!("heel_inside")), "{p}");
@@ -3536,6 +3538,28 @@ fn save_to_library_adds_the_built_in_profile() {
     // A name the library has already is refused, not renamed.
     let err = save_to_library(&mut app, &m, &d.inputs).unwrap_err();
     assert!(err.contains("already has a profile named"), "{err}");
+}
+
+/// Saving a picked section to the library lets go of the pick, so OK makes the member from the
+/// library profile it was saved as, not from the sketch.
+#[test]
+fn saving_a_picked_section_to_the_library_uses_the_library_profile() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let ring = sketch_id(&app, "Ring");
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let ss = crate::open_meshing::session_world(&app.session).sketch(ring).unwrap().clone();
+    let index = ss.profiles.iter().position(|p| (p.region.interior_point().len() - 18.5).abs() < 1.5).unwrap();
+    d.inputs[1].items = vec![Sel::Profile { sketch: ring, index }];
+    member(&mut d).save_requested = true;
+    app.dialog = Some(d);
+    save_requested(&mut app);
+    let d = app.dialog.clone().unwrap();
+    assert!(d.inputs[1].items.is_empty(), "the picked section goes once it is in the library");
+    let c = apply_commands(&app, &d).unwrap();
+    let p = &c[0].1;
+    assert_eq!(p["library"], json!("lp1"), "{p}");
+    assert!(p.get("profile_sketch").is_none(), "{p}");
 }
 
 /// The library's Type, Group and Size choices: folders one level down, the profiles in a folder and

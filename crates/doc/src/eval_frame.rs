@@ -3085,12 +3085,15 @@ pub(super) fn profile_regions(doc: &Document, vals: &BTreeMap<String, Value>, st
             if r.regions.len() != 1 {
                 return Err(DocError::Invalid(format!("library profile {} is {} separate pieces", entry.name, r.regions.len())));
             }
+            // A built-in section keeps its own origin, so `locate` reads from the same point as
+            // for that profile given directly; a drawn section's origin is its own (0, 0).
+            let origin = r.builtin.as_ref().map_or(Vec2::ZERO, |p| p.origin());
             return Ok(MemberSection {
                 regions: r.regions,
                 points: r.points,
                 default_point: entry.default_point.clone(),
                 description: entry.name.clone(),
-                origin: Vec2::ZERO,
+                origin,
             });
         }
         MemberProfile::Sketch { sketch, profiles } => {

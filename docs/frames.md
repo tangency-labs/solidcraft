@@ -152,14 +152,18 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
 - **Point**, **Angle**, **Mirror** and **Up Axis** place the section on each line, as below. Point lists the
   profile's placement points; with a library profile the first choice is its default point. **Name** names
   the members (default: after the profile).
-- **Offset A** and **Offset B** move the section from its anchor by a length, along the
+- **Offset A** and **Offset B** move the section from the anchor chosen in **Point** by a length, along the
   section's own axes as drawn (A across its width, B across its height; they turn with **Angle**,
-  so they are not the world's X and Y): Anchor **Bottom Middle** with Offset B `50 mm` puts a
-  tube's bottom 50 mm above its line. Both empty: the anchor sits on the line. The offsets are
+  so they are not the world's X and Y): Point **Bottom Middle** with Offset B `50 mm` puts a
+  tube's bottom 50 mm above its line. Both empty: the anchor sits on the line. They show only while
+  Point is one of the bounding-box anchors (origin, centre, centroid, a corner or an edge middle):
+  a named placement point (an angle's heel_inside, a channel's web_back, a library profile's
+  default point) sits on the line exactly and hides them, so choose an anchor in Point to use
+  offsets again. Clicking or dragging a hot point in the view drops a named point the same way. The offsets are
   your intention: once typed (or set by an arrow or the marker in the view), changing a
-  dimension of the profile, the **Anchor**, **Mirror** or **Angle** keeps them and moves the
+  dimension of the profile, the **Point**, **Mirror** or **Angle** keeps them and moves the
   member to keep them (Bottom Middle with Offset B `50 mm` on a 40 mm tube, then a height of
-  60 mm: the tube's bottom stays 50 mm from its line; Anchor **Top Middle** then puts its top
+  60 mm: the tube's bottom stays 50 mm from its line; Point **Top Middle** then puts its top
   there). They are saved as the member's `locate` (the point of the section on the line), so
   **Edit Feature** shows a member made with `locate` as the offsets from its anchor, and a
   member placed by its anchor alone with both offsets empty (OK then adds no `locate`). Offsets that

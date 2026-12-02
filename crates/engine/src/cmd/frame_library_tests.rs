@@ -152,6 +152,47 @@ fn placement_points_put_the_section_on_the_line() {
     // Mirrored, the heel stays the heel: the inside of the heel moves to x = +25.
     let b = place(json!({"library": "L60", "mirror": true}));
     assert!(near3(b.2, [0.0, -55.0, -5.0]) && near3(b.3, [1000.0, 5.0, 35.0]), "{b:?}");
+    // `locate` reads from the built-in profile's own origin, an angle's heel, from the library as
+    // inline: [0, 0] puts the heel on the line.
+    let b = place(json!({"library": "L60", "locate": [0, 0]}));
+    assert!(near3(b.2, [0.0, 0.0, 0.0]) && near3(b.3, [1000.0, 60.0, 40.0]), "library locate: {b:?}");
+    let b = place(json!({"profile": angle, "locate": [0, 0]}));
+    assert!(near3(b.2, [0.0, 0.0, 0.0]) && near3(b.3, [1000.0, 60.0, 40.0]), "inline locate: {b:?}");
+    // A single group keeps its named point, as the same point beside `profile` does.
+    let b = place(json!({"library": "L60", "groups": [{"lines": ["l1"], "point": "toe_x"}]}));
+    assert!(near3(b.2, [0.0, -60.0, -2.5]) && near3(b.3, [1000.0, 0.0, 37.5]), "one group's point: {b:?}");
+}
+
+#[test]
+fn a_point_beside_groups_is_refused_and_removed_ids_are_not_given_again() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let angle = json!({"kind": "angle", "width": 60, "height": 40, "thickness": 5});
+    run(&mut s, "frame.library.add", json!({"name": "L60", "profile": angle}));
+    refused(
+        &mut s,
+        "frame.member",
+        json!({"sketch": "Frame", "library": "L60", "point": "heel", "groups": [{"lines": ["l1"]}, {"lines": ["l2"]}]}),
+        "give `point` in each of `groups`",
+    );
+    // Removing the newest entry doesn't hand its id to the next one.
+    let second = run(&mut s, "frame.library.add", json!({"name": "L50", "profile": {"kind": "angle", "width": 50, "height": 50, "thickness": 5}}));
+    assert_eq!(second["profile"]["id"], "lp2", "{second}");
+    run(&mut s, "frame.library.remove", json!({"id": "lp2"}));
+    let third = run(&mut s, "frame.library.add", json!({"name": "L40", "profile": {"kind": "angle", "width": 40, "height": 40, "thickness": 4}}));
+    assert_ne!(third["profile"]["id"], "lp2", "a removed id is never given again: {third}");
+}
+
+#[test]
+fn a_model_parameter_only_a_library_profile_uses_is_kept() {
+    let mut s = Session::default();
+    rail(&mut s);
+    run(&mut s, "frame.library.add", json!({"name": "SHS", "profile": sharp_tube(40.0, 3.0)}));
+    // A model parameter (as a sketch dimension makes) that only the library entry reads.
+    s.doc_mut().params.push(solidcraft_doc::Param { name: "d9".into(), expr: "3".into(), unit: "mm".into(), comment: String::new(), model: true });
+    run(&mut s, "frame.library.edit", json!({"id": "lp1", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": "d9", "outer_radius": 0}}));
+    s.doc_mut().prune_model_params();
+    assert!(s.doc.param("d9").is_some(), "the library entry still reads d9");
 }
 
 #[test]

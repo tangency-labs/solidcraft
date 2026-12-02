@@ -2648,7 +2648,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         let entry = doc.library_profile(id);
         serde_json::to_string(&entry).unwrap_or_default().hash(&mut h);
         for n in entry.map(|e| e.references()).unwrap_or_default() {
-            vals.get(&n).map(|v| v.v.to_bits()).hash(&mut h);
+            // Its units too: a change from 40 mm to 40 g keeps the number but breaks the profile.
+            vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang, v.mass)).hash(&mut h);
         }
     }
     h.finish()

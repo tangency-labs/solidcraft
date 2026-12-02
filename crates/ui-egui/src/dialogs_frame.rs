@@ -1762,13 +1762,22 @@ fn point_row(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, sketch_section: 
     }
     let offset = labels.len();
     labels.extend(names.iter().map(|n| point_label(n)));
+    // A library member placed by an anchor (no named point) shows that anchor, not Default.
+    let anchor_entry = || ANCHORS.get(m.anchor).filter(|_| m.anchor != 0).and_then(|a| names.iter().position(|x| x == a.0)).map(|i| i + offset);
     let mut index = match &m.point {
         Some(n) => names.iter().position(|x| x == n).map_or(0, |i| i + offset),
-        None if offset > 0 => 0,
+        None if offset > 0 => anchor_entry().unwrap_or(0),
         None => m.anchor,
     };
     let shown: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let before = index;
     choice_row(ui, "Point", "frame_point", &mut index, &shown);
+    // Drawing the row changes nothing: only a choice the user makes moves the member. A named
+    // point the profile no longer has is let go, as before.
+    let stale = m.point.as_ref().is_some_and(|n| !names.contains(n));
+    if index == before && !stale {
+        return;
+    }
     let picked = index.checked_sub(offset).and_then(|i| names.get(i));
     match picked {
         // With a library profile, any point it names wins over its default.
@@ -1794,12 +1803,20 @@ pub(crate) fn save_requested(app: &mut SolveApp) {
     match saved {
         Ok(id) => {
             let folder = app.session.doc.library_profile(&id).map(|e| e.category.clone());
-            if let Some(Kind::Frame(m)) = app.dialog.as_mut().map(|d| &mut d.kind) {
+            if let Some(d) = app.dialog.as_mut()
+                && let Kind::Frame(m) = &mut d.kind
+            {
                 m.folder = folder;
                 m.library = Some(id);
                 m.whole = None;
                 m.save_name.clear();
                 m.save_category.clear();
+                // The picked section goes too, or OK would still make the member from the sketch
+                // instead of the library profile it was just saved as.
+                if let Some(section) = d.inputs.get_mut(1) {
+                    section.items.clear();
+                    section.from_face.clear();
+                }
             }
         }
         Err(e) => app.set_status(e, true),
@@ -1810,9 +1827,11 @@ pub(crate) fn save_requested(app: &mut SolveApp) {
 /// Group placement uses the same path/profile reader as an ordinary frame. Unsupported joined
 /// groups are refused, preserving the selected corner and finishing controls for the user.
 pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
-    // Offset A and B typed for the group shown are applied to its `locate` as the values are now.
+    // Offset A and B typed for the group shown are applied to its `locate` as the values are now;
+    // a named placement point hides them and takes none, so what they hold is neither read nor checked.
     let applied;
-    let m = match offset_mm(app, m)? {
+    let offsets = if m.point.is_some() { None } else { offset_mm(app, m)? };
+    let m = match offsets {
         Some(off) => {
             let at = applied_locate(app, m, inputs, extra, off)?;
             if m.locate.is_some_and(|h| same_locate(h, at)) {

@@ -320,18 +320,20 @@ pub fn generated_points(p: &Profile) -> Vec<(&'static str, Vec2)> {
                 ("leg_y_inside", v(-x + t, (t + height) / 2.0 - y)),
             ]
         }
-        Profile::Channel { height, width, web, flange, .. } => {
+        Profile::Channel { height, width, web, flange, flange_slope, .. } => {
             let (x, y) = (width / 2.0, height / 2.0);
+            // A sloped flange is thicker at the web than at its toe: `flange` both without a slope.
+            let (at_toe, at_web) = crate::frame::tapered_flange_ends(width - web, flange, flange_slope.unwrap_or(0.0));
             vec![
                 ("web_back", v(-x, 0.0)),
                 ("web_back_top", v(-x, y)),
                 ("web_back_bottom", v(-x, -y)),
                 ("web_inside", v(-x + web, 0.0)),
-                ("web_inside_top", v(-x + web, y - flange)),
-                ("web_inside_bottom", v(-x + web, -y + flange)),
+                ("web_inside_top", v(-x + web, y - at_web)),
+                ("web_inside_bottom", v(-x + web, -y + at_web)),
                 ("web_mid", v(-x + web / 2.0, 0.0)),
-                ("flange_tip_top", v(x, y - flange / 2.0)),
-                ("flange_tip_bottom", v(x, -y + flange / 2.0)),
+                ("flange_tip_top", v(x, y - at_toe / 2.0)),
+                ("flange_tip_bottom", v(x, -y + at_toe / 2.0)),
             ]
         }
         Profile::IBeam { height, width, web, flange, .. } => {
@@ -362,18 +364,22 @@ pub fn find_point(points: &[(String, Vec2)], name: &str) -> Result<Vec2> {
     })
 }
 
-/// The next free entry id after those in `library`.
-pub fn next_id(library: &[LibraryProfile]) -> String {
-    let n = library.iter().filter_map(|p| p.id.strip_prefix("lp")?.parse::<u64>().ok()).max().unwrap_or(0);
-    format!("lp{}", n.saturating_add(1))
-}
-
 /// The entry `key` names: by id, then by name ignoring case.
 pub fn find<'a>(library: &'a [LibraryProfile], key: &str) -> Option<&'a LibraryProfile> {
     library.iter().find(|p| p.id == key).or_else(|| library.iter().find(|p| p.name.eq_ignore_ascii_case(key.trim())))
 }
 
 impl crate::Document {
+    /// A new library entry's id: `lp` and the next number past every one the library has given
+    /// ([`crate::Document::frame_profiles_issued`]) and every one in it now, so removing the newest
+    /// entry never hands its id to the next one.
+    pub fn allocate_library_id(&mut self) -> Result<String> {
+        let largest = self.frame_profiles.iter().filter_map(|p| p.id.strip_prefix("lp")?.parse::<u64>().ok()).max().unwrap_or(0);
+        let n = largest.max(self.frame_profiles_issued).checked_add(1).ok_or_else(|| invalid("too many library profiles".to_string()))?;
+        self.frame_profiles_issued = n;
+        Ok(format!("lp{n}"))
+    }
+
     /// The library profile with id `id`.
     pub fn library_profile(&self, id: &str) -> Option<&LibraryProfile> {
         self.frame_profiles.iter().find(|p| p.id == id)

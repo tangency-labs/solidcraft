@@ -1311,9 +1311,9 @@ pub struct FrameMemberKeys {
     /// where they overlap take none. A corner's own `gap` takes precedence. Default: 0.
     #[serde(default)]
     pub gap: Option<MemberGap>,
-    /// The placement point that sits on each line, by name, used instead of `anchor`
-    /// (`frame.profile.points` lists a profile's). Default: a library profile's default point, else
-    /// `anchor`.
+    /// The placement point that sits on each line, by name, used instead of `locate` and `anchor`
+    /// (`frame.profile.points` lists a profile's). What sits on the line: `point`, else `locate`,
+    /// else an `anchor` other than origin, else a library profile's default point, else the origin.
     #[serde(default)]
     pub point: Option<PointName>,
     /// How far the profile turns about the line, a number of degrees or an expression. Default:
@@ -1357,7 +1357,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
         let mut value = Value::deserialize(d)?;
         if let Some(keys) = value.as_object_mut() {
             if keys.get("groups").is_some_and(|groups| !groups.is_null())
-                && let Some(key) = ["lines", "anchor", "locate", "angle", "mirror", "body_name", "continuous"]
+                && let Some(key) = ["lines", "anchor", "locate", "point", "angle", "mirror", "body_name", "continuous"]
                     .iter()
                     .find(|key| keys.get(**key).is_some_and(|v| !v.is_null()))
             {

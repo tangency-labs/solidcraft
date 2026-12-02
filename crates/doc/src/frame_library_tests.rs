@@ -65,6 +65,18 @@ fn a_channels_web_and_flange_points_follow_its_dimensions() {
 }
 
 #[test]
+fn a_sloped_channels_inside_points_sit_on_its_tapered_flanges() {
+    // As above with a 10° flange slope: `flange` (8) is the thickness halfway along the 44 mm inside
+    // of each flange, so it is 22 tan 10° thicker at the web and as much thinner at the toe.
+    let p = generated_points(&profile(serde_json::json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8, "flange_slope": 10})));
+    let change = 22.0 * 10f64.to_radians().tan();
+    near(at(&p, "web_inside_top"), (-19.0, 50.0 - (8.0 + change)), "web_inside_top: on the flange at the web");
+    near(at(&p, "web_inside_bottom"), (-19.0, -50.0 + (8.0 + change)), "web_inside_bottom");
+    near(at(&p, "flange_tip_top"), (25.0, 50.0 - (8.0 - change) / 2.0), "flange_tip_top: mid-thickness at the toe");
+    near(at(&p, "flange_tip_bottom"), (25.0, -50.0 + (8.0 - change) / 2.0), "flange_tip_bottom");
+}
+
+#[test]
 fn an_i_beams_flange_and_web_faces_follow_its_dimensions() {
     let p = generated_points(&profile(serde_json::json!({"kind": "i_beam", "height": 200, "width": 100, "web": 6, "flange": 10})));
     near(at(&p, "flange_top_inside"), (0.0, 90.0), "flange_top_inside");
@@ -188,9 +200,15 @@ fn entries_save_and_read_back_and_ids_are_never_reused() {
     assert_eq!(back, e);
     assert_eq!(back.references(), ["t"]);
     let mut lib = vec![e.clone()];
-    assert_eq!(next_id(&lib), "lp2");
     lib[0].id = "lp7".into();
-    assert_eq!(next_id(&lib), "lp8");
     assert_eq!(find(&lib, "shs 40X40x3").map(|p| p.id.as_str()), Some("lp7"));
+    // A new id comes after every one in the library, and removing the newest doesn't free its id.
+    let mut doc = crate::Document::new("ids");
+    doc.frame_profiles = lib.clone();
+    let next = doc.allocate_library_id().unwrap();
+    assert_eq!(next, "lp8");
+    doc.frame_profiles.push(LibraryProfile { id: next, ..e.clone() });
+    doc.frame_profiles.retain(|p| p.id != "lp8");
+    assert_eq!(doc.allocate_library_id().unwrap(), "lp9", "a removed id is never given out again");
     assert_eq!(find(&lib, "lp7").map(|p| p.name.as_str()), Some("SHS 40x40x3"));
 }

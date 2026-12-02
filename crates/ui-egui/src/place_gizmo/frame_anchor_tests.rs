@@ -864,3 +864,18 @@ fn the_arrows_act_on_the_group_shown() {
     show(&mut h, 1);
     assert_eq!(offset(&mut h)[0], "20 mm", "group 2's offset is read back from its locate");
 }
+
+/// The Origin hot point names `origin` outright for a library profile, whose origin anchor alone
+/// would mean its default point; another profile's origin stays a plain anchor.
+#[test]
+fn the_origin_hot_point_names_the_origin_of_a_library_profile() {
+    let mut h = post();
+    member(&mut h).point = Some("top".into());
+    set_anchor(h.app.dialog.as_mut().unwrap(), 0);
+    assert_eq!((member(&mut h).anchor, member(&mut h).point.clone()), (0, None), "a built-in profile's origin is its anchor");
+    member(&mut h).library = Some("lp1".into());
+    set_anchor(h.app.dialog.as_mut().unwrap(), 0);
+    assert_eq!(member(&mut h).point.as_deref(), Some("origin"), "a library profile's origin is named, not left to its default");
+    set_anchor(h.app.dialog.as_mut().unwrap(), index("top"));
+    assert_eq!(member(&mut h).point, None, "another anchor wins over the default on its own");
+}

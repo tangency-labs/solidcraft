@@ -290,7 +290,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let name = a.name.trim().to_string();
     check_free(s, cmd, &name, None)?;
     let mut e = LibraryProfile {
-        id: library::next_id(&s.doc.frame_profiles),
+        // Given once the entry is accepted, so a refused add uses up no id.
+        id: String::new(),
         name,
         category: Vec::new(),
         // Replaced by `apply`, which requires a section here.
@@ -313,6 +314,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         stock_length: &a.stock_length,
     };
     apply(s, cmd, &mut e, &changes)?;
+    e.id = s.doc_mut().allocate_library_id().map_err(|err| bad(cmd, err.to_string()))?;
     s.doc_mut().frame_profiles.push(e.clone());
     s.refresh();
     reply(cmd, LibraryEntryResult { profile: entry_out(s, &e), errors: Vec::new(), param_warnings: Vec::new() })
