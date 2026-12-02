@@ -16,6 +16,7 @@
 
 use crate::error::{EntityRef, Result, SolidError};
 use crate::kernel::Kernel;
+use crate::math::Point3;
 use crate::surface::surface::Surface;
 use crate::topology::brep::{p2, p3, p4, p5};
 use crate::topology::edge::NotifyEnv;
@@ -143,12 +144,35 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
             Some(*z),
             k.tolerances.ang_tol_deg,
         )?;
-        if !g1 {
+        if !g1 || at_a_pole(k, b, v, &fa)? {
             continue;
         }
         p5::delete_topological_vertex_joining(k, b, true, Some(v), None, Some(&mut *env))?;
     }
     Ok(())
+}
+
+/// Whether vertex `v` lies on a pole of the surface of one of `faces`: a face's pole must be
+/// marked by a vertex, so the vertex stays even where the two edges through it are one curve
+/// (a half sphere's rim meridian through its pole, the cap's two faces joined across the seam
+/// that ended there).
+fn at_a_pole(k: &Kernel, b: &Brep, v: VertexId, faces: &[FaceId]) -> Result<bool> {
+    let at = vertex::point(b, v)?;
+    let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+    for &f in faces {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let singular = surface.get_singularities(k, true, false)?;
+        let poles = singular.pole_points.unwrap_or([Point3::UNDEF; 4]);
+        if poles
+            .iter()
+            .any(|p| !p.is_undef() && p.distance(at) <= within)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The vertices `ends` of face `f` of `b` taken out where a seam split the edges through

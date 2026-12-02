@@ -12034,10 +12034,10 @@ fn a_capped_tube_s_foot_rounds_across_a_crease_beside_its_cap_s_seam_edge() {
     };
     let (front_on, slope_on) = (110.0_f64.to_radians(), 115.0_f64.to_radians());
     // along each meridian of the front's run-on, the angles in the slope's run-on: sampled,
-    // each change of side found by bisection
-    let overlap = front.integral(n / 2, |s, h| {
+    // each change of side found by bisection; over the section, Richardson's step on n / 2 and n
+    let along = |s: f64, h: f64| {
         let inside = |phi: f64| slope_round.holds(front_round.point(s, h, phi), slope_on);
-        let steps = 200;
+        let steps = 800;
         let at = |i: u32| front_on * f64::from(i) / f64::from(steps);
         let (mut length, mut from) = (0.0, inside(0.0).then_some(0.0));
         let mut was = inside(0.0);
@@ -12065,7 +12065,8 @@ fn a_capped_tube_s_foot_rounds_across_a_crease_beside_its_cap_s_seam_edge() {
             length += front_on - f;
         }
         s * length
-    });
+    };
+    let overlap = (4.0 * front.integral(n, along) - front.integral(n / 2, along)) / 3.0;
     for (pick, want) in [
         ("front", front_alone),
         ("slope", slope_alone),

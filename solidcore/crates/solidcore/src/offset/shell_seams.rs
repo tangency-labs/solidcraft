@@ -240,14 +240,16 @@ pub(crate) fn seams_clear_of_loops(
 /// Two faces of a body on one closed cone or cylinder that its seam splits apart, neither
 /// wrapping it ([`seam_split`]): the edge between them, its two vertices, and the surface
 /// the two faces are given, turned so that its seam lies in the middle of the widest gap
-/// they leave round the axis.
+/// they leave round the axis. A blend's chain takes such a split of a cone or a sphere off
+/// itself the same way, the gap the chain's arcs leave
+/// ([`crate::blend::seam_pieces::chain_off_short_seam_pieces`]).
 #[derive(Debug, Clone)]
-struct SeamSplit {
-    edge: EdgeId,
-    faces: [FaceId; 2],
-    ends: [VertexId; 2],
-    was: Surface,
-    turned: Surface,
+pub(crate) struct SeamSplit {
+    pub(crate) edge: EdgeId,
+    pub(crate) faces: [FaceId; 2],
+    pub(crate) ends: [VertexId; 2],
+    pub(crate) was: Surface,
+    pub(crate) turned: Surface,
 }
 
 /// Every seam split of `b` ([`seam_split`]) whose faces are not `open` joined into one face
@@ -391,7 +393,11 @@ fn seam_split(k: &Kernel, b: &mut Brep, e: EdgeId, open: &[FaceId]) -> Result<Op
 /// # Errors
 ///
 /// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
-fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Option<SolidError>> {
+pub(crate) fn join_on_copy(
+    k: &mut Kernel,
+    b: &mut Brep,
+    split: &SeamSplit,
+) -> Result<Option<SolidError>> {
     let mut trial = b.clone_standing_for_self_keeping_definitions()?;
     let mut join = || -> Result<()> {
         for f in split.faces {
