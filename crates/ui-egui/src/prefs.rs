@@ -511,6 +511,17 @@ impl TrackpadScroll {
     }
 }
 
+/// What three fingers do in a touchscreen view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreeFingerSwipe {
+    /// Swipe left to undo or right to redo, after lifting the fingers.
+    #[default]
+    UndoRedo,
+    /// Keep the previous three-finger pan and pinch navigation.
+    Pan,
+}
+
 pub use solidcraft_engine::schema::ui_prefs::BrowserScrollWheel;
 
 impl Prefs {
@@ -5030,6 +5041,23 @@ mod tests {
         match page {
             prefs_window::Page::Host(page) => page,
         }
+    }
+
+    #[test]
+    fn three_finger_swipe_is_stored_and_reset_on_the_pen_page() {
+        assert_eq!(Prefs::default().three_finger_swipe, ThreeFingerSwipe::UndoRedo);
+        let old: Prefs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.three_finger_swipe, ThreeFingerSwipe::UndoRedo);
+        assert!(serde_json::from_value::<Prefs>(serde_json::json!({"three_finger_swipe": "unknown"})).is_err());
+        let mut prefs: Prefs = serde_json::from_value(serde_json::json!({"three_finger_swipe": "pan"})).unwrap();
+        assert_eq!(prefs.three_finger_swipe, ThreeFingerSwipe::Pan);
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["three_finger_swipe"], "pan");
+        assert_eq!(serde_json::from_value::<Prefs>(saved).unwrap(), prefs);
+        reset_preferences(&mut prefs, PAGE_NAVIGATION);
+        assert_eq!(prefs.three_finger_swipe, ThreeFingerSwipe::Pan);
+        reset_preferences(&mut prefs, PAGE_PEN);
+        assert_eq!(prefs.three_finger_swipe, ThreeFingerSwipe::UndoRedo);
     }
 
     #[test]

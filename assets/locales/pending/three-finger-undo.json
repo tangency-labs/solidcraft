@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.three_finger_swipe.label": "Three-finger swipe",
+    "prefs.three_finger_swipe.undo_redo": "Undo and redo"
+  },
+  "ar": {
+    "prefs.three_finger_swipe.label": "السحب بثلاثة أصابع",
+    "prefs.three_finger_swipe.undo_redo": "تراجع وإعادة"
+  },
+  "he": {
+    "prefs.three_finger_swipe.label": "החלקה בשלוש אצבעות",
+    "prefs.three_finger_swipe.undo_redo": "ביטול וביצוע חוזר"
+  },
+  "ja": {
+    "prefs.three_finger_swipe.label": "3本指スワイプ",
+    "prefs.three_finger_swipe.undo_redo": "元に戻す／やり直す"
+  },
+  "vi": {
+    "prefs.three_finger_swipe.label": "Vuốt bằng ba ngón tay",
+    "prefs.three_finger_swipe.undo_redo": "Hoàn tác và làm lại"
+  },
+  "zh": {
+    "prefs.three_finger_swipe.label": "三指轻扫",
+    "prefs.three_finger_swipe.undo_redo": "撤销和重做"
+  },
+  "de": {
+    "prefs.three_finger_swipe.label": "Mit drei Fingern wischen",
+    "prefs.three_finger_swipe.undo_redo": "Rückgängig und wiederholen"
+  },
+  "ko": {
+    "prefs.three_finger_swipe.label": "세 손가락 스와이프",
+    "prefs.three_finger_swipe.undo_redo": "실행 취소 및 다시 실행"
+  }
+}

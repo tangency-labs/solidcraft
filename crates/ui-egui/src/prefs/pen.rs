@@ -60,11 +60,31 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Finger settings: moved here from Navigation with their stored keys and defaults unchanged.
+/// Touchscreen navigation and the three-finger swipe choice.
 fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
+        ui_kit::row(ui, tr!(app, "prefs.three_finger_swipe.label"), |ui| {
+            let undo_redo = tr!(app, "prefs.three_finger_swipe.undo_redo");
+            let pan = tr!(app, "prefs.gesture_pan");
+            crate::ui_kit::settings_search::note_choices(ui, &[undo_redo, pan]);
+            let selected = match app.preferences.three_finger_swipe {
+                ThreeFingerSwipe::UndoRedo => undo_redo,
+                ThreeFingerSwipe::Pan => pan,
+            };
+            let response = ui_kit::dropdown_menu(ui, "three_finger_swipe", selected, |ui| {
+                for (choice, key, label) in [(ThreeFingerSwipe::UndoRedo, "undo_redo", undo_redo), (ThreeFingerSwipe::Pan, "pan", pan)] {
+                    let response = ui_kit::list_picker(ui, key, label, app.preferences.three_finger_swipe == choice);
+                    crate::scenario::publish_target(&format!("prefs:three_finger_swipe:{key}"), response.rect);
+                    if response.clicked() {
+                        app.preferences.three_finger_swipe = choice;
+                    }
+                }
+            });
+            crate::scenario::publish_target("prefs:three_finger_swipe", response.rect);
+            response
+        });
     });
 }
 
