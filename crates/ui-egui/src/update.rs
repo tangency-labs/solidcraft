@@ -499,6 +499,8 @@ pub struct Release {
     /// The release's page.
     pub page: String,
     pub assets: Vec<Asset>,
+    /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
+    pub from_feed: bool,
 }
 
 impl Release {
@@ -512,15 +514,16 @@ impl Release {
     /// but its pages and assets may live on any https server, and it must list `SHA256SUMS.txt`
     /// (nothing is installed without it).
     pub fn parse_feed(json: &[u8]) -> Result<Release, FetchError> {
-        let release = Self::parse_as(json, true)?;
+        let mut release = Self::parse_as(json, true)?;
         if !release.assets.iter().any(|a| a.name == install::SUMS) {
             return Err(FetchError::Failed(format!("the feed's release lists no {}", install::SUMS)));
         }
+        release.from_feed = true;
         Ok(release)
     }
 
     fn parse_as(json: &[u8], custom: bool) -> Result<Release, FetchError> {
-        let ours = |url: &str| if custom { url.starts_with("https://") } else { is_release_url(url) };
+        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
         if json.len() > MAX_RELEASE_BYTES {
             return Err(FetchError::Failed("release response is too large".into()));
         }
@@ -561,6 +564,7 @@ impl Release {
             notes,
             page,
             assets,
+            from_feed: false,
         })
     }
 

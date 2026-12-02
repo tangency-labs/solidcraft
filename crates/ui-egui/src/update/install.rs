@@ -213,7 +213,19 @@ pub fn run(
     }
     // The release shown may be stale by now: install the newest one the feed names, or the one
     // shown when the feed can't be read.
+    // The organization's feed is authoritative when it answers: its release is installed when it
+    // is newer than this build (even if older than the one shown: the administrator may have
+    // rolled back). A release the feed offered is never swapped for one from GitHub, which the
+    // organization has not approved and the user has not seen: when the feed fails, the shown
+    // release stays. Only a release GitHub offered is refreshed from GitHub.
     let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+        Ok(latest) if latest.from_feed => {
+            if !super::is_newer(&latest.tag, super::current_version()) {
+                return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
+            }
+            (latest, false)
+        }
+        Ok(_) if release.from_feed => (release.clone(), true),
         Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
         Err(_) => (release.clone(), true),

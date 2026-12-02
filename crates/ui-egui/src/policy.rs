@@ -533,10 +533,38 @@ pub fn clean_feed_url(text: &str) -> Option<String> {
     let rest = &url[8..];
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     // A user name or password in the URL would be kept in the policy and sent with each check.
-    if authority.is_empty() || authority.contains('@') || authority.starts_with(':') {
+    if authority.is_empty() || authority.contains('@') || !valid_host_port(authority) {
         return None;
     }
     Some(url.to_string())
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`: a host of letters, digits, `.`, `-`, `_` (or an IPv6
+/// address in brackets) and, when there is a port, up to 5 digits that fit 0..=65535 (an empty
+/// port is allowed, as in RFC 3986).
+fn valid_host_port(authority: &str) -> bool {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else { return false };
+        if v6.is_empty() || !v6.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') || !v6.contains(':') {
+            return false;
+        }
+        match after {
+            "" => ("x", None),
+            _ => match after.strip_prefix(':') {
+                Some(port) => ("x", Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let port_ok =
+        port.is_none_or(|p| p.is_empty() || (p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok_and(|n| n <= 65535)));
+    host_ok && port_ok
 }
 
 /// Update checks run at start and once a day: the administrator's answer, else the person's.
@@ -1002,6 +1030,9 @@ mod tests {
         assert_eq!(url(Value::Text(good.into())).as_deref(), Some(good));
         assert_eq!(url(Value::Text(format!("  {good}\n"))).as_deref(), Some(good), "spaces around it do not matter");
         assert_eq!(url(Value::Text("HTTPS://updates.example.org:8443/a?b=c".into())).as_deref(), Some("HTTPS://updates.example.org:8443/a?b=c"));
+        for valid in ["https://updates.example.org:65535/a", "https://[::1]:8443/a", "https://10.0.0.1/a", "https://updates.example.org:/a"] {
+            assert_eq!(url(Value::Text(valid.into())).as_deref(), Some(valid), "{valid}");
+        }
         assert_eq!(layer(&[]).update_feed_url, None, "unset stays unset");
         let long = format!("https://example.org/{}", "a".repeat(MAX_FEED_URL));
         for hostile in [
@@ -1019,6 +1050,11 @@ mod tests {
             Value::Text("https://updates.example.org/a b".into()),
             Value::Text("https://updates.example.org/a\nb".into()),
             Value::Text("https://updates.example.org\\a".into()),
+            Value::Text("https://updates.example.org:abc/latest.json".into()),
+            Value::Text("https://updates.example.org:99999/latest.json".into()),
+            Value::Text("https://updates.example.org:80:90/latest.json".into()),
+            Value::Text("https://[::1/latest.json".into()),
+            Value::Text("https://[updates]/latest.json".into()),
             Value::Text("https://é".repeat(3000)),
             Value::Text(long),
             Value::Number(1),

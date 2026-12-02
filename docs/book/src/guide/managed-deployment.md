@@ -187,8 +187,9 @@ The address must answer a plain `GET` over https with JSON in the shape of GitHu
   `solidcraft-linux-x86_64.AppImage`, ...) and an `https://` `browser_download_url`. The
   packages may be on any https server, the feed's or another. Assets that are not https are
   ignored.
-- The list must include `SHA256SUMS.txt` (and `SHA256SUMS.txt.minisig` for builds that carry
-  an update signing key). A feed without it counts as failed.
+- The list must include `SHA256SUMS.txt`; a feed without it counts as failed. Builds that carry
+  an update signing key also need `SHA256SUMS.txt.minisig` in the list: a feed without it is
+  still accepted for the check, but **Update now** refuses to install from it.
 - Whatever server a package comes from, **Update now** checks it against that `SHA256SUMS.txt`,
   and the signature where the build has a key, exactly as for GitHub: a package that does not
   match is deleted and nothing changes.
@@ -198,6 +199,11 @@ lacks assets, that one check asks GitHub's `releases/latest` instead, and SolidC
 line saying the feed failed. The next check tries the feed first again. With `UpdateFeedUrl`
 not set, SolidCraft asks GitHub as before. `CheckForUpdates` = `0` still turns every check off,
 the feed's included.
+
+**Update now** asks the feed again. If the feed answers, its release is what gets installed (a
+rolled-back feed wins over the release the window showed). If the feed fails after the window
+offered its release, that release is installed as offered: a newer GitHub release is never
+substituted for it.
 
 ## A theme for everyone
 

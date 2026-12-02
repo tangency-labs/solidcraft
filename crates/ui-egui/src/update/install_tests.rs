@@ -78,6 +78,7 @@ fn release_with(assets: &[(&str, usize)]) -> Release {
         notes: String::new(),
         page: "https://github.com/bherbruck/solidcraft/releases/tag/v9.9.9".into(),
         assets: assets.iter().map(|(n, size)| Asset { name: n.to_string(), url: format!("{BASE}{n}"), size: *size as u64 }).collect(),
+        from_feed: false,
     }
 }
 
@@ -503,6 +504,65 @@ mod feed {
         assert!(downloaded.is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    fn updating(
+        shown: &Release,
+        get: impl Fn(&str) -> Result<Vec<u8>, FetchError> + Send + Sync + 'static,
+        tag: &str,
+    ) -> (Result<Outcome, String>, Progress) {
+        let dir = scratch(tag);
+        let target = dir.join("SolidCraft.AppImage");
+        std::fs::write(&target, b"old").unwrap();
+        let n = Net {
+            feed: None,
+            feed_url: Some(FEED.into()),
+            get: Arc::new(get),
+            download: Arc::new(|_, to, _| std::fs::write(to, b"new").map_err(|e| FetchError::Failed(e.to_string()))),
+        };
+        let progress = Progress::default();
+        let result = run(shown, &InstallKind::AppImage(target.clone()), &Method::AppImage(target), "x86_64", &n, &dir, &progress);
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, progress)
+    }
+
+    #[test]
+    fn a_feed_release_is_never_replaced_by_a_github_release_when_the_feed_fails() {
+        // The window shows the feed's release; the feed is down at Update now; GitHub lists a newer one.
+        let sums = format!("{}  {NAME}\n", hex(b"new")).into_bytes();
+        let shown = Release::parse_feed(&feed_json(true)).unwrap();
+        let (result, progress) = updating(
+            &shown,
+            move |url| match url {
+                FEED => Err(FetchError::Failed("no route".into())),
+                u if u == crate::update::LATEST_API => Ok(serde_json::json!({"tag_name": "v99.0.0", "assets": []}).to_string().into_bytes()),
+                u if u == format!("{HOME}{SUMS}") => Ok(sums.clone()),
+                other => Err(FetchError::Failed(format!("404 {other}"))),
+            },
+            "feed-then-github",
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let (chosen, fallback) = progress.selection().unwrap();
+        assert_eq!((chosen.tag.as_str(), fallback, chosen.from_feed), ("v10.0.0", true, true), "the release the user confirmed");
+    }
+
+    #[test]
+    fn a_working_feed_decides_what_is_installed_even_when_it_rolled_back() {
+        // Shown v10.0.0; the feed now names v9.0.0, still newer than this build.
+        let rolled = String::from_utf8(feed_json(true)).unwrap().replace("v10.0.0", "v9.0.0").into_bytes();
+        let sums = format!("{}  {NAME}\n", hex(b"new")).into_bytes();
+        let shown = Release::parse_feed(&feed_json(true)).unwrap();
+        let (result, progress) = updating(
+            &shown,
+            move |url| match url {
+                FEED => Ok(rolled.clone()),
+                u if u == format!("{HOME}{SUMS}") => Ok(sums.clone()),
+                other => Err(FetchError::Failed(format!("404 {other}"))),
+            },
+            "feed-rollback",
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(progress.selection().unwrap().0.tag, "v9.0.0");
     }
 
     #[test]

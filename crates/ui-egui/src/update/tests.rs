@@ -1506,6 +1506,15 @@ fn a_feed_without_the_checksum_list_or_any_assets_is_a_failed_feed() {
 }
 
 #[test]
+fn a_feed_may_spell_https_in_any_case() {
+    let upper = String::from_utf8(feed_json(true)).unwrap().replace("https://", "HTTPS://");
+    let r = Release::parse_feed(upper.as_bytes()).unwrap();
+    assert!(r.from_feed && r.assets.iter().all(|a| a.url.starts_with("HTTPS://")), "{r:?}");
+    let github = br#"{"tag_name":"v1.2.3","assets":[{"name":"a","browser_download_url":"HTTPS://example.org/a"}]}"#;
+    assert!(Release::parse(github).unwrap().assets.is_empty(), "GitHub's allowlist is unchanged");
+}
+
+#[test]
 fn the_check_asks_the_feed_and_never_github_while_the_feed_works() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
