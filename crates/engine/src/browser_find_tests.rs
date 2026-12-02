@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, find, find_within};
 use crate::{Sel, Session};

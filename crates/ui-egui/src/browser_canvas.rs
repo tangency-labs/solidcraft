@@ -14,6 +14,13 @@ use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+/// Why `c` can no longer be placed by a sketch: the sketch whose frame it follows is deleted.
+/// A suppressed or rolled-back sketch is still in the design, so it is not reported.
+pub(crate) fn lost_frame(doc: &solidcraft_engine::doc::Document, c: &solidcraft_engine::doc::canvas::Canvas) -> Option<String> {
+    let anchor = c.anchor.as_ref()?;
+    doc.feature(anchor.sketch).is_none().then(|| tr!("browser.canvas_sketch_gone").to_string())
+}
+
 pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.tree.canvas_panel.clone() else { return };
     let Some(c) = app.session.doc.canvases.iter().find(|c| c.id == m.canvas).cloned() else {
@@ -24,6 +31,8 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     // "Follow a frame in the sketch" clicked: Some(true) ties the image to a construction
     // rectangle in a sketch (Frame Sketch), Some(false) sets it free again (#18405).
     let mut follow: Option<bool> = None;
+    // Edit Sketch clicked: the sketch whose frame the image follows.
+    let mut open_sketch: Option<u64> = None;
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let title_id = if m.trace {
         "browser.trace_title"
@@ -86,12 +95,21 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Distance"), |ui| ui_kit::length_field(ui, &mut m.distance, &units, decimals));
                     m.distance = m.distance.clamp(0.001, 1e6);
                 }
-            } else if c.anchor.is_some() {
+            } else if let Some(anchor) = &c.anchor {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), true) {
                     follow = Some(false);
                 }
                 // Its sketch's points place, turn and size it: only its look is edited here.
-                ui_kit::text(ui, tr!("browser.canvas_anchored"), ui_kit::Text::Note("canvas_anchored"));
+                let lost = lost_frame(&app.session.doc, &c);
+                // Edit Sketch is off while the sketch is deleted.
+                let there = lost.is_none();
+                match lost {
+                    Some(why) => ui_kit::text(ui, &why, ui_kit::Text::Note("canvas_sketch_gone")),
+                    None => ui_kit::text(ui, tr!("browser.canvas_anchored"), ui_kit::Text::Note("canvas_anchored")),
+                };
+                if ui_kit::button(ui, tr!("cmd.sketch_edit"), ui_kit::Button::Enabled(there)).clicked() {
+                    open_sketch = Some(anchor.sketch);
+                }
                 let (mut op, mut flip) = (c.opacity, c.flip);
                 let mut changed =
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Opacity"), |ui| ui_kit::slider(ui, &mut op, 0.0..=1.0, Default::default()))
@@ -148,6 +166,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         None => {}
+    }
+    if let Some(sketch) = open_sketch {
+        app.tree.canvas_panel = None;
+        app.edit_sketch(sketch);
+        return;
     }
     if action == ui_kit::Action::Ok && m.trace {
         if !m.picked_both {
@@ -350,6 +373,51 @@ mod tests {
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
         h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+    }
+
+    /// An image that follows a sketch's frame offers to edit that sketch.
+    #[test]
+    fn an_anchored_canvas_opens_its_sketch_from_the_panel() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let sketch = h.app.session.doc.canvases[0].anchor.as_ref().unwrap().sketch;
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(3);
+        h.step(&json!({"widget": "Edit Sketch"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        assert!(h.app.tree.canvas_panel.is_none());
+    }
+
+    /// An image whose frame sketch is deleted says so, in the Browser, its menu and its card (#24357).
+    #[test]
+    fn a_canvas_whose_sketch_is_deleted_says_so() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.run("canvas.frame_sketch", json!({ "canvas": id })).unwrap();
+        h.app.run("sketch.finish", json!({})).ok();
+        let sketch = h.app.session.doc.canvases[0].anchor.as_ref().unwrap().sketch;
+        let lost = |h: &crate::scenario::Harness| super::lost_frame(&h.app.session.doc, &h.app.session.doc.canvases[0]);
+        assert_eq!(lost(&h), None);
+        h.app.run("timeline.delete", json!({ "features": [sketch] })).unwrap();
+        let why = lost(&h).expect("the frame sketch is gone");
+        assert!(why.contains("was deleted"), "{why}");
+        let menu = crate::browser::canvas_items(&h.app, id);
+        assert!(format!("{menu:?}").contains("was deleted"), "{menu:?}");
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        h.frames(4);
+        assert!(h.widget(&why).is_some(), "the card says why");
+        // Setting the image free ends the warning.
+        h.step(&json!({"widget": "Follow a frame in the sketch"})).unwrap();
+        h.frames(3);
+        assert_eq!(lost(&h), None);
+        assert!(h.app.session.doc.canvases[0].anchor.is_none());
     }
 
     #[test]

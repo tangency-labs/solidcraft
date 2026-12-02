@@ -242,7 +242,7 @@ const fn bind(button: NavButton, keys: NavKeys, mode: NavMode) -> NavBinding {
 /// with all its keys held wins).
 pub struct NavPreset {
     pub id: &'static str,
-    pub label: &'static str,
+    pub label_id: &'static str,
     /// What the mouse does, for the Preferences page.
     pub help: &'static str,
     /// Choosing the preset turns the wheel the other way.
@@ -273,7 +273,7 @@ use NavMode::{Orbit, Pan, Zoom};
 pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
-        label: "Fusion",
+        label_id: "nav.preset.fusion",
         help: "Middle drag pans, Shift+middle orbits, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -286,7 +286,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
     NavPreset {
         id: "right-drag-orbit",
-        label: "Right-drag orbit",
+        label_id: "nav.right-drag-orbit.label",
         help: "Right drag orbits; middle drag or Ctrl/Cmd+right drag pans; wheel zooms",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -298,7 +298,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "solidworks",
-        label: "SolidWorks",
+        label_id: "nav.preset.solidworks",
         help: "Middle drag orbits, Ctrl+middle pans, Shift+middle zooms, right drag orbits",
         reverse_zoom: true,
         reverse_drag_zoom: false,
@@ -317,7 +317,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
     NavPreset {
         id: "creo",
-        label: "Creo",
+        label_id: "nav.preset.creo",
         help: "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
         reverse_zoom: false,
         reverse_drag_zoom: true,
@@ -328,7 +328,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "nx",
-        label: "NX",
+        label_id: "nav.preset.nx",
         // NX's CAD1 scheme drags middle to rotate, middle + left to zoom and middle + right to
         // pan (the chords, #22063); Shift and Ctrl with the middle drag do the same.
         help: "Middle drag orbits, middle + right drag or Shift+middle pans, middle + left drag or Ctrl+middle zooms; right drag leaves the camera",
@@ -341,7 +341,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "inventor",
-        label: "Inventor",
+        label_id: "nav.preset.inventor",
         help: "Middle drag pans, Shift+middle orbits, Ctrl+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -357,7 +357,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "alias",
-        label: "Alias",
+        label_id: "nav.preset.alias",
         help: "Shift+Alt+left drag orbits, Shift+Alt+middle pans, Shift+Alt+right zooms; middle drag also pans and right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -375,7 +375,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "maya",
-        label: "Maya",
+        label_id: "nav.preset.maya",
         help: "Alt+left drag orbits, Alt+middle pans, Alt+right zooms; middle drag also pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -391,7 +391,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "blender",
-        label: "Blender",
+        label_id: "nav.preset.blender",
         help: "Middle drag orbits, Shift+middle pans, Ctrl+middle zooms; right drag leaves the camera alone",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -402,7 +402,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "tinkercad",
-        label: "Tinkercad",
+        label_id: "nav.preset.tinkercad",
         help: "Right drag orbits, middle or Shift+right drag pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -413,7 +413,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: OPENSCAD_NAV,
-        label: "OpenSCAD",
+        label_id: "nav.preset.openscad",
         help: "Left drag on empty space orbits, Shift+left drag box-selects, sketch geometry drags edit; right or middle drag pans, Shift+right or Shift+middle drag zooms",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -430,7 +430,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "hfss",
-        label: "HFSS",
+        label_id: "nav.preset.hfss",
         help: "Alt+left drag pans, Shift+Alt+left zooms, Ctrl+left drag on empty space orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -443,7 +443,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: TOUCHPAD_NAV,
-        label: "Touchpad",
+        label_id: "nav.touchpad.label",
         help: "Hold Shift and move the pointer to pan; hold Alt/Option and move it to orbit. No mouse button is needed. Vertical scroll zooms.",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -468,12 +468,7 @@ impl NavPreset {
     }
 
     pub(crate) fn translated_label(&self) -> &str {
-        match self.id {
-            "creo" => tr!("nav.creo.label"),
-            "right-drag-orbit" => tr!("nav.right-drag-orbit.label"),
-            TOUCHPAD_NAV => tr!("nav.touchpad.label"),
-            _ => solidcraft_ui_text::tr_label(self.label),
-        }
+        solidcraft_ui_text::tr_by_id(self.label_id)
     }
 
     pub(crate) fn translated_help(&self) -> &str {
@@ -781,11 +776,11 @@ impl NavigatorStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorTexture {
-    /// The navigator's colours. Also what a value this version doesn't know reads as
-    /// (`lenient`).
-    #[default]
+    /// The navigator's colours.
     Themed,
-    /// The body's own appearance, as the viewport shows it.
+    /// The body's own appearance, as the viewport shows it (the default). Also what a value this
+    /// version doesn't know reads as (`lenient`).
+    #[default]
     Modeled,
 }
 
@@ -1157,6 +1152,54 @@ impl LibrarySize {
             Self::Medium => "parts_library.size_medium",
             Self::Large => "parts_library.size_large",
             Self::List => "parts_library.size_list",
+        }
+    }
+}
+
+/// The order the parts library lists a folder's cards in (#23334): by name (A–Z or Z–A) or by
+/// the files' date modified (newest or oldest first). Folders come first in every order, and a
+/// saved value this version doesn't know reads as name A–Z.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    ModifiedDescending,
+    ModifiedAscending,
+}
+
+impl<'de> Deserialize<'de> for LibrarySort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(Self::from_id).unwrap_or_default())
+    }
+}
+
+impl LibrarySort {
+    pub const ALL: [Self; 4] = [Self::NameAscending, Self::NameDescending, Self::ModifiedDescending, Self::ModifiedAscending];
+
+    /// The sort as `ui.library` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NameAscending => "name_ascending",
+            Self::NameDescending => "name_descending",
+            Self::ModifiedDescending => "modified_descending",
+            Self::ModifiedAscending => "modified_ascending",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The message id of the order's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::NameAscending => "parts_library.sort_name_ascending",
+            Self::NameDescending => "parts_library.sort_name_descending",
+            Self::ModifiedDescending => "parts_library.sort_modified_descending",
+            Self::ModifiedAscending => "parts_library.sort_modified_ascending",
         }
     }
 }
@@ -1560,7 +1603,8 @@ pub struct PrefsWindow {
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
     drawn_quality: Option<solidcraft_engine::doc::display_quality::DisplayQuality>,
-    /// The appearance last asked of the native window ([`sync_window_theme`]).
+    /// The appearance last asked of the native window
+    /// ([`ui_kit::prefs_appearance_themes::sync_window_theme`]).
     window_theme: Option<egui::SystemTheme>,
     /// Last observed OS tone, independent of the selected theme's tone.
     system_theme_dark: Option<bool>,
@@ -1582,6 +1626,9 @@ pub struct PrefsWindow {
     panel_restore_details: bool,
     panel_restore_retry: bool,
     panel_popup_reset: bool,
+    /// The workspace switcher's Save Layout As… opened this window: open the save popover on the
+    /// Layout page's Save as tile once it is drawn.
+    pub(crate) save_layout_requested: bool,
     /// The followed theme file's state (#7573): its last good theme and why a read failed.
     pub(crate) follow: crate::theme_files::Follow,
     /// Where the theme Import tile was drawn last frame: a file dropped there is a theme (#8226).
@@ -1706,6 +1753,13 @@ pub fn open_at(app: &mut SolveApp, page: usize) {
         app.prefs_window.plugin_limit_inputs = None;
     }
     app.prefs_window.shell.open_at(page, PAGES.len());
+}
+
+/// Preferences › Layout with its Save as popover open, as the tile's click opens it.
+pub(crate) fn open_save_layout(app: &mut SolveApp) {
+    app.prefs_window.shell.clear_search();
+    open_at(app, PAGE_LAYOUT);
+    app.prefs_window.save_layout_requested = true;
 }
 
 /// The sidebar is drawn before the selected page: defer its Profiles action until that page
@@ -1944,14 +1998,6 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
     app.prefs_window.shell.snapshot().map(|snapshot| snapshot.panel_layout.clone())
 }
 
-/// The colour theme (#2255): Dark, Light, System, the built-in theme files and the imported
-/// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
-/// and Remove (an imported theme). Like the other preferences, a choice applies at once.
-fn theme_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let locked = app.policy.locks("theme");
-    crate::policy::row(ui, locked, |ui| theme_picker::row(app, ui));
-}
-
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
     match action {
         Some("import") => app.pick_open_for(&["json"], |app, path| {
@@ -2178,34 +2224,14 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// Settings that follow the preferences every frame: the theme when it follows the system, and
-/// the interface scale.
-/// Tell the native window which appearance to take (#8983): the operating system's while the
-/// theme follows it, otherwise the theme's own, so the title bar matches. egui's own window sync
-/// (`Options::sync_window_theme`) went by the egui theme, which [`solidcraft_theme::apply`] always
-/// sets to light or dark. A macOS window told to be light stays light and no longer reports the
-/// system appearance changing, so a theme following the system never turned with it.
-fn sync_window_theme(app: &mut SolveApp, ctx: &egui::Context, follows_system: bool) {
-    let window = if follows_system {
-        egui::SystemTheme::SystemDefault
-    } else if app.ui.dark {
-        egui::SystemTheme::Dark
-    } else {
-        egui::SystemTheme::Light
-    };
-    if app.prefs_window.window_theme != Some(window) {
-        ctx.options_mut(|o| o.sync_window_theme = false);
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(window));
-        app.prefs_window.window_theme = Some(window);
-    }
-}
-
 /// The display quality this window's views are drawn at this frame: what its last [`apply`] set
 /// (the process-wide level before the first).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
     app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
 }
 
+/// Settings that follow the preferences every frame: the theme when it follows the system, and
+/// the interface scale.
 pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     sync_surface_analysis(app);
     crate::plugins::sync_policy(app);
@@ -2238,13 +2264,12 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     app.prefs_window.system_theme_dark = Some(os_dark);
     if app.preferences.theme == "system" {
         let id = theme_picker::active_id(&app.preferences, os_dark);
-        app.ui.dark = crate::theme_files::find(id, &app.preferences.custom_themes).map_or(id == "dark", |f| f.base.is_dark());
+        app.ui.dark = ui_kit::prefs_appearance_themes::theme_dark(id, &app.preferences.custom_themes);
     }
     // A theme file's palette, in place of its base's (dark or light); the visuals follow. A
     // followed file (#7573) wins while it is followed and has read completely once.
     follow_theme_file(app, ctx);
-    let file = active_theme_file(app);
-    let accepts_accent = accent_accepted(file);
+    let file = active_palette_file(app);
     let custom = crate::theme::prepare_tabs(ctx, file, file.and_then(|f| app.preferences.theme_options.get(&f.id)), || {
         file.map(|f| effective_theme_options(&app.preferences, f).0).unwrap_or_default()
     });
@@ -2257,35 +2282,19 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::theme::set_file_palette(custom) {
         app.styled = false;
     }
-    sync_window_theme(app, ctx, follows_system);
+    // The native window follows the system while the theme does (#8983), else the theme's tone.
+    ui_kit::prefs_appearance_themes::sync_window_theme(ctx, follows_system, app.ui.dark, &mut app.prefs_window.window_theme);
     if solidcraft_theme::set_logo_accent(app.preferences.logo_accent) {
         app.styled = false;
     }
-    // Only a theme that accepts one takes the accent; the preference is kept for when one does.
-    let accent = accepts_accent.then(|| crate::theme::parse_accent(&app.preferences.accent)).flatten();
-    if crate::theme::set_accent(accent) {
-        app.styled = false;
-    }
     // egui's end-of-frame shortcuts only change its context; the saved preference would
-    // overwrite that change next frame. Consume the desktop shortcuts into the preference.
-    if ctx.options(|o| o.zoom_with_keyboard) && !crate::keymap::capturing(app) {
-        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
-        if ctx.input_mut(|i| i.consume_shortcut(&ZOOM_RESET)) {
-            app.preferences.ui_scale = 1.0;
-        } else {
-            let zoom_in = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY));
-            let zoom_out = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_OUT));
-            if zoom_in != zoom_out {
-                app.preferences.ui_scale = (app.preferences.ui_scale + if zoom_in { 0.1 } else { -0.1 }).clamp(0.5, 2.5);
-            }
-        }
+    // overwrite that change next frame. Consume the desktop shortcuts into the preference, but not
+    // while a shortcut is being recorded.
+    if !crate::keymap::capturing(app) {
+        ui_kit::prefs_appearance::zoom_shortcuts(ctx, &mut app.preferences.ui_scale);
     }
-    // Scaling while the pointer is held moves the slider under the pointer, feeding a
-    // different value back into it. Commit the layout change after the drag ends.
-    let z = app.preferences.ui_scale.clamp(0.5, 2.5);
-    if z.is_finite() && !ctx.input(|i| i.pointer.any_down()) && (ctx.zoom_factor() - z).abs() > 1e-3 {
-        ctx.set_zoom_factor(z);
-    }
+    // After a drag ends, as scaling under a held slider would move it.
+    ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.
@@ -2783,6 +2792,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     app.prefs_window.import_tile = None;
     if !app.prefs_window.shell.open {
         panel_layout::closed(ctx);
+        // A Save Layout As… never drawn is not still asked for when the window opens again.
+        app.prefs_window.save_layout_requested = false;
         // A question left up when the dialog closed is not still asked when it opens again.
         app.space_mouse.restore_pending = false;
         // Calibration opens from here and ends with it, so the cap moves the view again.
@@ -2879,7 +2890,6 @@ impl prefs_window::Host for SolveApp {
     }
     fn page_left(&mut self) {
         crate::keymap::stop_capture(self);
-        self.keymap.read_only = false;
     }
     fn result_opened(&mut self, page: usize) {
         if page == PAGE_SHORTCUTS {
@@ -2894,7 +2904,6 @@ impl prefs_window::Host for SolveApp {
         self.prefs_window.plugin_remove = None;
         self.prefs_window.panel_restore_details = false;
         self.prefs_window.panel_popup_reset = true;
-        self.keymap.read_only = false;
         crate::keymap::stop_capture(self);
     }
 }
@@ -2957,8 +2966,7 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
 fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
     match index {
         PAGE_SHORTCUTS => {
-            let read_only = app.keymap.read_only;
-            let mut show = |ui: &mut egui::Ui| {
+            let show = |ui: &mut egui::Ui| {
                 ui_kit::settings_heading_with_tag(
                     ui,
                     tr!(app, "prefs.shortcuts"),
@@ -2967,16 +2975,12 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
                 );
                 crate::keymap::page(app, ui);
             };
-            if read_only {
-                show(ui);
-            } else {
-                ui_kit::settings_page(ui, show);
-            }
+            ui_kit::settings_page(ui, show);
         }
         PAGE_ASSISTANT => crate::agent_chat::settings::page(app, ui),
         PAGE_PLUGINS => crate::plugins::page(app, ui),
         PAGE_GENERAL => general::show(app, ui),
-        PAGE_APPEARANCE => interface::appearance(app, ui, t),
+        PAGE_APPEARANCE => interface::appearance(app, ui),
         PAGE_LAYOUT => interface::layout(app, ui),
         PAGE_TOOLS => tools::show(app, ui),
         PAGE_MOUSE3D => {
@@ -3452,15 +3456,22 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         }
         None => {}
     }
-    // An accent is `#rrggbb` or "" (the theme's): anything else is refused, not saved and ignored.
-    if let Some(a) = rest.get("accent") {
-        let a = a.as_str().unwrap_or("#");
-        if !a.is_empty() && crate::theme::parse_accent(a).is_none() {
-            return Err(format!("`accent` must be a colour as #rrggbb, or \"\" for the theme's own (got `{a}`)"));
+    // The retired `accent` setting is `#rrggbb` or "": anything else is refused. It is folded into the active theme's accent option.
+    let legacy_accent = match rest.remove("accent") {
+        None => None,
+        Some(a) => {
+            let a = a.as_str().unwrap_or("#").to_owned();
+            if !a.is_empty() && solidcraft_theme::parse_accent(&a).is_none() {
+                return Err(format!("`accent` must be a colour as #rrggbb, or \"\" for the theme's own (got `{a}`)"));
+            }
+            Some(a)
         }
-    }
+    };
     let export = rest.remove("theme_export").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut new = prepare_preferences(app, &staged, followed_theme(&staged, &follow), &serde_json::Value::Object(rest.clone()))?;
+    if let Some(hex) = &legacy_accent {
+        fold_legacy_accent(&mut new, hex, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
+    }
     let stopped_following = !app.prefs_window.follow.path(&app.preferences.theme_follow).is_empty() && follow.path(&new.theme_follow).is_empty();
     if stand_up == Some(true) && app.stand_up.is_none() {
         return Err("no file is waiting to be stood up".into());
@@ -3631,26 +3642,11 @@ fn button_jobs_that_read<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// Every theme the Theme list offers, as (id, name): Light and Dark first, then the built-in
-/// and imported theme files together by name, ignoring case (#8637).
+/// Every theme the Theme list offers, as (id, name): Light and Dark first, then the built-in,
+/// imported and plugin theme files together by name, ignoring case (#8637). The kit's list
+/// ([`ui_kit::prefs_appearance_themes::theme_choices`]) with SolidCraft's imported themes.
 fn theme_choices(app: &SolveApp) -> Vec<(String, String)> {
-    let modes =
-        THEMES.iter().filter(|(id, _)| *id != "system").map(|(id, label)| ((*id).to_string(), solidcraft_ui_text::tr_label(label).to_string()));
-    // Built-in names are UI labels; a custom theme keeps the name its author gave it.
-    let builtins = crate::theme_files::builtin().iter().map(|t| (t.id.clone(), solidcraft_ui_text::tr_label(&t.name).to_string()));
-    let custom = app.preferences.custom_themes.iter().map(|t| (t.id.clone(), t.name.clone()));
-    let plugins = crate::theme_files::plugin_theme_choices().into_iter();
-    let mut choices: Vec<_> = modes.chain(builtins).chain(custom).chain(plugins).collect();
-    choices.sort_by_cached_key(|(id, name)| {
-        let rank = match id.as_str() {
-            "light" => 0,
-            "dark" => 1,
-            _ => 2,
-        };
-        let name = if rank < 2 { String::new() } else { name.to_lowercase() };
-        (rank, name, id.clone())
-    });
-    choices
+    ui_kit::prefs_appearance_themes::theme_choices(&app.preferences.custom_themes)
 }
 
 /// Turn a theme on (a mode or a theme file's id); dark follows it.
@@ -3792,9 +3788,36 @@ fn active_theme_file(app: &SolveApp) -> Option<&crate::theme_files::ThemeFile> {
     })
 }
 
-/// Whether the Accent preference applies: a theme file with `accepts_accent`, or the built-in Light and Dark.
-fn accent_accepted(file: Option<&crate::theme_files::ThemeFile>) -> bool {
-    file.is_none_or(|f| f.accepts_accent)
+/// The theme file the accent option belongs to: the active theme file, or the built-in Light or Dark as one.
+fn active_accent_file(app: &SolveApp) -> Option<&crate::theme_files::ThemeFile> {
+    active_theme_file(app).or_else(|| {
+        crate::theme_files::mode_file(theme_picker::active_id(&app.preferences, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark)))
+    })
+}
+
+/// The file whose palette is applied: the active theme file, and Light or Dark only once an accent is saved for them (so nothing else about them changes).
+fn active_palette_file(app: &SolveApp) -> Option<&crate::theme_files::ThemeFile> {
+    active_theme_file(app)
+        .or_else(|| active_accent_file(app).filter(|f| app.preferences.theme_options.get(&f.id).is_some_and(|o| o.contains_key("accent"))))
+}
+
+/// Fold a `#rrggbb` accent (or "": the theme's own) into the accent option of the theme in use, as a Custom hue and vividness inside the theme's limits.
+/// Returns whether it was taken: a theme that opted out, or offers no Custom, keeps its own colours.
+pub(crate) fn fold_legacy_accent(prefs: &mut Prefs, hex: &str, dark: bool) -> bool {
+    let id = theme_picker::active_id(prefs, dark).to_owned();
+    let Some(file) = crate::theme_files::find(&id, &prefs.custom_themes).or_else(|| crate::theme_files::mode_file(&id)) else { return false };
+    let Some(spec) = crate::theme_files::accent_spec(file) else { return false };
+    if hex.is_empty() {
+        if let Some(saved) = prefs.theme_options.get_mut(&id) {
+            saved.remove("accent");
+        }
+        return true;
+    }
+    let (Some(color), Some(limits)) = (solidcraft_theme::parse_accent(hex), spec.custom_limits(file.base.is_dark())) else { return false };
+    let (hue, vividness) = solidcraft_theme::describe_accent(color);
+    let v = limits.clamp(crate::theme_accent::HueVividness { hue, vividness });
+    prefs.theme_options.entry(id).or_default().insert("accent".into(), json!({"hue": v.hue, "vividness": v.vividness}));
+    true
 }
 
 /// The single runtime decision used by controls, ui.prefs and renderer activation. It never
@@ -3863,7 +3886,7 @@ fn followed_theme<'a>(prefs: &Prefs, follow: &'a crate::theme_files::Follow) -> 
 
 /// Preserve authored definitions; themes predating options retain their complete snapshot export.
 fn export_theme_file(file: &crate::theme_files::ThemeFile) -> serde_json::Value {
-    if !file.options.is_empty() || !file.overlays.is_empty() || !file.tabs.is_empty() || file.needs_newer() || file.accepts_accent {
+    if !file.options.is_empty() || !file.overlays.is_empty() || !file.tabs.is_empty() || file.needs_newer() || file.accent_off {
         crate::theme_files::export_file(file)
     } else {
         crate::theme_files::export(
@@ -3932,6 +3955,7 @@ fn standard_option_text(id: &str) -> Option<(&'static str, &'static str)> {
         "opacity" => Some(("prefs.theme_option_opacity", "prefs.theme_option_opacity_help")),
         "tab_colours" => Some(("prefs.theme_option_tab_colours", "prefs.theme_option_tab_colours_help")),
         "tab_fade_ms" => Some(("prefs.theme_option_tab_fade_ms", "prefs.theme_option_tab_fade_ms_help")),
+        "accent" => Some(("prefs.theme_option_accent", "prefs.theme_option_accent_help")),
         _ => None,
     }
 }
@@ -3945,6 +3969,44 @@ pub(crate) fn theme_option_reason(availability: crate::theme_options::Availabili
     }
 }
 
+/// What the accent row draws: each swatch's colour on this theme, and the Custom limits when it offers them.
+fn accent_view(
+    file: &crate::theme_files::ThemeFile,
+    definition: &crate::theme_files::OptionDef,
+    tokens: &Tokens,
+    tip: &str,
+    vibrancy: &str,
+) -> Option<ui_kit::AccentView> {
+    use crate::theme_accent::AccentSwatch;
+    let crate::theme_files::OptionKind::Accent(spec) = &definition.kind else { return None };
+    let dark = file.base.is_dark();
+    let (_, floor) = spec.floors();
+    let limits = spec.custom_limits(dark);
+    let band = limits.map_or(if dark { (0.66, 0.84) } else { (0.42, 0.60) }, |l| l.lightness);
+    let swatches = spec
+        .swatch_list()
+        .iter()
+        .map(|swatch| match swatch {
+            AccentSwatch::Plain(c) if c == "own" => tokens.accent.to_opaque(),
+            AccentSwatch::Plain(colour) | AccentSwatch::Full { colour, .. } => {
+                crate::theme_files::parse_color(colour).unwrap_or(tokens.accent).to_opaque()
+            }
+            AccentSwatch::Hue { hue, vividness } => solidcraft_theme::solve_accent(*hue, *vividness, band, tokens.panel, floor),
+        })
+        .collect();
+    let custom = limits.map(|l| ui_kit::AccentCustomView {
+        hue: l.hue,
+        vividness: l.vividness,
+        band,
+        surface: tokens.panel,
+        floor,
+        default: (l.default.hue, l.default.vividness),
+        tip: tip.to_owned(),
+        vibrancy: vibrancy.to_owned(),
+    });
+    Some(ui_kit::AccentView { swatches, custom })
+}
+
 fn theme_option_rows<'a>(
     file: &'a crate::theme_files::ThemeFile,
     language: &str,
@@ -3953,12 +4015,20 @@ fn theme_option_rows<'a>(
     blur: crate::theme_options::Availability,
 ) -> Vec<ui_kit::ThemeOptionRow<'a>> {
     use crate::theme_options::{offered, provider};
+    let tokens = &crate::theme_files::resolve_plain(file);
     let locale = solidcraft_ui_text::Locale::for_language(language);
     offered(file, providers)
         .into_iter()
         .map(|definition| {
             let text = provider(&definition.id, providers).and_then(|p| names(p.id));
+            // An accent without text of its own takes the app's.
+            let text = text.or_else(|| {
+                (matches!(definition.kind, crate::theme_files::OptionKind::Accent(_)) && definition.label.is_empty())
+                    .then(|| names("accent"))
+                    .flatten()
+            });
             ui_kit::ThemeOptionRow {
+                accent: accent_view(file, definition, tokens, locale.text("prefs.accent_custom"), locale.text("prefs.accent_vibrancy")),
                 definition,
                 blur: definition.id == "blur",
                 label: text
@@ -3994,7 +4064,7 @@ fn theme_options_text() -> ui_kit::ThemeOptionsText<'static> {
 
 fn theme_options_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     let availability = blur_availability(app);
-    let Some(file) = active_theme_file(app).cloned() else { return };
+    let Some(file) = active_accent_file(app).cloned() else { return };
     let (mut values, notices) = effective_theme_options(&app.preferences, &file);
     // Notices precede the empty-control return: newer requirements intentionally have no rows.
     let mut problems: Vec<_> = notices
@@ -4034,7 +4104,10 @@ fn theme_options_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         return;
     }
     let before = values.clone();
-    let reset = ui_kit::settings_card(ui, |ui| ui_kit::theme_options_list(ui, &file.id, &file.name, &rows, &mut values, &theme_options_text())).inner;
+    let reset = ui_kit::settings_card(ui, |ui| {
+        ui_kit::theme_options_list(ui, &file.id, solidcraft_ui_text::tr_label(&file.name), &rows, &mut values, &theme_options_text())
+    })
+    .inner;
     let changes: BTreeMap<_, _> = values.into_iter().filter(|(id, value)| before.get(id) != Some(value)).collect();
     if reset || !changes.is_empty() {
         let update = if reset { json!({}) } else { json!(changes) };
@@ -4064,7 +4137,10 @@ fn merge_theme_options(prefs: &mut Prefs, followed: Option<&crate::theme_files::
     for (requested_id, update) in aliases.chain(canonical) {
         let theme_id = crate::theme_files::legacy_gruvbox(requested_id).map_or(requested_id.as_str(), |(family, _)| family);
         let key = format!("theme_options.{theme_id}");
-        let file = followed.filter(|f| f.id == theme_id).or_else(|| crate::theme_files::find(theme_id, &prefs.custom_themes));
+        let file = followed
+            .filter(|f| f.id == theme_id)
+            .or_else(|| crate::theme_files::find(theme_id, &prefs.custom_themes))
+            .or_else(|| crate::theme_files::mode_file(theme_id));
         let mode = THEMES.iter().any(|(id, _)| *id == theme_id);
         if file.is_none() && !mode {
             return Err(format!("`{key}`: unknown theme"));
@@ -4085,8 +4161,30 @@ fn merge_theme_options(prefs: &mut Prefs, followed: Option<&crate::theme_files::
                 }
                 continue;
             }
-            let parsed: OptionValue = serde_json::from_value(value.clone()).map_err(|_| format!("`{key}`: wrong type"))?;
+            let mut parsed: OptionValue = serde_json::from_value(value.clone()).map_err(|_| format!("`{key}`: wrong type"))?;
+            let mut value = value.clone();
+            // An accent may arrive as `#rrggbb`: it becomes a Custom hue and vividness inside the theme's limits.
+            if let (OptionKind::Accent(spec), OptionValue::Choice(hex)) = (&definition.kind, &parsed) {
+                let converted = solidcraft_theme::parse_accent(hex).zip(file.and_then(|f| spec.custom_limits(f.base.is_dark())));
+                let (color, limits) = converted.ok_or_else(|| {
+                    format!("`{key}`: an accent is a swatch position, a hue and vividness, or #rrggbb on a theme that offers Custom")
+                })?;
+                let (hue, vividness) = solidcraft_theme::describe_accent(color);
+                let v = limits.clamp(crate::theme_accent::HueVividness { hue, vividness });
+                parsed = OptionValue::Accent { hue: v.hue, vividness: v.vividness };
+                value = json!({"hue": v.hue, "vividness": v.vividness});
+            }
             let valid = match (&definition.kind, &parsed) {
+                (OptionKind::Accent(spec), OptionValue::Num(n)) => {
+                    n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && (*n as usize) < spec.swatch_list().len()
+                }
+                (OptionKind::Accent(spec), OptionValue::Accent { hue, vividness }) => {
+                    hue.is_finite()
+                        && vividness.is_finite()
+                        && (0.0..=360.0).contains(hue)
+                        && (0.0..=100.0).contains(vividness)
+                        && file.is_some_and(|f| spec.custom_limits(f.base.is_dark()).is_some())
+                }
                 (OptionKind::Bool { .. }, OptionValue::Bool(_)) => true,
                 (OptionKind::Choice { values, .. }, OptionValue::Choice(id)) => values.iter().any(|v| &v.id == id),
                 (OptionKind::Range { min, max, .. }, OptionValue::Num(n)) => {
@@ -4098,7 +4196,7 @@ fn merge_theme_options(prefs: &mut Prefs, followed: Option<&crate::theme_files::
             if !valid {
                 return Err(format!("`{key}`: wrong type, unknown choice or out of range"));
             }
-            prefs.theme_options.entry(theme_id.to_owned()).or_default().insert(id.clone(), value.clone());
+            prefs.theme_options.entry(theme_id.to_owned()).or_default().insert(id.clone(), value);
         }
         if prefs.theme_options.get(theme_id).is_some_and(BTreeMap::is_empty) {
             prefs.theme_options.remove(theme_id);
@@ -4108,9 +4206,9 @@ fn merge_theme_options(prefs: &mut Prefs, followed: Option<&crate::theme_files::
 }
 
 fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::ThemeOptionsReply {
-    use crate::theme_files::{OptionKind, OptionValue};
-    use solidcraft_engine::schema::ui_prefs::{ThemeChoice, ThemeOptionDef, ThemeOptionKind, ThemeOptionValue, ThemeOptionsReply};
-    let Some(file) = active_theme_file(app) else { return ThemeOptionsReply::default() };
+    use crate::theme_files::OptionKind;
+    use solidcraft_engine::schema::ui_prefs::{ThemeChoice, ThemeOptionDef, ThemeOptionKind, ThemeOptionsReply};
+    let Some(file) = active_accent_file(app) else { return ThemeOptionsReply::default() };
     let text = |texts: &crate::theme_files::OptionText, fallback: &str| {
         texts
             .get(solidcraft_ui_text::effective_language(&app.preferences.language))
@@ -4121,12 +4219,16 @@ fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::T
     };
     let (values, notices) = effective_theme_options(&app.preferences, file);
     let blur = blur_availability(app);
+    let values_for_accent = values.clone();
     ThemeOptionsReply {
         theme_option_defs: crate::theme_files::ordered_options(file)
             .into_iter()
             .map(|o| {
                 let standard = crate::theme_options::standard(&o.id);
-                let named = crate::theme_options::provider(&o.id, crate::theme_options::PROVIDERS).and_then(|p| standard_option_text(p.id));
+                let named = crate::theme_options::provider(&o.id, crate::theme_options::PROVIDERS)
+                    .and_then(|p| standard_option_text(p.id))
+                    // An accent with no text of its own is named in the language, as its row is.
+                    .or_else(|| (matches!(o.kind, OptionKind::Accent(_)) && o.label.is_empty()).then(|| standard_option_text("accent")).flatten());
                 let availability = crate::theme_options::availability(file, &o.id, crate::theme_options::PROVIDERS, blur);
                 ThemeOptionDef {
                     id: o.id.clone(),
@@ -4138,6 +4240,19 @@ fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::T
                         },
                         OptionKind::Range { default, min, max, step, unit } => {
                             ThemeOptionKind::Range { default: *default, min: *min, max: *max, step: *step, unit: unit.clone() }
+                        }
+                        OptionKind::Accent(spec) => {
+                            let tokens = crate::theme_files::resolve_plain(file);
+                            let view = accent_view(file, o, &tokens, "", "");
+                            let hex = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+                            ThemeOptionKind::Accent {
+                                default: theme_option_value(o.default_value()),
+                                swatches: view.as_ref().map(|v| v.swatches.iter().map(|c| hex(*c)).collect()).unwrap_or_default(),
+                                custom: spec.custom_limits(file.base.is_dark()).map(|l| solidcraft_engine::schema::ui_prefs::ThemeAccentLimits {
+                                    hue: [l.hue.0, l.hue.1],
+                                    vividness: [l.vividness.0, l.vividness.1],
+                                }),
+                            }
                         }
                     },
                     label: named.map(|(label, _)| app.tr_by_id(label).to_owned()).unwrap_or_else(|| text(&o.label, &o.id)),
@@ -4151,21 +4266,29 @@ fn theme_options_reply(app: &SolveApp) -> solidcraft_engine::schema::ui_prefs::T
                 }
             })
             .collect(),
-        theme_option_values: values
-            .into_iter()
-            .map(|(id, value)| {
-                (
-                    id,
-                    match value {
-                        OptionValue::Bool(v) => ThemeOptionValue::Bool(v),
-                        OptionValue::Choice(v) => ThemeOptionValue::Choice(v),
-                        OptionValue::Num(v) => ThemeOptionValue::Num(v),
-                    },
-                )
-            })
-            .collect(),
+        theme_option_values: values.into_iter().map(|(id, value)| (id, theme_option_value(value))).collect(),
         theme_option_notices: notices,
+        theme_accent: accent_colour(file, &values_for_accent).map(|c| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())),
     }
+}
+
+fn theme_option_value(value: crate::theme_files::OptionValue) -> solidcraft_engine::schema::ui_prefs::ThemeOptionValue {
+    use crate::theme_files::OptionValue;
+    use solidcraft_engine::schema::ui_prefs::ThemeOptionValue;
+    match value {
+        OptionValue::Bool(v) => ThemeOptionValue::Bool(v),
+        OptionValue::Choice(v) => ThemeOptionValue::Choice(v),
+        OptionValue::Num(v) => ThemeOptionValue::Num(v),
+        OptionValue::Accent { hue, vividness } => ThemeOptionValue::Accent { hue, vividness },
+    }
+}
+
+/// The accent colour the saved choice gives on this theme: the theme's own, a swatch's or the solved Custom hue.
+fn accent_colour(file: &crate::theme_files::ThemeFile, values: &BTreeMap<String, crate::theme_files::OptionValue>) -> Option<egui::Color32> {
+    let spec = crate::theme_files::accent_spec(file)?;
+    let tokens = crate::theme_files::resolve_plain(file);
+    let value = values.get(crate::theme_accent::ACCENT)?;
+    Some(crate::theme_accent::colour_of(&spec, value, &tokens, file.base.is_dark()).unwrap_or(tokens.accent).to_opaque())
 }
 
 /// Export the tile the user chose, without applying it or changing the dialog snapshot.
@@ -4185,9 +4308,39 @@ fn theme_file(app: &SolveApp, id: &str, system_dark: bool) -> serde_json::Value 
 /// reports rather than spinning the view.
 pub fn migrate(mut p: Prefs) -> Prefs {
     migrate_gruvbox(&mut p);
+    // Onyx's accent was a choice of three names and its muted/vibrant option is gone: keep the accent as its swatch position.
+    if let Some(onyx) = p.theme_options.get_mut("onyx") {
+        if let Some(name) = onyx.get("accent").and_then(serde_json::Value::as_str).map(str::to_owned) {
+            match name.as_str() {
+                "slate" => onyx.insert("accent".into(), json!(3)),
+                "silver" => onyx.insert("accent".into(), json!(4)),
+                "sage" => onyx.insert("accent".into(), json!(5)),
+                _ => onyx.remove("accent"),
+            };
+        }
+        onyx.remove("foreground_colours");
+        if onyx.is_empty() {
+            p.theme_options.remove("onyx");
+        }
+    }
+    // The retired global accent becomes the accent option of the theme in use (both slots of "system").
+    if !p.accent.is_empty() {
+        let hex = p.accent.clone();
+        let taken = fold_legacy_accent(&mut p, &hex, true) | (p.theme == "system" && fold_legacy_accent(&mut p, &hex, false));
+        if taken {
+            p.accent.clear();
+        }
+    }
     // Every saved file carries the old default limit; it reads as no limit.
     if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
         p.agent_chat_turn_limit = 0;
+    }
+    // Every file saved while Themed was the custom navigator's default carries `themed`, chosen or
+    // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
+    // from then on stays.
+    if !p.navigator_texture_migrated {
+        p.navigator_texture = NavigatorTexture::Modeled;
+        p.navigator_texture_migrated = true;
     }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
@@ -4368,6 +4521,8 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     }
     let Ok(mut cur) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
+        // Saved before the key existed, as the strict read takes it.
+        o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -4464,6 +4619,11 @@ fn prepare_preferences(
         && v.as_str().and_then(LibrarySize::from_id).is_none()
     {
         return Err("`library_size` must be small, medium, large or list".into());
+    }
+    if let Some(v) = p.get("library_sort")
+        && v.as_str().and_then(LibrarySort::from_id).is_none()
+    {
+        return Err("`library_sort` must be name_ascending, name_descending, modified_descending or modified_ascending".into());
     }
     if let Some(v) = p.get("dimension_input")
         && !matches!(v.as_str(), Some("view" | "window"))
@@ -4916,7 +5076,6 @@ mod tests {
             h.step(&json!({"click":{"handle":"prefs:theme_tile:onyx"}})).unwrap();
             h.frames(4);
             assert_eq!(h.app.preferences.theme, "onyx");
-            assert!(crate::scenario::rect_of("prefs:theme_options_badge:onyx").is_some());
             assert!(crate::scenario::rect_of("prefs:theme_options_header").is_some());
             let out = h.call("ui.prefs", json!({}));
             assert_eq!(out["result"]["theme_option_values"]["opacity"], 80.0);
@@ -8663,49 +8822,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `ui.prefs` `accent`: taken by a theme that accepts one, kept for one that does not; anything but `#rrggbb` is refused.
-    #[test]
-    fn the_accent_preference_applies_only_to_a_theme_that_accepts_it() {
-        use serde_json::json;
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::theme::set_accent(None);
-            }
-        }
-        let _reset = Reset;
-        let pink = egui::Color32::from_rgb(0xec, 0x48, 0x99);
-        let theme = |name: &str, accepts: bool| json!({"format":"solidcraft-theme/1","name":name,"base":"dark","colors":{"accent":"#336699"},"accepts_accent":accepts});
-        let mut h = crate::scenario::Harness::new();
-        h.app.home.open = false;
-        let out = control(&mut h.app, &json!({"theme_import":theme("Closed",false),"accent":"#ec4899","open":"Interface"}));
-        assert!(out.is_ok(), "{out:?}");
-        h.frames(3);
-        let own = egui::Color32::from_rgb(0x33, 0x66, 0x99);
-        assert_eq!(solidcraft_theme::Tokens::get().accent, own, "a theme that does not accept an accent is unchanged");
-        assert!(crate::scenario::rect_of("prefs:accent:theme").is_some(), "and shows its Accent row, disabled");
-        assert_eq!(h.app.preferences.accent, "#ec4899", "the saved accent is kept");
-        control(&mut h.app, &json!({"theme_import":theme("Open",true)})).unwrap();
-        h.frames(3);
-        assert_eq!(solidcraft_theme::Tokens::get().accent, pink, "a theme that accepts one takes the saved accent");
-        assert!(crate::scenario::rect_of("prefs:accent:theme").is_some(), "and shows the Accent row");
-        assert!(h.app.prefs().contains("\"accent\""), "kept with the preferences");
-        assert!(control(&mut h.app, &json!({"accent": "pink"})).is_err());
-        assert!(control(&mut h.app, &json!({"accent": "#ec489980"})).is_err(), "an accent is opaque");
-        let sign = control(&mut h.app, &json!({"accent": "#+fffff"}));
-        assert!(sign.as_ref().is_err_and(|e| e.contains("must be a colour as #rrggbb")), "a sign is not a hex digit (#22089): {sign:?}");
-        control(&mut h.app, &json!({"accent": ""})).unwrap();
-        h.frames(2);
-        assert_eq!(solidcraft_theme::Tokens::get().accent, own);
-        control(&mut h.app, &json!({"accent": "#ec4899", "theme": "closed"})).unwrap();
-        h.frames(2);
-        assert_eq!(solidcraft_theme::Tokens::get().accent, own, "switching to a theme that does not accept it drops the override");
-        let exported = control(&mut h.app, &json!({"theme": "open", "theme_export": true})).unwrap();
-        assert_eq!(exported["theme_file"]["accepts_accent"], true, "the field is exported");
-        let bad = json!({"format":"solidcraft-theme/1","name":"Bad","base":"dark","accepts_accent":"yes"});
-        assert!(control(&mut h.app, &json!({"theme_import": bad})).is_err(), "the field is a boolean");
-    }
-
     #[test]
     fn theme_import_reads_through_vfs() {
         use serde_json::json;
@@ -9148,7 +9264,7 @@ mod tests {
                 h.call("ui.resize", json!({"width":1600,"height":1100}));
                 let fixture = theme_options_fixture(base, count);
                 // The 12-cell fixture also declares a composite child, counted in the header.
-                let option_count = fixture["options"].as_array().expect("fixture option definitions").len();
+                let option_count = fixture["options"].as_array().expect("fixture option definitions").iter().filter(|o| o["type"] != "none").count();
                 let out = h.call("ui.prefs", json!({"theme_import":fixture,"open":"Interface"}));
                 assert!(out["error"].is_null(), "{out}");
                 h.frames(3);
@@ -9164,7 +9280,6 @@ mod tests {
                 }
                 assert_eq!(painted_count, usize::from(count > 0), "{base}: the real option count paints the exact singular/plural caption once");
                 let id = format!("options-{base}-{count}");
-                assert_eq!(crate::scenario::rect_of(&format!("prefs:theme_options_badge:{id}")).is_some(), count > 0);
                 assert_eq!(crate::scenario::handle_at("prefs:theme_options_more").is_some(), count == 12);
                 let cells: std::collections::BTreeSet<_> = crate::scenario::rects("prefs:theme_option_cell:").into_iter().map(|(id, _)| id).collect();
                 assert_eq!(cells.len(), count.min(10), "only ten top-level cells before More");
@@ -9177,7 +9292,7 @@ mod tests {
                 if count == 0 {
                     let viewport = crate::scenario::rect_of("prefs:section:viewport_logo").unwrap();
                     let mut unknown = theme_options_fixture(base, count);
-                    unknown["options"] = json!([]);
+                    unknown["options"] = json!([{"id":"accent","type":"none"}]);
                     h.call("ui.prefs", json!({"theme_import":unknown}));
                     h.frames(2);
                     assert!(crate::scenario::rect_of("prefs:theme_options_header").is_none());
@@ -9217,7 +9332,7 @@ mod tests {
                     let mut h = crate::scenario::Harness::new();
                     h.app.home.open = false;
                     h.call("ui.resize", json!({"width":width,"height":1100}));
-                    let file = json!({"format":"solidcraft-theme/1","name":"Compact options","base":base,"options":[
+                    let file = json!({"format":"solidcraft-theme/1","name":"Compact options","base":base,"options":[{"id":"accent","type":"none"},
                         {"id":"shadow","type":"bool","default":true,"label":{"en":"Shadow","de":"Schatten"}},
                         {"id":"softness","type":"range","default":5.5,"min":0,"max":10,"step":0.5,"unit":"px","parent":"shadow",
                             "label":{"en":"Softness","de":"Weichheit"}},
@@ -9375,22 +9490,26 @@ mod tests {
     fn theme_options_provider_registry_filters_unknown_and_retains_unavailable() {
         crate::i18n::install();
         use crate::theme_options::{Availability, Provider};
-        let file = crate::theme_files::from_value(&json!({"format":"solidcraft-theme/1","name":"Providers","base":"dark","options":[
-            {"id":"blur","type":"range","default":0},
-            {"id":"tab_colours","type":"bool","default":true},
-            {"id":"tab_fade_ms","type":"range","default":100},
-            {"id":"dependent","type":"bool","default":true,"parent":"tab_colours"},
-            {"id":"custom","type":"bool","default":false,"label":{"en":"Custom","de":"Eigene"}},
-            {"id":"opacity","type":"range","default":100}
-        ]}))
+        let file = crate::theme_files::from_value(
+            &json!({"format":"solidcraft-theme/1","name":"Providers","base":"dark","options":[{"id":"accent","type":"none"},
+                {"id":"blur","type":"range","default":0},
+                {"id":"tab_colours","type":"bool","default":true},
+                {"id":"tab_fade_ms","type":"range","default":100},
+                {"id":"dependent","type":"bool","default":true,"parent":"tab_colours"},
+                {"id":"custom","type":"bool","default":false,"label":{"en":"Custom","de":"Eigene"}},
+                {"id":"opacity","type":"range","default":100}
+            ]}),
+        )
         .unwrap_err();
         assert!(file.contains("more than one child"));
-        let file = crate::theme_files::from_value(&json!({"format":"solidcraft-theme/1","name":"Providers","base":"dark","options":[
-            {"id":"blur","type":"range","default":0}, {"id":"tab_colours","type":"bool","default":true},
-            {"id":"tab_fade_ms","type":"range","default":100},
-            {"id":"custom","type":"bool","default":false,"label":{"en":"Custom","de":"Eigene"}},
-            {"id":"opacity","type":"range","default":100}
-        ]}))
+        let file = crate::theme_files::from_value(
+            &json!({"format":"solidcraft-theme/1","name":"Providers","base":"dark","options":[{"id":"accent","type":"none"},
+                {"id":"blur","type":"range","default":0}, {"id":"tab_colours","type":"bool","default":true},
+                {"id":"tab_fade_ms","type":"range","default":100},
+                {"id":"custom","type":"bool","default":false,"label":{"en":"Custom","de":"Eigene"}},
+                {"id":"opacity","type":"range","default":100}
+            ]}),
+        )
         .unwrap();
         let rows = theme_option_rows(&file, "de", crate::theme_options::PROVIDERS, standard_option_text, Availability::Available);
         assert_eq!(rows.iter().map(|r| r.definition.id.as_str()).collect::<Vec<_>>(), ["opacity", "blur", "tab_colours", "tab_fade_ms", "custom"]);
@@ -9502,7 +9621,7 @@ mod tests {
         use crate::theme_options::{Availability, Provider};
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        let source = json!({"format":"solidcraft-theme/1","name":"Blur parent","base":"dark","options":[
+        let source = json!({"format":"solidcraft-theme/1","name":"Blur parent","base":"dark","options":[{"id":"accent","type":"none"},
             {"id":"enabled","type":"bool","default":true}, {"id":"blur","type":"range","default":0,"parent":"enabled"},
             {"id":"amount","type":"range","default":5,"min":0,"max":10,"step":1,"parent":"enabled"}
         ]});
@@ -9590,7 +9709,7 @@ mod tests {
         h.call(
             "ui.prefs",
             json!({"theme_import":{"format":"solidcraft-theme/1","name":"Future blur","base":"dark","requires":crate::theme_files::REQUIREMENTS_LEVEL + 1,
-            "options":[{"id":"blur","type":"range","default":18}]}}),
+            "options":[{"id":"accent","type":"none"},{"id":"blur","type":"range","default":18}]}}),
         );
         h.frames(2);
         assert!(crate::scenario::rect_of("prefs:theme_notice:newer").is_some());
@@ -9612,7 +9731,7 @@ mod tests {
     fn option_theme_file(name: &str) -> serde_json::Value {
         json!({
             "format": "solidcraft-theme/1", "name": name, "base": "dark", "colors": {"panel": "#112233"},
-            "options": [
+            "options": [{"id":"accent","type":"none"},
                 {"id":"enabled", "type":"bool", "default":false, "label":{"en":"Enabled", "de":"Aktiv"}, "help":{"en":"Use the overlay", "de":"Farben verwenden"}},
                 {"id":"amount", "type":"range", "default":5, "min":0, "max":10, "step":1, "unit":"px", "advanced":true, "section":"Details"},
                 {"id":"style", "type":"choice", "default":"warm", "parent":"enabled", "values":[{"id":"warm", "label":{"en":"Warm", "de":"Warmton"}}, {"id":"cool", "label":{"en":"Cool"}}]},
@@ -9959,14 +10078,14 @@ mod tests {
                 egui::Color32::from_rgb(0x11, 0x22, 0x33)
             );
             let out = control(&mut restored, &json!({"ui_scale":1.25})).unwrap();
-            assert_eq!(out["theme_option_defs"], json!([]));
-            assert_eq!(out["theme_option_values"], json!({}));
+            assert_eq!(out["theme_option_defs"].as_array().map(|d| d.len()), Some(1), "only the default accent");
+            assert_eq!(out["theme_option_values"], json!({"accent": 0.0}));
             assert_eq!(out["theme_options"]["options-a"]["amount"], 99);
             assert!(restored.preferences.zoom_reverse);
         }
 
         // Reserved fields ignored by import must also be ignored before serde sees an update.
-        source["options"][3] = json!({"id":"blur","type":"range","default":999,"step":null,"unit":false,"label":null,"advanced":"ignored"});
+        source["options"][4] = json!({"id":"blur","type":"range","default":999,"step":null,"unit":false,"label":null,"advanced":"ignored"});
         let expected = crate::theme_files::from_value(&source).unwrap();
         control(&mut app, &json!({"custom_themes":[source],"theme":"options-a"})).unwrap();
         assert_eq!(app.preferences.custom_themes, [expected]);
@@ -10110,8 +10229,8 @@ mod tests {
         assert_eq!(values.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(), ["Warmton", "Cool"]);
         assert_eq!(serde_json::to_value(reply).unwrap(), out);
         let out = control(&mut h.app, &json!({"theme":"dark"})).unwrap();
-        assert_eq!(out["theme_option_defs"], json!([]));
-        assert_eq!(out["theme_option_values"], json!({}));
+        assert_eq!(out["theme_option_defs"].as_array().map(|d| d.len()), Some(1), "Dark has only the default accent");
+        assert_eq!(out["theme_option_values"], json!({"accent": 0.0}));
         assert_eq!(out["theme_option_notices"], json!([]));
     }
 
@@ -10139,8 +10258,8 @@ mod tests {
         assert!(err.contains("theme_options.file-other-options.enabled"), "{err}");
         assert_eq!(h.app.prefs(), saved);
         assert_eq!(active_theme_file(&h.app).unwrap().id, "file-follow-options");
-        file["options"][1]["max"] = json!(6);
-        file["options"][1]["default"] = json!(2);
+        file["options"][2]["max"] = json!(6);
+        file["options"][2]["default"] = json!(2);
         std::fs::write(&path, file.to_string()).unwrap();
         let out = control(&mut h.app, &json!({"theme_follow":path, "theme_export":true})).unwrap();
         assert_eq!(out["theme_option_values"]["amount"], 2.0);
@@ -10158,7 +10277,7 @@ mod tests {
         h.frames(2);
         assert_eq!(Tokens::get().panel, Tokens::dark().panel);
         let out = control(&mut h.app, &json!({"theme_follow":path})).unwrap();
-        assert_eq!(out["theme_option_values"], json!({}), "stopping clears the last good file");
+        assert_eq!(out["theme_option_values"], json!({"accent": 0.0}), "stopping clears the last good file");
         control(&mut h.app, &json!({"theme_follow":""})).unwrap();
         std::fs::write(&path, file.to_string()).unwrap();
         follow_theme_file_for_run(&mut h.app, path.to_str().unwrap()).unwrap();
@@ -12331,13 +12450,13 @@ mod tests {
                 .iter()
                 .find(|shape| {
                     matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+                if rect.fill == t.card_fill && rect.rect.contains_rect(viewport))
                 })
                 .expect("built-in mappings paint the shared card");
             assert!(card.clip_rect.expand(1.0).contains_rect(viewport));
             assert!(
                 !h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(band)
-                if band.fill == t.text.gamma_multiply(0.08) && band.rect.intersects(viewport))),
+                if band.fill == t.card_fill.lerp_to_gamma(t.form_primary, 0.06) && band.rect.intersects(viewport))),
                 "no header band"
             );
             assert!(!h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
@@ -13444,7 +13563,7 @@ mod tests {
         }
         let output = draw();
         for label in [
-            "Creo",
+            "Creo (Zoom per Mitteltaste umkehren)",
             solidcraft_ui_text::tr_by_id("prefs.gesture_orbit"),
             solidcraft_ui_text::tr_by_id("prefs.gesture_pan"),
             solidcraft_ui_text::tr_by_id("prefs.gesture_zoom"),
@@ -14151,6 +14270,30 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    #[test]
+    fn the_custom_navigator_starts_modeled_and_keeps_themed_once_chosen() {
+        // A fresh profile, and a file with no texture.
+        assert_eq!(Prefs::default().navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(SolveApp::new(solidcraft_engine::Session::default(), Default::default()).preferences.navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({})).navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "velvet"})).navigator_texture, NavigatorTexture::Modeled, "an unknown texture");
+        // Saved while Themed was the default: every such file says `themed`, so it reads as Modeled,
+        // on the strict read and on the one that drops a value it doesn't understand.
+        assert_eq!(lenient(&json!({"navigator_texture": "themed"})).navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "themed", "msaa": "lots"})).navigator_texture, NavigatorTexture::Modeled);
+        // Themed chosen since is kept across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"navigator_texture": "themed"})).unwrap();
+        assert_eq!(app.preferences.navigator_texture, NavigatorTexture::Themed);
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.navigator_texture, NavigatorTexture::Themed);
+        assert_eq!(
+            lenient(&json!({"navigator_texture": "themed", "navigator_texture_migrated": true, "msaa": "lots"})).navigator_texture,
+            NavigatorTexture::Themed
+        );
     }
 
     #[test]
@@ -16129,5 +16272,76 @@ mod kit_use_tests {
         assert!(set(&mut app, &serde_json::json!({"workspace_follows_view":"yes"})).is_err());
         defaults(&mut app, PAGE_LAYOUT);
         assert!(app.preferences.workspace_follows_view);
+    }
+}
+
+#[cfg(test)]
+mod appearance_kit_tests {
+    use super::*;
+    use crate::ui_kit::prefs_appearance::{AppearanceSettings, FIELDS};
+    use crate::ui_kit::prefs_appearance_page::AppearanceHost;
+    use solidcraft_theme::ColorVision;
+
+    /// The kit's Appearance settings are fields of the preferences' table on the Appearance page,
+    /// with SolidCraft's defaults, stored the same way: what the kit's page writes is what the saved
+    /// file and `ui.prefs` held before the page moved into the kit.
+    #[test]
+    fn the_kits_appearance_settings_are_stored_as_the_preferences_always_were() {
+        let saved = serde_json::to_value(Prefs::default()).expect("prefs serialise");
+        let kit = serde_json::to_value(AppearanceSettings::default()).expect("the kit's settings serialise");
+        for key in FIELDS {
+            let page = FIELD_PAGES.iter().find(|(field, _)| field == key).map(|(_, page)| *page);
+            assert_eq!(page, Some(Some(PAGE_APPEARANCE)), "{key} is a preference of the Appearance page");
+            assert_eq!(saved.get(*key), kit.get(*key), "{key}: the kit's default is SolidCraft's, stored the same way");
+        }
+        assert!(!saved.as_object().is_some_and(|o| o.contains_key("appearance")), "no nested key: the fields stay at the top level");
+    }
+
+    /// The page reads and writes exactly the shared fields; SolidCraft's own Appearance settings
+    /// are left as they were.
+    #[test]
+    fn the_host_reads_and_writes_the_shared_fields_only() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.logo_accent = true;
+        app.preferences.viewport_background = Some([1, 2, 3]);
+        let chosen = AppearanceSettings {
+            color_vision: ColorVision::Tritan,
+            theme: "system".into(),
+            theme_day: "light".into(),
+            theme_night: "gruvbox-dark".into(),
+            ui_font: "Test Sans".into(),
+            ui_scale: 1.25,
+        };
+        app.set_appearance(chosen.clone());
+        assert_eq!(app.appearance(), chosen);
+        let p = &app.preferences;
+        assert_eq!((p.theme.as_str(), p.theme_night.as_str(), p.ui_font.as_str()), ("system", "gruvbox-dark", "Test Sans"));
+        assert_eq!((p.color_vision, p.ui_scale), (ColorVision::Tritan, 1.25));
+        assert!(p.logo_accent && p.viewport_background == Some([1, 2, 3]), "SolidCraft's own settings are kept");
+    }
+
+    /// One appearance value this version cannot read costs only that value: the other appearance
+    /// settings and every other preference load as saved (`lenient`, one field at a time).
+    #[test]
+    fn one_unreadable_appearance_value_drops_only_itself() {
+        let saved = json!({
+            "theme": "light",
+            "theme_day": "light",
+            "theme_night": "gruvbox-dark",
+            "accent": "#22c55e",
+            "color_vision": "deutan",
+            "ui_font": "Test Sans",
+            "ui_scale": "twice as large",
+            "logo_accent": true,
+            "default_units": "in"
+        });
+        assert!(serde_json::from_value::<Prefs>(saved.clone()).is_err(), "the file as a whole does not read");
+        let p = lenient(&saved);
+        assert_eq!(p.ui_scale, Prefs::default().ui_scale, "the unreadable scale reads as its default");
+        assert_eq!((p.theme.as_str(), p.theme_day.as_str(), p.theme_night.as_str()), ("light", "light", "gruvbox-dark"));
+        // The retired global accent is folded into the theme's own accent option on load.
+        assert_eq!((p.ui_font.as_str(), p.color_vision), ("Test Sans", ColorVision::Deutan));
+        assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
+        assert_eq!(p.default_units, "in", "a preference of another page loads");
     }
 }

@@ -332,18 +332,45 @@ rolling-ball blend, which it leaves unchanged.
   proved by Krawczyk's test (`FootBlend::root_box`), not over the line between the piece's
   two ends' roots, which a root that curves on the form leaves. Where the rise is not decided the
   refusal is its own and names no size, so it cannot move a leg's fit. On the T-joint (4 mm
-  legs) the whole joint takes 354 pieces, both sides counted, none halved.
+  legs) the whole joint takes 354 pieces, both sides counted, none halved. In a shaped end's
+  zone (below) the leg over a piece is enclosed between its ends' legs, the feet are proved only
+  where both legs are at least a quarter of the full ones, and the chain to the root is not
+  proved there (the leg changes over the piece): towards the tip the feet close on the root and
+  the pieces (a share of the leg) on nothing, so the last part of the zone is sampled only.
 - **The net's feet from the proof.** The stations of the net, and the midpoints it is sampled
   at, are not searched: each foot is solved by Newton from the path of the proved piece that
   covers it and must lie in the box the proof holds the foot in, to the solve's rounding
   (`FootBlend::piece_foot`). A solve that does not converge there, or a foot off the box, is a
   defect (`StationDidNotConverge`), never a leg too large: the leg's refusals come from the
-  proof alone. A side whose support has no NURBS form is not proved and is searched as before.
+  proof alone. A side whose support has no NURBS form is not proved and is searched as before;
+  so are a shaped end's stations nearer its tip than its proof reaches.
+- **Shaped ends.** A tapered or rounded end is a **leg law** (`FootRamp`), not a cut: over the
+  end's zone, inside the span, the legs and the sagitta are the weld's times one share, down to
+  the root alone at the tip. It is the leg distances that are scaled: each station's feet are
+  solved on the supports at those legs. Between two planes that is the whole section scaled about
+  the root; on a curved support it is a section of its own, not the whole one scaled. A
+  taper's share falls in a straight line over a zone as long as the bead is high (the bead's middle
+  comes down at 45 degrees; the zone holds a third of its prism, A L / 3). A rounded end's share is
+  sin θ with the zone's fraction from the tip x = 1 − cos θ, over one bead reach R, so on flat
+  plates each toe's outline is a quarter ellipse, R along the joint and that toe's own leg across
+  it: a round of radius R where the leg is the reach (equal legs; with legs 3 and 5 the reach is 5
+  and the shorter toe runs on an ellipse of 3 by 5). The zone holds 2 A R / 3; its net runs evenly
+  in θ, where the toe moves smoothly to the tip (in the leader's parameter it would move as √x).
+  The zone's length is measured by arc length on the whole section at the span's end (its height
+  along the direction to the chord's middle, its reach from the root, at 65 points) and kept as
+  the leader's parameters. The same law on every joint, plates included. The toes on their faces
+  are checked under the law too (`FootBlend::toes_on_faces_except`): each station of a zone with
+  the zone's own legs there, the zone the one a flat bead of the weld's legs takes (the
+  shortest any sagitta gives: a concave arc leaves the height and reach at the feet, a convex one
+  raises them), so no station's leg is below the bead's own and the check stays ahead of the
+  sagitta; a station whose leg is below the smallest the body builds is passed over (its toe is at
+  the root). The leg a refusal names is searched the same way, each leg tried with its own zones.
 - **Body.** The bead is a body of its own: per span the section face, a strip on each support
-  between the root and its foot, and square end caps in the stations' planes, stitched and
-  oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch
+  between the root and its foot, and square end caps in the stations' planes (a shaped end has
+  none: its faces close on the tip's point), stitched and oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch
   on one, the span that ends at the joint's end and the span that starts at its start meet at
-  the seam and are one piece, with no caps there (`FootBlend::meets_across_seam`). A strip on a
+  the seam and are one piece, with no caps and no shaped ends there
+  (`FootBlend::meets_across_seam`). A strip on a
   periodic support takes its parameters on one side of the support's seam. The part is only read:
   its file is the same, byte for byte, whether the bead is built or refused.
 
@@ -360,22 +387,21 @@ rolling-ball blend, which it leaves unchanged.
 | sagitta | h: > 0 convex, < 0 concave, 0 the chord |
 | spans | the weld's spans along the leader, as its parameters (a stitch is a list); the face's piece lies in one |
 | ends | the end shape at each span's start and end: square, taper or round |
+| ramp | where the face is a shaped end's zone, its leg law: `full` and `tip` (the face's piece's ends) and the shape; absent elsewhere |
 | tol | the fit tolerance the net was made to |
 | motions | the motions the net took, replayed on the rebuilt net (as a section blend's) |
 | net | the face's net: a B-spline surface, or the NURBS form of the plane that carries the face |
 | net_kind | absent for a B-spline net (such a record reads and writes as before); `Plane` where the face is a plane |
 
 A weld's spans are asked as fractions of the joint's length and stored as the leader's parameters,
-found by arc length. Square ends are built on any joint. Tapered and rounded ends are built so far
-only straight between two planes with a sagitta, where the bead is the planar sweep cut at its ends
-and its bead face keeps the chord's exact definition with the sagitta (§4); on other joints they
-are refused as not built yet (`BlendFailure::WeldNotBuilt`).
+found by arc length. Square, tapered and rounded ends are built on any joint; a span shorter than its
+two ends' zones is refused.
 
 **Rebuild.** The definition rebuilds its net from itself alone: the stations solved again from the
 stored supports and sides, the same refinement, then the motions. A record's net is accepted when
 the rebuilt net is it in some orientation of the parameter square, the same degrees and knots and
-its control points within 10⁻⁸ (1 + the net's size); a record whose legs, sagitta, sides or piece
-were changed is refused. A flat bead's face that a boolean copies can be a plane (`Surface::copy_and_add_analytics`
+its control points within 10⁻⁸ (1 + the net's size); a record whose legs, sagitta, sides, piece or
+leg law were changed is refused. A flat bead's face that a boolean copies can be a plane (`Surface::copy_and_add_analytics`
 recognises a flat net): the copy is that plane only where the definition's net is proved to lie in
 it, every control point of the rebuilt net within the same 10⁻⁸ (1 + the net's size) of the plane
 and its weights positive (`FootBlendDefinition::lies_in_plane`: a certificate, the convex hull, not
@@ -393,24 +419,70 @@ The foot blend is a record kind of its own, not a field added to an older record
 that predates it can take a bead for a chamfer (as one that predates `ChamferRecord::sagitta` can,
 §2.2). The part file (`FaceDefinition`) does not carry it yet: how it enters the format is open.
 
+**Corners (#17916).** Beads whose edges meet at a vertex are each built alone and joined; beads
+that meet no other are built together in one body, as without corners; the part is not touched.
+Each bead's end at the vertex is read from the edge's own vertices (two edges may share both).
+Where two beads share a face at the vertex (the floor of two walls), the second bead's direction
+away from the vertex on the first one's side of that face makes an inside corner, on the other
+side an outside one: a sign, decided at zero, as the smooth case below is taken out first.
+
+- **Smooth:** two edges running on at the vertex (a tangent line and arc, or collinear pieces,
+  their directions within the angle zero) already share one square end: joined as they are, no
+  piece.
+- **Inside corner, 90 degrees or more:** the bodies joined as they are (a union). Flat equal legs
+  at 90 degrees give the 45-degree mitre exactly; three beads at a corner (two on the floor, one
+  up the walls' edge) are joined the same way.
+- **Inside corner below 90 degrees:** each bead runs into the other's wall and is cut there by a
+  block behind the wall's plane (a difference) before the join. The block is sized from the legs
+  of the bead it cuts: the bead's part behind the wall runs at most `lead / sin θ` from the vertex
+  (`lead` the larger leg plus the sagitta's size), so the block is `4 lead / sin θ` deep and twice
+  that wide each way. A bead no longer than that part lies wholly behind the wall and is refused.
+  Only the toes inside the block are excused from the toe check: just what the cut removes. Both
+  walls must be planes, each square to the floor where its bead meets it, to the weld's fit
+  tolerance as at an outside corner: the block's size is a square wall's (behind a leaning wall
+  a bead's part runs farther along it).
+- **Outside corner:** two beads only, of the same legs on each face, the shared face (the floor)
+  a plane, whose normal is the turning axis, positive about `u1 × u2` (the directions to the floor
+  feet). The first bead's end section is turned onto the second's by the angle between them (180
+  degrees less the walls' angle). The first bead's end profile (its root, its two rungs and its
+  section) turned onto the second's has to meet the second's end profile within the weld's fit
+  tolerance (0.01 mm), as every rung of a bead, the gap bounded over the whole profile
+  (`turned_gap`): the roots apart, the rungs by their ends, and the two sections, rational curves
+  on the same basis, by their control points' distance plus the spread of their weights' ratios
+  times the section's reach from the root (a foot off the axis also stands lower, so the feet's
+  offsets alone do not bound it). And each wall must be square to the floor where its bead meets
+  it: the bead's foot on the wall stands over the root along the floor's normal, the two feet's
+  offsets together within the same tolerance, read from the foot's place, not from the wall's
+  normal there. The wall's rung sweeps a cone about the axis, which follows the walls' corner only
+  where the walls are square there: two walls leaning alike turn one section onto the other
+  exactly, yet their rungs' cone cuts into their corner. So a wall off square, or curved in its
+  section and upright only at the foot, is refused; a wall curved along the joint may be built (a
+  boss's arc). The piece
+  is a solid of revolution (a cone and planes for a flat bead; Pappus gives its volume).
+
+The section faces keep their foot blend definitions through the joins and cuts (their records
+are the whole edge's; the cut is the face's trim). Spans or a shaped end at the vertex, an edge
+with both ends there, a third bead or different legs round an outside corner, a floor that is not
+a plane there, a wall off square to the floor (round an outside corner, or in an inside one
+below 90 degrees), walls that are not planes below 90 degrees, beads with no
+face in common and a bead wholly behind the other's wall are refused, naming the vertex.
+
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 
 | cause | reason | class | fit |
 |---|---|---|---|
 | a leg below the smallest size the body builds (eight times its tolerance), on any joint of the call: checked first, as the planar bead's frame checks it | `SizeBelowResolution`, naming the edge and the leg | `InvalidInput` | none |
-| a toe on its face's surface but off the face (classified on the face, at least 32 stations; a foot past a periodic support's seam moved into its domain first) | `NoRoomReason::LegPastFace` | `FilletTooLarge` | the largest leg on that side whose toes stay on the face, halved down (until the bracket is 1e-7 (1 + its upper end) wide), less the face's tolerance (a toe that far past the face's edge still classifies on it), as the exact bead's; 0 where it is below the smallest leg the body builds |
+| a toe on its face's surface but off the face (classified on the face, at least 32 stations; a foot past a periodic support's seam moved into its domain first) | `NoRoomReason::LegPastFace` | `FilletTooLarge` | the largest leg on that side whose toes stay on the face (in a shaped end's zone under its leg law, with the zones of the legs tried), halved down (until the bracket is 1e-7 (1 + its upper end) wide), less the face's tolerance (a toe that far past the face's edge still classifies on it), as the exact bead's; 0 where it is below the smallest leg the body builds |
 | no point of the face at the leg on its side (the face turns away or ends within the leg) | `NoRoomReason::NoToeAtLeg` | `FilletTooLarge` | a leg on that side at which that side's feet are proved over every segment of the weld (`FootBlend::leg_fit`: the proof the build runs, on the same segments, so a retry at it is not refused for that side's feet or their proof; the other side is not looked at, its refusal comes once this size is asked). First the largest leg that finds its toes, halved down the same way; that leg where the side is proved at it, else halved down from it on proved (at most 16 times, to a thousandth of the leg). Whether a side is proved need not grow with the leg, so the leg named is a proved one, not always the largest. None where no leg finds its toes, where none tried is proved, or where the leg found is below the smallest the body builds: that no leg builds is not proved (the feet are missed at sampled stations), so 0 is not named |
 | the arc would cut into a face somewhere along a span | `NoRoomReason::BeadCutsFace` | `FilletTooLarge` | the largest sagitta below the bound: (c/2) tan(min βᵢ/2) concave; convex the overhang bound, (c/2) tan((π/2 − max βᵢ)/2), and straight between two planes the planar bead's, (c/2) tan((π − max βᵢ)/2). On a straight edge between two planes the bound is the same all along and the size is the planar bead's own, the float below its closed form (`BeadDefinition::bound`; evaluated in floats, not enclosed, so within rounding of the bound, as the planar bead's). On any other joint it is the float below a lower end proved for the bound's least over every parameter of a span (`FootBlend::bound_over`: Taylor models over the pieces the feet are proved on; within 10⁻⁴ of the least where the bound is known at some parameter of the span, further below where a foot runs along a knot line of its support or a limit of the search runs out), each span enclosed alone. The size named is the least over the weld's spans and over every joint of the call, naming the joint whose fit it is. The build reads each span's size the same way, so a retry at it is not refused for its sagitta; the legs and toes of every joint are checked before it. It is named only once the feet are proved over the weld's spans: where they are not, or no lower end above 0 is proved, the refusal is the proof's (`NotCertified`, or a station's own) |
 | Newton does not converge from either start (a station of the proof), or a station of the net does not find its foot in the box of the piece it is proved over | `StationDidNotConverge` | a defect | none |
 | a side's feet not proved over a piece after the halvings | `NotCertified` (`NoToeAtLeg` where that side's equations are near singular at an end of the piece: the toes on the leg's circle meet there) | `NotWithinTolerance` | none (where `NoToeAtLeg`: as its row) |
 | the corner's rise not proved of one sign over a piece of the joint after its halvings | `NotCertified` | `NotWithinTolerance` | none |
 | the net does not hold the tolerance after its refinements | `SkinPastStationCap` | `NotWithinTolerance` | none |
-| beads meeting at a vertex | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
+| beads meeting at a vertex in a corner not built yet (see Corners) | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
 | a concave bead on a face where the bound at the toe is not proved enough: any face but a plane and the outside of a cylinder, a cone or a sphere, or one of those with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead on such a face of a joint that is not straight between two planes (§2); checked at the same place | `WeldNotBuilt(ConvexNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead, on a joint that is not straight between two planes, with another face of the part over it beyond a toe: the face crosses a toe's normal between the toe and the point where the two toes' normals meet (at the check stations, §2) | `WeldNotBuilt(FaceBeyondToe)`, naming the edge, that face and the point | `Unsupported` | none |
-| a tapered or rounded end on a joint that is not straight between two planes | `WeldNotBuilt(EndShapeOnCurvedJoint)`, naming the edge | `Unsupported` | none |
-| a tapered or rounded end of a flat bead (sagitta 0), between planes too | `WeldNotBuilt(EndShapeOfFlatBead)`, naming the edge | `Unsupported` | none |
 
 ## 3. Events of the trace
 
@@ -558,15 +630,21 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   Parallel or converging picks, whose bands overlap along their length, are not split.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
-  solvers joined there. Where the seam of a closed B-spline face (or an extrusion of a closed
-  B-spline curve) cuts off a piece of the chain no longer than the blend reaches (a notch cut
-  just past the seam of an extruded spline outline leaves a sliver of the rim between them),
-  that piece's blend cannot hold the corner at its other end: the corner's mitre lies past the
-  seam, on the next piece's blend. Before the session, the face's seam is moved into the middle
-  of the widest gap the chain leaves on it (`blend/seam_pieces.rs`; the surface split and
-  joined the other way round at that isoline, `surface/spline_seam.rs`), the pieces are one
-  edge again, and the seam is not put back. The unequal chamfer (`chamfer_sides`) takes it so
-  far (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`).
+  solvers joined there. Where the seam of a closed face (a closed B-spline face or an
+  extrusion of a closed B-spline curve, a cone or cylinder, a torus) cuts off a piece of the
+  chain no longer than the blend reaches (a notch cut just past the seam of an extruded spline
+  outline, or of a cone's or a half torus's rim, leaves a sliver of the rim between them), that
+  piece's blend cannot hold the corner at its other end: the corner's mitre lies past the seam,
+  on the next piece's blend, or the piece's rails are within the part's resolution. Before the
+  session, the face's seam is moved into the middle of the widest gap the chain leaves on it
+  (`blend/seam_pieces.rs`; a spline surface split and joined the other way round at that
+  isoline, `surface/spline_seam.rs`; a cone or a torus turned about its axis,
+  `surface/step_seam.rs`), the pieces are one edge again, and the seam is not put back. The
+  unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
+  leaves the body as it was) take it
+  (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
+  `fillets/23648-cone-rim-notched-beside-its-seam-r0-1`, and #19689's half torus in
+  solidcore-ops' `tests/blend.rs`).
 - **Setback** [44, 43]. Each blend stops at a setback distance from the vertex. The hole has 2n
   sides: n profile curves (the blends' end sections) alternating with n spring curves on the faces.
   Plain trimlines that simply meet give poor shapes for unequal radii, edges far from 90° and
@@ -660,8 +738,12 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 6. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
-Keeping the edge instead (the ball rolling on the rim, the spine continuing as the other offset
-meeting the rim's pipe) is a possible future option, never the default.
+For a concave round on a closed edge whose rail leaves its face over a sharp convex far edge, the
+default is edge contact: the ball rolls on that edge and the spine continues as the other offset
+meeting its pipe. The round keeps its radius and the edge stays sharp. Test:
+`tangent_rollover.rs` `a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. A straight wall with
+open ends, and a pocket past its walls, are still refused (`wr696_fit_sizes.rs`, `blend.rs`). Convex
+overflow still moves the sharp edge.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified

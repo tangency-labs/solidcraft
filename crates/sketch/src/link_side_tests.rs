@@ -667,3 +667,38 @@ fn a_line_between_linked_points_turned_nearly_half_round_is_a_rotation_up_to_end
         assert!(sense(&sk) < 0.0 && sk.points[l1].pos.y > 9.0, "{at_p:?} {at_q:?}: {:?}", sk.points[l1].pos);
     }
 }
+
+/// T-3841: a circle held 5 outside (or inside) a linked circle by a nested circle-to-circle
+/// distance keeps its side when the linked circle grows or shrinks about a centre that stays.
+#[test]
+fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grows() {
+    let border = |r: f64| vec![LinkGeom::Circle(Vec2::new(0.0, 0.0), r)];
+    for side in [1.0, -1.0] {
+        let mut stored = Sketch::new();
+        let link = stored.add_link(LinkKind::Project, LinkSource::SketchCurve { sketch: 1, curve: "c1".into() }, &border(25.0)).unwrap();
+        let b = stored.link_curves(&link)[0];
+        let ring = stored.add_circle(Vec2::new(0.0, 0.0), 25.0 + 5.0 * side, None, None).unwrap();
+        let (CurveKind::Circle { c: bc, .. }, CurveKind::Circle { c: rc, .. }) = (stored.curves[b].kind.clone(), stored.curves[ring].kind.clone())
+        else {
+            panic!("circles")
+        };
+        stored.add_constraint(ConstraintKind::Coincident { p: bc, q: rc }, None).unwrap();
+        stored.add_constraint(ConstraintKind::CircleCircleDistance { a: ring, b, value: 5.0, circles: crate::TwoCircles::Nested }, None).unwrap();
+        assert!(solve(&mut stored).ok());
+        for r in [30.0, 25.0, 40.0, 20.0, 30.5, 10.5, 50.0] {
+            let mut sk = stored.clone();
+            sk.update_link(&link, &border(r)).unwrap();
+            let before = sk.positions_in(&stored);
+            let mut report = solve_after_edit(&mut sk, &stored.driving_values(), before.as_deref());
+            let flipped = flips_from_stored(&sk, &stored);
+            if !report.keeps_orientation() || !flipped.is_empty() {
+                report = solve_after_link_move(&mut sk, &stored, &stored.driving_values(), Analysis::Full)
+                    .unwrap_or_else(|| panic!("side {side}, radius {r}: the walk failed ({flipped:?})"));
+            }
+            assert!(report.keeps_orientation(), "side {side}, radius {r}");
+            let CurveKind::Circle { r: got, .. } = sk.curves[ring].kind else { panic!("circle") };
+            assert!((got - (r + 5.0 * side)).abs() < 1e-6, "side {side}, radius {r}: {got}");
+            stored = sk;
+        }
+    }
+}

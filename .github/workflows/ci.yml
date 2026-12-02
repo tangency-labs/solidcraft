@@ -631,8 +631,8 @@ jobs:
           fetch-depth: 2
       - uses: ./.github/actions/merge-main
       # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
-      # main's history so `cargo xtask app-geometry` takes the merge base with origin/main, the
-      # batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # main's history so `cargo xtask app-geometry` and the kernel-coupling ratchet in
+      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
       # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
       - name: Fetch main for the batch's base
         if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
@@ -656,6 +656,10 @@ jobs:
         run: cargo xtask icons
       - name: Licences
         run: cargo xtask licences --check
+      - name: Package includes
+        run: |
+          cargo xtask package-includes
+          cargo test -p xtask package_includes --locked
       - name: Dependency layers
         run: cargo xtask layers
       - name: Universal UI containers
@@ -959,8 +963,8 @@ jobs:
           fetch-depth: 2
       - uses: ./.github/actions/merge-main
       # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
-      # main's history so `cargo xtask app-geometry` takes the merge base with origin/main, the
-      # batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # main's history so `cargo xtask app-geometry` and the kernel-coupling ratchet in
+      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
       # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
       - name: Fetch main for the batch's base
         if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
@@ -1075,7 +1079,7 @@ jobs:
           cargo nextest run "${scope[@]}" --cargo-profile ci --locked --profile ci --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
-          cargo xtask known-failing --junit "$junit"
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
       # command registry, so this reads it from the CLI the test build made: the tests build the
       # whole workspace, and the CLI's integration tests (CARGO_BIN_EXE) build its binary.
@@ -1260,7 +1264,7 @@ jobs:
           cargo nextest run "${scope[@]}" --lib --cargo-profile ci --locked --profile ci --no-tests=pass \
             --ignore-default-filter -E '(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))' --partition "count:$SHARD/4" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
-          cargo xtask known-failing --junit "$junit"
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       - name: Compiler cache statistics
         if: always()
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
@@ -1889,7 +1893,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/bin"
           archive="$RUNNER_TEMP/trunk.tar.gz"
-          curl -fsSL -o "$archive" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$archive" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
           echo "$TRUNK_SHA256  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"

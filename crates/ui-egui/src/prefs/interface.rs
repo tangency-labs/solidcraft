@@ -1,279 +1,257 @@
 //! Appearance and Layout settings composition, using shared controls and previews.
 use super::*;
+use crate::ui_kit::prefs_appearance::AppearanceSettings;
+use crate::ui_kit::prefs_appearance_page::AppearanceHost;
+use crate::ui_kit::prefs_appearance_themes::ThemeAction;
 
-/// The accent presets, as `#rrggbb`: blue, green, teal, purple, pink, red, orange and amber.
-const ACCENTS: [&str; 8] = ["#3b82f6", "#22c55e", "#14b8a6", "#8b5cf6", "#ec4899", "#ef4444", "#f97316", "#eab308"];
+/// Renders the Appearance preferences page: the kit's page (theme and its browser, accent, scale
+/// and font, colour vision, figures), with SolidCraft's imported themes, theme options, view rows,
+/// followed theme file, fonts and file dialogs through its hooks.
+pub(super) fn appearance(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::prefs_appearance_page::appearance_page(ui, app);
+}
 
-/// Accent: the theme's own, a preset, or any colour; a theme that keeps its own shows the row disabled.
-fn accent_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let accepted = accent_accepted(active_theme_file(app));
-    ui.add_enabled_ui(accepted, |ui| {
-        ui_kit::row(ui, tr!(app, "prefs.accent"), |ui| {
-            let own = app.preferences.accent.is_empty();
-            let chip = ui_kit::choice_chip(ui, "accent_theme", tr!(app, "prefs.accent_theme"), own);
-            crate::scenario::publish_target("prefs:accent:theme", chip.rect);
-            if chip.clicked() {
-                app.preferences.accent.clear();
-            }
-            // Any other colour: the shared picker, starting from the accent on now.
-            let on = crate::theme::parse_accent(&app.preferences.accent).unwrap_or(Tokens::get().accent);
-            let mut rgb = [on.r(), on.g(), on.b()];
-            if ui_kit::color_field(ui, &mut rgb).changed() {
-                app.preferences.accent = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-            }
-        });
-        // The presets wrap on their own lines: a row clips its controls to one line.
-        ui_kit::swatch_grid(ui, &ACCENTS, |ui, hex| {
-            let Some(color) = crate::theme::parse_accent(hex) else { return };
-            let chosen = app.preferences.accent.eq_ignore_ascii_case(hex);
-            // Search draws the page unseen first (#15902): that copy takes an id of its own place.
-            let id = if ui.is_visible() { egui::Id::unique(("sc_accent", hex)) } else { ui.scope_id().with(("sc_accent", hex)) };
-            let swatch = ui_kit::color_swatch(ui, id, color, chosen, hex, ());
-            crate::scenario::publish_target(&format!("prefs:accent:{hex}"), swatch.rect);
-            if swatch.clicked() {
-                app.preferences.accent = (*hex).to_string();
-            }
-        });
-    });
-    if !accepted {
-        ui.label(egui::RichText::new(tr!(app, "prefs.accent_locked")).weak());
+/// The Appearance page's shared settings are the kit's ([`AppearanceSettings`]): SolidCraft keeps
+/// them in its preferences under the same keys, beside its own Appearance settings, so the saved
+/// file and `ui.prefs` are as they were. The theme browser and the figures are the kit's, over
+/// SolidCraft's imported themes, option values, followed theme file and file dialogs; the rest of
+/// the page is SolidCraft's: the theme options, the 3D view's background, colours and logo, the
+/// followed theme file's row, and the installed fonts and font files.
+impl AppearanceHost for SolveApp {
+    fn appearance(&self) -> AppearanceSettings {
+        let p = &self.preferences;
+        AppearanceSettings {
+            color_vision: p.color_vision,
+            theme: p.theme.clone(),
+            theme_day: p.theme_day.clone(),
+            theme_night: p.theme_night.clone(),
+            ui_font: p.ui_font.clone(),
+            ui_scale: p.ui_scale,
+        }
+    }
+    fn set_appearance(&mut self, settings: AppearanceSettings) {
+        let AppearanceSettings { color_vision, theme, theme_day, theme_night, ui_font, ui_scale } = settings;
+        let p = &mut self.preferences;
+        p.color_vision = color_vision;
+        p.theme = theme;
+        p.theme_day = theme_day;
+        p.theme_night = theme_night;
+        p.ui_font = ui_font;
+        p.ui_scale = ui_scale;
+    }
+    /// The organization's policy sets the theme, the followed theme file and the interface font.
+    fn locked(&self, key: &str) -> bool {
+        self.policy.locks(key)
+    }
+    fn heading_tag(&self) -> Option<fn(&mut egui::Ui)> {
+        Some(crate::settings_profiles::tag)
+    }
+    fn language(&self) -> String {
+        self.preferences.language.clone()
+    }
+    /// The colour theme (#2255) is the kit's browser: Dark, Light, System, the built-in theme files
+    /// and the imported ones, with Import…, Export… (the theme on now as a complete file, to start
+    /// a new one from) and Remove (an imported theme). Like the other preferences, a choice
+    /// applies at once.
+    fn custom_themes(&self) -> &[crate::theme_files::ThemeFile] {
+        &self.preferences.custom_themes
+    }
+    /// A theme file's palette with the values of its options saved in the preferences.
+    fn theme_tokens(&self, file: &crate::theme_files::ThemeFile) -> Tokens {
+        resolved_theme(&self.preferences, file)
+    }
+    /// The host's own reading of the desktop first (`prefs::system_dark`), then the tone last seen.
+    fn system_dark(&self, ctx: &egui::Context) -> bool {
+        system_dark(self, ctx).unwrap_or_else(|| self.prefs_window.system_theme_dark.unwrap_or(self.ui.dark))
+    }
+    fn following_theme_file(&self) -> bool {
+        !self.prefs_window.follow.path(&self.preferences.theme_follow).is_empty()
+    }
+    /// Dark or light follows the theme at once.
+    fn select_theme(&mut self, id: &str) {
+        select_theme(self, id);
+    }
+    fn stop_following_theme_file(&mut self) {
+        stop_following(self);
+    }
+    fn theme_files_offered(&self) -> bool {
+        true
+    }
+    /// Import… and Export… through the app's file dialogs, Paste theme from the clipboard, Remove
+    /// from the imported themes.
+    fn theme_action(&mut self, ui: &mut egui::Ui, action: ThemeAction, theme: Option<String>) {
+        theme_action(self, ui, Some(action.id()), theme);
+    }
+    /// A file dropped on the Import tile is a theme (#8226); an import fills the aimed slot.
+    fn theme_browser_drawn(&mut self, import_tile: Option<egui::Rect>, night: Option<bool>) {
+        if let Some(rect) = import_tile {
+            self.prefs_window.import_tile = Some(rect);
+        }
+        if let Some(night) = night {
+            self.prefs_window.theme_picker_night = night;
+        }
+    }
+    fn theme_rows(&mut self, ui: &mut egui::Ui) {
+        theme_options_row(self, ui);
+    }
+    /// The theme options row edits a theme's options, so the browser badges the themes with some.
+    // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
+    fn view_rows(&mut self, ui: &mut egui::Ui) {
+        viewport_rows(self, ui);
+    }
+    fn has_view_rows(&self) -> bool {
+        true
+    }
+    /// A theme file another tool writes, reloaded when it changes (#7573); or the organization's
+    /// (the `ThemeFile` policy), which the person cannot change. A locked `Theme` locks it too, so a
+    /// file cannot override the organization's theme.
+    fn theme_file_rows(&mut self, ui: &mut egui::Ui) {
+        let locked = self.policy.locks("theme") || self.policy.locks("theme_follow");
+        crate::policy::row(ui, locked, |ui| follow_row(self, ui));
+    }
+    fn scale_preview(&mut self, ui: &mut egui::Ui, scale: f32) {
+        super::figures::scale_specimen(ui, scale);
+    }
+    fn font_family_row(&mut self, ui: &mut egui::Ui) {
+        ui_font_row(self, ui);
+    }
+    fn font_file_row(&mut self, ui: &mut egui::Ui) {
+        font_file_buttons(self, ui);
+    }
+    fn colour_vision_samples(&mut self, ui: &mut egui::Ui, mode: solidcraft_theme::ColorVision) {
+        super::figures::status_palette_sample(ui, mode);
+        // What the modes recolour, in the mode being chosen (#7152): the status chips above keep
+        // their colours in every mode.
+        super::figures::colour_vision_sample(ui, &solidcraft_theme::Tokens::get_in(mode));
     }
 }
 
-/// Renders the Appearance preferences page, configuring theme, viewport background, and visual styling.
-pub(super) fn appearance(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
-    ui_kit::settings_page(ui, |ui| {
-        ui_kit::settings_heading_with_tag(
-            ui,
-            tr!(app, "prefs.structure.appearance"),
-            tr!(app, "prefs.structure.appearance_note"),
-            Some(crate::settings_profiles::tag),
-        );
-        let count = tr!("prefs.appearance.theme_count", count = &theme_choices(app).len().to_string());
-        ui_kit::settings_section_count(ui, "theme", tr!(app, "ui.theme"), Some(&count), |ui| {
-            theme_row(app, ui);
-            theme_options_row(app, ui);
-        });
-        ui_kit::settings_section(ui, "viewport_logo", tr!(app, "prefs.appearance.viewport_logo"), |ui| {
-            // The 3D view in the theme's colours, or the Light or Dark theme's (#4146).
-            ui_kit::settings_form(ui, t.space_24 * 6.0 + t.space_6, |ui| {
-                // The view's background: the theme's gradient, one colour of the user's (#7688), or a
-                // gradient of the user's, top colour then bottom, with an optional colour halfway (#9230).
-                let label = tr!(app, "prefs.viewport_background");
-                let labels =
-                    [tr!("prefs.viewport_background_theme"), tr!("prefs.viewport_background_colour"), tr!("prefs.viewport_background_gradient")];
-                let segments_width =
-                    (labels.iter().map(|label| ui_kit::ContentWidth::name(ui, label)).fold(0.0, f32::max) + t.space_16) * labels.len() as f32;
-                let label_width = (t.space_24 * 6.0 + t.space_6).min(ui.available_width() * 0.6);
-                let available = (ui.available_width() - label_width - t.space_14).max(0.0);
-                let narrow = available < segments_width + t.control_height + t.space_6 + t.space_24 * 4.0 + ui.spacing().item_spacing.x * 2.0;
-                let colour_controls = |ui: &mut egui::Ui, app: &mut SolveApp| {
-                    let enabled = app.preferences.viewport_background.is_some();
-                    let mut rgb = app.preferences.viewport_background.unwrap_or([255, 255, 255]);
-                    ui.add_enabled_ui(enabled, |ui| {
-                        let response = ui_kit::color_field(ui, &mut rgb);
-                        crate::scenario::publish_target("prefs:viewport_background_picker", response.rect);
-                        if response.changed() {
-                            app.preferences.viewport_background = Some(rgb);
-                        }
-                    });
-                    let saved = app.preferences.viewport_background;
-                    let key = ui.make_persistent_id("appearance_background_hex");
-                    let (last, mut hex) = ui
-                        .data(|data| data.get_temp::<(Option<[u8; 3]>, String)>(key))
-                        .unwrap_or_else(|| (saved, crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]))));
-                    if last != saved {
-                        hex = crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]));
-                    }
-                    ui.add_enabled_ui(saved.is_some(), |ui| {
-                        ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
-                            let response = ui_kit::cell_editor(ui, key.with("edit"), &mut hex, tr!(app, "color.hex_hint"), false);
-                            crate::scenario::publish_target("prefs:viewport_background_hex", response.rect);
-                            if response.changed()
-                                && let Some(colour) = crate::dialogs_appearance::parse_color(&json!(hex))
-                            {
-                                app.preferences.viewport_background = Some(colour);
-                            }
-                        });
-                    });
-                    ui.data_mut(|data| data.insert_temp(key, (app.preferences.viewport_background, hex)));
-                };
-                let shown = ui_kit::row(ui, label, |ui| {
-                    let prefs = &mut app.preferences;
-                    let mut selected = match (prefs.viewport_background, prefs.viewport_background_bottom) {
-                        (None, _) => 0,
-                        (Some(_), None) => 1,
-                        (Some(_), Some(_)) => 2,
-                    };
-                    if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
-                        let top = prefs.viewport_background.unwrap_or([255, 255, 255]);
-                        prefs.viewport_background = (selected > 0).then_some(top);
-                        prefs.viewport_background_bottom = (selected == 2).then(|| prefs.viewport_background_bottom.unwrap_or(top));
-                    }
-                    if !narrow && app.preferences.viewport_background_bottom.is_none() {
-                        colour_controls(ui, app);
-                    }
-                    ui.is_visible()
-                });
-                if narrow && shown && app.preferences.viewport_background_bottom.is_none() {
-                    ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
-                        ui.horizontal_wrapped(|ui| colour_controls(ui, app));
-                    });
-                }
-                // The gradient's colours on a line of their own, top to bottom: next to the segments
-                // they would not fit. Under the control column, wrapping onto more lines when the
-                // dialog is narrow, so the bottom colour and the middle option stay in reach.
-                let prefs = &mut app.preferences;
-                if let (Some(top), Some(bottom)) = (&mut prefs.viewport_background, &mut prefs.viewport_background_bottom) {
-                    ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui_kit::color_field(ui, top);
-                            // The middle colour starts halfway between the two.
-                            let mut middle = prefs.viewport_background_middle.is_some();
-                            if ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle).changed() {
-                                let halfway = std::array::from_fn(|k| ((u16::from(top[k]) + u16::from(bottom[k])) / 2) as u8);
-                                prefs.viewport_background_middle = middle.then_some(halfway);
-                            }
-                            if let Some(middle) = &mut prefs.viewport_background_middle {
-                                ui_kit::color_field(ui, middle);
-                            }
-                            ui_kit::color_field(ui, bottom);
-                        })
-                    });
-                }
-                let label = tr!(app, "prefs.appearance.viewport_colours");
-                ui_kit::row(ui, label, |ui| {
-                    let views = crate::theme::ViewportTheme::ALL;
-                    let labels = [tr!(app, "prefs.appearance.theme_own"), tr!(app, "ui.light"), tr!(app, "ui.dark")];
-                    let mut selected = views.iter().position(|v| *v == app.preferences.viewport_theme).unwrap_or(0);
-                    if ui_kit::settings_segments(ui, label, &mut selected, &labels)
-                        && let Some(view) = views.get(selected)
-                    {
-                        app.preferences.viewport_theme = *view;
-                    }
-                    for (view, caption) in views.into_iter().zip(labels) {
-                        if let Some(at) = crate::scenario::handle_at(&format!("dialog:{label}:{caption}")) {
-                            let id = view.id();
-                            crate::scenario::publish_handle(&format!("prefs:viewport_theme:{id}"), at);
-                            crate::scenario::publish_handle(&format!("dialog:{}:{}", tr!(app, "prefs.viewport"), app.tr_by_id(view.label_id())), at);
-                        }
-                    }
-                });
-                // A picture of the user's behind the model.
-                let label = tr!(app, "prefs.background_image");
-                ui_kit::row(ui, label, |ui| {
-                    if ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal).clicked() {
-                        app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], |app, path| {
-                            if let Some(path) = path {
-                                app.preferences.background_image = path;
-                            }
-                        });
-                    }
-                    if !app.preferences.background_image.is_empty() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
-                        app.preferences.background_image.clear();
-                    }
-                });
-                // The logo in the theme's own logo colours or in its accent.
-                let label = tr!(app, "prefs.logo");
-                ui_kit::row(ui, label, |ui| {
-                    let labels = [tr!("prefs.logo_theme"), tr!("prefs.logo_accent")];
-                    let mut selected = usize::from(app.preferences.logo_accent);
-                    if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
-                        app.preferences.logo_accent = selected == 1;
-                    }
-                });
-                accent_row(app, ui);
-                // A theme file another tool writes, reloaded when it changes (#7573); or the
-                // organization's (the `ThemeFile` policy), which the person cannot change. A locked
-                // `Theme` locks it too, so a file cannot override the organization's theme.
-                let locked = app.policy.locks("theme") || app.policy.locks("theme_follow");
-                crate::policy::row(ui, locked, |ui| follow_row(app, ui));
-            });
-        });
-        ui_kit::settings_section(ui, "scale", tr!(app, "prefs.scale_text"), |ui| {
-            ui_kit::settings_pair(
-                ui,
-                |ui| {
-                    ui_kit::settings_form(ui, 0.0, |ui| {
-                        ui_kit::row(ui, tr!(app, "prefs.appearance.interface_scale"), |ui| {
-                            let response = ui_kit::named_control(ui, tr!(app, "prefs.appearance.interface_scale"), |ui| {
-                                ui_kit::slider(
-                                    ui,
-                                    &mut app.preferences.ui_scale,
-                                    0.5..=2.5,
-                                    ui_kit::Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() },
-                                )
-                            })
-                            .backing_on_hover_text(tr!(app, "prefs.scale_note"));
-                            crate::scenario::publish_target("prefs:scale", response.rect);
-                        });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-                        for value in [0.75, 1.0, 1.1, 1.25, 1.5, 2.0] {
-                            let percent = format!("{:.0}", value * 100.0);
-                            let chip = ui_kit::button(
-                                ui,
-                                tr!(locale, "prefs.structure.scale_percent", percent = &percent),
-                                if (app.preferences.ui_scale - value).abs() < 0.001 { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
-                            );
-                            crate::scenario::publish_target(&format!("prefs:scale_preset:{percent}"), chip.rect);
-                            if chip.clicked() {
-                                app.preferences.ui_scale = value;
-                            }
-                        }
-                    });
-                    app.preferences.ui_scale
-                },
-                super::figures::scale_specimen,
-            );
-            ui_kit::divider(ui, "scale_font");
-            if !cfg!(target_arch = "wasm32") {
-                let font_locked = app.policy.locks("ui_font");
-                ui_kit::settings_font_row(ui, tr!("prefs.font"), |ui, part| {
-                    if part == 0 {
-                        crate::policy::row(ui, font_locked, |ui| ui_font_row(app, ui));
-                        return;
-                    }
-                    ui.add_enabled_ui(!font_locked, |ui| font_file_buttons(app, ui));
-                });
-                ui.scope(|ui| ui_kit::font_specimen(ui, tr!(app, "prefs.font_sample")))
-                    .response
-                    .backing_on_hover_text(tr!(app, "prefs.font_fallback"));
+/// The 3D view's rows of the Appearance page, above the accent: the view in the theme's colours,
+/// or the Light or Dark theme's (#4146), its background, a picture behind the model and the logo.
+fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    // The view's background: the theme's gradient, one colour of the user's (#7688), or a
+    // gradient of the user's, top colour then bottom, with an optional colour halfway (#9230).
+    let label = tr!(app, "prefs.viewport_background");
+    let labels = [tr!("prefs.viewport_background_theme"), tr!("prefs.viewport_background_colour"), tr!("prefs.viewport_background_gradient")];
+    let segments_width = (labels.iter().map(|label| ui_kit::ContentWidth::name(ui, label)).fold(0.0, f32::max) + t.space_16) * labels.len() as f32;
+    let label_width = (t.space_24 * 6.0 + t.space_6).min(ui.available_width() * 0.6);
+    let available = (ui.available_width() - label_width - t.space_14).max(0.0);
+    let narrow = available < segments_width + t.control_height + t.space_6 + t.space_24 * 4.0 + ui.spacing().item_spacing.x * 2.0;
+    let colour_controls = |ui: &mut egui::Ui, app: &mut SolveApp| {
+        let enabled = app.preferences.viewport_background.is_some();
+        let mut rgb = app.preferences.viewport_background.unwrap_or([255, 255, 255]);
+        ui.add_enabled_ui(enabled, |ui| {
+            let response = ui_kit::color_field(ui, &mut rgb);
+            crate::scenario::publish_target("prefs:viewport_background_picker", response.rect);
+            if response.changed() {
+                app.preferences.viewport_background = Some(rgb);
             }
         });
-        ui_kit::settings_section(ui, "colour_vision", tr!(app, "ui.colour_vision"), |ui| {
-            let mode = app.preferences.color_vision;
-            ui_kit::settings_form(ui, t.form_label_width, |ui| {
-                ui_kit::settings_row_help(ui, tr!(app, "ui.colour_vision_mode"), tr!(app, "prefs.appearance.colour_vision_help"), |ui| {
-                    let modes = solidcraft_theme::ColorVision::ALL;
-                    let labels: Vec<_> = modes.iter().map(|m| solidcraft_ui_text::tr_by_id(m.label_id())).collect();
-                    let mut selected = modes.iter().position(|m| *m == mode).unwrap_or(0);
-                    if ui_kit::settings_segments(ui, tr!(app, "ui.colour_vision_mode"), &mut selected, &labels)
-                        && let Some(mode) = modes.get(selected)
-                    {
-                        app.preferences.color_vision = *mode;
-                    }
-                    if let Some(rect) = crate::scenario::rect_of(&format!("dialog:segments:{}", tr!(app, "ui.colour_vision_mode"))) {
-                        crate::scenario::publish_target("prefs:color_vision", rect);
-                    }
-                    for mode in solidcraft_theme::ColorVision::ALL {
-                        if let Some(at) =
-                            crate::scenario::handle_at(&format!("dialog:{}:{}", tr!(app, "ui.colour_vision_mode"), app.tr_by_id(mode.label_id())))
-                        {
-                            crate::scenario::publish_handle(&format!("prefs:color_vision:{}", mode.id()), at);
-                        }
-                    }
-                });
+        let saved = app.preferences.viewport_background;
+        let key = ui.make_persistent_id("appearance_background_hex");
+        let (last, mut hex) = ui
+            .data(|data| data.get_temp::<(Option<[u8; 3]>, String)>(key))
+            .unwrap_or_else(|| (saved, crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]))));
+        if last != saved {
+            hex = crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]));
+        }
+        ui.add_enabled_ui(saved.is_some(), |ui| {
+            ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
+                let response = ui_kit::cell_editor(ui, key.with("edit"), &mut hex, tr!(app, "color.hex_hint"), false);
+                crate::scenario::publish_target("prefs:viewport_background_hex", response.rect);
+                if response.changed()
+                    && let Some(colour) = crate::dialogs_appearance::parse_color(&json!(hex))
+                {
+                    app.preferences.viewport_background = Some(colour);
+                }
             });
-            super::figures::status_palette_sample(ui, app.preferences.color_vision);
-            // What the modes recolour, in the mode being chosen (#7152): the status chips above keep
-            // their colours in every mode.
-            super::figures::colour_vision_sample(ui, &solidcraft_theme::Tokens::get_in(app.preferences.color_vision));
-            if app.preferences.color_vision != mode {
-                ui.ctx().request_repaint();
-            }
         });
+        ui.data_mut(|data| data.insert_temp(key, (app.preferences.viewport_background, hex)));
+    };
+    let shown = ui_kit::row(ui, label, |ui| {
+        let prefs = &mut app.preferences;
+        let mut selected = match (prefs.viewport_background, prefs.viewport_background_bottom) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(_)) => 2,
+        };
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            let top = prefs.viewport_background.unwrap_or([255, 255, 255]);
+            prefs.viewport_background = (selected > 0).then_some(top);
+            prefs.viewport_background_bottom = (selected == 2).then(|| prefs.viewport_background_bottom.unwrap_or(top));
+        }
+        if !narrow && app.preferences.viewport_background_bottom.is_none() {
+            colour_controls(ui, app);
+        }
+        ui.is_visible()
+    });
+    if narrow && shown && app.preferences.viewport_background_bottom.is_none() {
+        ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
+            ui.horizontal_wrapped(|ui| colour_controls(ui, app));
+        });
+    }
+    // The gradient's colours on a line of their own, top to bottom: next to the segments
+    // they would not fit. Under the control column, wrapping onto more lines when the
+    // dialog is narrow, so the bottom colour and the middle option stay in reach.
+    let prefs = &mut app.preferences;
+    if let (Some(top), Some(bottom)) = (&mut prefs.viewport_background, &mut prefs.viewport_background_bottom) {
+        ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui_kit::color_field(ui, top);
+                // The middle colour starts halfway between the two.
+                let mut middle = prefs.viewport_background_middle.is_some();
+                if ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle).changed() {
+                    let halfway = std::array::from_fn(|k| ((u16::from(top[k]) + u16::from(bottom[k])) / 2) as u8);
+                    prefs.viewport_background_middle = middle.then_some(halfway);
+                }
+                if let Some(middle) = &mut prefs.viewport_background_middle {
+                    ui_kit::color_field(ui, middle);
+                }
+                ui_kit::color_field(ui, bottom);
+            })
+        });
+    }
+    let label = tr!(app, "prefs.appearance.viewport_colours");
+    ui_kit::row(ui, label, |ui| {
+        let views = crate::theme::ViewportTheme::ALL;
+        let labels = [tr!(app, "prefs.appearance.theme_own"), tr!(app, "ui.light"), tr!(app, "ui.dark")];
+        let mut selected = views.iter().position(|v| *v == app.preferences.viewport_theme).unwrap_or(0);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels)
+            && let Some(view) = views.get(selected)
+        {
+            app.preferences.viewport_theme = *view;
+        }
+        for (view, caption) in views.into_iter().zip(labels) {
+            if let Some(at) = crate::scenario::handle_at(&format!("dialog:{label}:{caption}")) {
+                let id = view.id();
+                crate::scenario::publish_handle(&format!("prefs:viewport_theme:{id}"), at);
+                crate::scenario::publish_handle(&format!("dialog:{}:{}", tr!(app, "prefs.viewport"), app.tr_by_id(view.label_id())), at);
+            }
+        }
+    });
+    // A picture of the user's behind the model.
+    let label = tr!(app, "prefs.background_image");
+    ui_kit::row(ui, label, |ui| {
+        if ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal).clicked() {
+            app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], |app, path| {
+                if let Some(path) = path {
+                    app.preferences.background_image = path;
+                }
+            });
+        }
+        if !app.preferences.background_image.is_empty() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
+            app.preferences.background_image.clear();
+        }
+    });
+    // The logo in the theme's own logo colours or in its accent.
+    let label = tr!(app, "prefs.logo");
+    ui_kit::row(ui, label, |ui| {
+        let labels = [tr!("prefs.logo_theme"), tr!("prefs.logo_accent")];
+        let mut selected = usize::from(app.preferences.logo_accent);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            app.preferences.logo_accent = selected == 1;
+        }
     });
 }
 

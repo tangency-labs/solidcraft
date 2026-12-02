@@ -1076,7 +1076,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-check-operation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
-        std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
         let id =

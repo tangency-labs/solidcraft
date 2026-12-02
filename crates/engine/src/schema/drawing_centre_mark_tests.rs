@@ -1,7 +1,7 @@
 use super::{AddParams, EditParams, MarkParams};
 use crate::schema::input_schema_for;
 use crate::schema::tests::assert_keys;
-use serde_json::json;
+use solidcraft_derive::json;
 
 #[test]
 fn command_schemas_list_their_fields() {

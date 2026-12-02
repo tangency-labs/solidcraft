@@ -1860,6 +1860,14 @@ fn add_zone(
         }
     };
     let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Tear { .. });
+    // A panel that runs on past an end by less than the bend relief's width keeps none of it in
+    // its band: left, it would lie against the zone's end, face on face.
+    let narrow = |r: &Relief, run_on: f64| match *r {
+        Relief::Slot { width, .. } | Relief::Obround { width, .. } => {
+            width > 0.0 && run_on < width + EDGE_TOL
+        }
+        _ => false,
+    };
     for (panel, place, (u0, u1), line, depth, tail) in bands {
         // The band's ends run on past the panel wherever nothing of the panel lies beyond them
         // in the band: always for a trimmed tail, which goes the same way, and for a kept one
@@ -1892,14 +1900,20 @@ fn add_zone(
             (Tail::Keep, Some((lo, hi))) => (
                 if let Some(x) = sides.0 {
                     x
-                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) {
+                } else if lo >= u0 - EDGE_TOL
+                    || relieved(&bend.relief.0)
+                    || narrow(&bend.relief.0, u0 - lo)
+                {
                     u0 - reach
                 } else {
                     u0
                 },
                 if let Some(x) = sides.1 {
                     x
-                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) {
+                } else if hi <= u1 + EDGE_TOL
+                    || relieved(&bend.relief.1)
+                    || narrow(&bend.relief.1, hi - u1)
+                {
                     u1 + reach
                 } else {
                     u1

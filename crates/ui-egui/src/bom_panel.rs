@@ -436,7 +436,7 @@ fn details(ui: &mut egui::Ui, d: &mut BomPanel, selected: bool) {
             let name = ui.label(label);
             if key == FINISH {
                 // The pick list sits beside the text, which keeps what is typed as it is.
-                crate::finish_field::editor(ui, "bom_panel", field);
+                crate::finish_field::editor(ui, "bom_panel", field, ui_kit::text_field);
                 continue;
             }
             let response = crate::ui_kit::cell_editor(ui, ui.make_persistent_id(key), field, label, false).labelled_by(name.id);

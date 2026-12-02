@@ -139,6 +139,7 @@ pub struct Job {
     /// together even when several commands share a panel.
     stops: VecDeque<(Pos2, &'static str, Option<Vec3>)>,
     chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    app_only: bool,
     /// Seconds per glide and per click for this request (within [`TIME_BUDGET`] in all).
     glide: f64,
     click: f64,
@@ -237,6 +238,7 @@ impl AgentCursor {
             reply: job.reply,
             started: Arc::new(std::sync::atomic::AtomicBool::new(job.ahead.is_some())),
             chat_turn: job.chat_turn,
+            app_only: job.app_only,
             connection: None,
             ticket: job.ticket,
             serial: job.serial,
@@ -448,6 +450,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         params: params.clone(),
         reply: reply.clone(),
         chat_turn: req.chat_turn.clone(),
+        app_only: req.app_only,
         stops,
         glide,
         click,
@@ -605,6 +608,7 @@ fn finish(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (mut req, _rx) = crate::control::ControlRequest::new(job.method, params);
     req.chat_turn = job.chat_turn;
+    req.app_only = job.app_only;
     // What was computed ahead while the pointer glided is found rather than computed again here.
     let out = app.run_with_kept(job.ahead.map(|a| a.kept), |app| match crate::control::handle(app, ctx, &req) {
         crate::control::Outcome::Done(v) => v,

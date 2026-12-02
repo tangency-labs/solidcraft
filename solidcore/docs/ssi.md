@@ -346,7 +346,12 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    a pair just touching is a graze, answered by intersecting the two boundary curves.
 4. **Boundary start points.** `find_boundary_start_points` (`p3.rs`) intersects each surface's
    natural boundary curves with the other surface. Each start point is traced (§4.3), backwards too
-   when the curve is open and starts along a boundary.
+   when the curve is open and starts along a boundary. A solution on the seam of a closed
+   direction whose two surface points are apart, and from which the seam's gap to the other
+   surface grows on both sides, is the seam's closest approach to that surface and not a point of
+   the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
+   passes through a start point on a boundary it runs along, so the point put the curve's UV image
+   on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
 5. **Interior start points.** `find_interior_curves` (`adv_surface_intersector.rs`) takes one
    candidate per intersecting leaf pair from the global solve and traces it when the normals are at
    least 5 degrees apart at the guess and 2 degrees at the solution, and the point is not on a curve
@@ -383,6 +388,11 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
+  domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
+  runs along the seam there, the solve is run again to rounding, and a root inside the domain is
+  the trace's point (`root_beside_seam`, `p3.rs`): the curve reaches a seam only where the
+  intersection does, and does not end at one it runs beside.
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.
@@ -425,7 +435,7 @@ point. The fork's fixes, all always on:
 
 | fix (record, issue) | what it adds | file |
 |---|---|---|
-| singular-point splits (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends | `surface_intersector/singular_splits.rs` |
+| singular-point splits (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends. Not the fork's: the split is at the singular point itself, the contact (the surfaces meeting with parallel normals) the tangent tracer solves from the minimum, and both pieces are moved onto it by the move's blend along each piece (each control point by its Greville abscissa's share, times its weight on a rational curve with positive weights), which moves no point further than the move; a UV curve's move takes none of its control points out of its domain or further out than it was, and each moved UV curve is proved inside its domain as the trace takes it (enlarged by the trace's `uv_tol`, `EFF_ZERO (1 + max_dimension)`, within which `trace_curve_with` takes a traced point to be in it) by its control points, refined into Bézier pieces and halved where one stands outside, in rounded intervals, or the curve is put back unsplit (§8, item 6; traced curves touching a side can have a control point past it by rounding, 5e-18 to 1.1e-16 in `tests/issue_2110_tangent_cylinders_union.rs`); the deviation recorded is the 3D curve's, grown by its move, and does not cover how far each surface's image of a moved UV curve is from the 3D curve, which on a surface that is not affine is not the 3D move (open, §8 item 4); a minimum with no contact within the tracer's node reach is not split. The minimum is only where the traced approximation passes closest to the point: two branches crossing there, each split at its own minimum, ended apart by more than the tolerance and met at no vertex | `surface_intersector/singular_splits.rs` |
 | tangent curve tracer (WR-75, #395) | traces tangent curves the marcher cannot follow: Levenberg-Marquardt on S1 − S2 = 0 with n1 ∥ n2, directions probed on a small circle in the tangent plane; traces crossing branches through tangent contact nodes and reports the nodes. Not in a self intersection whose two domains overlap or touch, where every point solves these equations at equal parameters | `surface_intersector/tangent_curves.rs`, `tangent_tracer.rs` |
 | tangential contact points (WR-74, #394) | Newton on a 4 × 4 system (the gap along S2's tangents, S1's tangents against n2) from the leaf pairs the interior search skips, plus the poles; a root is a touch point when the gap is below 1e-7 of the tolerance and the normals agree to 1e-4 rad | `adv_surface_intersector/tangent_contacts.rs` |
 | tangent curves traced once (WR-76, #392) | one start point per cluster of tangent boundary start points, so an open tangent curve is traced once | `surface_intersector/p5.rs` |
@@ -622,6 +632,7 @@ and why the approximation tolerance is half of it.
 | near-coincident strip | two planes within tolerance across a strip; the crossing is fixed only to tol / sin θ | the crossing is no event, decided before the faces are intersected (by default) | patches 1e-8 apart, separating only at second order: refused (`y23_fig1d_two_quads`) | |
 | grazing | boxes just touch; a boundary meets the other surface tangentially | `grazing_box_process`, `do_boundary_plane_test` | the pair is apart or refused | |
 | plane a hair off a cylinder wall | two lines microns apart instead of one tangent line | fixed (WR-510): within either face's zone tolerance it is one tangent line when that line lies in the face's sweep, else the crossings are tested | | |
+| an eccentric ellipse | a point's angle read with the affine `atan2(rx/ry y, x)` lies along the curve from its foot by about e (rx/ry) \|sin t cos t\| for a point e off it: micrometres to millimetres on the section of a plane a hair off a long cylinder's axis, so trims stop short | fixed: a point's angle on an ellipse (`STEPInversion`, an open arc's own end angles, a plane section's trim ends, a record's parameter) is its nearest point's (`foot_angle`, a bracketed solve after Eberly); a circle keeps its affine angle. A conic form's turn (`conic_turn`) is still read in the affine frame | | the plane/cylinder parallel band, an angle with no length, is still open: its lines along the axis leave a tilted plane by the height times the angle |
 | near-miss seam | an intersection runs within tolerance of a closed surface's seam | the curve and its trims end near but not on the seam: `SmFace::Test #36` "Face Near missing Seam", or `make_faceuse` 1001 | curves split at the seam by `solidcore-ssi` | #2538, #2537, cause not traced |
 | curve across a pole | the UV coordinate along a collapsed edge names no point | the pole point keeps its tangent (WR-550); a trace point on the degenerate boundary is the pole, with the pole's foot on the other surface (`place_at_pole`), and its singular parameter is the limit along the curve's tangent (`pole_singular_parameter`), also where the pole lies only within the tolerance of the curve | split at the pole; placed by its approach; the pole divided out of the field | |
 | empty trace reversed (#17 gap 4) | `SM_ERR_NULL_POINTER` | not traced back: a trace that produced no points is not reversed (WR-80, `surface_intersector/p4.rs`, `p5.rs`, `adv_surface_intersector.rs`) | | |

@@ -1,8 +1,9 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Plane, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -1082,6 +1083,121 @@ fn plane_at_angle_far_numeric_axis_origin_of_an_older_design_rebuilds() {
         .to_string();
     assert!(error.contains("out of range"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// The warning and error of the feature `id` after the last rebuild.
+fn feature_notes(s: &Session, id: u64) -> (Option<String>, Option<String>) {
+    let r = s.model.results.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no result for feature {id}"));
+    (r.warning.clone(), r.error.clone())
+}
+
+/// `a` and `b` within the same-point tolerance, 1e-6 mm.
+fn same_point(a: Vec3, b: Vec3) -> bool {
+    a.dist(b) < solidcraft_geom::LINEAR_TOL
+}
+
+/// A multi-turn angle builds the plane of its remainder after whole turns. Past a million degrees
+/// the stored angle is still within 1e-9 rad of the typed one up to 1.72e8 deg
+/// (`AT_ANGLE_EXACT_LIMIT`), so the plane is the remainder's to far below the same-point
+/// tolerance here, and it builds without a warning.
+#[test]
+fn plane_at_angle_past_a_million_degrees_builds_the_plane_of_its_remainder() {
+    let mut s = Session::default();
+    let axis = json!({"origin": [10, 0, 5], "dir": [0, 1, 0]});
+    // 1000001 = 2777 * 360 + 281, 3600000 = 10000 * 360, 1e8 = 277777 * 360 + 280,
+    // 1.72e8 = 477777 * 360 + 280.
+    let cases = [
+        ("1000001 deg", "281 deg"),
+        ("-1000001 deg", "-281 deg"),
+        ("3600000 deg", "0 deg"),
+        ("-3600000 deg", "0 deg"),
+        ("1e6 deg", "280 deg"),
+        ("1e7 deg", "280 deg"),
+        ("1e8 deg", "280 deg"),
+        ("1.72e8 deg", "280 deg"),
+    ];
+    for (idx, (angle, remainder)) in cases.into_iter().enumerate() {
+        let big = run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": angle, "name": format!("Big{idx}")}));
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": remainder, "name": format!("Rem{idx}")}));
+        let big_id = big["feature"].as_u64().unwrap();
+        assert_eq!(feature_notes(&s, big_id), (None, None), "{angle}");
+        let (got, want) = (plane(&s, &format!("Big{idx}")), plane(&s, &format!("Rem{idx}")));
+        assert!(
+            same_point(got.origin, want.origin) && same_point(got.x, want.x) && same_point(got.y, want.y),
+            "{angle} vs {remainder}: {got:?} vs {want:?}"
+        );
+    }
+}
+
+/// An angle too large for its stored value to stand for the typed one (past 1.72e8 deg) builds
+/// the plane it always built, as an older design holds it too, and says so with the angle. Only
+/// a value that is not a finite number is refused.
+#[test]
+fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
+    use solidcraft_doc::{Document, expr::Kind};
+    let mut s = Session::default();
+    let vals = std::collections::BTreeMap::new();
+    // About world Y through the origin, XY's x axis turns to (cos a, 0, -sin a) and y stays Y:
+    // the plane as it was built before this check, from the stored angle `a`.
+    let as_before = |angle: &str| {
+        let a = Document::eval_in(&vals, angle, Kind::Angle).unwrap();
+        (Vec3::ZERO, Vec3::new(a.cos(), 0.0, -a.sin()), Vec3::Y)
+    };
+    let cases = [
+        ("1e308 deg", "1.000e308 deg"),
+        ("-1e308 deg", "-1.000e308 deg"),
+        ("1e308 rad", "1.000e308 rad"),
+        ("1e9 deg", "1.000e9 deg"),
+        ("1.721e8 deg", "1.721e8 deg"),
+    ];
+    for (idx, (angle, shown)) in cases.into_iter().enumerate() {
+        for direction_only in [false, true] {
+            let name = format!("Huge{idx}{}", if direction_only { "D" } else { "" });
+            let mut params = json!({"base": "XY", "axis": "Y", "angle": angle, "name": name});
+            if direction_only {
+                params["direction_only"] = json!(true);
+            }
+            let id = run(&mut s, "construct.plane.at_angle", params)["feature"].as_u64().unwrap();
+            let (warning, error) = feature_notes(&s, id);
+            assert_eq!(error, None, "{angle}");
+            let warning = warning.unwrap_or_else(|| panic!("{angle}: no warning"));
+            assert!(warning.contains("too large to be held exactly") && warning.contains(shown), "{angle}: {warning}");
+            let (origin, x, y) = as_before(angle);
+            let got = plane(&s, &name);
+            assert!(same_point(got.origin, origin) && same_point(got.x, x) && same_point(got.y, y), "{name} {angle}: {got:?}");
+        }
+    }
+
+    // A design saved with such an angle opens and rebuilds to the same planes and warnings.
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    for f in s.doc.features.iter() {
+        assert_eq!(feature_notes(&reopened, f.id), feature_notes(&s, f.id), "{}", f.name);
+        let (a, b) = (plane(&reopened, &f.name), plane(&s, &f.name));
+        assert!(same_point(a.origin, b.origin) && same_point(a.x, b.x) && same_point(a.y, b.y), "{}: {a:?} vs {b:?}", f.name);
+    }
+
+    // A parameter edited past the limit: the edit goes through, the plane and what is built on
+    // it rebuild, and the plane warns with the value the parameter now has.
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "45 deg"}));
+    let tilt =
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "Y", "angle": "tilt", "name": "Tilt"}))["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "Tilt", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": "360 deg", "body_name": "Turned"}));
+    assert_eq!(feature_notes(&s, tilt), (None, None));
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "1e308 deg"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let warning = feature_notes(&s, tilt).0.unwrap_or_else(|| panic!("Tilt: no warning"));
+    assert!(warning.contains("1.000e308 deg") && warning.contains("past 1.720e8 deg") && warning.contains("1e-9 rad"), "{warning}");
+
+    // Not a finite number: refused, the design unchanged.
+    for angle in ["1e308 rad * 10", "-1e308 rad * 10"] {
+        let before = s.doc.to_json();
+        let error = s.execute("construct.plane.at_angle", &json!({"base": "XY", "axis": "Y", "angle": angle})).unwrap_err().to_string();
+        assert!(error.contains("finite"), "{angle}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{angle}");
+    }
 }
 
 /// A construction plane named like an origin plane, as an older saved design can hold.

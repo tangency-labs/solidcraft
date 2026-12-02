@@ -230,16 +230,17 @@ pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
     memo.current = Some(stars);
 }
 
-/// Ends the check begun by [`begin`]. When the body was found valid with no report at all,
-/// its digests as the check began on it and `after` (its digests as the check left it) are
-/// kept as clean: each describes everything the skipped tests read, and the check passed
+/// Ends the check begun by [`begin`]. When the body was found valid with no report at all
+/// (`passed`), its digests as the check began on it and those of `after` (its digests as the
+/// check left it, `None` when the check wrote nothing to it, so they are the same) are kept as
+/// clean: each describes everything the skipped tests read, and the check passed
 /// both. The first is the one the next operation's body usually shares: the gaps its kept
 /// entities cached are the ones the operation cached, not the ones a check filled in.
-pub(crate) fn end(k: &Kernel, after: Option<Stars>) {
+pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
     let mut memo = k.check_memo.borrow_mut();
     let before = memo.current.take();
-    if let Some(after) = after {
-        let mut ids: Vec<ContentId> = after.all().collect();
+    if passed {
+        let mut ids: Vec<ContentId> = after.into_iter().flat_map(Stars::all).collect();
         if let Some(before) = &before {
             ids.extend(before.all());
         }

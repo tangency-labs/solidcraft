@@ -79,11 +79,9 @@ pub fn run(side: Vec<(String, Command)>) -> Result<(), String> {
     let mut native = prepared.command();
     native.arg("--tool-config-file").arg(overlay);
     execute(("nextest full workspace".into(), native), side, |status| {
-        // Nextest reserves exit code 100 for test failures. Setup failures and signals remain errors.
-        if status.code() != Some(100) {
-            check_status(status)?;
-        }
-        crate::known_failing::grade_report(&crate::root(), &report)
+        // Nextest reserves exit code 100 for test failures. The report is graded only when it is a
+        // whole one that agrees with that exit code; setup failures and signals are errors.
+        crate::known_failing::grade_report(&crate::root(), &report, status.code())
     })
 }
 

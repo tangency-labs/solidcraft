@@ -95,8 +95,9 @@ fn refused(reason: &'static str) -> SolidError {
 /// each hole clockwise, split where a loop passes a point twice (two of its segments starting
 /// within ten times `tol` of each other: pieces of material touching at a corner, an outline
 /// passing a point twice), as the kernel's face builder takes no point where more than two
-/// curves meet. Pieces running counter-clockwise are material, the others holes (turned to run
-/// counter-clockwise).
+/// curves meet. The ends of a segment that short (a step under a micron in an edge) are not such
+/// a point: the loop runs along it ([`short_runs`]). Pieces running counter-clockwise are
+/// material, the others holes (turned to run counter-clockwise).
 ///
 /// # Errors
 ///
@@ -114,6 +115,96 @@ pub fn region_loops(region: &Region2, tol: f64) -> Result<RegionLoops> {
         material: out.material.into_iter().map(|lp| lp.boundary).collect(),
         holes: out.holes.into_iter().map(|lp| lp.boundary).collect(),
     })
+}
+
+/// The box of `lp` (least x, least y, greatest x, greatest y), each side moved outward by
+/// `eps`, past the tightness [`Region2::extent_along`] reads it to: a box that holds the
+/// loop. `None` where the extent is not read.
+fn loop_box(lp: &Loop2, eps: f64) -> Option<[f64; 4]> {
+    let region = Region2 {
+        outer: lp.clone(),
+        holes: Vec::new(),
+    };
+    let (x0, x1) = region.extent_along(crate::math::Vec2::new(1.0, 0.0), eps)?;
+    let (y0, y1) = region.extent_along(crate::math::Vec2::new(0.0, 1.0), eps)?;
+    Some([x0 - eps, y0 - eps, x1 + eps, y1 + eps])
+}
+
+/// Whether boxes `a` and `b` are more than `by` apart along x or y.
+fn boxes_apart(a: &[f64; 4], b: &[f64; 4], by: f64) -> bool {
+    a[2] + by < b[0] || b[2] + by < a[0] || a[3] + by < b[1] || b[3] + by < a[1]
+}
+
+/// Which of `boxes` lie more than `by` apart from every other, swept in order of their least
+/// x, each against the boxes that start before it ends.
+fn apart_from_rest(boxes: &[[f64; 4]], by: f64) -> Vec<bool> {
+    let mut apart = vec![true; boxes.len()];
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| {
+        let x = |i: usize| boxes.get(i).map_or(f64::NAN, |b| b[0]);
+        x(a).total_cmp(&x(b))
+    });
+    for (n, &i) in order.iter().enumerate() {
+        let Some(a) = boxes.get(i) else { continue };
+        for &j in order.iter().skip(n + 1) {
+            let Some(b) = boxes.get(j) else { continue };
+            if b[0] > a[2] + by {
+                break;
+            }
+            if !boxes_apart(a, b, by) {
+                for k in [i, j] {
+                    if let Some(slot) = apart.get_mut(k) {
+                        *slot = false;
+                    }
+                }
+            }
+        }
+    }
+    apart
+}
+
+/// Which of `loops` are proved more than `by` (mm) from every other: their boxes (which hold
+/// them) are that far apart. A loop so proved meets no other, and holds none. `None` where a
+/// loop's box is not read.
+#[must_use]
+pub fn loops_apart(loops: &[&Loop2], by: f64) -> Option<Vec<bool>> {
+    let boxes = loops
+        .iter()
+        .map(|lp| loop_box(lp, by / 100.0))
+        .collect::<Option<Vec<_>>>()?;
+    Some(apart_from_rest(&boxes, by))
+}
+
+/// Which of `holes` are proved more than `by` (mm) from every other hole and from `material`'s
+/// loop, and inside it: their boxes that far apart from the other holes' and from the box of
+/// each segment of `material`, and the start of each held by `material` ([`Loop2::holds`]).
+/// Such a hole is a hole of the material as it is, whatever the booleans would make of the
+/// others. `None` where a box is not read.
+#[must_use]
+pub fn holes_apart(material: &Loop2, holes: &[&Loop2], by: f64) -> Option<Vec<bool>> {
+    let eps = by / 100.0;
+    let boxes = holes
+        .iter()
+        .map(|lp| loop_box(lp, eps))
+        .collect::<Option<Vec<_>>>()?;
+    let sides = material
+        .segs
+        .iter()
+        .map(|s| loop_box(&Loop2 { segs: vec![*s] }, eps))
+        .collect::<Option<Vec<_>>>()?;
+    Some(
+        apart_from_rest(&boxes, by)
+            .into_iter()
+            .zip(boxes.iter().zip(holes))
+            .map(|(free, (b, hole))| {
+                free && sides.iter().all(|s| boxes_apart(b, s, by))
+                    && hole
+                        .segs
+                        .first()
+                        .is_some_and(|s| material.holds(s.start()) == Some(true))
+            })
+            .collect(),
+    )
 }
 
 /// The same normalization carrying aligned data through reversals and splits.
@@ -167,14 +258,34 @@ pub fn region_loops_with_data<T: Clone>(
         )
         .collect::<Result<Vec<_>>>()?;
     for lp in loops {
+        let n = lp.boundary.segs.len();
+        let short: Vec<bool> = lp
+            .boundary
+            .segs
+            .iter()
+            .map(|s| short_seg(s, near))
+            .collect();
+        let runs = short_runs(&short);
         let keyed = lp
             .boundary
             .segs
             .into_iter()
             .zip(lp.data)
-            .map(|(s, data)| (s.start(), s, data))
+            .zip(runs)
+            .enumerate()
+            .map(|(k, ((s, data), run))| ((s.start(), run, k), s, data))
             .collect();
-        for (piece, data) in simple_loops_with_data(keyed, |a, b| a.distance(*b) < near) {
+        let along =
+            |i: usize, j: usize| short.get(i).copied().unwrap_or(false) && (i + 1) % n.max(1) == j;
+        for (piece, data) in
+            simple_loops_with_data(keyed, |a: &(Point2, Option<usize>, usize), b| {
+                let d = a.0.distance(b.0);
+                match (a.1, b.1) {
+                    (Some(x), Some(y)) if x == y => !along(a.2, b.2) && !along(b.2, a.2) && d < tol,
+                    _ => d < near,
+                }
+            })
+        {
             match piece.signed_area()?.sign() {
                 Some(true) => out.material.push(LoopWithData {
                     boundary: piece,
@@ -194,6 +305,59 @@ pub fn region_loops_with_data<T: Clone>(
         }
     }
     Ok(out)
+}
+
+/// For each segment of a closed loop, the run of short segments its start belongs to, if any
+/// (`short`, each segment's [`short_seg`]): a short segment's start and its end share the run, as
+/// do a chain of short segments. The starts of one run are as close as the loop's points that
+/// [`region_loops_with_data`] takes for one, but the loop runs along a short segment between its
+/// two ends rather than passing a point twice, so they are not split; two starts of a run further
+/// apart along the loop are split where they are one point, as any two points the loop passes
+/// twice are.
+fn short_runs(short: &[bool]) -> Vec<Option<usize>> {
+    let n = short.len();
+    let mut runs: Vec<Option<usize>> = vec![None; n];
+    for (k, is_short) in short.iter().enumerate() {
+        if n < 2 || !is_short {
+            continue;
+        }
+        let next = (k + 1) % n.max(1);
+        let run = runs.get(k).copied().flatten().unwrap_or(k);
+        let old = runs.get(next).copied().flatten();
+        for r in &mut runs {
+            if r.is_some() && *r == old {
+                *r = Some(run);
+            }
+        }
+        for i in [k, next] {
+            if let Some(r) = runs.get_mut(i) {
+                *r = Some(run);
+            }
+        }
+    }
+    runs
+}
+
+/// Whether every point of `s` lies within `near` of its start, by a bound that holds for the
+/// whole segment: a line's end; an arc's end where it turns at most half a turn (its farthest
+/// point from the start), its diameter where it turns more; a Bézier's or a conic's control
+/// points, whose hull holds it (a conic's only with a positive weight).
+fn short_seg(s: &Seg2, near: f64) -> bool {
+    let start = s.start();
+    let within = |q: Point2| q.distance(start) < near;
+    match *s {
+        Seg2::Line { b, .. } => within(b),
+        Seg2::Arc { radius, sweep, .. } => {
+            if sweep.abs() <= std::f64::consts::PI {
+                within(s.end())
+            } else {
+                2.0 * radius.abs() < near
+            }
+        }
+        Seg2::Cubic { p1, p2, p3, .. } => [p1, p2, p3].into_iter().all(within),
+        Seg2::Conic { apex, b, w, .. } => w > 0.0 && within(apex) && within(b),
+        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| within(*q)),
+    }
 }
 
 /// A loop's straight pieces, read from their curves, made to meet their neighbours: at each

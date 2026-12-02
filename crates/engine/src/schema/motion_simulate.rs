@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::schema::motion_end_stops::{DamperParam, EndStopsParam, ImpactReport};
 use crate::schema::types::IdOrName;
 
 /// Simulate the assembly's moving rigid groups as rigid bodies under gravity, through its joints
@@ -36,6 +37,14 @@ pub struct SimulateParams {
     /// Apply the damping of `joint.dynamics` as a damper on each joint value (default false: joint
     /// dynamics are ignored; friction is not simulated).
     pub use_joint_dynamics: Option<bool>,
+    /// How the joints' motion limits stop the motion (a rigid stop by default, or a compliant
+    /// end-stop with a stiffness and damping): {stiffness?, damping?, limits?: [{joint, index?,
+    /// bound?, stiffness?, damping?}]}.
+    pub end_stops: Option<EndStopsParam>,
+    /// End-of-stroke dampers at joint limits, each {joint, index?, bound, stroke, model?, c?, table?,
+    /// return_spring?, max_energy_per_impact_j?, max_energy_per_hour_j?}; the run reports every
+    /// impact and warns when one exceeds a damper's energy capacity.
+    pub dampers: Option<Vec<DamperParam>>,
     /// Return the force and torque each joint puts on its B side at every sample (default false).
     pub include_reactions: Option<bool>,
     /// Return the `summary` only, no samples (default false).
@@ -229,6 +238,9 @@ pub struct GroupPose {
 pub struct JointValues {
     pub joint: u64,
     pub values: Vec<f64>,
+    /// Which of `values` sit at a saved limit (present only when the joint has saved limits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_stop: Option<Vec<bool>>,
 }
 
 /// Energies at one time, J.
@@ -357,6 +369,10 @@ pub struct SimulateResult {
     /// Peaks and RMS values (with drives, forces, `include_reactions` or `summary_only`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SimulationSummary>,
+    /// Every impact on a joint limit's end-stop or on a damper, by time (when there are any; at most
+    /// the first 1000 are listed, with a warning).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impacts: Vec<ImpactReport>,
     /// The file the whole result was written to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
