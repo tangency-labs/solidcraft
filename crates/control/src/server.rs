@@ -516,7 +516,7 @@ fn cancel(pending: &mut Option<Pending>, late: Option<Value>, id: Option<&Value>
             )}),
         };
     };
-    let (what, id) = (format!("request {} ({})", p.id, p.what), p.id.clone());
+    let (what, id, method) = (format!("request {} ({})", p.id, p.what), p.id.clone(), p.method.clone());
     let finished = |p: Pending, reply: Value| {
         json!({"ok": true, "result": {"cancelled": null, "pending": p.id, "method": p.method, "done": true, "reply": reply,
             "note": format!("nothing to cancel: {what} had already finished; its reply is here")}})
@@ -530,12 +530,10 @@ fn cancel(pending: &mut Option<Pending>, late: Option<Value>, id: Option<&Value>
     {
         return pending.take().map_or(Value::Null, |p| finished(p, reply));
     }
-    if outcome != Cancel::Running
-        && let Some(removed) = pending.take()
-    {
-        return format_cancel_outcome(id, removed.method, &what, outcome, document);
+    if outcome != Cancel::Running {
+        let _ = pending.take();
     }
-    format_cancel_outcome(id, p.method.clone(), &what, outcome, document)
+    format_cancel_outcome(id, method, &what, outcome, document)
 }
 
 /// Every request the app has been sent and not answered yet, from every connection, for

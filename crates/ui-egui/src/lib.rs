@@ -5888,7 +5888,7 @@ impl SolveApp {
     }
 
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
-        (!control_job::lists_designs(req) && (shot_waits || (waits && control_job::changes_the_design(&req.method))))
+        (!control_job::is_read_only_request(req) && (shot_waits || (waits && control_job::changes_the_design(&req.method))))
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.

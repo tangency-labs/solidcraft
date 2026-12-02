@@ -301,6 +301,40 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+/// Pure read-only control/engine requests that do not mutate design state and must not stall
+/// behind a loading document (`doc.open new_tab`) or queued edit.
+pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
+    match req.method.as_str() {
+        "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
+        "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
+        "engine.execute" | "command" => executed(&req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| {
+            READ_ON_A_COPY.contains(&id)
+                || matches!(
+                    id,
+                    "document.list"
+                        | "document.revision"
+                        | "document.selection"
+                        | "doc.info"
+                        | "engine.commands"
+                        | "engine.describe"
+                        | "body.list"
+                        | "body.topology"
+                        | "component.list"
+                        | "component.links"
+                        | "sketch.list"
+                        | "feature.list"
+                        | "timeline.list"
+                        | "parameter.list"
+                        | "material.list"
+                        | "joint.list"
+                        | "configuration.list"
+                        | "view.list"
+                )
+        }),
+        _ => false,
+    }
+}
+
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
 /// designs are open, so it answers while a file loads or a save is written.
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
