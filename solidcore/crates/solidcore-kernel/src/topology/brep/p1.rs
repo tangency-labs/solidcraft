@@ -687,7 +687,7 @@ impl core::fmt::Debug for GeometryAttributeFilter<'_> {
 
 /// The default expected owner of `f`'s surface: its identity in `b`'s recorded naming
 /// scheme ([`Brep::owner_identity`]), falling back to a proven owner recorded on `b`.
-pub(crate) fn default_face_owner(b: &Brep, f: FaceId) -> ObjectRef {
+pub fn default_face_owner(b: &Brep, f: FaceId) -> ObjectRef {
     let entity = EntityRef::Face(f);
     let expected = b.owner_identity(entity);
     let actual = b.face(f).ok().and_then(|x| x.surface.as_ref()?.owner());
@@ -703,7 +703,7 @@ pub(crate) fn default_face_owner(b: &Brep, f: FaceId) -> ObjectRef {
 
 /// The default expected owner of `e`'s curve: its identity in `b`'s recorded naming
 /// scheme ([`Brep::owner_identity`]), falling back to a proven owner recorded on `b`.
-pub(crate) fn default_edge_owner(b: &Brep, e: EdgeId) -> ObjectRef {
+pub fn default_edge_owner(b: &Brep, e: EdgeId) -> ObjectRef {
     let entity = EntityRef::Edge(e);
     let expected = b.owner_identity(entity);
     let actual = b.edge(e).ok().and_then(|x| x.curve.as_ref()?.owner());
@@ -741,7 +741,7 @@ pub fn surfaces<'b>(
 }
 
 /// The same native geometry collection with caller-supplied owner identities.
-pub(crate) fn surface_owners(
+pub fn surface_owners(
     b: &Brep,
     attribute: Option<&GeometryAttributeFilter<'_>>,
     owner: &dyn Fn(FaceId) -> ObjectRef,
