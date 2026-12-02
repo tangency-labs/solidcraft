@@ -7290,6 +7290,80 @@ fn a_half_torus_s_flat_rim_notched_beside_its_seam_rounds_at_every_gap() {
     }
 }
 
+/// A short seam piece joined (#19691) in the same call as a round that overflows and goes
+/// first: `dropped` is one flag per asked edge, in the asked order (review of #25385). The
+/// 20 mm cube at the origin with an r4 boss 3 high on its top face about (12, 12), notched by an
+/// r0.5 cylinder 2 deep whose nearer side is 0.1 below the boss's seam (the plane y = 12 on its
+/// +x side, as `make_cylinder` makes it). Asked in this order: the boss's top rim from the seam
+/// to the notch (0.1 long), the rest of the rim and the notch's top arc at r0.3 (the 0.1 piece
+/// is shorter than 0.3, so the seam is moved off it and the two rim pieces are joined: five
+/// picks for six edges), then the cube's corner at the origin: R21 on its x edge, R5 on its y
+/// and z edges.
+///
+/// - The R21 overflows its faces and goes first: its circle about (y, z) = (21, 21) meets
+///   y = 0 and z = 0 only past the cube, so it takes both faces whole
+///   (`round_wider_than_its_faces` in SolidCraft's `crates/kernel/src/tests.rs`), and with
+///   them the y edge (on z = 0) and the z edge (on y = 0): those two are dropped, nothing else
+///   is. The boss
+///   lies inside that circle (its farthest point, (y, z) = (8, 23), is 13.2 from the centre),
+///   so its rounds are untouched by the corner's.
+/// - Volume: the corner's 20 (integral from 1 to sqrt(440) of (sqrt(441 - u^2) - 1) du) =
+///   6107.529370, plus what the boss adds with its own rounds, the same boss blended on the
+///   plain cube less the cube's 8000 (the two blends are disjoint).
+///
+/// Taking the overflowing rounds first counted `dropped` by the picks' places, which the join
+/// shifts by one: it flagged the R21 edge and the y edge, [F, F, F, T, T, F], on a valid body.
+/// The flags are now mapped back to the asked edges: exactly the y and z edges, and the 0.1
+/// piece joined into the rest of the rim reports `false`.
+#[test]
+fn a_seam_piece_joined_beside_an_overflowing_corner_drops_the_asked_edges() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let (cx, cy, rad, notch_r, gap, r) = (12.0, 12.0, 4.0, 0.5, 0.1, 0.3);
+    let phi = -det::asin((gap + notch_r) / rad);
+    let (c, s) = (det::cos(phi), det::sin(phi));
+    let notched_boss = |body: Body| {
+        let boss = make_cylinder([cx, cy, 20.0], rad, 3.0).unwrap();
+        let body = boolean(body, boss, BooleanOp::Union).unwrap().unwrap();
+        let notch = make_cylinder([cx + rad * c, cy + rad * s, 21.0], notch_r, 3.0).unwrap();
+        let body = boolean(body, notch, BooleanOp::Subtract).unwrap().unwrap();
+        let half = -gap / rad / 2.0;
+        let points = [
+            [cx + rad * det::cos(half), cy + rad * det::sin(half), 23.0],
+            [cx - rad, cy, 23.0],
+            [cx + (rad - notch_r) * c, cy + (rad - notch_r) * s, 23.0],
+        ];
+        (body, points)
+    };
+    let cube = || make_box([0.0; 3], [20.0, 20.0, 20.0]).unwrap();
+    // the boss's own rounds, on the plain cube
+    let (alone, points) = notched_boss(cube());
+    let edges: Vec<usize> = points.iter().map(|&p| nearest_edge(&alone, p)).collect();
+    let made = blend(&alone, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, [false; 3]);
+    let boss_adds = volume(&alone) - 8000.0;
+    let f = |u: f64| 0.5 * (u * (441.0 - u * u).sqrt() + 441.0 * det::asin(u / 21.0));
+    let w = 440.0_f64.sqrt();
+    let corner = 20.0 * (f(w) - f(1.0) - (w - 1.0));
+    assert!((corner - 6_107.529_370).abs() < 1e-6, "{corner}");
+    let expected = corner + boss_adds;
+    // both in one call
+    let (body, points) = notched_boss(cube());
+    let mut at = points.to_vec();
+    at.extend([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]);
+    let edges: Vec<usize> = at.iter().map(|&p| nearest_edge(&body, p)).collect();
+    let sizes = [r, r, r, 21.0, 5.0, 5.0];
+    let made = blend(&body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, [false, false, false, false, true, true]);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let v = volume(&body);
+    assert!(rel(v, expected) < 1e-9, "{v} vs {expected}");
+}
+
 /// A revolved r8 corner, clipped on x = +/-10. Its torus support must survive the
 /// round's definition record and reload, including the partial generator's parameters.
 #[test]
