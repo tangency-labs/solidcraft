@@ -7978,6 +7978,30 @@ mod tests {
         assert!(!app.session.project_construction, "off by default (#13142)");
     }
 
+    /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
+    /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
+    #[test]
+    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
+        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..crate::input_sources::PointerEvent::new(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget("In use").is_some());
+    }
+
     #[test]
     fn preferences_structure_order_groups_and_unique_field_homes() {
         crate::i18n::install();

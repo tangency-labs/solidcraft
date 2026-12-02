@@ -38,7 +38,9 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         }
                     } else {
-                        let response = ui_kit::text(ui, tr!(app, "ui.pen_none"), ui_kit::Text::Report("pen_status", false));
+                        // Only the web app reads pens yet (docs/input-sources.md): elsewhere the prompt could never complete.
+                        let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_not_read_here") };
+                        let response = ui_kit::text(ui, status, ui_kit::Text::Report("pen_status", false));
                         crate::scenario::publish_target("prefs:pen_status", response.rect);
                     }
                 },

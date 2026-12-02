@@ -9,6 +9,7 @@
     "ui.pen_hover": "Hover",
     "ui.pen_in_use": "In use",
     "ui.pen_none": "Touch the view with a pen to see what it can do.",
+    "ui.pen_not_read_here": "This build doesn't read pens yet. The web app does.",
     "ui.pen_side_button": "Side button"
   },
   "ar": {
@@ -21,6 +22,7 @@
     "ui.pen_hover": "التحويم",
     "ui.pen_in_use": "قيد الاستخدام",
     "ui.pen_none": "المس العرض بقلم لترى ما يمكنه فعله.",
+    "ui.pen_not_read_here": "هذا الإصدار لا يقرأ الأقلام بعد. تطبيق الويب يقرأها.",
     "ui.pen_side_button": "الزر الجانبي"
   },
   "he": {
@@ -33,6 +35,7 @@
     "ui.pen_hover": "ריחוף",
     "ui.pen_in_use": "בשימוש",
     "ui.pen_none": "גע בתצוגה עם עט כדי לראות מה הוא יודע לעשות.",
+    "ui.pen_not_read_here": "גרסה זו עדיין לא קוראת עטים. אפליקציית האינטרנט כן.",
     "ui.pen_side_button": "לחצן צד"
   },
   "ja": {
@@ -45,6 +48,7 @@
     "ui.pen_hover": "ホバー",
     "ui.pen_in_use": "使用中",
     "ui.pen_none": "ペンでビューに触れると、できることが表示されます。",
+    "ui.pen_not_read_here": "このビルドはまだペンを読み取りません。Web アプリでは読み取れます。",
     "ui.pen_side_button": "サイドボタン"
   },
   "vi": {
@@ -57,6 +61,7 @@
     "ui.pen_hover": "Di bút",
     "ui.pen_in_use": "Đang dùng",
     "ui.pen_none": "Chạm bút vào khung nhìn để xem bút làm được gì.",
+    "ui.pen_not_read_here": "Bản dựng này chưa đọc được bút. Ứng dụng web thì có.",
     "ui.pen_side_button": "Nút bên"
   },
   "zh": {
@@ -69,6 +74,7 @@
     "ui.pen_hover": "悬停",
     "ui.pen_in_use": "使用中",
     "ui.pen_none": "用笔触碰视图，查看它能做什么。",
+    "ui.pen_not_read_here": "此版本尚不能读取笔输入。网页版可以。",
     "ui.pen_side_button": "侧键"
   },
   "de": {
@@ -81,6 +87,7 @@
     "ui.pen_hover": "Schweben",
     "ui.pen_in_use": "In Verwendung",
     "ui.pen_none": "Berühren Sie die Ansicht mit einem Stift, um zu sehen, was er kann.",
+    "ui.pen_not_read_here": "Dieser Build liest noch keine Stifte. Die Web-App tut es.",
     "ui.pen_side_button": "Seitentaste"
   },
   "ko": {
@@ -93,6 +100,7 @@
     "ui.pen_hover": "호버",
     "ui.pen_in_use": "사용 중",
     "ui.pen_none": "펜으로 뷰를 터치하면 펜이 할 수 있는 기능을 볼 수 있습니다.",
+    "ui.pen_not_read_here": "이 빌드는 아직 펜을 읽지 않습니다. 웹 앱에서는 읽습니다.",
     "ui.pen_side_button": "사이드 버튼"
   }
 }
