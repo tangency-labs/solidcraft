@@ -9,7 +9,9 @@
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
 use solidcore::surface::face_surface::{face_surface, FaceSurface as KernelFace};
+use solidcore::surface::implicit::{normal_toward, recognised_implicit, AnalyticSupport, Implicit};
 use solidcore::surface::procedural_blend::convert::definition_surface;
+use solidcore::surface::surface::{Surface as KernelSurface, SurfaceKind};
 use solidcore_record::brep::{Brep, Loop, Surface};
 
 use crate::error::{Error, Result};
@@ -135,6 +137,11 @@ pub enum Exact {
         /// The net's certified bound from S.
         bound: f64,
     },
+    /// A B-spline or NURBS surface that is exactly one of the analytic surfaces (a plane,
+    /// cylinder, cone, sphere or torus, its whole net proved on it; a plane's normal is on the
+    /// side of the face's own normal): the face's
+    /// (u, v) stay its NURBS's.
+    Recognised(Analytic),
     /// A B-spline or NURBS surface: the face is its NURBS.
     Nurbs,
 }
@@ -155,6 +162,71 @@ pub struct Closest {
 pub struct FaceSurface {
     face: KernelFace,
     exact: Exact,
+}
+
+/// The analytic surface a spline face's surface exactly is: the whole net proved on a plane,
+/// cylinder, cone, sphere or torus ([`recognised_implicit`]), not sampled. The face's (u, v)
+/// stay its NURBS's, whatever the analytic surface's own parameters. A surface only near one
+/// is none, as is a revolution or extrusion of any other shape, and a recogniser that fails
+/// is none too: the face stays its NURBS.
+fn recognised(k: &Kernel, surface: &KernelSurface) -> Option<Analytic> {
+    match surface.kind() {
+        SurfaceKind::BSpline(net) => analytic_of_implicit(&recognised_implicit(k, net)?),
+        _ => analytic_of(surface),
+    }
+}
+
+/// The numbers of a surface that is a plane, cylinder, cone, sphere or torus (`None`: any
+/// other, or numbers that are not finite).
+fn analytic_of(surface: &KernelSurface) -> Option<Analytic> {
+    analytic_of_implicit(&AnalyticSupport::of(surface)?.implicit())
+}
+
+/// The numbers of an implicit surface's data (`None`: numbers that are not finite).
+fn analytic_of_implicit(implicit: &Implicit) -> Option<Analytic> {
+    use solidcore::query::same_surface::Analytic as K;
+    let v = |p: solidcore::Vec3| [p.x, p.y, p.z];
+    Some(match K::from_implicit(implicit)? {
+        K::Plane { point, normal } => Analytic::Plane {
+            point: v(point),
+            normal: v(normal),
+        },
+        K::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => Analytic::Cylinder {
+            origin: v(origin),
+            axis: v(axis),
+            radius,
+        },
+        K::Cone {
+            apex,
+            axis,
+            half_angle,
+        } => Analytic::Cone {
+            apex: v(apex),
+            axis: v(axis),
+            half_angle,
+        },
+        K::Sphere { centre, radius } => Analytic::Sphere {
+            centre: v(centre),
+            radius,
+        },
+        K::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => Analytic::Torus {
+            centre: v(centre),
+            axis: v(axis),
+            major,
+            minor,
+        },
+        // (a kind this crate does not name yet: not reported)
+        _ => return None,
+    })
 }
 
 // ([f64; 3] answers through measure.rs's impl.)
@@ -241,10 +313,28 @@ impl FaceSurface {
                     }
                 },
                 None if labelled => Exact::Label(surface_label),
-                None => Exact::Nurbs,
+                None => match recognised(k, &made.surface) {
+                    Some(a) => Exact::Recognised(a),
+                    None => Exact::Nurbs,
+                },
             };
             Ok(Ok(FaceSurface { face: made, exact }))
         })?
+        .map(FaceSurface::with_plane_normal_along_face)
+    }
+
+    /// A recognised plane's normal turned to the side of the face's own normal
+    /// (`dS/du x dS/dv`, at the middle of its (u, v) box), as the face's NURBS runs.
+    fn with_plane_normal_along_face(mut self) -> Self {
+        let [[u0, u1], [v0, v1]] = self.domain();
+        let own = self.normal([u0.midpoint(u1), v0.midpoint(v1)]);
+        if let (Exact::Recognised(Analytic::Plane { normal, .. }), Ok(own)) = (&mut self.exact, own)
+        {
+            let v = |a: [f64; 3]| solidcore::Vec3::new(a[0], a[1], a[2]);
+            let turned = normal_toward(v(*normal), v(own));
+            *normal = [turned.x, turned.y, turned.z];
+        }
+        self
     }
 
     /// What the face's exact surface is.
@@ -456,7 +546,7 @@ pub fn analytic_on_written_form(
     form: solidcore::nurbs::b_spline_surface::BSplineSurface,
     found: &solidcore::surface::surface::Surface,
 ) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
-    match solidcore::surface::implicit::AnalyticSupport::of(found) {
+    match AnalyticSupport::of(found) {
         Some(support) => support.build(k, form).map(Some),
         None => Ok(None),
     }

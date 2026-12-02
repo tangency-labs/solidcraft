@@ -56,6 +56,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::math::det;
 use crate::nurbs::math::gamma;
+use crate::surface::implicit::Implicit;
 use crate::surface::surface::p8::{balls_agree, coaxial_cones_agree, tori_agree};
 use crate::Vec3;
 
@@ -111,6 +112,82 @@ pub enum Analytic {
         /// The tube's radius.
         minor: f64,
     },
+}
+
+impl Analytic {
+    /// The surface an implicit equation's data ([`Implicit`]) names, by this enum's
+    /// parameters: a cone of no slope is a cylinder; a cone's apex is where its radius
+    /// `radius + tan_angle t` is zero (at `t = -radius / tan_angle` along the axis), its axis
+    /// the way the radius grows, and its half-angle the arctangent of the slope's size.
+    /// `None` where a number of the result is not finite (a slope too slight to place an apex
+    /// on).
+    #[must_use]
+    pub fn from_implicit(i: &Implicit) -> Option<Self> {
+        let found = match *i {
+            Implicit::Plane { origin, normal } => Self::Plane {
+                point: origin,
+                normal,
+            },
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                if tan_angle == 0.0 {
+                    Self::Cylinder {
+                        origin,
+                        axis,
+                        radius,
+                    }
+                } else {
+                    Self::Cone {
+                        apex: origin - axis * (radius / tan_angle),
+                        axis: if tan_angle > 0.0 { axis } else { -axis },
+                        half_angle: det::atan(tan_angle.abs()),
+                    }
+                }
+            }
+            Implicit::Sphere { centre, radius } => Self::Sphere { centre, radius },
+            Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            },
+        };
+        found.is_finite().then_some(found)
+    }
+
+    /// Whether every number of the surface is finite.
+    fn is_finite(&self) -> bool {
+        let v = |p: &Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+        match self {
+            Self::Plane { point, normal } => v(point) && v(normal),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => v(origin) && v(axis) && radius.is_finite(),
+            Self::Cone {
+                apex,
+                axis,
+                half_angle,
+            } => v(apex) && v(axis) && half_angle.is_finite(),
+            Self::Sphere { centre, radius } => v(centre) && radius.is_finite(),
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => v(centre) && v(axis) && major.is_finite() && minor.is_finite(),
+        }
+    }
 }
 
 /// What [`same_surface`] compares a surface as (module notes).
