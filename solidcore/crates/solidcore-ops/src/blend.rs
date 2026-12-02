@@ -2279,6 +2279,29 @@ fn blend_impl_in(
                     Ok(None) | Err(_) => {}
                 }
             }
+            let full_round = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && turn != Turn::Swept
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::FaceConsumed),
+                        ..
+                    }
+                );
+            if full_round {
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                };
+                match full_round_in_turns(body, asked, options) {
+                    Ok(Some(made)) => return Ok(made),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Ok(None) | Err(_) => {}
+                }
+            }
             Err(refused)
         }
         other => other,
@@ -2378,6 +2401,7 @@ fn crossing_in_turns(
                 each,
                 options,
             },
+            caps: None,
         };
         if let Some((out, made)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -2468,6 +2492,7 @@ fn turned_over_in_turns(
             each,
             options,
         },
+        caps: None,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made))) => {
@@ -2582,6 +2607,7 @@ fn sides_turned_over_in_turns(
             second,
             contract,
         },
+        caps: None,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, _))) => {
@@ -2600,6 +2626,9 @@ struct Turned<'a> {
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
     build: TurnBuild<'a>,
+    /// (#23551) The radius at which every turn after the first also rounds the sharp edges of
+    /// the faces the earlier turns made ([`full_round_in_turns`]).
+    caps: Option<f64>,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -2668,6 +2697,7 @@ fn in_turns(
         places,
         turn_of,
         build,
+        caps,
     } = turned;
     let out = body.copy()?;
     with_body("blend_in_turns", &out, |_, b| {
@@ -2705,7 +2735,8 @@ fn in_turns(
         let mine: Vec<usize> = (0..places.len())
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
             .collect();
-        let found = with_body("blend_in_turns", &out, |_, b| {
+        let later = sequence.first() != Some(&t);
+        let found = with_body("blend_in_turns", &out, |k, b| {
             let (mut at, mut sizes, mut along) = (Vec::new(), Vec::new(), Vec::new());
             let edges = b.edge_list().to_vec();
             for &i in &mine {
@@ -2730,6 +2761,14 @@ fn in_turns(
                 }
                 if !left {
                     return Ok(Ok::<_, Error>(None));
+                }
+            }
+            if let (Some(r), true) = (caps, later) {
+                for (place, &e) in edges.iter().enumerate() {
+                    if !at.contains(&place) && sharp_edge_of_made(k, b, e)? {
+                        at.push(place);
+                        sizes.push(r);
+                    }
                 }
             }
             Ok(Ok(Some((at, sizes, along))))
@@ -2814,6 +2853,96 @@ fn in_turns(
         Ok(Ok::<_, Error>(made))
     })??;
     Ok(Some((out, made)))
+}
+
+/// Whether `e` bounds a face an earlier turn made ([`TurnMade`]) and its faces are not
+/// tangent along it: a cap of that face, which [`full_round_in_turns`]' second turn rounds.
+fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<bool> {
+    let made = edge_faces(b, e)?.into_iter().any(|f| {
+        b.entity_attributes(EntityRef::Face(f))
+            .iter()
+            .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+    });
+    if !made {
+        return Ok(false);
+    }
+    Ok(matches!(
+        solidcore::query::tangent_edge::tangent_all_along(k, b, e, TURN_OVER_ANGLE)?,
+        Some(solidcore::query::tangent_edge::Tangency::NotTangent)
+    ))
+}
+
+/// (#23551) Constant rounds of one radius the kernel refused as taking a face whole, where
+/// some of them have no length: a plate's upright edges rounded at half its thickness, whose
+/// two corner balls are one ([`exact_round::full_round_shorts`]). Built in two turns on a copy
+/// of `body`: those short edges first, then the rest with the arcs the first turn left on the
+/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex edges,
+/// square corners whose balls coincide) either order takes the same solid. One fillet session
+/// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
+/// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
+/// where the rounds are not such, an asked edge is not found again or a turn is refused.
+///
+/// # Errors
+/// A turn's cancellation, and the session running out of fuel.
+fn full_round_in_turns(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked { order, edges, each } = asked;
+    let Some(&radius) = each.first() else {
+        return Ok(None);
+    };
+    if each.iter().any(|&r| r != radius) {
+        return Ok(None);
+    }
+    let shorts = with_body("full_round_in_turns", body, |k, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let Ok(picked) = each_once(&edge_order, edges) else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        Ok(Ok(exact_round::full_round_shorts_on(
+            k,
+            b,
+            &picked,
+            &[radius],
+        )?))
+    });
+    let shorts = match shorts.and_then(|found| found) {
+        Ok(Some(shorts)) => shorts,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let places = match native_places(body, order, edges) {
+        Ok(Some(places)) => places,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let turn_of: Vec<Option<usize>> = (0..edges.len())
+        .map(|i| Some(usize::from(!shorts.contains(&i))))
+        .collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind: Blend::Round,
+            each,
+            options,
+        },
+        caps: Some(radius),
+    };
+    match in_turns(body, turned, &[0, 1]) {
+        Ok(Some((out, made))) => {
+            body.take_from(&out);
+            Ok(Some(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            }))
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+    }
 }
 
 /// [`blend_impl`]'s kernel session on `body`; `crossing` as [`blend_on_body`] fills it.
