@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use schemars::Schema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};

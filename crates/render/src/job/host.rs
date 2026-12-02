@@ -3045,8 +3045,12 @@ mod retained_request_tests {
         request.raytrace.as_mut().unwrap().emissions = Some(values);
         let expected = retained_request_bytes(&request).unwrap() + request.retained_resource_metadata_bytes();
         let mesh = solidcraft_geom::Mesh {
-            positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-            normals: vec![solidcore_record::Vec3::Z; 3],
+            positions: vec![
+                solidcraft_kernel_api::record::Vec3::ZERO,
+                solidcraft_kernel_api::record::Vec3::X,
+                solidcraft_kernel_api::record::Vec3::Y,
+            ],
+            normals: vec![solidcraft_kernel_api::record::Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
             tri_face: vec![0],
             ..Default::default()
@@ -3084,8 +3088,8 @@ mod retained_request_tests {
     fn cpu_map_capture_fixture(mapped: bool, corrupt: bool) -> (ProductScene, ImageRequest, std::sync::Weak<Vec<u8>>) {
         use super::super::textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap};
         use image::ImageEncoder;
-        use solidcore_record::Vec3;
         use solidcraft_geom::Mesh;
+        use solidcraft_kernel_api::record::Vec3;
         let mut encoded = Vec::new();
         image::codecs::png::PngEncoder::new(&mut encoded).write_image(&[128, 64, 255, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
         if corrupt {
@@ -3424,7 +3428,8 @@ mod surface_request_metadata_tests {
                 bump_amplitude_mm: 0.0,
             });
         }
-        let scene = ProductScene { meshes, bounds: Aabb3 { min: solidcore_record::Vec3::ZERO, max: solidcore_record::Vec3::ZERO } };
+        let scene =
+            ProductScene { meshes, bounds: Aabb3 { min: solidcraft_kernel_api::record::Vec3::ZERO, max: solidcraft_kernel_api::record::Vec3::ZERO } };
         let mut request = request();
         request.integrator = Integrator::Raytrace;
         request.raytrace = Some(super::super::RaytraceOptions { surface_effects: Some(effects), ..Default::default() });

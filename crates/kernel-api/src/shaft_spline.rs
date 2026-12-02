@@ -3,12 +3,12 @@
 //! stretch past a round face's end is carried. The values and refusals are the record's
 //! (`solidcore_record::shaft_spline`, `solidcore_record::round_face`).
 
+use cad_values::{Plane, Vec3};
 use solidcore_record::round_face::End;
 use solidcore_record::shaft_spline::{
     AxisGap, ChamferRefusal, ChamferSection, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection,
     SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
-use solidcore_record::{Plane, Vec3};
 
 use crate::Backend;
 

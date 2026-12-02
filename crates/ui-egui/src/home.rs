@@ -755,6 +755,7 @@ enum FileAction {
     Save,
     SaveAs,
     Export(&'static str),
+    DrawingExport,
     Mesh,
     ViewDxf,
     Properties,
@@ -906,6 +907,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     } else {
         format!("{} ({})", app.tr_label("Recover"), app.recoverable.len()).into()
     };
+    let export = design || (crate::drawing_workspace::active(app) && app.session.open_drawing.is_some());
     let nav: [(&str, start_page::Label<'_>, String, Option<Section>, bool, FileAction); 12] = [
         ("home:start", app.tr_label("Start").into(), String::new(), Some(Section::Start), true, FileAction::Section(Section::Start)),
         ("home:new", app.tr_label("New").into(), format!("{primary}N"), None, true, FileAction::New("preferred")),
@@ -913,7 +915,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
         ("home:recover", recover, String::new(), Some(Section::Recovery), true, FileAction::Section(Section::Recovery)),
         ("home:save", tr!(app, "ui.save").into(), format!("{primary}S"), None, design, FileAction::Save),
         ("home:save_as", tr!(app, "ui.save_as").into(), format!("{primary}{shift}S"), None, design, FileAction::SaveAs),
-        ("home:export", tr!(app, "home.export").into(), String::new(), Some(Section::Export), design, FileAction::Section(Section::Export)),
+        ("home:export", tr!(app, "home.export").into(), String::new(), Some(Section::Export), export, FileAction::Section(Section::Export)),
         ("home:properties", tr!(app, "home.properties").into(), String::new(), None, design, FileAction::Properties),
         ("home:settings", tr!(app, "home.settings").into(), format!("{primary},"), None, true, FileAction::Settings),
         ("home:shortcuts", tr!(app, "home.shortcuts").into(), String::new(), None, true, FileAction::Shortcuts),
@@ -1167,7 +1169,7 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
         ("sdf", "SDF", None, FileAction::Export("sdf")),
         ("json", "JSON", Some("home.export_json_hint"), FileAction::Export("json")),
     ];
-    let tiles = formats
+    let mut tiles: Vec<_> = formats
         .into_iter()
         // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
         .filter(|(id, ..)| *id != "3dm" || !cfg!(target_arch = "wasm32"))
@@ -1184,6 +1186,19 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
             chosen,
         })
         .collect();
+    if crate::drawing_workspace::active(app) && app.session.open_drawing.is_some() {
+        tiles.insert(
+            0,
+            start_page::Tile {
+                id: "home:export:drawing".into(),
+                icon: start_page::Icon::Kit("export"),
+                title: format!("{}…", tr!(app, "ui.drawing_export.title")).into(),
+                hint: "PDF, SVG, PNG, DXF".into(),
+                primary: false,
+                chosen: FileAction::DrawingExport,
+            },
+        );
+    }
     start_page::Tiles { grid: "home_exports", tiles }
 }
 
@@ -1227,6 +1242,10 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::Export(ext) => {
             app.home.open = false;
             crate::toolbar::export(app, ext);
+        }
+        FileAction::DrawingExport => {
+            app.home.open = false;
+            app.start("drawing.export");
         }
         FileAction::Mesh => {
             app.home.open = false;
