@@ -5260,6 +5260,100 @@ mod drafts {
         }
     }
 
+    /// The block 60 x 40 x 25 (x -30 to 30, y -20 to 20), its four sides drafted 3 degrees
+    /// about its bottom, leaning in, and its top edges rounded r 2 after (#24990). With
+    /// t = tan 3 degrees: the drafted block is 60 40 25 - 100 t 25^2 + 4 t^2 25^3 / 3. Each
+    /// top edge's round, between the top and a side 93 degrees apart inside, has tangent
+    /// length L = r tan(45 - 1.5 degrees) and takes off the kite r L less the sector
+    /// r^2 (87 degrees) / 2: A = 0.758985368, its centroid d = 0.398728596 in from the
+    /// edge. The rounds meet mitred on the corners' diagonal planes, so the four take off A
+    /// times the centroid's path, 4 (a + b) - 8 d with a = 30 - 25 t and b = 20 - 25 t
+    /// (Pappus): 56781.734114172 - 141.420692781. The double nearest it.
+    const ROUNDED_DRAFTED_BLOCK: f64 = 56_640.313_421_391_32;
+
+    /// #24990: a boss r 2.4, 4.8 high, standing on a rounded top across the round's
+    /// contact line (on the block 60 x 40 x 25, round r 2, its contact line at x 28: the boss
+    /// at x 26, 27 or 27.6; on the cylinder r 20 x 60, contact circle at rho 18: at rho 17 or
+    /// 17.6 on the x axis, and at rho 17 a quarter turn round), its underside on the top's
+    /// plane overhanging the round, and the sides under the round drafted 3 degrees about the
+    /// bottom. The round's contact line was in pieces (the top's, the boss underside's), so
+    /// the draft refused it. The boss now comes off, the sides draft with the round following
+    /// them, and the boss goes back on where it was: the body as drafted first, rounded after
+    /// and the boss joined on, its underside still on the top's plane. The boss stands wholly
+    /// above the top's plane and the body wholly below it, so the volumes add:
+    /// [`ROUNDED_DRAFTED_BLOCK`] or [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8. Valid at every
+    /// check level.
+    #[test]
+    fn a_boss_on_a_rounded_top_edge_stays_on_the_top_while_the_sides_under_it_draft() {
+        all_fixes();
+        let boss = PI * 2.4 * 2.4 * 4.8;
+        let block_sides = [[30.0, 0.0], [-30.0, 0.0], [0.0, 20.0], [0.0, -20.0]];
+        for (cylinder, at) in [
+            (false, [26.0, 0.0]),
+            (false, [27.0, 0.0]),
+            (false, [27.6, 0.0]),
+            (true, [17.0, 0.0]),
+            (true, [17.6, 0.0]),
+            (true, [0.0, 17.0]),
+        ] {
+            let (b, top) = if cylinder {
+                (make_cylinder([0.0; 3], 20.0, 60.0).unwrap(), 60.0)
+            } else {
+                (
+                    make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap(),
+                    25.0,
+                )
+            };
+            let rims: Vec<usize> = if cylinder {
+                vec![super::edge_at(&b, [0.0, -20.0, 60.0])]
+            } else {
+                block_sides
+                    .iter()
+                    .map(|&[x, y]| super::edge_at(&b, [x, y, 25.0]))
+                    .collect()
+            };
+            crate::blend::blend(
+                &b,
+                crate::blend::Blend::Round,
+                &rims,
+                &[2.0],
+                &[],
+                crate::blend::Corners::Filled,
+            )
+            .unwrap();
+            let post = make_cylinder([at[0], at[1], top], 2.4, 4.8).unwrap();
+            let b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let sides: Vec<usize> = if cylinder {
+                vec![face(&b, &o, |bx| {
+                    bx.min().z.abs() < 1e-9 && bx.max().z < 60.0 - 1e-6 && bx.max().z > 50.0
+                })]
+            } else {
+                block_sides
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (axis, at) = if x == 0.0 { (1, y) } else { (0, x) };
+                        side(&b, &o, axis, at)
+                    })
+                    .collect()
+            };
+            draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE).unwrap();
+            let want = boss
+                + if cylinder {
+                    ROUNDED_RIM_IN
+                } else {
+                    ROUNDED_DRAFTED_BLOCK
+                };
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{cylinder} {at:?}: {got} {want}");
+            assert!(b.is_manifold_solid().unwrap(), "{cylinder} {at:?}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{cylinder} {at:?}: {}", report.text);
+        }
+    }
+
     /// A boss r 10 about (20, 20), z 10 to 20, drawn as two faces: a circle extruded as two
     /// half arcs, so its wall is split along the rulings through (10, 20) and (30, 20) and its
     /// top has a vertex on each, where the two wall faces and the top meet.
