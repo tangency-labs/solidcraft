@@ -522,11 +522,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
-    // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
-    // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
-    // as closing the window the usual way never loses an edit.
+    // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
+    // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
+    // put back what was applied live (#15377); the close button keeps it, as closing the window
+    // the usual way never loses an edit.
     let (closed, action) = outcome;
-    let applied = live || !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) || apply_held(app, &mut d, &all);
+    let applied = commit_pending(app, &mut d, &all, live_choice, action);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
     let close = closed || cancelled || (action == ui_kit::Action::Ok && applied);
     // Each cell owns fresh Enter from raw events. The panel itself must not submit on
@@ -1311,6 +1312,12 @@ fn held_status(count: usize) -> Option<String> {
 /// and one undo takes them all back. A single edit goes as `name, expression`, which can also
 /// rename (`new = …`). False, with the error shown and the edits kept, when it is refused.
 fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
+    apply_pending_expressions(app, d, rows, false)
+}
+
+/// Apply pending expression edits from `d.editing`, optionally recording them in `d.applied` when
+/// committed in live mode so a subsequent Cancel still puts them back.
+fn apply_pending_expressions(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], record_live: bool) -> bool {
     let changes = held(d, rows);
     let params = match changes.iter().next() {
         None => return true,
@@ -1321,8 +1328,82 @@ fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
     if d.error.is_some() {
         return false;
     }
+    let listed = if record_live { self::rows(app) } else { Vec::new() };
     for name in changes.keys() {
         d.editing.remove(name);
+        if record_live
+            && let Some(r) = rows.iter().find(|r| r.name == *name)
+            && let Some(now) = listed.iter().find(|l| l.name == *name)
+        {
+            d.applied.entry(name.clone()).or_insert_with(|| (r.expression.clone(), String::new())).1 = now.expression.clone();
+        }
+    }
+    true
+}
+
+/// Commit any uncommitted edits when OK or Apply is pressed (#25551).
+///
+/// Pressing OK while an Expression, Comment, Name, or Add-row editor still has focus (for example
+/// via accessibility invoke, a single-frame click, or after a live refusal on the same frame) must
+/// apply the active edit before closing, or keep the dialog open with its error when refused.
+fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: bool, action: ui_kit::Action) -> bool {
+    if !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) {
+        return true;
+    }
+    if !apply_pending_expressions(app, d, rows, live) {
+        return false;
+    }
+    if action != ui_kit::Action::Ok {
+        return true;
+    }
+    let comments: Vec<(String, String)> =
+        rows.iter().filter_map(|r| d.comments.get(&r.name).filter(|c| **c != r.comment).map(|c| (r.name.clone(), c.clone()))).collect();
+    for (name, comment) in comments {
+        if let Err(error) = app.run("parameters.comment", json!({"name": name, "comment": comment})) {
+            d.error = Some(error);
+            return false;
+        }
+        d.comments.remove(&name);
+    }
+    if let Some((old, new)) = d.renaming.clone() {
+        let trimmed = new.trim();
+        if !trimmed.is_empty() && trimmed != old {
+            let mut steps = vec![("parameters.rename", json!({"name": old, "new_name": trimmed}))];
+            if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
+                steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
+            }
+            if let Err(error) = run_as_one(app, &steps) {
+                d.error = Some(error);
+                return false;
+            }
+            redesign::renamed(app, d, &old, trimmed);
+        }
+        d.renaming = None;
+    }
+    if d.adding && (!d.new_name.trim().is_empty() || !d.new_expr.trim().is_empty() || !d.new_comment.trim().is_empty()) {
+        if d.new_name.trim().is_empty() || d.new_expr.trim().is_empty() {
+            refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
+            return false;
+        }
+        let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
+        if let Err(error) = new_check(app, d, unit) {
+            refuse_add(app, d, error);
+            return false;
+        }
+        let params = json!({"name": d.new_name.trim(), "expression": d.new_expr, "unit": unit, "comment": d.new_comment});
+        match app.run("parameters.add", params) {
+            Ok(_) => {
+                d.new_name.clear();
+                d.new_comment.clear();
+                d.new_expr.clear();
+                d.error = None;
+                d.new_refused = None;
+            }
+            Err(error) => {
+                refuse_add(app, d, error);
+                return false;
+            }
+        }
     }
     true
 }
@@ -2618,6 +2699,87 @@ mod tests {
         assert!(d.error.is_some());
         assert_eq!(d.editing.len(), 2, "the held edits are kept to correct");
         assert_eq!(expression(&h, "w"), "10 mm", "all or nothing");
+    }
+
+    /// Invoke the dialog's OK button through AccessKit while keeping keyboard focus inside the
+    /// active cell editor (matching #25551).
+    fn invoke_ok_a11y(h: &mut crate::scenario::Harness) {
+        let tree = h.output.accesskit_update.as_ref().expect("accessibility tree");
+        let ok_id = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("OK"))
+            .map(|(id, _)| *id)
+            .expect("OK button in accessibility tree");
+        h.app.synthetic.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: ok_id,
+            data: None,
+        }));
+        h.frame();
+    }
+
+    /// #25551: pressing OK in live mode while an Expression, Comment, or Name editor still has
+    /// focus commits the typed value before closing, or keeps the dialog open with its error when
+    /// the typed value is invalid.
+    #[test]
+    fn ok_commits_uncommitted_focused_edits_or_stays_open_with_error() {
+        // 1. Valid uncommitted Expression edit committed when OK is invoked without blurring.
+        let mut h = live_dialog();
+        escape_type(&mut h, "param:w", "30 mm");
+        assert_eq!(expression(&h, "w"), "10 mm", "still uncommitted while focused");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "valid uncommitted edit commits and closes");
+        assert_eq!(expression(&h, "w"), "30 mm", "typed value was applied, not discarded");
+
+        // 2. Invalid uncommitted Expression edit keeps the dialog open with its error (both a11y
+        // invoke and mouse click), and correcting it then pressing OK commits and closes.
+        reopen(&mut h);
+        escape_type(&mut h, "param:w", "nonexistent * 2");
+        invoke_ok_a11y(&mut h);
+        let d = h.app.params.as_ref().expect("invalid focused edit must keep dialog open");
+        assert!(d.error.is_some(), "error banner shown for invalid focused edit");
+        assert_eq!(expression(&h, "w"), "30 mm", "document unchanged on refusal");
+
+        // Mouse click on OK while the invalid edit is active also keeps the dialog open.
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        let d = h.app.params.as_ref().expect("mouse OK on invalid edit must keep dialog open");
+        assert!(d.error.is_some());
+        assert_eq!(expression(&h, "w"), "30 mm");
+
+        // Correcting the Expression and invoking OK commits it and closes.
+        escape_type(&mut h, "param:w", "35 mm");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "corrected edit commits and closes");
+        assert_eq!(expression(&h, "w"), "35 mm");
+
+        // 3. Uncommitted Comment edit committed when OK is invoked without blurring.
+        reopen(&mut h);
+        h.run(&json!([
+            {"click":{"handle":"param:comment:w"}}, {"key":"A","cmd":true}, {"text":"main width"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none());
+        assert_eq!(h.app.session.doc.param("w").unwrap().comment, "main width");
+
+        // 4. Uncommitted Name edit committed on OK, or refused on duplicate name.
+        reopen(&mut h);
+        h.frames(30);
+        h.run(&json!([
+            {"click":{"handle":"param:name:w"},"double":true}, {"key":"A","cmd":true}, {"text":"h"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.error.is_some()), "duplicate rename keeps dialog open with error");
+        h.run(&json!([
+            {"key":"A","cmd":true}, {"text":"width_ok"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "valid rename commits and closes");
+        assert!(h.app.session.doc.param("width_ok").is_some() && h.app.session.doc.param("w").is_none());
     }
 
     #[test]
