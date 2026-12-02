@@ -90,10 +90,13 @@ use crate::error::surface::SurfaceFailure;
 /// The error of [`SurfOfRevolution::step_inversion_with_outputs`] for a point whose
 /// rotation into the generator's plane does not drop onto the generator (upstream
 /// `SM_ERR` after setting `SM_LT_EXTERIOR`): an answer, not a failure, in the
-/// SolidCraft fork (tangency-labs/smlib dfc7cb6, `SM_ERR_NOT_WITHIN_TOLERANCE`).
+/// SolidCraft fork (tangency-labs/smlib dfc7cb6, `SM_ERR_NOT_WITHIN_TOLERANCE`). Its
+/// cause, [`SurfaceFailure::PointNotOnGenerator`], from this inversion.
 pub(crate) fn is_off_generator(e: &SolidError) -> bool {
-    // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-    e.upstream_status() == Some(crate::error::SM_ERR) && e.operation() == OP_STEP_INV
+    matches!(
+        e.surface_failure(),
+        Some(SurfaceFailure::PointNotOnGenerator)
+    ) && e.operation() == OP_STEP_INV
 }
 
 /// The off-surface failure of `operation` (status `SM_ERR_NOT_WITHIN_TOLERANCE`): an
@@ -1328,24 +1331,6 @@ mod tests {
                 ends.iter().any(|e| e.distance(w) <= 1e-6),
                 "{w:?} is no end of {ends:?}"
             );
-        }
-    }
-
-    /// #13790: a typed `SM_ERR` that replaced the inversion's off-generator `Upstream` is
-    /// the same answer (the cone's trim intervals and intersections read it too).
-    #[test]
-    fn off_generator_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        assert!(is_off_generator(&SolidError::sm_err(OP_STEP_INV)));
-        for typed in replaced_upstream(OP_STEP_INV, crate::error::SM_ERR, None) {
-            assert!(is_off_generator(&typed), "{typed:?}");
-        }
-        for other in replaced_upstream(OP_STEP_INV, crate::error::SM_ERR_NOT_WITHIN_TOLERANCE, None)
-            .into_iter()
-            .chain(replaced_upstream(OP_ADJUST, crate::error::SM_ERR, None))
-            .chain(native_failures(OP_STEP_INV, crate::error::SM_ERR))
-        {
-            assert!(!is_off_generator(&other), "{other:?}");
         }
     }
 

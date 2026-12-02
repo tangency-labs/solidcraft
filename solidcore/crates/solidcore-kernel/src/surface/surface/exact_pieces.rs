@@ -37,6 +37,8 @@ use crate::blend::fillet_section::series::{v_add, v_hull, v_scale, v_sub, V3, VZ
 use crate::blend::fillet_section::station::{as_b_spline, knot, span, Nurbs, Partials};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
+use crate::error::blend::{BlendFailure, SectionProof};
+use crate::error::nurbs::{BSplineFailure, NurbsFailure};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -625,22 +627,39 @@ fn net_partials(
     out.ok_or_else(|| SolidError::port_invariant(OP, "a box of a UV curve without parts"))
 }
 
-/// Whether `e` is the certificate's own `SM_ERR` (a wide box's non-positive weight): an
-/// [`SolidError::Upstream`], or a typed failure that replaced one (its
-/// [`SolidError::upstream_status`], #13790).
-fn is_certificate_sm_err(e: &SolidError) -> bool {
-    e.upstream_status() == Some(crate::error::SM_ERR)
-        && e.operation() == "blend::fillet_section::certificate"
+/// Whether `e` is [`Nurbs::of`]'s refusal of a surface's net: no NURB
+/// ([`BSplineFailure::NoNurbsForm`]), a degree below one or a weight not positive
+/// ([`BlendFailure::SectionUnsupported`]), or knots and a net that do not agree
+/// ([`BlendFailure::Defect`]). Its other errors (an invalid knot vector) are not.
+fn is_net_refused(e: &SolidError) -> bool {
+    matches!(
+        e.blend_failure(),
+        Some(BlendFailure::SectionUnsupported(_) | BlendFailure::Defect { .. })
+    ) || matches!(
+        e.nurbs_failure(),
+        Some(NurbsFailure::BSpline(BSplineFailure::NoNurbsForm))
+    )
 }
 
-/// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight `SM_ERR` into
+/// Whether `e` is the certificate's refusal of a wide box: a face's weights not proved
+/// positive over it ([`SectionProof::FaceWeightPositive`], from the piece enclosures of
+/// [`nurbs_partials_over_piece`] and the offset box's). Their other errors are not.
+fn is_weight_not_proved(e: &SolidError) -> bool {
+    matches!(
+        e.blend_failure(),
+        Some(BlendFailure::SectionNotProved(
+            SectionProof::FaceWeightPositive
+        ))
+    )
+}
+
+/// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight refusal into
 /// `Ok(None)` so the caller subdivides the span; all other errors (`PortInvariant`,
 /// `Unsupported`, `Cancelled`, `Unported`) propagate untouched.
 fn partials_or_subdivide(r: Result<Partials<Ivl>>) -> Result<Option<Partials<Ivl>>> {
     match r {
         Ok(p) => Ok(Some(p)),
-        // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-        Err(e) if is_certificate_sm_err(&e) => Ok(None),
+        Err(e) if is_weight_not_proved(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1478,7 +1497,7 @@ fn eval_offset_on_net(
     let mono_v = ev.w1.y.lo > 0.0 || ev.w1.y.hi < 0.0;
     let jump_opt = match offset_crossed_knot_jumps(net, d, &pu, &pv, mono_u, mono_v) {
         Ok(j) => Some(j),
-        Err(e) if is_certificate_sm_err(&e) => None,
+        Err(e) if is_weight_not_proved(&e) => None,
         Err(e) => return Err(e),
     };
     let bound = match jump_opt {
@@ -1592,7 +1611,7 @@ fn lift_offset_surface(
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
     let bs_base = exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?;
     let base_net = Nurbs::of(&bs_base).map_err(|e| match e {
-        e if e.upstream_status().is_some() => unsupported_base(),
+        e if is_net_refused(&e) => unsupported_base(),
         other => other,
     })?;
     let ext_srf = off
@@ -1608,7 +1627,7 @@ fn lift_offset_surface(
             }
             let bs_ext = exact_nurbs_surface(k, &e_srf)?.ok_or_else(unsupported_base)?;
             let ext_net = Nurbs::of(&bs_ext).map_err(|e| match e {
-                e if e.upstream_status().is_some() => unsupported_base(),
+                e if is_net_refused(&e) => unsupported_base(),
                 other => other,
             })?;
             let ext_dom = e_srf.natural_uv_domain_with_nurb(k)?;
@@ -1884,7 +1903,7 @@ impl LiftSurface {
         };
         let bs = exact_nurbs_surface(k, surface)?.ok_or_else(unsupported_srf)?;
         let net = Nurbs::of(&bs).map_err(|e| match e {
-            e if e.upstream_status().is_some() => unsupported_srf(),
+            e if is_net_refused(&e) => unsupported_srf(),
             other => other,
         })?;
         let dom = surface.natural_uv_domain_with_nurb(k)?;
@@ -3017,36 +3036,11 @@ mod tests {
         assert!(certified_lift(&k, &bsp_srf, &uv_extrap, &c3_extrap, ivl, 1e-12).is_ok());
     }
 
-    /// #13790: a typed `SM_ERR` that replaced the certificate's `Upstream` subdivides the
-    /// span as the `Upstream` does.
-    #[test]
-    fn certificate_sm_err_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        let op = "blend::fillet_section::certificate";
-        assert!(is_certificate_sm_err(&SolidError::sm_err(op)));
-        assert!(matches!(
-            partials_or_subdivide(Err(SolidError::sm_err(op))),
-            Ok(None)
-        ));
-        for typed in replaced_upstream(op, crate::error::SM_ERR, None) {
-            assert!(is_certificate_sm_err(&typed), "{typed:?}");
-            assert!(matches!(partials_or_subdivide(Err(typed)), Ok(None)));
-        }
-        for other in replaced_upstream(op, 1006, None)
-            .into_iter()
-            .chain(native_failures(op, crate::error::SM_ERR))
-        {
-            assert!(!is_certificate_sm_err(&other), "{other:?}");
-            assert!(partials_or_subdivide(Err(other)).is_err());
-        }
-    }
-
     /// The certificate's refusal that subdivides the span is its cause: a face's weights
     /// not proved positive over a wide box. Another failure the certificate reports with
     /// the same status (a box without pieces, a defect) passes on.
     #[test]
     fn certificate_subdivides_on_a_weight_not_proved_positive() {
-        use crate::error::blend::{BlendFailure, SectionProof};
         let op = "blend::fillet_section::certificate";
         let weight = SolidError::blend(
             op,

@@ -328,8 +328,8 @@ pub(crate) fn partials_over_piece_memo(
     };
     let positive = w00.lo > 0.0;
     if !positive {
-        // "SmGnSectionFSG: a face's weights are not positive over a box" (status SM_ERR
-        // and this operation: `is_certificate_sm_err` subdivides a wide box on it)
+        // "SmGnSectionFSG: a face's weights are not positive over a box" (the UV lift's
+        // `is_weight_not_proved` subdivides a wide box on this cause)
         return Err(SolidError::blend(
             OP,
             BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
