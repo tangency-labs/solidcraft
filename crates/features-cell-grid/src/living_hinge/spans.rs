@@ -114,10 +114,10 @@ pub fn chain_ids(loops: &[Vec<NearEdge>]) -> Vec<Vec<usize>> {
         let mut ids = Vec::with_capacity(lp.len());
         let mut prev: Option<&NearEdge> = None;
         for e in lp {
-            if let Some(p) = prev {
-                if !smooth(p, e) {
-                    next += 1;
-                }
+            if let Some(p) = prev
+                && !smooth(p, e)
+            {
+                next += 1;
             }
             ids.push(next);
             prev = Some(e);
@@ -126,12 +126,13 @@ pub fn chain_ids(loops: &[Vec<NearEdge>]) -> Vec<Vec<usize>> {
             next += 1;
         }
         // The loop closes: a smooth join of its last edge to its first merges their chains.
-        if let (Some(last), Some(head), Some(&last_id)) = (lp.last(), lp.first(), ids.last()) {
-            if last_id != first && smooth(last, head) {
-                for id in &mut ids {
-                    if *id == last_id {
-                        *id = first;
-                    }
+        if let (Some(last), Some(head), Some(&last_id)) = (lp.last(), lp.first(), ids.last())
+            && last_id != first
+            && smooth(last, head)
+        {
+            for id in &mut ids {
+                if *id == last_id {
+                    *id = first;
                 }
             }
         }
@@ -217,17 +218,17 @@ pub fn clean_ends(spans: &mut [RowSpan], plate: &[Vec<NearEdge>], closed: &[Near
         clean_crossing(x, air_below, rho, &own, &crossings, &others)
     };
     for s in spans {
-        if let Some(c) = s.lo_chain.filter(|_| s.lo_open) {
-            if !clean(s.lo, c, true) {
-                s.lo_open = false;
-                s.lo_chain = None;
-            }
+        if let Some(c) = s.lo_chain.filter(|_| s.lo_open)
+            && !clean(s.lo, c, true)
+        {
+            s.lo_open = false;
+            s.lo_chain = None;
         }
-        if let Some(c) = s.hi_chain.filter(|_| s.hi_open) {
-            if !clean(s.hi, c, false) {
-                s.hi_open = false;
-                s.hi_chain = None;
-            }
+        if let Some(c) = s.hi_chain.filter(|_| s.hi_open)
+            && !clean(s.hi, c, false)
+        {
+            s.hi_open = false;
+            s.hi_chain = None;
         }
     }
 }
