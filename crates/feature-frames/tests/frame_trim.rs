@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_feature_frames::ops::frame_trim::{Cut, End, Member, Refusal, Side, Target, TrimRefusal, axis, extent, trim};
 
 /// A 45 × 45 bar centred on the line from `a` to `b` along +x, its section in y and z.

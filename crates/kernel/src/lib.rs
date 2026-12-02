@@ -12,6 +12,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod dome;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
 pub mod assemble;
@@ -566,6 +567,7 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use dome::dome;
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;

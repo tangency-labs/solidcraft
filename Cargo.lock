@@ -6332,9 +6332,17 @@ dependencies = [
  "solidcore-record",
  "solidcraft-color",
  "solidcraft-derive",
+ "solidcraft-feature-cam",
+ "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
+ "solidcraft-feature-fabrication",
+ "solidcraft-feature-frames",
+ "solidcraft-feature-holes",
+ "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -6386,10 +6394,16 @@ dependencies = [
  "solidcraft-doc",
  "solidcraft-dynamics",
  "solidcraft-feature-cam",
+ "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
+ "solidcraft-feature-fabrication",
+ "solidcraft-feature-frames",
+ "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-weld",
  "solidcraft-geom",
  "solidcraft-icon-svg",
  "solidcraft-io",
@@ -6438,9 +6452,8 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore",
- "solidcore-convert",
- "solidcore-record",
+ "serde_json",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6451,8 +6464,10 @@ dependencies = [
 name = "solidcraft-feature-drawing"
 version = "0.54.0"
 dependencies = [
+ "cad-values",
+ "solidcore-record",
  "solidcraft-geom",
- "solidcraft-kernel-api",
+ "solidcraft-math",
  "thiserror 2.0.21",
 ]
 
@@ -6467,9 +6482,11 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-feature-holes",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6478,13 +6495,13 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
+ "serde_json",
  "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6493,13 +6510,15 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
+ "serde_json",
  "solidcore",
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+ "solidcraft-geom",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6512,22 +6531,26 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
  "spade",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-feature-plastic"
 version = "0.54.0"
 dependencies = [
+ "cad-values",
  "solidcore",
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-feature-sheet-metal",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6536,14 +6559,17 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
+ "serde_json",
  "solidcore",
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-feature-frames",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6552,9 +6578,11 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
+ "serde_json",
  "solidcore",
  "solidcore-convert",
  "solidcore-record",
+ "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6569,14 +6597,12 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore",
- "solidcore-convert",
  "solidcore-ops",
- "solidcore-record",
- "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6669,6 +6695,8 @@ dependencies = [
  "solidcraft-cadmpeg",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-feature-holes",
+ "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -6778,17 +6806,6 @@ name = "solidcraft-mcp-server"
 version = "0.54.0"
 dependencies = [
  "serde_json",
-]
-
-[[package]]
-name = "solidcraft-mesh-fit"
-version = "0.54.0"
-dependencies = [
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
- "spade",
 ]
 
 [[package]]
@@ -6929,6 +6946,10 @@ dependencies = [
  "solidcraft-control",
  "solidcraft-control-egui",
  "solidcraft-engine",
+ "solidcraft-feature-cell-grid",
+ "solidcraft-feature-drawing",
+ "solidcraft-feature-frames",
+ "solidcraft-feature-weld",
  "solidcraft-gpu",
  "solidcraft-io",
  "solidcraft-kernel",

@@ -1,60 +1,24 @@
 //! Frame-stock path preparation: exact curves, traversal, section planes and bend clearance.
 //!
-//! The kernel's [`crate::sweep_member`] computes every geometric quantity. This facade
-//! converts the record, guards kernel calls and returns their values or typed refusals.
+//! [`crate::sweep_member`] computes every geometric quantity on the record's values. This
+//! facade keeps a piece checked ([`Piece`]) and bounds a path's length.
+
+use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::sweep_member as km;
-use solidcore_convert as convert;
-use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 
 pub use crate::frame_data::{PieceData, Segment};
-
-use solidcore_ops::Error;
-use solidcore_ops::session::{Answer, run};
-
 pub use km::{Refusal, VERTICAL_TOLERANCE};
-
-/// A refusal of stock-path geometry, or a guarded kernel-call failure.
-#[derive(Clone, Debug)]
-pub enum Failure {
-    /// The exact path cannot be used, with a path index when one is involved.
-    Geometry(Refusal),
-    /// The kernel call itself failed.
-    Kernel(Error),
-}
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Geometry(e) => e.fmt(f),
-            Self::Kernel(e) => e.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for Failure {}
-
-struct Checked<T>(Result<T, Refusal>);
-
-impl<T> Answer for Checked<T> {
-    fn refusal(&self) -> Option<Error> {
-        self.0.as_ref().err().cloned().map(Error::FrameMember)
-    }
-}
-
-fn query<T>(f: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Failure> {
-    run("frame_member", |_| Ok(Checked(f()))).map_err(Failure::Kernel)?.0.map_err(Failure::Geometry)
-}
 
 /// One validated stock-path piece. Construction and calculations stay in the kernel.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Piece(km::Piece);
+pub struct Piece(PieceData);
 
 impl Piece {
     /// Its terminal and sweep data, field for field.
     #[must_use]
     pub fn data(&self) -> PieceData {
-        crate::convert::record_piece(&self.0)
+        self.0
     }
 
     /// The piece whose data is `data`, checked as the kernel checks its own pieces
@@ -62,73 +26,61 @@ impl Piece {
     /// that piece again, field for field.
     ///
     /// # Errors
-    /// [`Refusal::Line`] or [`Refusal::Arc`] for data no line or arc of the kernel has, or a
-    /// guarded kernel-call failure.
-    pub fn from_data(data: &PieceData) -> Result<Self, Failure> {
-        query(|| {
-            km::Piece::from_parts(
-                convert::vec3(data.a),
-                convert::vec3(data.b),
-                convert::vec3(data.t0),
-                convert::vec3(data.t1),
-                crate::convert::segment(&data.segment),
-            )
-            .map(Piece)
-        })
+    /// [`Refusal::Line`] or [`Refusal::Arc`] for data no line or arc has.
+    pub fn from_data(data: &PieceData) -> Result<Self, Refusal> {
+        km::Piece::from_parts(data.a, data.b, data.t0, data.t1, data.segment).map(Piece)
     }
 
     /// The line's length; `None` for a bend.
-    ///
-    /// # Errors
-    /// A guarded kernel-call failure.
-    pub fn line_length(&self) -> Result<Option<f64>, Failure> {
-        query(|| Ok(self.0.line_length()))
+    #[must_use]
+    pub fn line_length(&self) -> Option<f64> {
+        self.0.line_length()
     }
 }
 
 /// One finite straight stock segment.
 ///
 /// # Errors
-/// [`Refusal::Line`] or a guarded kernel-call failure.
-pub fn line(a: Vec3, b: Vec3) -> Result<Piece, Failure> {
-    query(|| km::Piece::line(convert::vec3(a), convert::vec3(b)).map(Piece))
+/// [`Refusal::Line`].
+pub fn line(a: Vec3, b: Vec3) -> Result<Piece, Refusal> {
+    km::Piece::line(a, b).map(Piece)
 }
 
 /// One open spatial sketch arc, defined by its exact circle and terminal points.
 ///
 /// # Errors
-/// [`Refusal::Arc`] or a guarded kernel-call failure.
-pub fn spatial_arc(a: Vec3, b: Vec3, center: Vec3, normal: Vec3, radius: f64) -> Result<Piece, Failure> {
-    query(|| km::Piece::spatial_arc(convert::vec3(a), convert::vec3(b), convert::vec3(center), convert::vec3(normal), radius).map(Piece))
+/// [`Refusal::Arc`].
+pub fn spatial_arc(a: Vec3, b: Vec3, center: Vec3, normal: Vec3, radius: f64) -> Result<Piece, Refusal> {
+    km::Piece::spatial_arc(a, b, center, normal, radius).map(Piece)
 }
 
 /// A planar sketch line or arc, placed in the component's frame.
 ///
 /// # Errors
-/// [`Refusal::Line`], [`Refusal::Arc`] or a guarded kernel-call failure.
-pub fn planar(plane: &Plane, segment: &Seg2) -> Result<Piece, Failure> {
-    query(|| km::Piece::planar(&convert::plane(plane), &convert::seg2(segment)).map(Piece))
+/// [`Refusal::Line`], [`Refusal::Arc`].
+pub fn planar(plane: &Plane, segment: &Seg2) -> Result<Piece, Refusal> {
+    km::Piece::planar(plane, segment).map(Piece)
 }
 
 /// A retained exact line over its parameter interval.
 ///
 /// # Errors
-/// [`Refusal::Line`] or a guarded kernel-call failure.
-pub fn retained_line(start: Vec3, end: Vec3, interval: [f64; 2]) -> Result<Piece, Failure> {
-    query(|| km::Piece::retained_line(convert::vec3(start), convert::vec3(end), interval).map(Piece))
+/// [`Refusal::Line`].
+pub fn retained_line(start: Vec3, end: Vec3, interval: [f64; 2]) -> Result<Piece, Refusal> {
+    km::Piece::retained_line(start, end, interval).map(Piece)
 }
 
 /// Reverse curves as needed to traverse one open tangent chain in the supplied order.
 /// The caller's array is changed only on success.
 ///
 /// # Errors
-/// The kernel's path refusal or a guarded kernel-call failure.
-pub fn orient(pieces: &mut [Piece]) -> Result<(), Failure> {
+/// The kernel's path refusal.
+pub fn orient(pieces: &mut [Piece]) -> Result<(), Refusal> {
     if pieces.is_empty() || pieces.len() > 1000 {
-        return Err(Failure::Geometry(Refusal::Count));
+        return Err(Refusal::Count);
     }
     let mut path: Vec<km::Piece> = pieces.iter().map(|p| p.0).collect();
-    query(|| km::orient(&mut path))?;
+    km::orient(&mut path)?;
     for (p, oriented) in pieces.iter_mut().zip(path) {
         p.0 = oriented;
     }
@@ -137,18 +89,18 @@ pub fn orient(pieces: &mut [Piece]) -> Result<(), Failure> {
 
 /// Section axes with y as near world up as possible and the requested turn about the path.
 ///
-/// # Errors
-/// A guarded kernel-call failure. A degenerate direction has no axes.
-pub fn member_axes(direction: Vec3, turn: f64) -> Result<Option<(Vec3, Vec3)>, Failure> {
-    query(|| Ok(km::member_axes(convert::vec3(direction), turn).map(convert::record_pair)))
+/// A degenerate direction has no axes.
+#[must_use]
+pub fn member_axes(direction: Vec3, turn: f64) -> Option<(Vec3, Vec3)> {
+    km::member_axes(direction, turn)
 }
 
 /// The starting section plane, including its anchor offset and turn.
 ///
 /// # Errors
-/// [`Refusal::Frame`] or a guarded kernel-call failure.
-pub fn section_plane(first: &Piece, at: Vec2, turn: f64) -> Result<Plane, Failure> {
-    query(|| km::section_plane(&first.0, convert::vec2(at), turn).map(|f| convert::record_plane(&f)))
+/// [`Refusal::Frame`].
+pub fn section_plane(first: &Piece, at: Vec2, turn: f64) -> Result<Plane, Refusal> {
+    km::section_plane(&first.0, at, turn)
 }
 
 /// The section planes at both stock ends, carried through all bends. The final frame is
@@ -157,25 +109,25 @@ pub fn section_plane(first: &Piece, at: Vec2, turn: f64) -> Result<Plane, Failur
 /// `Vec2::ZERO` to obtain planes centred on the path endpoints.
 ///
 /// # Errors
-/// [`Refusal::Count`], [`Refusal::Frame`] or a guarded kernel-call failure.
-pub fn terminal_planes(path: &[Piece], at: Vec2, turn: f64) -> Result<[Plane; 2], Failure> {
+/// [`Refusal::Count`], [`Refusal::Frame`].
+pub fn terminal_planes(path: &[Piece], at: Vec2, turn: f64) -> Result<[Plane; 2], Refusal> {
     if path.is_empty() || path.len() > 1000 {
-        return Err(Failure::Geometry(Refusal::Count));
+        return Err(Refusal::Count);
     }
     let path: Vec<km::Piece> = path.iter().map(|p| p.0).collect();
-    query(|| km::terminal_planes(&path, convert::vec2(at), turn).map(|f| f.map(|f| convert::record_plane(&f))))
+    km::terminal_planes(&path, at, turn)
 }
 
 /// Check section clearance at every bend using its exact control-hull enclosure.
 ///
 /// # Errors
-/// The kernel's clearance refusal or a guarded kernel-call failure.
-pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Vec2, turn: f64) -> Result<(), Failure> {
+/// The kernel's clearance refusal.
+pub fn check_bend_clearance(path: &[Piece], region: &Region2, at: Vec2, turn: f64) -> Result<(), Refusal> {
     if path.is_empty() || path.len() > 1000 {
-        return Err(Failure::Geometry(Refusal::Count));
+        return Err(Refusal::Count);
     }
     let path: Vec<km::Piece> = path.iter().map(|p| p.0).collect();
-    query(|| km::check_bend_clearance(&path, &convert::region2(region), convert::vec2(at), turn))
+    km::check_bend_clearance(&path, region, at, turn)
 }
 
 #[cfg(test)]
@@ -201,9 +153,9 @@ mod tests {
         }
         let data = path[0].data();
         let moved = PieceData { a: v(0.0, 0.0, 5.0), ..data };
-        assert!(matches!(Piece::from_data(&moved), Err(Failure::Geometry(Refusal::Arc))));
+        assert!(matches!(Piece::from_data(&moved), Err(Refusal::Arc)));
         let data = path[1].data();
         let turned = PieceData { t0: -data.t1, ..data };
-        assert!(matches!(Piece::from_data(&turned), Err(Failure::Geometry(Refusal::Line))));
+        assert!(matches!(Piece::from_data(&turned), Err(Refusal::Line)));
     }
 }

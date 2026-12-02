@@ -10,25 +10,34 @@ use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceDat
 use solidcraft_kernel_api::Backend;
 
 /// Why a frame-stock path or its section can't be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PathRefusal {
     /// A line has no finite direction or has coordinates outside the model's range.
+    #[error("the line has no length or has invalid coordinates")]
     Line,
     /// The circle data do not define one finite open arc.
+    #[error("the arc needs a finite, open circular path")]
     Arc,
     /// No finite plane can be laid square to the starting tangent.
+    #[error("no plane square to the member")]
     Frame,
     /// Two consecutive curves do not meet; the index names the later curve.
+    #[error("curve {0} is not connected end to end in path order; pick the curves in order along the path")]
     Connection(usize),
     /// Two consecutive curves do not have the same tangent; the index names the later curve.
+    #[error("curve {0} is not tangent to the previous curve; draw a bend arc")]
     Tangency(usize),
     /// The path has no two distinct ends.
+    #[error("not supported yet: a continuous member must have two open ends")]
     Closed,
     /// The section reaches the bend axis; the index names that arc.
+    #[error("arc {0}: the bend radius is too small for the anchored profile")]
     Bend(usize),
     /// The section has no finite certified bound for bend clearance.
+    #[error("not supported yet: the profile has no certified bound for bend clearance")]
     Profile,
     /// The path is empty or longer than the kernel takes.
+    #[error("a member path needs 1 to 1000 curves")]
     Count,
 }
 

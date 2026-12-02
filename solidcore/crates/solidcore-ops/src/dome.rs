@@ -3,18 +3,18 @@
 //! ([`crate::dome`]); here the face goes and the cap is sewn onto the edges
 //! it leaves open, so the body stays closed.
 
-pub use crate::dome::{DomeRefusal, DomeShape};
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
 
 use solidcore::topology::Brep;
 
-use crate::dome::dome_cap;
-use solidcore_ops::body::Body;
-use solidcore_ops::error::status;
-use solidcore_ops::order::{self, Order};
-use solidcore_ops::session::with_body;
-use solidcore_ops::stitch::sew;
-use solidcore_ops::trim::remove_faces;
-use solidcore_ops::{Error, Result};
+use solidcore::topology::brep::dome::dome_cap;
+use crate::body::Body;
+use crate::error::status;
+use crate::order::{self, Order};
+use crate::session::with_body;
+use crate::stitch::sew;
+use crate::trim::remove_faces;
+use crate::{Error, Result};
 
 /// The dome of height `height` on record face `face` of `body`: `shape` is the cap's shape, and
 /// `reverse` would cut it into the body (not supported yet, so it is refused).

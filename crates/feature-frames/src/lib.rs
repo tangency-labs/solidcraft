@@ -3,7 +3,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-pub mod convert;
 pub mod gusset;
 pub mod ops;
 pub mod prism_member;
@@ -20,3 +19,16 @@ pub mod frames_backend;
 pub mod tube_cope_backend;
 pub mod frames_route;
 pub mod tube_cope_route;
+
+/// Why a frame helper refuses its input: the helper and the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{operation}: {reason}")]
+pub struct Refused {
+    /// The helper that refuses.
+    pub operation: &'static str,
+    /// Why.
+    pub reason: &'static str,
+}
+
+/// A frame helper's answer.
+pub type Result<T> = std::result::Result<T, Refused>;

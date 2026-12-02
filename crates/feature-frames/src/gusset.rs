@@ -8,59 +8,39 @@
 //! Piegl and Tiller, The NURBS Book, sections 1.4 and 7.3.
 //! Deviations: no upstream counterpart. Extent recursion is bounded to 24 halvings.
 
-use solidcore::error::{Result, SolidError};
-use solidcore::eval::Frame;
-use solidcore::math::det;
-use solidcore::math::{Transform, Vec2, Vec3};
-use solidcore::prism::profile::{self, Loop2, Region2, Seg2};
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_math::prelude::*;
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input("prism::gusset", reason)
+pub use crate::frame_data::{Dimensions, Placement};
+/// Exact material in the source face frame, and its placement in the author frame: the record's
+/// support ([`crate::frame_data::SupportData`]).
+pub use crate::frame_data::SupportData as Face;
+use crate::frames_api::GussetFailure;
+use solidcraft_kernel::KernelError;
+
+/// A gusset's refusal in its own words, or the kernel's error.
+pub type Error = GussetFailure<KernelError>;
+/// A gusset step's answer.
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn invalid(reason: &'static str) -> Error {
+    GussetFailure::Refused(reason.to_string())
 }
 
-/// Evaluated dimensions in millimetres.
-#[derive(Clone, Copy, Debug)]
-pub struct Dimensions {
-    /// Length on the first support.
-    pub leg1: f64,
-    /// Length on the second support.
-    pub leg2: f64,
-    /// Plate thickness.
-    pub thickness: f64,
-    /// Inner corner relief.
-    pub relief: f64,
-    /// Outer tip clipping.
-    pub clip: f64,
-    /// Signed offset along the joint.
-    pub offset: f64,
+/// The vector `v` under the row-vector affine map `m` (rows 0-2 the images of x, y and z).
+fn map_vector(m: &[[f64; 4]; 4], v: Vec3) -> Vec3 {
+    let [tx, ty, tz, _] = m;
+    Vec3::new(v.x * tx[0] + v.y * ty[0] + v.z * tz[0], v.x * tx[1] + v.y * ty[1] + v.z * tz[1], v.x * tx[2] + v.y * ty[2] + v.z * tz[2])
 }
 
-/// The plate's side of the joint plane.
-#[derive(Clone, Copy, Debug)]
-pub enum Placement {
-    /// Half the thickness on either side.
-    Center,
-    /// All thickness on the positive side.
-    Positive,
-    /// All thickness on the negative side.
-    Negative,
-}
-
-/// Exact material in the source face frame, and its placement in the author frame.
-#[derive(Clone, Debug)]
-pub struct Face {
-    /// Support plane in author coordinates.
-    pub plane: Frame,
-    /// Frame of the face regions.
-    pub source: Frame,
-    /// Trimmed material, including holes.
-    pub regions: Vec<Region2>,
-    /// Author coordinates to the source body.
-    pub to_source: Transform,
-    /// Source body coordinates to the author.
-    pub to_author: Transform,
-    /// Planar boolean tolerance in millimetres.
-    pub tolerance: f64,
+/// The point `p` under the row-vector affine map `m` (row 3 the translation).
+fn map_point(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
+    let [tx, ty, tz, td] = m;
+    Vec3::new(
+        td[0] + p.x * tx[0] + p.y * ty[0] + p.z * tz[0],
+        td[1] + p.x * tx[1] + p.y * ty[1] + p.z * tz[1],
+        td[2] + p.x * tx[2] + p.y * ty[2] + p.z * tz[2],
+    )
 }
 
 /// A contact strip in one support's region coordinates.
@@ -74,7 +54,7 @@ pub struct Contact {
 /// Exact profile and extrusion levels, with the two required contacts.
 pub struct Plan {
     /// The profile frame in author coordinates.
-    pub plane: Frame,
+    pub plane: Plane,
     /// Plate outline.
     pub profile: Region2,
     /// Lower extrusion level.
@@ -86,9 +66,9 @@ pub struct Plan {
 }
 
 /// Check that split support faces share the first face's plane.
-pub fn same_plane(first: &Frame, other: &Frame, size: f64, tolerance: f64) -> Result<()> {
-    let (o, _, _, n) = profile::axes(first);
-    let (other_o, _, _, other_n) = profile::axes(other);
+pub fn same_plane(first: &Plane, other: &Plane, size: f64, tolerance: f64) -> Result<()> {
+    let (o, n) = (first.origin, first.normal());
+    let (other_o, other_n) = (other.origin, other.normal());
     let tilt = other_n.cross(n).length() * size.max(1.0);
     if !tilt.is_finite() || tilt > tolerance || (other_o - o).dot(n).abs() > tolerance {
         return Err(invalid("gusset support's faces don't lie in one plane"));
@@ -97,14 +77,15 @@ pub fn same_plane(first: &Frame, other: &Frame, size: f64, tolerance: f64) -> Re
 }
 
 /// Project a saved support pick onto the current exact support plane.
-pub fn support_pick(plane: &Frame, at: Vec3) -> Vec3 {
-    let (origin, _, _, normal) = profile::axes(plane);
-    solidcore::geom::geom_utility::p1::point_project_to_plane(at, origin, normal)
+pub fn support_pick(plane: &Plane, at: Vec3) -> Vec3 {
+    let normal = plane.normal();
+    let k = (at - plane.origin).dot(normal) / normal.dot(normal);
+    at - normal * k
 }
 
 /// Signed area from the kernel's existing certified Green integral.
 pub fn loop_signed_area(lp: &Loop2) -> Result<f64> {
-    lp.signed_area().map(|area| area.value)
+    solidcraft_kernel::affine::loop_signed_area(lp).map(|area| area.value).map_err(|e| GussetFailure::Refused(e.0))
 }
 
 /// Orient exact segments without replacing any curved boundary.
@@ -154,10 +135,10 @@ fn finite2(p: Vec2) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
 fn polar(t: f64) -> Vec2 {
-    Vec2::new(det::cos(t), det::sin(t))
+    Vec2::new(t.cos(), t.sin())
 }
 fn angle(p: Vec2) -> f64 {
-    det::atan2(p.y, p.x)
+    p.y.atan2(p.x)
 }
 fn seg_ends(s: &Seg2) -> (Vec2, Vec2) {
     (s.start(), s.end())
@@ -170,7 +151,7 @@ fn bezier_form(s: &Seg2) -> Result<Option<Vec<(Vec2, f64)>>> {
         Seg2::Cubic { p0, p1, p2, p3 } => [*p0, *p1, *p2, *p3].map(|p| (p, 1.)).to_vec(),
         Seg2::Conic { a, apex, b, w } => vec![(*a, 1.), (*apex, *w), (*b, 1.)],
         Seg2::Bezier { n, p } => {
-            if usize::from(*n) > profile::MAX_BEZIER_DEGREE {
+            if usize::from(*n) > MAX_BEZIER_DEGREE {
                 return Err(invalid("gusset support edge's Bézier degree is past 9"));
             }
             p.iter().take(usize::from(*n) + 1).map(|p| (*p, 1.)).collect()
@@ -254,11 +235,17 @@ pub(crate) fn scalar_extent(h: Vec<(f64, f64)>, depth: u32) -> Result<(f64, f64)
     Ok((l1.min(l2), h1.max(h2)))
 }
 
-impl Face {
+/// Where a support's material lies along a direction.
+trait Along {
+    fn along(&self, d: Vec3) -> (Vec2, f64);
+    fn interval(&self, d: Vec3) -> Result<(f64, f64)>;
+}
+
+impl Along for Face {
     fn along(&self, d: Vec3) -> (Vec2, f64) {
-        let ds = self.to_source.transform_vector(d);
-        let (origin, x, y, _) = profile::axes(&self.source);
-        let k = self.to_author.transform_point(origin).dot(d);
+        let ds = map_vector(&self.frames.to_source, d);
+        let Plane { origin, x, y } = self.frames.source;
+        let k = map_point(&self.frames.to_author, origin).dot(d);
         (Vec2::new(x.dot(ds), y.dot(ds)), k)
     }
     fn interval(&self, d: Vec3) -> Result<(f64, f64)> {
@@ -286,7 +273,7 @@ fn contact(face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2
     if to <= from {
         return Err(invalid("gusset contact was consumed by the relief/clipping"));
     }
-    let to_uv = |p| profile::to_local(&face.source, face.to_source.transform_point(p));
+    let to_uv = |p| face.frames.source.to_local(map_point(&face.frames.to_source, p));
     let points = [
         to_uv(origin + leg * from + direction * start),
         to_uv(origin + leg * to + direction * start),
@@ -315,8 +302,8 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     if r < 0.0 || c < 0.0 || r + c >= l1 || r + c >= l2 {
         return Err(invalid("relief and clipping must be nonnegative and together shorter than each leg"));
     }
-    let (ao, _, _, n1) = profile::axes(&a.plane);
-    let (bo, _, _, n2) = profile::axes(&b.plane);
+    let (ao, n1) = (a.frames.plane.origin, a.frames.plane.normal());
+    let (bo, n2) = (b.frames.plane.origin, b.frames.plane.normal());
     let dot = n1.dot(n2);
     let denom = 1.0 - dot * dot;
     if !denom.is_finite() || denom < 1e-8 {
@@ -345,7 +332,7 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     let x = unit(u).ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let n = unit(x.cross(direction.cross(u))).ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let y = unit(n.cross(x)).ok_or_else(|| invalid("gusset plane is degenerate"))?;
-    let plane = Frame { origin: [origin.x, origin.y, origin.z], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] };
+    let plane = Plane { origin, x, y };
     let (p1, p2) = (u * l1, v * l2);
     let diagonal = p2 - p1;
     let distance = diagonal.length();
@@ -372,5 +359,6 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
 
 #[cfg(test)]
 pub(crate) fn conic_share(w: f64) -> Result<f64> {
-    profile::conic_factor(w).map(|(value, _)| value).ok_or_else(|| invalid("gusset support edge has a conic weight that isn't positive"))
+    // The kernel's own closed form, tested here since it left the kernel's prism tests.
+    solidcore::prism::profile::conic_factor(w).map(|(value, _)| value).ok_or_else(|| invalid("gusset support edge has a conic weight that isn't positive"))
 }
