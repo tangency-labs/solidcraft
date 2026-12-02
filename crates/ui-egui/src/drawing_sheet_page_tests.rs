@@ -3047,6 +3047,85 @@ fn parts_list_panel_refuses_hostile_values_without_a_step() {
     unchanged(&mut h, "no column shown");
 }
 
+/// Removing and adding a column are one undo step each, at once, and what is typed for the other
+/// columns stays with them: the fields follow columns by name, not by place.
+#[test]
+fn parts_list_panel_adds_and_removes_columns_keeping_what_is_typed() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    retype(&mut h, "drawing:parts_list:column:name:width", "40");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:column:mass:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "a remove is one step");
+    let names = |h: &Harness| table_of(h, id).table.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert!(!names(&h).iter().any(|n| n == "mass"), "{:?}", names(&h));
+    h.step(&json!({"click": {"handle": "dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget("MASS").is_some(), "the removed field is offered again");
+    h.step(&json!({"widget": "PART NUMBER"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 2, "an add is one step");
+    h.step(&json!({"click": {"handle": "dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget("PART NUMBER").is_none(), "a field shown isn't offered");
+    h.step(&json!({"widget": "New column…"})).unwrap();
+    h.frames(2);
+    retype(&mut h, "drawing:parts_list:new_column:property", "Weld process");
+    h.step(&json!({"widget": "Add"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 3);
+    let added = table_of(&h, id).table.columns.last().cloned().unwrap();
+    assert_eq!((added.name.as_str(), added.heading.as_str()), ("weld_process", "WELD PROCESS"));
+    assert!(table_of(&h, id).table.columns.iter().find(|c| c.name == "name").unwrap().width_mm.is_none(), "nothing typed is sent yet");
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    let after = table_of(&h, id).table;
+    assert_eq!(after.columns.iter().find(|c| c.name == "name").unwrap().width_mm, Some(40.0), "the typed width stays with its column");
+    assert!(after.columns.iter().filter(|c| c.name != "name").all(|c| c.width_mm.is_none()), "{:?}", after.columns);
+    assert_eq!(h.app.session.undo.len(), steps + 4);
+}
+
+/// A removed column takes its overrides and text filters along, in the same step; the last printed
+/// column can't be removed, so a click on it changes nothing.
+#[test]
+fn parts_list_panel_removes_a_column_with_its_overrides_and_keeps_the_last_printed_one() {
+    use solidcraft_engine::geom::table::{Override, TextFilter};
+
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    let table = solidcraft_engine::doc::ids::encode(id);
+    let inspected = h.app.run("drawing.table.inspect", json!({"table": table})).unwrap();
+    let row = inspected["rows"][0]["key"].as_str().unwrap().to_string();
+    let mut named = table_of(&h, id).table;
+    named.overrides = vec![Override { row, column: "material".into(), text: "S355".into() }];
+    named.filter.text = vec![TextFilter { column: "material".into(), contains: "S".into() }];
+    let set = json!({"overrides": named.overrides, "filter": named.filter});
+    h.app.run("drawing.table.edit", json!({"table": table, "set": set})).unwrap();
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:column:material:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    let after = table_of(&h, id).table;
+    assert!(after.overrides.is_empty() && after.filter.text.is_empty(), "{after:?}");
+
+    let mut only = after.clone();
+    for column in only.columns.iter_mut().filter(|c| c.name != "item") {
+        column.printed = false;
+    }
+    h.app.run("drawing.table.edit", json!({"table": table, "set": {"columns": only.columns}})).unwrap();
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:column:item:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps, "no step");
+    assert!(table_of(&h, id).table.columns.iter().any(|c| c.name == "item" && c.printed));
+    h.step(&json!({"click": {"handle": "drawing:parts_list:column:mass:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "a column not printed can go");
+}
+
 /// A double-click on a placed list opens its panel with live fields.
 #[test]
 fn a_double_click_opens_the_parts_list_panel() {

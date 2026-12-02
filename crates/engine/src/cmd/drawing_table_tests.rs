@@ -181,18 +181,7 @@ fn a_parts_list_starts_without_a_finish_column_and_prints_the_finish_once_added(
     s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
     let sheet = sheet_of(&s);
     let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
-    let words = |s: &Session| {
-        let d = s.drawing("test").unwrap().clone();
-        let table = d.tables.by_id(list).unwrap();
-        let lettering = PaperFonts::new(&d.font, &d.language, true);
-        let placed = place(s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
-        std::iter::once(&placed.layout.heading)
-            .chain(&placed.layout.rows)
-            .flat_map(|row| &row.cells)
-            .flat_map(|cell| &cell.lines)
-            .map(|line| line.text.clone())
-            .collect::<Vec<String>>()
-    };
+    let words = |s: &Session| printed_words(s, list);
     let before = words(&s);
     assert!(!before.iter().any(|w| w == "FINISH" || w == "Zinc plate" || w == "Powder coat, RAL 9005, matt"), "{before:?}");
     assert!(!s.drawing("test").unwrap().tables.by_id(list).unwrap().table.columns.iter().any(|c| c.name == "finish"));
@@ -664,4 +653,75 @@ fn a_view_that_cant_be_numbered_still_places_its_list() {
     assert!(reply["warnings"][0].as_str().is_some_and(|w| w.contains("can still move")), "{reply}");
     assert!(s.doc.assembly.item_numbers.is_empty());
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// Every word list `list` prints, its heading's first.
+fn printed_words(s: &Session, list: u64) -> Vec<String> {
+    let d = s.drawing("test").unwrap().clone();
+    let table = d.tables.by_id(list).unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    std::iter::once(&placed.layout.heading)
+        .chain(&placed.layout.rows)
+        .flat_map(|row| &row.cells)
+        .flat_map(|cell| &cell.lines)
+        .map(|line| line.text.clone())
+        .collect()
+}
+
+/// A weld's process, filler, NDT, quality level and WPS are free properties, and each prints in a
+/// column added for it (@ConstantijnCrijnen's check on #19430): inspect lists the field names the
+/// rows have, the columns come from `column_for_property`, one edit adds them (one undo step), and
+/// they survive a save and an open. `without_column` then removes one with the override that names
+/// it, in one step again.
+#[test]
+fn weld_properties_print_in_columns_added_for_them() {
+    use solidcraft_doc::drawing::table::{column_for_property, without_column};
+    let mut s = assembly();
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    let weld = json!({"Weld process": "GMAW (135)", "Filler": "G3Si1", "NDT": "VT 100%, MT 10%", "Quality level": "ISO 5817 B", "WPS": "WPS-014"});
+    s.execute("component.metadata.set", &json!({"component": "Plate", "properties": weld})).unwrap();
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let fields: Vec<String> = serde_json::from_value(inspected(&mut s, list)["fields"].clone()).unwrap();
+    let keys = ["Weld process", "Filler", "NDT", "Quality level", "WPS"];
+    for key in keys.iter().chain(&["item", "part_number", "quantity"]) {
+        assert!(fields.iter().any(|f| f == key), "{key} in {fields:?}");
+    }
+    assert!(!fields.iter().any(|f| f == BALLOONED), "the editor's own field isn't offered: {fields:?}");
+    assert!(fields.windows(2).all(|w| w[0] < w[1]), "sorted, each once: {fields:?}");
+    let mut table = s.drawing("test").unwrap().tables.by_id(list).unwrap().table.clone();
+    for key in keys {
+        let taken: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        let column = column_for_property(key, &key.to_uppercase(), &taken);
+        table.columns.push(column);
+    }
+    let steps = s.undo.len();
+    run(&mut s, EDIT, json!({"table": ids::encode(list), "set": {"columns": table.columns}}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let shown = printed_words(&s, list);
+    for word in ["WELD PROCESS", "GMAW (135)", "FILLER", "G3Si1", "NDT", "VT 100%, MT 10%", "QUALITY LEVEL", "ISO 5817 B", "WPS", "WPS-014"] {
+        assert!(shown.iter().any(|w| w == word), "{word} in {shown:?}");
+    }
+    let folder = crate::tests::Folder::new("parts-list-weld-columns");
+    run(&mut s, "file.save", json!({"path": folder.path("welded.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("welded.sc")}));
+    run(&mut opened, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(printed_words(&opened, list), shown, "as saved");
+    // An override on the process column, then the column removed with it.
+    let row = inspected(&mut opened, list)["rows"][0]["key"].as_str().unwrap().to_string();
+    let over = json!([{"row": row, "column": "weld_process", "text": "GTAW (141)"}]);
+    run(&mut opened, EDIT, json!({"table": ids::encode(list), "set": {"overrides": over}}));
+    let table = opened.drawing("test").unwrap().tables.by_id(list).unwrap().table.clone();
+    let removed = without_column(&table, "weld_process");
+    let steps = opened.undo.len();
+    let set = json!({"columns": removed.columns, "overrides": removed.overrides, "filter": removed.filter});
+    run(&mut opened, EDIT, json!({"table": ids::encode(list), "set": set}));
+    assert_eq!(opened.undo.len(), steps + 1, "one undo step");
+    let shown = printed_words(&opened, list);
+    assert!(!shown.iter().any(|w| w == "WELD PROCESS" || w == "GMAW (135)" || w == "GTAW (141)"), "{shown:?}");
+    assert!(shown.iter().any(|w| w == "WPS-014"), "the other columns stay: {shown:?}");
 }

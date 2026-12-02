@@ -361,3 +361,77 @@ fn the_tables_cap_holds() {
     d.tables.reverse();
     assert!(d.validate().unwrap_err().to_string().contains("by id"));
 }
+
+/// Removing a column takes the overrides and text filters that name it along, so the table stays one
+/// `Table::validate` accepts; a name the table doesn't have changes nothing.
+#[test]
+fn a_removed_column_takes_its_overrides_and_filters_along() {
+    let mut table = Kind::PartsList(parts_list(MassFormat::default())).default_table();
+    table.overrides = vec![
+        table::Override { row: "1".into(), column: "material".into(), text: "S355".into() },
+        table::Override { row: "1".into(), column: "name".into(), text: "Plate".into() },
+    ];
+    table.filter.text = vec![table::TextFilter { column: "material".into(), contains: "S".into() }];
+    let removed = without_column(&table, "material");
+    assert!(removed.columns.iter().all(|c| c.name != "material"), "{:?}", removed.columns);
+    assert_eq!(removed.overrides.len(), 1, "the other column's override stays");
+    assert!(removed.filter.text.is_empty());
+    removed.validate().unwrap();
+    assert_eq!(without_column(&table, "no_such_column"), table);
+}
+
+/// A new column for a property gets a snake case name from its heading that no other column has:
+/// `_2`, `_3` on a clash, `column_N` when the heading has no ASCII letter or digit, a letter first,
+/// and at most 64 bytes. It prints the row field it is given, left-aligned, as wide as its text.
+#[test]
+fn a_property_columns_name_comes_from_its_heading() {
+    let named = |heading: &str, taken: &[&str]| column_for_property("Some key", heading, taken).name;
+    assert_eq!(named("Weld process", &[]), "weld_process");
+    assert_eq!(named("Weld process", &["weld_process"]), "weld_process_2");
+    assert_eq!(named("Weld process", &["weld_process", "weld_process_2"]), "weld_process_3");
+    assert_eq!(named("  NDT -- class (ISO 5817) ", &[]), "ndt_class_iso_5817");
+    assert_eq!(named("焊接工艺", &[]), "column_1");
+    assert_eq!(named("焊接工艺", &["column_1"]), "column_2");
+    assert_eq!(named("2nd standard", &[]), "column_2nd_standard");
+    let long = named(&"Welding procedure specification ".repeat(8), &[]);
+    assert!(long.len() <= 64 && !long.ends_with('_'), "{long}");
+    let column = column_for_property("Weld process", "WELD PROCESS", &[]);
+    assert_eq!(column.heading, "WELD PROCESS");
+    assert!(column.printed && column.width_mm.is_none() && column.align == HAlign::Left);
+    assert_eq!(column.content, Content(vec![Part::Field { source: Source::Row, key: "Weld process".into(), format: Format::default() }]));
+}
+
+/// Whatever the heading and however many names are taken, the name keeps the table's rule: a table
+/// with the new column added passes `Table::validate` while it has room for one.
+#[test]
+fn a_property_columns_name_always_keeps_the_tables_rule() {
+    let hostile =
+        ["", " ", "_", "9", "___a___", "ß", "Ⅻ", "a\u{0301}", "😀 weld", "WELD/FILLER (mm²)", "x".repeat(300).as_str(), "Ä".repeat(70).as_str()]
+            .map(str::to_string);
+    for heading in hostile.iter().chain(["Weld process".to_string()].iter()) {
+        let mut table = Kind::PartsList(parts_list(MassFormat::default())).default_table();
+        // Up to the 64-column limit, every new one named from the same heading.
+        while table.columns.len() < table::MAX_COLUMNS {
+            let taken: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+            let column = column_for_property("Filler", heading, &taken);
+            table.columns.push(column);
+            table.validate().unwrap_or_else(|e| panic!("{heading:?} gave {:?}: {e}", table.columns.last().map(|c| &c.name)));
+        }
+    }
+}
+
+/// The built-in fields a parts list column can read, with the heading and alignment a new column of
+/// each starts with: the list's default columns use the same ones.
+#[test]
+fn a_parts_lists_built_in_fields_start_their_columns() {
+    let defaults = Kind::PartsList(parts_list(MassFormat::default())).default_table();
+    for column in defaults.columns.iter().filter(|c| c.printed) {
+        assert_eq!(parts_list_field(&column.name).as_ref(), Some(column), "{}", column.name);
+    }
+    for key in ["part_number", "revision", "finish"] {
+        let column = parts_list_field(key).unwrap();
+        assert!(column.printed && column.name == key && !column.heading.is_empty(), "{column:?}");
+    }
+    assert_eq!(PARTS_LIST_FIELDS.len(), 9);
+    assert!(parts_list_field("weld_process").is_none() && parts_list_field(BALLOONED).is_none());
+}
