@@ -2480,6 +2480,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
         curve: "c1".into(),
         x,
         y,
+        z: None,
         start,
         end,
         tolerance: 0.01,
