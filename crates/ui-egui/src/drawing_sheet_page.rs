@@ -755,6 +755,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
     }
+    let placing_centre_mark = owns_tools && crate::drawing_workspace::placing_centre_mark(app);
+    if placing_centre_mark && let Some(point) = on_paper {
+        // One mark for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
     let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
     if placing_tag && let Some(point) = on_paper {
         // One tag for a double-click, not one for each of its clicks.
@@ -769,7 +775,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || placing_balloon || placing_tag || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing || placing_note || placing_dimension || placing_balloon || placing_centre_mark || placing_tag || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,

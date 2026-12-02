@@ -19,7 +19,9 @@ use crate::{Result, Session};
 
 // Paper millimetres, independent of view scale. A future drawing style owns these choices.
 const WIDTH_MM: f64 = 0.18;
-const AUTO_OVERSHOOT_MM: f64 = 2.0;
+/// How far a centre mark reaches beyond its circle, on paper: automatic marks' and the Center Mark
+/// tool's.
+pub const CENTRE_MARK_OVERSHOOT_MM: f64 = 2.0;
 fn apart_why(apart: &str) -> String {
     format!("not supported yet: automatic centre marks on {apart}")
 }
@@ -153,7 +155,7 @@ pub(super) fn groups(
                 })
                 .map(|mark| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
-                    let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM);
+                    let result = group(*id, centre, mark.radius * frame.scale().factor(), CENTRE_MARK_OVERSHOOT_MM);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect())

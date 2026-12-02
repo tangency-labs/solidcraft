@@ -12,6 +12,7 @@ use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
 pub(crate) mod balloon;
+pub(crate) mod centre_mark;
 pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
@@ -332,6 +333,10 @@ pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::RevisionTag(None))
 }
 
+pub(crate) fn placing_centre_mark(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::CentreMark)
+}
+
 pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Balloon(None))
 }
@@ -535,6 +540,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.note" => "drawing.note.add",
         "drawing.parts_list" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
+        "drawing.centre_mark" => "drawing.center_mark.add",
         "drawing.revision.tag.add.planned" => "drawing.revision.tag.add",
         command => command,
     };
@@ -1462,6 +1468,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
         }
+    } else if placing_centre_mark(app) {
+        centre_mark::panel(app, ui);
     } else if placing_balloon(app) {
         balloon::panel(app, ui);
     } else if let Some(Tool::Balloon(Some(placed))) = app.drawing_workspace.options {
