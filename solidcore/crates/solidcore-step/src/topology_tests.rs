@@ -6474,21 +6474,65 @@ fn cube_with_its_top_plane_lifted(lift: f64, uncertainty: f64) -> p21::Exchange 
 /// tests (#1 and #3), as on the NIST CTC files (offset 1.3 times the tolerance printed). Here
 /// the cube's top PLANE lies `lift` above its top edges, a hundred times what the file states,
 /// so only the edges' own gap can cover the corners: each of the four top corners lies `lift`
-/// off the top face and needs a record tolerance past four times that.
+/// off the top face and needs a record tolerance past four times that; the cover is at most
+/// `CHECKED_GAP_FACTOR` x `VERTEX_GAP_MARGIN` (6) times the edge's gap at its end, `lift`. The
+/// bottom four corners lie on all their faces and keep the file's tolerance.
 #[test]
 fn a_vertex_on_an_edge_off_its_face_covers_its_gap_from_the_face() {
+    use crate::assembly::{CHECKED_GAP_FACTOR, VERTEX_GAP_MARGIN};
     for (lift, uncertainty) in [(1e-3, 1e-5), (1e-2, 1e-4)] {
         let s = one_solid(&cube_with_its_top_plane_lifted(lift, uncertainty));
-        let top: Vec<&solidcore_record::brep::Vertex> = s.brep.vertices.iter().filter(|v| v.point[2] > 5.0).collect();
-        assert_eq!(top.len(), 4);
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+        let (top, bottom): (Vec<_>, Vec<_>) = s.brep.vertices.iter().partition(|v| v.point[2] > 5.0);
+        assert_eq!((top.len(), bottom.len()), (4, 4));
         for v in top {
-            assert!(v.tolerance > crate::assembly::CHECKED_GAP_FACTOR * lift, "{lift}: {:?}", v);
+            assert!(v.tolerance > CHECKED_GAP_FACTOR * lift, "{lift}: {v:?}");
+            assert!(v.tolerance <= CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * lift * (1.0 + 1e-9), "{lift}: {v:?}");
         }
+        for v in bottom {
+            assert_eq!(v.tolerance, uncertainty, "{lift}: {v:?}");
+        }
+        assert!(s.notes.iter().any(|n| n.starts_with("4 vertices at the ends of edges off their faces")), "{:?}", s.notes);
         // Trusted, so the kernel's healer leaves the tolerances as the reader made them.
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{lift}: {report}");
     }
+}
+
+/// tangency-labs/solidcore#3508 on a round: a cylinder of radius 5 and height 10 whose top PLANE
+/// is written `lift` above its top circle, in a file stating 1e-5 mm. The top circle is a closed
+/// edge on the cylinder's NURBS form, its one vertex on the seam the side uses twice; that vertex
+/// lies `lift` off the top face, and the circle `lift` off it along its whole length, so the
+/// vertex needs a record tolerance past four times `lift`. The bottom vertex lies on its faces
+/// and keeps the file's tolerance.
+#[test]
+fn a_vertex_on_a_circle_off_its_cap_covers_its_gap_from_the_cap() {
+    use crate::assembly::{CHECKED_GAP_FACTOR, VERTEX_GAP_MARGIN};
+    let lift = 1e-3;
+    let mut w = W::default();
+    let c = cylinder(&mut w, [1.0, 2.0], 5.0, [0.0, 10.0]);
+    let side_face = side(&mut w, &c, true);
+    let ob = w.oe(c.circles[0], false);
+    let bottom_bound = w.bound(&[ob], true, true);
+    let bottom_plane = w.plane([1.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bottom = w.face(&[bottom_bound], bottom_plane, false);
+    let ot = w.oe(c.circles[1], true);
+    let top_bound = w.bound(&[ot], true, true);
+    let top_plane = w.plane([1.0, 2.0, 10.0 + lift], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top = w.face(&[top_bound], top_plane, true);
+    let shell = closed_shell(&mut w, &[bottom, side_face, top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('lifted cap',#{shell})"));
+    let s = one_solid(&w.file_with_uncertainty(&[solid], 1e-5));
+    assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2]);
+    let (top, bottom): (Vec<_>, Vec<_>) = s.brep.vertices.iter().partition(|v| v.point[2] > 5.0);
+    assert_eq!((top.len(), bottom.len()), (1, 1));
+    assert!(top[0].tolerance > CHECKED_GAP_FACTOR * lift, "{:?}", top[0]);
+    assert!(top[0].tolerance <= CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * lift * (1.0 + 1e-9), "{:?}", top[0]);
+    assert_eq!(bottom[0].tolerance, 1e-5, "{:?}", bottom[0]);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
 }
 
 /// #21738: a closed shell written consistently but facing inward (the outer shell of a solid
