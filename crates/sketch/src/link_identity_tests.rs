@@ -1234,6 +1234,28 @@ fn named_multi_loop_face_keeps_ids_across_large_relative_resize_and_refuses_dept
     assert_eq!(rsk.points, swapped.points);
     assert_eq!(rsk.curves, swapped.curves);
 
+    // A 180-degree rotated + resized re-read of a named rectangular ring keeps each edge's own
+    // name and moves its points to the rotated coordinates instead of swapping opposite edges.
+    let rot180 = |g: Vec<LinkGeom>| -> Vec<LinkGeom> {
+        g.into_iter()
+            .map(|c| match c {
+                LinkGeom::Line(a, b) => LinkGeom::Line(a * -1.0, b * -1.0),
+                other => other,
+            })
+            .collect()
+    };
+    let mut rot_sk = Sketch::new();
+    let rot0 = ring(true, 10.0, 9.9);
+    let rot_link = rot_sk.add_link(LinkKind::Project, face(), &rot0).unwrap();
+    rot_sk.set_link_curve_edges(&rot_link, &rot0, &ring_names);
+    let rot_first = rot_sk.link_curves(&rot_link)[0];
+    let rot1 = rot180(ring(true, 12.0, 2.0));
+    assert_eq!(rot_sk.update_link_named(&rot_link, &rot1, &ring_names).map_err(|e| e.to_string()), Ok(false));
+    assert_eq!(rot_sk.link(&rot_link).unwrap().curve_edges, ring_names);
+    let CurveKind::Line { a: ra, b: rb } = rot_sk.curves[rot_first].kind else { panic!() };
+    let LinkGeom::Line(ea, eb) = rot1[0] else { panic!() };
+    assert!(rot_sk.points[ra].pos.dist(ea) < 1e-9 && rot_sk.points[rb].pos.dist(eb) < 1e-9);
+
     // Two named sibling holes that rotate to new positions (ambiguous without names) keep their
     // respective identities.
     let hole_names: Vec<String> = ["o0", "o1", "o2", "o3", "h_left", "h_right"].map(String::from).to_vec();
