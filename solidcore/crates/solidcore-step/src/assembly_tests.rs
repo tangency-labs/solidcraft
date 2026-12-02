@@ -1694,16 +1694,22 @@ fn ball_cut_flat(sides: usize) -> (Assembly<'static>, usize) {
 
 /// The check that a flat settles the loop's way round only decides whether a face is completed,
 /// so a flat whose exact pcurves can't be made leaves the face as read instead of failing the
-/// import (#25133). The pcurve maker takes at most 100 000 edge uses on a face (`MAX_USES` in
+/// pass (#25133). The pcurve maker takes at most 100 000 edge uses on a face (`MAX_USES` in
 /// `solidcore::eval::pcurve`); a hole of 100 001 sides puts the flat past it, and its pcurves
-/// come back `TooLarge`. The same ball with a square hole is completed, so the check is reached.
+/// come back `TooLarge`. A flat with a bound on an edge the assembly doesn't have settles
+/// nothing either. The same ball with a square hole is completed, so the check is reached.
 #[test]
 fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     let shells = vec![vec![(0, true), (1, true)]];
     let (mut asm, _) = ball_cut_flat(4);
     assert_eq!(asm.complete_outsides(&shells), Ok(1), "a square hole: the flat settles the loop");
+    let (mut asm, ball) = ball_cut_flat(4);
+    asm.faces[1].loops.push(Bound::Edges(vec![(u32::MAX, true)]));
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
+    assert_eq!(asm.complete_outsides(&shells), Ok(0), "an edge missing on the flat: nothing completed, nothing refused");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
     let (mut asm, ball) = ball_cut_flat(100_001);
-    let before = asm.faces[ball].loops.clone();
+    let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
     assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
-    assert_eq!(asm.faces[ball].loops, before, "the sphere face keeps its loop as read");
+    assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
