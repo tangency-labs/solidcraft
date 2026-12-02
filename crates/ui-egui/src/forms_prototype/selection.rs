@@ -567,7 +567,7 @@ fn valid_region_owned(app: &SolveApp, found: &BTreeSet<Element>, owners: Option<
 }
 fn report_region_error(app: &mut SolveApp, error: String) {
     app.forms_prototype.region_jobs.error = Some(error.clone());
-    app.set_status(solidcraft_ui_text::format("forms.prototype.region_failed", &[("error", &error)]), true);
+    app.set_status(tr!("forms.prototype.region_failed", error = &error), true);
 }
 fn finish_region(app: &mut SolveApp, proj: &Proj, drag: RegionDrag, result: RegionResult) {
     if !drag.current(app, proj) {
@@ -579,7 +579,7 @@ fn finish_region(app: &mut SolveApp, proj: &Proj, drag: RegionDrag, result: Regi
         }
         BTreeSet::new()
     } else if drag.exceeded {
-        let error = app.tr("forms.prototype.region_limit").to_owned();
+        let error = tr!(app, "forms.prototype.region_limit").to_owned();
         report_region_error(app, error);
         return;
     } else {
@@ -591,7 +591,7 @@ fn finish_region(app: &mut SolveApp, proj: &Proj, drag: RegionDrag, result: Regi
             }
         };
         if !valid_region(app, &found) {
-            let error = app.tr("forms.prototype.region_invalid").to_owned();
+            let error = tr!(app, "forms.prototype.region_invalid").to_owned();
             report_region_error(app, error);
             return;
         }
@@ -659,7 +659,7 @@ fn poll_region_jobs(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, flag: 
     let result = app.forms_prototype.region_jobs.pending.as_ref().map(|pending| pending.done.try_recv());
     let result = match result {
         Some(Ok(result)) => Some(result),
-        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(Err(app.tr("forms.prototype.region_worker_lost").to_owned())),
+        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(Err(tr!(app, "forms.prototype.region_worker_lost").to_owned())),
         _ => None,
     };
     if let Some(result) = result
@@ -753,7 +753,7 @@ fn release_region(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, mut drag
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        let error = app.tr("forms.prototype.region_browser_unavailable").to_owned();
+        let error = tr!(app, "forms.prototype.region_browser_unavailable").to_owned();
         finish_region(app, proj, drag, Err(error));
     }
 }
@@ -824,7 +824,7 @@ pub(super) fn show_region_status(app: &SolveApp, ui: &mut egui::Ui) {
         let waiting = jobs.queued.is_some() || jobs.pending.as_ref().is_some_and(|pending| pending.stop.cancelled());
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(app.tr(if waiting { "forms.prototype.region_waiting" } else { "forms.prototype.region_busy" }));
+            ui.label(if waiting { tr!(app, "forms.prototype.region_waiting") } else { tr!(app, "forms.prototype.region_busy") });
         });
     }
 }
@@ -935,7 +935,7 @@ mod tests {
         drag.exceeded = true;
         release_region(&mut app, &egui::Context::default(), &proj, drag);
         assert_eq!(app.forms_prototype.elements, [Element::Face(0)].into_iter().collect());
-        assert_eq!(app.forms_prototype.region_jobs.error.as_deref(), Some(app.tr("forms.prototype.region_limit")));
+        assert_eq!(app.forms_prototype.region_jobs.error.as_deref(), Some(tr!(app, "forms.prototype.region_limit")));
         assert!(!region_busy(&app));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), source);
     }

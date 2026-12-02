@@ -286,38 +286,12 @@ pub fn split_clamped(
 
 /// Split a planar spline while retaining its projected controls, weights and parameter.
 pub fn split_planar(s: &PlanarSpline, limit: usize) -> Result<Vec<PlanarSpline>> {
-    if !s.weights.is_empty() && s.weights.len() != s.points.len() {
-        return Err(invalid("weight count"));
-    }
-    let controls: Vec<_> = s
-        .points
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let w = s.weights.get(i).copied().unwrap_or(1.0);
-            [p.x * w, p.y * w, 0.0, w]
-        })
-        .collect();
-    split_clamped(s.degree, &s.knots, &controls, limit)?
+    let controls = planar_controls(s)?;
+    let rational = !s.weights.is_empty();
+    Ok(split_clamped(s.degree, &s.knots, &controls, limit)?
         .into_iter()
-        .map(|(knots, ctrl)| {
-            let points = ctrl
-                .iter()
-                .map(|p| crate::math::Vec2::new(p[0] / p[3], p[1] / p[3]))
-                .collect();
-            let weights = if s.weights.is_empty() {
-                Vec::new()
-            } else {
-                ctrl.iter().map(|p| p[3]).collect()
-            };
-            Ok(PlanarSpline {
-                degree: s.degree,
-                knots,
-                points,
-                weights,
-            })
-        })
-        .collect()
+        .map(|(knots, ctrl)| planar_of(s.degree, knots, &ctrl, rational))
+        .collect())
 }
 
 /// The homogeneous control points of a planar spline (`[x w, y w, 0, w]`, all weights one where
@@ -358,11 +332,13 @@ fn planar_of(degree: usize, knots: Vec<f64>, ctrl: &[[f64; 4]], rational: bool) 
 /// cubic Hermite piece per station, each interior knot three times), one copy goes; more where
 /// it is smoother there. Each removal is kept only when
 /// [`crate::nurbs::b_spline_curve::BSplineCurve::remove_knot_certified`] proves the curve
-/// moved by at most `SM_EFF_ZERO (1 + extent)` (its size, see
-/// `offset::offset_geometry_creation::joint_knot_tolerance`) per copy, and a removal only
-/// moves the spans next to its knot, so the curve stays where it was to a few of those: the
-/// same curve on fewer control points, with the same domain and the same knots, fewer copies
-/// of them. A rational spline (its basis depends on the weights) comes back as it is.
+/// moved by at most `SM_EFF_ZERO (1 + extent)` (its size) per copy, as a joined intersection
+/// curve's joints are removed (`offset::offset_geometry_creation::remove_joint_copies`). The
+/// moves add up at most (the triangle inequality), and a removal only moves the spans next to
+/// its knot: the curve stays where it was to the copies removed times that bound, nanometres
+/// on a rim of hundreds of pieces. The same curve on fewer control points, with the same domain
+/// and the same knots, fewer copies of them. A rational spline (its basis depends on the
+/// weights) and a polyline (degree 1: its points are corners) come back as they are.
 ///
 /// # Errors
 /// `InvalidInput` for a malformed spline; those of the curve construction and the removal.
@@ -371,8 +347,8 @@ pub fn merge_planar_joints(s: &PlanarSpline) -> Result<PlanarSpline> {
     use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
     let ctrl = planar_controls(s)?;
     validate(s.degree, &s.knots, &ctrl)?;
-    #[allow(clippy::float_cmp)]
-    if s.weights.iter().any(|w| *w != 1.0) {
+    // A rational spline, and a polyline (its interior points are corners a sketch holds).
+    if s.degree < 2 || s.weights.iter().any(|w| *w != 1.0) {
         return Ok(s.clone());
     }
     let mut unique: Vec<f64> = Vec::new();
@@ -398,16 +374,16 @@ pub fn merge_planar_joints(s: &PlanarSpline) -> Result<PlanarSpline> {
         weights: None,
         trim: None,
     })?;
-    let tol = crate::offset::offset_geometry_creation::joint_knot_tolerance(&curve)?;
-    if !tol.is_finite() {
-        return Ok(s.clone());
-    }
     let (Some(&lo), Some(&hi)) = (s.knots.get(s.degree), s.knots.get(ctrl.len())) else {
         return Ok(s.clone());
     };
-    for (&at, &times) in unique.iter().zip(&multiplicities) {
+    for &at in &unique {
         if at > lo && at < hi {
-            curve.remove_knot_certified(at, times, tol)?;
+            crate::offset::offset_geometry_creation::remove_joint_copies(
+                &mut curve,
+                at,
+                usize::MAX,
+            )?;
         }
     }
     let (kept, copies) = curve.knots(None)?;
@@ -486,7 +462,6 @@ pub fn split_planar_at(
     // ending at it.
     let mut knot_points: Vec<(f64, crate::math::Vec2)> = Vec::new();
     for &u in &s.knots {
-        #[allow(clippy::float_cmp)]
         if u <= lo || u >= hi || knot_points.last().is_some_and(|(v, _)| *v == u) {
             continue;
         }

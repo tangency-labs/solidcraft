@@ -23,6 +23,8 @@
 //! collinear lines into one line before joining the profile (`join_collinear_lines`), so
 //! the face swept from the run has one knot span across it, not one per line with the
 //! parameter speed jumping between them.
+//! Not upstream (#24492): a sweep's path has its runs of consecutive collinear lines joined
+//! the same way before it is joined into one curve ([`join_collinear_path_lines`]).
 //! Not upstream (tangency-labs/solidcore#2192, WR-675): a sweep along a closed path
 //! whose end sections lie on its start sections (`sweep_ends_coincide`) is not capped,
 //! so the stitch joins its side faces' end edges to their start edges.
@@ -42,9 +44,11 @@
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
 //! one is skinned by [`crate::sweep::skin_ends`].
 //! Not upstream (#11759): a layer's skin whose control lines across the sections turn back
-//! on themselves (the chord-length parameters follow sections that widen by a jump) gets
-//! knots across the sections (`refined_across_sections`), so the check accepts its net;
-//! the surface is unchanged, and a skin whose net does not turn back is built as before.
+//! on themselves (the chord-length parameters follow sections that widen by a jump), or
+//! whose interior control rows along the sections do (sections of crossing shapes, an
+//! upright ellipse beside a flat slot, tangency-labs/solidcore#3457), gets knots across the
+//! sections (`refined_across_sections`), so the check accepts its net; the surface is
+//! unchanged, and a skin whose net does not turn back is built as before.
 //! **Statuses pass on** (WR-662; SolidCraft change, tangency-labs/smlib c8f6a31): the
 //! statuses upstream drops here are returned (`SER`).
 
@@ -296,7 +300,13 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// steps), the height's interpolant overshoots, the skin dips behind its first section's
 /// plane and crosses its own cap face, and a union with a body whose face is coplanar
 /// with that cap fails. [`SectionPlanes::leaves`] finds that on the chord-length skin's
-/// control points; only then is the skin built again at [`SectionPlanes::params`].
+/// control points; only then is the skin built again at [`SectionPlanes::params`], and that
+/// skin is kept only where it reaches less far out of the slab and the sections' box than the
+/// chord-length one ([`SectionPlanes::reach`]). Plane distances make each section's height
+/// exact but can swing its other coordinates far out: a small section half a millimetre
+/// before the next and a few millimetres off its centre line (#15863) took the skin many
+/// millimetres past every section, where the chord-length skin dips a few hundredths behind
+/// its first plane.
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
@@ -386,6 +396,31 @@ impl SectionPlanes {
             let h = self.unit.dot(p.to_euclid() - self.origin);
             // NaN counts as leaving.
             !(h >= low && h <= high)
+        }))
+    }
+
+    /// How far a control point of `surface` lies outside the slab between the first and last
+    /// planes or outside the box `within` (its least and greatest corners), the farthest of
+    /// them: 0 when every point is inside both, infinite for a point that is not finite.
+    fn reach(&self, surface: &BSplineSurface, within: (Point3, Point3)) -> Result<f64> {
+        let (low, high) = if self.last > 0.0 {
+            (0.0, self.last)
+        } else {
+            (self.last, 0.0)
+        };
+        let (lo, hi) = within;
+        let out = |v: f64, a: f64, b: f64| (a - v).max(v - b).max(0.0);
+        let (_, _, points) = surface.control_points()?;
+        Ok(points.into_iter().fold(0.0_f64, |far, p| {
+            let p = p.to_euclid();
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return f64::INFINITY;
+            }
+            let h = self.unit.dot(p - self.origin);
+            far.max(out(h, low, high))
+                .max(out(p.x, lo.x, hi.x))
+                .max(out(p.y, lo.y, hi.y))
+                .max(out(p.z, lo.z, hi.z))
         }))
     }
 
@@ -716,7 +751,7 @@ impl PrimitiveCreation {
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
         // between the first and last planes are skinned at their planes' distances, every
-        // layer alike (`SectionPlanes`).
+        // layer alike, where that skin reaches less far out (`SectionPlanes`).
         // A failure of the check or of the second build keeps the chord-length skins, as
         // upstream builds them; only cancellation and unported calls stop the loft.
         let replanned = (|| -> Result<Option<Vec<_>>> {
@@ -735,7 +770,26 @@ impl PrimitiveCreation {
             for curves in &layer_curves {
                 again.push(skin(a.kernel(brep)?, curves, Some(planes.params()))?);
             }
-            Ok(Some(again))
+            // The box of the sections' control points, which holds the sections.
+            let (mut lo, mut hi) = (
+                Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            );
+            for curve in layer_curves.iter().flatten() {
+                for p in curve.control_points()? {
+                    let p = p.to_euclid();
+                    lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                    hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+                }
+            }
+            let (mut chord, mut plane) = (0.0_f64, 0.0_f64);
+            for (s, _) in &surfaces {
+                chord = chord.max(planes.reach(s, (lo, hi))?);
+            }
+            for (s, _) in &again {
+                plane = plane.max(planes.reach(s, (lo, hi))?);
+            }
+            Ok((plane < chord).then_some(again))
         })();
         match replanned {
             Ok(Some(again)) => surfaces = again,
@@ -745,7 +799,7 @@ impl PrimitiveCreation {
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
         for (surface, _) in &mut surfaces {
-            if let Some(refined) = refined_across_sections(surface)? {
+            if let Some(refined) = refined_across_sections(a.kernel(brep)?, surface)? {
                 *surface = refined;
             }
         }
@@ -1113,14 +1167,22 @@ fn straight_segment(
     let crate::curve::curve::CurveKind::BSpline(b) = s.curve.kind() else {
         return Ok(None);
     };
+    Ok(line_segment_ends(b)?.map(|(p, q)| if s.same_sense { (p, q) } else { (q, p) }))
+}
+
+/// The ends of `b` when it is a straight line: a non-rational degree-1 B-spline with two
+/// control points. `None` for any other curve.
+fn line_segment_ends(b: &BSplineCurve) -> Result<Option<(Point3, Point3)>> {
     if b.degree()? != 1 || b.is_rational()? {
         return Ok(None);
     }
     let [p, q] = b.control_points()? else {
         return Ok(None);
     };
-    let (p, q) = (Point3::new(p.x, p.y, p.z), Point3::new(q.x, q.y, q.z));
-    Ok(Some(if s.same_sense { (p, q) } else { (q, p) }))
+    Ok(Some((
+        Point3::new(p.x, p.y, p.z),
+        Point3::new(q.x, q.y, q.z),
+    )))
 }
 
 /// Whether the line from `start` to `end` passes within `tol` of every point of `joints`,
@@ -1160,41 +1222,25 @@ fn join_collinear_lines(composite: CompositeCurve, tol: f64) -> Result<Composite
     for s in segments {
         straight.push(straight_segment(s)?);
     }
-    // runs[i]: the segments from i up to (not including) the run's end
     let mut curves = Vec::new();
     let mut senses = Vec::new();
     let mut gaps = Vec::new();
     let mut joined_any = false;
     let mut i = 0;
     while let Some(first) = segments.get(i) {
-        let mut end = i + 1;
-        if let Some(Some((start, mut last))) = straight.get(i).copied() {
-            let mut joints = Vec::new();
-            while let Some(Some((next_start, next_end))) = straight.get(end).copied() {
-                let mut trial = joints.clone();
-                trial.push(last);
-                if next_start.distance(last) > tol || !joints_on_line(start, next_end, &trial, tol)
-                {
-                    break;
-                }
-                joints = trial;
-                last = next_end;
-                end += 1;
-            }
-            if end > i + 1 {
-                joined_any = true;
-                let line = BSplineCurve::create_line_segment(composite.dim(), start, last)?;
-                curves.push(Curve::from(line));
-                senses.push(true);
-                gaps.push(segments.get(end - 1).map_or(0.0, |s| s.gap_end));
-                i = end;
-                continue;
-            }
+        if let Some((end, start, last)) = collinear_run(&straight, i, tol, false) {
+            joined_any = true;
+            let line = BSplineCurve::create_line_segment(composite.dim(), start, last)?;
+            curves.push(Curve::from(line));
+            senses.push(true);
+            gaps.push(segments.get(end - 1).map_or(0.0, |s| s.gap_end));
+            i = end;
+            continue;
         }
         curves.push(first.curve.clone());
         senses.push(first.same_sense);
         gaps.push(first.gap_end);
-        i = end;
+        i += 1;
     }
     if !joined_any {
         return Ok(composite);
@@ -1206,6 +1252,99 @@ fn join_collinear_lines(composite: CompositeCurve, tol: f64) -> Result<Composite
         Some(&senses),
         Some(&gaps),
     )
+}
+
+/// The run of straight segments starting at `i` that lies on one line, given each segment's
+/// ends as it runs (`None` for a segment that is not a straight line): each next segment
+/// starting within `tol` of where the run ends, and both ends of every joint (where a segment
+/// ends and where the next starts) within `tol` of the line through the run's ends, the run
+/// going one way ([`joints_on_line`]). The polyline is then that line to `tol`: the distance to
+/// a line is convex along each straight segment, so it is largest at the segments' ends. With
+/// `legs_along`, every segment also runs along that line ([`legs_along_line`]), for a path,
+/// whose direction turns the profile swept along it. `Some((end, start, last))` for a run of
+/// two segments or more (the segments `i..end`, from `start` to `last`); `None` for a run of
+/// one.
+fn collinear_run(
+    straight: &[Option<(Point3, Point3)>],
+    i: usize,
+    tol: f64,
+    legs_along: bool,
+) -> Option<(usize, Point3, Point3)> {
+    let (start, mut last) = straight.get(i).copied().flatten()?;
+    let mut end = i + 1;
+    let mut joints = Vec::new();
+    let mut legs = vec![(start, last)];
+    while let Some(Some((next_start, next_end))) = straight.get(end).copied() {
+        let mut trial = joints.clone();
+        trial.push(last);
+        trial.push(next_start);
+        let mut trial_legs = legs.clone();
+        trial_legs.push((next_start, next_end));
+        if next_start.distance(last) > tol
+            || !joints_on_line(start, next_end, &trial, tol)
+            || (legs_along && !legs_along_line(start, next_end, &trial_legs, tol))
+        {
+            break;
+        }
+        joints = trial;
+        legs = trial_legs;
+        last = next_end;
+        end += 1;
+    }
+    (end > i + 1).then_some((end, start, last))
+}
+
+/// Whether every leg `(p, q)` of `legs` runs along the line from `start` to `end`: the leg's
+/// direction, carried the line's length, stays within `tol` of the line's,
+/// `|(q - p) x (end - start)| <= tol |q - p|` (the line's length times the sine of the angle
+/// between them). A short leg whose ends lie within `tol` of the line can still run across it;
+/// a sweep along the joined line would then turn its profile by that angle less.
+fn legs_along_line(start: Point3, end: Point3, legs: &[(Point3, Point3)], tol: f64) -> bool {
+    let d = end - start;
+    legs.iter().all(|&(p, q)| {
+        let leg = q - p;
+        let across = leg.cross(d).length();
+        across.is_finite() && across <= tol * leg.length()
+    })
+}
+
+/// (not upstream, #24492) The pieces of a sweep's path, end to end in order, with each run of
+/// consecutive straight lines that lie on one line (as `join_collinear_lines` joins a
+/// profile's) replaced by that one line. The curve sweep joins its path into one B-spline with
+/// one knot span per piece ([`BSplineCurve::create_by_joining`]), so two collinear lines of
+/// different lengths would sweep walls whose parameter speed jumps at the hidden knot between
+/// them: smooth in space, creased in their own UV, and a trim crossing the crease is fitted with
+/// a near-kink. One line has one span and no crease. The path is the same to `tol`, and so is
+/// its direction along each line over the run's length ([`collinear_run`]). A straight piece is a non-rational
+/// degree-1 B-spline with two control points; any other piece is kept as it is.
+///
+/// # Errors
+///
+/// [`SolidError::invalid_input`] for a `tol` that is not finite; those of the pieces' B-spline
+/// queries and the line construction.
+pub fn join_collinear_path_lines(pieces: &[BSplineCurve], tol: f64) -> Result<Vec<BSplineCurve>> {
+    if !tol.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "path join tolerance not finite",
+        ));
+    }
+    let mut straight = Vec::new();
+    for b in pieces {
+        straight.push(line_segment_ends(b)?);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(piece) = pieces.get(i) {
+        if let Some((end, start, last)) = collinear_run(&straight, i, tol, true) {
+            out.push(BSplineCurve::create_line_segment(piece.dim(), start, last)?);
+            i = end;
+            continue;
+        }
+        out.push(piece.clone());
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// Whether the path's end point lies within `tol` of its start point.
@@ -1639,21 +1778,27 @@ const REFINE_ACROSS_SECTIONS: usize = 3;
 
 /// `surface`, a layer's skin (its sections U isoparameters), with a knot at the middle of
 /// every span across the sections, up to [`REFINE_ACROSS_SECTIONS`] times, while one of its
-/// control lines across the sections turns back on itself ([`turns_back_across_sections`]);
-/// `None` where none does, or for a ruled skin, whose net is the skin. The chord-length
-/// parameters follow the sections' outer points: where the sections widen by a jump, a line
-/// of control points straight along the loft (a point every section has) can step past the
-/// next and back, though the skin runs on, and the check refuses the net (#11759). Knot
-/// insertion keeps the surface and brings the net to it, as the planar G1 skin refines its
-/// own along the sections.
-fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSurface>> {
+/// control lines across the sections or one of its interior control rows along them turns
+/// back on itself ([`net_turns_back`]); `None` where none does, or for a ruled skin, whose
+/// net is the skin. The chord-length parameters follow the sections' outer points: where the
+/// sections widen by a jump, a line of control points straight along the loft (a point every
+/// section has) can step past the next and back, though the skin runs on, and the check
+/// refuses the net (#11759). Between sections of crossing shapes (an upright ellipse, a flat
+/// slot, another upright ellipse) an interior row, which the interpolation makes of the
+/// sections with weights of both signs, can turn back where no section and no row of the
+/// surface does (tangency-labs/solidcore#3457). Knot insertion keeps the surface and brings
+/// the net to it, as the planar G1 skin refines its own along the sections.
+fn refined_across_sections(
+    k: &crate::kernel::Kernel,
+    surface: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
     if surface.degree(SurfParamType::U) < 2 {
         return Ok(None);
     }
     let mut refined: Option<BSplineSurface> = None;
     for _ in 0..REFINE_ACROSS_SECTIONS {
         let current = refined.as_ref().unwrap_or(surface);
-        if !turns_back_across_sections(current)? {
+        if !net_turns_back(k, current)? {
             break;
         }
         let (knots, _) = current.knots(SurfParamType::U, None)?;
@@ -1672,19 +1817,69 @@ fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSur
     Ok(refined)
 }
 
-/// Whether a control line of `surface` across the sections (U, one for each V index) turns
-/// back on itself as test #5 of the check reads a net
-/// ([`grid_has_non_monotonic_points_to_rounding`]): each line as both columns of a grid two
-/// points wide, whose rows do not move, so only the line's own turns count.
-fn turns_back_across_sections(surface: &BSplineSurface) -> Result<bool> {
+/// Whether a control line of `surface` across the sections (U, one for each V index), or an
+/// interior control row along them (V, one for each U index but the first and the last) of a
+/// piece its faces are made of, turns back on itself as test #5 of the check reads a net
+/// ([`grid_has_non_monotonic_points_to_rounding`]). Each line is read as both columns of a
+/// grid two points wide, and each row as both rows of a grid two rows deep: the grid's other
+/// lines are pairs of equal points with no step, so only the line's own turns count.
+///
+/// The check reads each face's net, and the faces of a skin are its pieces between the V
+/// knots where it is at most G1 (`create_faces_from_surface`), so the rows are read piece by
+/// piece, split there as the faces are: a row that turns back only where two faces meet (a
+/// section with a cusp at a joint) is one the check accepts, and stays unrefined. Each piece's
+/// rows are read as open; a turn across the seam of a face closed along the sections is not
+/// read. The first and last rows are the end sections' curves, which knots across the
+/// sections leave as they are.
+fn net_turns_back(k: &crate::kernel::Kernel, surface: &BSplineSurface) -> Result<bool> {
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::geom_utility::p2::ContinuityType;
+
     let net = surface.control_point_net()?;
+    let at = |u: usize, v: usize| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?);
     for v in 0..net.v_count {
         let line: Vec<Point3> = (0..net.u_count)
-            .filter_map(|u| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?))
+            .filter_map(|u| at(u, v))
             .flat_map(|&p| [p, p])
             .collect();
         if grid_has_non_monotonic_points_to_rounding(&line, 2, false, false)? {
             return Ok(true);
+        }
+    }
+    let (_, v_knots) = Surface::from(surface.clone()).find_knots_by_max_continuity(
+        k,
+        ContinuityType::G1,
+        false,
+    )?;
+    let mut pieces = Vec::new();
+    let mut rest = surface.clone();
+    for v in v_knots {
+        let (knots, _) = rest.knots(SurfParamType::V, None)?;
+        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+            break;
+        };
+        if Extent1d::from_min_max(lo, hi)
+            .is_value_on_boundary(v, EFF_ZERO_SQRT)
+            .0
+        {
+            continue;
+        }
+        let (below, above) = rest.split_at(v, SurfParamType::V)?;
+        pieces.push(below);
+        rest = above;
+    }
+    pieces.push(rest);
+    for piece in &pieces {
+        let net = piece.control_point_net()?;
+        for u in 1..net.u_count.saturating_sub(1) {
+            let row: Vec<Point3> = (0..net.v_count)
+                .filter_map(|v| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?))
+                .copied()
+                .collect();
+            let rows = [row.as_slice(), row.as_slice()].concat();
+            if grid_has_non_monotonic_points_to_rounding(&rows, net.v_count, false, false)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -2066,5 +2261,146 @@ mod tests {
             volume > 0.0 && volume < 0.9 * solid_outer,
             "volume {volume}, outer {solid_outer}"
         );
+    }
+
+    fn path_line(a: [f64; 3], b: [f64; 3]) -> BSplineCurve {
+        BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(a[0], a[1], a[2]),
+            Vec3::new(b[0], b[1], b[2]),
+        )
+        .unwrap()
+    }
+
+    /// The ends of each piece of `pieces`; `None` for a piece that is no straight line.
+    fn ends(pieces: &[BSplineCurve]) -> Vec<Option<(Point3, Point3)>> {
+        pieces
+            .iter()
+            .map(|b| line_segment_ends(b).unwrap())
+            .collect()
+    }
+
+    /// #24492: a path's 1 mm and 3 mm lines in a row along x become the one 4 mm line, and the
+    /// quadratic after them is kept as it is.
+    #[test]
+    fn a_path_s_collinear_lines_join_into_one_line() {
+        let quadratic = canonical(
+            2,
+            &[
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                Vec3::new(6.0, 1.0, 0.0),
+            ],
+            &[3, 3],
+            &[0.0, 1.0],
+            None,
+        );
+        let pieces = vec![
+            path_line([0.0; 3], [1.0, 0.0, 0.0]),
+            path_line([1.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+            quadratic,
+        ];
+        let out = join_collinear_path_lines(&pieces, 1e-5).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            ends(&out)[0],
+            Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)))
+        );
+        assert_eq!(out[1].degree().unwrap(), 2);
+    }
+
+    /// Lines that do not make one line stay apart: a path doubling back along its line, a joint
+    /// 2e-5 off the line through the run's ends (over the tolerance 1e-5), a next line starting
+    /// 9e-6 from the joint but 1.5e-5 off that line, and a rational degree-1 line (no straight
+    /// piece by its form). A joint 2e-6 off the line joins: its lines' directions, carried the
+    /// run's 3 mm, stay 6e-6 and 3e-6 off the line's.
+    #[test]
+    fn a_path_s_lines_that_are_not_one_line_stay_apart() {
+        let tol = 1e-5;
+        let kept = |pieces: Vec<BSplineCurve>| {
+            let before = ends(&pieces);
+            let out = join_collinear_path_lines(&pieces, tol).unwrap();
+            assert_eq!(ends(&out), before);
+        };
+        kept(vec![
+            path_line([0.0; 3], [2.0, 0.0, 0.0]),
+            path_line([2.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ]);
+        kept(vec![
+            path_line([0.0; 3], [1.0, 2e-5, 0.0]),
+            path_line([1.0, 2e-5, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        kept(vec![
+            path_line([0.0; 3], [1.0, 6e-6, 0.0]),
+            path_line([1.0, 1.5e-5, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        let rational = canonical(
+            1,
+            &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            &[2, 2],
+            &[0.0, 1.0],
+            Some(&[1.0, 2.0]),
+        );
+        let out = join_collinear_path_lines(
+            &[rational, path_line([1.0, 0.0, 0.0], [3.0, 0.0, 0.0])],
+            tol,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2);
+        let joined = join_collinear_path_lines(
+            &[
+                path_line([0.0; 3], [1.0, 2e-6, 0.0]),
+                path_line([1.0, 2e-6, 0.0], [3.0, 0.0, 0.0]),
+            ],
+            tol,
+        )
+        .unwrap();
+        assert_eq!(
+            ends(&joined),
+            vec![Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)))]
+        );
+    }
+
+    /// A path's short first leg that runs off the line's direction is not joined into it, though
+    /// its joint lies within the tolerance of the line through the run's ends: the leg from the
+    /// origin to (d, d, 0), d a quarter of the tolerance 1e-5, runs at 45 degrees, the line
+    /// through the run's ends at 0, and a curve sweep turns its profile with the path's direction.
+    /// A leg whose direction, carried the run's length, stays within the tolerance joins.
+    #[test]
+    fn a_path_s_short_leg_off_the_line_s_direction_stays_apart() {
+        let tol = 1e-5;
+        let d = tol / 4.0;
+        let pieces = vec![
+            path_line([0.0; 3], [d, d, 0.0]),
+            path_line([d, d, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        let out = join_collinear_path_lines(&pieces, tol).unwrap();
+        assert_eq!(ends(&out), ends(&pieces));
+        let joined = join_collinear_path_lines(
+            &[
+                path_line([0.0; 3], [0.5, 2e-6, 0.0]),
+                path_line([0.5, 2e-6, 0.0], [1.0, 0.0, 0.0]),
+            ],
+            tol,
+        )
+        .unwrap();
+        assert_eq!(
+            ends(&joined),
+            vec![Some((Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)))]
+        );
+    }
+
+    /// A tolerance that is not finite is refused, whatever the pieces: with an infinite one,
+    /// every forward-running run of lines would be joined into one line.
+    #[test]
+    fn a_path_s_join_refuses_a_tolerance_that_is_not_finite() {
+        let pieces = vec![
+            path_line([0.0; 3], [1.0, 1.0, 0.0]),
+            path_line([1.0, 1.0, 0.0], [2.0, 0.0, 0.0]),
+        ];
+        for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(join_collinear_path_lines(&pieces, tol).is_err(), "{tol}");
+            assert!(join_collinear_path_lines(&[], tol).is_err(), "{tol}");
+        }
     }
 }

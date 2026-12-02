@@ -1494,6 +1494,50 @@ impl FilletGeom {
         self.rails.get(rail_index).copied().flatten()
     }
 
+    /// (Not upstream; #19502, #23835) The side (0 or 1) whose rails hold `rail`, its main rail
+    /// or one of its other rails; `None` for a rail not this geometry's.
+    #[must_use]
+    pub fn rail_side(&self, rail: EdgeId) -> Option<usize> {
+        (0..2).find(|&side| {
+            self.rail(side) == Some(rail)
+                || if side == 0 {
+                    self.other_rails1.contains(&rail)
+                } else {
+                    self.other_rails2.contains(&rail)
+                }
+        })
+    }
+
+    /// (Not upstream; #19502, #23835) Puts `pieces`, split off the end of `rail` in the order
+    /// they follow it, among the other rails of `rail`'s side right after it: before the
+    /// side's other rails when `rail` is the side's main rail. A side's rails then still run
+    /// in order from the main rail's start, as the face reads them
+    /// (`FilletBrep::make_face_brep`). `false`, and nothing changed, for a rail not this
+    /// geometry's.
+    pub fn insert_rail_pieces_after(
+        &mut self,
+        rail: EdgeId,
+        pieces: impl IntoIterator<Item = EdgeId>,
+    ) -> bool {
+        let Some(side) = self.rail_side(rail) else {
+            return false;
+        };
+        let others = if side == 0 {
+            &mut self.other_rails1
+        } else {
+            &mut self.other_rails2
+        };
+        let at = others.iter().position(|&o| o == rail).map_or(0, |k| k + 1);
+        *others = others
+            .iter()
+            .take(at)
+            .copied()
+            .chain(pieces)
+            .chain(others.iter().skip(at).copied())
+            .collect();
+        true
+    }
+
     /// `GetOffsetSurface(lRailIndex)`: this geometry's offset surface for the rail,
     /// else the solver's (`SmFilletSolver::GetSurface`, read from the co-ported
     /// `solver`, the geometry's [`FilletSolver`]).
@@ -2594,18 +2638,12 @@ impl FilletBrep {
             let (Some(ta), Some(tb)) = (on_rail(a, tol)?, on_rail(b, tol)?) else {
                 continue;
             };
-            // the edge follows the rail over the piece: a bound over the whole of both,
-            // never samples (`coincidence_bound`, the booleans' test for coincident edges:
-            // exact for lines, certified for B-splines on one parameterisation; any other
-            // pair has none, and is not taken)
+            // the edge follows the rail over the piece: proved over the whole of both, never
+            // sampled (`Curve::proved_together`: lines, B-splines rational or not, and
+            // conics; the glued edge may carry the other rail's curve, a rational circle
+            // where a round meets a boss's round, #23835)
             let piece = Extent1d::from_min_max(ta.min(tb), ta.max(tb));
-            let bound = crate::boolean::api_brep::coincidence_bound(
-                edge_curve,
-                &edge.interval,
-                curve_3d,
-                &piece,
-            );
-            if !bound.is_some_and(|d| d <= tol) {
+            if !edge_curve.proved_together(k, &edge.interval, curve_3d, &piece, tol, &[])? {
                 continue;
             }
             pieces.push((piece.min(), piece.max(), tol));

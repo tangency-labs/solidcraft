@@ -38,7 +38,13 @@
 //! the span, and its middle put back on the plane lies outside the span: every pass split the
 //! same spans again until the passes ran out. A span with no such point is left as it is; a pass
 //! that splits no span while one still misses ends the fit as one past its cap
-//! ([`BlendFailure::PlaneCurveFitCap`]), as every later pass would repeat it.
+//! ([`BlendFailure::PlaneCurveFitCap`]), as every later pass would repeat it. Not the
+//! fork's (tangency-labs/solidcore#3441): the plane's frame is read at the point of its domain
+//! nearest uv (0, 0), where the fork read it at (0, 0) itself, and the curve's uv on the plane
+//! is counted from that point. A plane is evaluated with its uv clamped to its domain, so on
+//! a plane whose domain misses (0, 0) every uv came out short by the clamped point's (a
+//! chamfer's plane over u in [40, 120] gave uv 40 short, and an End's rib on it 40 mm off its
+//! curve).
 //!
 //! Failures (#15034): three reviewed defects report a successful evaluation missing its
 //! promised first derivatives, a non-positive plane Gram determinant after its axes' cross
@@ -342,8 +348,14 @@ pub fn surface_plane_curve(
     // the curve is held to a tenth of `tol` of the exact one: a blend by its definition
     // whose net's bound is within that evaluates as its net (#2510)
     let _scope = NetScope::within(k, 0.1 * tol);
-    // the plane: O + u Pu + v Pv
-    let (origin, plane_u, plane_v) = first_derivs(k, plane, Point2::new(0.0, 0.0))?;
+    // the plane: O + (u - u0) Pu + (v - v0) Pv, read at (u0, v0), the point of its STEP domain
+    // nearest (0, 0) ((0, 0) itself where the domain holds it): a plane is evaluated with its
+    // uv clamped to that domain, so O is the point the plane gives there, and a uv on the
+    // plane is (u0, v0) plus its offset from O
+    let base = plane
+        .step_uv_domain_with_nurb(k)?
+        .clamp_point(Point2::new(0.0, 0.0));
+    let (origin, plane_u, plane_v) = first_derivs(k, plane, base)?;
     let normal = plane_u.cross(plane_v).unitize()?;
     let (g11, g12, g22) = (
         plane_u.dot(plane_u),
@@ -405,16 +417,25 @@ pub fn surface_plane_curve(
     }
     let [start_uv, stop_uv] = end_uv;
     let [start_x, stop_x] = end_x;
-    // the curve stays on the surface: within its domain, but across a seam it is closed over
+    // the curve stays on the surface: within its domain (widened to the accepted end
+    // parameters, which `onto_plane_nearest` may place within `tol` of an open side), but
+    // across a seam it is closed over
     let closed =
         |param| -> Result<bool> { Ok(surf.is_closed(k, &dom, param, Some(tol), false)?.0) };
     let (closed_u, closed_v) = (closed(SurfParamType::U)?, closed(SurfParamType::V)?);
+    let trace_lo = Point2::new(
+        dom.min().x.min(start_uv.x).min(stop_uv.x),
+        dom.min().y.min(start_uv.y).min(stop_uv.y),
+    );
+    let trace_hi = Point2::new(
+        dom.max().x.max(start_uv.x).max(stop_uv.x),
+        dom.max().y.max(start_uv.y).max(stop_uv.y),
+    );
+    let pad = |a: f64, b: f64| 1.0e-12 * (1.0 + a.abs() + b.abs());
+    let (pu, pv) = (pad(trace_lo.x, trace_hi.x), pad(trace_lo.y, trace_hi.y));
     let on_domain = |uv: Point2| {
-        let (lo, hi) = (dom.min(), dom.max());
-        let pad = |a: f64, b: f64| 1.0e-12 * (1.0 + a.abs() + b.abs());
-        let (pu, pv) = (pad(lo.x, hi.x), pad(lo.y, hi.y));
-        (closed_u || (uv.x >= lo.x - pu && uv.x <= hi.x + pu))
-            && (closed_v || (uv.y >= lo.y - pv && uv.y <= hi.y + pv))
+        (closed_u || (uv.x >= trace_lo.x - pu && uv.x <= trace_hi.x + pu))
+            && (closed_v || (uv.y >= trace_lo.y - pv && uv.y <= trace_hi.y + pv))
     };
 
     // the stations: from the start, along the level line, to the end
@@ -426,15 +447,12 @@ pub fn surface_plane_curve(
     // the domain. The chord heads the wrong way where the curve turns through more than a
     // half turn, as a round's end rib does where the round nearly fills the end face.
     let leaves = |rate: Point2| {
-        let (lo, hi) = (dom.min(), dom.max());
-        let pad = |a: f64, b: f64| 1.0e-12 * (1.0 + a.abs() + b.abs());
-        let (pu, pv) = (pad(lo.x, hi.x), pad(lo.y, hi.y));
         let out = |at: f64, lo: f64, hi: f64, pad: f64, rate: f64| {
             (at <= lo + pad && rate < 0.0) || (at >= hi - pad && rate > 0.0)
         };
         (
-            !closed_u && out(start_uv.x, lo.x, hi.x, pu, rate.x),
-            !closed_v && out(start_uv.y, lo.y, hi.y, pv, rate.y),
+            !closed_u && out(start_uv.x, trace_lo.x, trace_hi.x, pu, rate.x),
+            !closed_v && out(start_uv.y, trace_lo.y, trace_hi.y, pv, rate.y),
         )
     };
     let (_, su0, sv0, _) = tr.eval(start_uv)?;
@@ -570,7 +588,11 @@ pub fn surface_plane_curve(
                 Vec3::new(a.uv.x, a.uv.y, 0.0),
                 Vec3::new(b.uv.x, b.uv.y, 0.0),
             );
-            let (pa, pb) = (tr.plane_uv(a.x - origin), tr.plane_uv(b.x - origin));
+            let corner = Vec3::new(base.x, base.y, 0.0);
+            let (pa, pb) = (
+                corner + tr.plane_uv(a.x - origin),
+                corner + tr.plane_uv(b.x - origin),
+            );
             if j == 0 {
                 cp3.push(a.x);
                 cp_uv.push(ua);
@@ -987,6 +1009,97 @@ mod tests {
         assert!(!ends_on_both(&k, [&floor, &wall], off, 4.0e-5).unwrap());
     }
 
+    /// The curve's uv on a plane whose domain does not hold (0, 0) (tangency-labs/solidcore#3441:
+    /// a chamfer's plane over [40, 120] x [0, 42]). The plane `z = 0` is `P(u, v) = (u, v, 0)`
+    /// over [40, 120] x [0, 40], cut by the wall `x = 60` from (60, 10, 0) to (60, 30, 0): the
+    /// crossing is the line `u = 60` on it, so its uv there runs from (60, 10) to (60, 30), and
+    /// every point of it is the curve's point on the plane.
+    #[test]
+    fn a_crossing_s_uv_on_a_plane_whose_domain_misses_the_origin_is_its_own() {
+        let k = Kernel::new(&KernelOptions::default());
+        let floor = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(40.0, 0.0, 120.0, 40.0),
+        ));
+        let wall = Surface::from(Plane::new(
+            Point3::new(60.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0),
+        ));
+        let (start, end) = (Point3::new(60.0, 10.0, 0.0), Point3::new(60.0, 30.0, 0.0));
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &wall, &floor, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.uv_plane.natural_interval();
+        for (t, want) in [(ivl.min(), (60.0, 10.0)), (ivl.max(), (60.0, 30.0))] {
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            assert!((uv.x - want.0).abs() <= 0.1 * tol, "{uv:?}");
+            assert!((uv.y - want.1).abs() <= 0.1 * tol, "{uv:?}");
+        }
+        for i in 0..=10 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 10.0;
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            let on = floor.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!(on.distance(p) <= 0.1 * tol, "{i}: {on:?} {p:?}");
+        }
+    }
+
+    /// The same on a curved crossing and a plane with uneven scales: the unit cylinder about
+    /// the line x = 100, y = 50 (0 to 270 degrees) cut by the plane z = 10 with
+    /// `P(u, v) = (2 u, v / 2, 10)` over [40, 60] x [90, 110], which holds the crossing but not
+    /// (0, 0). The curve from (101, 50, 10) to (100, 49, 10) has its uv on the plane at
+    /// (50.5, 100) and (50, 98), and the plane at the curve's uv is the curve's point all along
+    /// (both are the same stations' cubics, and the plane is affine).
+    #[test]
+    fn a_curved_crossing_s_uv_on_a_scaled_plane_away_from_the_origin_is_its_own() {
+        let k = Kernel::new(&KernelOptions::default());
+        let mut cyl = crate::surface::cone::Cone::new_cylinder_bounded(
+            Point3::new(100.0, 50.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            0.0,
+            270.0,
+            20.0,
+            false,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let surf = Surface::from(cyl);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(2.0, 0.5),
+            &Extent2d::from_bounds(40.0, 90.0, 60.0, 110.0),
+        ));
+        let (start, end) = (
+            Point3::new(101.0, 50.0, 10.0),
+            Point3::new(100.0, 49.0, 10.0),
+        );
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &surf, &cutter, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.uv_plane.natural_interval();
+        for (t, want) in [(ivl.min(), (50.5, 100.0)), (ivl.max(), (50.0, 98.0))] {
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            assert!((uv.x - want.0).abs() <= 0.1 * tol, "{uv:?}");
+            assert!((uv.y - want.1).abs() <= 0.1 * tol, "{uv:?}");
+        }
+        for i in 0..=40 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 40.0;
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            let on = cutter.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!(on.distance(p) <= 0.1 * tol, "{i}: {on:?} {p:?}");
+        }
+    }
+
     /// An end off the plane: a typed blend failure that keeps the bare `Upstream`'s status
     /// (#13790).
     #[test]
@@ -1015,5 +1128,52 @@ mod tests {
         ));
         assert_eq!(e.operation(), OP);
         assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// When an accepted endpoint lands slightly past an open side of the surface's natural
+    /// domain (within `tol`, as `onto_plane_nearest` produces at a shallow concave mitre
+    /// between a planar chamfer and a curved chamfer), the march keeps that endpoint inside
+    /// its allowed parameter range instead of reversing away from it or failing with
+    /// `PlaneCurveLeavesDomain`.
+    #[test]
+    fn an_endpoint_slightly_past_an_open_boundary_traces_without_leaving_domain() {
+        let k = Kernel::new(&KernelOptions::default());
+        // Curved patch (u, v, 0.1 u^2) over [0, 1] x [0, 1] with out-of-bounds evaluation
+        // enabled, matching a ProceduralBlend's certified net.
+        let mut surf = graph(2, 1, [0.0, 1.0, 0.0, 1.0], &[(0.1, 2, 0)]);
+        crate::surface::surface::p3::set_out_of_bounds_enabled(&mut surf, true);
+
+        // Cutting plane x + 1e-5 y = 0: crosses the patch along u = -1e-5 v, starting on the
+        // open boundary at (0, 0, 0) and ending slightly behind u_min = 0 at (-1e-5, 1, 1e-11),
+        // well within tol = 4e-5 of the domain boundary (0, 1, 0).
+        let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let pu = Vec3::new(-1.0e-5, 1.0, 0.0).unitize().unwrap();
+        let pv = Vec3::new(0.0, 0.0, 1.0);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            pu,
+            pv,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let start = Point3::new(0.0, 0.0, 0.0);
+        let end = Point3::new(-1.0e-5, 1.0, 1.0e-11);
+        let tol = 4.0e-5;
+        let c = surface_plane_curve(&k, &surf, &cutter, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.curve_3d.natural_interval();
+        let p0 = c.curve_3d.evaluate_point(&k, ivl.min()).unwrap();
+        let p1 = c.curve_3d.evaluate_point(&k, ivl.max()).unwrap();
+        assert!(p0.distance(start) <= 1.0e-10, "{p0:?}");
+        // `onto_plane_nearest` projects the boundary drop `(0, 1, 0)` orthogonally onto
+        // `x + 1e-5 y = 0`, shifting `v` by `-1e-10 / (1 + 1e-10)` (which rounds slightly
+        // above `1e-10` in f64 at `y = 1`).
+        assert!(p1.distance(end) <= 1.0e-9, "{p1:?}");
+        assert!((p1.x + 1.0e-5 * p1.y).abs() <= 1.0e-12, "{p1:?}");
+        for i in 0..=20 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 20.0;
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!((p.x + 1.0e-5 * p.y).abs() <= 0.1 * tol, "{i}: {p:?}");
+            assert!((p.z - 0.1 * p.x * p.x).abs() <= 0.1 * tol, "{i}: {p:?}");
+        }
     }
 }

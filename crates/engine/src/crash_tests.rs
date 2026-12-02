@@ -1,5 +1,6 @@
 use super::*;
 use crate::Session;
+use solidcraft_derive::json;
 
 fn fresh_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("solidcraft-crash-test-{name}-{}", std::process::id()));
@@ -635,6 +636,46 @@ fn an_idle_unclean_exit_of_another_version_is_not_reported() {
     }
 }
 
+/// A restart after a crash reads what the run left before it becomes a report: the changes after
+/// its last copy, the command in flight, whether it died in the graphics. Only that run's journal,
+/// by process id and time: process ids repeat.
+#[test]
+fn a_dead_session_says_what_its_copy_lacks() {
+    let d = fresh_dir("dead-session");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    // As the app writes them: every line ends with a newline.
+    let write = |name: &str, lines: &[&str]| fs::write(d.join("sessions").join(format!("{name}.jsonl")), format!("{}\n", lines.join("\n"))).unwrap();
+    let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
+    write(
+        "20261128-160158-4242-0",
+        &[
+            header,
+            r#"{"base":{"autosave":"/r/1.sc"}}"#,
+            r#"{"phase":"running","ms":900}"#,
+            r#"{"run":"solid.box","params":{"length":1}}"#,
+            r#"{"ok":true}"#,
+            r#"{"run":"solid.fillet","params":{"radius":1}}"#,
+        ],
+    );
+    write("20261128-160158-4343-0", &[header, r#"{"base":"new"}"#, r#"{"phase":"device creation","ms":400}"#]);
+    write("20261128-160158-4444-0", &[header, r#"{"base":"new"}"#, r#"{"reported":"clean"}"#]);
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
+    // The run's window, taken after every journal is written: it covers them all.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = crate::recovery::Run { pid: 4242, from: now - 86_400, to: now };
+    let dead = dead_session(&d, &run).unwrap();
+    assert_eq!(dead, DeadSession { changes_since_copy: 1, complete: true, in_flight: Some("solid.fillet".into()), graphics: false, native: false });
+    // Another run with the same process id, long before: not this one's.
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4242, from: 1, to: 2 }), None);
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4243, ..run }), None);
+    // Died while the graphics came up; one that ended cleanly has nothing to say.
+    assert!(dead_session(&d, &crate::recovery::Run { pid: 4343, ..run }).unwrap().graphics);
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4444, ..run }), None);
+    // A journal cut off in the middle of a line is not known to be complete.
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 4545, ..run }).unwrap().complete);
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let d = fresh_dir("abort");
@@ -827,6 +868,8 @@ fn a_lost_graphics_device_leaves_a_report_the_next_start_offers() {
 #[test]
 fn graphics_failures_are_told_apart_from_other_crashes() {
     assert!(graphics_failure(&json!({"kind": "device_lost"})));
+    // A device replaced in place still counts as a graphics failure, though nothing closed.
+    assert!(graphics_failure(&json!({"kind": "device_lost_recovered"})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "device creation"}})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\DriverStore\\igvk64.dll"}})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\nvoglv64.dll"}})));

@@ -424,6 +424,14 @@ pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     p
 }
 
+/// The translation that brings `from` to `to`.
+///
+/// # Errors
+/// [`Error::Argument`] for a displacement that is not finite.
+pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix> {
+    taken(Transform::translation_between(vec3(from), vec3(to)))
+}
+
 /// The corners of a parallelogram on a plane, in that plane's coordinates, through
 /// [`solidcore::math::rect_of_aspect`]: its bottom edge from `bl` to `br`, its top-left corner
 /// `top_left` when it may stretch, else `aspect` (height over width) times as high as wide with
@@ -444,6 +452,44 @@ pub fn rect_of_aspect(
         aspect,
     )?;
     Some(corners.map(|p| [p.x, p.y]))
+}
+
+/// An axis-aligned rectangle corner from the kernel's [`solidcore::math::rectangle_corner`].
+/// Sizes are full side lengths; a single size defines a square, and two sizes override it.
+/// Normal rectangles may have a collapsed extent during placement. Returns `None` for invalid
+/// sizes, non-finite or overflowing numbers, or a collapsed square.
+pub fn rectangle_corner(
+    a: [f64; 2],
+    h: [f64; 2],
+    centered: bool,
+    square: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Option<[f64; 2]> {
+    solidcore::math::rectangle_corner(a, h, centered, square, width, height)
+}
+
+/// A rectangle's base length and signed perpendicular cursor height, through
+/// [`solidcore::math::rectangle_three_point_dimensions`]. A zero height is valid; a zero base,
+/// non-finite input or overflowing arithmetic returns `None`.
+pub fn rectangle_three_point_dimensions(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+) -> Option<(f64, f64)> {
+    solidcore::math::rectangle_three_point_dimensions(a, b, h)
+}
+
+/// The four corners on an edge and the cursor's side, through
+/// [`solidcore::math::rectangle_three_point`]. A square keeps the first edge's length;
+/// otherwise the cursor sets the perpendicular height. `None` for collapsed or bad geometry.
+pub fn rectangle_three_point(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+    square: bool,
+) -> Option<[[f64; 2]; 4]> {
+    solidcore::math::rectangle_three_point(a, b, h, square)
 }
 
 /// How a rectangle `aspect` (height over width) times as high as wide fits a frame pinned at `bl`,
@@ -596,6 +642,29 @@ pub fn ray_meets_box(
     )
 }
 
+/// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
+/// inflated as [`ray_meets_box`] inflates it, through [`Extent3d::ray_entry`]: the distance
+/// along the ray (whatever the length of `direction`), 0 from inside, `None` exactly where
+/// [`ray_meets_box`] is `false`. No hit on what the box bounds is nearer, so a caller can fire
+/// at boxes nearest entry first and stop at one that starts beyond its nearest hit.
+/// Conservative on non-finite inputs (`Some(0.0)`).
+#[must_use]
+pub fn ray_box_entry(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Option<f64> {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z).ray_entry(
+        vec3(origin),
+        vec3(direction),
+        tolerance,
+    )
+}
+
 /// The axis-aligned box around the corners of the box `lo`..`hi` moved by `matrix`, through
 /// [`Transform::transformed_box`]: it holds the moved box, a little larger for a turn. An empty box
 /// (`lo` above `hi` on an axis) comes back as it is.
@@ -643,6 +712,11 @@ pub fn pivot_displacement(matrix: &Matrix, pivot: [f64; 3]) -> Result<[f64; 3]> 
     Ok(d)
 }
 
+/// Cosine of the angle between two directions, computed by the kernel.
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vec3(a).direction_cosine(vec3(b), 1e-9)
+}
+
 /// `direction`, reversed when it points more than a right angle away from `like`, through
 /// [`Vec3::with_sense_of`]: a line's direction given the sense of another (a turn about an edge
 /// found again keeps the sense it was picked with). `None` when either has no length or a
@@ -674,6 +748,23 @@ pub fn chord_coordinates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direction_cosine_uses_unit_directions() {
+        assert_eq!(
+            direction_cosine([0.0, 0.0, 2.0], [0.0, 0.0, 3.0]),
+            Some(1.0)
+        );
+        assert_eq!(
+            direction_cosine([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]),
+            Some(-1.0)
+        );
+        assert_eq!(direction_cosine([0.0; 3], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            direction_cosine([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            None
+        );
+    }
 
     /// A frame's axes along a direction: `y` keeps the part of `v` square to `d`, `x = y × d`;
     /// a `v` along `d` or a `d` of no length is refused.
@@ -1309,5 +1400,39 @@ mod tests {
             [0.0, 0.0, -1.0],
             1e-6
         ));
+    }
+
+    /// The entry is the kernel's: the distance to the padded box (pad 1e-4 here), 0 from
+    /// inside, `None` where the ray misses, conservative on non-finite inputs.
+    #[test]
+    fn ray_box_entry_is_the_distance_to_the_padded_box() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let entry = ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, -3.0], 1e-6);
+        assert!(
+            entry.is_some_and(|t| (t - (40.0 - 1e-4)).abs() < 1e-9),
+            "{entry:?}"
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 5.0], [1.0, 0.0, 0.0], 1e-6),
+            Some(0.0)
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, 1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [25.0, 5.0, 50.0], [0.0, 0.0, -1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(
+                [f64::NAN, 0.0, 0.0],
+                max,
+                [5.0, 5.0, 50.0],
+                [0.0, 0.0, -1.0],
+                1e-6
+            ),
+            Some(0.0)
+        );
     }
 }

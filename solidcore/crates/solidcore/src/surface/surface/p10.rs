@@ -23,6 +23,9 @@
 //!   trimmed cache answers through the solver's `face_cache`
 //!   ([`crate::surface::surface::p8::FaceSolveCache::point_test`], a face
 //!   classification), otherwise through [`super::p1::is_point_valid_with`].
+//! - **Curve/face endpoints.** When the solver has a bounded line operand's own
+//!   interval, a leaf's search window is smooth through each interior cut. Only the
+//!   operand's ends can contribute endpoint contacts.
 //! - **Statuses passed on (WR-663).** Upstream ignores the statuses of
 //!   `SmExtent3d::IntersectLine` and `SmPseudoBox::IntersectLine` in the leaf solve and
 //!   of `sm_ClassifyCurveSurfaceXSectPoint`, `SmSurface::ClassifyIntersectingRangeSolution`
@@ -171,6 +174,7 @@ fn classify_curve_surface_xsect_point(
     uv: Point2,
     t: f64,
     edge_tolerance: Option<f64>,
+    tolerance: Option<f64>,
 ) -> Result<XsectPointClass> {
     let c = p4::classify_curve_surface_xsect_point_with(
         k,
@@ -181,6 +185,7 @@ fn classify_curve_surface_xsect_point(
         uv,
         t,
         edge_tolerance,
+        tolerance,
     )?;
     Ok(XsectPointClass {
         guess: c.found_guess.then_some((c.new_uv_guess, c.new_t_guess)),
@@ -495,7 +500,7 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
     /// cache or the cache does not hold the tree's surface; those of the evaluations
     /// and solves; [`SolidError::Unported`] from the calls into units not ported yet.
     pub fn local_solve_branch(&mut self, k: &Kernel, branch: &Branch) -> Result<bool> {
-        self.local_solve_branch_keeping(k, branch, None)
+        self.local_solve_branch_keeping(k, branch, None, None)
     }
 
     /// [`LsiGlobalSolver::local_solve_branch`], the leaf pushed to `keep` (when given)
@@ -507,6 +512,7 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
         k: &Kernel,
         branch: &Branch,
         mut keep: Option<&mut Kept<O>>,
+        operand_interval: Option<Extent1d>,
     ) -> Result<bool> {
         // locals - apBranch[0] is SurfaceNode
         let (surface_id, surface_node) = self.base.branch_entry(branch, 0)?;
@@ -563,8 +569,7 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
             return Ok(false);
         }
 
-        // Set discontinuities: Mark Leaf boundaries discontinuous for line and surface
-        let t_conts = [ContinuityType::Discontinuous; 2];
+        // Mark leaf boundaries discontinuous for the surface.
         let mut u_conts = patch.u_curve_conts;
         let mut v_conts = patch.v_curve_conts;
 
@@ -708,6 +713,19 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
             Some(line_ivl) => line_ivl.intersect(&bound_ivl)?,
             None => bound_ivl,
         };
+        // Intersect selects each bound exactly. For a bounded line operand, a patch's
+        // search window may cut the line where it is smooth. Only the operand ends
+        // constrain the line closely enough to make an endpoint projection a contact.
+        let line_ends = operand_interval.map_or([true; 2], |operand| {
+            [ivl.min() == operand.min(), ivl.max() == operand.max()]
+        });
+        let t_conts = line_ends.map(|at_end| {
+            if at_end {
+                ContinuityType::Discontinuous
+            } else {
+                ContinuityType::CInfinity
+            }
+        });
 
         // let guess = LineInterval/SurfaceDomain CenterPoints
         let mut first_t = ivl.evaluate(0.5);
@@ -869,6 +887,7 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
                     hit.uv,
                     hit.t,
                     None,
+                    Some(self.base.tolerance_3d),
                 );
                 // status ignored upstream (SE)
                 if let Some(XsectPointClass {
@@ -890,11 +909,8 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
 
         // the extra work required at discontinuities of the line ends and patch boundaries
         let natural = cache.surface().natural_uv_domain_with_nurb(k)?;
-        for j in 0..2 {
-            // Handle curve discontinuities
-            // (the clip's own end is no end of the line: a ray's root at its start is the
-            // leaf solve's, as before the clip)
-            if t_conts.get(j).copied().is_some_and(at_most_c0) && !(j == 0 && clipped) {
+        for (j, at_line_end) in line_ends.into_iter().enumerate() {
+            if at_line_end && !(j == 0 && clipped) {
                 let t = if j == 1 {
                     leaf.interval.max()
                 } else {
@@ -1349,6 +1365,8 @@ pub(crate) struct CertifiedLsi<'t, 's, O> {
     /// The searches of the certified pass the operation keeps
     /// ([`certified_line::LinePasses`]); `None`: every solve searches.
     passes: Option<&'s RefCell<certified_line::LinePasses>>,
+    /// The bounded line operand's own interval, in the solver's scaled parameter.
+    operand_interval: Option<Extent1d>,
 }
 
 impl<'t, 's, O: SolutionObject + 't> CertifiedLsi<'t, 's, O> {
@@ -1357,12 +1375,14 @@ impl<'t, 's, O: SolutionObject + 't> CertifiedLsi<'t, 's, O> {
         solver: LsiGlobalSolver<'t, 's, O>,
         net: Option<certified_line::LineNet>,
         passes: Option<&'s RefCell<certified_line::LinePasses>>,
+        operand_interval: Option<Extent1d>,
     ) -> Self {
         Self {
             solver,
             net,
             kept: Kept::default(),
             passes,
+            operand_interval,
         }
     }
 
@@ -1414,7 +1434,8 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CertifiedLsi<'t, '_, O> 
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         let k = self.solver.kernel;
         let keep = self.net.is_some().then_some(&mut self.kept);
-        self.solver.local_solve_branch_keeping(k, branch, keep)
+        self.solver
+            .local_solve_branch_keeping(k, branch, keep, self.operand_interval)
     }
 
     fn identical_solutions(
@@ -1558,6 +1579,7 @@ fn is_coincident_point<O>(
         uv,
         t,
         edge_tolerance,
+        None,
     )?;
     Ok(class.point_type == TsectCurveType::Coincident)
 }

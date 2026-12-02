@@ -1157,6 +1157,13 @@ impl SurfaceSolveContext<CurveFaceObject> for CurveFaceServices<'_, '_> {
     fn face_queries(&self) -> Option<&dyn FaceQueries<CurveFaceObject>> {
         Some(self)
     }
+
+    fn line_operand_interval(&self, curve: CurveFaceObject) -> Option<Extent1d> {
+        match curve {
+            CurveFaceObject::Curve(interval) if interval.is_bounded() => Some(interval),
+            _ => None,
+        }
+    }
 }
 
 impl FaceQueries<CurveFaceObject> for CurveFaceServices<'_, '_> {

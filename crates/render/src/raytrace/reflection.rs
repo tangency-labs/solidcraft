@@ -1,8 +1,8 @@
 //! Original bounded specular sampling. All values are linear-light quantities.
 use super::{Result, TraceError};
 use crate::anisotropic_surface::{AnisotropicSurface, VisualFrame};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{OpaqueSurface, unit_direction};
 #[cfg(test)]
 use std::f64::consts::{PI, TAU};

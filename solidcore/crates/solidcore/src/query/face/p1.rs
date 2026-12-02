@@ -800,6 +800,69 @@ pub fn proved_bounding_box(
     Ok(Some(bx))
 }
 
+/// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
+/// when none is proved; for bounds over the face read from its surface's parameters
+/// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
+/// curves ([`crate::topology::face::p1::certified_uv_trim_domain`]; those missing made on
+/// `scratch` as for [`proved_bounding_box`]), grown by a margin far below any face's size and
+/// cut to the surface's natural domain N, when D lies in N (to the margin) and every strip of N
+/// outside it classifies outside the face at its centre: every loop lies in D, so no loop
+/// crosses such a strip and its centre decides it. Neither the face's stored UV domain nor
+/// `CalculateUVDomainFromUVTrimCurves` is read: neither is certified. `None` for a face without
+/// a surface or a loop, a trim without a certified box, a trim that leaves N (a periodic trim
+/// past the seam), a strip that classifies any other way, or a step that fails. Nothing is
+/// written on `b`, but the surface's NURB is made where it is missing.
+///
+/// # Errors
+///
+/// Cancellation only.
+pub(crate) fn proved_uv_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<crate::geom::extent2d::Extent2d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    // the face's trims as they are, or those missing made on `scratch` (as above)
+    let complete = probe(crate::topology::trimming_tools::face_uv_curves_present(
+        b, f,
+    ))? == Some(true);
+    let trims_on: &Brep = if complete {
+        b
+    } else {
+        if scratch.is_none() {
+            *scratch = probe(b.clone_for_trial())?;
+        }
+        match scratch.as_mut() {
+            Some(copy) => {
+                make_missing_uv_trims(k, copy, f)?;
+                copy
+            }
+            None => return Ok(None),
+        }
+    };
+    let (Some(Some(trims)), Some(natural)) = (
+        probe(crate::topology::face::p1::certified_uv_trim_domain(
+            k, trims_on, f,
+        ))?,
+        probe(surface.natural_uv_domain_with_nurb(k))?,
+    ) else {
+        return Ok(None);
+    };
+    let margin = 1e-9 * natural.max_dimension().max(1.0);
+    if !trims.is_contained_by(&natural, margin) {
+        return Ok(None);
+    }
+    let mut grown = trims;
+    grown.expand_absolute(margin);
+    let Ok(inner) = grown.intersect(&natural) else {
+        return Ok(None);
+    };
+    Ok(trim_strips_outside(k, trims_on, f, &natural, &inner)?.then_some(inner))
+}
+
 /// The UV trim curve of every edge use of face `f` of `b` that has none (nor its mate), made
 /// by `GetOrCreateUVTrimCurve` as a classification against the face makes it (`uv_space_ok`;
 /// it may raise the edge's tolerance to cover the trim). A trim that cannot be made is left

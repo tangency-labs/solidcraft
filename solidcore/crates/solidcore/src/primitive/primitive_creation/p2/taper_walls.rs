@@ -1560,6 +1560,19 @@ impl Sections<'_> {
         let seam = at_ref(&self.pieces, p)?.seam;
         Ok(refuse(reason, seam.p - seam.f0 * self.h))
     }
+
+    /// Refuses live wall `w` as [`TaperCornerRefusal::Apart`] at the corner of the piece it
+    /// starts or ends at whose walls do not cross at `f`: where the continued curves part,
+    /// as at a tip drafted outward, which may be its end.
+    fn refuse_apart(&self, w: usize, f: f64) -> Result<Walls> {
+        let p = at(&self.ins, w)?;
+        let p = if self.at(p, f)?.is_some() {
+            at(&self.outs, w)?
+        } else {
+            p
+        };
+        self.refuse(TaperCornerRefusal::Apart, p)
+    }
 }
 
 /// Whether the whole section has closed at one point ([`Sections::closed_at`]).
@@ -1732,7 +1745,7 @@ fn walls_closing_at_apexes(
                 0.0
             };
             let Some(mut len) = sections.length(w, f_cur, &mut start, hint)? else {
-                return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, w)?);
+                return sections.refuse_apart(w, f_cur);
             };
             let mut f_lo = f_cur;
             let mut f_hi = 1.0;
@@ -1744,7 +1757,7 @@ fn walls_closing_at_apexes(
                 let f = f_cur + (1.0 - f_cur) * f64::from(k) / f64::from(SECTION_STEPS);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
-                    return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, w)?);
+                    return sections.refuse_apart(w, f);
                 };
                 if l <= 0.0 {
                     closes = true;
@@ -1770,7 +1783,7 @@ fn walls_closing_at_apexes(
                 let f = 0.5 * (f_lo + f_hi);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
-                    return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, w)?);
+                    return sections.refuse_apart(w, f);
                 };
                 if l > 0.0 {
                     if f <= f_lo {
@@ -1806,7 +1819,7 @@ fn walls_closing_at_apexes(
             sections.at(w_in, f)?,
             sections.at(at(&sections.outs, w)?, f)?,
         ) else {
-            return sections.refuse(TaperCornerRefusal::Apart, w_in);
+            return sections.refuse_apart(w, f);
         };
         let mut apex = 0.5 * (xa + xb);
         // every live wall closes there with it: the section shrinks to the apex (#17265)

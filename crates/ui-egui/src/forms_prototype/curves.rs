@@ -103,7 +103,7 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     if source(app).is_some() && !current(app) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(app.tr("forms.prototype.previewing"));
+            ui.label(tr!(app, "forms.prototype.previewing"));
         });
     }
     if let Some(Err(error)) = ready(app) {
@@ -194,12 +194,12 @@ pub(super) fn prepare_explicit(app: &mut SolveApp, ctx: &egui::Context) {
 fn prepare_accepted(app: &SolveApp) -> Option<Result<Prepared, String>> {
     let exact = live_cad::selection_geometry(app)?;
     let solidcraft_engine::doc::forms::SelectionGuides::Subdivision(curves) = &exact.guides else {
-        return Some(Err(app.tr("forms.face_pick.context_missing_cad").to_owned()));
+        return Some(Err(tr!(app, "forms.face_pick.context_missing_cad").to_owned()));
     };
     // Keep page-side copies and the projected bounds index small. Large exact
     // guide sets remain editable through their existing desktop worker path.
     if curves.len() > 2048 || curves.iter().try_fold(0usize, |count, curve| count.checked_add(curve.piece_count())).is_none_or(|count| count > 8192) {
-        return Some(Err(app.tr("forms.face_pick.limit").to_owned()));
+        return Some(Err(tr!(app, "forms.face_pick.limit").to_owned()));
     }
     Some(Prepared::new(curves.clone()))
 }

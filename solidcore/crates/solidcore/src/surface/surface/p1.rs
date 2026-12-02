@@ -1267,6 +1267,12 @@ pub trait SurfaceSolveContext<O: Copy + PartialEq> {
     /// Read-only classification of the topology prepared by this context.
     fn face_queries(&self) -> Option<&dyn FaceQueries<O>>;
 
+    /// The geometric interval of a bounded line operand, if this context has one.
+    /// A window used to search for contacts does not supply an operand interval.
+    fn line_operand_interval(&self, _curve: O) -> Option<Extent1d> {
+        None
+    }
+
     /// The searches of the certified line pass this context's operation keeps for its
     /// solves that repeat one on the same inputs
     /// ([`crate::surface::surface::certified_line::LinePasses`]; not upstream). By default
@@ -2680,10 +2686,11 @@ impl Surface {
                 // a blend corner's face (#2488): no offset is built from a corner's
                 // definition, so the face offsets as its net does, keeping none; a drafted
                 // face's net is its plane or cone, which offsets exactly as itself; a section
-                // blend (#3140) offsets as its net does
+                // blend (#3140) and a foot blend (a weld bead's, #15129) offset as their nets do
                 BlendRef::Corner { .. }
                 | BlendRef::Draft { .. }
-                | BlendRef::SectionBlend { .. } => None,
+                | BlendRef::SectionBlend { .. }
+                | BlendRef::FootBlend { .. } => None,
             };
             match made {
                 Some(BlendOffset::Round(s)) => return Ok(Some(*s)),
@@ -3934,12 +3941,47 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
     }
 
     // For every TgtCurve Segment Bndry
-    for w in segments.windows(2) {
+    for (at, w) in segments.windows(2).enumerate() {
         // If segment contains input dParamInside value
         let &[lo, hi] = w else { continue };
         if lo <= param_inside && param_inside < hi {
+            // Not upstream: a split where the curve only touches a side of the domain (an
+            // arc whose apex lies on it) does not leave the domain, so it does not bound the
+            // piece: a neighbouring piece that lies wholly inside the domain, as this one
+            // does, belongs to it. The touch's two splits bracket a sliver around the apex,
+            // and taking the sliver alone left a curve of no length (a half circle's edge
+            // became a point, and the body a chord polygon). "Wholly inside" is checked at
+            // both ends and three points between: a piece whose midpoint alone is within the
+            // tolerance can still run outside, and is kept as it was, never joined.
+            let inside = |a: f64, b: f64| -> Result<bool> {
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let q = uv_curve.evaluate_point(k, a + t * (b - a))?;
+                    if !trim_domain
+                        .contains_point_dist(Point2::new(q.x, q.y), scaled_zero)
+                        .0
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            let (mut first, mut last) = (lo, hi);
+            if inside(lo, hi)? {
+                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
+                    if !inside(before, first)? {
+                        break;
+                    }
+                    first = before;
+                }
+                for &after in segments.get(at + 2..).unwrap_or_default() {
+                    if !inside(last, after)? {
+                        break;
+                    }
+                    last = after;
+                }
+            }
             let mut ivl = Extent1d::new();
-            ivl.set_min_max(lo, hi)?;
+            ivl.set_min_max(first, last)?;
             return Ok(ivl);
         }
     }

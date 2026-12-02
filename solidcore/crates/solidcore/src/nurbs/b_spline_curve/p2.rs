@@ -371,6 +371,7 @@ fn make_circle(
     dim: u64,
     curve: &BSplineCurve,
 ) -> Result<AnalyticCurve> {
+    crate::curve::curve::p3::charge_query_work(k, Some(512), OP_ANALYTIC)?;
     let c = Ellipse::new_circle(
         k,
         frame.origin(),
@@ -714,6 +715,53 @@ impl BSplineCurve {
         Ok(out)
     }
 
+    /// Whether the curve, a circle about `frame`, goes round it by more than one full turn
+    /// over `interval`: the turns of its steps between sample points, a quarter of the way
+    /// through each knot span (each step is far under half a turn, so none is read as its
+    /// supplement), added with their signs.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB; those of the knot and point queries.
+    fn turns_more_than_once(
+        &self,
+        k: &Kernel,
+        frame: &Axis2Placement,
+        interval: &Extent1d,
+    ) -> Result<bool> {
+        let (knots, _) = self.knots(None)?;
+        let mut breaks = vec![interval.min()];
+        breaks.extend(
+            knots
+                .iter()
+                .copied()
+                .filter(|&t| t > interval.min() && t < interval.max()),
+        );
+        breaks.push(interval.max());
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+
+        let z = frame.z_axis();
+        let mut previous: Option<Vec3> = None;
+        let mut turned = 0.0_f64;
+        for (i, w) in breaks.windows(2).enumerate() {
+            let &[lo, hi] = w else { continue };
+            // (the last span ends at its break, the others at the next span's start)
+            for step in 0..4 + usize::from(i + 2 == breaks.len()) {
+                crate::curve::curve::p3::charge_query_work(k, Some(64), OP_ANALYTIC)?;
+                self.charge_query_point(k, OP_ANALYTIC)?;
+                let at = lo + (hi - lo) * (step as f64) / 4.0;
+                let v = self.evaluate_point(at)? - frame.origin();
+                if let Some(before) = previous {
+                    // (a step that cannot be measured turns nothing)
+                    turned += z.ccw_angle_between(before, v).unwrap_or(0.0);
+                }
+                previous = Some(v);
+            }
+        }
+        Ok(turned.abs() > 2.0 * PI + 1e-6)
+    }
+
     /// An analytic (line or circle) equivalent of the curve over `interval` when the
     /// curve is one to the scaled zero of its point at `0.456789` of the interval
     /// (`CreateAnalyticCurve`; `USE_ANALYTICS` is defined in `SmConfig.h`): a degree 1
@@ -731,6 +779,8 @@ impl BSplineCurve {
         interval: &Extent1d,
     ) -> Result<Option<AnalyticCurve>> {
         // use midPoint to set dScaledZero
+        crate::curve::curve::p3::charge_query_work(k, Some(512), OP_ANALYTIC)?;
+        self.charge_query_point(k, OP_ANALYTIC)?;
         let mid_pnt = self.evaluate_point(interval.evaluate(0.456789))?;
         let scaled_zero = EFF_ZERO * (1.0 + mid_pnt.max_dimension());
 
@@ -739,6 +789,19 @@ impl BSplineCurve {
         // check for a line bspline (degree = 1; controlPointCount == 2)
         if self.degree()? == 1 && self.number_control_points()? == 2 {
             // the IsLine check will always pass because of the previous definition check
+            if let Some(work) = k.context.proof_work() {
+                // is_line reads two control points directly for a non-rational
+                // segment; only a rational segment can take nine native D1 samples.
+                let cost = if self.is_rational()? {
+                    self.proof_native_work(1, false)
+                        .and_then(|n| n.checked_mul(9)?.checked_add(512 + 10))
+                } else {
+                    Some(512 + 10)
+                };
+                if !work.charge(cost) {
+                    return Err(work.stopped(OP_ANALYTIC));
+                }
+            }
             if let Some((line_pnt, line_vec)) = self.is_line(10, scaled_zero)? {
                 // lineVec = EndPoint - StartPoint and if lineVec=0 IsLine=FALSE
                 let line_origin = line_pnt - interval.min() * (line_vec / interval.length());
@@ -757,6 +820,16 @@ impl BSplineCurve {
             if let Some((frame, radius, mut start_angle, mut end_angle)) =
                 curve_is_arc(k, self, 20, scaled_zero)?
             {
+                // Not upstream: the arc's end angle is its end point's angle taken modulo
+                // a turn, so a curve that goes round more than once (a curve extended to ten
+                // times its length is ten turns of a circle) would be given the arc of its
+                // last partial turn, and a point on the circle off that arc would have no
+                // solution, where the curve passes through it every turn. That curve is no
+                // circular arc: it keeps its B-spline form, which solves for every turn.
+                if self.turns_more_than_once(k, &frame, interval)? {
+                    return Ok(None);
+                }
+
                 // whole curve is circular arc
                 let nurb_ivl = self.natural_interval();
 
@@ -764,7 +837,9 @@ impl BSplineCurve {
                 //      compute analytic interval for given interval
                 if !nurb_ivl.is_contained_by(interval, 0.0) {
                     // evaluate endPoints and endVecs (statuses ignored upstream)
+                    self.charge_query_point(k, OP_ANALYTIC)?;
                     let start_point = self.evaluate_point(interval.min())?;
+                    self.charge_query_point(k, OP_ANALYTIC)?;
                     let end_point = self.evaluate_point(interval.max())?;
                     let start_vec = start_point - frame.origin();
                     let end_vec = end_point - frame.origin();
@@ -797,10 +872,32 @@ impl BSplineCurve {
                 // SMLib rule: circles are represented as degree 2 rational BSplines with
                 // all internal knots doubled.
                 let mut crv: Option<Self> = None;
+                if let Some(work) = k.context.proof_work() {
+                    let cost = self
+                        .gw_nurb()
+                        .and_then(|n| u64::try_from(n.knots().len()).ok())
+                        .and_then(|n| {
+                            n.checked_mul(2)?
+                                .checked_add(8)?
+                                .checked_mul(48)?
+                                .checked_add(48)
+                        });
+                    if !work.charge(cost) {
+                        return Err(work.stopped(OP_ANALYTIC));
+                    }
+                }
                 let (knots, multiplicities) = self.knots(None)?;
                 for i in 1..multiplicities.len().saturating_sub(1) {
+                    crate::curve::curve::p3::charge_query_work(k, Some(1), OP_ANALYTIC)?;
                     // copy the BSplineCurve and make its knots double
                     if multiplicities.get(i).copied() != Some(2) {
+                        if crv.is_none() {
+                            if let Some(work) = k.context.proof_work() {
+                                if !work.charge(self.proof_base_copy_work()) {
+                                    return Err(work.stopped(OP_ANALYTIC));
+                                }
+                            }
+                        }
                         let c = crv.get_or_insert_with(|| self.copy());
                         let knot = knots
                             .get(i)
@@ -808,6 +905,29 @@ impl BSplineCurve {
                             .ok_or_else(|| invalid(OP_ANALYTIC, "knot index out of range"))?;
                         // (status ignored upstream; passed on as the fork,
                         // tangency-labs/smlib 8843967)
+                        if let Some(work) = k.context.proof_work() {
+                            let cost = (|| {
+                                let nurb = c.gw_nurb()?;
+                                let n = u64::try_from(nurb.cpts().len()).ok()?;
+                                let raw_k = u64::try_from(nurb.knots().len()).ok()?;
+                                let q = u64::try_from(nurb.degree()).ok()?.checked_add(1)?;
+                                // Complete r=1 insertion and the actual swap-in
+                                // copy/fixup; includes the additional COW Arc.
+                                232_u64
+                                    .checked_add(n.checked_add(1)?.checked_mul(32)?)?
+                                    .checked_add(raw_k.checked_add(1)?.checked_mul(32)?)?
+                                    .checked_add(q.checked_mul(32)?)?
+                                    .checked_add(
+                                        n.checked_add(raw_k)?.checked_add(q)?.checked_mul(4)?,
+                                    )?
+                                    .checked_add(32)?
+                                    .checked_add(raw_k.checked_add(1)?.checked_mul(4)?)?
+                                    .checked_add(16)
+                            })();
+                            if !work.charge(cost) {
+                                return Err(work.stopped(OP_ANALYTIC));
+                            }
+                        }
                         c.insert_one_knot(knot, 1)?;
                     }
                 }
@@ -831,7 +951,17 @@ impl BSplineCurve {
         };
 
         // if original and analytic given interval begin endpoints are too far apart
+        self.charge_query_point(k, OP_ANALYTIC)?;
         let or_pnt = self.evaluate_point(interval.min())?;
+        if let Some(work) = k.context.proof_work() {
+            let cost = match &a {
+                AnalyticCurve::Line(_) => Some(125),
+                AnalyticCurve::Circle(c) => c.base().proof_native_point_work(work),
+            };
+            if !work.charge(cost) {
+                return Err(work.stopped(OP_ANALYTIC));
+            }
+        }
         let an_pnt = a.evaluate_point(interval.min())?;
         if or_pnt.distance(an_pnt) > scaled_zero {
             // don't return the analytic object
@@ -839,7 +969,17 @@ impl BSplineCurve {
         }
 
         // if original and analytic end given interval endpoints are too far apart
+        self.charge_query_point(k, OP_ANALYTIC)?;
         let or_pnt = self.evaluate_point(interval.max())?;
+        if let Some(work) = k.context.proof_work() {
+            let cost = match &a {
+                AnalyticCurve::Line(_) => Some(125),
+                AnalyticCurve::Circle(c) => c.base().proof_native_point_work(work),
+            };
+            if !work.charge(cost) {
+                return Err(work.stopped(OP_ANALYTIC));
+            }
+        }
         let an_pnt = a.evaluate_point(interval.max())?;
         if or_pnt.distance(an_pnt) > scaled_zero {
             // don't return the analytic object
@@ -1481,6 +1621,11 @@ impl BSplineCurve {
         };
 
         // pass the call along
+        if let Some(work) = k.context.proof_work() {
+            if !work.charge(self.proof_degenerate_work()) {
+                return Err(work.stopped("b_spline_curve::is_degenerate"));
+            }
+        }
         is_ncrv_degenerate(cur, tol3d)
     }
 
@@ -2386,6 +2531,50 @@ mod tests {
         assert_eq!(a.evaluate_point(1.0), Point3::new(2.0, 0.0, 0.0));
     }
 
+    /// A half circle taken ten lengths out each way goes round about ten and a half times. It
+    /// is no circular arc: the analytic arc of it would end where its last partial turn ends,
+    /// and a point of the circle off that arc would have no solution on a curve that passes
+    /// through it every turn (a thickened half disc lost the quarter at one end of its edge).
+    /// The half circle itself keeps its arc.
+    #[test]
+    fn a_curve_that_goes_round_more_than_once_is_no_analytic_arc() {
+        let k = Kernel::default();
+        let half = Ellipse::new(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .base()
+        .clone();
+        let ivl = half.natural_interval();
+        assert!(matches!(
+            half.create_analytic_curve(&k, &ivl).unwrap(),
+            Some(AnalyticCurve::Circle(_))
+        ));
+
+        let out = half
+            .create_extended_curve(ivl.min() - 10.0 * ivl.length(), ContinuityType::G1G2, true)
+            .unwrap()
+            .unwrap()
+            .create_extended_curve(ivl.max() + 10.0 * ivl.length(), ContinuityType::G1G2, true)
+            .unwrap()
+            .unwrap();
+        let wide = out.natural_interval();
+        assert!(out.create_analytic_curve(&k, &wide).unwrap().is_none());
+        // a whole turn of it is still a circle
+        let turn = Extent1d::from_min_max(0.0, 2.0);
+        assert!(matches!(
+            out.create_analytic_curve(&k, &turn).unwrap(),
+            Some(AnalyticCurve::Circle(_))
+        ));
+    }
+
     #[test]
     fn control_points_expert_absurd_stride_is_an_error() {
         // fuzz regression (nurbs.b_spline_curve_p2 fuzz00841): a 2^32 stride aborted
@@ -2533,5 +2722,57 @@ mod tests {
             let p_ref = wr37_exact_offset_point(ell.base(), t, Vec3::Z, 0.25);
             assert!(p_off.distance(p_ref) <= 2.0 * tol);
         }
+    }
+
+    #[test]
+    fn nonrational_segment_recognition_debits_only_the_branch_it_runs() {
+        use crate::geom::context::ProofWork;
+        let source = line(Point3::ZERO, Point3::new(2.0, 0.0, 0.0));
+        let interval = source.natural_interval();
+        let mut query = Kernel::default();
+        // The actual path has three native Point calls (1305 each for p1/K4),
+        // 512 setup,522 direct-control IsLine and two125 Line evaluations:5199.
+        // The old nine-D1 reservation alone exceeds19000, so8192 separates
+        // actual branch work without changing the operation's2M allowance.
+        let work = ProofWork::new(8192);
+        query.context.set_proof_work(Some(work.clone()));
+        let analytic = source
+            .create_analytic_curve(&query, &interval)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(analytic, AnalyticCurve::Line(_)));
+        assert!(!work.is_disabled());
+        assert_eq!(
+            analytic.evaluate_point(interval.min()).unwrap(),
+            Point3::ZERO
+        );
+        assert_eq!(
+            analytic.evaluate_point(interval.max()).unwrap(),
+            Point3::new(2.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn rational_segment_recognition_keeps_the_sampled_work_reservation() {
+        use crate::geom::context::ProofWork;
+        let raw = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(2.0, 0.0, 0.0, 2.0),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let source = BSplineCurve::from_nurb(raw, 3, false);
+        assert!(source.is_rational().unwrap());
+        let mut query = Kernel::default();
+        let work = ProofWork::new(8192);
+        query.context.set_proof_work(Some(work.clone()));
+        assert!(matches!(
+            source.create_analytic_curve(&query, &source.natural_interval()),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
     }
 }

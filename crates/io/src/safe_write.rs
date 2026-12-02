@@ -69,26 +69,29 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
         });
         #[cfg(not(unix))]
         let kept = Ok(());
-        let mut done = 0usize;
-        kept.and_then(|_| {
-            bytes.chunks(CHUNK).try_for_each(|chunk| {
-                if watch.as_ref().is_some_and(|w| w.cancelled()) {
-                    return Err(cancelled_error());
-                }
-                f.write_all(chunk)?;
-                done = done.saturating_add(chunk.len());
-                if report && let Some(w) = &watch {
-                    w.progress("writing", done, bytes.len());
-                }
-                Ok(())
-            })
-        })
-        .and_then(|_| flush(&f))
+        kept.and_then(|_| write_chunks(&mut f, bytes, report, watch.as_deref())).and_then(|_| flush(&f))
     };
     if written.is_err() {
         let _ = fs::remove_file(path);
     }
     written
+}
+
+/// Write `bytes` to `f` a [`CHUNK`] at a time, stopping when `watch` is cancelled and, with
+/// `report`, telling it how far the write is.
+fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, watch: Option<&dyn solidcraft_kernel::watch::Watch>) -> std::io::Result<()> {
+    let mut done = 0usize;
+    bytes.chunks(CHUNK).try_for_each(|chunk| {
+        if watch.is_some_and(|w| w.cancelled()) {
+            return Err(cancelled_error());
+        }
+        f.write_all(chunk)?;
+        done = done.saturating_add(chunk.len());
+        if report && let Some(w) = watch {
+            w.progress("writing", done, bytes.len());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(unix)]
@@ -153,6 +156,12 @@ fn resolve_links(path: &Path) -> std::io::Result<PathBuf> {
         at = if to.is_absolute() { to } else { at.parent().map(|d| d.join(&to)).unwrap_or(to) };
     }
     Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: too many levels of symbolic links", path.display())))
+}
+
+/// The path an atomic save writes after following any final symlinks. In the
+/// browser the path is a storage key and has no symlinks.
+pub fn atomic_write_path(path: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(target_arch = "wasm32") { Ok(path.to_path_buf()) } else { resolve_links(path) }
 }
 
 /// Give the file that replaces `old` the permissions `old` had (a private `0600` design must not
@@ -275,7 +284,55 @@ fn open_to_flush(path: &Path) -> std::io::Result<fs::File> {
     OpenOptions::new().read(true).write(cfg!(windows)).open(path)
 }
 
+/// Whether `path` is within an XDG document portal (`/run/user/<uid>/doc/*`, `$XDG_RUNTIME_DIR/doc/*`,
+/// or `/run/flatpak/doc/*` inside the Flatpak sandbox).
+/// The document portal FUSE filesystem exposes only the exact authorized document in its folder
+/// and refuses creating temporary files or backups beside it (#23097).
+fn is_document_portal(path: &Path) -> bool {
+    #[cfg(test)]
+    if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let doc_portal = Path::new(&runtime_dir).join("doc");
+            if path.starts_with(&doc_portal) {
+                return true;
+            }
+        }
+        if let Ok(rest) = path.strip_prefix("/run/user") {
+            let mut c = rest.components();
+            if c.next().and_then(|u| u.as_os_str().to_str()).is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
+                && c.next().is_some_and(|d| d.as_os_str() == "doc")
+            {
+                return true;
+            }
+        }
+        // Inside the Flatpak sandbox the portal shows up here.
+        if path.starts_with("/run/flatpak/doc") {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    false
+}
+
+/// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
+/// that refuse creating temporary files beside the target (#23097).
+fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<()> {
+    let watch = solidcraft_kernel::watch::current();
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+    write_chunks(&mut f, bytes, report, watch.as_deref())?;
+    f.set_len(bytes.len() as u64)?;
+    flush(&f)
+}
+
 fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> std::io::Result<()> {
+    if is_document_portal(path) {
+        return write_in_place(path, bytes, true);
+    }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
     let tmp = temp_beside(path, "new");
     if let Err(e) = write_synced(&tmp, bytes, true, permissions.as_ref()).and_then(|_| keep_permissions(&permissions, &tmp)) {
@@ -385,7 +442,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<
         let _ = backup;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
-    resolve_links(path).and_then(|target| write_steps(&target, bytes, backup, None)).map_err(|e| explain_denied(e, path))
+    atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None)).map_err(|e| explain_denied(e, path))
 }
 
 /// Write validated relative files into a folder. Every file is written through the atomic
@@ -644,6 +701,12 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         return crate::vfs::write(&name, bytes);
     }
+    if is_document_portal(path) {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+        }
+        return write_in_place(path, bytes, false);
+    }
     let tmp = temp_beside(path, "create");
     write_synced(&tmp, bytes, false, None)?;
     // From here the temporary file is the rename's: moved to the name, or removed when refused.
@@ -741,6 +804,8 @@ mod tests {
         pub(super) static LINKS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// This thread's permission sets fail with EPERM, as on an SMB or gvfs mount without unix extensions (#20552).
         pub(super) static CHMOD_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// This thread's saves simulate an XDG document portal path (#23097).
+        pub(super) static SIMULATE_PORTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// A file this thread's folder export saves into the folder just after copying it, as another program would.
         pub(super) static LATE_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         /// Replace an existing file with equal-length bytes and preserve its modification time.
@@ -1638,6 +1703,64 @@ mod tests {
             assert_eq!(fs::read(&p).unwrap(), b"new");
             let _ = fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_path_pattern_detected() {
+        assert!(is_document_portal(Path::new("/run/user/1000/doc/mcJmI00tnfPW0n4s09JqYw/xyz.sc")));
+        assert!(is_document_portal(Path::new("/run/flatpak/doc/mcJmI00tnfPW0n4s09JqYw/xyz.sc")));
+        assert!(!is_document_portal(Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=cad/doc/part.sc")));
+        assert!(!is_document_portal(Path::new("/home/user/designs/xyz.sc")));
+    }
+
+    #[test]
+    fn document_portal_save_writes_in_place_and_preserves_content() {
+        let directory = fresh_dir("portal");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("test.sc");
+        fs::write(&path, b"initial file contents that are long").unwrap();
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let res = write_atomic(&path, b"short new content", true);
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"short new content");
+        assert!(stale_temps(&path).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn create_atomic_in_document_portal() {
+        let directory = fresh_dir("create-portal");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("new_file.sc");
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let res = create_atomic(&path, b"brand new file content");
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"brand new file content");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn create_atomic_in_document_portal_refuses_existing() {
+        let directory = fresh_dir("create-portal-exists");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("existing_file.sc");
+        fs::write(&path, b"original content").unwrap();
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let res = create_atomic(&path, b"should not overwrite");
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"original content");
+        fs::remove_dir_all(directory).unwrap();
     }
 }
 

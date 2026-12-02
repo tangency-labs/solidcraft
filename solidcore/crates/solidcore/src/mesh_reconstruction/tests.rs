@@ -767,6 +767,34 @@ fn a_collinear_sliver_is_resolved_without_opening_a_closed_mesh() {
     assert_volume(&mut kernel, &mut { result.body }, 1000. / 6., 1e-7);
 }
 
+/// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the small
+/// triangle lies inside the large one and faces the other way, a fold in the base plane.
+/// Listed first, it must not join the large one: each keeps its own side as its own face.
+#[test]
+fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
+    let positions = vec![
+        Vec3::ZERO,
+        Vec3::new(5., 8., 0.),
+        Vec3::new(10., 0., 0.),
+        Vec3::new(5., 2., 0.),
+        Vec3::new(5., 4., 6.),
+    ];
+    let triangles = vec![
+        [0, 2, 3],
+        [0, 1, 2],
+        [1, 0, 4],
+        [2, 1, 4],
+        [3, 2, 4],
+        [0, 3, 4],
+    ];
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_eq!(result.kind, ReconstructionKind::Faceted);
+    assert_eq!(result.body.face_list().len(), 6);
+    // The base is the 40 mm2 triangle less the 10 mm2 one inside it; the apex is 6 mm above.
+    assert_volume(&mut k, &mut { result.body }, 30. * 6. / 3., 1e-7);
+}
+
 #[test]
 fn faceted_cavities_and_disjoint_shells_retain_their_material() {
     let mut source = octahedron(10.);

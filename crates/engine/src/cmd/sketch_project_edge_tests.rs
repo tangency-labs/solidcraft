@@ -2,8 +2,9 @@
 //! so the edge is found by that name wherever a change of the body takes it, and no other edge
 //! is taken for it when it is split or gone: the sketch fails, naming the projection it lost.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, Link, LinkSource, Shape};
 

@@ -316,6 +316,57 @@ impl Query {
             .is_some_and(|uv| self.inside(f, uv) == Some(true) || self.on_loops(f, p, accept))
     }
 
+    /// Whether `p`, a point of face `f`'s surface, lies on the face, as [`Query::face_contains`]
+    /// decides it, or `None` where that cannot be decided. When the net's search finds no point
+    /// of it within `accept` of `p`, that is no proof (its starts can miss a basin): `p` is off
+    /// the net, and so off the face, only where the net's whole surface lies away from it (the
+    /// box of its control points, grown by `accept`, [`enclosing_box`]) and the face's domain lies
+    /// within the net's; `None` otherwise, as where the net cannot be read. On the net: inside
+    /// its loops (read first: an inside point needs no look at the edges), or on one of its
+    /// edges; `None` where its loops cannot be read (or refuse, `p` on one within rounding) and
+    /// `p` is on none of its edges. With no edge loops at all: on it for a closed surface (a
+    /// sphere, a torus), `None` for any other.
+    fn face_holds(&self, f: usize, p: Vec3, accept: f64) -> Option<bool> {
+        let s = self.surfaces.get(f)?.as_ref()?;
+        let face = self.record.faces.get(f)?;
+        if s.project(p, None, accept).is_none() {
+            let within = s
+                .domain()
+                .range
+                .iter()
+                .zip(&face.domain)
+                .all(|(r, [lo, hi])| match r {
+                    None => true,
+                    Some((a, b)) => {
+                        let slack = 1e-9 * (b - a).abs() + 1e-12;
+                        *lo >= a - slack && *hi <= b + slack
+                    }
+                });
+            let away = face
+                .parameters
+                .as_ref()
+                .and_then(enclosing_box)
+                .is_some_and(|(lo, hi)| outside_box(p, lo, hi, accept));
+            return (within && away).then_some(false);
+        }
+        // A face with no edge loops (a ball cavity read from a vertex loop, or none) is the whole
+        // of its surface when that closes on itself (a sphere, a torus): every point of it is
+        // on the face. Any other surface cannot say where such a face ends.
+        if !face.loops.iter().any(|l| matches!(l, Loop::Edges(_))) {
+            return matches!(
+                face.surface,
+                Some(Surface::Sphere { .. } | Surface::Torus { .. })
+            )
+            .then_some(true);
+        }
+        let uv = self.face_uv(f, p, accept)?;
+        match self.inside(f, uv) {
+            Some(true) => Some(true),
+            _ if self.on_loops(f, p, accept) => Some(true),
+            other => other,
+        }
+    }
+
     /// The faces `p` lies on (see [`Query::face_contains`]), nearest first, each with how far
     /// `p` is from it.
     #[must_use]
@@ -367,30 +418,92 @@ impl Query {
             .collect()
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o` (further than `accept`):
+    /// Where the ray from `o` along `d` meets the faces ahead of `o` (further than `accept`, and no
+    /// further than `reach`; `f64::INFINITY` for the whole ray):
     /// each meeting's distance along `d` (a unit vector), face and point, nearest first. Faces on
     /// planes, cylinders, cones and spheres (a ball patch's sphere too) are met exactly. A face on
     /// a torus, a spline, a revolution or a blend is not met exactly here yet, and an answer
-    /// without it could miss a meeting.
+    /// without it could miss a meeting, unless the ray passes clear of a box the whole surface
+    /// lies in ([`enclosing_box`]: a spline's control points, a torus's sphere), which proves it
+    /// meets no point of the face: such a face is left out, and the answer is still exact. A
+    /// `reach` no further than `accept` holds no meeting: the answer is empty.
     ///
     /// # Errors
-    /// The first face the ray cannot meet exactly.
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+    /// The first face the ray cannot meet exactly and may reach: its enclosing box (grown by
+    /// `accept`) meets the ray within `reach`, or it has none; or a face whose surface (a plane,
+    /// a cylinder, any the ray meets exactly) it meets within `reach` where the face cannot say
+    /// whether the point is on it: its parameters or its loops cannot be read, or its parameter
+    /// net's search finds no point there while the net's box does not rule one out.
+    pub fn ray(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        match self.ray_known(o, d, accept, reach) {
+            (_, Some(f)) => Err(f),
+            (out, None) => Ok(out),
+        }
+    }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly (or rules out by its box), nearest first, and the first face it can neither meet
+    /// exactly nor rule out, if any: a freeform face whose box the ray reaches, or a face whose
+    /// surface it meets where the face cannot say whether the point is on it (its parameters or
+    /// its loops cannot be read). The meetings are exact and complete for the faces they cover;
+    /// with a face left untested, one of its meetings could come before any of them. A caller
+    /// that only needs to know whether some face lies on the ray (a blocker) can take a meeting
+    /// it is given as certain, and the untested face as an unknown.
+    #[must_use]
+    pub fn ray_known(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
-            return Ok(Vec::new());
+            return (Vec::new(), None);
         };
+        // No distance lies past `accept` and within `reach` (a NaN bound holds none either).
+        if reach.is_nan() || accept.is_nan() || reach <= accept {
+            return (Vec::new(), None);
+        }
         let mut out = Vec::new();
+        let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
-            let surface = face.surface.as_ref().ok_or(f)?;
-            for s in ray_surface(surface, o, d).ok_or(f)? {
+            let Some(surface) = face.surface.as_ref() else {
+                untested = untested.or(Some(f));
+                continue;
+            };
+            let Some(met) = ray_surface(surface, o, d) else {
+                // Not met exactly: a face whose whole surface lies in a box the ray passes clear
+                // of is not met at all; any other is left untested.
+                match enclosing_box(surface) {
+                    Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => {}
+                    _ => untested = untested.or(Some(f)),
+                }
+                continue;
+            };
+            for s in met {
+                if !(s > accept && s <= reach) {
+                    continue;
+                }
                 let q = o + d * s;
-                if s > accept && self.face_contains(f, q, accept) {
-                    out.push((s, f, q));
+                // A face whose parameters cannot be read cannot say whether the meeting is on
+                // it: untested, not passed over.
+                // A meeting the face cannot place (its parameters or its loops cannot be read)
+                // leaves it untested, not passed over.
+                match self.face_holds(f, q, accept) {
+                    Some(true) => out.push((s, f, q)),
+                    Some(false) => {}
+                    None => untested = untested.or(Some(f)),
                 }
             }
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
-        Ok(out)
+        (out, untested)
     }
 
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
@@ -833,6 +946,118 @@ fn near(ctrl: &[Hom], p: Vec3, reach: f64) -> bool {
 /// Where the line `o + s d` (unit `d`) meets `surface`: the values of `s`. Planes, cylinders,
 /// cones and spheres, and a ball patch on its sphere; `None` for the other surfaces, which this
 /// does not meet exactly yet.
+/// A box `(min, max)` the whole of `surface` lies in, for the surfaces a ray is not met on exactly:
+/// a B-spline lies in the convex hull of its control points, so in their box; a NURBS surface too
+/// when every weight is positive (its points are then convex combinations of the control points
+/// dropped from their weights); a torus lies in the sphere of radius R + r about its centre.
+/// `None` for a revolution, for a NURBS surface with a weight that is not positive, and for any
+/// coordinate that is not finite: the ray is then refused, as before.
+fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
+    fn of(points: impl Iterator<Item = [f64; 3]>) -> Option<(Vec3, Vec3)> {
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+            let v = v3(p);
+            bounds = Some(match bounds {
+                None => (v, v),
+                Some((lo, hi)) => (
+                    Vec3::new(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z)),
+                    Vec3::new(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z)),
+                ),
+            });
+        }
+        bounds
+    }
+    match surface {
+        Surface::Spline { points, .. } => of(points.iter().flatten().copied()),
+        Surface::RationalSpline { homogeneous, .. } => {
+            if !homogeneous
+                .iter()
+                .flatten()
+                .all(|h| h[3].is_finite() && h[3] > 0.0)
+            {
+                return None;
+            }
+            of(homogeneous
+                .iter()
+                .flatten()
+                .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+        }
+        Surface::Torus {
+            frame,
+            major_radius,
+            minor_radius,
+            ..
+        } => {
+            let reach = major_radius.abs() + minor_radius.abs();
+            let c = frame.origin;
+            of([
+                [c[0] - reach, c[1] - reach, c[2] - reach],
+                [c[0] + reach, c[1] + reach, c[2] + reach],
+            ]
+            .into_iter())
+        }
+        _ => None,
+    }
+}
+
+/// Whether `p` lies outside the box `lo`..`hi` grown by `accept` and 1e-8 of the box's size (as
+/// [`ray_reaches_box`] grows it, so rounding never puts a point of the box outside it).
+fn outside_box(p: Vec3, lo: Vec3, hi: Vec3, accept: f64) -> bool {
+    let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
+    let pad = accept.abs() + size * 1e-8;
+    p.x < lo.x - pad
+        || p.x > hi.x + pad
+        || p.y < lo.y - pad
+        || p.y > hi.y + pad
+        || p.z < lo.z - pad
+        || p.z > hi.z + pad
+}
+
+/// Whether the ray from `o` along unit `d` may reach the box `[lo, hi]` ahead of `o`, no further
+/// than `reach` along it (the slab test: the ray's spans inside each pair of parallel faces,
+/// intersected). The box is grown by
+/// `accept` and by a hundred-millionth of its size and of `o`'s distance, so that rounding in the
+/// test never leaves out a face the ray could meet: a "no" is a proof, a "yes" only a maybe.
+fn ray_reaches_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3, accept: f64, reach: f64) -> bool {
+    // Each axis as (origin, direction, low, high).
+    let axes = [
+        (o.x, d.x, lo.x, hi.x),
+        (o.y, d.y, lo.y, hi.y),
+        (o.z, d.z, lo.z, hi.z),
+    ];
+    let size = axes.iter().fold(0.0_f64, |m, &(oc, _, l, h)| {
+        m.max(h - l).max(l.abs()).max(h.abs()).max(oc.abs())
+    });
+    let pad = accept.abs() + size * 1e-8;
+    let (mut near, mut far) = (
+        0.0_f64,
+        if reach.is_nan() {
+            f64::INFINITY
+        } else {
+            reach + pad
+        },
+    );
+    for (oc, dc, l, h) in axes {
+        let (a, b) = (l - pad, h + pad);
+        if dc.abs() <= f64::MIN_POSITIVE {
+            if oc < a || oc > b {
+                return false;
+            }
+            continue;
+        }
+        let (t0, t1) = ((a - oc) / dc, (b - oc) / dc);
+        near = near.max(t0.min(t1));
+        far = far.min(t0.max(t1));
+        if near > far {
+            return false;
+        }
+    }
+    true
+}
+
 fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
     let roots = |a: f64, b: f64, c: f64| -> Vec<f64> {
         if a.abs() <= 1e-300 {
@@ -916,7 +1141,9 @@ fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ray_crossings, ray_surface, Hom};
+    use super::{
+        enclosing_box, ray_crossings, ray_reaches_box, ray_surface, Face, Hom, Query, Record,
+    };
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
 
@@ -970,5 +1197,348 @@ mod tests {
             assert_eq!(ray_crossings(&ctrl, Vec2::new(0.5, 3.0)), Some(0));
             assert_eq!(ray_crossings(&ctrl, Vec2::new(1.0, 1.0)), None);
         }
+    }
+
+    /// A spline's box is its control points', a NURBS surface's its points dropped from their
+    /// weights (none when a weight is not positive), a torus's the cube round its sphere of
+    /// radius R + r; a ray passing clear of the box reaches no point of it, and one into it may.
+    #[test]
+    fn a_ray_passing_clear_of_a_freeform_surfaces_box_cannot_meet_it() {
+        let spline = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[0., 0., 0.], [0., 2., 1.]],
+                vec![[3., 0., -1.], [3., 2., 4.]],
+            ],
+        };
+        let (lo, hi) = enclosing_box(&spline).unwrap();
+        assert_eq!((lo, hi), (Vec3::new(0., 0., -1.), Vec3::new(3., 2., 4.)));
+        // Above it along x, beside it along z, and behind the ray's start: clear.
+        assert!(!ray_reaches_box(
+            Vec3::new(-5., 1., 9.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(!ray_reaches_box(
+            Vec3::new(1., 7., -5.),
+            Vec3::Z,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(!ray_reaches_box(
+            Vec3::new(9., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        // Through it, from inside it, and along one of its faces: may meet.
+        assert!(ray_reaches_box(
+            Vec3::new(-5., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(ray_reaches_box(
+            Vec3::new(1., 1., 1.),
+            Vec3::Z,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(ray_reaches_box(
+            Vec3::new(-5., 2., 4.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        let d = Vec3::new(1., 1., 0.) * (0.5_f64).sqrt();
+        assert!(ray_reaches_box(
+            Vec3::new(-1., -1., 0.),
+            d,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        // Through it, but stopping short of it: clear.
+        assert!(!ray_reaches_box(
+            Vec3::new(-5., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            4.0
+        ));
+        assert!(ray_reaches_box(
+            Vec3::new(-5., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            5.5
+        ));
+        let weighted = Surface::RationalSpline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![
+                vec![[0., 0., 0., 1.], [0., 4., 2., 2.]],
+                vec![[6., 0., 0., 2.], [3., 2., 1., 1.]],
+            ],
+        };
+        assert_eq!(
+            enclosing_box(&weighted),
+            Some((Vec3::new(0., 0., 0.), Vec3::new(3., 2., 1.)))
+        );
+        let unweighted = Surface::RationalSpline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![
+                vec![[0., 0., 0., 1.], [0., 4., 2., 0.]],
+                vec![[6., 0., 0., 2.], [3., 2., 1., 1.]],
+            ],
+        };
+        assert_eq!(enclosing_box(&unweighted), None);
+        // A weight that is no finite number (its point would read as the origin) gives no box.
+        for bad in [f64::INFINITY, f64::NAN] {
+            let malformed = Surface::RationalSpline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                homogeneous: vec![
+                    vec![[0., 0., 0., 1.], [0., 4., 2., bad]],
+                    vec![[6., 0., 0., 2.], [3., 2., 1., 1.]],
+                ],
+            };
+            assert_eq!(enclosing_box(&malformed), None, "{bad}");
+        }
+        let torus = Surface::Torus {
+            frame: Frame {
+                origin: [1., 2., 3.],
+                x_axis: [1., 0., 0.],
+                y_axis: [0., 0., 1.],
+            },
+            major_radius: 5.,
+            minor_radius: 1.,
+            tube_start: 0.,
+        };
+        assert_eq!(
+            enclosing_box(&torus),
+            Some((Vec3::new(-5., -4., -3.), Vec3::new(7., 8., 9.)))
+        );
+    }
+
+    #[test]
+    fn a_ray_meeting_a_faces_plane_off_its_net_misses_it() {
+        // A face on the plane z = 1 whose parameter net covers only x = 2 to 3 (y = 0 to 1): the
+        // ray up from x = 0 meets the plane, but off the net, so off the face: a definite miss,
+        // not an untested face.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let net = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[2., 0., 1.], [2., 1., 1.]],
+                vec![[3., 0., 1.], [3., 1., 1.]],
+            ],
+        };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(net),
+                surface: Some(plane),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 2.0),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            q.ray(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 2.0),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_ray_meeting_a_faces_plane_off_its_net_but_inside_the_nets_box_leaves_it_untested() {
+        // A face on z = 1 whose net is a square turned 45 degrees (corners on the axes at 1), so
+        // its box is [-1, 1] by [-1, 1]: the ray up through (0.8, 0.8) meets the plane off the
+        // net (the net's search finds no point within accept) but inside its box, which cannot
+        // rule a point out. That is no proof of a miss: the face is untested, not passed over.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let net = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[0., -1., 1.], [-1., 0., 1.]],
+                vec![[1., 0., 1.], [0., 1., 1.]],
+            ],
+        };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(net),
+                surface: Some(plane),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        let o = Vec3::new(0.8, 0.8, 0.);
+        assert_eq!(q.ray_known(o, Vec3::Z, 1e-9, 2.0), (Vec::new(), Some(0)));
+        assert_eq!(q.ray(o, Vec3::Z, 1e-9, 2.0), Err(0));
+        // Outside the box (x = 2), a definite miss.
+        assert_eq!(
+            q.ray_known(Vec3::new(2., 0., 0.), Vec3::Z, 1e-9, 2.0),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_ball_face_bounded_by_a_vertex_loop_is_met_where_its_sphere_is() {
+        // One face, the whole sphere of radius 2 about the origin, bounded by a vertex loop (a
+        // ball cavity as a STEP file gives it): the ray along x from (-5, 0, 0) meets it at 3 and
+        // 7, both on the face. With no loops on a plane, nothing says where the face ends: the
+        // face is untested.
+        let frame = Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        };
+        let ball = Surface::Sphere { frame, radius: 2. };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(ball.clone()),
+                surface: Some(ball),
+                domain: [
+                    [0., std::f64::consts::TAU],
+                    [-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2],
+                ],
+                forward: Some(false),
+                loops: vec![super::Loop::Vertex(Some([0., 0., 2.]))],
+            }],
+        });
+        let (hits, untested) = q.ray_known(Vec3::new(-5., 0., 0.), Vec3::X, 1e-9, 10.0);
+        assert!(
+            untested.is_none() && hits.len() == 2,
+            "{hits:?} {untested:?}"
+        );
+        assert!(
+            (hits[0].0 - 3.0).abs() < 1e-9 && (hits[1].0 - 7.0).abs() < 1e-9,
+            "{hits:?}"
+        );
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let open = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(plane.clone()),
+                surface: Some(plane),
+                domain: [[-1., 1.], [-1., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            open.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 2.0),
+            (Vec::new(), Some(0))
+        );
+    }
+
+    #[test]
+    fn a_face_whose_loop_cannot_be_read_is_untested_where_the_ray_meets_it() {
+        // The plane z = 1 with readable parameters, bounded by one loop whose pcurve is no
+        // curve the kernel can read (a spline with no knots) along an edge with no curve: the
+        // ray up from the origin meets the plane well away from any edge, and whether that is
+        // inside the loop cannot be said.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let q = Query::new(Record {
+            edges: vec![super::Edge {
+                curve: None,
+                interval: [0., 1.],
+                faces: vec![0],
+            }],
+            faces: vec![Face {
+                parameters: Some(plane.clone()),
+                surface: Some(plane),
+                domain: [[-1., 1.], [-1., 1.]],
+                forward: Some(true),
+                loops: vec![super::Loop::Edges(vec![super::Use {
+                    edge: 0,
+                    forward: true,
+                    pcurve: crate::eval::Curve2::Spline {
+                        knots: Vec::new(),
+                        points: Vec::new(),
+                    },
+                }])],
+            }],
+        });
+        assert_eq!(
+            q.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 5.0),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::ZERO, Vec3::Z, 1e-9, 5.0), Err(0));
+    }
+
+    #[test]
+    fn a_face_the_ray_meets_but_cannot_evaluate_is_untested_not_passed_over() {
+        // One face on the plane z = 1 with no parameters the kernel can read: the ray up from
+        // the origin meets its surface 1 out but cannot say whether the point is on the face.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: None,
+                surface: Some(plane),
+                domain: [[-1., 1.], [-1., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            q.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 5.0),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::ZERO, Vec3::Z, 1e-9, 5.0), Err(0));
+        // Short of it, or away from it, nothing is in doubt.
+        assert_eq!(
+            q.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 0.5),
+            (Vec::new(), None)
+        );
+        assert_eq!(q.ray(Vec3::ZERO, -Vec3::Z, 1e-9, 5.0), Ok(Vec::new()));
     }
 }

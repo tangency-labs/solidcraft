@@ -21,8 +21,8 @@ pub struct BodyMeasure {
     /// Counts after merging split pieces of the same analytic surface/curve (comparable with
     /// systems that use periodic faces and edges).
     pub merged: TopoCounts,
-    /// What volume, area and centre come from: `smlib` (exact, integrated on the surfaces) or
-    /// `mesh` (a mesh body's own triangles).
+    /// What volume, area and centre come from: `smlib` (exact, integrated on the surfaces),
+    /// `mesh` (a mesh body's own triangles), or the name of the kernel holding the body.
     pub measured_by: &'static str,
     /// Anything the measurement says about itself.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -104,6 +104,23 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     if let Some(mb) = &b.mesh {
         let (mm, bbox) = mb.measure();
         return Ok(MassMeasure { volume: mm.volume, area: mm.area, centroid: mm.centroid, bbox, measured_by: "mesh", notes: Vec::new() });
+    }
+    // A body another kernel holds (not solidcore's own form behind the loopback): its kernel's
+    // integration, when it gives one.
+    if b.own().is_none()
+        && let Some(held) = b.held_body()
+        && let Some(m) = held.mass()
+    {
+        let m = m.map_err(crate::KernelError::from)?;
+        let measured_by = held.backend().0;
+        return Ok(MassMeasure {
+            volume: m.volume,
+            area: m.area,
+            centroid: Vec3::from(m.centroid),
+            bbox: b.exact_bounds()?,
+            measured_by,
+            notes: Vec::new(),
+        });
     }
     let (volume, area, centroid) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
@@ -192,9 +209,9 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
 /// its exact box read there), so the span is the body's own, not the shadow of its world box.
 /// A mesh body has no solidcore form and is refused.
 pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
-    let Some(form) = b.ops_body() else {
-        return Err(crate::KernelError::Failed("the body's reach along the plane's normal: the body has no solidcore form".into()));
-    };
+    let form = b.ops_body_result("the body's reach along the plane's normal", || {
+        crate::KernelError::Failed("the body's reach along the plane's normal: the body has no solidcore form".into())
+    })?;
     let (ops, _) = &*form;
     let (o, x, y) = (plane.origin, plane.x, plane.y);
     ops.levels_along([o.x, o.y, o.z], [x.x, x.y, x.z], [y.x, y.y, y.z])
@@ -250,7 +267,8 @@ mod tests {
         let exact = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let mut unavailable = exact.clone();
         // A cached refusal is how ops_body represents a B-rep it could not convert.
-        unavailable.ops = std::sync::Arc::new(crate::form_cell::FormCell::refused_for(()));
+        unavailable.ops =
+            std::sync::Arc::new(crate::form_cell::FormCell::refused_for(crate::body::OpsRefusal { why: "test refusal".into(), internal: false }));
         assert!(mesh.is_mesh() && !unavailable.is_mesh());
         for (a, b) in [(&mesh, &unavailable), (&unavailable, &mesh)] {
             assert_eq!(crate::faces_closest(a, &[0], b, &[0]).unwrap(), None);

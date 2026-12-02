@@ -180,6 +180,8 @@ impl Headless {
             }
             return self.panels.as_mut().map_err(|reason| commands::error_text(reason.clone()))?.batch(steps).map_err(commands::error_text);
         }
+        // A batch that goes through names the features it leaves failing (#24349).
+        let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let empty = json!({});
@@ -191,7 +193,11 @@ impl Headless {
                 Err(error) => return Err(error),
             }
         }
-        if method == "engine.batch" { Ok(json!({"completed":results.len(),"results":results,"undone":0})) } else { Ok(json!(results)) }
+        if method == "engine.batch" {
+            Ok(failing_before.add_to(&self.session, json!({"completed":results.len(),"results":results,"undone":0})))
+        } else {
+            Ok(json!(results))
+        }
     }
 }
 

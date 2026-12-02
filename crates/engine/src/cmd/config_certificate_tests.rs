@@ -1,6 +1,7 @@
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::{
     FeatureKind,
     config::{Column, FaceCertificate},
@@ -77,7 +78,14 @@ fn imported(session: &mut Session, step: String, name: &str) -> u64 {
     let id = session
         .doc_mut()
         .add_feature(
-            FeatureKind::Import { file: "fixture.step".into(), step: step.into(), components: vec![], skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "fixture.step".into(),
+                step: step.into(),
+                components: vec![],
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             Some(name),
         )
         .unwrap();
