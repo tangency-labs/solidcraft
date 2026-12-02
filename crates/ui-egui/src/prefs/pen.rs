@@ -8,6 +8,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui_kit::settings_heading(ui, tr!(app, "prefs.structure.pen"), tr!(app, "prefs.structure.pen_note"));
         device(app, ui);
+        reports(app, ui);
         touch(app, ui);
     });
 }
@@ -38,13 +39,20 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         }
                     } else {
-                        let response = ui_kit::text(ui, tr!(app, "ui.pen_none"), ui_kit::Text::Report("pen_status", false));
+                        // Only the web app reads pens yet (docs/input-sources.md): elsewhere the prompt could never complete.
+                        let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_not_read_here") };
+                        let response = ui_kit::text(ui, status, ui_kit::Text::Report("pen_status", false));
                         crate::scenario::publish_target("prefs:pen_status", response.rect);
                     }
                 },
             );
         });
         crate::scenario::publish_rect("prefs:pen_device_card", card.response.rect);
+        // Some pens' second button turns the tip into an eraser, and the platform says so only on
+        // contact: until then nothing tells it from a pen without one.
+        if caps.pen && !caps.eraser {
+            hint_under_controls(ui, tr!(app, "ui.pen_eraser_hint"), "pen_eraser_hint");
+        }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
         super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
@@ -57,4 +65,76 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
     });
+}
+
+/// What the pen and the fingers report, as the platform reports it: a diagnostic for testers, with
+/// no interpretation beyond naming the source and splitting the button bits.
+fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::input_sources::{Phase, Source};
+    let reading = app.pointers.pen_reading();
+    let none = solidcraft_ui_text::tr_label("None").to_string();
+    let source = |s: Source| match s {
+        Source::Pen => tr!(app, "ui.pen").to_string(),
+        Source::Eraser => tr!(app, "ui.pen_eraser").to_string(),
+        Source::Mouse => tr!(app, "ui.pen_report_mouse").to_string(),
+        Source::Touch => tr!(app, "prefs.pen.touch").to_string(),
+        Source::Unknown => tr!(app, "ui.pen_report_unknown").to_string(),
+    };
+    let pointer = app.pointers.latest().map_or_else(|| none.clone(), |(s, _)| source(s));
+    let buttons = reading.map_or_else(|| none.clone(), |r| button_bits(r.buttons));
+    let pressure = reading.and_then(|r| r.sample.pressure).map_or_else(
+        || none.clone(),
+        |p| if (p - 0.5).abs() < f32::EPSILON { format!("{p:.2}, {}", tr!(app, "ui.pen_report_maybe_default")) } else { format!("{p:.2}") },
+    );
+    let tilt = reading.map(|r| r.sample.tilt).and_then(|t| match (t.x, t.y, t.altitude, t.azimuth) {
+        (Some(x), Some(y), _, _) => Some(format!("x {x:.0}°, y {y:.0}°")),
+        (_, _, Some(alt), Some(az)) => Some(format!("{:.0}° / {:.0}°", alt.to_degrees(), az.to_degrees())),
+        _ => None,
+    });
+    let twist = reading.and_then(|r| r.sample.twist).map(|t| format!("{t:.0}°"));
+    let contact = reading.map_or_else(
+        || none.clone(),
+        |r| match r.phase {
+            Phase::Leave | Phase::Cancel => tr!(app, "ui.pen_report_away").to_string(),
+            _ if r.buttons & (1 | 32) != 0 => tr!(app, "ui.pen_report_touching").to_string(),
+            _ => tr!(app, "ui.pen_report_hovering").to_string(),
+        },
+    );
+    let fingers = app.pointers.fingers_down().to_string();
+    let rows = [
+        (tr!(app, "ui.pen_report_pointer"), pointer),
+        (tr!(app, "ui.3d_mouse_buttons"), buttons),
+        (tr!(app, "ui.pen_report_pressure"), pressure),
+        (tr!(app, "ui.pen_report_tilt"), tilt.unwrap_or_else(|| none.clone())),
+        (tr!(app, "ui.twist"), twist.unwrap_or_else(|| none.clone())),
+        (tr!(app, "ui.pen_report_contact"), contact),
+        (tr!(app, "ui.pen_report_fingers"), fingers),
+    ];
+    ui_kit::settings_section(ui, "pen_reports", tr!(app, "prefs.pen.reports"), |ui| {
+        ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+            hint_under_controls(ui, tr!(app, "prefs.pen.reports_hint"), "pen_reports");
+            for (label, value) in &rows {
+                ui_kit::row(ui, label, |ui| {
+                    ui_kit::text(ui, value, ui_kit::Text::Inline);
+                });
+            }
+        });
+    });
+}
+
+/// The platform's button bits as a number and the bits it is made of: `5 = 1 + 4`.
+fn button_bits(buttons: u16) -> String {
+    let bits: Vec<String> = (0..16).map(|i| 1u16 << i).filter(|b| buttons & b != 0).map(|b| b.to_string()).collect();
+    if bits.len() > 1 { format!("{buttons} = {}", bits.join(" + ")) } else { buttons.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn button_bits_name_each_bit() {
+        assert_eq!(super::button_bits(0), "0");
+        assert_eq!(super::button_bits(4), "4");
+        assert_eq!(super::button_bits(5), "5 = 1 + 4");
+        assert_eq!(super::button_bits(33), "33 = 1 + 32");
+    }
 }
