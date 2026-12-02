@@ -191,7 +191,9 @@ pub fn frame_point(origin: [f64; 3], x: [f64; 3], y: [f64; 3], [u, v_]: [f64; 2]
 /// The unit normal `x × y` of a frame; `None` where `x` and `y` are parallel or not finite.
 #[must_use]
 pub fn frame_normal(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
-    v(x).cross(v(y)).length_and_unit().map(|(_, n)| n.to_array())
+    v(x).cross(v(y))
+        .length_and_unit()
+        .map(|(_, n)| n.to_array())
 }
 
 /// The point `t` along `direction` from `p`.
@@ -570,7 +572,10 @@ mod tests {
         assert_eq!(low, ([0.0, 0.0, -2.0], [0.0, 0.0, 1.0]));
         assert_eq!(high, ([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]));
         assert_eq!(bore_reach(10.0, -1.0), 13.0);
-        assert_eq!(frame_normal([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), Some([0.0, 0.0, 1.0]));
+        assert_eq!(
+            frame_normal([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
     }
 
     #[test]

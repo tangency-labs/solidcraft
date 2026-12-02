@@ -8,8 +8,8 @@
 //! [`solidcore::surface::lay_frame`], [`solidcore::surface::cylinder_wall`]); this picks the
 //! samples, compares the kernel's numbers with the tolerances and reports.
 
-use solidcore::surface::emboss_direction as k;
 use solidcore::query::section_corners::square_axes;
+use solidcore::surface::emboss_direction as k;
 use solidcore_convert::{loop2, record_loop2, record_vec3, vec3};
 use solidcore_record::{Plane, Region2, Vec2, Vec3};
 
@@ -713,7 +713,9 @@ pub fn through_body(
 /// Two unit axes square to each other and to `axis`, to measure angles round it by.
 #[must_use]
 pub fn axes_about(axis: Vec3) -> Option<(Vec3, Vec3)> {
-    square_axes(vec3(axis)).ok().map(|(x, y)| (record_vec3(x), record_vec3(y)))
+    square_axes(vec3(axis))
+        .ok()
+        .map(|(x, y)| (record_vec3(x), record_vec3(y)))
 }
 
 /// The distance between two points.
