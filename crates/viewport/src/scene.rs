@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_tess::Mesh;
 
 use crate::SceneAnalysis;

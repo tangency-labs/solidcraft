@@ -3325,6 +3325,38 @@ fn a_section_reaching_past_a_closed_paths_corner_centres_is_refused() {
     }
 }
 
+/// tangency-labs/solidcraft#23824 kept upright: round the closed 40 x 20 rectangle with R2
+/// corners in z = 0, an up direction square to the path's plane (`+z` or `-z`) turns the
+/// section with the path exactly as [`SweepFrame::Follow`] does. A `2w` x 1 rectangle centred
+/// on the path with `w` = 2.1 or 3 reaches past the corner centres, by `sweep_placed` and by
+/// `curve_sweep`: refused at the first corner (piece 1) with reach `w` and radius 2, where it
+/// built before with the Pappus volume `2 w L` (the overlap counted twice). With `w` = 1.9 it
+/// is the solid of `2 w L`, `L = 2 (40 - 4) + 2 (20 - 4) + 4 pi` (Pappus: the centroid on the
+/// path), and valid.
+#[test]
+fn an_upright_section_reaching_past_a_closed_paths_corner_centres_is_refused() {
+    rig_fixes();
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    let length = 2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI;
+    for up in [Z, [0.0, 0.0, -1.0]] {
+        let frame = SweepFrame::Upright(up);
+        for w in [2.1, 3.0] {
+            let got = sweep_placed(&across(-10.0, w, 1.0), &path, frame, true);
+            past_corner(&got, 1, w, 2.0);
+            let got = curve_sweep(&across(-10.0, w, 1.0), &path, frame, true, Contract::Closed)
+                .map(|(b, placed)| (b, placed, SweepRoute::Curve(frame)));
+            past_corner(&got, 1, w, 2.0);
+        }
+        let w = 1.9;
+        let (b, _, _) = sweep_placed(&across(-10.0, w, 1.0), &path, frame, true)
+            .unwrap_or_else(|e| panic!("up {up:?}, half width {w}: {e:?}"));
+        let want = 2.0 * w * length;
+        let got = b.volume(1e-8).unwrap();
+        assert!(rel(got, want) < 1e-6, "up {up:?}: volume {got} vs {want}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "up {up:?}");
+    }
+}
+
 /// An open path of a line, an R2 quarter turn and a line, a `2w` x 1 rectangle centred on it:
 /// with `w` = 2.1 its inner side passes the corner's centre and the sweep is refused; with
 /// `w` = 1.9 it is the solid of the profile's area times the path's length (Pappus),
@@ -3669,4 +3701,42 @@ fn a_closed_sweep_whose_inner_edge_is_in_the_corner_band_is_a_solid() {
         2.0 * w * length,
     );
     assert_eq!(route, SweepRoute::Segments);
+}
+
+/// The ends of a sweep whose path comes back onto the plane it left: a triangle with legs 0.3
+/// and 0.7 on the plane x = 0, drawn again 0.22 along its short leg, shares the triangle 0.08
+/// wide between the two; half a millimetre along, the two are apart. The section is its
+/// segments in order, and one left open is no region.
+#[test]
+fn ends_back_to_back_share_area_only_where_the_section_overlaps_itself() {
+    use solidcore_ops::sweep::ends_back_to_back;
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    let corners = [
+        Vec2::new(-12.0, 1.25),
+        Vec2::new(-12.0, 0.95),
+        Vec2::new(-11.3, 1.25),
+    ];
+    let tri: Vec<Seg2> = (0..3)
+        .map(|i| Seg2::Line {
+            a: corners[i],
+            b: corners[(i + 1) % 3],
+        })
+        .collect();
+    let at = |y: f64| Plane {
+        origin: Vec3::new(0.0, y, 0.0),
+        x: Vec3::new(0.0, 0.0, -1.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    assert_eq!(
+        ends_back_to_back(&tri, &at(0.0), &at(-0.22)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        ends_back_to_back(&tri, &at(0.0), &at(-0.5)).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        ends_back_to_back(&tri[..2], &at(0.0), &at(-0.22)).unwrap(),
+        None
+    );
 }

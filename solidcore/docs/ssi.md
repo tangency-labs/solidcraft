@@ -346,7 +346,12 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    a pair just touching is a graze, answered by intersecting the two boundary curves.
 4. **Boundary start points.** `find_boundary_start_points` (`p3.rs`) intersects each surface's
    natural boundary curves with the other surface. Each start point is traced (§4.3), backwards too
-   when the curve is open and starts along a boundary.
+   when the curve is open and starts along a boundary. A solution on the seam of a closed
+   direction whose two surface points are apart, and from which the seam's gap to the other
+   surface grows on both sides, is the seam's closest approach to that surface and not a point of
+   the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
+   passes through a start point on a boundary it runs along, so the point put the curve's UV image
+   on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
 5. **Interior start points.** `find_interior_curves` (`adv_surface_intersector.rs`) takes one
    candidate per intersecting leaf pair from the global solve and traces it when the normals are at
    least 5 degrees apart at the guess and 2 degrees at the solution, and the point is not on a curve
@@ -383,6 +388,11 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
+  domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
+  runs along the seam there, the solve is run again to rounding, and a root inside the domain is
+  the trace's point (`root_beside_seam`, `p3.rs`): the curve reaches a seam only where the
+  intersection does, and does not end at one it runs beside.
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.
@@ -682,9 +692,9 @@ intersection and its topology, at approximation tolerance 1e-6 (`crates/goldens/
 
 | engine | pass (of 119) | not passing | source |
 |---|---|---|---|
-| C++ reference (the pinned SMLib) | 81 | 25 incomplete, 11 wrong topology, 2 error | `reports/ssi-corpus.json` (2026-10-22) |
+| C++ reference (the pinned SMLib) | 81 | 25 incomplete, 11 wrong topology, 2 error | the corpus run of 2026-10-22 (its report: tag `port-history`) |
 | the port, default flags | 78 | 21 incomplete, 10 wrong topology, 1 error, 9 deferred | same; parity with the C++ 110 of 110 compared |
-| `ssi`, points as marched | 118 | 1 refused (`y23_fig1d_two_quads`) | `crates/ssi/README.md` |
+| `ssi`, points as marched | 118 | 1 refused (`y23_fig1d_two_quads`) | `crates/solidcore-ssi-core/README.md` |
 | `solidcore-ssi`, B-spline curves | 118 | the same refusal | `crates/solidcore-ssi/README.md` |
 
 The C++ row reproduces #17's primary run (§3.2). The port's column is the pinned behaviour:
@@ -696,7 +706,7 @@ order in places, below the 4.4e-13 their degree-9 form is exact to.
 `intersect.adv_surface_intersector`, `intersect.surface_tracer`, `intersect.surface_drop_lib_p1` to
 `_p3`, `intersect.surface_drop_curve`, `intersect.curve_class_p1` to `_p9`, `intersect.point_class`,
 `intersect.topology_solver_p1` and `_p2`, `intersect.api_intersectors`, `intersect.ray_tracer`,
-`intersect.surface_silhouette` (`plan/units/`), and `boolean.topology_intersector_p1` to `_p3` for the
+`intersect.surface_silhouette`, and `boolean.topology_intersector_p1` to `_p3` for the
 boolean's side.
 
 **Open issues.**
