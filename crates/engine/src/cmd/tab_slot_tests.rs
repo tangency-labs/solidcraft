@@ -327,3 +327,64 @@ fn a_tab_slot_refuses_a_plate_with_a_body_offset() {
     let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("Bottom has a body offset"), "{error}");
 }
+
+/// #24937: Base 80 x 40 x 4 and a 4 thick, 30 high Wall standing on it, flush with Base's edge
+/// at one end or both. Each stretch runs the Wall's length L: W = 3 x 4 = 12, end distance 12,
+/// U = L - 24, N = round((U + 36) / 48) = 2 for L = 80 and 70, so two 12 x 4 tabs 4 deep (192
+/// each) on the Wall and two 12.2 x 4.2 slots through the 4 thick Base (204.96 each).
+#[test]
+fn a_wall_flush_with_the_slot_plates_edge_gets_its_tabs() {
+    for (length, x) in [(80.0, 0.0), (70.0, 0.0), (70.0, 10.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 40, "height": 4, "body_name": "Base", "operation": "new"}));
+        run(&mut s, "solid.box", json!({"corner": [x, 18, 4], "length": length, "width": 4, "height": 30, "body_name": "Wall", "operation": "new"}));
+        let reply = s
+            .execute("solid.tab_slot", &json!({"tab_plates": ["Wall"], "slot_plates": ["Base"]}))
+            .unwrap_or_else(|e| panic!("{length} at {x}: {e}"));
+        assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{length} at {x}: {reply}");
+        let wall = length * 4.0 * 30.0 + 2.0 * 192.0;
+        assert!((volume(&s, "Wall") - wall).abs() < 1e-3, "{length} at {x}: {}", volume(&s, "Wall"));
+        assert!((volume(&s, "Base") - (12_800.0 - 2.0 * 204.96)).abs() < 1e-3, "{length} at {x}: {}", volume(&s, "Base"));
+    }
+}
+
+/// #24937 (cyppe's comment): an end panel as tall as the side it slots into, flush with the
+/// side's top and bottom. The stretch is the 40 high contact: W = 12, U = 16, N = 1, one tab
+/// 12 x 4 x 4 centred (192) and one 12.2 x 4.2 slot through the 4 thick side (204.96).
+#[test]
+fn a_tab_plate_as_tall_as_its_slot_plate_gets_its_tab() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 4, "height": 40, "body_name": "Side", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [40, 4, 0], "length": 4, "width": 50, "height": 40, "body_name": "End", "operation": "new"}));
+    let reply = s
+        .execute("solid.tab_slot", &json!({"tab_plates": ["End"], "slot_plates": ["Side"]}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(1), Some(1)), "{reply}");
+    assert!((volume(&s, "End") - (8_000.0 + 192.0)).abs() < 1e-3, "{}", volume(&s, "End"));
+    assert!((volume(&s, "Side") - (16_000.0 - 204.96)).abs() < 1e-3, "{}", volume(&s, "Side"));
+}
+
+/// #25109: a tool caddy whose divider (with a rounded-over hand-hole) is tabbed into ends that
+/// already carry tip-chamfered tabs. The issue's script, step for step.
+#[test]
+#[ignore = "#25109: invalid input: tab and slot: a section that does not close"]
+fn a_divider_with_a_rounded_hole_tabs_into_chamfer_tabbed_ends() {
+    let mut s = Session::default();
+    for (name, corner, size) in [
+        ("Side A", [10, 10, 12], [280, 12, 120]),
+        ("Side B", [10, 178, 12], [280, 12, 120]),
+        ("End A", [25, 22, 12], [12, 156, 110]),
+        ("End B", [263, 22, 12], [12, 156, 110]),
+        ("Divider", [37, 94, 12], [226, 12, 180]),
+    ] {
+        run(&mut s, "solid.box", json!({"name": name, "body_name": name, "corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "new_body"}));
+    }
+    run(&mut s, "solid.box", json!({"name": "Hole middle", "corner": [111, 93, 140], "length": 78, "width": 14, "height": 32, "operation": "cut", "participants": ["Divider"]}));
+    for (name, x) in [("Hole end A", 111), ("Hole end B", 189)] {
+        run(&mut s, "solid.cylinder", json!({"name": name, "radius": 16, "height": 14, "axis": "Y", "base": [x, 93, 156], "operation": "cut", "participants": ["Divider"]}));
+    }
+    run(&mut s, "solid.fillet", json!({"name": "Round-over", "body": "Divider", "edges": [[150, 94, 140], [150, 106, 140]], "radius": 3}));
+    run(&mut s, "solid.tab_slot", json!({"name": "Ends into sides", "tab_plates": ["End A", "End B"], "slot_plates": ["Side A", "Side B"], "count": 2, "tab_width": 18, "end_distance": 12, "clearance": 0.1, "tip_chamfer": 1}));
+    let reply = run(&mut s, "solid.tab_slot", json!({"name": "Divider into ends", "tab_plates": ["Divider"], "slot_plates": ["End A", "End B"], "count": 1, "tab_width": 24, "clearance": 0.1, "tip_chamfer": 1}));
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
+}
