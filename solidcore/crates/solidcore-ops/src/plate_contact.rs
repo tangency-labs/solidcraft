@@ -388,7 +388,9 @@ impl Body {
                     )
                     .map_err(status)?;
                     let mut tabs = Vec::with_capacity(sized.len());
-                    for (start, width) in sized {
+                    // The lands beside each planned tab, for its root reliefs' check below.
+                    let lands = ts::tab_lands(stretch, &sized).map_err(status)?;
+                    for ((start, width), land) in sized.into_iter().zip(lands) {
                         let square = || {
                             ts::slot_outline_along(
                                 start,
@@ -453,6 +455,28 @@ impl Body {
                             spec.tip_chamfer,
                         )
                         .map_err(status)?;
+                        // Root reliefs that meet across the tab would sever it: the tab is
+                        // skipped as `roots_meet` (review of PR 24576); roots off keeps it.
+                        let roots = spec.relief.as_ref().filter(|r| r.tab_roots);
+                        let tab = match (tab, roots, t_k) {
+                            (Ok(outline), Some(relief), Some(t)) if skip.is_none() => {
+                                match ts::roots_skip_for(
+                                    start,
+                                    width,
+                                    t,
+                                    spec.protrusion,
+                                    level,
+                                    land,
+                                    relief,
+                                )
+                                .map_err(status)?
+                                {
+                                    Some(roots_skip) => Err(roots_skip),
+                                    None => Ok(outline),
+                                }
+                            }
+                            (tab, _, _) => tab,
+                        };
                         tabs.push(TabPlan {
                             start,
                             width,
@@ -532,6 +556,11 @@ impl Body {
                     relief,
                 )
                 .map_err(status)?;
+                // Planned with the lands to every planned neighbour; a skipped neighbour only
+                // widens a land here. Never cut roots that would sever the tab.
+                if ts::roots_skip(t.start, t.width, &circles).is_some() {
+                    continue;
+                }
                 for circle in &circles {
                     roots.push(tab_prism(p, d, circle, t.faces)?);
                 }

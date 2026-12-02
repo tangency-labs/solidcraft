@@ -252,7 +252,7 @@ pub struct TabSlotJoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSlotLeftOut {
     /// The reason id of design 11.3 (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`,
-    /// `uneven_far_side`, `no_far_side`, `bit_too_wide`, `reliefs_meet`, `tab_too_short`).
+    /// `uneven_far_side`, `no_far_side`, `bit_too_wide`, `reliefs_meet`, `tab_too_short`, `roots_meet`).
     pub reason: String,
     /// Why, in the user's words ("the tab at 12.0 mm: its slot would open the slot plate's edge").
     pub text: String,
@@ -291,6 +291,9 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
 fn tab_skip_text(skip: &kernel_ts::TabSkip) -> String {
     match skip {
         kernel_ts::TabSkip::TooShort { length } => format!("it would be {length:.2} mm long, too short to make"),
+        kernel_ts::TabSkip::RootsMeet => {
+            "its two root reliefs would meet across the tab and cut it off; try a smaller bit, a wider tab or root reliefs off".into()
+        }
     }
 }
 
@@ -883,6 +886,7 @@ mod tests {
         // Both sides can meet (a 4 mm bit on a 6.2 x 6.3 slot), so the text suggests, never promises.
         assert!(!slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("leaves room"));
         assert!(tab_skip_text(&kernel_ts::TabSkip::TooShort { length: -1.0 }).contains("too short"));
+        assert!(tab_skip_text(&kernel_ts::TabSkip::RootsMeet).contains("root reliefs would meet"));
     }
 
     /// Design 11.6: a wall whose every tab is dropped is never silent. Thick (10 thick, 120 long)

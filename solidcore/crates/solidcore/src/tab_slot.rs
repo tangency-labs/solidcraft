@@ -337,14 +337,19 @@ pub enum TabSkip {
         /// The tab's length.
         length: f64,
     },
+    /// `roots_meet`: the tab's two root reliefs meet across the tab (their bites add up to the
+    /// tab's width at some depth), so cutting them would sever the tab from its plate (review
+    /// of PR 24576). A smaller bit, a wider tab or root reliefs off builds.
+    RootsMeet,
 }
 
 impl TabSkip {
-    /// The skip's reason id of design v2 11.3: `tab_too_short`.
+    /// The skip's reason id of design v2 11.3: `tab_too_short`, or `roots_meet`.
     #[must_use]
     pub const fn reason_id(&self) -> &'static str {
         match self {
             Self::TooShort { .. } => "tab_too_short",
+            Self::RootsMeet => "roots_meet",
         }
     }
 }
@@ -888,6 +893,53 @@ pub fn root_reliefs_for(
         slot_thickness + protrusion,
         relief,
     )
+}
+
+/// Whether the root reliefs of the tab `[start, start + width]` ([`root_reliefs`]' circles)
+/// would sever it: [`TabSkip::RootsMeet`] when one circle spans the tab's whole width or the two
+/// circles overlap or touch (their bites then add up to the tab's width at the depth where they
+/// meet), `None` otherwise and when there are no circles (root reliefs off). A region that is
+/// not a circle of arcs is ignored.
+#[must_use]
+pub fn roots_skip(start: f64, width: f64, roots: &[Region2]) -> Option<TabSkip> {
+    let circle = |region: &Region2| match region.outer.segs.first() {
+        Some(&Seg2::Arc { center, radius, .. }) => Some((center, radius)),
+        _ => None,
+    };
+    let circles: Vec<(Point2, f64)> = roots.iter().filter_map(circle).collect();
+    let end = start + width;
+    let spans = circles.iter().any(|&(c, r)| c.x - r <= start && c.x + r >= end);
+    let meet = match circles.as_slice() {
+        [(a, ra), (b, rb)] => det::hypot(b.x - a.x, b.y - a.y) <= ra + rb,
+        _ => false,
+    };
+    (spans || meet).then_some(TabSkip::RootsMeet)
+}
+
+/// [`roots_skip`] of a planned tab's [`root_reliefs_for`].
+///
+/// # Errors
+///
+/// Those of [`root_reliefs_for`].
+pub fn roots_skip_for(
+    start: f64,
+    width: f64,
+    slot_thickness: f64,
+    protrusion: f64,
+    level: f64,
+    lands: (f64, f64),
+    relief: &SlotRelief,
+) -> Result<Option<TabSkip>> {
+    let roots = root_reliefs_for(
+        start,
+        width,
+        slot_thickness,
+        protrusion,
+        level,
+        lands,
+        relief,
+    )?;
+    Ok(roots_skip(start, width, &roots))
 }
 
 /// The lands of T's end face beside each tab `(u_k, W_k)` of a stretch `[a, b]` (relief design

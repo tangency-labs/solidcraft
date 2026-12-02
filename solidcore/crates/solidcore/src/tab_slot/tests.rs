@@ -1081,3 +1081,29 @@ fn a_nearly_unit_direction_keeps_the_arcs_on_their_lines() {
         }
     }
 }
+
+/// Review of PR 24576: a 3.1 mm Longer T-bone on a 3 mm wide tab 6 mm deep with lands of 2 bites
+/// both long sides 1.55 mm each, 3.1 mm across 3 mm: the roots meet. A wide tab, a smaller bit
+/// or roots off is fine.
+#[test]
+fn root_reliefs_that_meet_across_a_tab_skip_it() {
+    let r = relief(TBONE_LONGER, 1.55);
+    let skip =
+        |w: f64, r: &SlotRelief| roots_skip_for(20.0, w, 6.0, 0.0, 0.0, (2.0, 2.0), r).unwrap();
+    assert_eq!(skip(3.0, &r), Some(TabSkip::RootsMeet));
+    assert_eq!(TabSkip::RootsMeet.reason_id(), "roots_meet");
+    assert_eq!(skip(3.2, &r), None);
+    assert_eq!(skip(3.0, &relief(TBONE_LONGER, 1.4)), None);
+    let mut off = r;
+    off.tab_roots = false;
+    assert_eq!(skip(3.0, &off), None);
+    // Normal: the circles stand r/√2 out of each root and meet when W ≤ 2r (1 − 1/√2).
+    let normal = relief(dogbone::Style::Normal, 1.5);
+    let wide = |w: f64| roots_skip_for(20.0, w, 6.0, 0.0, 0.0, (20.0, 20.0), &normal).unwrap();
+    assert_eq!(wide(0.8), Some(TabSkip::RootsMeet));
+    assert_eq!(wide(1.0), None);
+    // The K8 tab (10 wide, r = 1.5) keeps its roots in every style.
+    for style in [dogbone::Style::Normal, TBONE_LONGER, TBONE_SHORTER] {
+        assert_eq!(roots_skip(20.0, 10.0, &roots(style, (20.0, 20.0))), None, "{style:?}");
+    }
+}
