@@ -1,13 +1,13 @@
-//! The router's round-tube copes ([`solidcraft_kernel_api::tube_cope::TubeCopes`]), as
+//! The router's round-tube copes ([`crate::tube_cope_api::TubeCopes`]), as
 //! `solidcraft_kernel::tube_cope`: a tube's straight end cut to fit the outside cylinders of
 //! mating tubes, and the cut unwrapped as a 1:1 template.
 
 use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::tube_cope::TubeCopes;
+use crate::tube_cope_api::TubeCopes;
 
 pub use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
-pub use solidcraft_kernel_api::tube_cope::{CopeFailed, CopeRefusal as Refusal, TemplateRefusal};
+pub use crate::tube_cope_api::{CopeFailed, CopeRefusal as Refusal, TemplateRefusal};
 
 use solidcraft_kernel::backend::Solidcore;
 

@@ -4,7 +4,7 @@
 use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
 use solidcore_record::{Plane, Vec3};
 use crate::ops::tube_cope as ops;
-use solidcraft_kernel_api::tube_cope::{CopeFailed, CopeRefusal, TemplateRefusal, TubeCopes};
+use crate::tube_cope_api::{CopeFailed, CopeRefusal, TemplateRefusal, TubeCopes};
 
 use solidcraft_kernel::backend::Solidcore;
 

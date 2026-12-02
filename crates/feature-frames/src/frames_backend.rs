@@ -7,10 +7,10 @@ use solidcore_ops::Error;
 use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use crate::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
-use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
+use crate::frames_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 
 use solidcraft_kernel::backend::Solidcore;
-use crate::KernelError;
+use solidcraft_kernel::KernelError;
 
 /// A stock path's refusal, its kind and the kernel's words.
 fn path_refusal(why: &stock::Refusal) -> PathRefusal {

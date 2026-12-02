@@ -1,11 +1,11 @@
-//! The router's mesh rebuilding ([`solidcraft_kernel_api::mesh::Meshes`]), as
+//! The router's mesh rebuilding ([`crate::api::Meshes`]), as
 //! `solidcraft_kernel::mesh`: a source triangle mesh converted to a solid.
 
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::mesh::Meshes;
+use crate::api::Meshes;
 
-pub use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, ReconstructionKind};
+pub use crate::api::{MeshRebuilt, MeshRefused, ReconstructionKind};
 
 use solidcraft_kernel::backend::Solidcore;
 

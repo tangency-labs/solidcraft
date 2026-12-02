@@ -2,7 +2,7 @@
 //! before the interface existed, its refusal's words kept whole.
 
 use solidcore_record::Vec3;
-use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
+use crate::api::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 use crate::ops::mesh;
 
 use solidcraft_kernel::backend::Solidcore;

@@ -3,9 +3,9 @@
 
 use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, OpKind, PathFailure, RunOn, TrimRefusal, TrimTarget};
+use crate::frames_api::{Frames, GussetFailure, MemberRefusal, PathFailure, RunOn, TrimRefusal, TrimTarget};
 
-use crate::KernelError;
+use solidcraft_kernel::KernelError;
 use solidcraft_kernel::backend::Solidcore;
 
 /// The most a stock member may lean from vertical and still have its section follow world up:
@@ -129,7 +129,7 @@ pub fn gusset_support_pick(plane: &Plane, at: Vec3) -> Vec3 {
 mod tests {
     use super::*;
     use crate::ops::{frame_member as stock, frame_trim as trim};
-    use solidcraft_kernel_api::PathRefusal;
+    use crate::frames_api::PathRefusal;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)

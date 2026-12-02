@@ -21,3 +21,6 @@ solidcraft-kernel = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
 cad-values = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

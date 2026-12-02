@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use crate::paper::{Dashes, Item};
+use solidcraft_geom::paper::{Dashes, Item};
 
 /// Engineering dimensions accepted by this record, in mm (not drawing scale).
 pub const MIN_DIMENSION_MM: f64 = 1e-6;
@@ -180,7 +180,7 @@ impl Weld {
         }
         if let Some(tail) = &self.tail {
             require(tail.len() <= MAX_TAIL_BYTES && !tail.trim().is_empty(), "tail must contain text and be at most 512 bytes")?;
-            require(crate::plain_text::is_plain_line(tail), "tail must be a plain single line without controls or invisible formatting")?;
+            require(solidcraft_geom::plain_text::is_plain_line(tail), "tail must be a plain single line without controls or invisible formatting")?;
         }
         if let (Some(a), Some(b)) = (&self.arrow_side, &self.other_side)
             && (a.intermittent.is_some() || b.intermittent.is_some())
@@ -537,5 +537,5 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
 }
 
 #[cfg(test)]
-#[path = "weld_tests.rs"]
+#[path = "symbol_drawing_tests.rs"]
 mod tests;

@@ -23,3 +23,6 @@ solidcore-convert = { workspace = true }
 solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -69,21 +69,16 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 mod bead;
-mod chart;
 mod contour;
 mod corner_tail;
 #[allow(clippy::module_inception, reason = "the kernel's `develop::flat`, moved with its parent, which is `flat` here")]
 mod flat;
 mod fold;
-pub mod hermite;
 mod holes;
 mod layout;
 mod meet;
 mod perforation;
-pub(crate) mod plane;
-mod refusal;
-mod rigid;
-mod seg;
+pub(crate) mod refusal;
 mod sheet;
 mod slit;
 
@@ -103,7 +98,7 @@ pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleMass, HolePanel, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
-pub use rigid::{Rigid2, Rigid3};
+pub use solidcraft_math::{Rigid2, Rigid3};
 pub use sheet::{Anchor, Bend, Corner, CornerRelief, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rip, Sheet, Surface, Tail, ZoneEnds};
 pub use slit::tear_slit;
 
