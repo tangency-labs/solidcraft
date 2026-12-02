@@ -7,8 +7,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
+use cad_values::Vec2;
 
 /// Below this length (mm) a vector has no direction ([`Planar::normalized`]).
 pub(crate) const DIRECTION_TOL: f64 = 1e-9;
@@ -49,7 +48,7 @@ impl Planar for Vec2 {
         self.x * o.y - self.y * o.x
     }
     fn len(self) -> f64 {
-        det::hypot(self.x, self.y)
+        self.x.hypot(self.y)
     }
     fn len2(self) -> f64 {
         self.dot(self)
@@ -65,7 +64,7 @@ impl Planar for Vec2 {
         Vec2::new(-self.y, self.x)
     }
     fn angle(self) -> f64 {
-        det::atan2(self.y, self.x)
+        self.y.atan2(self.x)
     }
     fn lerp(self, o: Vec2, t: f64) -> Vec2 {
         self + (o - self) * t
@@ -80,7 +79,7 @@ impl Planar for Vec2 {
 
 /// The unit vector at `a` radians from x.
 pub(crate) fn from_angle(a: f64) -> Vec2 {
-    Vec2::new(det::cos(a), det::sin(a))
+    Vec2::new(a.cos(), a.sin())
 }
 
 /// A box in the plane, grown round finite points; empty (its least corner above its greatest)
