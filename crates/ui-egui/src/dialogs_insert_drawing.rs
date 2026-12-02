@@ -2,7 +2,7 @@
 //! its middle or the file's origin goes, its size in millimetres or as a factor, and an angle)
 //! with a live preview, and OK adds it (#2605, #3443, #22057).
 
-use crate::tool_form::{Control, Field, render};
+use crate::tool_form::{Accessory, Field, Numeric, render};
 use serde_json::{Value, json};
 use solidcore_record::{Seg2, Vec2};
 use solidcraft_engine::geom::{Seg2Geom as _, Similarity2};
@@ -317,7 +317,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     let labels = [tr!("ui.insert_drawing.middle"), tr!("ui.insert_drawing.file_origin")];
     let targets = ["dialog:insert:middle", "dialog:insert:origin"];
     let mut fields = vec![
-        Field::control("file", Control::ReadOnly { label: "File", value: &name, tip: &p.path }),
+        Field::value("file", "File", &name).with_help(&p.path),
         Field::segments("anchor", tr!("ui.insert_drawing.place_by"), &mut selected, &labels, &targets),
         number("dialog:insert:x", "X", &mut p.x, -1e9..=1e9, 0.5, " mm", true),
         number("dialog:insert:y", "Y", &mut p.y, -1e9..=1e9, 0.5, " mm", true),
@@ -341,16 +341,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
     fields.push(number("dialog:insert:angle", "Angle", &mut p.angle, -360.0..=360.0, 1.0, "°", true));
     let was_auto = p.auto;
     let previous_simplify = p.simplify;
-    fields.push(Field::control(
-        "auto",
-        Control::Check {
-            label: "Auto",
-            value: &mut p.auto,
-            enabled: p.auto_value.is_some(),
-            tip: tr!("ui.insert_simplify_auto_tip"),
-            handle: "dialog:insert:auto",
-        },
-    ));
+    fields.push(
+        Field::accessory("auto", Accessory::LabeledToggle { label: "Auto", caption: "", value: &mut p.auto })
+            .enabled(p.auto_value.is_some())
+            .with_help(tr!("ui.insert_simplify_auto_tip"))
+            .target("dialog:insert:auto"),
+    );
     fields.push(
         number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", true)
             .with_help(tr!("ui.insert_simplify_tip")),
@@ -385,7 +381,7 @@ fn number<'a>(
     suffix: &'a str,
     enabled: bool,
 ) -> Field<'a> {
-    Field::control(handle, Control::Number { label, value, range, step, suffix, enabled, handle })
+    Field::numeric(handle, Numeric::Number(label, value, range, step, suffix)).enabled(enabled).target(handle)
 }
 
 /// The window's placement as the geometry layer's similarity: scale, then turn, then move. The

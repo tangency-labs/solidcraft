@@ -8,7 +8,7 @@
 use crate::ui_kit::type_face::RichTextExt as _;
 use std::collections::HashSet;
 
-use crate::tool_form::{Content, Control, Field, render};
+use crate::tool_form::{Control, Field, render};
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
@@ -1944,7 +1944,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
             enter |= render(
                 ui,
                 [
-                    Field::content("name", Content::Text { label: "Name", value: name, placeholder: solidcraft_ui_text::tr_label("Component1") }),
+                    Field::text("name", "Name", name, solidcraft_ui_text::tr_label("Component1")),
                     Field::section("component_options", "Options", true, vec![Field::toggle("activate", "Activate", activate)]),
                 ],
             );
@@ -1990,7 +1990,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
             kind_icons(ui, &mut selected);
             f.select_kind(selected);
             let hint = default_joint_name(&app.session.doc, f.joint_kind());
-            enter |= render(ui, [Field::content("name", Content::Text { label: "Name", value: &mut f.name, placeholder: &hint })]);
+            enter |= render(ui, [Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
             if !f.as_built {
                 let base = f.alignment_base();
@@ -2119,7 +2119,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
                         fields.push(Field::hint(name, name));
                         let units = if kind.is_angle(i) { ["N m", "rad/s", "N m s/rad", "N m"] } else { ["N", "m/s", "N s/m", "N"] };
                         for (((id, label), value), unit) in ids.iter().zip(labels).zip(row.iter_mut()).zip(units) {
-                            fields.push(Field::content(id, Content::Text { label, value, placeholder: unit }));
+                            fields.push(Field::text(id, label, value, unit));
                         }
                     }
                     enter |= render(ui, [Field::section("joint_dynamics", "Dynamics", false, fields)]);
@@ -2145,10 +2145,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec
             enter |= render(
                 ui,
                 [
-                    Field::content(
-                        "origin_name",
-                        Content::Text { label: "Name", value: name, placeholder: solidcraft_ui_text::tr_label("Joint Origin1") },
-                    ),
+                    Field::text("origin_name", "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")),
                     Field::toggle("robot_frame", "Export as a robot frame", frame),
                 ],
             );
@@ -2614,7 +2611,7 @@ fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mes
 fn interference_rows(app: &SolveApp, ui: &mut egui::Ui, r: &Value) {
     use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
-        render(ui, [Field::control("interference_error", Control::Error(e))]);
+        render(ui, [Field::error_status("interference_error", e)]);
         return;
     }
     render(ui, [Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);

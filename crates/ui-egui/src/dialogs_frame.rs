@@ -1145,7 +1145,7 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
         let mut shown = before;
         let enabled = crossed || override_flips(override_type(*corner, frame));
         let mut shown_flip = *flip && enabled;
-        let (mut remove, mut hovered) = (false, false);
+        let mut remove = false;
         let remove_tip = solidcraft_ui_text::tr_label("Remove this corner");
         let remove_target = format!("dialog:button:{label}:×");
         let fields = vec![
@@ -1158,12 +1158,13 @@ fn corner_rows(ui: &mut egui::Ui, d: &mut Dialog, lit: Option<usize>, crossings:
             Field::expr("gap", "Gap", gap, &frame_gap),
         ];
         lit_rows(ui, &label, lit == Some(n), |ui| {
-            enter |= render(
-                ui,
-                [Field::reference_card(&card, &label, "frame_member", true, &mut hovered, fields).with_card_delete(
-                    solidcraft_panel_layout::form::CardDelete { tooltip: remove_tip, target: &remove_target, clicked: &mut remove },
-                )],
-            );
+            enter |=
+                render(
+                    ui,
+                    [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(
+                        solidcraft_panel_layout::form::CardDelete { tooltip: remove_tip, target: &remove_target, clicked: &mut remove },
+                    )],
+                );
         });
         if remove {
             drop = Some(pick.clone());
@@ -1334,7 +1335,6 @@ fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [
     if let Some(group) = m.groups.get(m.current) {
         let title = tr!("ui.frame_member.group", number = &(m.current + 1).to_string());
         let id = group.card.key("frame_group");
-        let mut hovered = false;
         enter |= render(
             ui,
             [Field::reference_card(
@@ -1342,21 +1342,13 @@ fn member_rows(app: &SolveApp, ui: &mut egui::Ui, m: &mut Member, inputs: &mut [
                 &title,
                 "frame_member",
                 true,
-                &mut hovered,
                 vec![
                     Field::choice("anchor", "Anchor", &mut m.anchor, &anchors),
                     Field::expr("offset_a", "ui.frame_offset_a", a, "0 mm"),
                     Field::expr("offset_b", "ui.frame_offset_b", b, "0 mm"),
                     Field::expr("angle", "Angle", &mut m.angle, "0 deg"),
                     Field::toggle("mirror", "Mirror", &mut m.mirror),
-                    Field::content(
-                        "name",
-                        crate::tool_form::Content::Text {
-                            label: "Name",
-                            value: &mut m.name,
-                            placeholder: solidcraft_ui_text::tr_label("from the profile"),
-                        },
-                    ),
+                    Field::text("name", "Name", &mut m.name, solidcraft_ui_text::tr_label("from the profile")),
                 ],
             )],
         );

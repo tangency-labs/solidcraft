@@ -359,7 +359,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             let waiting = ["constrain.pick_hint", "constrain.center_hint", "constrain.center_part_hint"]
                 .into_iter()
                 .any(|id| message == solidcraft_ui_text::tr_by_id(id));
-            render(ui, [if waiting { Field::hint("waiting", &message) } else { Field::control("problem", Control::Error(&message)) }]);
+            render(ui, [if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
         }
     }
     // The rules already between the two parts, and how free the moving one is.
@@ -409,13 +409,10 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             Some(reply) => freedom(&app.session.doc, reply, moving),
             None => saved_freedom(app, f, moving),
         };
-        render(
-            ui,
-            [if warn { Field::control("freedom", Control::Error(&text)) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")],
-        );
+        render(ui, [if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
     }
     if let Some(e) = &f.error {
-        render(ui, [Field::control("constraint_error", Control::Error(e))]);
+        render(ui, [Field::error_status("constraint_error", e)]);
     }
     enter
 }

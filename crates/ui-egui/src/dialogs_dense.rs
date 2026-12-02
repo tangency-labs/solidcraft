@@ -413,14 +413,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, in
                 enter |= render(ui, [Field::positive(extent_label, extent_label, extent, "")]);
             }
             if distance.uses_list() {
-                enter |= render(
-                    ui,
-                    [Field::content(
-                        list_label,
-                        crate::tool_form::Content::Text { label: list_label, value: list, placeholder: "10 mm; 20 mm; 30 mm" },
-                    )
-                    .with_help(tr!("ui.pattern_spacing_list_tip"))],
-                );
+                enter |= render(ui, [Field::text(list_label, list_label, list, "10 mm; 20 mm; 30 mm").with_help(tr!("ui.pattern_spacing_list_tip"))]);
             }
         }
         if distance == PatternDistance::SpacingExtent {
@@ -835,7 +828,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             enter |= render(
                 ui,
                 [
-                    Field::text("name", "Name", &mut name),
+                    Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
                     Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent),
                 ],
@@ -1162,7 +1155,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
     {
         let mut name = name.to_string();
-        enter |= render(ui, [Field::text("name", "Name", &mut name)]);
+        enter |= render(ui, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
     }
     crate::hole_presets::options(app, ui, d);
@@ -1179,14 +1172,7 @@ fn body_name_row(d: &mut Dialog, ui: &mut egui::Ui) -> bool {
     // the row comes and goes (only New Body sends the name, see `apply_body_name`).
     let Some(new_body) = body_name_slot(&d.kind) else { return false };
     let mut name = d.extra.get("body_name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let enter = render(
-        ui,
-        [Field::content(
-            "body_name",
-            crate::tool_form::Content::Text { label: "ui.body_name", value: &mut name, placeholder: tr!("ui.body_name_hint") },
-        )
-        .enabled(new_body)],
-    );
+    let enter = render(ui, [Field::text("body_name", "ui.body_name", &mut name, tr!("ui.body_name_hint")).enabled(new_body)]);
     if !new_body {
         return false;
     }
@@ -1353,14 +1339,7 @@ fn coil_rows(
         extra.get("axis").or(placed_axis.as_ref()).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).unwrap_or_default()
     };
     let before = axis.clone();
-    let axis_enter = !picked_axis
-        && render(
-            ui,
-            [Field::content(
-                "axis",
-                crate::tool_form::Content::Text { label: "ui.direction", value: &mut axis, placeholder: "Z (X, Y, Z, [x, y, z])" },
-            )],
-        );
+    let axis_enter = !picked_axis && render(ui, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
     if axis != before {
         if axis.trim().is_empty() {
             extra.remove("axis");
@@ -1592,7 +1571,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             // A part inside a subassembly placed more than once sits where that shared
             // definition says: aligning it moves it in every placement.
             if *components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-                render(ui, [Field::accessory("shared_alignment", crate::tool_form::Accessory::Warning(tr(ALIGN_SHARED_WARNING)))]);
+                render(ui, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
             }
         }
         Kind::BoundaryFill { operation, cells, .. } => {
@@ -1641,7 +1620,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::ScaleInk { factor, .. } => {
             enter |= render(ui, [Field::positive("scale_factor", "Scale factor", factor, "")]);
             if let Err(message) = ink_scale_factor(app, factor) {
-                render(ui, [Field::accessory("scale_warning", crate::tool_form::Accessory::Warning(message))]);
+                render(ui, [Field::warning("scale_warning", message)]);
             }
         }
         Kind::EditInk(edit) => edit.show(app, ui),
@@ -1967,7 +1946,7 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     }
     let renaming = draft.renaming.clone();
     let label = tr(if renaming.is_some() { "section.saved_rename" } else { "section.saved_save" });
-    let enter = render(ui, [Field::text("section_name", tr!("section.saved_name"), &mut draft.name)]);
+    let enter = render(ui, [Field::text("section_name", tr!("section.saved_name"), &mut draft.name, "")]);
     let ok = !draft.name.trim().is_empty() && (renaming.is_some() || live);
     let mut save = false;
     render(ui, [Field::action("save_section", label, ok, &mut save)]);

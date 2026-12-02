@@ -263,9 +263,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::BelowNote { label, text } => {
             *control_rect = Some(kit::below_row_control(ui, label, ui.available_width(), |ui| kit::text(ui, text, kit::Text::Note(id))).rect);
         }
-        Accessory::Warning(message) => {
-            kit::status_line(ui, message, kit::StatusTone::Warning);
-        }
+
         // A grouped pick has a single full-width caption and its trailing Remove action.
         Accessory::Removable { label: "", summary, remove, .. } => {
             let row = kit::list_row(ui, id, summary);

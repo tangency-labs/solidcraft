@@ -441,7 +441,7 @@ fn advanced(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
                 state.face = if below { Face::Concave } else { Face::Flat };
             }
             if below {
-                render(ui, [Field::accessory("concave_warning", crate::tool_form::Accessory::Warning(tr!("ui.weld.butt.concave_warning")))]);
+                render(ui, [Field::warning("concave_warning", tr!("ui.weld.butt.concave_warning"))]);
             }
         }
         WeldType::Seam => {

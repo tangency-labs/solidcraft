@@ -163,10 +163,7 @@ pub(crate) fn rows(
             ]);
         }
         if let Some((text, warn)) = &status {
-            fields.push(
-                if *warn { Field::accessory("freedom", Accessory::Warning(text)) } else { Field::hint("freedom", text) }
-                    .target("dialog:combine_freedom"),
-            );
+            fields.push(if *warn { Field::warning("freedom", text) } else { Field::hint("freedom", text) }.target("dialog:combine_freedom"));
         }
     }
     let enter = render(ui, [Field::section("combine_placement", tr!("ui.combine_placement"), was_on, fields)]);

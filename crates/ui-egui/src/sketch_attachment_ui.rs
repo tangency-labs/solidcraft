@@ -289,7 +289,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     render(
                         ui,
                         [
-                            Field::control("attachment_error", Control::Error(solidcraft_ui_text::tr_label("Face attachment lost"))),
+                            Field::error_status("attachment_error", solidcraft_ui_text::tr_label("Face attachment lost")),
                             Field::hint("attachment_reason", message),
                             Field::hint("repair", solidcraft_ui_text::tr_label(repair_hint)),
                         ],
@@ -420,7 +420,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
             if let Some(error) = draft.error.as_ref().or(app.preview.error.as_ref()) {
-                render(ui, [Field::control("error", Control::Error(error))]);
+                render(ui, [Field::error_status("error", error)]);
             }
             ui_kit::ComputeStatus { text: None, busy: app.preview.busy, applying: false }
         });

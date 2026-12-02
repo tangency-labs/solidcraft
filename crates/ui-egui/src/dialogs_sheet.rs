@@ -854,7 +854,7 @@ fn corner_fields<'a>(
             },
         ));
         if let Some(message) = error {
-            fields.push(Field::accessory("sm_corner_error", Accessory::Warning(message)));
+            fields.push(Field::warning("sm_corner_error", message));
         }
     }
     fields
@@ -960,7 +960,8 @@ fn flange_corner_rows(
             let icon = corner_icon(corner.kind != 0, row.flipped);
             let children =
                 corner_fields(&mut corner.kind, &mut corner.overlap, &mut corner.gap, row.error.as_deref(), true, row.flipped, &mut row.swapped);
-            Field::reference_card(&row.id, &row.label, icon, default_open, &mut row.hovered, children)
+            Field::reference_card(&row.id, &row.label, icon, default_open, children)
+                .with_card_hover(&mut row.hovered)
                 .enabled(row.saved.is_some() || corners.len() < 2000)
         })
         .collect();
@@ -1152,7 +1153,7 @@ fn flange_edge_cards(
             children.extend(fields.fields(row));
         }
         let label = tr!("sheet.flange.reference_edge", body = body, edge = &index.to_string());
-        enter |= render(ui, [Field::reference_card(key, &label, "flange", expanded, &mut hovered, children).target(&card_target)]);
+        enter |= render(ui, [Field::reference_card(key, &label, "flange", expanded, children).with_card_hover(&mut hovered).target(&card_target)]);
         if hovered {
             refs.hovered = Some(Sel::Edge { body: body.clone(), index: *index, point });
         }
@@ -1436,7 +1437,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
             // What the sheet cannot hold is said as it is previewed: a sheet too thin is refused (the
             // preview's error, shown with the dialog's), a centre too near an edge or a bend warns.
             if let Some(warning) = app.preview.warning.as_deref() {
-                render(ui, [Field::accessory("sheet_warning", Accessory::Warning(warning))]);
+                render(ui, [Field::warning("sheet_warning", warning)]);
             }
         }
         Sm::Tab {} => {
@@ -1475,7 +1476,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     render(ui, [Field::hint("sm_recognize_measurement", text)]);
                 }
                 Some((_, Err(why))) => {
-                    render(ui, [Field::accessory("sheet_warning", Accessory::Warning(why))]);
+                    render(ui, [Field::warning("sheet_warning", why)]);
                 }
                 None => {}
             }
@@ -1513,11 +1514,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                     material.clone_from(&base.material);
                 },
                 fields: {
-                    render(ui, [Field::content("sm_rule_material", Content::Text {
-                        label: "Material",
-                        value: material,
-                        placeholder: "Material",
-                    })]);
+                    render(ui, [Field::text("sm_rule_material", "Material", material, "Material")]);
                     // The 90° value (the last field) takes the K Factor row's place when the rule
                     // unfolds by bend deduction or allowance.
                     let split = values.len().min(RULE_FIELDS.len() - 1);

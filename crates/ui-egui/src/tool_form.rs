@@ -60,9 +60,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
         };
         let editor_alias = (target.is_some() || scoped.is_some()).then_some(()).and_then(|()| match &element {
             Element::Expression { label, hint: "", positive: false, .. } => Some(target.and_then(|key| key.strip_prefix("dialog:")).unwrap_or(label)),
-            Element::Expression { label, .. }
-            | Element::Text(label, _)
-            | Element::Content(Content::Text { label, .. } | Content::TrackedText { label, .. }) => Some(*label),
+            Element::Expression { label, .. } | Element::Text { label, .. } => Some(*label),
             _ => None,
         });
         let mut control_rect = None;
@@ -130,7 +128,13 @@ fn show(
         },
 
         Element::Step { label, value, hint, step, advance } => kit::step_row(ui, label, value, hint, step, advance),
-        Element::Text(label, value) => kit::text_row(ui, label, value, "").0,
+        Element::Text { label, value, placeholder, changed } => {
+            let (entered, edited) = kit::text_row(ui, label, value, placeholder);
+            if let Some(changed) = changed {
+                *changed = edited;
+            }
+            entered
+        }
         Element::Choice { label, selected, options, targets, picked } => {
             if let Some(targets) = targets {
                 let response = kit::row(ui, label, |ui| {
@@ -186,6 +190,16 @@ fn show(
             kit::text(ui, text, kit::Text::Hint(id));
             false
         }
+        Element::Status(text, severity) => {
+            use solidcraft_panel_layout::form::ResultSeverity;
+            let tone = match severity {
+                ResultSeverity::Normal => kit::StatusTone::Dim,
+                ResultSeverity::Warning => kit::StatusTone::Warning,
+                ResultSeverity::Error => kit::StatusTone::Error,
+            };
+            *control_rect = Some(kit::status_line(ui, text, tone).rect);
+            false
+        }
         Element::Value(label, text) => {
             kit::value_row(ui, label, text);
             false
@@ -204,7 +218,11 @@ fn show(
                 label,
                 expanded,
                 (Some(icon), delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
-                |over| *hovered = over,
+                |over| {
+                    if let Some(hovered) = hovered {
+                        *hovered = over;
+                    }
+                },
                 |ui| render_fields(ui, children, scoped),
             );
             if let Some((scoped, target)) = scoped.zip(delete_target)

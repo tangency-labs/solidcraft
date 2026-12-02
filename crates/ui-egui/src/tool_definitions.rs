@@ -85,7 +85,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             fields.push(Field::segments("axis", "Axis", axis, &["X", "Y", "Z", "Custom"], &[]));
             if custom {
                 for ((id, label), value) in [("axis_x", "X"), ("axis_y", "Y"), ("axis_z", "Z")].into_iter().zip(custom_axis) {
-                    fields.push(Field::text(id, label, value));
+                    fields.push(Field::text(id, label, value, ""));
                 }
             }
             fields.push(Field::expr("angle", "Angle", angle, ""));

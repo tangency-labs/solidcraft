@@ -788,15 +788,7 @@ impl PatternRowUi {
             fields.push(Field::expr("extent", extent_label, extent, ""));
         }
         if distance.uses_list() {
-            fields.push(Field::control(
-                "spacing_list",
-                Control::HintField {
-                    label: list_label,
-                    value: list,
-                    placeholder: "10 mm; 20 mm; 30 mm",
-                    tip: solidcraft_ui_text::tr_by_id("ui.pattern_spacing_list_tip"),
-                },
-            ));
+            fields.push(Field::expr("spacing_list", list_label, list, "10 mm; 20 mm; 30 mm").with_help(tr!("ui.pattern_spacing_list_tip")));
         }
         if *distance == PatternDistance::SpacingExtent {
             fields.push(Field::toggle("copy_at_end", end_label, copy_at_end));
@@ -1002,10 +994,10 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
             let mut fields =
                 vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note)), Field::choice("equation_form", "Form", form, &EQUATION_FORMS)];
             if parametric {
-                fields.push(Field::text("parametric_x", "x(t)", x));
-                fields.push(Field::text("parametric_y", "y(t)", y));
+                fields.push(Field::text("parametric_x", "x(t)", x, ""));
+                fields.push(Field::text("parametric_y", "y(t)", y, ""));
             } else {
-                fields.push(Field::text("explicit_y", "y(x)", explicit_y));
+                fields.push(Field::text("explicit_y", "y(x)", explicit_y, ""));
             }
             fields.extend([
                 Field::expr(start_id, "Start", start, ""),

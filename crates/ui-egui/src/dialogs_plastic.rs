@@ -283,7 +283,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pl, inputs: &[SelInpu
                     for (i, v) in values.iter_mut().enumerate() {
                         let label = if i == 0 { "Material".to_string() } else { keys.get(i - 1).map(|k| label_of(k)).unwrap_or_default() };
                         if i == 0 {
-                            enter |= render(ui, [Field::text("material", &label, v)]);
+                            enter |= render(ui, [Field::text("material", &label, v, "")]);
                         } else if let Some(key) = keys.get(i - 1) {
                             enter |= render(ui, [Field::expr(key, &label, v, "")]);
                         }

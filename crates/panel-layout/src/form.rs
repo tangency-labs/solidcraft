@@ -34,7 +34,12 @@ pub enum Element<'a> {
         advance: &'a dyn Fn(&str, i64) -> Option<String>,
     },
 
-    Text(&'a str, &'a mut String),
+    Text {
+        label: &'a str,
+        value: &'a mut String,
+        placeholder: &'a str,
+        changed: Option<&'a mut bool>,
+    },
     Choice {
         label: &'a str,
         selected: &'a mut usize,
@@ -56,6 +61,7 @@ pub enum Element<'a> {
         clicked: &'a mut bool,
     },
     Hint(&'a str),
+    Status(&'a str, ResultSeverity),
     Value(&'a str, &'a str),
     Section {
         label: &'a str,
@@ -68,7 +74,7 @@ pub enum Element<'a> {
         label: &'a str,
         icon: &'a str,
         expanded: bool,
-        hovered: &'a mut bool,
+        hovered: Option<&'a mut bool>,
         children: Vec<Field<'a>>,
         delete: Option<CardDelete<'a>>,
     },
@@ -137,8 +143,17 @@ impl<'a> Field<'a> {
     pub fn pick_choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
         Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
     }
-    pub fn text(id: &'a str, label: &'a str, value: &'a mut String) -> Self {
-        Self::new(id, Element::Text(label, value))
+    pub fn text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
+        Self::new(id, Element::Text { label, value, placeholder, changed: None })
+    }
+    pub fn tracked_text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str, changed: &'a mut bool) -> Self {
+        Self::new(id, Element::Text { label, value, placeholder, changed: Some(changed) })
+    }
+    pub fn warning(id: &'a str, text: &'a str) -> Self {
+        Self::new(id, Element::Status(text, ResultSeverity::Warning))
+    }
+    pub fn error_status(id: &'a str, text: &'a str) -> Self {
+        Self::new(id, Element::Status(text, ResultSeverity::Error))
     }
     pub fn hint(id: &'a str, text: &'a str) -> Self {
         Self::new(id, Element::Hint(text))
@@ -164,8 +179,16 @@ impl<'a> Field<'a> {
     }
     /// Keep all options and actions belonging to one selected reference in a single card.
     /// Use the reference identity for the ID. The display label may be numbered or translated.
-    pub fn reference_card(id: &'a str, label: &'a str, icon: &'a str, expanded: bool, hovered: &'a mut bool, children: Vec<Self>) -> Self {
-        Self::new(id, Element::ReferenceCard { label, icon, expanded, hovered, children, delete: None })
+    pub fn reference_card(id: &'a str, label: &'a str, icon: &'a str, expanded: bool, children: Vec<Self>) -> Self {
+        Self::new(id, Element::ReferenceCard { label, icon, expanded, children, hovered: None, delete: None })
+    }
+
+    /// Report heading hover when a card can highlight related viewport geometry.
+    pub fn with_card_hover(mut self, output: &'a mut bool) -> Self {
+        if let Element::ReferenceCard { hovered, .. } = &mut self.element {
+            *hovered = Some(output);
+        }
+        self
     }
 
     /// Show the shared delete affordance in this card's header.
@@ -369,7 +392,6 @@ pub enum Accessory<'a> {
         hint: &'a str,
         flagged: bool,
     },
-    Warning(&'a str),
     WeldSize(weld::SizeSection<'a>),
     WeldTexture {
         label: &'a str,
@@ -450,22 +472,10 @@ pub enum Content<'a> {
         limit: usize,
         changed: &'a mut bool,
     },
-    /// A plain text editor that distinguishes an explicit edit from its resulting value.
-    TrackedText {
-        label: &'a str,
-        value: &'a mut String,
-        placeholder: &'a str,
-        changed: &'a mut bool,
-    },
     /// Filters the current results. Search keystrokes belong to this field, including Enter and Escape.
     Filter {
         label: &'a str,
         query: &'a mut String,
-        placeholder: &'a str,
-    },
-    Text {
-        label: &'a str,
-        value: &'a mut String,
         placeholder: &'a str,
     },
 }
@@ -596,7 +606,6 @@ pub enum Control<'a> {
         target: &'a str,
         changed: &'a mut bool,
     },
-    Error(&'a str),
     MixedIcons {
         label: &'a str,
         options: Vec<(&'static str, &'static str, String)>,
@@ -681,34 +690,6 @@ pub enum Control<'a> {
     Toggles {
         label: &'a str,
         items: Vec<(&'a str, &'a str, &'a mut bool)>,
-    },
-
-    Number {
-        label: &'a str,
-        value: &'a mut f64,
-        range: RangeInclusive<f64>,
-        step: f64,
-        suffix: &'a str,
-        enabled: bool,
-        handle: &'a str,
-    },
-    Check {
-        label: &'a str,
-        value: &'a mut bool,
-        enabled: bool,
-        tip: &'a str,
-        handle: &'a str,
-    },
-    ReadOnly {
-        label: &'a str,
-        value: &'a str,
-        tip: &'a str,
-    },
-    HintField {
-        label: &'a str,
-        value: &'a mut String,
-        placeholder: &'a str,
-        tip: &'a str,
     },
 }
 

@@ -230,8 +230,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInpu
     let make_report = || record.map(crate::material_card_review::record_rows).unwrap_or_default();
     let can_import = entry.is_some() && !local.material_name.trim().is_empty();
     let mut fields = vec![
-        Field::content("library_path", Content::Text { label: "Library file", value: &mut k.local.path, placeholder: "Library file" })
-            .target("library:path"),
+        Field::text("library_path", "Library file", &mut k.local.path, "Library file").target("library:path"),
         Field::action("library_open", "Open library...", true, &mut open),
         Field::action("library_load", "Load library", !path.is_empty(), &mut load_selected).target("library:load"),
         Field::toggle("library_keep", tr!(app, "appearance.keep_library"), &mut keep)
@@ -287,7 +286,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInpu
         ));
     }
     if materials {
-        fields.push(Field::text("material_name", "Name on import", &mut k.local.material_name).target("library:material-name"));
+        fields.push(Field::text("material_name", "Name on import", &mut k.local.material_name, "").target("library:material-name"));
         if let Some(density) = &density {
             fields.push(Field::hint("library_material_density", density));
         }

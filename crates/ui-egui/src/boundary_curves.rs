@@ -271,13 +271,15 @@ fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, i: usize) -> bool {
                     .with_help(&strength_tip),
                 );
             }
-            fields.push(Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, &mut draft.hovered, children).with_card_delete(
-                solidcraft_panel_layout::form::CardDelete {
-                    tooltip: solidcraft_ui_text::tr_label("Remove"),
-                    target: &draft.delete_target,
-                    clicked: &mut draft.removed,
-                },
-            ));
+            fields.push(
+                Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, children)
+                    .with_card_hover(&mut draft.hovered)
+                    .with_card_delete(solidcraft_panel_layout::form::CardDelete {
+                        tooltip: solidcraft_ui_text::tr_label("Remove"),
+                        target: &draft.delete_target,
+                        clicked: &mut draft.removed,
+                    }),
+            );
         } else {
             fields.push(Field::accessory(
                 &draft.id,

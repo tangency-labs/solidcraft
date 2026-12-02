@@ -16,7 +16,7 @@ macro_rules! rule_editor {
             *$loaded = Some(*$pick);
         }
         if *$pick >= $rules.len() {
-            $crate::tool_form::render($ui, [$crate::tool_form::Field::text("new_rule_name", "Name", $name)]);
+            $crate::tool_form::render($ui, [$crate::tool_form::Field::text("new_rule_name", "Name", $name, "")]);
         }
         $fields
         $crate::tool_form::render($ui, [$crate::tool_form::Field::toggle("active", "Active rule", $active)]);

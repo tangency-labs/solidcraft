@@ -794,7 +794,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
             let list = app.session.execute("contact.list", &json!({})).unwrap_or(Value::Null);
             let was_enabled = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let mut enabled = was_enabled;
-            render(ui, [Field::text("contact_name", "Name", name)]);
+            render(ui, [Field::text("contact_name", "Name", name, "")]);
             render(ui, [Field::toggle("contact_enabled", "Contact", &mut enabled)]);
             if enabled != was_enabled {
                 let _ = app.run("contact.enable_sets", json!({ "enabled": enabled }));
@@ -813,14 +813,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                 let suppress_id = format!("contact:{id}:suppress");
                 let delete_id = format!("contact:{id}:delete");
                 let delete_help = solidcraft_ui_text::tr_label("Delete the set");
-                let (mut suppress, mut delete, mut hovered) = (false, false, false);
+                let (mut suppress, mut delete) = (false, false);
                 let children = vec![
                     Field::hint("components_count", &count_label),
                     Field::action(&suppress_id, if off { "Unsuppress" } else { "Suppress" }, true, &mut suppress).target(&suppress_id),
                 ];
                 render(
                     ui,
-                    [Field::reference_card(&section_id, name, "contact_sets", true, &mut hovered, children).with_card_delete(CardDelete {
+                    [Field::reference_card(&section_id, name, "contact_sets", true, children).with_card_delete(CardDelete {
                         tooltip: delete_help,
                         target: &delete_id,
                         clicked: &mut delete,
@@ -844,7 +844,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
                 use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
                 let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
-                    Field::control("error", Control::Error(solidcraft_ui_text::tr_label(e)))
+                    Field::error_status("error", solidcraft_ui_text::tr_label(e))
                 } else if hits.is_empty() {
                     Field::hint("empty", solidcraft_ui_text::tr_label("none"))
                 } else {
@@ -877,7 +877,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
         Mo::Explode { name, scale, preview, saved, error } => {
             render(
                 ui,
-                [Field::text("explode_name", "Name", name), Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0))],
+                [Field::text("explode_name", "Name", name, ""), Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0))],
             );
             let revision = app.session.revision;
             preview_explode(app, *scale, preview, saved, error);
@@ -885,7 +885,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                 ui.ctx().request_repaint();
             }
             if let Some(e) = error {
-                render(ui, [Field::control("explode_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
+                render(ui, [Field::error_status("explode_error", solidcraft_ui_text::tr_label(e))]);
             }
         }
         Mo::Configurations { new_row, error, rule_editor } => configurations_rows(app, ui, new_row, error, rule_editor),
@@ -945,7 +945,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
             }
         }
     }
-    enter |= render(ui, [Field::text("ms_name", "Name", name), Field::expr("ms_steps", "Steps", steps, "")]);
+    enter |= render(ui, [Field::text("ms_name", "Name", name, ""), Field::expr("ms_steps", "Steps", steps, "")]);
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
@@ -1015,7 +1015,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         let mut pos = before;
         let dofs = moving.get(before).map_or(&[][..], |(_, _, kind)| kind.dofs());
         let mut index = tr.index.min(dofs.len().saturating_sub(1));
-        let (mut remove_track, mut add_key, mut delete_key, mut hovered) = (false, false, false, false);
+        let (mut remove_track, mut add_key, mut delete_key) = (false, false, false);
         let title = tr!("motion.track_name", number = &(ti + 1).to_string());
         let card = tr.card.key("motion_track");
         // Retargeting a track or scrubbing the timeline changes which key the value editor addresses.
@@ -1039,7 +1039,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         ]);
         enter |= render(
             ui,
-            [Field::reference_card(&card, &title, "motion_link", true, &mut hovered, fields).with_card_delete(CardDelete {
+            [Field::reference_card(&card, &title, "motion_link", true, fields).with_card_delete(CardDelete {
                 tooltip: remove_help,
                 target: "dialog:widget:×",
                 clicked: &mut remove_track,
@@ -1142,7 +1142,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         *shown = Some((u64::from(now), key));
     }
     if let Some(e) = error {
-        render(ui, [Field::control("motion_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
+        render(ui, [Field::error_status("motion_error", solidcraft_ui_text::tr_label(e))]);
     }
     enter
 }

@@ -6,7 +6,7 @@
 //! alignment with 3D source/target axis triads and RMS/max absolute fit residuals before applying
 //! in one undo step.
 
-use crate::tool_form::{Accessory, Field, render};
+use crate::tool_form::{Field, render};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -351,7 +351,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
 
     let Kind::ScanAlign(form_box) = &d.kind else { return };
     if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-        render(ui, [Field::accessory("shared_warning", Accessory::Warning(tr!("scan_align.shared_warning")))]);
+        render(ui, [Field::warning("shared_warning", tr!("scan_align.shared_warning"))]);
     }
 
     match form_box.cached.as_ref().map(|(_, r)| r) {
@@ -362,11 +362,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
                 let rms = crate::length_input::model_drag(&app.session.doc, sol.plane.rms_residual_mm, 0.001, 3);
                 let max = crate::length_input::model_drag(&app.session.doc, sol.plane.max_abs_residual_mm, 0.001, 3);
                 let residuals = tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max);
-                let residual = if sol.plane.is_planar {
-                    Field::hint("residuals", &residuals)
-                } else {
-                    Field::accessory("residuals", Accessory::Warning(&residuals))
-                };
+                let residual = if sol.plane.is_planar { Field::hint("residuals", &residuals) } else { Field::warning("residuals", &residuals) };
                 render(ui, [residual]);
             }
             if sol.origin.off_plane_distance_mm > 1e-4 {
@@ -378,7 +374,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
             }
         }
         Some(Err(msg)) => {
-            render(ui, [Field::accessory("preview_error", Accessory::Warning(msg))]);
+            render(ui, [Field::warning("preview_error", msg)]);
         }
         None => {}
     }

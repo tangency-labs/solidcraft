@@ -159,9 +159,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             crate::scenario::publish_handle(target, response.rect.center());
             *changed = response.changed();
         }
-        Control::Error(message) => {
-            ui_kit::status_line(ui, message, ui_kit::StatusTone::Error);
-        }
+
         Control::MixedIcons { label, options, states, caption, chosen } => {
             let options: Vec<_> = options.into_iter().map(|(key, icon, tip)| ui_kit::IconSegment { key, icon, tip }).collect();
             let mut selected = states.iter().position(|v| *v).unwrap_or(usize::MAX);
@@ -274,25 +272,6 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                     ui_kit::toggle_icon(ui, label, name, value, icon);
                 }
             });
-        }
-
-        Control::Number { label, value, range, step, suffix, enabled, handle } => {
-            ui_kit::row(ui, label, |ui| {
-                let r = ui.add_enabled_ui(enabled, |ui| ui_kit::number_field(ui, value, range, step, suffix)).inner;
-                crate::scenario::publish_handle(handle, r.rect.center());
-            });
-        }
-        Control::Check { label, value, enabled, tip, handle } => {
-            ui_kit::row(ui, label, |ui| {
-                let response = ui.add_enabled_ui(enabled, |ui| ui_kit::checkbox(ui, "", value)).inner.backing_on_hover_text(tip);
-                crate::scenario::publish_handle(handle, response.rect.center());
-            });
-        }
-        Control::ReadOnly { label, value, tip } => {
-            ui_kit::value_row(ui, label, value).backing_on_hover_text(tip);
-        }
-        Control::HintField { label, value, placeholder, tip } => {
-            return ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::hint_row(ui, label, value, placeholder));
         }
     }
     false

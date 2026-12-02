@@ -218,8 +218,7 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool
                 fields.push(Field::value("axis", tr!("ui.axis"), &rotate_axis));
             }
         }
-        let mut hovered = false;
-        enter |= render(ui, [Field::reference_card(&m.card, &m.label, "component", index == 0, &mut hovered, fields)]);
+        enter |= render(ui, [Field::reference_card(&m.card, &m.label, "component", index == 0, fields)]);
     }
     if !c.joints.is_empty() && crate::tool_form::expanded(ui, "capture_joints", tr!("ui.joints"), c.moves.is_empty()) {
         for (index, j) in c.joints.iter_mut().enumerate() {
@@ -236,8 +235,7 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool
                 })
                 .collect();
             let title = crate::dialogs_assembly::joint_choice(&j.name, j.kind);
-            let mut hovered = false;
-            enter |= render(ui, [Field::reference_card(&j.card, &title, "joint", index == 0, &mut hovered, fields)]);
+            enter |= render(ui, [Field::reference_card(&j.card, &title, "joint", index == 0, fields)]);
         }
     }
     enter

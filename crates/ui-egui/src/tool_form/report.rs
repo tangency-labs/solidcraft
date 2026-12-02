@@ -71,14 +71,6 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
             *control_rect =
                 Some(ui_kit::row(ui, label, |ui| ui_kit::search_field(ui, editor_id, query, solidcraft_ui_text::tr_label(placeholder))).rect);
         }
-        Content::TrackedText { label, value, placeholder, changed } => {
-            let (entered, edited) = ui_kit::text_row(ui, label, value, placeholder);
-            *changed = edited;
-            return entered;
-        }
-        Content::Text { label, value, placeholder } => {
-            return ui_kit::text_row(ui, label, value, placeholder).0;
-        }
     }
     false
 }

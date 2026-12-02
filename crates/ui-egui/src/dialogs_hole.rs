@@ -5,7 +5,7 @@
 //! Hovering a field, or typing in it, lights its dimension.
 
 use crate::dialogs::{HoleOpts, Kind};
-use crate::tool_form::{Accessory, Content, Field, render};
+use crate::tool_form::{Accessory, Field, render};
 #[cfg(test)]
 use crate::ui_kit::hole_figure::paint;
 #[cfg(test)]
@@ -148,7 +148,7 @@ pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, kind: usize, top:
         opts.head_filled = Some(key);
     }
     if let Some(problem) = head_problem_for(opts, kind) {
-        render(ui, [Field::accessory("screw_head_problem", Accessory::Warning(&problem))]);
+        render(ui, [Field::warning("screw_head_problem", &problem)]);
     }
 }
 
@@ -188,11 +188,7 @@ pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
     let tip = tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = &d.to_string());
     let mut text = opts.clearance_diameter.clone().unwrap_or_else(|| default.clone());
     let previous = text.clone();
-    let enter = render(
-        ui,
-        [Field::content("clearance_diameter", Content::Text { label: "ui.clearance_diameter", value: &mut text, placeholder: &default })
-            .with_help(&tip)],
-    );
+    let enter = render(ui, [Field::text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
     if previous != text {
         opts.clearance_diameter = (!text.trim().is_empty() && text.trim() != default).then_some(text);
     }

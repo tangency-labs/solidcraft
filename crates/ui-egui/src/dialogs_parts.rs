@@ -256,10 +256,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
     }
     thread_row(ui, f, &mut k.modeled);
     render(ui, [Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip")]);
-    render(
-        ui,
-        [Field::content("name", crate::tool_form::Content::Text { label: "Name", value: &mut k.name, placeholder: tr!("parts.automatic_name") })],
-    );
+    render(ui, [Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name"))]);
     // The part, and its table values.
     let key = (k.family, k.size, k.length);
     if k.picture != Some(key) {

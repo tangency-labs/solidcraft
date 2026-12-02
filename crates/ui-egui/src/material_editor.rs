@@ -367,7 +367,7 @@ fn label_with_unit(label: &str, unit: &str) -> String {
 }
 
 fn material_text<'a>(id: &'a str, label: &'a str, value: &'a mut String) -> Field<'a> {
-    Field::content(id, Content::Text { label, value, placeholder: tr!("ui.material_review.unknown") }).target(id)
+    Field::text(id, label, value, tr!("ui.material_review.unknown")).target(id)
 }
 
 fn update_optional_text(value: &mut Option<String>, text: String) {
@@ -430,11 +430,13 @@ fn property_rows(ui: &mut egui::Ui, property: &mut PropertyDraft, sources: &[Sou
     ]);
     let id = format!("physical:property:{kind}");
     let target = format!("{id}:remove");
-    let mut hovered = false;
     render(
         ui,
-        [Field::reference_card(&id, tr_by_id(&format!("ui.material_review.{kind}")), "material", false, &mut hovered, fields)
-            .with_card_delete(CardDelete { tooltip: tr!("material.editor.remove"), target: &target, clicked: &mut remove })],
+        [Field::reference_card(&id, tr_by_id(&format!("ui.material_review.{kind}")), "material", false, fields).with_card_delete(CardDelete {
+            tooltip: tr!("material.editor.remove"),
+            target: &target,
+            clicked: &mut remove,
+        })],
     );
     if show_axes {
         property.axes = if axes == 1 { MaterialAxes::WoodLrt } else { MaterialAxes::Material123 };
@@ -454,7 +456,6 @@ fn source_rows(ui: &mut egui::Ui, card: &mut CardDraft) {
         kind: usize,
         license: String,
         reference: String,
-        hovered: bool,
         remove_target: String,
         remove: bool,
     }
@@ -472,7 +473,6 @@ fn source_rows(ui: &mut egui::Ui, card: &mut CardDraft) {
             kind: SOURCE_KINDS.iter().position(|k| k == &s.kind).unwrap_or(0),
             license: s.license.clone().unwrap_or_default(),
             reference: s.reference.clone().unwrap_or_default(),
-            hovered: false,
             remove_target: format!("physical:source:{}:remove", s.id),
             remove: false,
         })
@@ -491,7 +491,6 @@ fn source_rows(ui: &mut egui::Ui, card: &mut CardDraft) {
                 &row.label,
                 "material",
                 true,
-                &mut row.hovered,
                 vec![
                     Field::value("source:id", tr!("material.editor.source_id"), &source.id),
                     material_text("title", tr!("material.editor.source_title"), &mut source.title).target(title),

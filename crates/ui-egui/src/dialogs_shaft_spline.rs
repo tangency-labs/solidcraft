@@ -1482,8 +1482,7 @@ fn drawing(ui: &mut egui::Ui, doc: &Document, s: &mut Spline) {
         (None, Some(p)) => caption(doc, p, view),
         (None, None) => String::new(),
     };
-    let message =
-        if refused.is_some() { ToolField::accessory("caption", Accessory::Warning(&caption)) } else { ToolField::hint("caption", &caption) };
+    let message = if refused.is_some() { ToolField::warning("caption", &caption) } else { ToolField::hint("caption", &caption) };
     render(ui, [message.target("dialog:shaft_spline:caption")]);
 }
 

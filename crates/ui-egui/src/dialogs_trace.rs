@@ -2,7 +2,7 @@
 //! two values or a motion study plays. The path is computed on a scratch copy (`motion.trace`)
 //! and drawn in the viewport; OK keeps it as a 3D sketch spline (`motion.trace.keep`).
 
-use crate::tool_form::{Control, Field, render};
+use crate::tool_form::{Field, render};
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
@@ -247,7 +247,7 @@ pub fn rows(app: &mut crate::SolveApp, ui: &mut egui::Ui, f: &mut TraceForm, inp
                 }
             }
             Err(error) => {
-                render(ui, [Field::control("trace_error", Control::Error(solidcraft_ui_text::tr_label(error)))]);
+                render(ui, [Field::error_status("trace_error", solidcraft_ui_text::tr_label(error))]);
             }
         }
     }

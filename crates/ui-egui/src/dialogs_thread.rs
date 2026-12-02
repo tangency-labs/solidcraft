@@ -26,7 +26,7 @@ use solidcraft_kernel::threads::{CatalogueItem, CustomProfile, ThreadGroup, Thre
 
 use crate::dialogs::{Dialog, HoleOpts, Kind, edge_sel, face_sel, object_point, plane_sel, put};
 use crate::selection::{Accept, EDGES, FACES, PLANES, SelInput};
-use crate::tool_form::{Accessory, Content, Field, expanded, render};
+use crate::tool_form::{Content, Field, expanded, render};
 use solidcraft_ui_text::tr_by_id;
 
 // ---------------------------------------------------------------------------------------------
@@ -287,7 +287,7 @@ fn group_label(group: ThreadGroup) -> &'static str {
 
 fn tracked_text(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
     let mut changed = false;
-    let enter = render(ui, [Field::content(id, Content::TrackedText { label, value, placeholder, changed: &mut changed })]);
+    let enter = render(ui, [Field::tracked_text(id, label, value, placeholder, &mut changed)]);
     (enter, changed)
 }
 
@@ -351,7 +351,7 @@ fn cosmetic_only_note(ui: &mut egui::Ui, series: ThreadItem, modeled: bool) {
         render(
             ui,
             [(if modeled {
-                Field::accessory("cosmetic_note", Accessory::Warning(tr!("thread.cosmetic_only")))
+                Field::warning("cosmetic_note", tr!("thread.cosmetic_only"))
             } else {
                 Field::hint("cosmetic_note", tr!("thread.cosmetic_only"))
             })
@@ -518,14 +518,8 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
         (Some(_), Some((d, default))) => {
             let mut text = opts.drill.clone().unwrap_or_else(|| default.clone());
             let mut changed = false;
-            let submitted = render(
-                ui,
-                [Field::content(
-                    "tap_drill",
-                    Content::TrackedText { label: "Tap drill diameter", value: &mut text, placeholder: &default, changed: &mut changed },
-                )
-                .with_help(&drill_tip(&d))],
-            );
+            let submitted =
+                render(ui, [Field::tracked_text("tap_drill", "Tap drill diameter", &mut text, &default, &mut changed).with_help(&drill_tip(&d))]);
             if changed {
                 opts.drill = (text.trim() != default && !text.trim().is_empty()).then_some(text);
             }
@@ -1346,7 +1340,7 @@ fn custom_rows(
     if let Some(why) = &r.error {
         render(ui, [Field::content("custom_error", Content::Error(why)).target(&format!("dialog:status:{why}"))]);
     } else if let Some(why) = &r.refusal {
-        render(ui, [Field::accessory("custom_warning", Accessory::Warning(why)).target(&format!("dialog:status:{why}"))]);
+        render(ui, [Field::warning("custom_warning", why).target(&format!("dialog:status:{why}"))]);
     }
     enter
 }

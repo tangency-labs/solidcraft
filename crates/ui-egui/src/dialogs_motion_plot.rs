@@ -280,7 +280,7 @@ fn collision_rows(
             }
         }
         Some(Err(e)) => {
-            render(ui, [Field::control("collision_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
+            render(ui, [Field::error_status("collision_error", solidcraft_ui_text::tr_label(e))]);
         }
         None => {}
     }
@@ -396,7 +396,7 @@ fn plot_rows(
                 }
             }
             Some(Err(e)) => {
-                render(ui, [Field::control("plot_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
+                render(ui, [Field::error_status("plot_error", solidcraft_ui_text::tr_label(e))]);
             }
             None => {}
         }
