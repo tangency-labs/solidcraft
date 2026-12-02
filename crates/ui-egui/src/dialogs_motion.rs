@@ -442,7 +442,7 @@ pub fn study_params(
             }
             Ok(obj)
         })
-        .collect::<Result<_, &str>>()?;
+        .collect::<Result<_, String>>()?;
     if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
         return Err("add a key for a joint first".into());
     }
