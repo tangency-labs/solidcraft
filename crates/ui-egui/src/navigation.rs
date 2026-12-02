@@ -2116,6 +2116,11 @@ struct TouchSources<'a> {
 }
 
 impl TouchNavigation {
+    /// Touchscreen navigation has the fingers now: their presses are its, not a tool's.
+    pub(crate) fn owned(&self) -> bool {
+        self.owned
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn frame(
         &mut self,
