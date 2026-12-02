@@ -6015,7 +6015,12 @@ fn every_boundary_of_a_whole_patch_gets_its_line_whichever_way_its_edge_runs() {
 /// A face whose adjacent edges lie on boundaries with different gaps (0, 20 and 75 micrometres at
 /// the corners) raises each edge to three times its own gap and each vertex to the largest of the
 /// edges that meet it, covering the shared corner of two raised edges by the larger; the solid is
-/// closed, the kernel is asked for nothing, and the block's other vertices are not touched.
+/// closed, the kernel is asked for nothing, and the block's other vertices are not touched. A
+/// corner also lies its own gap off the patch, the patch's corner control point standing that far
+/// above it, and the record check holds a vertex's gap from a face to a quarter of its tolerance
+/// (tangency-labs/solidcore#3508): a corner whose own gap is past a quarter of what its edges give
+/// it (the 75 micrometre one, 3 x 75 from its edges) covers it with 6 times it
+/// (`CHECKED_GAP_FACTOR` x `VERTEX_GAP_MARGIN`).
 #[test]
 fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
     let offs = [0.0, 2e-5, 7.5e-5, 0.0];
@@ -6032,7 +6037,8 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
     let gap = |i: usize| offs[i].max(offs[(i + 1) % 4]);
     let corners = [[0.0, 0.0, 5.0], [10.0, 0.0, 5.0], [10.0, 10.0, 6.0], [0.0, 10.0, 5.0]];
     for (k, c) in corners.iter().enumerate() {
-        let wanted = 3.0 * gap(k).max(gap((k + 3) % 4));
+        let own = crate::assembly::CHECKED_GAP_FACTOR * crate::assembly::VERTEX_GAP_MARGIN * offs[k];
+        let wanted = (3.0 * gap(k).max(gap((k + 3) % 4))).max(own);
         let got = tolerance_at(*c);
         assert!(got >= wanted * (1.0 - 1e-9) && got <= wanted * 1.01, "corner {k}: {got} for edges standing off by {wanted}");
     }
