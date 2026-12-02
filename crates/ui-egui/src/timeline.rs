@@ -1009,23 +1009,32 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
     // A construction plane, axis or point clicked in History or Browser Features stands for its
     // construction geometry for non-Chat dialogs (#25338): route it through `Dialog::candidate`
     // like a Browser Construction click, and never put it in a pattern/mirror's Features list.
-    if let Some(d) = app.dialog.as_mut().filter(|d| !matches!(d.kind, crate::dialogs::Kind::ChatContext))
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, crate::dialogs::Kind::ChatContext))
         && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
     {
         let hit = match &construction {
-            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: solidcore_record::Vec3::ZERO }),
+            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default() }),
             solidcraft_engine::Sel::Axis { name } => Some(crate::viewport::Hit::Axis { name: name.clone() }),
             solidcraft_engine::Sel::ConstructionPoint { name } => Some(crate::viewport::Hit::ConstructionPoint { name: name.clone() }),
             _ => None,
         };
-        if let Some(sel) = hit.as_ref().and_then(|hit| d.candidate(&app.session, hit)) {
-            let toggle = modifiers.command || modifiers.ctrl;
-            if toggle || !d.active_input().is_some_and(|i| i.items.contains(&sel)) {
-                d.pick(&app.session, sel);
+        if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
+            if matches!(sel, solidcraft_engine::Sel::Plane { .. })
+                && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
+                && let Some(d) = app.dialog.take()
+            {
+                crate::command_sketch::begin(app, d, Some(sel));
+                return true;
+            }
+            if let Some(d) = app.dialog.as_mut() {
+                let toggle = modifiers.command || modifiers.ctrl;
+                if toggle || !d.active_input().is_some_and(|i| i.items.contains(&sel)) {
+                    d.pick(&app.session, sel);
+                }
             }
             return true;
         }
-        return d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
+        return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
