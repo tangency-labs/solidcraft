@@ -1501,7 +1501,7 @@ impl Surface {
     /// copy does: it is made from the fitted net, not from the sweep. What an evaluation copy
     /// keeps of a definition it dropped, that its net is fitted ([`Surface::net_is_fitted`]),
     /// is carried too: a copy or piece of such a copy is still a fitted net.
-    fn carry_definition(&self, mut piece: Self) -> Self {
+    pub(crate) fn carry_definition(&self, mut piece: Self) -> Self {
         piece.fitted_net = self.fitted_net;
         let sweep = matches!(
             self.definition.as_deref(),
