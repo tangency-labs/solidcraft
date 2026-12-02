@@ -1412,7 +1412,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
     let arrow_id = egui::Id::unique("sc_manipulator");
     let stops = match dir {
-        Some(n) if arrow_being_dragged(ui.ctx(), arrow_id) => crate::extrude_face_snap::stops(app, d, base, n * sign),
+        Some(n) if ui.ctx().is_being_dragged(arrow_id) => crate::extrude_face_snap::stops(app, d, base, n * sign),
         _ => Vec::new(),
     };
     // With To Object picked the box holds To Offset, which is used, whatever All says: the
@@ -2083,17 +2083,6 @@ pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<
 
 /// How far (logical points) from an arrow's stem a press still takes the arrow.
 const ARROW_STEM_REACH: f32 = 6.0;
-/// Press areas along an arrow's stem, so a press with no hover before it (a finger, a pen) lands.
-const ARROW_STEM_PIECES: usize = 16;
-
-fn stem_piece_id(arrow: egui::Id, piece: usize) -> egui::Id {
-    arrow.with(("stem piece", piece))
-}
-
-/// The arrow `id` is being dragged, by its own area or by a piece of its stem.
-fn arrow_being_dragged(ctx: &egui::Context, id: egui::Id) -> bool {
-    ctx.is_being_dragged(id) || (0..ARROW_STEM_PIECES).any(|i| ctx.is_being_dragged(stem_piece_id(id, i)))
-}
 
 /// An extrude direction turned the other way: One Side and Two Sides swap with their reversed
 /// forms; Symmetric has none.
@@ -2139,6 +2128,17 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
         rect = rect.translate(u * 4.0);
     }
     rect
+}
+
+/// Take a press that lands on a newly registered handle before egui has its rectangle.
+/// A finger or a pen without hover first supplies its position with the press itself.
+fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
+    let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
+    if !hit || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
+        return r;
+    }
+    ui.ctx().set_dragged_id(r.id);
+    ui.ctx().read_response(r.id).unwrap_or(r)
 }
 
 /// The distance from `p` to the segment from `a` to `b` on screen.
@@ -2416,20 +2416,7 @@ fn drag_arrow_to(
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    // A finger or a pen has no hover before it presses, and egui matches a press against the areas
-    // of the frame before. So the whole stem also takes presses, in pieces along it, wherever the
-    // pointer was. The arrow's own area comes last, on top.
-    let (s0, s1) = (start(ts), ts);
-    let side = (2.0 * ARROW_STEM_REACH).max((s1 - s0).length() / ARROW_STEM_PIECES as f32);
-    let pieces: Vec<egui::Response> = (0..ARROW_STEM_PIECES)
-        .map(|i| {
-            let centre = s0 + (s1 - s0) * ((i as f32 + 0.5) / ARROW_STEM_PIECES as f32);
-            // Only with no pointer over the view: a mouse hovers the stem first and keeps the old area.
-            let piece = if on_handle || hover.is_some() { egui::Rect::NOTHING } else { egui::Rect::from_center_size(centre, vec2(side, side)) };
-            ui.interact(piece, stem_piece_id(id, i), egui::Sense::DRAG)
-        })
-        .collect();
-    let r = pieces.into_iter().fold(ui.interact(area, id, egui::Sense::DRAG), |r, piece| r.union(piece));
+    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some());
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");
@@ -3788,6 +3775,50 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
+        for (pressed, hit, claimed, clipped, takes) in [
+            (true, true, false, false, true),
+            (false, true, false, false, false),
+            (true, false, false, false, false),
+            (true, true, true, false, false),
+            (true, true, false, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let p = egui::pos2(400.0, 300.0);
+            let id = egui::Id::unique("test arrow");
+            let other = egui::Id::unique("other drag");
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |_| {}).textures_delta.clear();
+            let mut events = vec![egui::Event::PointerMoved(p)];
+            if pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                if claimed {
+                    ctx.set_dragged_id(other);
+                }
+                if clipped {
+                    ui.set_clip_rect(egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(100.0, 100.0)));
+                }
+                let response = ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), id, egui::Sense::DRAG);
+                let response = take_press(ui, response, hit);
+                assert_eq!(response.drag_started(), takes, "pressed={pressed}, hit={hit}, claimed={claimed}, clipped={clipped}");
+                assert_eq!(ctx.is_being_dragged(id), takes);
+                if claimed {
+                    assert!(ctx.is_being_dragged(other), "the existing drag keeps ownership");
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+    }
 
     /// "1" and "2" never cover each other or the distance (#11833): ends on one spot (two faces
     /// measured at their shared corner, a distance of 0), a few pixels apart, and a line long
