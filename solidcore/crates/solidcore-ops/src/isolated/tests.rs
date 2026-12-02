@@ -193,7 +193,8 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 17] = [
+const NO_KERNEL: [&str; 18] = [
+    "set_call_scope",
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -1459,6 +1460,10 @@ fn status_sites_only_shrink() {
                 let Some(args) = rest.strip_prefix('(') else {
                     return true;
                 };
+                // `Error::Status(_)` can only be a pattern: rustfmt may leave it alone on its line
+                if args.starts_with('_') {
+                    return false;
+                }
                 let after = args.find(')').map_or("", |j| args[j + 1..].trim_start());
                 !(after.starts_with("=>") || after.starts_with("if ") || after.starts_with('|'))
             })

@@ -7,6 +7,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
+
 use crate::math::det;
 
 use super::plane::{from_angle, Box2, Planar, X, Y};
@@ -53,17 +55,26 @@ pub enum Flatten {
     /// A cylinder: length along the axis stays, and the angle round it becomes arc length on
     /// the neutral circle of this radius. The map is affine, so a line stays a line, a circular
     /// arc becomes exact elliptical conics, and every Bezier and conic keeps its kind.
-    Roll { radius: f64 },
+    Roll {
+        /// The cylinder's neutral radius.
+        radius: f64,
+    },
     /// A cone: (distance from the apex along a ruling, angle round the axis) to polar
     /// coordinates in the flat, the distance moved by `shift` (the neutral surface's offset
     /// along the rulings) and the angle scaled by `scale` (the sine of the half angle). A line of
     /// one angle (a ruling) stays a line, a line of one distance (a circle round the axis)
     /// becomes an arc about the apex, and any other line becomes a spiral, followed by cubic
     /// pieces ([`spiral`]); anything else is followed by chords.
-    Cone { shift: f64, scale: f64 },
+    Cone {
+        /// The distance along a ruling the neutral surface is offset by.
+        shift: f64,
+        /// The sine of the cone's half angle.
+        scale: f64,
+    },
 }
 
 impl Flatten {
+    /// The flat point a parameter point `p` of the surface maps to.
     pub fn point(&self, p: Vec2) -> Vec2 {
         match *self {
             Flatten::Same => p,
