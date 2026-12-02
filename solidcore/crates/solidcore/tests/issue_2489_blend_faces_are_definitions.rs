@@ -13,7 +13,7 @@
 //! unequal ones (the Setback), and beside a cylinder (the curved Setback, #2343); a boss's base rounded r 1 with its Turns Mitred and Swept; a
 //! cut ball's rim (two Joins); #2256's tangent peg chamfered (the Mixed corner); and the offset of
 //! #2388's chamfered box (the offsets of a chamfer and two rounds); a cylinder's rim
-//! chamfered by its radius (a cone to its apex, #17875); and the two
+//! chamfered by its radius (a cone to its apex by its definition, #17875); and the two
 //! captured mirrored shell rims, using the geometry matrix's shared builder and rig fix set.
 #![allow(
     clippy::unwrap_used,
@@ -325,21 +325,21 @@ fn cases() -> Vec<Case> {
     ));
 
     // A cylinder's rim chamfered by its radius: the offsets meet on the axis, so the
-    // chamfer is a cone to its apex, its centre line and its rail on the top one point;
-    // `definition_surface` has no section to run along and the chamfer is built as
-    // before, a traced net (the chamfer ledger entry's second source, #17875)
+    // chamfer is the circle class's cone to its apex, the chord turned about the axis by
+    // its definition (#17875)
     let mut k = kernel();
     let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0).unwrap();
     let e = pick(&k, &b, [10.0, 0.0, 10.0]);
     fillet_edges(&mut k, &mut b, &[e], 10.0, 0, 1, 1.0).unwrap();
     let case = checked("cylinder rim chamfered by its radius", &b, &self::made(&k));
-    assert_eq!(case.bare.len(), 1, "the rim chamfer's one face is bare");
-    assert_eq!(case.bare[0].kind, BlendFaceKind::Chamfer);
-    assert_eq!(case.bare[0].surface, "cone");
+    assert!(
+        case.bare.is_empty(),
+        "the rim chamfer's one face is a definition"
+    );
     out.push(case);
 
     // The mirrored-rim matrix grades these same captures and builder at every seed.
-    // Keep the ledger's own evidence non-vacuous for its chamfer entry too.
+    // Their chamfer's cone strips keep their definition too (#17875).
     for edited in [false, true] {
         let (mut k, mut b) = if edited {
             mirrored_shell_rim::edited_input()
@@ -369,11 +369,10 @@ fn cases() -> Vec<Case> {
         )
         .unwrap();
         let case = checked(name, &b, &self::made(&k));
-        assert_eq!(case.bare.len(), 4, "{name}: four cone strips remain bare");
-        for bare in &case.bare {
-            assert_eq!(bare.kind, BlendFaceKind::Chamfer);
-            assert_eq!(bare.surface, "cone");
-        }
+        assert!(
+            case.bare.is_empty(),
+            "{name}: the cone strips are the chord turned about the axis (#17875)"
+        );
         out.push(case);
     }
 
