@@ -2,8 +2,6 @@
 //! the whole cross-section of a space of any width, and a chamfer's section and its plane, each
 //! against what it must be, and hostile numbers refused as data or answered plainly, never a
 //! panic.
-
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::common::{HOSTILE, HOSTILE_COUNTS, failure};
@@ -11,11 +9,12 @@ use crate::outline::{Outline, space_section};
 use crate::section::{ChamferRefusal, EndChamfer, MOST_SPACE, chamfer_plane, chamfer_section, cutter_section, outline_loop, space_region, tooth_at};
 use crate::shaft_spline::{self, SplineForm, SplineMake, SplineNumbers};
 use crate::{Piece, Role};
-use solidcore::Vec3;
-use solidcore::error::teeth::{ProfileWhy, SplineQuantity, TeethFailure, Why};
-use solidcore::eval::Frame;
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{MAX_BEZIER_CTRL, Seg2};
+use cad_values::Vec3;
+use solidcraft_math::prelude::*;
+use super::common::plane_of;
+use crate::teeth_error::{ProfileWhy, SplineQuantity, TeethFailure, Why};
+use cad_values::Vec2;
+use cad_values::{MAX_BEZIER_CTRL, Seg2};
 
 /// A straight-sided shaft of six teeth, 28 over 23 mm, 6 mm wide.
 fn straight() -> Outline {
@@ -56,7 +55,7 @@ fn near(a: Vec2, b: Vec2) -> bool {
 }
 
 /// The number a refused call names and its words.
-fn said<T>(r: &solidcore::Result<T>) -> Option<(Option<SplineQuantity>, String)> {
+fn said<T>(r: &crate::Result<T>) -> Option<(Option<SplineQuantity>, String)> {
     failure(r).map(|f| (f.quantity(), f.to_string()))
 }
 
@@ -66,7 +65,7 @@ fn ends(s: &Seg2) -> (Vec2, Vec2) {
         Seg2::Line { a, b } | Seg2::Conic { a, b, .. } => (a, b),
         Seg2::Arc { center, radius, start, sweep } => {
             let at = |angle: f64| {
-                let (s, c) = det::sin_cos(angle);
+                let (s, c) = angle.sin_cos();
                 Vec2::new(center.x + radius * c, center.y + radius * s)
             };
             (at(start), at(start + sweep))
@@ -162,7 +161,7 @@ fn an_outline_that_is_no_profile_is_refused_as_data() {
     }
     let points = vec![Piece::Curve { points: vec![[1.0, 0.0], [0.0, 1.0]], role: Role::Flank }];
     let refused = outline_loop(4, FRAC_PI_2, &points, 1.0, 0.0, 1e-3);
-    assert_eq!(failure(&refused), Some(TeethFailure::Refused(solidcore::error::teeth::PlanRefusal::NotAProfile(ProfileWhy::NotFitted))));
+    assert_eq!(failure(&refused), Some(TeethFailure::Refused(crate::teeth_error::PlanRefusal::NotAProfile(ProfileWhy::NotFitted))));
     assert_eq!(
         said(&refused),
         Some((
@@ -192,11 +191,11 @@ fn an_outline_that_is_no_profile_is_refused_as_data() {
 
 /// A spline of a degree higher than a profile segment holds is never refused: it becomes Bezier
 /// pieces a profile holds, within the tolerance, and the loop still closes. Up to the highest
-/// degree the kernel's curves have ([`solidcore::nurbs::knots::MAX_DEGREE`]): past it the kernel holds
+/// degree the kernel's curves have ([`solidcraft_kernel::curves::spline_max_degree()`]): past it the kernel holds
 /// no such curve, and the knots and control points are not a spline.
 #[test]
 fn a_spline_of_a_high_degree_becomes_pieces_a_profile_holds() {
-    for degree in [MAX_BEZIER_CTRL, 12, solidcore::nurbs::knots::MAX_DEGREE] {
+    for degree in [MAX_BEZIER_CTRL, 12, solidcraft_kernel::curves::spline_max_degree()] {
         // One Bezier piece of the parabola y = x^2 / 10 over 0..10, its control points on it:
         // the curve is a quadratic, whatever the degree it is held in.
         let control: Vec<[f64; 2]> = (0..=degree)
@@ -256,7 +255,7 @@ fn a_cutter_section_follows_the_space_and_keeps_its_arcs() {
     assert!(near(lines[0].1, Vec2::new(after[0], after[1])));
     // The middle line lies between the corners; the corners lie mirrored about it.
     assert!((cut.from[1] + cut.to[1]).abs() < 1e-9, "{:?} {:?}", cut.from, cut.to);
-    let (s, c) = det::sin_cos(cut.middle);
+    let (s, c) = cut.middle.sin_cos();
     assert!(near(cut.axis_at, Vec2::new((root + 5.0) * c, (root + 5.0) * s)));
     assert!(near(cut.axis_dir, Vec2::new(-s, c)));
 }
@@ -267,8 +266,8 @@ fn a_cutter_section_follows_the_space_and_keeps_its_arcs() {
 fn a_space_too_wide_for_one_cutter_ends_square() {
     // The corners 2 x (pi/2 + 0.6) apart, wider than one cutter's section reaches round.
     const { assert!(PI + 1.2 > MOST_SPACE) };
-    let after = [det::cos(PI / 2.0 + 0.6) * 10.0, det::sin(PI / 2.0 + 0.6) * 10.0];
-    let before = [det::cos(-PI / 2.0 - 0.6) * 10.0, det::sin(-PI / 2.0 - 0.6) * 10.0];
+    let after = [(PI / 2.0 + 0.6).cos() * 10.0, (PI / 2.0 + 0.6).sin() * 10.0];
+    let before = [(-PI / 2.0 - 0.6).cos() * 10.0, (-PI / 2.0 - 0.6).sin() * 10.0];
     let none = cutter_section(&[], after, before, 8.0, 5.0, 11.0, 1e-3).expect("no refusal");
     assert_eq!(none, None);
     // The floor here is the circle of radius 10 across the space, clockwise from the corner after
@@ -287,8 +286,8 @@ fn a_space_too_wide_for_one_cutter_ends_square() {
     let (out, _) = ends(&region.segs[3]);
     assert!(near(out, Vec2::new(after[0] * 1.1, after[1] * 1.1)), "{out:?}");
     // Nearly a full turn: still a region.
-    let wide_after = [10.0 * det::cos(0.05_f64), 10.0 * det::sin(0.05_f64)];
-    let wide_before = [10.0 * det::cos(0.1_f64), 10.0 * det::sin(0.1_f64)];
+    let wide_after = [10.0 * 0.05_f64.cos(), 10.0 * 0.05_f64.sin()];
+    let wide_before = [10.0 * 0.1_f64.cos(), 10.0 * 0.1_f64.sin()];
     let nearly = space_region(&[], wide_after, wide_before, 12.0, 1e-3).expect("a wide region");
     let Seg2::Arc { sweep, .. } = nearly.segs[1] else {
         panic!("the arc of the circle: {:?}", nearly.segs[1]);
@@ -369,12 +368,12 @@ fn a_chamfer_section_takes_off_the_corner() {
 
 #[test]
 fn a_chamfer_plane_runs_through_the_axis() {
-    let end = Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let end = plane_of([1.0, 2.0, 3.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let through = chamfer_plane(&end, -1.0, FRAC_PI_2);
-    assert_eq!(through.origin, [1.0, 2.0, 3.0]);
-    let x = Vec3::from_array(through.x_axis);
+    assert_eq!(through.origin, Vec3::new(1.0, 2.0, 3.0));
+    let x = through.x;
     assert!((x - Vec3::Y).length() < 1e-15, "{x:?}");
-    assert_eq!(through.y_axis, [0.0, 0.0, -1.0]);
+    assert_eq!(through.y, Vec3::new(0.0, 0.0, -1.0));
     for &h in &HOSTILE {
         let _ = chamfer_plane(&end, h, h);
     }

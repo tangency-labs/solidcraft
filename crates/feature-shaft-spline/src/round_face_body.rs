@@ -1,20 +1,17 @@
 //! What a body has on and past a round face of it (`crate::ops::round_face`), asked of the app's bodies: how
 //! far a body reaches in a seat's frame, what lies past an end of the face, the largest radius it reaches over a
 //! stretch, whether the stretch beside an end is empty, whether the face is a whole band, and the block a face is
-//! grown on its own stretch with. Every reading, size and tolerance is solidcore's; this module only hands it the
-//! body's exact form. A mesh body, or one whose exact form cannot be made, is not read.
+//! grown on its own stretch with. Every reading, size and tolerance is the kernel's; this module only hands it the
+//! body. A mesh body, or one whose exact form cannot be made, is not read.
 
 use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
 use crate::shaft_spline_data::SeatFrame;
 
 use solidcraft_kernel::Body;
 
-/// The answer of `ask` on the body's exact form; `unread` where the body has none.
-fn asked<T>(body: &Body, unread: T, ask: impl FnOnce(&solidcore_ops::Body) -> T) -> T {
-    match body.ops_body() {
-        Some(form) => ask(&form.0),
-        None => unread,
-    }
+/// The answer of `ask` on the body's exact form; `unread` where the body has none (a mesh body).
+fn asked<T>(body: &Body, unread: T, ask: impl FnOnce(&Body) -> T) -> T {
+    if body.is_mesh() { unread } else { ask(body) }
 }
 
 /// How far `body` reaches in the seat's frame ([`crate::ops::round_face::extent_in`]).

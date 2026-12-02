@@ -2,8 +2,6 @@
 //! plain numbers (pieces whose inner and outer radii run straight along the axis), whose probes
 //! are answered by hand, and hostile numbers (not finite, no frame, probes that cannot be read)
 //! refused or answered plainly, never a panic.
-
-use solidcore::math::det;
 use std::cell::Cell;
 
 use crate::round_face::{
@@ -11,9 +9,9 @@ use crate::round_face::{
     past_end, stands_over, whole_band,
 };
 use crate::seat::SeatFrame;
-use solidcore::Vec3;
-use solidcore::eval::Frame;
-use solidcore::math::Transform;
+use cad_values::{Plane, Vec3};
+use solidcraft_math::prelude::*;
+use super::common::{apply, plane_of};
 
 /// Numbers no reading may panic on.
 const HOSTILE: [f64; 10] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN, f64::MIN_POSITIVE, -1.0, 0.0, 1e-300, 1e300];
@@ -114,8 +112,8 @@ impl Body {
 }
 
 /// The plane z = 0 with x along +X.
-fn xy() -> Frame {
-    Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
+fn xy() -> Plane {
+    plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
 }
 
 /// A round face of radius 10 whose free end is at z = 0, running on along +Z for 30.
@@ -294,9 +292,9 @@ fn the_stretch_beside_a_bore_s_step_is_clear_within_its_ledge() {
 #[test]
 fn the_map_into_a_seat_takes_its_plane_to_the_origin() {
     // A plane through (1, 2, 3) with x along +Y and y along +Z: its normal is +X.
-    let s = SeatFrame { plane: Frame { origin: [1.0, 2.0, 3.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, ..seat() };
+    let s = SeatFrame { plane: plane_of([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ..seat() };
     let m = into_seat(&s).unwrap();
-    let p = Transform { m }.transform_point(Vec3::new(6.0, 9.0, 14.0));
+    let p = apply(&m, Vec3::new(6.0, 9.0, 14.0));
     assert!((p - Vec3::new(7.0, 11.0, 5.0)).length() < 1e-12, "{p:?}");
     // The box of a body there reads as its extent: below zero past the end.
     let e = extent(&seat(), [-3.0, -4.0, -2.0], [5.0, 1.0, 30.0]).unwrap();
@@ -309,10 +307,10 @@ fn the_map_into_a_seat_takes_its_plane_to_the_origin() {
 #[test]
 fn the_far_end_is_the_free_end_seen_from_the_other_side() {
     let far = far_end(&seat());
-    assert_eq!(far.plane.origin, [0.0, 0.0, 30.0]);
+    assert_eq!(far.plane.origin, Vec3::new(0.0, 0.0, 30.0));
     assert_eq!((far.inward, far.room), (-1.0, 30.0));
     let back = far_end(&far);
-    assert_eq!((back.plane.origin, back.inward), ([0.0, 0.0, 0.0], 1.0));
+    assert_eq!((back.plane.origin, back.inward), (Vec3::ZERO, 1.0));
 }
 
 #[test]
@@ -328,16 +326,12 @@ fn the_block_of_a_grown_stretch_is_wider_than_the_body_and_the_face() {
 }
 
 /// A frame at `origin` whose axis (x cross y) is `axis` (+Z or +X).
-fn frame(origin: [f64; 3], along_z: bool) -> Frame {
-    if along_z {
-        Frame { origin, x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
-    } else {
-        Frame { origin, x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }
-    }
+fn frame(origin: [f64; 3], along_z: bool) -> Plane {
+    if along_z { plane_of(origin, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) } else { plane_of(origin, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]) }
 }
 
 /// An edge held as a circle of `radius` in `frame`.
-fn circle(index: usize, frame: Frame, radius: f64) -> BandEdge {
+fn circle(index: usize, frame: Plane, radius: f64) -> BandEdge {
     BandEdge { index, circle: Some(Round { frame, radius }), ..BandEdge::default() }
 }
 
@@ -373,7 +367,7 @@ fn a_band_is_whole_only_with_rims_and_seams() {
     let rim: Vec<Vec3> = (1..24)
         .map(|i| {
             let t = f64::from(i) / 24.0 * std::f64::consts::TAU;
-            Vec3::new(10.0 * det::cos(t), 10.0 * det::sin(t), 0.0)
+            Vec3::new(10.0 * t.cos(), 10.0 * t.sin(), 0.0)
         })
         .collect();
     let (a, b) = (Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 30.0));
@@ -388,13 +382,13 @@ fn a_band_is_whole_only_with_rims_and_seams() {
     let helix: Vec<Vec3> = (1..24)
         .map(|i| {
             let t = f64::from(i) / 24.0;
-            Vec3::new(10.0 * det::cos(t * 3.0), 10.0 * det::sin(t * 3.0), 30.0 * t)
+            Vec3::new(10.0 * (t * 3.0).cos(), 10.0 * (t * 3.0).sin(), 30.0 * t)
         })
         .collect();
     let mut edges = rims_and_seam();
     edges.push(BandEdge {
         index: 3,
-        ends: Some([a, Vec3::new(10.0 * det::cos(3.0_f64), 10.0 * det::sin(3.0_f64), 30.0)]),
+        ends: Some([a, Vec3::new(10.0 * 3.0_f64.cos(), 10.0 * 3.0_f64.sin(), 30.0)]),
         points: helix,
         ..BandEdge::default()
     });
@@ -413,7 +407,7 @@ fn a_band_is_whole_only_with_rims_and_seams() {
 #[test]
 fn hostile_numbers_are_refused_or_answered_plainly() {
     let body = shaft(&[chamfer(1.0, 9.0)]);
-    let flat = SeatFrame { plane: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [1.0, 0.0, 0.0] }, ..seat() };
+    let flat = SeatFrame { plane: plane_of([0.0; 3], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ..seat() };
     assert_eq!(into_seat(&flat), Err(RoundFaceRefusal::Seat));
     assert_eq!(whole_band(&flat, 10.0, &[band(rims_and_seam())]), Err(RoundFaceRefusal::Seat));
     let mut unread = |_: &Probe| Met::Unread;
@@ -425,7 +419,7 @@ fn hostile_numbers_are_refused_or_answered_plainly() {
     let end = past_end(&seat(), 10.0, true, 9.0, Some(body.extent()), &mut garbage);
     assert!(!end.out && end.end == 0.0, "{end:?}");
     for bad in HOSTILE {
-        let s = SeatFrame { plane: Frame { origin: [bad, 0.0, 0.0], ..xy() }, inward: bad, room: bad, ..seat() };
+        let s = SeatFrame { plane: Plane { origin: Vec3::from([bad, 0.0, 0.0]), ..xy() }, inward: bad, room: bad, ..seat() };
         let asked = Cell::new(0);
         let mut probe = |p: &Probe| {
             asked.set(asked.get() + 1);

@@ -33,7 +33,7 @@
 //!   the Bezier pieces of a profile, a degree a profile does not hold lowered within a stated
 //!   tolerance. What a CAD kernel holds as one edge. The splines are the kernel's NURBS curves:
 //!   evaluated, solved for, cut into pieces and bounded by the kernel's own routines
-//!   ([`solidcore::nurbs`]).
+//!   ([`solidcraft_kernel::curves`]).
 //! - [`shaft_spline`]: a spline on a shaft and in its hub planned from one set of numbers, with
 //!   every refusal naming the number to change.
 //! - [`seat`]: where a spline sits on a round face of a part (the frame at its free end, angle 0
@@ -58,8 +58,8 @@
 //! itself, so that no module hands out an outline that cannot be made. The modules refuse such
 //! numbers earlier with reasons of their own where they can.
 //!
-//! Every public function returns [`solidcore::Result`]; a refusal is a [`solidcore::SolidError::Failed`]
-//! whose reason is a [`TeethFailure`] (read it with [`solidcore::SolidError::teeth_failure`]) and
+//! Every public function returns [`Result`]; a refusal is a [`Refused`]
+//! whose reason is a [`TeethFailure`] (read it with [`crate::Refused::teeth_failure`]) and
 //! whose operation names the function.
 //!
 //! ```
@@ -93,7 +93,7 @@
 //! let gaps = spline_pair(&shaft, &fit, 1e-6)?.through_a_cycle(4, 0.5)?;
 //! let least = gaps.least.map(|g| g.distance).unwrap_or(f64::NAN);
 //! assert!((least - 0.06 * 30f64.to_radians().cos() / 2.0).abs() < 1e-5);
-//! # Ok::<(), solidcore::SolidError>(())
+//! # Ok::<(), Refused>(())
 //! ```
 //!
 //! Not upstream: SolidCraft's tooth outlines, kernel primitives because they compute geometry any
@@ -119,6 +119,7 @@ pub mod seat;
 pub mod section;
 pub mod shaft_spline;
 pub mod straight;
+pub mod teeth_error;
 
 #[cfg(test)]
 mod tests;
@@ -126,17 +127,56 @@ mod tests;
 pub use mesh::Material;
 pub use outline::{Outline, Piece, Point, Role};
 pub use pair::{Gaps, Motion, Pair, Part};
-pub use solidcore::error::teeth::{PlanRefusal, ProfileWhy, TeethFailure, Why};
+pub use crate::teeth_error::{PlanRefusal, ProfileWhy, TeethFailure, Why};
+
+/// A tooth function's refusal: the function and the typed failure it names.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+#[error("{operation}: {failure}")]
+pub struct Refused {
+    /// The function that refuses.
+    pub operation: &'static str,
+    /// Why.
+    pub failure: TeethFailure,
+}
+
+impl Refused {
+    /// The refusal of `operation` for `failure`.
+    #[must_use]
+    pub fn teeth(operation: &'static str, failure: TeethFailure) -> Self {
+        Self { operation, failure }
+    }
+
+    /// The typed failure behind the refusal.
+    #[must_use]
+    pub fn teeth_failure(&self) -> Option<&TeethFailure> {
+        Some(&self.failure)
+    }
+
+    /// The function that refuses.
+    #[must_use]
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    /// The kind of failure, as the kernel's error kind.
+    #[must_use]
+    pub fn kind(&self) -> crate::teeth_error::ErrorKind {
+        self.failure.kind()
+    }
+}
+
+/// A tooth function's answer.
+pub type Result<T> = std::result::Result<T, Refused>;
 
 /// `value` if it is finite, above `above` and at most `up_to`; otherwise
 /// [`TeethFailure::OutOfRange`] naming `what`.
-pub(crate) fn in_range(what: &'static str, value: f64, above: f64, up_to: f64) -> Result<f64, TeethFailure> {
+pub(crate) fn in_range(what: &'static str, value: f64, above: f64, up_to: f64) -> std::result::Result<f64, TeethFailure> {
     if value.is_finite() && value > above && value <= up_to { Ok(value) } else { Err(TeethFailure::OutOfRange { what, value, above, up_to }) }
 }
 
 /// `value` if it is finite, at least zero and at most `up_to`; otherwise
 /// [`TeethFailure::OutOfRange`] naming `what` (above 0).
-pub(crate) fn zero_up_to(what: &'static str, value: f64, up_to: f64) -> Result<f64, TeethFailure> {
+pub(crate) fn zero_up_to(what: &'static str, value: f64, up_to: f64) -> std::result::Result<f64, TeethFailure> {
     if value.is_finite() && value >= 0.0 && value <= up_to { Ok(value) } else { Err(TeethFailure::OutOfRange { what, value, above: 0.0, up_to }) }
 }
 
@@ -156,7 +196,5 @@ pub mod convert;
 pub mod ops;
 pub mod shaft_spline_data;
 pub mod round_face_data;
-pub mod api;
-pub mod backend;
 pub mod route;
 pub mod round_face_body;

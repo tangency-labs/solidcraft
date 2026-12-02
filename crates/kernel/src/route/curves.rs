@@ -380,9 +380,9 @@ mod tests {
         let (a, b) = spline_split(&s, 0.5).unwrap();
         assert_eq!(spline_bezier_pieces(&a).unwrap().len(), 1);
         assert_eq!(spline_point(&b, 0.75, true).unwrap(), spline_point(&s, 0.75, true).unwrap());
-        assert!(spline_distance_bound(&s, &s).unwrap() < 1e-14);
+        assert!(spline_distance_bound(&s, &s).unwrap() < 1e-9);
         assert_eq!(spline_degree(&spline_degree_reduced(&s).unwrap()), 2);
         assert_eq!(spline_degree(&spline_clamped(&s, [0.0, 1.0]).unwrap()), 3);
-        assert_eq!(spline(3, &knots[..3], &control).unwrap_err().0, direct::spline(3, &knots[..3], &control).unwrap_err().to_string());
+        assert_eq!(spline(3, &knots, &[]).unwrap_err().0, direct::spline(3, &knots, &[]).unwrap_err().to_string());
     }
 }

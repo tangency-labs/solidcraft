@@ -179,3 +179,60 @@ impl Vec3Geom for Vec3 {
         Some(self)
     }
 }
+
+/// The squared length under which a line's direction is taken as no direction.
+const NO_DIRECTION_SQ: f64 = 1.0e-24;
+
+/// The distance of `point` from the line through `line_point` along `line_dir` (not necessarily
+/// a unit vector): its distance from its foot on the line. A direction whose squared length is
+/// below `1e-24` is no direction, and the line's start is the foot. Numbers that are not finite
+/// give a distance that is not finite.
+#[must_use]
+pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64 {
+    let along = line_dir.dot(line_dir);
+    let param = if along < NO_DIRECTION_SQ { 0.0 } else { (point - line_point).dot(line_dir) / along };
+    let foot = line_point + line_dir * param;
+    foot.distance(point)
+}
+
+/// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
+/// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
+/// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
+/// are not finite, or NaN.
+#[must_use]
+pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 2] {
+    let (mut low, mut high) = (0.0, 0.0);
+    for (lo, hi, o, d) in [(min.x, max.x, origin.x, direction.x), (min.y, max.y, origin.y, direction.y), (min.z, max.z, origin.z, direction.z)] {
+        let ends = [(lo - o) * d, (hi - o) * d];
+        low += ends[0].min(ends[1]);
+        high += ends[0].max(ends[1]);
+    }
+    [low, high]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
+    /// no length leaves the start as the foot.
+    #[test]
+    fn a_point_is_as_far_from_a_line_as_its_foot() {
+        let p = Vec3::new(3.0, 0.0, 7.0);
+        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::Z, p), 3.0);
+        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), p), 3.0);
+        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::ZERO, p), p.distance(Vec3::ZERO));
+        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 1e-13), p), p.distance(Vec3::ZERO));
+        assert!(line_point_distance(Vec3::ZERO, Vec3::Z, Vec3::new(f64::NAN, 0.0, 0.0)).is_nan());
+    }
+
+    /// The box 1..3 by -1..1 by 0..2 reaches from 0 to 6 along (1, 1, 1) from the origin
+    /// (x: 1..3, y: -1..1, z: 0..2), and along (-1, 0, 0) from -3 to -1.
+    #[test]
+    fn a_box_reaches_along_a_direction() {
+        let (min, max) = (Vec3::new(1.0, -1.0, 0.0), Vec3::new(3.0, 1.0, 2.0));
+        assert_eq!(span_along(min, max, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)), [0.0, 6.0]);
+        assert_eq!(span_along(min, max, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0)), [-3.0, -1.0]);
+        assert_eq!(span_along(min, max, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)), [0.0, 2.0]);
+    }
+}

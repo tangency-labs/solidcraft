@@ -36,16 +36,14 @@
 //! An outline with a master spline does not repeat around its axis, so it is an outline of one
 //! tooth that goes all the way round, with a pair cycle of a whole turn. Angles are radians, except
 //! the angle a person gives [`placement`] and [`master_spline`], which is degrees.
-
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
 use crate::MAX_TEETH;
 use crate::mesh::Material;
 use crate::outline::{Outline, Piece, Point, Role, rotated};
 use crate::pair::{Motion, Pair};
-use solidcore::SolidError;
-use solidcore::error::teeth::{TeethFailure, Why};
+use crate::Refused;
+use crate::teeth_error::{TeethFailure, Why};
 
 /// Which part gives up a tooth for the master spline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,13 +154,13 @@ pub(super) fn turned_piece(piece: &Piece, angle: f64) -> Piece {
 
 /// The angle of a point about the axis.
 fn angle_of(p: Point) -> f64 {
-    det::atan2(p[1], p[0])
+    p[1].atan2(p[0])
 }
 
 /// The outline turned about its axis by `angle` (radians, counter-clockwise): the same pieces at
 /// their new places, with the same count of teeth and the same tolerance.
-pub fn turned(outline: &Outline, angle: f64) -> solidcore::Result<Outline> {
-    turned_typed(outline, angle).map_err(|e| SolidError::teeth("teeth::master_spline::turned", e))
+pub fn turned(outline: &Outline, angle: f64) -> crate::Result<Outline> {
+    turned_typed(outline, angle).map_err(|e| Refused::teeth("teeth::master_spline::turned", e))
 }
 
 /// [`turned`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -202,7 +200,7 @@ impl Period {
         let joint = tooth
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| p.start().map(|q| (i, q, det::hypot(q[0], q[1]))))
+            .filter_map(|(i, p)| p.start().map(|q| (i, q, q[0].hypot(q[1]))))
             .filter(|(_, _, r)| (r - on).abs() <= near)
             .min_by(|a, b| (a.2 - on).abs().total_cmp(&(b.2 - on).abs()));
         let Some((at, first, radius)) = joint else {
@@ -247,8 +245,8 @@ impl Period {
 /// Refused when the outline has fewer than two teeth (nothing would be left of it), when `at` is
 /// not a number ([`Why::AngleNotANumber`]), and when no joint of its pieces lies on the circle
 /// ([`Why::NoCornerOnSmallest`], [`Why::NoCornerOnLargest`]).
-pub fn replaced_period(outline: &Outline, material: Material, circle: Circle, at: f64) -> solidcore::Result<Replaced> {
-    replaced_period_typed(outline, material, circle, at).map_err(|e| SolidError::teeth("teeth::master_spline::replaced_period", e))
+pub fn replaced_period(outline: &Outline, material: Material, circle: Circle, at: f64) -> crate::Result<Replaced> {
+    replaced_period_typed(outline, material, circle, at).map_err(|e| Refused::teeth("teeth::master_spline::replaced_period", e))
 }
 
 /// [`replaced_period`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -267,7 +265,7 @@ pub(crate) fn replaced_period_typed(outline: &Outline, material: Material, circl
         .iter()
         .find_map(|p| match p {
             Piece::Arc { centre, radius, role, .. }
-                if det::hypot(centre[0], centre[1]) < 1e-9 && (radius - period.radius).abs() <= 1e-6 * (1.0 + radius) =>
+                if centre[0].hypot(centre[1]) < 1e-9 && (radius - period.radius).abs() <= 1e-6 * (1.0 + radius) =>
             {
                 Some(*role)
             }
@@ -358,8 +356,8 @@ fn run_on(pieces: Vec<Piece>, at: usize) -> Vec<Piece> {
 /// (counter-clockwise from the x axis, from -360 to 360): the tooth nearest to that angle (for a
 /// wide tooth, the space nearest to it), and the turn of the whole spline, at most half a pitch,
 /// that puts the middle exactly there. An angle just between two takes the one further on.
-pub fn placement(teeth: u32, form: Form, angle: f64) -> solidcore::Result<Placement> {
-    placement_typed(teeth, form, angle).map_err(|e| SolidError::teeth("teeth::master_spline::placement", e))
+pub fn placement(teeth: u32, form: Form, angle: f64) -> crate::Result<Placement> {
+    placement_typed(teeth, form, angle).map_err(|e| Refused::teeth("teeth::master_spline::placement", e))
 }
 
 /// [`placement`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -394,8 +392,8 @@ pub(crate) fn placement_typed(teeth: u32, form: Form, angle: f64) -> Result<Plac
 /// shaft's teeth, and when the pair is not a shaft and its hub ([`Why::NotAShaftAndHub`]): the
 /// same count of teeth, the first part's material inside its outline and the second's outside, one
 /// axis, and turning as one.
-pub fn master_pair(pair: &Pair, form: Form, tooth: u32) -> solidcore::Result<(Pair, Span, Span)> {
-    master_pair_typed(pair, form, tooth).map_err(|e| SolidError::teeth("teeth::master_spline::master_pair", e))
+pub fn master_pair(pair: &Pair, form: Form, tooth: u32) -> crate::Result<(Pair, Span, Span)> {
+    master_pair_typed(pair, form, tooth).map_err(|e| Refused::teeth("teeth::master_spline::master_pair", e))
 }
 
 /// [`master_pair`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -434,8 +432,8 @@ pub(crate) fn master_pair_typed(pair: &Pair, form: Form, tooth: u32) -> Result<(
 /// to put it there.
 ///
 /// Refused as [`placement`] and [`master_pair`] refuse.
-pub fn master_spline(pair: &Pair, form: Form, angle: f64) -> solidcore::Result<MasterSpline> {
-    master_spline_typed(pair, form, angle).map_err(|e| SolidError::teeth("teeth::master_spline::master_spline", e))
+pub fn master_spline(pair: &Pair, form: Form, angle: f64) -> crate::Result<MasterSpline> {
+    master_spline_typed(pair, form, angle).map_err(|e| Refused::teeth("teeth::master_spline::master_spline", e))
 }
 
 /// [`master_spline`] with its failure as a [`TeethFailure`], for the tooth module's own callers.

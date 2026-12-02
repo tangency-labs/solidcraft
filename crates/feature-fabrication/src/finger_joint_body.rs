@@ -1,4 +1,4 @@
-//! Finger-joint tool generation through the `solidcore-ops` modelling recipe.
+//! Finger-joint tool generation through the router's modelling.
 
 use solidcraft_kernel::{Body, KernelError, Result};
 
@@ -10,7 +10,7 @@ use solidcraft_kernel::{Body, KernelError, Result};
 /// The caller retains selection, expression evaluation, lineage and feature commits.
 ///
 /// # Errors
-/// The solidcore operation's refusal or error, and record conversion failures.
+/// The kernel's refusal or error.
 pub fn pair_tools(
     first: &Body,
     second: &Body,
@@ -28,19 +28,15 @@ pub fn pair_tools(
     if second.is_mesh() || second.shell_count() != 1 || second.lumps()?.len() != 1 {
         return Err(KernelError::Failed("finger joint: the second body is not one closed solid".into()));
     }
-    let (first_ops, _) = solidcore_ops::Body::from_record(first.record(), true)
-        .map_err(|error| KernelError::Failed(format!("finger joint: importing the first body into SolidCore: {error}")))?;
-    let (second_ops, _) = solidcore_ops::Body::from_record(second.record(), true)
-        .map_err(|error| KernelError::Failed(format!("finger joint: importing the second body into SolidCore: {error}")))?;
-    if !first_ops.is_manifold_solid().map_err(|error| KernelError::Failed(format!("finger joint: {error}")))? {
-        return Err(KernelError::Failed("finger joint: the first body is not a manifold solid".into()));
-    }
-    if !second_ops.is_manifold_solid().map_err(|error| KernelError::Failed(format!("finger joint: {error}")))? {
-        return Err(KernelError::Failed("finger joint: the second body is not a manifold solid".into()));
+    for (body, which) in [(first, "first"), (second, "second")] {
+        let manifold = body.smlib().and_then(|brep| brep.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string())));
+        if !manifold.map_err(|error| KernelError::Failed(format!("finger joint: {error}")))? {
+            return Err(KernelError::Failed(format!("finger joint: the {which} body is not a manifold solid")));
+        }
     }
     let Some((first_tools, second_tools)) = crate::ops::finger_joint::pair_tools(
-        &first_ops,
-        &second_ops,
+        first,
+        second,
         first_world,
         second_world,
         feature_world,
@@ -53,23 +49,13 @@ pub fn pair_tools(
     else {
         return Ok(None);
     };
-    let from_ops = |tools: Option<solidcore_ops::Body>| -> Result<Option<Body>> {
-        let Some(tools) = tools else {
-            return Ok(None);
-        };
-        let (record, _) =
-            tools.to_record().map_err(|error| KernelError::Failed(format!("finger joint: converting generated cutters to a record: {error}")))?;
-        Body::from_record(record)
-            .map(Some)
-            .map_err(|error| KernelError::Failed(format!("finger joint: importing generated cutters into the document kernel: {error}")))
-    };
-    Ok(Some((from_ops(first_tools)?, from_ops(second_tools)?)))
+    Ok(Some((first_tools, second_tools)))
 }
 
 /// Whether the placed pair still intersects after the caller applies the generated cuts.
 ///
 /// # Errors
-/// The solidcore operation's refusal or error, and record conversion failures.
+/// The kernel's refusal or error.
 pub fn pair_intersects(
     first: &Body,
     second: &Body,
@@ -77,10 +63,6 @@ pub fn pair_intersects(
     second_world: [[f64; 4]; 4],
     feature_world: [[f64; 4]; 4],
 ) -> Result<bool> {
-    let (first_ops, _) = solidcore_ops::Body::from_record(first.record(), true)
-        .map_err(|error| KernelError::Failed(format!("finger joint post-check: importing the first body into SolidCore: {error}")))?;
-    let (second_ops, _) = solidcore_ops::Body::from_record(second.record(), true)
-        .map_err(|error| KernelError::Failed(format!("finger joint post-check: importing the second body into SolidCore: {error}")))?;
-    crate::ops::finger_joint::pair_intersects(&first_ops, &second_ops, first_world, second_world, feature_world)
+    crate::ops::finger_joint::pair_intersects(first, second, first_world, second_world, feature_world)
         .map_err(|error| KernelError::Failed(format!("finger joint: {error}")))
 }

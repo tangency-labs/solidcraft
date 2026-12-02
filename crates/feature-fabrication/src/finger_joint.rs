@@ -1,9 +1,12 @@
 //! Geometric primitives used to lay out finger-joint cutters.
 //!
-//! The modelling workflow and its body selection live in `solidcore-ops`; these routines own
+//! The modelling workflow and its body selection live in [`crate::ops::finger_joint`]; these routines own
 //! the vector arithmetic and the numeric layout that define the joint geometry.
 
-use solidcore::{Point3, SolidError, Transform, Vec3};
+use crate::{Refused, Result};
+use solidcraft_kernel::affine::{Matrix, orthonormal_axes};
+use solidcraft_math::Vec3;
+use solidcraft_math::prelude::*;
 
 const OP: &str = "finger_joint";
 const ANGULAR_TOLERANCE: f64 = 1e-6;
@@ -45,7 +48,7 @@ pub fn plate_axis(faces: &[(Vec3, f64)]) -> Option<Vec3> {
     let planar: Vec<(Vec3, f64)> = faces
         .iter()
         .filter_map(|(normal, area)| {
-            let unit = normal.unitize().ok()?;
+            let unit = normal.unitized()?;
             area.is_finite().then_some((unit, *area))
         })
         .collect();
@@ -77,7 +80,7 @@ pub fn joint_line(first_normal: Vec3, second_normal: Vec3) -> Option<Vec3> {
     if cross.length() <= 1e-4 {
         return None;
     }
-    cross.unitize().ok()
+    cross.unitized()
 }
 
 /// A right-handed joint frame with x along the joint line and y along the plate normal,
@@ -85,22 +88,23 @@ pub fn joint_line(first_normal: Vec3, second_normal: Vec3) -> Option<Vec3> {
 ///
 /// Returns `None` when the axes are parallel or either input cannot form a unit vector.
 #[must_use]
-pub fn frame(line: Vec3, normal: Vec3, origin: Point3) -> Option<Transform> {
-    line.cross(normal).unitize().ok()?;
-    let [x, y] = Transform::orthonormal_frame(line, normal).ok()?;
-    let z = x.cross(y).unitize().ok()?;
-    Some(Transform::from_axes(x, y, z, origin))
+pub fn frame(line: Vec3, normal: Vec3, origin: Vec3) -> Option<Matrix> {
+    line.cross(normal).unitized()?;
+    let [x, y] = orthonormal_axes(line.into(), normal.into()).ok()?;
+    let (x, y) = (Vec3::from(x), Vec3::from(y));
+    let z = x.cross(y).unitized()?;
+    Some([[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [z.x, z.y, z.z, 0.0], [origin.x, origin.y, origin.z, 1.0]])
 }
 
 /// The midpoint of a finite, ordered axis-aligned box.
 #[must_use]
-pub fn bounds_center(lower: [f64; 3], upper: [f64; 3]) -> Option<Point3> {
+pub fn bounds_center(lower: [f64; 3], upper: [f64; 3]) -> Option<Vec3> {
     let [lx, ly, lz] = lower;
     let [ux, uy, uz] = upper;
     if !lower.iter().chain(&upper).all(|value| value.is_finite()) || lower.iter().zip(upper).any(|(lo, hi)| *lo > hi) {
         return None;
     }
-    Some(Point3::new(lx + (ux - lx) * 0.5, ly + (uy - ly) * 0.5, lz + (uz - lz) * 0.5))
+    Some(Vec3::new(lx + (ux - lx) * 0.5, ly + (uy - ly) * 0.5, lz + (uz - lz) * 0.5))
 }
 
 /// The lower corner and positive size of one clearance-expanded through-cut box in a joint
@@ -116,13 +120,13 @@ pub fn cutter_box(
     overlap_lower: [f64; 3],
     overlap_upper: [f64; 3],
     clearance: f64,
-) -> solidcore::Result<([f64; 3], [f64; 3])> {
+) -> Result<([f64; 3], [f64; 3])> {
     let [_, plate_y0, _] = plate_lower;
     let [_, plate_y1, _] = plate_upper;
     let [_, _, overlap_z0] = overlap_lower;
     let [_, _, overlap_z1] = overlap_upper;
     if !clearance.is_finite() || clearance < 0.0 {
-        return Err(SolidError::invalid_input(OP, "clearance must be a finite non-negative length"));
+        return Err(Refused::invalid(OP, "clearance must be a finite non-negative length"));
     }
     let half_clearance = clearance * 0.5;
     let lower = [interval.start - half_clearance, plate_y0 - MINIMUM_SEGMENT, overlap_z0 - half_clearance];
@@ -131,7 +135,7 @@ pub fn cutter_box(
     let [x1, y1, z1] = upper;
     let size = [x1 - x0, y1 - y0, z1 - z0];
     if !lower.iter().chain(&size).all(|value| value.is_finite()) || size.iter().any(|value| *value <= 0.0) {
-        return Err(SolidError::invalid_input(OP, "the cutter dimensions are not positive and finite"));
+        return Err(Refused::invalid(OP, "the cutter dimensions are not positive and finite"));
     }
     Ok((lower, size))
 }
@@ -140,12 +144,12 @@ pub fn cutter_box(
 ///
 /// # Errors
 /// Returns `InvalidInput` if the count overflows or any segment is non-finite or too short.
-pub fn pattern(span: [f64; 2], count: usize) -> solidcore::Result<Vec<Interval>> {
+pub fn pattern(span: [f64; 2], count: usize) -> Result<Vec<Interval>> {
     let [start, end] = span;
-    let segments = count.checked_mul(2).and_then(|n| n.checked_add(1)).ok_or_else(|| SolidError::invalid_input(OP, "finger count is too large"))?;
+    let segments = count.checked_mul(2).and_then(|n| n.checked_add(1)).ok_or_else(|| Refused::invalid(OP, "finger count is too large"))?;
     let width = (end - start) / segments as f64;
     if !width.is_finite() || width <= MINIMUM_SEGMENT {
-        return Err(SolidError::invalid_input(OP, "the overlap is too short for the requested finger count"));
+        return Err(Refused::invalid(OP, "the overlap is too short for the requested finger count"));
     }
     Ok((0..segments)
         .map(|index| Interval { start: start + width * index as f64, end: start + width * (index + 1) as f64, retained_by_first: index % 2 == 0 })
@@ -157,20 +161,20 @@ pub fn pattern(span: [f64; 2], count: usize) -> solidcore::Result<Vec<Interval>>
 /// # Errors
 /// Returns `InvalidInput` for an invalid offset or clearance, or if either leaves no usable
 /// segment width.
-pub fn allowances(pattern: &mut [Interval], span: [f64; 2], edge_offset: f64, clearance: f64) -> solidcore::Result<()> {
+pub fn allowances(pattern: &mut [Interval], span: [f64; 2], edge_offset: f64, clearance: f64) -> Result<()> {
     let [start, end] = span;
     if !edge_offset.is_finite() || edge_offset < 0.0 || !clearance.is_finite() || clearance < 0.0 {
-        return Err(SolidError::invalid_input(OP, "edge offset and clearance must be finite non-negative lengths"));
+        return Err(Refused::invalid(OP, "edge offset and clearance must be finite non-negative lengths"));
     }
     if pattern.is_empty() {
-        return Err(SolidError::invalid_input(OP, "the pattern has no segments"));
+        return Err(Refused::invalid(OP, "the pattern has no segments"));
     }
     let width = (end - start - edge_offset * 2.0) / pattern.len() as f64;
     if !width.is_finite() || width <= MINIMUM_SEGMENT {
-        return Err(SolidError::invalid_input(OP, "edge offset leaves too little overlap for the requested finger count"));
+        return Err(Refused::invalid(OP, "edge offset leaves too little overlap for the requested finger count"));
     }
     if clearance >= width {
-        return Err(SolidError::invalid_input(OP, "clearance must be less than a finger width"));
+        return Err(Refused::invalid(OP, "clearance must be less than a finger width"));
     }
     let slots = pattern.len();
     for (index, interval) in pattern.iter_mut().enumerate() {
@@ -183,7 +187,7 @@ pub fn allowances(pattern: &mut [Interval], span: [f64; 2], edge_offset: f64, cl
 #[cfg(test)]
 mod tests {
     use super::{bounds_size, normal_dot};
-    use solidcore::Vec3;
+    use solidcraft_math::Vec3;
 
     #[test]
     fn normal_dot_measures_alignment() {

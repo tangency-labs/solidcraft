@@ -15,12 +15,11 @@
 use crate as kernel;
 use crate::convert::shaft_spline as convert;
 use crate::shaft_spline as planner;
-use solidcore_convert::{plane as to_frame, record_plane, record_vec3, vec3};
 use crate::shaft_spline_data::{
     AxisGap, ChamferRefusal, ChamferSection, ChordGap, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,
     SpaceSection, SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
-use solidcore_record::{Plane, Vec3};
+use cad_values::{Plane, Vec3};
 
 pub use crate::MAX_LENGTH;
 pub use crate::shaft_spline::LEAST_LENGTH;
@@ -88,7 +87,7 @@ pub fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) -> Resu
 /// The kernel's refusal: the angle is not a number, the radius is not above the outline's largest,
 /// or no top of a tooth lies near the angle.
 pub fn space_section(outline: &ToothOutline, tooth_at: f64, out_to: f64) -> Result<SpaceSection, SplineRefusal> {
-    kernel::outline::space_section_of(outline.teeth, &convert::tooth(&outline.tooth), outline.most_radius, tooth_at, out_to)
+    kernel::outline::space_section_of(outline.teeth, &outline.tooth, outline.most_radius, tooth_at, out_to)
         .map(|section| convert::record_section(&section, outline.tolerance))
         .map_err(|e| convert::record_refusal(&e))
 }
@@ -102,7 +101,7 @@ pub fn space_section(outline: &ToothOutline, tooth_at: f64, out_to: f64) -> Resu
 /// The kernel's refusal: the outline or the turn is not finite, or the outline would need more
 /// points than the kernel makes.
 pub fn outline_points(outline: &ToothOutline, turn: f64) -> Result<Vec<[f64; 2]>, SplineRefusal> {
-    kernel::outline::points_of(outline.teeth, &convert::tooth(&outline.tooth), outline.tolerance, turn).map_err(|e| convert::record_refusal(&e))
+    kernel::outline::points_of(outline.teeth, &outline.tooth, outline.tolerance, turn).map_err(|e| convert::record_refusal(&e))
 }
 
 /// A B-spline as its polynomial pieces between knots, in order, each as `degree + 1` control
@@ -119,14 +118,14 @@ pub fn bezier_pieces(degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Resu
 /// less the radius, as an absolute value (not the distance past the face's ends).
 #[must_use]
 pub fn off_cylinder(face: &RoundFace, p: Vec3) -> f64 {
-    kernel::seat::off_cylinder(&convert::round_face(face), vec3(p))
+    kernel::seat::off_cylinder(face, p)
 }
 
 /// Whether `p` lies nearer along the axis to the face's `start` end than to its `end` (a tie is
 /// the start's).
 #[must_use]
 pub fn nearer_start(face: &RoundFace, p: Vec3) -> bool {
-    kernel::seat::nearer_start(&convert::round_face(face), vec3(p))
+    kernel::seat::nearer_start(face, p)
 }
 
 /// The seat of a spline on `face`: the free end is the end nearest along the axis to `start`, or
@@ -138,9 +137,7 @@ pub fn nearer_start(face: &RoundFace, p: Vec3) -> bool {
 /// [`SeatRefusal`]: the axis has no direction, no plane square to it can be made, or the face has
 /// no length or no radius.
 pub fn seat_frame(face: &RoundFace, pick: Vec3, start: Option<Vec3>) -> Result<SeatFrame, SeatRefusal> {
-    kernel::seat::seat_frame(&convert::round_face(face), vec3(pick), start.map(vec3))
-        .map(|seat| convert::record_seat_frame(&seat))
-        .map_err(convert::record_seat_refusal)
+    kernel::seat::seat_frame(face, pick, start)
 }
 
 /// The points a spline's start is looked for at: in the plane of the end of the face nearest
@@ -149,42 +146,42 @@ pub fn seat_frame(face: &RoundFace, pick: Vec3, start: Option<Vec3>) -> Result<S
 /// angle 0.
 #[must_use]
 pub fn start_candidates(face: &RoundFace, pick: Vec3, bore: bool) -> Option<[Vec3; 4]> {
-    kernel::seat::start_candidates(&convert::round_face(face), vec3(pick), bore).map(|points| points.map(record_vec3))
+    kernel::seat::start_candidates(face, pick, bore)
 }
 
 /// `at` moved `by` straight out from the axis (the line through the plane's origin along its
 /// normal); `at` itself where it lies on the axis.
 #[must_use]
 pub fn moved_out(plane: &Plane, at: Vec3, by: f64) -> Vec3 {
-    record_vec3(kernel::seat::moved_out(&to_frame(plane), vec3(at), by))
+    kernel::seat::moved_out(plane, at, by)
 }
 
 /// The map that takes world coordinates into the plane's frame (x, y, normal; the origin to
-/// zero), as the matrix [`solidcore_ops::Body::transform`] takes. None where the kernel proves no inverse
+/// zero), as the matrix [`solidcraft_kernel::transform_matrix`] takes. None where the kernel proves no inverse
 /// of the plane's placement.
 #[must_use]
 pub fn into_frame(plane: &Plane) -> Option<[[f64; 4]; 4]> {
-    kernel::seat::into_frame(&to_frame(plane))
+    kernel::seat::into_frame(plane)
 }
 
 /// How the line through `point` along `dir` lies to the axis through `axis_point` along `axis`
 /// (unit vectors).
 #[must_use]
 pub fn axis_gap(axis_point: Vec3, axis: Vec3, point: Vec3, dir: Vec3) -> AxisGap {
-    convert::record_axis_gap(kernel::seat::axis_gap(vec3(axis_point), vec3(axis), vec3(point), vec3(dir)))
+    kernel::seat::axis_gap(axis_point, axis, point, dir)
 }
 
 /// The chord from `a` to `b` against the direction `axis` (a unit vector).
 #[must_use]
 pub fn chord_gap(axis: Vec3, a: Vec3, b: Vec3) -> ChordGap {
-    convert::record_chord_gap(kernel::seat::chord_gap(vec3(axis), vec3(a), vec3(b)))
+    kernel::seat::chord_gap(axis, a, b)
 }
 
 /// The angle about the plane's normal, from its x towards its y, of the middle of the box
 /// `min`..`max`.
 #[must_use]
 pub fn centre_angle(plane: &Plane, min: Vec3, max: Vec3) -> f64 {
-    kernel::seat::centre_angle(&to_frame(plane), vec3(min), vec3(max))
+    kernel::seat::centre_angle(plane, min, max)
 }
 
 /// The angle a tool made about the middle line at the angle `from` is turned by about the axis to
@@ -205,7 +202,7 @@ pub fn turn_tells_sense(from: f64, to: f64) -> bool {
 /// `min`..`max`, lies about the mirror of `to` instead, so that the turns go the other way.
 #[must_use]
 pub fn lies_turned_back(plane: &Plane, min: Vec3, max: Vec3, from: f64, to: f64) -> bool {
-    kernel::seat::lies_turned_back(&to_frame(plane), vec3(min), vec3(max), from, to)
+    kernel::seat::lies_turned_back(plane, min, max, from, to)
 }
 
 /// The quarter turn that takes a section on the plane into the shaft (radians), the other way
@@ -219,7 +216,7 @@ pub fn quarter_turn_in(inward: f64, back: bool) -> f64 {
 /// plane's normal times `inward`.
 #[must_use]
 pub fn lies_inward(plane: &Plane, inward: f64, min: Vec3, max: Vec3) -> bool {
-    kernel::seat::lies_inward(&to_frame(plane), inward, vec3(min), vec3(max))
+    kernel::seat::lies_inward(plane, inward, min, max)
 }
 
 /// The distance between two points of an outline.
@@ -238,8 +235,7 @@ pub fn points_apart(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// The kernel's refusal: [`crate::shaft_spline_data::PlanRefusal::NotAProfile`] for a curve
 /// that is not fitted or not a spline.
 pub fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<OutlineLoop, SplineRefusal> {
-    kernel::section::outline_loop(outline.teeth, outline.pitch_angle, &convert::tooth(&outline.tooth), outline.most_radius, turn, outline.tolerance)
-        .map(|made| convert::record_outline_loop(&made))
+    kernel::section::outline_loop(outline.teeth, outline.pitch_angle, &outline.tooth, outline.most_radius, turn, outline.tolerance)
         .map_err(|e| convert::record_refusal(&e))
 }
 
@@ -262,9 +258,7 @@ pub fn tooth_at(teeth: u32, zero: f64, at: f64) -> u32 {
 /// The kernel's refusal: the space's corners give no width, or its floor cannot be made into a
 /// profile.
 pub fn cutter_section(space: &SpaceSection, root: f64, cutter_radius: f64, out_to: f64) -> Result<Option<CutterSection>, SplineRefusal> {
-    kernel::section::cutter_section(&convert::tooth(&space.floor), space.start, space.end, root, cutter_radius, out_to, space.tolerance)
-        .map(|made| made.map(|section| convert::record_cutter_section(&section)))
-        .map_err(|e| convert::record_refusal(&e))
+    kernel::section::cutter_section(&space.floor, space.start, space.end, root, cutter_radius, out_to, space.tolerance).map_err(|e| convert::record_refusal(&e))
 }
 
 /// The whole cross-section of the tooth space `space` out to the circle of radius `out_to` about
@@ -276,9 +270,7 @@ pub fn cutter_section(space: &SpaceSection, root: f64, cutter_radius: f64, out_t
 /// The kernel's refusal: the space's corners give no width, the circle does not lie outside both
 /// corners, or the floor cannot be made into a profile.
 pub fn space_region(space: &SpaceSection, out_to: f64) -> Result<SpaceRegion, SplineRefusal> {
-    kernel::section::space_region(&convert::tooth(&space.floor), space.start, space.end, out_to, space.tolerance)
-        .map(|made| convert::record_space_region(&made))
-        .map_err(|e| convert::record_refusal(&e))
+    kernel::section::space_region(&space.floor, space.start, space.end, out_to, space.tolerance).map_err(|e| convert::record_refusal(&e))
 }
 
 /// The section of a chamfer's tool in a plane through the axis, counter-clockwise, and which of
@@ -289,9 +281,7 @@ pub fn space_region(space: &SpaceSection, out_to: f64) -> Result<SpaceRegion, Sp
 /// [`ChamferRefusal`]: which number rules a section out (not finite, no size, no corner at a
 /// step, a section that would reach the axis).
 pub fn chamfer_section(chamfer: &EndChamfer, margin: f64, outside: bool) -> Result<ChamferSection, ChamferRefusal> {
-    kernel::section::chamfer_section(&convert::end_chamfer(chamfer), margin, outside)
-        .map(|section| convert::record_chamfer_section(&section))
-        .map_err(convert::record_chamfer_refusal)
+    kernel::section::chamfer_section(chamfer, margin, outside)
 }
 
 /// The plane through the axis a chamfer's section is drawn in: the origin of `plane`, x across
@@ -299,13 +289,13 @@ pub fn chamfer_section(chamfer: &EndChamfer, margin: f64, outside: bool) -> Resu
 /// `inward`).
 #[must_use]
 pub fn chamfer_plane(plane: &Plane, inward: f64, seam: f64) -> Plane {
-    record_plane(&kernel::section::chamfer_plane(&to_frame(plane), inward, seam))
+    kernel::section::chamfer_plane(plane, inward, seam)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     use crate::shaft_spline_data::{OutlinePiece, PlanRefusal, SplineForm, SplineMake, SplineMaster, SplineQuantity, ToothRole, ToothWhy};
 
     /// A straight-sided spline of six teeth, 28 over 23 mm, 6 mm wide: a shaft and its hub.

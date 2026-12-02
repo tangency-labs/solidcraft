@@ -4,7 +4,7 @@
 //! A spline of degree `p` with `n` control points has `n + p + 1` knots, none smaller than the one
 //! before it, and runs over the parameters from knot `p` to knot `n`.
 //! [`crate::Piece::Spline`] is a piece of an outline given this way. This module checks such
-//! a spline and evaluates it as the kernel's NURBS curve ([`solidcore::nurbs::crv_basic::Curve`]). What
+//! a spline and evaluates it as the kernel's spline ([`curves::Spline`]). What
 //! is the tooth module's own is the enclosure of a spline's derivatives and of the rounding of its
 //! points that the chords of an outline are proved with ([`span_bend`], [`stretch_bend`],
 //! [`span_rounding`]).
@@ -12,14 +12,11 @@
 use crate::MAX_CURVE_POINTS;
 use crate::bound::{self, Bend};
 use crate::outline::Point;
-use solidcore::SolidError;
-use solidcore::blend::fillet_section::interval::Ivl;
-use solidcore::error::teeth::{TeethFailure, Why};
-use solidcore::geom::certified::gamma;
-use solidcore::nurbs::crv_basic::Curve as NurbCurve;
-use solidcore::nurbs::knots::{KnotVector, Side};
-use solidcore::nurbs::math::{CPoint, NOW};
-use solidcore::nurbs::nurbs_crv::crv_derivs_into;
+use crate::Refused;
+use solidcraft_math::interval::Ivl;
+use crate::teeth_error::{TeethFailure, Why};
+use solidcraft_math::interval::gamma;
+use solidcraft_kernel::curves::{self, Spline as KernelSpline};
 
 /// The highest degree accepted.
 pub const MAX_DEGREE: usize = 9;
@@ -31,8 +28,8 @@ const NOT_A_SPLINE: TeethFailure = TeethFailure::Invalid(Why::NotASpline);
 /// control points plus the degree plus one, all numbers finite, the knots in order, the range not
 /// empty, and no knot inside the range repeated more often than the degree (the curve would break
 /// there).
-pub fn range(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<(f64, f64)> {
-    range_typed(degree, knots, control).map_err(|e| SolidError::teeth("teeth::bspline::range", e))
+pub fn range(degree: usize, knots: &[f64], control: &[Point]) -> crate::Result<(f64, f64)> {
+    range_typed(degree, knots, control).map_err(|e| Refused::teeth("teeth::bspline::range", e))
 }
 
 /// [`range`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -41,7 +38,7 @@ pub(crate) fn range_typed(degree: usize, knots: &[f64], control: &[Point]) -> Re
 }
 
 /// [`range_typed`] with degrees up to `most` accepted: the kernel's curves go past
-/// [`MAX_DEGREE`] ([`solidcore::nurbs::knots::MAX_DEGREE`]), and a section's Bezier pieces take any
+/// [`MAX_DEGREE`] ([`curves::spline_max_degree`]), and a section's Bezier pieces take any
 /// spline the kernel can hold.
 pub(crate) fn range_up_to(degree: usize, knots: &[f64], control: &[Point], most: usize) -> Result<(f64, f64), TeethFailure> {
     visited(knots.len().saturating_add(control.len()));
@@ -69,8 +66,8 @@ pub(crate) fn range_up_to(degree: usize, knots: &[f64], control: &[Point], most:
 /// The point of a spline at the parameter `t`, which is taken into the spline's range: the
 /// kernel's evaluation of the curve (The NURBS Book's A2.3 at order 0), and an end control point
 /// itself at an end of the range where the knots are clamped.
-pub fn point(degree: usize, knots: &[f64], control: &[Point], t: f64) -> solidcore::Result<Point> {
-    point_typed(degree, knots, control, t).map_err(|e| SolidError::teeth("teeth::bspline::point", e))
+pub fn point(degree: usize, knots: &[f64], control: &[Point], t: f64) -> crate::Result<Point> {
+    point_typed(degree, knots, control, t).map_err(|e| Refused::teeth("teeth::bspline::point", e))
 }
 
 /// [`point`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -81,16 +78,15 @@ pub(crate) fn point_typed(degree: usize, knots: &[f64], control: &[Point], t: f6
 /// The kernel's curve of a spline: its control points in the plane `z = 0` of the kernel's space,
 /// without weights, its degree and knots as they are. Nothing is checked here: the callers pass a
 /// spline [`range`] accepted.
-pub(crate) fn kernel_curve(degree: usize, knots: &[f64], control: &[Point]) -> Result<NurbCurve, TeethFailure> {
-    let pw = control.iter().map(|&[x, y]| CPoint::new(x, y, 0.0, NOW)).collect();
-    NurbCurve::new(pw, degree, knots.to_vec()).map_err(|_| NOT_A_SPLINE)
+pub(crate) fn kernel_curve(degree: usize, knots: &[f64], control: &[Point]) -> Result<KernelSpline, TeethFailure> {
+    curves::spline(degree, knots, control).map_err(|_| NOT_A_SPLINE)
 }
 
 /// A spline that [`range`] has accepted, as the kernel's curve, to be evaluated at many parameters
 /// without checking it again: [`Checked::point`] is what [`point`] gives.
 pub(super) struct Checked {
     /// The kernel's curve.
-    curve: NurbCurve,
+    curve: KernelSpline,
     /// The degree.
     degree: usize,
     /// The first parameter of the range.
@@ -142,18 +138,16 @@ impl Checked {
         if let Some(p) = clamped {
             return Ok(p);
         }
-        let mut point = [solidcore::Vec3::ZERO];
-        crv_derivs_into(&self.curve, t, Side::Left, &mut point).map_err(|_| NOT_A_SPLINE)?;
-        let [p] = point;
-        Ok([p.x, p.y])
+        let derivatives = curves::spline_derivatives(&self.curve, t, 0, true).map_err(|_| NOT_A_SPLINE)?;
+        derivatives.first().copied().ok_or(NOT_A_SPLINE)
     }
 }
 
 /// The span the kernel evaluates a parameter `t` of a spline on ([`Checked::point`]): the kernel's
-/// own search ([`KnotVector::find_span`], the span that starts at or before `t`, the end spans
+/// own search ([`curves::knot_span`], the span that starts at or before `t`, the end spans
 /// taken for a parameter at or past an end). `degree` where the knots are too few for the degree.
 pub(super) fn span_of(degree: usize, knots: &[f64], t: f64) -> usize {
-    KnotVector::from_slice(knots).and_then(|k| k.find_span(degree, t, Side::Left)).unwrap_or(degree)
+    curves::knot_span(degree, knots, t, true).unwrap_or(degree)
 }
 
 /// Counts the knots and control points looked at, for the tests that bound the work of sampling a
@@ -176,8 +170,8 @@ thread_local! {
 
 /// The knots inside a spline's range where one polynomial piece ends and the next begins, with the
 /// two ends of the range: each value once, in order.
-pub fn breaks(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<Vec<f64>> {
-    breaks_typed(degree, knots, control).map_err(|e| SolidError::teeth("teeth::bspline::breaks", e))
+pub fn breaks(degree: usize, knots: &[f64], control: &[Point]) -> crate::Result<Vec<f64>> {
+    breaks_typed(degree, knots, control).map_err(|e| Refused::teeth("teeth::bspline::breaks", e))
 }
 
 /// [`breaks`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -270,7 +264,7 @@ pub(crate) fn span_bend(degree: usize, knots: &[f64], control: &[Point], span: u
 /// The counted rounding of a point `Checked::point` computes in the knot span `span` of a spline
 /// of degree `p`: `2 gamma(12 p + 4)` times the largest coordinate of the span's active control
 /// points `P[s-p] ..= P[s]`, rounded up in `Ivl`. It is the kernel's count for its evaluation of a
-/// curve's point (`solidcore::nurbs::crv_deviation::interpolation_bound`: the basis functions of The
+/// curve's point (the kernel's counted bound of an evaluation: the basis functions of The
 /// NURBS Book's A2.3 at order 0 and their sum with the control points, sums, products and
 /// quotients alone, all rounded correctly under IEEE 754); the factor 2 covers both coordinates
 /// of the distance. A clamped end is the control point itself, with no rounding. It covers points

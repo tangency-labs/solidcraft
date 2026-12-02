@@ -6,37 +6,33 @@
 //! A recipe of kernel calls (`crate::round_face`): the kernel gives the map into the
 //! seat's frame and the size of every probe, and reads the answers; this module converts the seat
 //! ([`crate::convert::round_face`]), makes each probe (a ring or a disc extruded over its
-//! stretch, [`solidcore_ops::prism::extrude_planar_regions`]), intersects it with a copy of the body
-//! ([`solidcore_ops::boolean::boolean`]), moves the piece into the seat's frame
-//! ([`solidcore_ops::Body::transform`]) and hands its exact box ([`solidcore_ops::Body::bounds`]) back. It computes
+//! stretch, [`solidcraft_kernel::extrude_planar_regions`]), intersects it with the body
+//! ([`solidcraft_kernel::boolean`]), moves the piece into the seat's frame
+//! ([`solidcraft_kernel::transform_matrix`]) and hands its exact box ([`Body::exact_bounds`]) back. It computes
 //! no geometric quantity. The body is only read: every probe meets a copy.
 //!
 //! A seat is the record's [`SeatFrame`] with the round face's radius beside it.
 
 use crate::convert::round_face as convert;
 use crate::round_face as kernel;
-use crate::seat::SeatFrame as KernelSeat;
-use solidcore_convert::record_plane;
 use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
 use crate::shaft_spline_data::SeatFrame;
-use solidcore_record::{Loop2, Region2, Vec2};
+use cad_values::{Loop2, Region2, Vec2, Vec3};
 
-use solidcore_ops::boolean::{BooleanOp, boolean};
-use solidcore_ops::prism::extrude_planar_regions;
-use solidcore_ops::{Body, Result};
+use solidcraft_kernel::{Body, BoolOp, Result, boolean, extrude_planar_regions, transform_matrix};
 
 /// How many points along an edge held as a curve other than a circle or a line the band reading
 /// takes.
 pub const BAND_EDGE_POINTS: usize = 24;
 
-/// The map into the seat's frame, as [`Body::transform`] takes it.
+/// The map into the seat's frame, as [`transform_matrix`] takes it.
 type Matrix = [[f64; 4]; 4];
 
 /// The exact box of a copy of `body` moved by `into`.
 fn moved_bounds(body: &Body, into: &Matrix) -> Result<([f64; 3], [f64; 3])> {
-    let moved = body.copy()?;
-    moved.transform(into)?;
-    moved.bounds()
+    let moved = transform_matrix(body, *into)?;
+    let bounds = moved.exact_bounds()?;
+    Ok(([bounds.min.x, bounds.min.y, bounds.min.z], [bounds.max.x, bounds.max.y, bounds.max.z]))
 }
 
 /// What of `body` lies within the probe's ring over its stretch, as the box of the piece in the
@@ -46,12 +42,11 @@ fn piece(body: &Body, into: &Matrix, probe: &kernel::Probe) -> Result<Option<([f
         outer: Loop2::circle(Vec2::ZERO, probe.outer),
         holes: probe.inner.map(|inner| Loop2::circle(Vec2::ZERO, inner)).into_iter().collect(),
     };
-    let tool = extrude_planar_regions(&record_plane(&probe.plane), &[region], probe.from, probe.to)?;
-    let Some(part) = boolean(body.copy()?, tool, BooleanOp::Intersect)? else {
+    let tool = extrude_planar_regions(&probe.plane, &[region], probe.from, probe.to)?;
+    let Some(part) = boolean(body, &tool, BoolOp::Intersect)? else {
         return Ok(None);
     };
-    part.transform(into)?;
-    part.bounds().map(Some)
+    moved_bounds(&part, into).map(Some)
 }
 
 /// The kernel's probe answered on `body`.
@@ -64,15 +59,14 @@ fn met(body: &Body, into: &Matrix, probe: &kernel::Probe) -> kernel::Met {
 }
 
 /// A seat as the kernel's, the map into its frame and a body's extent there.
-type Seated = (KernelSeat, Matrix, kernel::Extent);
+type Seated = (SeatFrame, Matrix, Extent);
 
 /// The seat as the kernel's, with the map into its frame and the body's extent there.
 fn seated(body: &Body, seat: &SeatFrame) -> std::result::Result<Seated, RoundFaceRefusal> {
-    let seat = convert::seat_frame(seat);
-    let into = kernel::into_seat(&seat).map_err(convert::record_refusal)?;
+    let into = kernel::into_seat(seat)?;
     let (min, max) = moved_bounds(body, &into).map_err(|_| RoundFaceRefusal::Extent)?;
-    let extent = kernel::extent(&seat, min, max).map_err(convert::record_refusal)?;
-    Ok((seat, into, extent))
+    let extent = kernel::extent(seat, min, max)?;
+    Ok((*seat, into, extent))
 }
 
 /// How far `body` reaches in the seat's frame, exactly: how far it reaches from the free end into
@@ -86,7 +80,7 @@ fn seated(body: &Body, seat: &SeatFrame) -> std::result::Result<Seated, RoundFac
 /// [`RoundFaceRefusal::Seat`] for a seat with no frame; [`RoundFaceRefusal::Extent`] where the
 /// body's box in the frame could not be read.
 pub fn extent_in(body: &Body, seat: &SeatFrame) -> std::result::Result<Extent, RoundFaceRefusal> {
-    seated(body, seat).map(|(_, _, extent)| convert::record_extent(&extent))
+    seated(body, seat).map(|(_, _, extent)| extent)
 }
 
 /// What lies past the seat's free end of a round face of radius `radius` of `body` (a `bore`'s
@@ -97,13 +91,13 @@ pub fn extent_in(body: &Body, seat: &SeatFrame) -> std::result::Result<Extent, R
 pub fn past_end(body: &Body, seat: &SeatFrame, radius: f64, bore: bool, reach: f64) -> End {
     let (seat, into, extent) = match seated(body, seat) {
         Ok((seat, into, extent)) => (seat, Some(into), Some(extent)),
-        Err(_) => (convert::seat_frame(seat), None, None),
+        Err(_) => (*seat, None, None),
     };
     let mut probe = |p: &kernel::Probe| match &into {
         Some(into) => met(body, into, p),
         None => kernel::Met::Unread,
     };
-    convert::record_end(&kernel::past_end(&seat, radius, bore, reach, extent, &mut probe))
+    kernel::past_end(&seat, radius, bore, reach, extent, &mut probe)
 }
 
 /// The largest radius `body` reaches in the stretch `from`..`to` (measured from the seat's free
@@ -119,7 +113,7 @@ pub fn past_end(body: &Body, seat: &SeatFrame, radius: f64, bore: bool, reach: f
 pub fn stands_over(body: &Body, seat: &SeatFrame, radius: f64, above: f64, from: f64, to: f64) -> std::result::Result<f64, RoundFaceRefusal> {
     let (seat, into, extent) = seated(body, seat)?;
     let mut probe = |p: &kernel::Probe| met(body, &into, p);
-    kernel::stands_over(&seat, radius, extent, above, from, to, &mut probe).map_err(convert::record_refusal)
+    kernel::stands_over(&seat, radius, extent, above, from, to, &mut probe)
 }
 
 /// Whether `body` leaves the stretch just past the seat's end of a round face of radius `radius`
@@ -130,10 +124,9 @@ pub fn stands_over(body: &Body, seat: &SeatFrame, radius: f64, above: f64, from:
 /// [`RoundFaceRefusal`]: the seat has no frame, a radius is not finite and above zero, or what
 /// the disc over the stretch meets could not be read.
 pub fn beside_clear(body: &Body, seat: &SeatFrame, radius: f64, within: f64) -> std::result::Result<bool, RoundFaceRefusal> {
-    let seat = convert::seat_frame(seat);
-    let into = kernel::into_seat(&seat).map_err(convert::record_refusal)?;
+    let into = kernel::into_seat(seat)?;
     let mut probe = |p: &kernel::Probe| met(body, &into, p);
-    kernel::beside_clear(&seat, radius, within, &mut probe).map_err(convert::record_refusal)
+    kernel::beside_clear(seat, radius, within, &mut probe)
 }
 
 /// Whether the round face of radius `radius` on the seat is a whole band of `body`: every face of
@@ -150,19 +143,28 @@ pub fn beside_clear(body: &Body, seat: &SeatFrame, radius: f64, within: f64) -> 
 /// [`RoundFaceRefusal::Number`] and [`RoundFaceRefusal::Seat`] for a radius or a seat the kernel
 /// refuses.
 pub fn whole_band(body: &Body, seat: &SeatFrame, radius: f64) -> std::result::Result<bool, RoundFaceRefusal> {
-    let (record, order) = body.to_record().map_err(|_| RoundFaceRefusal::Faces)?;
-    let mut faces = convert::band_faces(&record);
+    let mut faces = convert::band_faces(body.record());
     for face in faces.iter_mut().filter(|f| f.cylinder.is_some()) {
         for edge in face.edges.iter_mut().filter(|e| e.circle.is_none() && !e.line) {
-            edge.points = body
-                .edge_points(&order, edge.index, BAND_EDGE_POINTS)
-                .map_err(|_| RoundFaceRefusal::Faces)?
-                .into_iter()
-                .map(solidcore::Vec3::from_array)
-                .collect();
+            edge.points = edge_points(body, edge.index, BAND_EDGE_POINTS).ok_or(RoundFaceRefusal::Faces)?;
         }
     }
-    kernel::whole_band(&convert::seat_frame(seat), radius, &faces).map_err(convert::record_refusal)
+    kernel::whole_band(seat, radius, &faces)
+}
+
+/// `count` points of edge `edge` of `body` inside the edge, never at its ends, evenly spaced in
+/// its parameter; `None` where the edge has no curve, a point does not evaluate or is not finite.
+fn edge_points(body: &Body, edge: usize, count: usize) -> Option<Vec<Vec3>> {
+    let curve = body.edge_curve(edge)?;
+    let [lo, hi] = curve.interval();
+    let n = f64::from(u32::try_from(count).ok()?);
+    let points: Vec<Vec3> = (1..=count)
+        .map(|i| {
+            let t = lo + (hi - lo) * (f64::from(u32::try_from(i).ok()?) / (n + 1.0));
+            curve.point(t).map(|p| Vec3::new(p.x, p.y, p.z))
+        })
+        .collect::<Option<_>>()?;
+    points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some(points)
 }
 
 /// The block that takes the stretch of `body` a round face of radius `radius` runs along out of
@@ -176,29 +178,28 @@ pub fn whole_band(body: &Body, seat: &SeatFrame, radius: f64) -> std::result::Re
 /// is not finite or comes to a stretch of no length.
 pub fn grow_block(body: &Body, seat: &SeatFrame, radius: f64, by: f64, before: f64, after: f64) -> std::result::Result<GrowBlock, RoundFaceRefusal> {
     let (seat, _, extent) = seated(body, seat)?;
-    kernel::grow_block(&seat, radius, extent, by, before, after).map(|block| convert::record_grow_block(&block)).map_err(convert::record_refusal)
+    kernel::grow_block(&seat, radius, extent, by, before, after)
 }
 
 /// The seat seen from the other end of its round face: the far end as the free end, with angle 0
 /// where it was.
 #[must_use]
 pub fn far_end(seat: &SeatFrame) -> SeatFrame {
-    let far = kernel::far_end(&convert::seat_frame(seat));
-    crate::convert::shaft_spline::record_seat_frame(&far)
+    kernel::far_end(seat)
 }
 
 /// An end nothing is known to be past, or that something stands in the way of, on a face of
 /// radius `radius`: the cuts stop at it.
 #[must_use]
 pub fn shut_end(radius: f64) -> End {
-    convert::record_end(&kernel::End::shut(radius))
+    End::shut(radius)
 }
 
 /// How far past the end `end` the cuts run to come out of the body (zero where they do not come
 /// out there).
 #[must_use]
 pub fn end_run_out(end: &End) -> f64 {
-    convert::end(end).run_out()
+    end.run_out()
 }
 
 /// How far a tool that takes the whole round face runs on past the end `end`, with `margin` to
@@ -206,7 +207,7 @@ pub fn end_run_out(end: &End) -> f64 {
 /// ends at, and not at all at a shoulder or a neck.
 #[must_use]
 pub fn end_run_past(end: &End, margin: f64) -> f64 {
-    convert::end(end).run_past(margin)
+    end.run_past(margin)
 }
 
 /// How far into the round face, past the end's plane, a chamfer on the end `end` reaches once the
@@ -215,15 +216,30 @@ pub fn end_run_past(end: &End, margin: f64) -> f64 {
 /// of its own.
 #[must_use]
 pub fn end_carried(end: &End, from: f64, to: f64) -> f64 {
-    convert::end(end).carried(from, to)
+    end.carried(from, to)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::float_arithmetic)]
 mod tests {
     use super::*;
-    use solidcore_ops::{make_cone, make_cylinder};
-    use solidcore_record::{Plane, Vec3};
+    use cad_values::Plane;
+    use solidcraft_kernel::revolve;
+
+    /// A cylinder of radius `radius` standing on the axis from `z` up `height`.
+    fn make_cylinder(z: f64, radius: f64, height: f64) -> Body {
+        solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, z), Vec3::Z, radius, height).unwrap()
+    }
+
+    /// A cone on the axis from radius `base` at `z` to radius `top` at `z + height`.
+    fn make_cone(z: f64, base: f64, top: f64, height: f64) -> Body {
+        let section = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, z), Vec2::new(base, z), Vec2::new(top, z + height), Vec2::new(0.0, z + height)]),
+            holes: vec![],
+        };
+        let side = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        revolve(&side, &[section], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().remove(0)
+    }
 
     /// A round face's free end in the plane z = `z`, the face running on along +Z for `room`.
     fn seat_at(z: f64, radius: f64, room: f64) -> SeatFrame {
@@ -236,16 +252,16 @@ mod tests {
     }
 
     fn union(a: Body, b: Body) -> Body {
-        boolean(a, b, BooleanOp::Union).unwrap().unwrap()
+        boolean(&a, &b, BoolOp::Union).unwrap().unwrap()
     }
 
     fn cut(a: Body, b: Body) -> Body {
-        boolean(a, b, BooleanOp::Subtract).unwrap().unwrap()
+        boolean(&a, &b, BoolOp::Cut).unwrap().unwrap()
     }
 
     /// A shaft of radius 10 from z = 0 to z = 30.
     fn shaft() -> Body {
-        make_cylinder([0.0; 3], 10.0, 30.0).unwrap()
+        make_cylinder(0.0, 10.0, 30.0)
     }
 
     #[test]
@@ -271,7 +287,7 @@ mod tests {
     #[test]
     fn a_chamfered_end_is_read_as_a_cone() {
         // The end chamfered 1 mm by 1 mm: a cone from radius 9 at z = -1 up to 10 at z = 0.
-        let body = union(shaft(), make_cone([0.0, 0.0, -1.0], 9.0, 10.0, 1.0).unwrap());
+        let body = union(shaft(), make_cone(-1.0, 9.0, 10.0, 1.0));
         let seat = seat_at(0.0, 10.0, 30.0);
         let end = past_end(&body, &seat, 10.0, false, 9.5);
         assert!(end.open && end.out && !end.step && end.cone, "{end:?}");
@@ -289,12 +305,12 @@ mod tests {
     #[test]
     fn a_neck_is_a_step_and_a_collar_shuts_the_end() {
         let seat = seat_at(0.0, 10.0, 30.0);
-        let necked = union(shaft(), make_cylinder([0.0, 0.0, -20.0], 6.0, 20.0).unwrap());
+        let necked = union(shaft(), make_cylinder(-20.0, 6.0, 20.0));
         let end = past_end(&necked, &seat, 10.0, false, 9.0);
         assert!(end.open && end.step && (end.neck - 6.0).abs() < 1e-5, "{end:?}");
         assert!(end.out && end.through.abs() < 1e-9, "{end:?}");
         assert!(end_run_past(&end, 0.1).abs() < 1e-12);
-        let collared = union(shaft(), make_cylinder([0.0, 0.0, -5.0], 15.0, 5.0).unwrap());
+        let collared = union(shaft(), make_cylinder(-5.0, 15.0, 5.0));
         let end = past_end(&collared, &seat, 10.0, false, 9.0);
         assert!(!end.open && !end.out, "{end:?}");
         // The collar stands 15 mm from the axis over the 5 mm past the end.
@@ -310,9 +326,9 @@ mod tests {
     fn a_counterbore_past_a_bore_is_a_step_with_a_clear_ledge() {
         // A hub of radius 20 from z = -4 to 30, a bore of radius 5 through it and a counterbore
         // of radius 8 from its end at z = -4 to z = 0.
-        let hub = make_cylinder([0.0, 0.0, -4.0], 20.0, 34.0).unwrap();
-        let hub = cut(hub, make_cylinder([0.0, 0.0, -10.0], 5.0, 50.0).unwrap());
-        let hub = cut(hub, make_cylinder([0.0, 0.0, -10.0], 8.0, 10.0).unwrap());
+        let hub = make_cylinder(-4.0, 20.0, 34.0);
+        let hub = cut(hub, make_cylinder(-10.0, 5.0, 50.0));
+        let hub = cut(hub, make_cylinder(-10.0, 8.0, 10.0));
         let seat = seat_at(0.0, 5.0, 30.0);
         let end = past_end(&hub, &seat, 5.0, true, 5.5);
         assert!(end.open && end.out && end.step && !end.cone, "{end:?}");

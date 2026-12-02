@@ -5,8 +5,6 @@
 //! 1e-8 of it), and for an external tooth also the rack that cuts it: every point of a fitted flank
 //! or fillet must lie within the tolerance of the rack's surface at the instant the rack passes
 //! closest.
-
-use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
 use super::basics::old_sampled;
@@ -19,8 +17,8 @@ use crate::fit::{
 use crate::involute::{External, Fit, hub_for, spline_pair};
 use crate::outline::{distance, on_circle, rotated, space_section};
 use crate::{MAX_CURVE_POINTS, MAX_LENGTH, Outline, Pair, Part, Piece, Point, Role, in_range};
-use solidcore::error::teeth::{FIT_DISTANCE, TeethFailure, Why};
-use solidcore::prism::profile::MAX_BEZIER_CTRL;
+use crate::teeth_error::{FIT_DISTANCE, TeethFailure, Why};
+use cad_values::MAX_BEZIER_CTRL;
 
 fn shaft_of(module: f64, teeth: u32, shift: f64) -> External {
     External { module, teeth, pressure_angle: 20.0, addendum: 1.0, dedendum: 1.25, shift, tool_tip_radius: 0.3, thinning: 0.0 }
@@ -35,7 +33,7 @@ fn hub_fit() -> Fit {
 }
 
 /// The four shapes of the task, each made at a tolerance.
-type Maker = fn(f64) -> solidcore::Result<Outline>;
+type Maker = fn(f64) -> crate::Result<Outline>;
 
 fn shapes() -> [(&'static str, Maker); 4] {
     [
@@ -48,7 +46,7 @@ fn shapes() -> [(&'static str, Maker); 4] {
 
 /// The reviewer's shaft of 200 teeth of module 0.5 (few points on its nearly straight flanks),
 /// made at a tolerance.
-fn two_hundred_teeth(t: f64) -> solidcore::Result<Outline> {
+fn two_hundred_teeth(t: f64) -> crate::Result<Outline> {
     External { module: 0.5, teeth: 200, pressure_angle: 14.5, addendum: 1.0, dedendum: 1.25, shift: 0.3, tool_tip_radius: 0.05, thinning: 0.0 }
         .outline(t)
 }
@@ -117,13 +115,13 @@ fn spline_off_curve(piece: &Piece, source: &[Point]) -> f64 {
 
 fn end_direction(piece: &Piece, at_end: bool) -> Point {
     let unit = |v: Point| {
-        let l = det::hypot(v[0], v[1]);
+        let l = v[0].hypot(v[1]);
         [v[0] / l, v[1] / l]
     };
     match piece {
         Piece::Arc { start, sweep, .. } => {
             let a = if at_end { start + sweep } else { *start };
-            [-det::sin(a) * sweep.signum(), det::cos(a) * sweep.signum()]
+            [-a.sin() * sweep.signum(), a.cos() * sweep.signum()]
         }
         Piece::Line { from, to, .. } => unit([to[0] - from[0], to[1] - from[1]]),
         Piece::Spline { control, .. } => {
@@ -180,7 +178,7 @@ fn counts(outline: &Outline) -> (usize, usize) {
 // -------------------------------------------------------------------------------------------------
 
 #[test]
-fn fitted_splines_stay_within_the_tolerance_of_the_true_curve_and_keep_its_joins() -> solidcore::Result<()> {
+fn fitted_splines_stay_within_the_tolerance_of_the_true_curve_and_keep_its_joins() -> crate::Result<()> {
     for (name, make) in shapes() {
         let source = make(SOURCE)?;
         // Smooth and corner joins of the true curve, from the source's chords at 1e-8 mm.
@@ -234,7 +232,7 @@ fn fitted_splines_stay_within_the_tolerance_of_the_true_curve_and_keep_its_joins
 }
 
 #[test]
-fn the_source_decides_which_joins_are_smooth() -> solidcore::Result<()> {
+fn the_source_decides_which_joins_are_smooth() -> crate::Result<()> {
     // The joins as the definition has them: a plain tooth runs from root into fillet into flank
     // without a corner and has corners at the tip; an undercut tooth has a corner where the fillet
     // cuts the flank.
@@ -251,7 +249,7 @@ fn the_source_decides_which_joins_are_smooth() -> solidcore::Result<()> {
 }
 
 #[test]
-fn the_two_flanks_of_a_tooth_are_mirror_images() -> solidcore::Result<()> {
+fn the_two_flanks_of_a_tooth_are_mirror_images() -> crate::Result<()> {
     for (name, make) in shapes() {
         let outline = fitted(&make(1e-6)?, 1e-4)?;
         let splines: Vec<&Piece> = outline.tooth().iter().filter(|p| matches!(p, Piece::Spline { .. })).collect();
@@ -275,7 +273,7 @@ fn the_two_flanks_of_a_tooth_are_mirror_images() -> solidcore::Result<()> {
 }
 
 #[test]
-fn an_external_fitted_tooth_is_what_the_rack_leaves() -> solidcore::Result<()> {
+fn an_external_fitted_tooth_is_what_the_rack_leaves() -> crate::Result<()> {
     for (name, e, tolerance) in [
         ("shaft 20", shaft_of(2.0, 20, 0.0), 1e-4),
         ("undercut shaft 7", shaft_of(3.0, 7, 0.0), 1e-4),
@@ -284,7 +282,7 @@ fn an_external_fitted_tooth_is_what_the_rack_leaves() -> solidcore::Result<()> {
     ] {
         let rack = Rack::of(&e);
         let outline = fitted(&e.outline(tolerance * 1e-2)?, tolerance)?;
-        let window = det::acos(e.root_radius()? / e.tip_radius()?) + 0.2;
+        let window = (e.root_radius()? / e.tip_radius()?).acos() + 0.2;
         for piece in outline.tooth() {
             let Piece::Spline { degree, knots, control, role } = piece else {
                 continue;
@@ -309,20 +307,20 @@ const MEASURING: f64 = 1e-6;
 
 /// A part with its outline fitted at `tolerance` and cut into chords of [`MEASURING`] for the
 /// measuring.
-fn fitted_part(part: &Part, tolerance: f64) -> solidcore::Result<Part> {
+fn fitted_part(part: &Part, tolerance: f64) -> crate::Result<Part> {
     let splines = fitted(&part.outline, tolerance)?;
     let outline = Outline::new(splines.teeth(), splines.tooth().to_vec(), MEASURING)?;
     Ok(Part { outline, ..part.clone() })
 }
 
-fn fitted_pair(pair: &Pair, tolerance: f64) -> solidcore::Result<Pair> {
+fn fitted_pair(pair: &Pair, tolerance: f64) -> crate::Result<Pair> {
     Ok(Pair { first: fitted_part(&pair.first, tolerance)?, second: fitted_part(&pair.second, tolerance)?, ..pair.clone() })
 }
 
 #[test]
-fn a_fitted_shaft_and_hub_keep_their_gap_within_twice_the_tolerance() -> solidcore::Result<()> {
+fn a_fitted_shaft_and_hub_keep_their_gap_within_twice_the_tolerance() -> crate::Result<()> {
     let spline = spline_pair(&shaft(), &hub_fit(), SOURCE)?;
-    let side = 0.06 * det::cos(30f64.to_radians()) / 2.0;
+    let side = 0.06 * (30f64.to_radians()).cos() / 2.0;
     // Each part may be the tolerance off its true curve, and its chords for measuring off its
     // spline.
     assert_gap("spline", &fitted_pair(&spline, 1e-4)?, 5, 0.5, side, 2.0 * (1e-4 + MEASURING))?;
@@ -345,7 +343,7 @@ fn bezier_at(points: &[Point], t: f64) -> Point {
 }
 
 /// The Bezier segments of a spline are the spline, stretch by stretch.
-fn assert_segments_are_the_spline(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<()> {
+fn assert_segments_are_the_spline(degree: usize, knots: &[f64], control: &[Point]) -> crate::Result<()> {
     let pieces = bezier_pieces(degree, knots, control)?;
     let breaks = bspline::breaks(degree, knots, control)?;
     assert_eq!(pieces.len(), breaks.len() - 1);
@@ -367,7 +365,7 @@ fn assert_segments_are_the_spline(degree: usize, knots: &[f64], control: &[Point
 }
 
 #[test]
-fn the_bezier_segments_of_a_turned_flank_share_their_ends_bit_for_bit() -> solidcore::Result<()> {
+fn the_bezier_segments_of_a_turned_flank_share_their_ends_bit_for_bit() -> crate::Result<()> {
     // Each segment is worked out on its own, and a program that joins segments into one wall by
     // their shared ends must find them the same point. The spline shaft of 20 teeth on a 28 mm
     // shaft left two of its joints a last digit apart (so did 24 teeth on 30 mm and 20 teeth on 40
@@ -399,7 +397,7 @@ fn the_bezier_segments_of_a_turned_flank_share_their_ends_bit_for_bit() -> solid
 }
 
 #[test]
-fn the_degree_is_a_parameter_and_every_spline_is_its_bezier_segments() -> solidcore::Result<()> {
+fn the_degree_is_a_parameter_and_every_spline_is_its_bezier_segments() -> crate::Result<()> {
     let source = shaft_of(2.0, 20, 0.0).outline(1e-7)?;
     for degree in [2, 3, 4, 5, 7] {
         let fitted = fit(&source, 1e-4, degree)?;
@@ -433,7 +431,7 @@ fn the_degree_is_a_parameter_and_every_spline_is_its_bezier_segments() -> solidc
 // -------------------------------------------------------------------------------------------------
 
 #[test]
-fn the_least_squares_solver_solves_and_refuses_what_cannot_be_solved() -> solidcore::Result<()> {
+fn the_least_squares_solver_solves_and_refuses_what_cannot_be_solved() -> crate::Result<()> {
     // A banded system with a known answer.
     let matrix = [4.0, 1.0, 0.0, 0.0, 1.0, 5.0, 2.0, 0.0, 0.0, 2.0, 6.0, 1.0, 0.0, 0.0, 1.0, 3.0];
     let answer = [1.0, -2.0, 0.5, 3.0];
@@ -472,7 +470,7 @@ fn the_least_squares_solver_solves_and_refuses_what_cannot_be_solved() -> solidc
 }
 
 #[test]
-fn what_cannot_be_fitted_is_refused() -> solidcore::Result<()> {
+fn what_cannot_be_fitted_is_refused() -> crate::Result<()> {
     let coarse = shaft_of(2.0, 20, 0.0).outline(1e-3)?;
     assert!(fitted(&coarse, 1e-3).is_err(), "a source no finer than the splines is refused");
     assert!(fitted(&coarse, 1e-3 / SOURCE_SHARE * 0.99).is_err());
@@ -501,7 +499,7 @@ fn what_cannot_be_fitted_is_refused() -> solidcore::Result<()> {
     // A rim with 150 waves on half of it needs more control points than one spline may have.
     let waves: Vec<Point> = (0..=40_000)
         .map(|i| PI * f64::from(i) / 40_000.0)
-        .map(|t| [(10.0 + 0.3 * det::sin(150.0 * t)) * det::cos(t), (10.0 + 0.3 * det::sin(150.0 * t)) * det::sin(t)])
+        .map(|t| [(10.0 + 0.3 * (150.0 * t).sin()) * t.cos(), (10.0 + 0.3 * (150.0 * t).sin()) * t.sin()])
         .collect();
     let rim = Outline::new(
         1,
@@ -524,7 +522,7 @@ fn what_cannot_be_fitted_is_refused() -> solidcore::Result<()> {
 /// 1e-3 with degree 2 and at 1e-4 and 1e-5 with degrees 2, 3 and 5, and at 1e-1 with degree 9,
 /// while 1e-6 succeeded.
 #[test]
-fn a_coarser_tolerance_never_fails_where_a_finer_one_succeeds() -> solidcore::Result<()> {
+fn a_coarser_tolerance_never_fails_where_a_finer_one_succeeds() -> crate::Result<()> {
     let fine_shaft: Maker = two_hundred_teeth;
     let mut all: Vec<(&str, Maker)> = shapes().to_vec();
     all.push(("200 teeth of module 0.5", fine_shaft));
@@ -584,7 +582,7 @@ fn a_coarser_tolerance_never_fails_where_a_finer_one_succeeds() -> solidcore::Re
 /// A lens: an arc of a circle as two point curves, a lower half and its exact mirror image (the
 /// upper half), closed by three lines. The line leaving the upper half and the line arriving at the
 /// lower half each continue the circle smoothly or meet it at a corner of 0.3 radians.
-fn lens(smooth_top: bool, smooth_bottom: bool) -> solidcore::Result<Outline> {
+fn lens(smooth_top: bool, smooth_bottom: bool) -> crate::Result<Outline> {
     const R: f64 = 10.0;
     // Chords within 1e-7 of the circle: their sag is the radius times an eighth of the square of
     // their angle.
@@ -593,13 +591,13 @@ fn lens(smooth_top: bool, smooth_bottom: bool) -> solidcore::Result<Outline> {
     let lower: Vec<Point> = (0..=n)
         .map(|k| {
             let a = -0.5 + 0.5 * k as f64 / n as f64;
-            [R * det::cos(a), R * det::sin(a)]
+            [R * a.cos(), R * a.sin()]
         })
         .collect();
     let upper: Vec<Point> = lower.iter().rev().map(|&[x, y]| [x, -y]).collect();
     let (top, bottom) = (*upper.last().unwrap(), lower[0]);
-    let leaving = rotated([-det::sin(0.5f64), det::cos(0.5f64)], if smooth_top { 0.0 } else { 0.3 });
-    let arriving = rotated([det::sin(0.5f64), det::cos(0.5f64)], if smooth_bottom { 0.0 } else { -0.3 });
+    let leaving = rotated([-(0.5f64).sin(), (0.5f64).cos()], if smooth_top { 0.0 } else { 0.3 });
+    let arriving = rotated([(0.5f64).sin(), (0.5f64).cos()], if smooth_bottom { 0.0 } else { -0.3 });
     let (q1, q2) = ([top[0] + 3.0 * leaving[0], top[1] + 3.0 * leaving[1]], [bottom[0] - 3.0 * arriving[0], bottom[1] - 3.0 * arriving[1]]);
     let tooth = vec![
         Piece::Curve { points: lower, role: Role::Flank },
@@ -617,7 +615,7 @@ fn lens(smooth_top: bool, smooth_bottom: bool) -> solidcore::Result<Outline> {
 /// ends. Corners stay corners, and where both ends ask the same the upper half is still the lower
 /// half's spline mirrored.
 #[test]
-fn smooth_joins_stay_smooth_whether_or_not_a_piece_is_a_mirror_image() -> solidcore::Result<()> {
+fn smooth_joins_stay_smooth_whether_or_not_a_piece_is_a_mirror_image() -> crate::Result<()> {
     for (smooth_top, smooth_bottom) in [(true, false), (false, true), (true, true), (false, false)] {
         let name = format!("smooth at the top {smooth_top}, at the bottom {smooth_bottom}");
         let source = lens(smooth_top, smooth_bottom)?;
@@ -653,7 +651,7 @@ fn smooth_joins_stay_smooth_whether_or_not_a_piece_is_a_mirror_image() -> solidc
 }
 
 #[test]
-fn the_fit_is_the_same_on_every_run() -> solidcore::Result<()> {
+fn the_fit_is_the_same_on_every_run() -> crate::Result<()> {
     for (_, make) in shapes() {
         let source = make(1e-6)?;
         assert_eq!(fit(&source, 1e-4, 3)?, fit(&source, 1e-4, 3)?);
@@ -662,7 +660,7 @@ fn the_fit_is_the_same_on_every_run() -> solidcore::Result<()> {
 }
 
 #[test]
-fn hostile_numbers_never_panic() -> solidcore::Result<()> {
+fn hostile_numbers_never_panic() -> crate::Result<()> {
     let sources = [shaft_of(2.0, 20, 0.0).outline(1e-3)?, hub_for(&shaft(), &hub_fit())?.outline(1e-3)?];
     for source in &sources {
         for tolerance in HOSTILE {
@@ -681,7 +679,7 @@ fn hostile_numbers_never_panic() -> solidcore::Result<()> {
     ];
     for points in odd {
         let (a, b) = (points[0], *points.last().unwrap());
-        let (r, a0, a1) = (det::hypot(a[0], a[1]), det::atan2(b[1], b[0]), det::atan2(a[1], a[0]) + PI / 2.0);
+        let (r, a0, a1) = (a[0].hypot(a[1]), b[1].atan2(b[0]), a[1].atan2(a[0]) + PI / 2.0);
         let tooth = vec![
             Piece::Curve { points: points.clone(), role: Role::Flank },
             Piece::Arc { centre: [0.0, 0.0], radius: r, start: a0, sweep: a1 - a0, role: Role::Root },
@@ -1305,7 +1303,7 @@ fn planner_shafts() -> Vec<External> {
 
 /// The planner's tolerance for a shaft, and the outlines of the shaft and its hub made at `share`
 /// of it, each named.
-fn planner_sources(k: usize, shaft: &External, share: f64) -> (f64, [(String, solidcore::Result<Outline>); 2]) {
+fn planner_sources(k: usize, shaft: &External, share: f64) -> (f64, [(String, crate::Result<Outline>); 2]) {
     let within = (shaft.module * 5e-4).clamp(1e-6, 1e-2);
     let hub = hub_for(shaft, &hub_fit()).and_then(|hub| hub.outline(within * share));
     (within, [(format!("planner shaft {k}, {within}"), shaft.outline(within * share)), (format!("planner hub {k}, {within}"), hub)])
@@ -1336,7 +1334,7 @@ fn odd_outlines() -> Vec<Outline> {
     odd.into_iter()
         .filter_map(|points| {
             let (a, b) = (points[0], *points.last().unwrap());
-            let (r, a0, a1) = (det::hypot(a[0], a[1]), det::atan2(b[1], b[0]), det::atan2(a[1], a[0]) + PI / 2.0);
+            let (r, a0, a1) = (a[0].hypot(a[1]), b[1].atan2(b[0]), a[1].atan2(a[0]) + PI / 2.0);
             let tooth = vec![
                 Piece::Curve { points, role: Role::Flank },
                 Piece::Arc { centre: [0.0, 0.0], radius: r, start: a0, sweep: a1 - a0, role: Role::Root },
@@ -1371,8 +1369,8 @@ fn corpus_hostile() -> Vec<FitCase> {
 /// closed by an arc, with the outline's tolerance the largest true sag of its chords rounded up.
 fn spaced_arc(at: &[f64]) -> Option<Outline> {
     const R: f64 = 10.0;
-    let points: Vec<Point> = at.iter().map(|&t| [R * det::cos(t), R * det::sin(t)]).collect();
-    let sag = at.windows(2).map(|w| 2.0 * R * det::powi(det::sin(0.25 * (w[1] - w[0])), 2)).fold(0.0, f64::max);
+    let points: Vec<Point> = at.iter().map(|&t| [R * t.cos(), R * t.sin()]).collect();
+    let sag = at.windows(2).map(|w| 2.0 * R * ((0.25 * (w[1] - w[0])).sin()).powi(2)).fold(0.0, f64::max);
     let tooth = vec![
         Piece::Curve { points, role: Role::Flank },
         Piece::Arc { centre: [0.0, 0.0], radius: R, start: 1.0, sweep: TAU - 1.0, role: Role::Root },
@@ -1384,7 +1382,7 @@ fn spaced_arc(at: &[f64]) -> Option<Outline> {
 /// 1e-2 of the parameter, and only 3, 4 or 5 points.
 fn corpus_spacing() -> Vec<FitCase> {
     const CLUSTERED: usize = 2000;
-    let clustered: Vec<f64> = (0..=CLUSTERED).map(|i| det::powi(i as f64 / CLUSTERED as f64, 3)).collect();
+    let clustered: Vec<f64> = (0..=CLUSTERED).map(|i| (i as f64 / CLUSTERED as f64).powi(3)).collect();
     let mut alternating = vec![0.0];
     let (mut t, mut small) = (0.0, true);
     loop {
@@ -1646,7 +1644,7 @@ fn spline_points(degree: usize, knots: &[f64], control: &[Point], n: usize) -> V
 /// every `within` is at least the largest distance, both ways, between 50,000 points of the spline
 /// and the source made at 1e-8, less that 1e-8.
 #[test]
-fn the_claim_holds_against_dense_points() -> solidcore::Result<()> {
+fn the_claim_holds_against_dense_points() -> crate::Result<()> {
     let mut all: Vec<(&str, Maker)> = shapes().to_vec();
     all.push(("200 teeth of module 0.5", two_hundred_teeth));
     let mut checked = 0;
@@ -1696,7 +1694,7 @@ struct Rack {
 
 impl Rack {
     fn of(e: &External) -> Rack {
-        let (sin, cos) = det::sin_cos(e.pressure_angle.to_radians());
+        let (sin, cos) = e.pressure_angle.to_radians().sin_cos();
         let (m, pitch) = (e.module, PI * e.module);
         let thickness = pitch / 2.0 + 2.0 * e.shift * m * sin / cos - e.thinning;
         let (rho, depth) = (e.tool_tip_radius * m, (e.dedendum - e.shift) * m);
@@ -1708,9 +1706,9 @@ impl Rack {
     fn one_tooth(&self, u: f64, v: f64) -> f64 {
         let ray = |c: Point, dir: Point| {
             let t = ((u - c[0]) * dir[0] + (v - c[1]) * dir[1]).max(0.0);
-            det::hypot(u - c[0] - t * dir[0], v - c[1] - t * dir[1])
+            (u - c[0] - t * dir[0]).hypot(v - c[1] - t * dir[1])
         };
-        let between = det::hypot(u - u.clamp(self.left[0], self.right[0].max(self.left[0])), v - self.left[1]);
+        let between = (u - u.clamp(self.left[0], self.right[0].max(self.left[0]))).hypot(v - self.left[1]);
         let to_drawn_in = ray(self.left, [-self.sin, self.cos]).min(ray(self.right, [self.sin, self.cos])).min(between);
         let inside = (u - self.left[0]) * self.cos + (v - self.left[1]) * self.sin >= 0.0
             && (self.right[0] - u) * self.cos + (v - self.right[1]) * self.sin >= 0.0
@@ -1719,7 +1717,7 @@ impl Rack {
     }
 
     fn distance(&self, g: Point, phi: f64) -> f64 {
-        let (sn, cs) = det::sin_cos(phi);
+        let (sn, cs) = phi.sin_cos();
         let u = self.r * phi + (-g[0] * sn + g[1] * cs);
         let v = g[0] * cs + g[1] * sn - self.r;
         let u = u.rem_euclid(self.pitch);
@@ -1728,7 +1726,7 @@ impl Rack {
 
     fn closest(&self, g: Point, window: f64) -> f64 {
         const STEPS: usize = 20_000;
-        let middle = det::atan2(g[1], g[0]);
+        let middle = g[1].atan2(g[0]);
         let at = |i: usize| middle - window + 2.0 * window * (i as f64) / (STEPS as f64);
         let (mut best, mut best_i) = (f64::INFINITY, 0);
         for i in 0..=STEPS {
@@ -1821,7 +1819,7 @@ fn wave(degree: usize, count: usize) -> (Vec<f64>, Vec<Point>) {
     let control: Vec<Point> = (0..count)
         .map(|i| {
             let x = i as f64 / (count - 1) as f64;
-            [10.0 * x, det::sin(3.0 * PI * x)]
+            [10.0 * x, (3.0 * PI * x).sin()]
         })
         .collect();
     (knots, control)
@@ -1835,8 +1833,8 @@ fn pieces_off_spline(degree: usize, knots: &[f64], control: &[Point], pieces: &[
     let along: Vec<Point> = (0..=3_000)
         .map(|i| {
             let t = f64::from(i) / 3_000.0;
-            let d = curve.derivs(t, solidcore::nurbs::knots::Side::Left, 0).unwrap();
-            [d[0].x, d[0].y]
+            let d = solidcraft_kernel::curves::spline_derivatives(&curve, t, 0, true).unwrap();
+            d[0]
         })
         .collect();
     let on_pieces: Vec<Vec<Point>> = pieces.iter().map(|piece| (0..=60).map(|i| bezier_at(piece, f64::from(i) / 60.0)).collect()).collect();
@@ -1857,13 +1855,13 @@ fn pieces_off_spline(degree: usize, knots: &[f64], control: &[Point], pieces: &[
 /// would be farther than the tolerance, follow each other end to end, and stay within the
 /// tolerance of the spline.
 #[test]
-fn profile_pieces_lower_a_high_degree_within_the_tolerance() -> solidcore::Result<()> {
+fn profile_pieces_lower_a_high_degree_within_the_tolerance() -> crate::Result<()> {
     let most = MAX_BEZIER_CTRL - 1;
     for degree in [2, 3, most] {
         let (knots, control) = wave(degree, degree + 4);
         assert_eq!(profile_pieces(degree, &knots, &control, 1e-3)?, bezier_pieces(degree, &knots, &control)?);
     }
-    for degree in [most + 1, most + 3, solidcore::nurbs::knots::MAX_DEGREE] {
+    for degree in [most + 1, most + 3, solidcraft_kernel::curves::spline_max_degree()] {
         for tolerance in [1e-2, 1e-4, 1e-6] {
             let (knots, control) = wave(degree, degree + 3);
             let pieces = profile_pieces(degree, &knots, &control, tolerance)?;
@@ -1894,7 +1892,7 @@ fn profile_pieces_refuse_what_they_cannot_hold_in_typed_words() {
     for tolerance in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e9] {
         assert!(matches!(profile_pieces_typed(degree, &knots, &control, tolerance), Err(TeethFailure::OutOfRange { .. })), "{tolerance}");
     }
-    let too_high = solidcore::nurbs::knots::MAX_DEGREE + 1;
+    let too_high = solidcraft_kernel::curves::spline_max_degree() + 1;
     let (high_knots, high_control) = wave(too_high, too_high + 2);
     assert_eq!(profile_pieces_typed(too_high, &high_knots, &high_control, 1e-3), Err(TeethFailure::Invalid(Why::NotASpline)));
     assert_eq!(profile_pieces_typed(degree, &knots, &control, 1e-300), Err(TeethFailure::Invalid(Why::ToleranceTooFineForSize)));

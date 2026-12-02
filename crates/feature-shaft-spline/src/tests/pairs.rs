@@ -1,7 +1,5 @@
 //! Pairs of involute parts, checked by placing them and measuring the gap: a splined shaft in its
 //! hub.
-
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
 use crate::involute::{External, Fit, hub_for};
@@ -11,7 +9,7 @@ use crate::mesh::{Body, Gap, Material, gap};
 /// times this.
 const TOLERANCE: f64 = 1e-7;
 
-fn body(e: &External) -> solidcore::Result<Body> {
+fn body(e: &External) -> crate::Result<Body> {
     Body::new(e.outline(TOLERANCE)?.points(), Material::Inside)
 }
 
@@ -27,7 +25,7 @@ fn fit(side_clearance: f64) -> Fit {
     Fit { side_clearance, hub_addendum: 0.5, tip_clearance: 0.2, hub_fillet_radius: 0.3, form_clearance: 0.05 }
 }
 
-fn shaft_in_hub(side_clearance: f64, turned: f64) -> solidcore::Result<Option<Gap>> {
+fn shaft_in_hub(side_clearance: f64, turned: f64) -> crate::Result<Option<Gap>> {
     let shaft = shaft();
     let hub = hub_for(&shaft, &fit(side_clearance))?;
     let hub_body = Body::new(hub.outline(TOLERANCE)?.points(), Material::Outside)?;
@@ -35,11 +33,11 @@ fn shaft_in_hub(side_clearance: f64, turned: f64) -> solidcore::Result<Option<Ga
 }
 
 #[test]
-fn a_shaft_sits_in_its_hub_with_the_clearance_asked_for() -> solidcore::Result<()> {
+fn a_shaft_sits_in_its_hub_with_the_clearance_asked_for() -> crate::Result<()> {
     // Between flanks the play asked for on the pitch circle appears turned by the pressure angle,
     // half on each side.
     for side in [0.06, 0.02, 0.2] {
-        let each_side = side * det::cos(30f64.to_radians()) / 2.0;
+        let each_side = side * (30f64.to_radians()).cos() / 2.0;
         let found = shaft_in_hub(side, 0.0)?.expect("within reach");
         assert!((found.distance - each_side).abs() < 2e-6, "gap {} for {each_side}", found.distance);
     }
@@ -50,7 +48,7 @@ fn a_shaft_sits_in_its_hub_with_the_clearance_asked_for() -> solidcore::Result<(
 }
 
 #[test]
-fn a_shaft_turns_in_its_hub_by_half_the_play_and_no_further() -> solidcore::Result<()> {
+fn a_shaft_turns_in_its_hub_by_half_the_play_and_no_further() -> crate::Result<()> {
     let (side, pitch_radius) = (0.06, shaft().pitch_radius()?);
     let half_play = side / 2.0 / pitch_radius; // the angle
     let touching = shaft_in_hub(side, half_play)?.expect("touching");
@@ -61,12 +59,12 @@ fn a_shaft_turns_in_its_hub_by_half_the_play_and_no_further() -> solidcore::Resu
     assert!(jammed.distance < -0.005, "{}", jammed.distance);
     // Turned by a whole pitch it is the same fit again.
     let next = shaft_in_hub(side, TAU / 20.0)?.expect("within reach");
-    assert!((next.distance - side * det::cos(30f64.to_radians()) / 2.0).abs() < 2e-6);
+    assert!((next.distance - side * (30f64.to_radians()).cos() / 2.0).abs() < 2e-6);
     Ok(())
 }
 
 #[test]
-fn bodies_and_reach_are_checked() -> solidcore::Result<()> {
+fn bodies_and_reach_are_checked() -> crate::Result<()> {
     let square = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let clockwise: Vec<[f64; 2]> = square.iter().rev().copied().collect();
     assert!(Body::new(clockwise, Material::Inside).is_err());

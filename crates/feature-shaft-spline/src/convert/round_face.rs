@@ -3,54 +3,12 @@
 //! to the kernel as the numbers its band reading takes.
 
 use crate::round_face as k;
-use crate::seat as kseat;
 use solidcore_record::brep::{Brep, Curve, Loop, Surface};
-use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
-use crate::shaft_spline_data::SeatFrame;
+use cad_values::{Plane, Vec3};
 
-use solidcore_convert::{frame, plane, record_plane, vec3};
-
-/// A record seat as the kernel's.
-#[must_use]
-pub fn seat_frame(s: &SeatFrame) -> kseat::SeatFrame {
-    kseat::SeatFrame { plane: plane(&s.plane), inward: s.inward, room: s.room, at: vec3(s.at) }
-}
-
-/// A kernel extent as the record's.
-#[must_use]
-pub fn record_extent(e: &k::Extent) -> Extent {
-    Extent { low: e.low, high: e.high, across: e.across }
-}
-
-/// A record end as the kernel's.
-#[must_use]
-pub fn end(e: &End) -> k::End {
-    k::End { free: e.free, open: e.open, out: e.out, through: e.through, step: e.step, neck: e.neck, end: e.end, rim: e.rim, cone: e.cone }
-}
-
-/// A kernel end as the record's.
-#[must_use]
-pub fn record_end(e: &k::End) -> End {
-    End { free: e.free, open: e.open, out: e.out, through: e.through, step: e.step, neck: e.neck, end: e.end, rim: e.rim, cone: e.cone }
-}
-
-/// A kernel grow block as the record's.
-#[must_use]
-pub fn record_grow_block(b: &k::GrowBlock) -> GrowBlock {
-    GrowBlock { plane: record_plane(&b.plane), radius: b.radius, from: b.from, to: b.to }
-}
-
-/// A kernel refusal as the record's.
-#[must_use]
-pub fn record_refusal(r: k::RoundFaceRefusal) -> RoundFaceRefusal {
-    match r {
-        k::RoundFaceRefusal::Number => RoundFaceRefusal::Number,
-        k::RoundFaceRefusal::Seat => RoundFaceRefusal::Seat,
-        k::RoundFaceRefusal::Extent => RoundFaceRefusal::Extent,
-        k::RoundFaceRefusal::Probe => RoundFaceRefusal::Probe,
-        k::RoundFaceRefusal::NoBand => RoundFaceRefusal::NoBand,
-        k::RoundFaceRefusal::Faces => RoundFaceRefusal::Faces,
-    }
+/// A record frame as a plane.
+fn frame(f: &solidcore_record::brep::Frame) -> Plane {
+    Plane { origin: Vec3::from(f.origin), x: Vec3::from(f.x_axis), y: Vec3::from(f.y_axis) }
 }
 
 /// Edge `index` of `record` as the band reading takes it: its circle where its curve is one, a
@@ -64,7 +22,7 @@ pub fn band_edge(record: &Brep, index: usize) -> k::BandEdge {
     };
     let point = |v: u32| {
         let v = usize::try_from(v).ok()?;
-        record.vertices.get(v).map(|v| solidcore::Vec3::from_array(v.point))
+        record.vertices.get(v).map(|v| Vec3::from(v.point))
     };
     let [a, b] = edge.vertices;
     k::BandEdge {
