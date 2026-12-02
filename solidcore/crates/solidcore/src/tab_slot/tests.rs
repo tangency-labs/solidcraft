@@ -789,6 +789,55 @@ fn a_relief_reaches_past_the_slot_end_by_its_style() {
     assert!(bad(0.0, dogbone::Style::Normal, 1.5));
 }
 
+// Review of PR 24576: with width jitter a narrower varied tab can turn a T-bone (longer side)
+// onto the walls across; the gap budget is sized for the reach of every width vary can give.
+
+/// The least land between neighbouring relieved slots of a varied layout, each slot reaching
+/// `c + relief_reach(w_k)` past its tab; `None` when the stretch gets no tabs.
+fn least_land(stretch: (f64, f64), g_min: f64, seed: u64, r: &SlotRelief) -> Option<f64> {
+    let (w, jitter, faces, c) = (6.4, 0.5, (0.0, 6.0), 0.1);
+    let starts = place(stretch, Layout::Count(10), w, 0.0, g_min)
+        .unwrap()
+        .ok()?;
+    let sized = vary(stretch, &starts, w, 0.0, g_min, seed, jitter).unwrap();
+    let reach = |w| relief_reach(w, faces, c, 0.1, r).unwrap();
+    sized
+        .windows(2)
+        .map(|p| {
+            let ((s0, w0), (s1, w1)) = (p[0], p[1]);
+            s1 - (s0 + w0) - 2.0 * c - reach(w0) - reach(w1)
+        })
+        .reduce(f64::min)
+}
+
+#[test]
+fn a_varied_tab_keeps_its_land_to_the_next_relieved_slot() {
+    let r = relief(TBONE_LONGER, 1.5);
+    // 6.4 wide: along 6.6 > across 6.2, the T-bone bites the walls along (reach 0); 5.9 wide:
+    // along 6.1 < 6.2, it bites the walls across (reach r = 1.5). Dogbone reach is constant.
+    let reach = |j| varied_relief_reach(6.4, j, (0.0, 6.0), 0.1, 0.1, &r).unwrap();
+    assert!(reach(0.0).abs() < 1e-12);
+    assert!((reach(0.5) - 1.5).abs() < 1e-12);
+    let dog = relief(dogbone::Style::Normal, 1.5);
+    let nominal = relief_reach(6.4, (0.0, 6.0), 0.1, 0.1, &dog).unwrap();
+    let varied = varied_relief_reach(6.4, 0.5, (0.0, 6.0), 0.1, 0.1, &dog).unwrap();
+    assert!((varied - nominal).abs() < 1e-12);
+    assert!(varied_relief_reach(6.4, -0.1, (0.0, 6.0), 0.1, 0.1, &r).is_err());
+    assert!(varied_relief_reach(6.4, f64::NAN, (0.0, 6.0), 0.1, 0.1, &r).is_err());
+    // Ten tabs at the nominal budget (pitch about 7.1): some seed narrows a tab and its slot eats the
+    // 0.5 land. At the varied budget that stretch is too short for ten, and a stretch that fits
+    // them keeps every land for every seed.
+    let tight = (0.0, 6.4 + 9.0 * 7.1 + 0.01);
+    let g = |s| router_g_min(0.1, 0.5, s).unwrap();
+    assert!((0..64).any(|seed| least_land(tight, g(reach(0.0)), seed, &r).unwrap() < 0.5 - 1e-9));
+    assert!(least_land(tight, g(reach(0.5)), 0, &r).is_none());
+    let room = (0.0, 6.4 + 9.0 * (6.4 + g(reach(0.5))));
+    for seed in 0..64 {
+        let land = least_land(room, g(reach(0.5)), seed, &r).unwrap();
+        assert!(land >= 0.5 - 1e-9, "{seed}: {land}");
+    }
+}
+
 // Relief design 6, 8 (K7): check_slot runs unchanged on relieved outlines, so a relief that
 // opens S's outline is at_edge and one that comes too near a hole is over_hole.
 

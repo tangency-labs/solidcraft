@@ -305,7 +305,8 @@ impl Body {
     /// ([`solidcore::plate_contact::strip_direction`] from the joint's face a), its band and
     /// defects, the stretches, the tabs of each ([`solidcore::tab_slot::place`] with the laser
     /// `g_min`, or with a relief the router one, [`solidcore::tab_slot::router_g_min`] of the
-    /// nominal width's [`solidcore::tab_slot::relief_reach`]), and each slot outline
+    /// [`solidcore::tab_slot::varied_relief_reach`] of every width the jitter can give), and each
+    /// slot outline
     /// ([`solidcore::tab_slot::slot_outline_along`], or with a relief
     /// [`solidcore::tab_slot::relieved_slot_outline_along`], whose skip is the slot's; across Σ's
     /// width) checked against S's face in `p` ([`Body::slot_face`]): cut when it passes on any
@@ -354,8 +355,9 @@ impl Body {
         let level = level_of(joint.contact);
         let g_min = match &spec.relief {
             None => ts::laser_g_min(spec.clearance, spec.min_land),
-            Some(relief) => ts::relief_reach(
+            Some(relief) => ts::varied_relief_reach(
                 spec.width,
+                spec.width_jitter,
                 across,
                 spec.clearance,
                 spec.thickness_clearance,
@@ -1647,7 +1649,11 @@ mod tests {
             .iter()
             .flat_map(|st| st.tabs.as_ref().unwrap())
             .all(|t| t.skip == Some(SlotSkip::BitTooWide)));
-        assert!((v(&none.tab_plate) - 46080.0).abs() < 1e-6, "{}", v(&none.tab_plate));
+        assert!(
+            (v(&none.tab_plate) - 46080.0).abs() < 1e-6,
+            "{}",
+            v(&none.tab_plate)
+        );
         assert!((v(&none.slot_plate) - 96000.0).abs() < 1e-6);
         let cut = sunk
             .tab_slot_cut(&s, p, with(3.0), TOL)

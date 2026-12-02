@@ -15,7 +15,7 @@
 //! |------------------------------|----------|
 //! | [`LENGTH_SLACK`], [`MAX_TABS`] | none   |
 //! | [`Layout`], [`StretchSkip`], [`place`] | none |
-//! | [`laser_g_min`], [`router_g_min`], [`relief_reach`] | none |
+//! | [`laser_g_min`], [`router_g_min`], [`relief_reach`], [`varied_relief_reach`] | none |
 //! | [`TabSkip`], [`tab_outline`] | none     |
 //! | [`slot_outline`], [`slot_outline_split`], [`slot_outline_along`] | none |
 //! | [`SlotRelief`], [`relieved_slot_outline`], [`relieved_slot_outline_along`] | none |
@@ -38,6 +38,9 @@ pub const LENGTH_SLACK: f64 = 1.0e-9;
 /// The most tabs [`place`] lays out on one stretch; more is refused, not allocated. Far past
 /// what the tool-face cap of design 6.4 lets one cut take.
 pub const MAX_TABS: usize = 100_000;
+
+/// The narrowest tab [`vary`] makes, as a fraction of the nominal width.
+const VARY_FLOOR: f64 = 0.1;
 
 const OP: &str = "tab_slot";
 
@@ -301,7 +304,7 @@ pub fn vary(
         state = splitmix(state);
         // The top 53 bits as a fraction of [0, 1), then [-1, 1).
         let u = (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0;
-        let wanted = (width + u * jitter).max(0.1 * width);
+        let wanted = (width + u * jitter).max(VARY_FLOOR * width);
         let lo = match k.checked_sub(1).and_then(|p| starts.get(p)) {
             None => a + end_distance,
             Some(&prev) => start - ((start - (prev + width)) - g_min).max(0.0) / 2.0,
@@ -727,6 +730,44 @@ pub fn relief_reach(
         // The corner's wall along u: the one of `a`, `b` running more along x.
         let along = if a.x.abs() >= b.x.abs() { a } else { b };
         reach = reach.max(options.radius - centre.dot(along));
+    }
+    Ok(reach)
+}
+
+/// [`relief_reach`] for every width [`vary`] can give a tab of nominal `width` with `jitter`:
+/// the most of the reach at the nominal width, the narrowest `max(width − jitter, width / 10)`
+/// and the widest `width + jitter`. A narrower tab can turn a near-square slot so that a
+/// [`dogbone::Side::Longer`] T-bone bites the walls across and reaches the bit's radius past
+/// the slot's end; spacing the tabs for this reach ([`router_g_min`]) keeps `min_land` between
+/// every pair of varied slots (review of PR 24576). A width whose corners the options do not
+/// relieve adds nothing: its slot is skipped and cut nowhere. A `jitter` of 0 is the nominal
+/// reach.
+///
+/// # Errors
+///
+/// Those of [`relief_reach`] at the nominal width; [`SolidError::InvalidInput`] for a `jitter`
+/// that is not finite and non-negative.
+pub fn varied_relief_reach(
+    width: f64,
+    jitter: f64,
+    faces: (f64, f64),
+    clearance: f64,
+    thickness_clearance: f64,
+    relief: &SlotRelief,
+) -> Result<f64> {
+    if !non_negative(jitter) {
+        return Err(invalid("the width jitter must be finite and non-negative"));
+    }
+    let nominal = relief_reach(width, faces, clearance, thickness_clearance, relief)?;
+    if jitter == 0.0 {
+        return Ok(nominal);
+    }
+    let narrowest = (width - jitter).max(VARY_FLOOR * width);
+    let mut reach = nominal;
+    for w in [narrowest, width + jitter] {
+        if let Ok(s) = relief_reach(w, faces, clearance, thickness_clearance, relief) {
+            reach = reach.max(s);
+        }
     }
     Ok(reach)
 }
