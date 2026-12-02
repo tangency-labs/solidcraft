@@ -3801,6 +3801,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("mirror_outward").or_insert_with(|| json!(true));
+        // An edit that names no direction keeps the stored one, so a start in the air still finds
+        // the face its axis leaves (the command snaps a start only along a direction it is given).
+        if parameters.get("direction").is_none_or(Value::is_null)
+            && let Ok((_, dir)) = super::features::dir_expr_now(s, stored.clone(), "direction", "solid.hole")
+        {
+            parameters.insert("direction".into(), json!([dir.x, dir.y, dir.z]));
+        }
     }
     // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
     // its position (#21556).

@@ -2410,7 +2410,7 @@ pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirEx
 
 /// The direction `d` gives with the parameters now, each component a number without a unit;
 /// `key` names it in a refusal. One that uses no parameter is kept as numbers, normalized.
-fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
+pub(super) fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
     let mut now = [0.0; 3];
     for ((slot, e), axis) in now.iter_mut().zip(&d).zip(["x", "y", "z"]) {
         // A parameter added as a plain number is a length, which a direction can't take as it is.

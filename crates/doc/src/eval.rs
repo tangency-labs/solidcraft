@@ -11666,6 +11666,30 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mir
     })
 }
 
+/// The direction of a hole marked `mirror_outward` whose start `p` is in the air (a free
+/// position): saved before an explicit direction was kept, a direction that leaves the face behind
+/// the start was mirrored into it, so the hole goes in at the same angle. The face is the first one
+/// the axis meets looking back from the start; any other hole keeps its direction as given.
+fn hole_dir_from_behind(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> Result<Vec3> {
+    if !hole_mirrors_outward(f) {
+        return Ok(dir);
+    }
+    let Some(unit) = crate::unit_direction(dir) else { return Ok(dir) };
+    let scope = hole_drill_scope(f);
+    let mut nearest: Option<Vec3> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
+        if let Ok(Some(hit)) = b.body.fire_ray(p, -unit)
+            && nearest.is_none_or(|q| hit.point.dist(p) < q.dist(p))
+        {
+            nearest = Some(hit.point);
+        }
+    }
+    match nearest {
+        Some(on_face) => hole_dir_into_face(st, on_face, dir, scope, true),
+        None => Ok(dir),
+    }
+}
+
 /// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
 /// non-mesh body when `scope` is empty). `None` when no
 /// such face is that close. A face with no normal at the spot (an apex, a pole) adds none: the
@@ -13284,6 +13308,13 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     if inside {
         return FreeStart::Stays(START_INSIDE);
     }
+    // A start a hair above the face behind it, its axis pointing away, is on that face: a body
+    // further ahead is not the one it starts on (#25033). A face ahead as near counts as well.
+    if best.is_none_or(|q| q.dist(p) > BEHIND_BAND)
+        && let Some(q) = face_just_behind(st, scope, p, unit)
+    {
+        return FreeStart::Snapped(q);
+    }
     match best {
         Some(q) => FreeStart::Snapped(q),
         None if edge == Some(true) => FreeStart::Stays("the hole's axis runs along an edge of the body: it starts where it was placed"),
@@ -13291,8 +13322,34 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
             FreeStart::Stays("the hole's axis meets the body only at one point, on an edge or a corner: it starts where it was placed")
         }
         None if grazed => FreeStart::Stays("the hole's axis only touches the body's surface: it starts where it was placed"),
-        None => FreeStart::Stays("the hole's axis meets no face of the body: it starts where it was placed"),
+        // An axis that leaves the body, from a start a hair above the face behind it, starts on
+        // that face: the hole keeps its direction and removes nothing (#25033), as it does from a
+        // start on the face.
+        None => match face_just_behind(st, scope, p, unit) {
+            Some(q) => FreeStart::Snapped(q),
+            None => FreeStart::Stays("the hole's axis meets no face of the body: it starts where it was placed"),
+        },
     }
+}
+
+/// How far above a face a start in the air still counts as lying on it when its axis points away
+/// from the face, in mm: fixed, never scaled by the body.
+const BEHIND_BAND: f64 = CURVED_FACE_BAND;
+
+/// Where the axis, looked at backwards from the air start `p`, meets the nearest face of the
+/// bodies in `scope` within [`BEHIND_BAND`]: the face a hole pointing away from it leaves. Exact
+/// (solidcore's ray fire), never the display mesh.
+fn face_just_behind(st: &ModelState, scope: &[String], p: Vec3, unit: Vec3) -> Option<Vec3> {
+    let mut best: Option<Vec3> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
+        if let Ok(Some(hit)) = b.body.fire_ray(p, -unit)
+            && hit.point.dist(p) <= BEHIND_BAND
+            && best.is_none_or(|q| hit.point.dist(p) < q.dist(p))
+        {
+            best = Some(hit.point);
+        }
+    }
+    best
 }
 
 /// Whether `p`, in the air, lies in the plane of a flat face of `body` (within the body's own
@@ -13565,6 +13622,9 @@ pub(crate) fn hole_spots<'a>(
                 let problem = hole_free_start(st, f, p, dir).problem().filter(|why| *why == START_INSIDE).map(str::to_owned);
                 return Ok((vec![HoleSpot { at: p, point: None }], dir, StartReport { problem, ..StartReport::default() }));
             }
+            // A hole saved before a direction was kept mirrors an away-pointing one into the face
+            // behind its start: decided from the start as placed, before the start moves onto it.
+            let dir = if *position_in_component { hole_dir_from_behind(st, f, p, dir)? } else { dir };
             // Why a free start stays off the faces, said by every path that evaluates the hole.
             let problem = (*position_in_component && points.is_none()).then(|| hole_free_start(st, f, p, dir).problem()).flatten().map(str::to_owned);
             let (at, ahead) = hole_surface_start(st, f, p, dir);
