@@ -243,6 +243,7 @@ pub struct OffsetExecutive {
     /// its neighbours' offsets to meet its own ([`super::reach::extension_reach`]), by the
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
+    thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -374,6 +375,7 @@ impl OffsetExecutive {
             blend_to_faces: Relation::default(),
             extended_surfaces: BTreeMap::new(),
             extension_reaches: BTreeMap::new(),
+            thread_reach: None,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             moved_faces: Vec::new(),
@@ -860,7 +862,9 @@ impl OffsetExecutive {
         // surfaces of their own, and the move takes the offset's place: the margin is the
         // reach of the new surfaces' meetings and the largest move beside the face, and
         // at least the body's tolerance.
-        let reach = if self.local_faces.is_empty() {
+        let reach = if let Some(thread) = &self.thread_reach {
+            thread.margin(face)
+        } else if self.local_faces.is_empty() {
             super::reach::extension_reach(
                 kernel,
                 original,
@@ -907,6 +911,10 @@ impl OffsetExecutive {
             self.faceuse_extension_reaches.insert(faceuse, reach);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_thread_reach(&mut self, reach: crate::offset::screw_reach::ThreadReach) {
+        self.thread_reach = Some(reach);
     }
 
     /// Not upstream (solidcraft#13704): for an inset shell with open faces, finds the edges
@@ -1200,8 +1208,20 @@ impl OffsetExecutive {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 // The obsolete offset-specific `else` at cpp:2158 is unreachable:
                 // NER(pBase) already established pOrigSurf == pBase != NULL.
+                let thread = self.thread_reach.as_ref().zip(
+                    base.kept_sweep()
+                        .filter(|d| d.normal_offset_source().is_some()),
+                );
                 let extension = if margin == 0.0 {
                     base.clone()
+                } else if let Some((thread, definition)) = thread {
+                    crate::sweep::screw::continue_screw_support(
+                        kernel,
+                        definition,
+                        margin,
+                        thread.turns,
+                        self.approximation_tol_3d,
+                    )?
                 } else {
                     // a blend as its net (above)
                     let net;

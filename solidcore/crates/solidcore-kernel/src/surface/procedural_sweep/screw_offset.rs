@@ -23,6 +23,7 @@ use super::ScrewMotion;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
 use crate::math::{det, Point2, Point3, Vec3};
+use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 
 const OP: &str = "surface::procedural_sweep::screw_offset";
 const MAX_LEAVES: usize = 16_384;
@@ -35,6 +36,16 @@ fn bad(reason: &'static str) -> SolidError {
 
 fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn profile_width([lo, hi]: [f64; 2]) -> Result<f64> {
+    let width = hi - lo;
+    if !lo.is_finite() || !hi.is_finite() || !width.is_finite() || width <= 0.0 {
+        return Err(bad(
+            "the original screw profile interval must be finite and ascending",
+        ));
+    }
+    Ok(width)
 }
 
 fn boxed(v: Vec3) -> Box3 {
@@ -81,6 +92,45 @@ fn dot(a: Box3, b: Box3) -> Ivl {
     ax * bx + ay * by + az * bz
 }
 
+/// Monotonic endpoint enclosure using the parent's certified alternating series.
+/// Two half-angle reductions put every argument in `[0, 2]` below `1/2`.
+fn atan_positive(value: f64) -> Ivl {
+    if !value.is_finite() || value < 0.0 {
+        return Ivl::whole();
+    }
+    let invert = value > 2.0;
+    let mut x = if invert {
+        Ivl::from(1.0) / Ivl::from(value)
+    } else {
+        Ivl::from(value)
+    };
+    for _ in 0..2 {
+        x = x / (Ivl::from(1.0) + (Ivl::from(1.0) + square(x)).sqrt());
+    }
+    let result = Ivl::new(
+        super::atan_point(x.lo.max(0.0)).lo,
+        super::atan_point(x.hi).hi,
+    ) * Ivl::from(4.0);
+    if invert {
+        // Widen TAU as well: its rounded representation encloses the mathematical pi.
+        Ivl::checked(TAU, TAU) / Ivl::from(4.0) - result
+    } else {
+        result
+    }
+}
+
+fn atan_interval(value: Ivl) -> Ivl {
+    let point = |x: f64| {
+        if x < 0.0 {
+            let positive = atan_positive(-x);
+            Ivl::new(-positive.hi, -positive.lo)
+        } else {
+            atan_positive(x)
+        }
+    };
+    Ivl::new(point(value.lo).lo, point(value.hi).hi)
+}
+
 /// The exact normal-offset generator of a screw-swept line, parameterised on `[0,1]`.
 /// Positive distance follows `dS/dx × dS/dtheta`; face orientation is the caller's job.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +173,36 @@ pub struct MeridianPoint {
     pub phase: f64,
     /// Derivative of `phase` with respect to the line parameter.
     pub phase_rate: f64,
+}
+
+/// Interval enclosure of an axial section and its derivative for root isolation.
+#[derive(Clone, Copy, Debug)]
+pub struct MeridianBounds {
+    /// All radii on the parameter interval.
+    pub radius: Ivl,
+    /// All phase-corrected axial heights on the interval.
+    pub height: Ivl,
+    /// Derivatives of radius with respect to the original line parameter.
+    pub radius_rate: Ivl,
+    /// Derivatives of phase-corrected height.
+    pub height_rate: Ivl,
+    /// The continuous angular phase on this open half-plane.
+    pub phase: Ivl,
+}
+
+/// The same retained affine source over a whole interval of signed offsets.
+/// Derivatives in `distance` hold the original source parameter fixed.
+#[derive(Clone, Copy, Debug)]
+pub struct MeridianFamilyBounds {
+    /// Position, phase and derivatives in the source parameter.
+    pub section: MeridianBounds,
+    /// Rate of radius with respect to signed normal offset.
+    pub radius_distance: Ivl,
+    /// Rate of phase-corrected height with respect to signed normal offset.
+    pub height_distance: Ivl,
+    /// Oriented offset area against the original unnormalized normal. A positive
+    /// lower bound proves regularity and preservation of the original side.
+    pub oriented_area: Ivl,
 }
 
 impl ScrewOffsetSection {
@@ -269,6 +349,159 @@ impl ScrewOffsetSection {
         Ok(result)
     }
 
+    /// Encloses the meridian section and its derivative on `[from,to]`, including
+    /// continued support parameters outside `[0,1]`. This is suitable for exclusion,
+    /// interval-Newton and Krawczyk intersection tests; a sampled box is never used.
+    ///
+    /// # Errors
+    /// Refuses nonfinite/reversed intervals, a radial reference on the axis, or an
+    /// interval whose normal regularity or open-half-plane membership is not proved.
+    /// A caller may subdivide an undecided interval within its own fixed budget.
+    pub fn meridian_bounds(&self, from: f64, to: f64, radial: Vec3) -> Result<MeridianBounds> {
+        Ok(self
+            .meridian_family_bounds(from, to, radial, Ivl::from(self.distance))?
+            .section)
+    }
+
+    /// Bound the positions and derivatives for a family of signed offsets.
+    ///
+    /// # Errors
+    /// Returns an error if the regular open meridian chart cannot be proved.
+    pub fn meridian_family_bounds(
+        &self,
+        from: f64,
+        to: f64,
+        radial: Vec3,
+        distance: Ivl,
+    ) -> Result<MeridianFamilyBounds> {
+        self.meridian_family_chart_bounds(from, to, radial, distance)?
+            .ok_or_else(|| bad("the section interval does not prove a regular open meridian chart"))
+    }
+
+    /// The same enclosure oracle, with an explicit unresolved result for a
+    /// normal or chart interval containing a singularity. Certificate callers
+    /// may subdivide that parameter interval; malformed inputs remain errors.
+    ///
+    /// # Errors
+    /// Returns an error for nonfinite parameters, an invalid reference or an unbounded enclosure.
+    pub fn meridian_family_chart_bounds(
+        &self,
+        from: f64,
+        to: f64,
+        radial: Vec3,
+        distance: Ivl,
+    ) -> Result<Option<MeridianFamilyBounds>> {
+        if !from.is_finite() || !to.is_finite() || from > to {
+            return Err(bad("a meridian interval must be finite and ascending"));
+        }
+        if !distance.lo.is_finite() || !distance.hi.is_finite() || distance.lo > distance.hi {
+            return Err(bad("a meridian offset family must be finite and ascending"));
+        }
+        let (e, f, axis) = self.meridian_frame(radial)?;
+        let parameter = Ivl::new(from, to);
+        let v = self.normal_box(parameter);
+        let length = norm_squared(v).sqrt();
+        if !length.lo.is_finite() || length.lo <= 0.0 {
+            return Ok(None);
+        }
+        let inverse = Ivl::from(1.0) / length;
+        let normal = scale(v, inverse);
+        let normal_derivative = scale(
+            sub(
+                self.normal_rate_box,
+                scale(normal, dot(normal, self.normal_rate_box)),
+            ),
+            inverse,
+        );
+        let point = sub(
+            add(
+                add(self.start_box, scale(self.tangent_box, parameter)),
+                scale(normal, distance),
+            ),
+            boxed(self.origin),
+        );
+        let tangent = add(self.tangent_box, scale(normal_derivative, distance));
+        let x = dot(point, e);
+        let y = dot(point, f);
+        if x.lo <= 0.0 {
+            return Ok(None);
+        }
+        let dx = dot(tangent, e);
+        let dy = dot(tangent, f);
+        let radius_squared = square(x) + square(y);
+        let radius = radius_squared.sqrt();
+        let phase = atan_interval(y / x);
+        let phase_rate = (x * dy - y * dx) / radius_squared;
+        let result = MeridianBounds {
+            radius,
+            height: dot(point, axis) - self.rise_box * phase,
+            radius_rate: (x * dx + y * dy) / radius,
+            height_rate: dot(tangent, axis) - self.rise_box * phase_rate,
+            phase,
+        };
+        if [
+            result.radius,
+            result.height,
+            result.radius_rate,
+            result.height_rate,
+            result.phase,
+        ]
+        .iter()
+        .any(|value| !value.lo.is_finite() || !value.hi.is_finite())
+        {
+            return Err(bad("the meridian interval is outside the finite range"));
+        }
+        let nx = dot(normal, e);
+        let ny = dot(normal, f);
+        let radius_distance = (x * nx + y * ny) / radius;
+        let height_distance =
+            dot(normal, axis) - self.rise_box * (x * ny - y * nx) / radius_squared;
+        let velocity = add(
+            cross(boxed(self.axis), point),
+            scale(boxed(self.axis), self.rise_box),
+        );
+        let oriented_area = dot(cross(tangent, velocity), v);
+        let result = MeridianFamilyBounds {
+            section: result,
+            radius_distance,
+            height_distance,
+            oriented_area,
+        };
+        if [
+            result.radius_distance,
+            result.height_distance,
+            result.oriented_area,
+        ]
+        .iter()
+        .any(|v| !v.lo.is_finite() || !v.hi.is_finite())
+        {
+            return Err(bad(
+                "the meridian family derivative is outside the finite range",
+            ));
+        }
+        Ok(Some(result))
+    }
+
+    /// An orthonormal meridian frame about the mathematical unit direction of
+    /// the stored axis. Enclose every projection/normalization operation before
+    /// using its result as a coefficient in a phase or section certificate.
+    fn meridian_frame(&self, radial: Vec3) -> Result<(Box3, Box3, Box3)> {
+        let k = boxed(self.axis);
+        let axis_length = norm_squared(k).sqrt();
+        if axis_length.lo <= 0.0 || !axis_length.hi.is_finite() {
+            return Err(bad("a meridian frame needs a nonzero finite axis"));
+        }
+        let axis = scale(k, Ivl::from(1.0) / axis_length);
+        let radial = boxed(radial);
+        let reference = sub(radial, scale(axis, dot(radial, axis)));
+        let length = norm_squared(reference).sqrt();
+        if length.lo <= 0.0 || !length.hi.is_finite() {
+            return Err(bad("a meridian reference cannot be proved off the axis"));
+        }
+        let e = scale(reference, Ivl::from(1.0) / length);
+        Ok((e, cross(axis, e), axis))
+    }
+
     fn normal_box(&self, parameter: Ivl) -> Box3 {
         add(
             self.normal_start_box,
@@ -290,6 +523,71 @@ impl ScrewOffsetSection {
             line,
             scale(normal, inverse_length * Ivl::from(self.distance)),
         )
+    }
+
+    /// Exact retained source enclosure for checked definition evaluation.
+    ///
+    /// # Errors
+    /// A nonfinite interval or a point with no finite enclosure.
+    pub fn point_enclosure(&self, parameter: Ivl) -> Result<[Ivl; 3]> {
+        if !parameter.lo.is_finite() || !parameter.hi.is_finite() || parameter.lo > parameter.hi {
+            return Err(bad("source enclosure needs finite ordered parameters"));
+        }
+        let point = self.point_box(parameter);
+        if point.iter().any(|v| !v.lo.is_finite() || !v.hi.is_finite()) {
+            return Err(bad("source point has no finite regular enclosure"));
+        }
+        Ok(point)
+    }
+
+    /// Global lower bound of profile speed, including the stored axis's rounding.
+    /// Since b.n'=0, |C'| >= |b|. Rodrigues rotation with q=|k|² has
+    /// perpendicular singular value sqrt(cos²(theta)+q sin²(theta)) and axial
+    /// value q+(1-q)cos(theta). Their positive lower bounds account for an axis
+    /// which was normalised in floating point rather than being exactly unit.
+    pub fn profile_speed_lower_bound(&self) -> f64 {
+        let q = norm_squared(boxed(self.axis));
+        let perpendicular = Ivl::from(q.lo.min(1.0)).sqrt().lo;
+        let axial = (Ivl::from(2.0) * q - Ivl::from(1.0)).lo.min(1.0);
+        let rotation = perpendicular.min(axial).max(0.0);
+        (norm_squared(self.tangent_box).sqrt() * Ivl::from(rotation)).lo
+    }
+
+    /// Lower bound of angular speed for every turn of the supplied profile range.
+    /// Write r=C-o, q=|k|² and r_perp=r-k(k.r)/q. The squared perpendicular
+    /// speed is `|r_perp|²(q cos²(theta)+sin²(theta))`; the axial coefficient is
+    /// h+(q-1)(k.r)sin(theta)/q. These orthogonal terms give a global bound,
+    /// with no assumption that the stored axis has exactly unit length.
+    ///
+    /// # Errors
+    /// The source interval is invalid or a positive speed cannot be proved.
+    pub fn turn_speed_lower_bound(&self, parameter: Ivl) -> Result<f64> {
+        if !parameter.lo.is_finite() || !parameter.hi.is_finite() || parameter.lo >= parameter.hi {
+            return Err(bad(
+                "angular reach needs a finite ascending source interval",
+            ));
+        }
+        let k = boxed(self.axis);
+        let q = norm_squared(k);
+        if !q.lo.is_finite() || q.lo <= 0.0 || !q.hi.is_finite() {
+            return Err(bad("angular reach needs a nonzero finite screw axis"));
+        }
+        let r = sub(self.point_box(parameter), boxed(self.origin));
+        let axial_coordinate = dot(k, r) / q;
+        let radial = sub(r, scale(k, axial_coordinate));
+        let defect = (q - Ivl::from(1.0)) * axial_coordinate;
+        // Enclose the division that produced rise, including subnormal rounding.
+        let rise = self.rise_box;
+        let axial = (Ivl::from(rise.mig()) - Ivl::from(defect.mag()))
+            .lo
+            .max(0.0);
+        let speed_squared =
+            norm_squared(radial) * Ivl::from(q.lo.min(1.0)) + q * square(Ivl::from(axial));
+        let speed = speed_squared.sqrt().lo;
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(bad("angular reach has no proved positive speed"));
+        }
+        Ok(speed)
     }
 
     /// Proves that the offset has not passed a focal singularity on this support.
@@ -446,6 +744,121 @@ impl ScrewOffsetSection {
         }
         Ok(result)
     }
+
+    /// Fit a degree-one B-spline to the exact section without changing the original generator
+    /// parameters. `source` maps the unit source line to the original profile's interval;
+    /// `domain` is the support needed by the new profile, including any continuation.
+    /// The error is recomputed on the stored knot vector, including parameter-map rounding.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid map, a fold, or a fitted profile whose error exceeds
+    /// `tolerance`.
+    pub fn approximate_profile(
+        &self,
+        source: [f64; 2],
+        domain: [f64; 2],
+        tolerance: f64,
+    ) -> Result<(BSplineCurve, f64)> {
+        let [lo, _] = source;
+        let width = profile_width(source)?;
+        let [first, last] = domain;
+        let fit =
+            self.approximate_over((first - lo) / width, (last - lo) / width, tolerance * 0.5)?;
+        let mut knots: Vec<_> = fit.parameters.iter().map(|&t| lo + width * t).collect();
+        if let Some(knot) = knots.first_mut() {
+            *knot = first;
+        }
+        if let Some(knot) = knots.last_mut() {
+            *knot = last;
+        }
+        if knots
+            .windows(2)
+            .any(|k| matches!(k, [a, b] if !a.is_finite() || !b.is_finite() || a >= b))
+        {
+            return Err(bad("the mapped profile knots do not ascend strictly"));
+        }
+        let mut multiplicities = vec![1; knots.len()];
+        if let Some(m) = multiplicities.first_mut() {
+            *m = 2;
+        }
+        if let Some(m) = multiplicities.last_mut() {
+            *m = 2;
+        }
+        let curve = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &fit.points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &multiplicities,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })?;
+        let bound = self.certify_profile(source, &curve)?;
+        if bound > tolerance
+            || curve.natural_interval().min() != first
+            || curve.natural_interval().max() != last
+        {
+            return Err(bad(
+                "the stored offset profile does not meet its certified support and tolerance",
+            ));
+        }
+        Ok((curve, bound))
+    }
+
+    /// Return a pointwise upper bound on the distance from a written, piecewise-linear
+    /// profile to the exact section under the original parameter map `source`.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid map or curve, a fold, or an unbounded error.
+    pub fn certify_profile(&self, source: [f64; 2], curve: &BSplineCurve) -> Result<f64> {
+        profile_width(source)?;
+        let [lo, hi] = source.map(Ivl::from);
+        let width = hi - lo;
+        let c = curve.canonical()?;
+        let count = c.control_points.len();
+        if c.dim != 3
+            || c.degree != 1
+            || !(2..=MAX_LEAVES + 1).contains(&count)
+            || c.knots.len() != count
+            || c.knot_multiplicities.len() != count
+            || !c.weights.is_empty()
+            || c.knot_multiplicities
+                .iter()
+                .enumerate()
+                .any(|(i, &m)| m != if i == 0 || i + 1 == count { 2 } else { 1 })
+            || c.knots
+                .windows(2)
+                .any(|k| matches!(k, [a, b] if !a.is_finite() || !b.is_finite() || a >= b))
+            || !c.control_points.iter().copied().all(finite)
+        {
+            return Err(bad(
+                "a screw offset net requires a clamped polynomial piecewise-linear profile",
+            ));
+        }
+        let to_source = |w| (Ivl::from(w) - lo) / width;
+        let from = to_source(
+            *c.knots
+                .first()
+                .ok_or_else(|| bad("a profile has no first knot"))?,
+        );
+        let to = to_source(
+            *c.knots
+                .last()
+                .ok_or_else(|| bad("a profile has no last knot"))?,
+        );
+        self.certify_regular(from.lo, to.hi)?;
+        let mut bound = 0.0_f64;
+        for (w, p) in c.knots.windows(2).zip(c.control_points.windows(2)) {
+            let ([a, b], [p, q]) = (w, p) else { continue };
+            bound = bound.max(self.chord_bound_enclosed(to_source(*a), to_source(*b), *p, *q));
+        }
+        if !bound.is_finite() {
+            return Err(bad("the profile's exact section error is unbounded"));
+        }
+        Ok(bound)
+    }
 }
 
 #[cfg(test)]
@@ -552,5 +965,40 @@ mod tests {
         let folded = ScrewOffsetSection::new(start, end, &motion(), 3.0).unwrap();
         let error = folded.approximate(1e-7).unwrap_err();
         assert!(error.to_string().contains("focal fold"), "{error}");
+    }
+    #[test]
+    fn a_continued_profile_keeps_its_source_coordinates() {
+        let section = ScrewOffsetSection::new(
+            Vec3::new(8.6, 0.0, -0.3),
+            Vec3::new(10.0, 0.0, 0.5),
+            &motion(),
+            0.1,
+        )
+        .unwrap();
+        let (mut profile, bound) = section
+            .approximate_profile([2.0, 4.0], [1.0, 5.0], 1e-5)
+            .unwrap();
+        assert!(bound <= 1e-5);
+        for w in [1.0, 1.371, 2.719, 3.237, 4.813, 5.0] {
+            let exact = section.evaluate((w - 2.0) / 2.0).unwrap().0;
+            let actual = profile.evaluate(w, 0, false, false).unwrap()[0];
+            assert!((exact - actual).length() <= bound);
+        }
+        let mut data = profile.canonical().unwrap();
+        data.control_points[0].y += 0.01;
+        profile
+            .set_canonical(&CanonicalData {
+                dim: data.dim,
+                degree: data.degree,
+                control_points: &data.control_points,
+                form: data.form,
+                knot_multiplicities: &data.knot_multiplicities,
+                knots: &data.knots,
+                knot_type: data.knot_type,
+                weights: None,
+                trim: None,
+            })
+            .unwrap();
+        assert!(section.certify_profile([2.0, 4.0], &profile).unwrap() >= 0.0099);
     }
 }

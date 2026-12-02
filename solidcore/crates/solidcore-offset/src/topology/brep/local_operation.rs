@@ -873,6 +873,22 @@ fn local_operation_on(
     // the sphere bounding the box: `local_extension_reach`). The edges whose faces and
     // vertices' faces all keep their surfaces are kept as they are, not intersected again
     // (`OffsetExecutive::keeps_edge`).
+    if all_faces.iter().zip(&new_list).any(|(face, surface)| {
+        moved.contains(face)
+            && surface
+                .kept_sweep()
+                .is_some_and(|definition| definition.normal_offset_source().is_some())
+    }) {
+        let reach =
+            crate::offset::screw_reach::thread_extension_reach(k, b, &all_faces, &new_list)?
+                .ok_or_else(|| {
+                    SolidError::invalid_input(
+                        OP,
+                        "the screw offset's adjacent supports do not have a certified reach",
+                    )
+                })?;
+        executive.set_thread_reach(reach);
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);

@@ -1021,6 +1021,81 @@ impl FaceOffsetBrep<MoveHandle> for MoveBrep<'_> {
     }
 }
 
+/// Exact identity of two affine normal-offset screw carriers on an open common
+/// chart. An extension changes the fitted profile/support, not the retained
+/// generator r + d N. Equal source, signed distance, invariant motion, affine
+/// map and shared rational turn spans therefore prove carrier identity. The
+/// strict interior witness below excludes disjoint supports and endpoint clamps.
+fn retained_offset_target_patch(
+    surface: &Surface,
+    face_domain: &crate::geom::extent2d::Extent2d,
+    target: &Surface,
+) -> Result<bool> {
+    use solidcore_kernel::blend::fillet_section::interval::Ivl;
+
+    let (Some(a), Some(b)) = (surface.procedural_sweep(), target.procedural_sweep()) else {
+        return Ok(false);
+    };
+    let (ad, bd) = (a.definition(), b.definition());
+    if ad.normal_offset_source().is_none()
+        || bd.normal_offset_source().is_none()
+        || !ad.same_affine_screw_chart(bd)?
+    {
+        return Ok(false);
+    }
+    let da = a.net().natural_uv_domain();
+    let db = b.net().natural_uv_domain();
+    let mut middle = [0.0; 2];
+    for (out, (fa, fb, sa, sb, ta, tb)) in middle.iter_mut().zip([
+        (
+            face_domain.min.x,
+            face_domain.max.x,
+            da.min.x,
+            da.max.x,
+            db.min.x,
+            db.max.x,
+        ),
+        (
+            face_domain.min.y,
+            face_domain.max.y,
+            da.min.y,
+            da.max.y,
+            db.min.y,
+            db.max.y,
+        ),
+    ]) {
+        if ![fa, fb, sa, sb, ta, tb].iter().all(|v| v.is_finite()) {
+            return Ok(false);
+        }
+        let lo = fa.max(sa).max(ta);
+        let hi = fb.min(sb).min(tb);
+        *out = 0.5 * lo + 0.5 * hi;
+        if !(lo < *out && *out < hi) {
+            return Ok(false);
+        }
+    }
+    let [u, v] = middle;
+    let ([aw, at], [bw, bt], swapped) = ad.definition_map();
+    if ![aw, at, bw, bt].iter().all(|value| value.is_finite()) || bw == 0.0 || bt == 0.0 {
+        return Ok(false);
+    }
+    let (p, q) = if swapped { (v, u) } else { (u, v) };
+    let w = Ivl::from(aw) + Ivl::from(bw) * Ivl::from(p);
+    let t = Ivl::from(at) + Ivl::from(bt) * Ivl::from(q);
+    for definition in [ad, bd] {
+        let profile = definition.profile().natural_interval();
+        let (Some(&first), Some(&last)) =
+            (definition.stations().first(), definition.stations().last())
+        else {
+            return Ok(false);
+        };
+        if !(profile.min() < w.lo && w.hi < profile.max() && first < t.lo && t.hi < last) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether face `f` lies on one of `targets` (the fork marks the target surfaces and
 /// asks whether a face's surface carries the mark; see the module deviations): nine
 /// points of the face's surface over its UV domain within `tol` of a target.
@@ -1042,6 +1117,11 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         return Ok(false);
     };
     let domain = crate::topology::face::p2::uv_domain(b, f)?;
+    for target in targets {
+        if retained_offset_target_patch(s, &domain, target)? {
+            return Ok(true);
+        }
+    }
     let mut points = Vec::new();
     for i in 0..3u32 {
         for j in 0..3u32 {
@@ -1459,8 +1539,13 @@ impl OffsetFacesExecutive {
     /// One pass of [`Self::move_faces`]: the faces marked [`MARK_MOVED`] moved by
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
-        let make = OffsetGeometryCreation::new(distance.abs(), tol);
         let moved = marked_moved(b)?;
+        if let Some(surfaces) = super::screw_reach::prepare_offset(k, b, &moved, distance)? {
+            let targets = surfaces.clone();
+            local_operation_simple(k, b, &moved, surfaces)?;
+            return self.join_across_closed_walls(k, b, &targets, tol);
+        }
+        let make = OffsetGeometryCreation::new(distance.abs(), tol);
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
         for f in moved {
