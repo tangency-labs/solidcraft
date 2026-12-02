@@ -19,7 +19,7 @@ pub(crate) fn style(s: &Session, d: &Drawing) -> TextStyle {
         Units::Fixed { unit } => unit.clone(),
         _ => expr::length_unit_or_mm(&s.doc.units).to_string(),
     };
-    TextStyle { units, decimals: DEFAULT_DECIMALS, language: d.language.clone() }
+    TextStyle { units, decimals: DEFAULT_DECIMALS, language: d.language.clone(), count: Default::default() }
 }
 
 /// What `note` says now when it reads a hardware hole that is still there, in the drawing's fixed unit
@@ -35,8 +35,9 @@ pub(crate) fn text(s: &Session, d: &Drawing, note: &Note) -> Option<String> {
 /// none for a note on any other view, or when the flat has no such hole.
 pub(crate) fn flat_tip(s: &Session, d: &Drawing, note: &Note, cmd: &str) -> Option<Vec2> {
     let HardwareRef { feature, copy } = note.hardware?;
-    let of = d.resolve_view(note.anchor.view()?).ok()?.flat?;
-    crate::drawing_view::flat(s, &of, cmd).ok()?.hardware_at(feature, copy)
+    let view = d.resolve_view(note.anchor.view()?).ok()?;
+    let of = view.flat?;
+    crate::drawing_view::flat(s, &of, view.rotation, cmd).ok()?.hardware_at(feature, copy)
 }
 
 /// The press-in hardware holes of view `view` of `d` that a callout can name, each as its feature, its copy

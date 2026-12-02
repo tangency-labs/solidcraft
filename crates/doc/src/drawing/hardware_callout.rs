@@ -122,7 +122,7 @@ mod tests {
     use super::*;
 
     fn style() -> TextStyle {
-        TextStyle { units: "mm".into(), decimals: 2, language: "en".into() }
+        TextStyle { units: "mm".into(), decimals: 2, language: "en".into(), count: Default::default() }
     }
 
     fn hardware(kind: HardwareKind, length: Option<f64>, count: usize) -> Hardware {
