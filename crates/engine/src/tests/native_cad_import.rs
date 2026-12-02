@@ -2,14 +2,15 @@
 //! component named after the file (#1426), with the `up` and `names` options (#1312). A FreeCAD
 //! file's feature history is rebuilt as features in that component unless `history: solids`.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;
 
 const BLOCK_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.FCStd");
 const BLOCK_3DM: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.3dm");
-const BRACKET_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/bracket.FCStd");
+const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
 
 /// `bytes` saved as `name` in a fresh temp directory.
@@ -223,15 +224,18 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         name: format!("Dummy{id}"),
         suppressed: true,
         body_names: Vec::new(),
+        requested_body_names: Vec::new(),
         param_names: Vec::new(),
         component: 0,
         edge_refs: Vec::new(),
         edge_names: Vec::new(),
         face_names: Vec::new(),
+        plain_face_names: false,
         participants: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,
         least_face_piece_order: false,
+        section_face_order: false,
         pattern_names_in_order: false,
         inserted: false,
         link_faces: Vec::new(),
@@ -637,5 +641,33 @@ fn the_writer_option_is_refused_where_it_does_not_apply() {
     let path = dir.join("a.step").to_string_lossy().to_string();
     let e = s.execute("file.export", &json!({"path": path, "writer": 1})).expect_err("a number").to_string();
     assert!(e.contains("`writer`"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #2664: a translated cylinder with its axis along Y survives an IGES round trip.
+/// The dimensions, bounds and mass properties below follow from the original cylinder,
+/// not from a second measurement of the exported geometry.
+#[test]
+fn iges_round_trip_preserves_a_translated_y_axis_cylinder() {
+    let mut source = Session::default();
+    run(&mut source, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [10, -20, 30], "axis": [0, 1, 0], "body_name": "Pin"}));
+    let (dir, path) = file("iges-y-axis", "pin.iges", &[]);
+    run(&mut source, "file.export", json!({"path": path}));
+    let pi = std::f64::consts::PI;
+    for reader in ["solidcraft", "cadmpeg"] {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path, "reader": reader}));
+        let reply = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(reply["body_count"], 1, "{reader}: {reply}");
+        let b = &reply["bodies"][0];
+        assert_eq!(b["closed"], true, "{reader}: {reply}");
+        assert!((b["volume_mm3"].as_f64().unwrap() - pi * 16.0 * 20.0).abs() < 1e-6, "{reader}: {reply}");
+        assert!((b["area_mm2"].as_f64().unwrap() - 2.0 * pi * 4.0 * 24.0).abs() < 1e-6, "{reader}: {reply}");
+        for (i, (lo, hi, center)) in [(6.0, 14.0, 10.0), (-20.0, 0.0, -10.0), (26.0, 34.0, 30.0)].into_iter().enumerate() {
+            assert!((b["bbox"]["min"][i].as_f64().unwrap() - lo).abs() < 1e-6, "{reader}: {reply}");
+            assert!((b["bbox"]["max"][i].as_f64().unwrap() - hi).abs() < 1e-6, "{reader}: {reply}");
+            assert!((b["center_of_mass"][i].as_f64().unwrap() - center).abs() < 1e-6, "{reader}: {reply}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

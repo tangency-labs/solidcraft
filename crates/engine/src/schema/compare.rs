@@ -42,6 +42,24 @@ pub struct CompareParams {
     pub max_regions: Option<f64>,
     #[serde(default)]
     pub color: Option<CompareColor>,
+    /// Measure each region's volume, centre and box exactly, on the cuts a − b and b − a (default
+    /// true). false skips the cuts: the regions and deviations, found from the surfaces, are given
+    /// and the regions' volumes are not measured. Each cut is stopped after 30 s or at its work
+    /// budget, for bodies whose surfaces lie almost on each other.
+    #[serde(default, deserialize_with = "measure_regions")]
+    pub measure_regions: Option<bool>,
+}
+
+/// The handler's message for a `measure_regions` that is not a boolean.
+pub(crate) const MEASURE_REGIONS_MESSAGE: &str = "`measure_regions` must be true or false";
+
+/// `measure_regions`, with the handler's message for anything but a boolean; `null` is none.
+fn measure_regions<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(MEASURE_REGIONS_MESSAGE))),
+    }
 }
 
 /// A body name, with the handler's message for anything else; `null` is none.
@@ -158,7 +176,8 @@ pub struct Comparison {
     /// Regions beyond `max_regions`, counted but not measured.
     pub unlisted_regions: usize,
     /// What makes the comparison less certain: a body whose surface doesn't enclose what it
-    /// measures, a cut that couldn't be made, a body that encloses no volume.
+    /// measures, a cut that couldn't be made or was stopped (after 30 s or at its work budget), a
+    /// body that encloses no volume.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
     pub sampling: Sampling,
@@ -230,8 +249,8 @@ pub struct Region {
     pub volume_mm3: Option<f64>,
     /// `boolean` when the volume, centre and box were measured on the cut, else `not measured`.
     pub measured_by: MeasuredBy,
-    /// Why it isn't measured (the cut couldn't be made, a body encloses no volume, no piece fell
-    /// here); `null` when it is.
+    /// Why it isn't measured (the cut couldn't be made, was stopped after 30 s or at its work
+    /// budget, or wasn't asked for; a body encloses no volume; no piece fell here); `null` when it is.
     pub not_measured: Option<String>,
     /// Its surface on both bodies (mm²).
     pub area_mm2: f64,

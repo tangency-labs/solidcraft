@@ -2,8 +2,9 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
@@ -437,6 +438,574 @@ fn a_hole_on_a_sketch_alone_drills_a_rectangle_centre_with_a_regular_diagonal() 
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && !solid_at(&s, 8.0, 8.0, 4.0));
 }
 
+fn measure_volume_and_com(s: &mut Session) -> (f64, [f64; 3]) {
+    let m = run(s, "inspect.measure", json!({}));
+    let v = m["total"]["volume_mm3"].as_f64().unwrap();
+    let c = m["bodies"][0]["center_of_mass"].as_array().unwrap();
+    (v, [c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap()])
+}
+
+/// Exact volume and centre of mass of a box plate with `holes` vertical Ø`diameter` through-holes
+/// centered at `hole_xy`: `V_plate - sum(V_hole)` and `(V_plate * plate_com - sum(V_hole * hole_com)) / V`.
+fn assert_plate_with_through_holes(s: &mut Session, plate_dims: [f64; 3], plate_com: [f64; 3], diameter: f64, hole_xy: &[[f64; 2]], context: &str) {
+    let v_plate = plate_dims[0] * plate_dims[1] * plate_dims[2];
+    let r = diameter * 0.5;
+    let v_hole = std::f64::consts::PI * r * r * plate_dims[2];
+    let n = hole_xy.len() as f64;
+    let v_expected = v_plate - n * v_hole;
+    let sum_x: f64 = hole_xy.iter().map(|p| p[0]).sum();
+    let sum_y: f64 = hole_xy.iter().map(|p| p[1]).sum();
+    let com_expected = [(v_plate * plate_com[0] - v_hole * sum_x) / v_expected, (v_plate * plate_com[1] - v_hole * sum_y) / v_expected, plate_com[2]];
+    let (v_actual, com_actual) = measure_volume_and_com(s);
+    assert!((v_actual - v_expected).abs() < 1.0, "{context}: volume {v_actual:.4} vs analytical {v_expected:.4} (1 hole = {v_hole:.4})");
+    for (axis, (a, e)) in com_actual.iter().zip(com_expected.iter()).enumerate() {
+        assert!((a - e).abs() < 1e-2, "{context}: CoM axis {axis} = {a:.5} vs analytical {e:.5} (actual {com_actual:?}, expected {com_expected:?})");
+    }
+    for [hx, hy] in hole_xy {
+        assert!(!solid_at(s, *hx, *hy, plate_com[2]), "{context}: expected hole at ({hx}, {hy})");
+    }
+}
+
+/// a circular pattern's centre point is reference geometry, not a hole site, so `solid.hole`
+/// from a sketch (with `points` omitted) drills only the `N` patterned points around `[0, 0]` or `[cx, cy]`.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_points() {
+    let diameter = 4.0;
+    // Case A: pattern centred at [0, 0] on a symmetric plate.
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+        run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "seed"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Pts", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "");
+        let holes = [[10.0, 0.0], [0.0, 10.0], [-10.0, 0.0], [0.0, -10.0]];
+        assert_plate_with_through_holes(&mut s, [40.0, 40.0, 10.0], [0.0, 0.0, 5.0], diameter, &holes, "origin centre");
+        assert!(solid_at(&s, 0.0, 0.0, 5.0), "origin pattern centre [0, 0] must remain solid");
+    }
+
+    // Case B: pattern centred off-origin at [22, 18] on a [0..60] x [0..40] x [0..10] plate.
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+        run(&mut s, "sketch.point", json!({"point": [32, 18], "id": "seed"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [22, 18], "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Pts", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "");
+        let holes = [[32.0, 18.0], [22.0, 28.0], [12.0, 18.0], [22.0, 8.0]];
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "off-origin centre");
+        assert!(solid_at(&s, 22.0, 18.0, 5.0), "off-origin pattern centre [22, 18] must remain solid");
+    }
+}
+
+/// circular pattern of a `sketch.circle.center` drills only the `N` circle centres, not the pattern centre.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_circles() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx + radius, cy], "radius": 2, "id": "c1"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [cx, cy], "count": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Circles", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    let holes: Vec<[f64; 2]> = (0..3)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 3.0;
+            [cx + radius * a.cos(), cy + radius * a.sin()]
+        })
+        .collect();
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "patterned circles");
+    assert!(solid_at(&s, cx, cy, 5.0), "circular pattern centre ({cx}, {cy}) must remain solid");
+}
+
+/// changing a parameter driving pattern radius and reopening from JSON keeps only the `N`
+/// patterned holes drilled and leaves the pattern's centre point solid.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_pattern_centre_across_parameter_change_and_reopen() {
+    let mut s = Session::default();
+    let (cx, cy, diameter) = (22.0, 18.0, 4.0);
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": ["22 mm + R", "18 mm"], "id": "seed"}));
+    let pat = run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [cx, cy], "count": 4}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": pat["center"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+
+    let check = |session: &mut Session, r: f64, label: &str| {
+        let holes = [[cx + r, cy], [cx, cy + r], [cx - r, cy], [cx, cy - r]];
+        assert_plate_with_through_holes(session, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, label);
+        assert!(solid_at(session, cx, cy, 5.0), "{label}: pattern centre ({cx}, {cy}) must remain solid");
+    };
+
+    check(&mut s, 8.0, "initial R=8");
+
+    change(&mut s, "R", "12 mm");
+    assert_eq!(said(&s, "H"), "");
+    assert!(solid_at(&s, cx + 8.0, cy, 5.0), "previous hole site at R=8 must heal");
+    check(&mut s, 12.0, "edited R=12");
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut reopened, 12.0, "reopened R=12");
+
+    change(&mut reopened, "R", "6 mm");
+    assert_eq!(said(&reopened, "H"), "");
+    assert!(solid_at(&reopened, cx + 12.0, cy, 5.0), "previous hole site at R=12 must heal after reopen");
+    check(&mut reopened, 6.0, "reopened R=6");
+}
+
+/// a standalone non-pattern-centre point in the same sketch as a circular pattern still
+/// drills alongside the `N` patterned holes, while the pattern centre stays solid.
+#[test]
+fn a_hole_on_a_sketch_alone_drills_standalone_point_without_pattern_centre() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (16.0, 18.0, 10.0, 4.0);
+    let extra = [50.0, 30.0];
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [cx, cy], "count": 3}));
+    run(&mut s, "sketch.point", json!({"point": extra, "id": "extra"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    let mut holes: Vec<[f64; 2]> = (0..3)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 3.0;
+            [cx + radius * a.cos(), cy + radius * a.sin()]
+        })
+        .collect();
+    holes.push(extra);
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "pattern + standalone");
+    assert!(solid_at(&s, cx, cy, 5.0), "pattern centre ({cx}, {cy}) must remain solid");
+}
+
+/// Explicitly passing `points` on `solid.hole` still drills every named sketch point.
+#[test]
+fn a_hole_on_a_sketch_with_explicit_points_drills_named_points() {
+    let mut s = Session::default();
+    let diameter = 4.0;
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "ctr"}));
+    run(&mut s, "sketch.point", json!({"point": [32, 20], "id": "seed"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": "ctr", "count": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["ctr", "seed"], "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &[[20.0, 20.0], [32.0, 20.0]], "explicit points");
+}
+
+/// a circular pattern whose `center` names a `sketch.point` ("ctr") still treats that
+/// centre as pattern reference geometry when `solid.hole` runs with `sketch` alone.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_named_circular_pattern_centre_point() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (20.0, 20.0, 10.0, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+    run(&mut s, "sketch.point", json!({"point": [cx, cy], "id": "ctr"}));
+    run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": "ctr", "count": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    let holes = [[cx + radius, cy], [cx, cy + radius], [cx - radius, cy], [cx, cy - radius]];
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "named pattern centre");
+    assert!(solid_at(&s, cx, cy, 5.0), "named pattern centre ({cx}, {cy}) must remain solid");
+}
+
+/// when a regular (non-construction) `hub` circle sits at `[cx, cy]` and outer hole
+/// circles are patterned around `"hub.center"`, `solid.hole` with `sketch` alone drills all `N + 1` circles.
+#[test]
+fn a_hole_on_a_sketch_alone_drills_regular_hub_circle_at_pattern_centre() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx, cy], "radius": 2, "id": "hub"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx + radius, cy], "radius": 2, "id": "bolt"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["bolt"], "center": "hub.center", "count": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Circles", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    let mut holes: Vec<[f64; 2]> = (0..3)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 3.0;
+            [cx + radius * a.cos(), cy + radius * a.sin()]
+        })
+        .collect();
+    holes.push([cx, cy]);
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular hub + bolts");
+}
+
+/// an authored regular (non-construction) ellipse whose centre is named as the
+/// circular pattern's centre (`"e1.center"`) must still drill, alongside all `N` patterned sites,
+/// across undo/redo and JSON save/reopen.
+#[test]
+fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_pattern_centre() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (20.0, 20.0, 10.0, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hub"}));
+    let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3}));
+    let ell_id = ell["curves"][0].as_str().unwrap();
+    assert_eq!(ell_id, "e1");
+    run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": format!("{ell_id}.center"), "count": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Hub", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+
+    let holes = [[cx + radius, cy], [cx, cy + radius], [cx - radius, cy], [cx, cy - radius], [cx, cy]];
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular ellipse + e1.center");
+
+    run(&mut s, "edit.undo", json!({}));
+    let (v_undone, _) = measure_volume_and_com(&mut s);
+    assert!((v_undone - 24_000.0).abs() < 1e-6, "undo must restore plate volume: {v_undone}");
+    assert!(solid_at(&s, cx, cy, 5.0) && solid_at(&s, cx + radius, cy, 5.0), "undo must restore solid at all hole sites");
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(said(&s, "H"), "");
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular ellipse after redo");
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(said(&reopened, "H"), "");
+    assert_plate_with_through_holes(&mut reopened, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular ellipse after reopen");
+}
+
+/// an authored regular ellipse at `[cx, cy]` combined with a circular pattern whose
+/// `center` is given as coordinates `[cx, cy]` drills all `N + 1` holes without double-drilling.
+#[test]
+fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_coordinate_pattern_centre() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hub"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3}));
+    run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [cx, cy], "count": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Hub", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    let mut holes: Vec<[f64; 2]> = (0..3)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 3.0;
+            [cx + radius * a.cos(), cy + radius * a.sin()]
+        })
+        .collect();
+    holes.push([cx, cy]);
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular ellipse + coordinate pattern centre");
+}
+
+/// a construction ellipse (via `construction: true` or `sketch.construction`) centred
+/// on the circular pattern's centre (whether named `"e1.center"` or given as `[cx, cy]`) drills
+/// only the `N` outer holes and leaves the centre solid, symmetric with construction bolt circles.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_construction_ellipse_pattern_centre() {
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    let holes: Vec<[f64; 2]> = (0..3)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 3.0;
+            [cx + radius * a.cos(), cy + radius * a.sin()]
+        })
+        .collect();
+
+    for (label, ctor_flag, toggle_via_cmd, named_center) in [
+        ("construction:true + e1.center", true, false, true),
+        ("construction:true + [cx, cy]", true, false, false),
+        ("sketch.construction + e1.center", false, true, true),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hub"}));
+        let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3, "construction": ctor_flag}));
+        let ell_id = ell["curves"][0].as_str().unwrap();
+        if toggle_via_cmd {
+            run(&mut s, "sketch.construction", json!({"curves": [ell_id], "value": true}));
+        }
+        run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+        let center = if named_center { json!(format!("{ell_id}.center")) } else { json!([cx, cy]) };
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": center, "count": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Hub", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{label}");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, label);
+        assert!(solid_at(&s, cx, cy, 5.0), "{label}: construction ellipse centre ({cx}, {cy}) must remain solid");
+    }
+}
+
+/// when a construction bolt circle (`construction: true`) sits at `[cx, cy]` and outer
+/// circles are patterned around `"bcd.center"`, `solid.hole` with `sketch` alone drills only the `N` outer holes.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_construction_bolt_circle_pattern_centre() {
+    let mut s = Session::default();
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx, cy], "radius": radius, "construction": true, "id": "bcd"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [cx + radius, cy], "radius": 2, "id": "bolt"}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["bolt"], "center": "bcd.center", "count": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Circles", "diameter": diameter, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    let holes: Vec<[f64; 2]> = (0..3)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 3.0;
+            [cx + radius * a.cos(), cy + radius * a.sin()]
+        })
+        .collect();
+    assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "construction bcd + bolts");
+    assert!(solid_at(&s, cx, cy, 5.0), "construction bolt-circle centre ({cx}, {cy}) must remain solid");
+}
+
+/// a sketch containing only patterned lines around `[cx, cy]` has no hole sites, so
+/// `solid.hole` with `sketch` alone must return an error rather than drilling `[cx, cy]`.
+#[test]
+fn a_hole_on_a_sketch_alone_with_only_patterned_lines_errors() {
+    let mut s = Session::default();
+    let (cx, cy) = (20.0, 20.0);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+    run(&mut s, "sketch.line", json!({"points": [[28, 18], [32, 22]], "ids": ["l1"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["l1"], "center": [cx, cy], "count": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err = s.execute("solid.hole", &json!({"sketch": "Lines", "diameter": 4, "name": "H"})).unwrap_err().to_string();
+    assert!(!err.is_empty(), "expected error when no hole points exist");
+    let (v, _) = measure_volume_and_com(&mut s);
+    assert!((v - 24_000.0).abs() < 1e-6, "plate volume must be untouched: {v}");
+    assert!(solid_at(&s, cx, cy, 5.0), "pattern centre ({cx}, {cy}) must remain solid");
+}
+
+/// on a circular flange face (where `auto_project_face` projects the circular rim and its
+/// centre point), `solid.hole` with `sketch` alone skips both the pattern's centre and any
+/// coincident projected/construction reference centre, while still drilling an authored regular hub circle.
+#[test]
+fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_pattern_centres() {
+    let (cyl_r, height, bolt_r, diameter): (f64, f64, f64, f64) = (30.0, 10.0, 18.0, 4.0);
+    let v_cyl = std::f64::consts::PI * cyl_r * cyl_r * height;
+    let v_hole = std::f64::consts::PI * (diameter * 0.5).powi(2) * height;
+
+    // 1. Pattern centred on the auto-projected circular face's rim centre ("c1.center").
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [bolt_r, 0], "radius": 2, "id": "bolt"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["bolt"], "center": "c1.center", "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Bolts", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "");
+        let (v, _) = measure_volume_and_com(&mut s);
+        assert!((v - (v_cyl - 4.0 * v_hole)).abs() < 1.0, "c1.center pattern: {v:.4} vs {:.4}", v_cyl - 4.0 * v_hole);
+        assert!(solid_at(&s, 0.0, 0.0, 5.0), "flange centre (0, 0) must remain solid");
+    }
+
+    // 2. Pattern centred on [0, 0] coordinates over the auto-projected circular face.
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [bolt_r, 0], "radius": 2, "id": "bolt"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["bolt"], "center": [0, 0], "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Bolts", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "");
+        let (v, _) = measure_volume_and_com(&mut s);
+        assert!((v - (v_cyl - 4.0 * v_hole)).abs() < 1.0, "[0, 0] pattern on circular face: {v:.4} vs {:.4}", v_cyl - 4.0 * v_hole);
+        assert!(solid_at(&s, 0.0, 0.0, 5.0), "flange centre (0, 0) must remain solid");
+    }
+
+    // 3. Authored regular hub circle at "c1.center" + outer bolt pattern around "c1.center" drills N + 1 = 5 holes.
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
+        run(&mut s, "sketch.circle.center", json!({"center": "c1.center", "radius": 2, "id": "hub"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [bolt_r, 0], "radius": 2, "id": "bolt"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["bolt"], "center": "c1.center", "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Bolts", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "");
+        let (v, _) = measure_volume_and_com(&mut s);
+        assert!((v - (v_cyl - 5.0 * v_hole)).abs() < 1.0, "authored hub + bolts: {v:.4} vs {:.4}", v_cyl - 5.0 * v_hole);
+        assert!(!solid_at(&s, 0.0, 0.0, 5.0), "authored hub hole at (0, 0) must drill");
+    }
+}
+
+/// on a circular flange face, an authored regular ellipse centred on the
+/// auto-projected rim centre (`"c1.center"`) with an outer bolt pattern around `"c1.center"` drills
+/// `N + 1` holes, whereas a construction ellipse at `"c1.center"` drills only the `N` outer holes.
+#[test]
+fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_drills_regular_ellipse_at_rim_centre() {
+    let (cyl_r, height, bolt_r, diameter): (f64, f64, f64, f64) = (30.0, 10.0, 18.0, 4.0);
+    let v_cyl = std::f64::consts::PI * cyl_r * cyl_r * height;
+    let v_hole = std::f64::consts::PI * (diameter * 0.5).powi(2) * height;
+
+    for (label, construction, expected_holes, centre_must_be_solid) in
+        [("authored regular ellipse on c1.center", false, 5.0, false), ("construction ellipse on c1.center", true, 4.0, true)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
+        let ell = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [4, 0], "minor_radius": 3, "construction": construction}));
+        let ell_id = ell["curves"][0].as_str().unwrap();
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{ell_id}.center"), "b": "c1.center"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [bolt_r, 0], "radius": 2, "id": "bolt"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["bolt"], "center": "c1.center", "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "Bolts", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{label}");
+        let (v, _) = measure_volume_and_com(&mut s);
+        let v_expected = v_cyl - expected_holes * v_hole;
+        assert!((v - v_expected).abs() < 1.0, "{label}: volume {v:.4} vs analytical {v_expected:.4}");
+        for [bx, by] in [[bolt_r, 0.0], [0.0, bolt_r], [-bolt_r, 0.0], [0.0, -bolt_r]] {
+            assert!(!solid_at(&s, bx, by, 5.0), "{label}: expected outer bolt hole at ({bx}, {by})");
+        }
+        assert_eq!(solid_at(&s, 0.0, 0.0, 5.0), centre_must_be_solid, "{label}: flange centre (0, 0) solid state mismatch");
+    }
+}
+
+/// an authored regular ellipse concentric with an arc (`sketch.arc.center_point`
+/// with `center: "e1.center"`, construction or regular) still drills its centre hole when
+/// `solid.hole` runs with `sketch` alone — matching `sketch.circle.center` parity, across
+/// `edit.undo`/`edit.redo` and JSON save/reopen.
+#[test]
+fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc() {
+    let (cx, cy, diameter) = (20.0, 20.0, 4.0);
+    let holes = [[cx, cy]];
+
+    // Parity baseline: circle concentric with a construction or regular arc drills its centre.
+    for (label, arc_construction) in [("circle + construction arc", true), ("circle + regular arc", false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [cx, cy], "radius": 3, "id": "c1"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": "c1.center", "start": [30, 20], "sweep": 90, "construction": arc_construction}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "S", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{label}");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, label);
+    }
+
+    for (label, arc_construction) in [("ellipse + construction arc", true), ("ellipse + regular arc", false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [25, 20], "minor_radius": 3}));
+        let ell_id = ell["curves"][0].as_str().unwrap();
+        assert_eq!(ell_id, "e1");
+        run(
+            &mut s,
+            "sketch.arc.center_point",
+            json!({"center": format!("{ell_id}.center"), "start": [30, 20], "sweep": 90, "construction": arc_construction}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "S", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{label}");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, label);
+
+        run(&mut s, "edit.undo", json!({}));
+        let (v_undone, _) = measure_volume_and_com(&mut s);
+        assert!((v_undone - 24_000.0).abs() < 1e-6, "{label}: undo must restore plate volume: {v_undone}");
+        assert!(solid_at(&s, cx, cy, 5.0), "{label}: undo must restore solid at ({cx}, {cy})");
+
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(said(&s, "H"), "", "{label} after redo");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after redo"));
+
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(said(&reopened, "H"), "", "{label} after reopen");
+        assert_plate_with_through_holes(&mut reopened, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after reopen"));
+    }
+}
+
+/// an authored regular ellipse concentric with an arc (`center: "e1.center"`) and a
+/// circular pattern centred on `"e1.center"` or `[cx, cy]` drills all `N + 1` holes (all `N`
+/// patterned holes plus the hub hole), across undo/redo and JSON save/reopen.
+#[test]
+fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc_at_pattern_centre() {
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    let holes = [[cx + radius, cy], [cx, cy + radius], [cx - radius, cy], [cx, cy - radius], [cx, cy]];
+
+    for (label, arc_construction, named_pattern_center) in [
+        ("construction arc + e1.center pattern", true, true),
+        ("regular arc + e1.center pattern", false, true),
+        ("construction arc + [cx, cy] pattern", true, false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3}));
+        let ell_id = ell["curves"][0].as_str().unwrap();
+        assert_eq!(ell_id, "e1");
+        run(
+            &mut s,
+            "sketch.arc.center_point",
+            json!({"center": format!("{ell_id}.center"), "start": [38, 22], "sweep": 90, "construction": arc_construction}),
+        );
+        run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+        let pattern_center = if named_pattern_center { json!(format!("{ell_id}.center")) } else { json!([cx, cy]) };
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": pattern_center, "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "S", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{label}");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, label);
+
+        run(&mut s, "edit.undo", json!({}));
+        let (v_undone, _) = measure_volume_and_com(&mut s);
+        assert!((v_undone - 24_000.0).abs() < 1e-6, "{label}: undo must restore plate volume: {v_undone}");
+        assert!(solid_at(&s, cx, cy, 5.0) && solid_at(&s, cx + radius, cy, 5.0), "{label}: undo must restore solid at all hole sites");
+
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(said(&s, "H"), "", "{label} after redo");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after redo"));
+
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(said(&reopened, "H"), "", "{label} after reopen");
+        assert_plate_with_through_holes(&mut reopened, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after reopen"));
+    }
+}
+
+/// Negative control: a construction ellipse (via `construction: true` or
+/// `sketch.construction`) concentric with an arc (`center: "e1.center"`) and a circular pattern
+/// around `"e1.center"` still skips the hub and drills only the `N` patterned holes.
+#[test]
+fn a_hole_on_a_sketch_alone_skips_construction_ellipse_concentric_with_arc_at_pattern_centre() {
+    let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
+    let holes = [[cx + radius, cy], [cx, cy + radius], [cx - radius, cy], [cx, cy - radius]];
+
+    for (label, ctor_flag, toggle_via_cmd) in
+        [("construction:true + concentric arc + e1.center", true, false), ("sketch.construction + concentric arc + e1.center", false, true)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3, "construction": ctor_flag}));
+        let ell_id = ell["curves"][0].as_str().unwrap();
+        assert_eq!(ell_id, "e1");
+        if toggle_via_cmd {
+            run(&mut s, "sketch.construction", json!({"curves": [ell_id], "value": true}));
+        }
+        run(&mut s, "sketch.arc.center_point", json!({"center": format!("{ell_id}.center"), "start": [38, 22], "sweep": 90, "construction": true}));
+        run(&mut s, "sketch.point", json!({"point": [cx + radius, cy], "id": "seed"}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": format!("{ell_id}.center"), "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.hole", json!({"sketch": "S", "diameter": diameter, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "{label}");
+        assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, label);
+        assert!(solid_at(&s, cx, cy, 5.0), "{label}: construction ellipse centre ({cx}, {cy}) must remain solid");
+    }
+}
+
 #[test]
 fn sketch_under_the_part_counterbore_and_four_points() {
     let one = std::f64::consts::PI * 36.0 * 3.0 + std::f64::consts::PI * 9.0 * 7.0;
@@ -853,7 +1422,7 @@ fn a_hole_on_a_face_another_part_touches_drills_the_part_it_names() {
 
 /// #12066: a design saved with that hole's direction pointing into the Block (as older builds
 /// saved it) drills the Plate when it is opened: the direction is mirrored into the Plate's face,
-/// as format 18 does for one taken from a thin plate's far side.
+/// as a design saved before an explicit direction was kept does for one taken from a thin plate's far side.
 #[test]
 fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened() {
     let mut s = Session::default();
@@ -862,7 +1431,7 @@ fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened()
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let hole = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "H").unwrap();
     hole["direction"] = json!([1.0, 0.0, 0.0]);
-    let mut opened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut opened = saved_as(&saved, OLD_FORMAT);
     assert!((hole_direction(&opened, "H").x - 1.0).abs() < 1e-9, "the design keeps the direction it was saved with");
     assert_eq!(said(&opened, "H"), "");
     plate_drilled_through(&mut opened);
@@ -894,7 +1463,7 @@ fn a_hole_placed_on_another_parts_face_drills_its_own_part_behind_it() {
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let hole = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "H").unwrap();
     hole["direction"] = json!([0.0, 0.0, 1.0]);
-    let mut opened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut opened = saved_as(&saved, OLD_FORMAT);
     assert!(hole_direction(&opened, "H").z > 0.999);
     drilled_base_only(&mut opened);
 }
@@ -1399,4 +1968,929 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     drill(&mut s, &ids, json!({"depth": 4}));
     near(base - volume(&mut s), pi() * 25.0 * 4.0);
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && solid_at(&s, 20.0, 20.0, 16.0));
+}
+
+/// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
+/// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
+fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, flip: bool) -> (Session, f64) {
+    let mut s = Session::default();
+    let (a0, a1) = (-63.0_f64.to_radians(), -45.0_f64.to_radians());
+    let (r_in, r_out) = (988.0_f64, 1000.0 + eps);
+    let pt = |r: f64, a: f64| [r * a.cos(), r * a.sin()];
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -85.0, "name": "Sector"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": pt(r_in, a0), "sweep": 18.0, "id": "inner"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": pt(r_out, a0), "sweep": 18.0, "id": "outer"}));
+    run(&mut s, "sketch.line", json!({"points": ["inner.start", "outer.start"]}));
+    run(&mut s, "sketch.line", json!({"points": ["inner.end", "outer.end"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["inner"], "type": "radius", "value": r_in}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["outer"], "type": "radius", "value": r_out}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mid = 0.5 * (a0 + a1);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "Sector",
+            "profiles": [{"point": pt(0.5 * (r_in + r_out), mid)}],
+            "distance": 90.0,
+            "operation": "new",
+            "body_name": "SectorBody",
+        }),
+    );
+    {
+        let state = s.model.state();
+        let has_outer_radius = state
+            .body("SectorBody")
+            .unwrap()
+            .body
+            .record()
+            .faces
+            .iter()
+            .any(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { radius, .. } if (radius - r_out).abs() < 1e-10));
+        assert!(has_outer_radius, "eps = {eps:e}: outer cylindrical face did not keep radius {r_out}");
+    }
+    let base_vol = body_volume(&mut s, "SectorBody");
+
+    let theta = -60.95_f64.to_radians();
+    let (c, sn) = (theta.cos(), theta.sin());
+    let x_dir = if inward_plane_normal { [sn, -c, 0.0] } else { [-sn, c, 0.0] };
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane": {"origin": [1000.0 * c, 1000.0 * sn, 0.0], "x_dir": x_dir, "y_dir": [0.0, 0.0, 1.0]},
+            "name": "HolePts",
+        }),
+    );
+    run(&mut s, "sketch.point", json!({"point": [0.0, -20.0], "id": "p1"}));
+    run(&mut s, "sketch.point", json!({"point": [0.0, -60.0], "id": "p2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "sketch": "HolePts",
+            "points": ["p1", "p2"],
+            "type": "countersink",
+            "diameter": 6.6,
+            "cs_diameter": 12.4,
+            "cs_angle": "90 deg",
+            "flip": flip,
+            "targets": ["SectorBody"],
+            "name": "Hole",
+        }),
+    );
+    (s, base_vol)
+}
+
+/// Countersunk holes sketched on a plane tangent to a cylindrical face succeed and preserve
+/// continuous removed volume when the cylinder protrudes past the sketch plane by sub-tolerance
+/// amounts (1e-9 .. 1e-6 mm) as well as below and above the tolerance band.
+#[test]
+fn countersunk_hole_on_plane_tangent_to_cylinder_succeeds_across_tolerance_band() {
+    let bore_area_two = 2.0 * pi() * 3.3 * 3.3;
+    let (mut ref_s, ref_base) = ring_sector_with_tangent_countersink(0.0, false, false);
+    assert_eq!(said(&ref_s, "Hole"), "");
+    let ref_removed = ref_base - body_volume(&mut ref_s, "SectorBody");
+    assert!((ref_removed - 1045.483).abs() < 0.5, "reference removed volume {ref_removed} mm³");
+
+    // Outward tangent plane normal across the full negative, sub-tolerance, and positive sweep.
+    for eps in [-1e-7, 0.0, 1e-9, 1e-8, 3e-8, 6.3e-8, 1e-7, 4e-7, 1e-6, 0.1] {
+        let (mut s, base_vol) = ring_sector_with_tangent_countersink(eps, false, false);
+        assert_eq!(said(&s, "Hole"), "", "outward normal eps = {eps:e}");
+        {
+            let state = s.model.state();
+            let body = &state.body("SectorBody").unwrap().body;
+            assert!(body.validity().is_empty(), "outward normal eps = {eps:e}: {:?}", body.validity());
+        }
+        let removed = base_vol - body_volume(&mut s, "SectorBody");
+        let expected = ref_removed + bore_area_two * eps;
+        assert!((removed - expected).abs() < 0.05, "outward normal eps = {eps:e}: removed {removed:.6} mm³, expected {expected:.6} mm³");
+    }
+
+    // Inward tangent plane normal across the sub-tolerance band (drilling inward from the outer face).
+    for eps in [-1e-7, 0.0, 1e-9, 1e-8, 3e-8, 6.3e-8, 1e-7, 4e-7, 1e-6] {
+        let (mut s, base_vol) = ring_sector_with_tangent_countersink(eps, true, false);
+        assert_eq!(said(&s, "Hole"), "", "inward normal eps = {eps:e}");
+        {
+            let state = s.model.state();
+            let body = &state.body("SectorBody").unwrap().body;
+            assert!(body.validity().is_empty(), "inward normal eps = {eps:e}: {:?}", body.validity());
+        }
+        let removed = base_vol - body_volume(&mut s, "SectorBody");
+        let expected = ref_removed + bore_area_two * eps;
+        assert!((removed - expected).abs() < 0.05, "inward normal eps = {eps:e}: removed {removed:.6} mm³, expected {expected:.6} mm³");
+    }
+}
+
+/// Flipping a countersunk hole sketched on a plane tangent to a cylindrical face (so it drills away
+/// from the cylinder into air) succeeds cleanly across the sub-tolerance band instead of failing in
+/// boolean radial-sector culling.
+#[test]
+fn countersunk_hole_on_plane_tangent_to_cylinder_with_flip_succeeds_across_tolerance_band() {
+    for inward in [false, true] {
+        for eps in [0.0, 1e-9, 1e-8, 6.3e-8, 4e-7] {
+            let (mut s, base_vol) = ring_sector_with_tangent_countersink(eps, inward, true);
+            {
+                let id = s.doc.find_feature("Hole").unwrap().id;
+                let res = s.model.result(id).unwrap();
+                assert!(res.error.is_none(), "inward={inward} eps={eps:e}: {:?}", res.error);
+                assert!(
+                    res.warning.as_deref().is_some_and(|w| w.contains("remove no material")),
+                    "inward={inward} eps={eps:e}: expected no-material warning, got {:?}",
+                    res.warning
+                );
+                let state = s.model.state();
+                let body = &state.body("SectorBody").unwrap().body;
+                assert!(body.validity().is_empty(), "inward={inward} eps={eps:e}: {:?}", body.validity());
+            }
+            let after_vol = body_volume(&mut s, "SectorBody");
+            assert!((after_vol - base_vol).abs() < 1e-3, "inward={inward} eps={eps:e}: flipped hole changed volume {base_vol} -> {after_vol}");
+        }
+    }
+}
+
+/// A 20 x 20 x 10 plate (top face at z = 10) with a Ø4 hole at (10, 10) drilled straight down,
+/// `extra` set over its parameters: the plate and the hole's feature (#21556).
+fn plate_with_hole(extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
+    let mut p = json!({"position": [10, 10, 10], "diameter": 4, "name": "Hole"});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    run(&mut s, "solid.hole", p);
+    s
+}
+
+/// The volume the hole of [`plate_with_hole`] took out of the plate.
+fn removed_by(s: &mut Session) -> f64 {
+    4000.0 - volume(s)
+}
+
+/// A hole's depth is measured from the face it enters unless `measure_from` says `position`: the
+/// default and `entry_face` drill alike, and the hole saves nothing for the default (#21556).
+#[test]
+fn a_hole_measures_its_depth_from_the_entry_face_by_default() {
+    let area = std::f64::consts::PI * 4.0;
+    let mut plain = plate_with_hole(json!({"depth": 4}));
+    assert!((removed_by(&mut plain) - area * 4.0).abs() < 0.05, "{}", removed_by(&mut plain));
+    let mut named = plate_with_hole(json!({"depth": 4, "measure_from": "entry_face"}));
+    assert!((removed_by(&mut named) - area * 4.0).abs() < 0.05, "{}", removed_by(&mut named));
+    for s in [&plain, &named] {
+        let kind = serde_json::to_value(&s.doc.find_feature("Hole").unwrap().kind).unwrap();
+        assert!(kind.get("measure_from").is_none(), "the default is not saved: {kind}");
+    }
+    // A position on the face measures the same from the position: nothing to count off.
+    let mut on_face = plate_with_hole(json!({"depth": 4, "measure_from": "position"}));
+    assert!((removed_by(&mut on_face) - area * 4.0).abs() < 0.05, "{}", removed_by(&mut on_face));
+    let kind = serde_json::to_value(&on_face.doc.find_feature("Hole").unwrap().kind).unwrap();
+    assert_eq!(kind["measure_from"], json!("position"), "{kind}");
+}
+
+/// Measured from a position above the face, the hole reaches that much less far into the plate;
+/// from one inside the plate, that much further.
+#[test]
+fn a_hole_measured_from_its_position_counts_its_depth_from_there() {
+    let area = std::f64::consts::PI * 4.0;
+    // 3 mm above the face: 5 from there is 2 into the plate.
+    let mut above = plate_with_hole(json!({"position": [10, 10, 13], "direction": [0, 0, -1], "depth": 5, "measure_from": "position"}));
+    assert_eq!(said(&above, "Hole"), "");
+    assert!((removed_by(&mut above) - area * 2.0).abs() < 0.05, "{}", removed_by(&mut above));
+    assert!(solid_at(&above, 10.0, 10.0, 7.5) && !solid_at(&above, 10.0, 10.0, 8.5), "the hole ends 2 mm below the face");
+    // 2 mm inside the plate: 3 from there is 5 from the face.
+    let mut below = plate_with_hole(json!({"position": [10, 10, 8], "direction": [0, 0, -1], "depth": 3, "measure_from": "position"}));
+    assert_eq!(said(&below, "Hole"), "");
+    assert!((removed_by(&mut below) - area * 5.0).abs() < 0.05, "{}", removed_by(&mut below));
+    assert!(!solid_at(&below, 10.0, 10.0, 5.5) && solid_at(&below, 10.0, 10.0, 4.5), "the hole ends 5 mm below the face");
+}
+
+/// A counterbore's depth is measured from the same place as the hole's.
+#[test]
+fn a_counterbore_measured_from_its_position_counts_its_depth_from_there() {
+    let area = std::f64::consts::PI;
+    // 1 mm above the face: the 3 mm counterbore is 2 deep and the 6 mm hole 5 deep.
+    let mut s = plate_with_hole(json!({
+        "position": [10, 10, 11], "direction": [0, 0, -1], "depth": 6, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3,
+        "measure_from": "position"
+    }));
+    assert_eq!(said(&s, "Hole"), "");
+    let expected = area * 16.0 * 2.0 + area * 4.0 * 3.0;
+    assert!((removed_by(&mut s) - expected).abs() < 0.05, "{} against {expected}", removed_by(&mut s));
+}
+
+/// A depth that ends at or above the face the hole enters drills nothing, and says why; a position
+/// off the face is refused unless the depth is measured from it; `measure_from` takes two values.
+#[test]
+fn a_hole_measured_from_its_position_is_refused_where_it_would_not_enter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
+    let high = json!({"position": [10, 10, 15], "direction": [0, 0, -1], "diameter": 4, "depth": 4, "measure_from": "position", "name": "Hole"});
+    let text = match s.execute("solid.hole", &high) {
+        Err(e) => e.to_string(),
+        Ok(_) => said(&s, "Hole"),
+    };
+    assert!(text.contains("ends at or above the face it enters"), "{text}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
+    let off_face = json!({"position": [10, 10, 13], "direction": [0, 0, -1], "diameter": 4, "depth": 5});
+    assert!(s.execute("solid.hole", &off_face).is_err(), "off the face, measured from the entry face");
+    let wrong = json!({"position": [10, 10, 10], "diameter": 4, "depth": 5, "measure_from": "face"});
+    let e = s.execute("solid.hole", &wrong).unwrap_err().to_string();
+    assert!(e.contains("measure_from"), "{e}");
+    // Reference edges put the centre on the face's plane: not with a position off it.
+    let referenced = json!({
+        "position": [10, 10, 10], "diameter": 4, "depth": 5, "measure_from": "position",
+        "references": [{"edge": [0, 10, 10], "distance": 5}, {"edge": [10, 0, 10], "distance": 5}]
+    });
+    let e = s.execute("solid.hole", &referenced).unwrap_err().to_string();
+    assert!(e.contains("references"), "{e}");
+}
+
+/// Editing a hole measured from its position, the Hole window sends back the entry it shows as
+/// the position: the hole keeps its position and so its depth (#21556).
+#[test]
+fn redefining_a_hole_measured_from_its_position_keeps_its_depth() {
+    let mut s = plate_with_hole(json!({"position": [10, 10, 13], "direction": [0, 0, -1], "depth": 5, "measure_from": "position"}));
+    let area = std::f64::consts::PI * 9.0;
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Hole", "command": "solid.hole", "params": {"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 5}}),
+    );
+    assert_eq!(said(&s, "Hole"), "");
+    assert!((removed_by(&mut s) - area * 2.0).abs() < 0.05, "{}", removed_by(&mut s));
+    let kind = serde_json::to_value(&s.doc.find_feature("Hole").unwrap().kind).unwrap();
+    assert_eq!(kind["measure_from"], json!("position"), "{kind}");
+}
+
+/// The copies of a hole measured from its position each count from where their own position is.
+#[test]
+fn a_pattern_of_a_hole_measured_from_its_position_copies_its_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [8, 10, 13], "direction": [0, 0, -1], "diameter": 4, "depth": 5, "measure_from": "position", "name": "Hole"
+        }),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    let removed = 8000.0 - volume(&mut s);
+    let expected = 3.0 * std::f64::consts::PI * 4.0 * 2.0;
+    assert!((removed - expected).abs() < 0.1, "{removed} against {expected}");
+}
+
+/// A drilled hole whose direction points out of a revolved tube's outer face is mirrored into
+/// that face, for every angle of the plane the tube was turned from. The tube is bore radius 8,
+/// outer radius 17, z from 0 to -10. The hole is diameter 3, depth 12, tip 118 deg, at
+/// (0, -17, -5), direction (0, -1, 0).
+#[test]
+fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
+    let (ro, ri, r) = (17.0_f64, 8.0_f64, 1.5_f64);
+    // Over the disc x² + (z+5)² <= r² (it lies inside z in [-10, 0]), the wall's length along
+    // the axis at x; x = r sin t. That is
+    // V = 4 ∫_0^1.5 (√(17²−x²) − √(8²−x²)) √(1.5²−x²) dx.
+    let n = 20_000;
+    let step = std::f64::consts::PI / n as f64;
+    let v: f64 = (0..n)
+        .map(|i| {
+            let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
+            let x = r * t.sin();
+            let wall = (ro * ro - x * x).sqrt() - (ri * ri - x * x).sqrt();
+            2.0 * r * t.cos() * wall * r * t.cos() * step
+        })
+        .sum();
+    // The 118 deg tip cone has height h = 1.5/tan(59 deg) and volume π·1.5²·h/3. That cone
+    // starts at depth 12, and the inner wall is only 9 mm in, so the cone lies in the bore and
+    // removes nothing (cone term 0).
+    // drilled depth is the equivalent length of a radius-1.5 cylinder equal to the wall
+    // intersection (9.01875 mm). Removed = π·1.5² · drilled_depth + 0.
+    let drilled_depth = v / (std::f64::consts::PI * r * r);
+    let removed = std::f64::consts::PI * r * r * drilled_depth;
+    let tube = std::f64::consts::PI * (ro * ro - ri * ri) * 10.0;
+    let remaining = tube - removed;
+    let mut bad = String::new();
+    for seam in [0.0_f64, 1.0, 30.0, 120.0, 200.0] {
+        let mut s = Session::default();
+        let rad = seam.to_radians();
+        let (c, sn) = (rad.cos(), rad.sin());
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [0.0, 0.0, -1.0], "y_dir": [c, sn, 0.0]}, "name": "Profile"}),
+        );
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0.0, 8.0], "p1": [10.0, 17.0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({
+                "sketch": "Profile",
+                "axis": {"origin": [0.0, 0.0, 0.0], "dir": [0.0, 0.0, -1.0]},
+                "angle": "360 deg",
+                "operation": "new",
+                "body_name": "Main",
+            }),
+        );
+        run(
+            &mut s,
+            "solid.hole",
+            json!({
+                "position": [0.0, -17.0, -5.0],
+                "direction": [0.0, -1.0, 0.0],
+                "diameter": 3,
+                "type": "drilled",
+                "depth": 12,
+                "tip_angle": "118 deg",
+                "name": "Hole",
+            }),
+        );
+        // The outward direction is mirrored only in a design saved before this change.
+        let mut s = saved_before_this_change(&s);
+        let vol = volume(&mut s);
+        let msg = said(&s, "Hole");
+        if (vol - remaining).abs() >= 1e-3 || msg.contains("the hole removes no material") {
+            bad.push_str(&format!("S = {seam}: volume {vol}, expected {remaining}; {msg}\n"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad}");
+}
+
+/// A hole at a cone's apex, where the cone has no normal, with a block whose side face holds the
+/// apex, is as valid as it is without the block: the faces that have a normal decide, and the
+/// apex never refuses the hole. A cone of radius 5 and height 10 (apex (0, 0, 10)), volume
+/// pi 5^2 10 / 3 = 261.80; a block "Under" 10 x 2 x 2 from (-10, -1, 9), volume 40, whose x = 0
+/// face (normal +X) holds the apex; together 301.80. The hole is diameter 1, depth 2 at the apex.
+/// Along +X (out of the block's face, so mirrored in), along -X and with no direction it enters
+/// the block: the block loses the cylinder pi 0.5^2 2 = 1.571 and the cone only a sliver of its
+/// tip (at most the tip above z = 9.5, pi 0.25^2 0.5 / 3 = 0.033): 301.80 - 1.60 = 300.20.
+/// Along +Z the block's face is edge-on (its normal is square to the direction), so the
+/// direction is kept: the cone is not touched and the block loses the half of the cylinder
+/// that lies in x < 0 between z = 10 and its top at z = 11, pi 0.5^2 1 / 2 = 0.393.
+///
+/// By hand for +Z: the block spans x -10..0 and z 9..11; the hole is radius 0.5 from z 10 to 12 on
+/// x = 0, so the block loses half a cylinder of height 1, pi 0.25 / 2 = 0.3927, giving 301.80 -
+/// 0.39 = 301.41. The 300.53 that main gives came from a tilted mesh-facet normal off the cone.
+#[test]
+fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
+    for dir in [Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), None, Some([0.0, 0.0, 1.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 10, "body_name": "Cone"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 2, "height": 2, "corner": [-10, -1, 9], "body_name": "Under"}));
+        let mut hole = json!({"position": [0, 0, 10], "diameter": 1, "depth": 2, "name": "H"});
+        if let Some(d) = dir {
+            hole["direction"] = json!(d);
+        }
+        let before = [body_volume(&mut s, "Cone"), body_volume(&mut s, "Under")];
+        run(&mut s, "solid.hole", hole);
+        // An outward direction is mirrored only in a design saved before this change.
+        let mut s = saved_before_this_change(&s);
+        let cut = [before[0] - body_volume(&mut s, "Cone"), before[1] - body_volume(&mut s, "Under")];
+        if dir == Some([0.0, 0.0, 1.0]) {
+            assert!(cut[0].abs() < 1e-6, "+Z leaves the cone alone: {cut:?}");
+            assert!((cut[1] - std::f64::consts::PI * 0.125).abs() < 1e-3, "+Z cut {cut:?}");
+        } else {
+            assert!((cut[1] - std::f64::consts::PI * 0.25 * 2.0).abs() < 1e-3, "the block loses the cylinder, direction {dir:?}: {cut:?}");
+            assert!(cut[0] > 0.0 && cut[0] < 0.033, "the cone loses a sliver of its tip, direction {dir:?}: {cut:?}");
+            assert!((volume(&mut s) - 300.2).abs() < 0.01, "301.80 - 1.60, direction {dir:?}");
+        }
+    }
+}
+
+// An explicit direction that points away from the face is kept in a design made now: the hole
+// drills where it says, and one that removes nothing says so. A design saved before this change
+// (any format, up to the last folded one, without `format_pending` naming it) still mirrors such
+// a direction into the face, so it keeps the result it had.
+//
+// The part is a 20 x 20 x 10 box (volume 4000 mm³, top at z = 10). The hole is diameter 4
+// (radius 2), depth 5, at (10, 10, 10.01).
+
+const BOX_VOLUME: f64 = 4000.0;
+
+/// The last folded format when this change was written (the newest `v<N>` folder of the design
+/// formats then): a design saved before the change has this number or a lower one. It stays true
+/// after a release folds the change, which lands in a later number.
+const LAST_FORMAT_WITHOUT_THE_CHANGE: u32 = 76;
+
+/// An old design's format: well before that one.
+const OLD_FORMAT: u32 = 17;
+
+fn box_with_hole_going(direction: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 4, "depth": 5, "name": "Hole"}));
+    s
+}
+
+/// The file as a build that had not made this change saved it: tagged `format`, and without the
+/// `format_pending` list a build with pending changes writes (a file keeping it would tell the
+/// reader which changes it already has).
+fn saved_as(file: &Value, format: u32) -> Session {
+    let mut file = file.clone();
+    file["format"] = json!(solidcraft_doc::format::format_string(format));
+    file.as_object_mut().unwrap().remove("format_pending");
+    Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
+}
+
+fn saved_before_this_change(s: &Session) -> Session {
+    saved_as(&serde_json::from_str(&s.doc.to_json()).unwrap(), LAST_FORMAT_WITHOUT_THE_CHANGE)
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// What the drill removes when the away-pointing direction is mirrored into the face: the hole
+/// is a cylinder of radius 2 and depth 5 whose start is 0.01 above the top face. The kernel
+/// treats that 0.01 as lying in the face's plane (within its tolerance), so the bore starts on
+/// the face and cuts the full 5 mm into the part: pi * 2^2 * 5 = 62.83 mm³.
+fn bore() -> f64 {
+    pi() * 2.0 * 2.0 * 5.0
+}
+
+#[test]
+fn an_explicit_direction_away_from_the_face_drills_nothing_and_says_so() {
+    let mut s = box_with_hole_going([0.0, 0.0, 1.0]);
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "the hole drilled into the part: {}", volume(&mut s));
+    assert!(said(&s, "Hole").contains("no material"), "{}", said(&s, "Hole"));
+    let mut back = reopened(&s);
+    assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "reopened: {}", volume(&mut back));
+    assert!(said(&back, "Hole").contains("no material"), "reopened: {}", said(&back, "Hole"));
+    // A design made now marks no hole.
+    let file = s.doc.to_json();
+    assert!(!file.contains("mirror_outward"), "{file}");
+}
+
+/// A tilted direction away from the face is kept too. The bore starts on the face as a disc square
+/// to its axis, tilted 16.7 deg (tan = 0.3) from the face, so it dips under the face in a wedge:
+/// 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³ is all it removes, not the 62.83 of the mirrored bore.
+#[test]
+fn a_tilted_direction_away_from_the_face_removes_only_the_wedge_under_its_start() {
+    let mut s = box_with_hole_going([0.3, 0.0, 1.0]);
+    let wedge = 2.0 / 3.0 * 8.0 * 0.3;
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - wedge).abs() < 0.02, "removed {cut}, expected {wedge}");
+    let mut back = reopened(&s);
+    assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
+}
+
+/// A design saved before this change, whatever its format, still mirrors the direction into the
+/// face, and keeps doing so when saved and opened again.
+#[test]
+fn a_design_saved_before_this_change_still_mirrors_an_away_pointing_direction_into_the_face() {
+    for format in [LAST_FORMAT_WITHOUT_THE_CHANGE, OLD_FORMAT] {
+        for dir in [[0.0, 0.0, 1.0], [0.3, 0.0, 1.0]] {
+            let made_now: Value = serde_json::from_str(&box_with_hole_going(dir).doc.to_json()).unwrap();
+            let mut old = saved_as(&made_now, format);
+            let cut = BOX_VOLUME - volume(&mut old);
+            if dir[0] == 0.0 {
+                assert!((cut - bore()).abs() < 0.05, "format {format}, direction {dir:?}: removed {cut}, expected {}", bore());
+            } else {
+                assert!(cut > 0.0, "format {format}, direction {dir:?}: removed {cut}");
+            }
+            assert_eq!(said(&old, "Hole"), "", "format {format}, direction {dir:?}");
+            // Saved in this build and opened again, it keeps that result.
+            let mut back = reopened(&old);
+            assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6, "format {format}, direction {dir:?} reopened");
+            let mut twice = reopened(&back);
+            assert!((BOX_VOLUME - volume(&mut twice) - cut).abs() < 1e-6, "format {format}, direction {dir:?} reopened twice");
+            assert_eq!(said(&twice, "Hole"), "", "format {format}, direction {dir:?} reopened twice");
+        }
+    }
+}
+
+/// A hole that carries the flag keeps it through Edit Hole.
+#[test]
+fn editing_a_hole_saved_before_this_change_keeps_its_mirroring() {
+    let made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+    let mut old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
+    run(&mut old, "timeline.edit", json!({"feature": "Hole", "set": {"diameter": 6}}));
+    let cut = BOX_VOLUME - volume(&mut old);
+    let expected = pi() * 3.0 * 3.0 * 5.0;
+    assert!((cut - expected).abs() < 0.05, "removed {cut}, expected {expected}");
+    assert!(old.doc.to_json().contains("mirror_outward"));
+}
+
+#[test]
+fn a_direction_into_the_part_drills_the_same_in_every_design() {
+    let mut s = box_with_hole_going([0.0, 0.0, -1.0]);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - bore()).abs() < 0.05, "removed {cut}, expected {}", bore());
+    assert_eq!(said(&s, "Hole"), "");
+    let mut old = saved_before_this_change(&s);
+    assert!((BOX_VOLUME - volume(&mut old) - cut).abs() < 1e-6);
+    let mut back = reopened(&s);
+    assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
+}
+
+/// A tapped hole of the box's top face: M6 with its 5 mm drill, 5 mm deep, from 0.01 above the face.
+fn tapped_hole_going(direction: [f64; 3], modeled: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 5, "depth": 5, "thread": "M6", "modeled": modeled, "name": "Hole"}),
+    );
+    s
+}
+
+/// A tapped hole sent away from the part removes nothing and says so, as the same hole without a
+/// thread does: no wall exists to thread, and that is not an error. Its control pointing into the
+/// part drills the 5 mm drill, pi * 2.5^2 * 5 = 98.175 mm³, and threads it, cosmetically or modelled.
+#[test]
+fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_one() {
+    for modeled in [false, true] {
+        let mut s = tapped_hole_going([0.0, 0.0, 1.0], modeled);
+        let said = said(&s, "Hole");
+        assert!(said.contains("the hole removes no material") && !said.contains("cylindrical"), "modelled {modeled}: {said}");
+        assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "modelled {modeled}: {}", volume(&mut s));
+        let mut back = reopened(&s);
+        assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "modelled {modeled} reopened");
+        assert!(!self::said(&back, "Hole").contains("cylindrical"), "modelled {modeled} reopened: {}", self::said(&back, "Hole"));
+        let mut into = tapped_hole_going([0.0, 0.0, -1.0], modeled);
+        let cut = BOX_VOLUME - volume(&mut into);
+        let expected = pi() * 2.5 * 2.5 * 5.0;
+        assert!(self::said(&into, "Hole").is_empty() && cut > 0.0, "modelled {modeled}: {}", self::said(&into, "Hole"));
+        if !modeled {
+            assert!((cut - expected).abs() < 0.05, "removed {cut}, expected {expected}");
+        }
+    }
+}
+
+/// Where material is removed, a thread that cannot be placed still fails the hole: 50 mm of thread
+/// in a 5 mm hole is refused, never skipped.
+#[test]
+fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    let refused = s
+        .execute(
+            "solid.hole",
+            &json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("thread depth"), "{refused}");
+}
+
+/// The copies of a tapped hole pointing away remove nothing either, and the row says no error; a
+/// redefine of it into the part drills 98.175 mm³, and back away removes nothing again.
+#[test]
+fn a_pattern_and_a_redefine_of_a_tapped_away_hole_behave_as_the_hole_does() {
+    let mut s = tapped_hole_going([0.0, 0.0, 1.0], false);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6, "name": "Row"}));
+    assert!(!said(&s, "Row").contains("cylindrical") && !said(&s, "Hole").contains("cylindrical"), "{} {}", said(&s, "Row"), said(&s, "Hole"));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "{}", volume(&mut s));
+    let mut s = tapped_hole_going([0.0, 0.0, 1.0], false);
+    let hole = |direction: [f64; 3]| {
+        json!({"feature": "Hole", "command": "solid.hole", "params": {
+            "position": [10, 10, 10.01], "direction": direction, "diameter": 5, "depth": 5, "thread": "M6", "name": "Hole"}})
+    };
+    run(&mut s, "timeline.redefine", hole([0.0, 0.0, -1.0]));
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - pi() * 2.5 * 2.5 * 5.0).abs() < 0.05, "into: removed {cut}");
+    assert!(!said(&s, "Hole").contains("cylindrical"), "{}", said(&s, "Hole"));
+    run(&mut s, "timeline.redefine", hole([0.0, 0.0, 1.0]));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "away again: {}", volume(&mut s));
+    assert!(said(&s, "Hole").contains("no material") && !said(&s, "Hole").contains("cylindrical"), "{}", said(&s, "Hole"));
+}
+
+fn saved_away_hole() -> Session {
+    let made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+    saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE)
+}
+
+fn redefined_with(s: &mut Session, direction: [f64; 3], diameter: f64) {
+    let params = json!({"position": [10, 10, 10.01], "direction": direction, "diameter": diameter, "depth": 5, "name": "Hole"});
+    run(s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params}));
+}
+
+/// A hole saved before this change, redefined with the direction it stores, stays as drilled: the
+/// +Z bore mirrored into the part, now r = 3: pi * 3^2 * 5 = 141.372 mm³, flag kept.
+#[test]
+fn redefining_a_saved_hole_with_its_own_direction_keeps_it_as_drilled() {
+    let mut s = saved_away_hole();
+    redefined_with(&mut s, [0.0, 0.0, 1.0], 6.0);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - pi() * 9.0 * 5.0).abs() < 0.05, "removed {cut}");
+    assert!(s.doc.to_json().contains("mirror_outward"));
+    // The Hole window sends no direction of its own change: an edit that names none keeps it too.
+    let params = json!({"position": [10, 10, 10.01], "diameter": 6, "depth": 5, "name": "Hole"});
+    run(&mut s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params}));
+    assert!(s.doc.to_json().contains("mirror_outward"));
+}
+
+/// The same hole redefined with a different direction takes the user's direction as given: tilted
+/// 0.3 away from the face it removes only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3
+/// = 1.6 mm³ (r = 2), not the mirrored bore, and no flag is saved.
+#[test]
+fn redefining_a_saved_hole_with_another_direction_uses_that_direction() {
+    let mut s = saved_away_hole();
+    redefined_with(&mut s, [0.3, 0.0, 1.0], 4.0);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
+    assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// `timeline.edit` follows the same rule: a saved hole given another direction takes it (the 1.6 mm³
+/// wedge of the tilted bore, 2/3 r^3 tan = 2/3 * 8 * 0.3, no flag); given its own direction it stays
+/// as drilled (pi * 2^2 * 5 = 62.83 mm³, flag kept).
+#[test]
+fn editing_a_saved_hole_with_another_direction_uses_it_and_with_its_own_keeps_it() {
+    let mut s = saved_away_hole();
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0, 0, 1]}}));
+    assert!((BOX_VOLUME - volume(&mut s) - bore()).abs() < 0.05);
+    assert!(s.doc.to_json().contains("mirror_outward"));
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0.3, 0, 1]}}));
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
+    assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// An away hole with no scope cuts a body found along its direction, as at the base: a second
+/// body 10x10x5 at z 12..17 above the plate is drilled by a +Z hole from z 10.01, r = 2: it takes
+/// pi * 4 * 3 = 37.70 mm³ (z 12..15); a hole naming the plate in `targets` cuts neither body.
+#[test]
+fn an_away_hole_cuts_another_body_only_when_it_is_not_scoped_to_the_plate() {
+    let build = |targets: Option<&str>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
+        let mut p = json!({"position": [10, 10, 10.01], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"});
+        if let Some(t) = targets {
+            p["targets"] = json!([t]);
+        }
+        run(&mut s, "solid.hole", p);
+        s
+    };
+    let mut free = build(None);
+    let mut scoped = build(Some("Part"));
+    let whole = 4000.0 + 500.0;
+    let taken = whole - volume(&mut free);
+    assert!((taken - pi() * 4.0 * 3.0).abs() < 0.05, "unscoped removed {taken}");
+    assert!((whole - volume(&mut scoped)).abs() < 1e-6, "scoped removed {}", whole - volume(&mut scoped));
+}
+
+/// An oblique counterbore or countersink entering a convex cylindrical face opens the entire
+/// mouth, including the high side where the curved cylinder surface rises above the entry point
+/// (#10696).
+#[test]
+fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
+    let theta = 35.0_f64.to_radians();
+    let (r_cyl, h_cyl) = (20.0_f64, 40.0_f64);
+    let entry = Vec3::new(r_cyl * theta.cos(), r_cyl * theta.sin(), 20.0);
+
+    // 1. Oblique counterbore: exact volume and air on the high (-Y) side of the rim.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": r_cyl, "height": h_cyl, "body_name": "Shaft"}));
+    let base = body_volume(&mut s, "Shaft");
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [entry.x, entry.y, entry.z],
+            "direction": [-1, 0, 0],
+            "type": "counterbore",
+            "diameter": 6,
+            "cb_diameter": 14,
+            "cb_depth": 10,
+            "depth": 18,
+            "name": "CB",
+        }),
+    );
+    assert_eq!(said(&s, "CB"), "");
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    let floor_x = entry.x - 10.0;
+    let n = 10_000;
+    let dy_step = 14.0 / n as f64;
+    let cb_vol: f64 = (0..n)
+        .map(|i| {
+            let dy = -7.0 + (i as f64 + 0.5) * dy_step;
+            let chord_z = 2.0 * (49.0 - dy * dy).sqrt();
+            let x_surf = (r_cyl * r_cyl - (entry.y + dy).powi(2)).sqrt();
+            chord_z * (x_surf - floor_x) * dy_step
+        })
+        .sum();
+    let expected = cb_vol + pi() * 9.0 * 8.0;
+    let cut = base - body_volume(&mut s, "Shaft");
+    assert!((cut - expected).abs() < 0.05, "counterbore removed {cut} mm³, expected {expected} mm³");
+    assert!(!solid_at(&s, 18.5, 5.0, 20.0) && !solid_at(&s, 19.0, 6.0, 20.0), "high side of counterbore mouth must be open");
+    assert!(!solid_at(&s, 2.0, entry.y, 20.0) && solid_at(&s, -3.0, entry.y, 20.0));
+
+    // 2. Oblique countersink: high (-Y) side of the rim opens cleanly as well.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": r_cyl, "height": h_cyl, "body_name": "Shaft"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [entry.x, entry.y, entry.z],
+            "direction": [-1, 0, 0],
+            "type": "countersink",
+            "diameter": 6,
+            "cs_diameter": 14,
+            "cs_angle": "90 deg",
+            "depth": 18,
+            "name": "CS",
+        }),
+    );
+    assert_eq!(said(&s, "CS"), "");
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 18.5, 5.0, 20.0) && !solid_at(&s, 19.0, 6.0, 20.0), "high side of countersink mouth must be open");
+    assert!(!solid_at(&s, 2.0, entry.y, 20.0) && solid_at(&s, -3.0, entry.y, 20.0));
+}
+
+/// #10696 (concave cylinder bore): a radial hole or counterbore drilled outward from inside a
+/// tube's bore opens the rising concave wall around the mouth cleanly without leaving `bore:top`
+/// lips, and without cutting the opposite wall of the bore even on a long tube.
+#[test]
+fn radial_hole_and_counterbore_from_concave_tube_bore_open_mouth_lips() {
+    let (r_out, r_in) = (15.0_f64, 5.0_f64);
+    let make_tube = |s: &mut Session, height: f64| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r_in}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r_out}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Rings", "distance": height, "body_name": "Tube"}));
+    };
+
+    // 1. Exact #10696 tube bore repro: R15 / Ø10 tube, Ø8 radial hole from bore wall.
+    let mut s = Session::default();
+    make_tube(&mut s, 30.0);
+    let base = body_volume(&mut s, "Tube");
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 15], "direction": [1, 0, 0], "diameter": 8, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
+    let n = 20_000;
+    let dy_step = 8.0 / n as f64;
+    let expected: f64 = (0..n)
+        .map(|i| {
+            let y = -4.0 + (i as f64 + 0.5) * dy_step;
+            let chord_z = 2.0 * (16.0 - y * y).sqrt();
+            let len_x = (r_out * r_out - y * y).sqrt() - (r_in * r_in - y * y).sqrt();
+            chord_z * len_x * dy_step
+        })
+        .sum();
+    let cut = base - body_volume(&mut s, "Tube");
+    assert!((cut - expected).abs() < 0.05, "removed {cut} mm³, expected {expected} mm³");
+    for (x, y, z) in [(4.5, 3.8, 15.0), (4.5, -3.8, 15.0), (4.5, 0.0, 18.8), (4.5, 0.0, 11.2)] {
+        assert!(!solid_at(&s, x, y, z), "mouth lip remained at ({x}, {y}, {z})");
+    }
+    assert!(solid_at(&s, -10.0, 0.0, 15.0), "opposite wall of tube stays solid");
+
+    // 2. Concave counterbore from inside the bore: rim lips open cleanly.
+    let mut s = Session::default();
+    make_tube(&mut s, 30.0);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [5, 0, 15],
+            "direction": [1, 0, 0],
+            "type": "counterbore",
+            "diameter": 4,
+            "cb_diameter": 8,
+            "cb_depth": 4,
+            "depth": 10,
+            "name": "CB",
+        }),
+    );
+    assert_eq!(said(&s, "CB"), "");
+    assert!(!solid_at(&s, 4.5, 3.8, 15.0) && !solid_at(&s, 4.5, -3.8, 15.0) && !solid_at(&s, 11.0, 0.0, 15.0));
+    assert!(solid_at(&s, -10.0, 0.0, 15.0));
+
+    // 3. Long tube (size * 0.01 + rise > 2 * R_in): run-on still protects the opposite bore wall.
+    let mut s = Session::default();
+    make_tube(&mut s, 900.0);
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 450], "direction": [1, 0, 0], "diameter": 8, "name": "Long"}));
+    assert_eq!(said(&s, "Long"), "");
+    assert!(!solid_at(&s, 4.5, 3.8, 450.0) && !solid_at(&s, 4.5, -3.8, 450.0));
+    assert!(solid_at(&s, -5.5, 0.0, 450.0), "opposite wall of long tube must remain uncut");
+}
+
+/// #10696 (concave inside fillet): holes drilled into a stepped block's R5 inside fillet—both
+/// along the fillet normal and straight down into the curved arc—open the mouth lips cleanly.
+#[test]
+fn holes_into_concave_inside_fillet_open_mouth_lips() {
+    let make_bracket = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Bracket"}));
+        run(s, "solid.box", json!({"corner": [0, 0, 10], "length": 15, "width": 40, "height": 15, "operation": "join", "targets": ["Bracket"]}));
+        run(s, "solid.fillet", json!({"edges": [[15, 20, 10]], "radius": 5, "body": "Bracket"}));
+    };
+
+    // 1. Ø6 hole along the 45° fillet normal (center of R5 arc is (20, z=15)).
+    let mut s = Session::default();
+    make_bracket(&mut s);
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [20.0 - 5.0 * s2, 20.0, 15.0 - 5.0 * s2],
+            "direction": [-s2, 0.0, -s2],
+            "diameter": 6,
+            "depth": 8,
+            "name": "Norm",
+        }),
+    );
+    assert_eq!(said(&s, "Norm"), "");
+    assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
+    for deg in [15.0_f64, 75.0] {
+        let a = deg.to_radians();
+        assert!(!solid_at(&s, 20.0 - 5.2 * a.sin(), 20.0, 15.0 - 5.2 * a.cos()), "fillet lip at {deg}° remained");
+    }
+    assert!(solid_at(&s, 10.0, 20.0, 5.0));
+
+    // 2. Ø4 hole straight down into the fillet at 30° from vertical (high lip on -X side).
+    let mut s = Session::default();
+    make_bracket(&mut s);
+    let a30 = 30.0_f64.to_radians();
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [20.0 - 5.0 * a30.sin(), 20.0, 15.0 - 5.0 * a30.cos()],
+            "direction": [0, 0, -1],
+            "diameter": 4,
+            "depth": 8,
+            "name": "Down",
+        }),
+    );
+    assert_eq!(said(&s, "Down"), "");
+    assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 15.7, 20.0, 12.1), "high side lip of fillet mouth must be open");
+    assert!(!solid_at(&s, 17.5, 20.0, 5.0) && solid_at(&s, 17.5, 20.0, 1.0));
+}
+
+/// An overhanging flange above a curved entry face—whether a separate body or an upper arm of the
+/// same body—is kept uncut while the hole opens the curved entry face cleanly.
+#[test]
+fn overhanging_flange_above_curved_entry_face_stays_uncut() {
+    // 1. Separate flange inside a concave tube bore above the radial hole mouth, within the
+    // default run-on column of a tall tube (`low = 2.4 mm > rise = 2.0 mm`).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 400, "body_name": "Tube"}));
+    run(&mut s, "solid.box", json!({"corner": [1.5, -10, 180], "length": 1.1, "width": 20, "height": 40, "operation": "new", "body_name": "Flange"}));
+    let flange_vol = body_volume(&mut s, "Flange");
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 200], "direction": [1, 0, 0], "diameter": 8, "targets": ["Tube", "Flange"], "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    near(body_volume(&mut s, "Flange"), flange_vol);
+    assert!(!solid_at(&s, 4.5, 3.8, 200.0) && !solid_at(&s, 4.5, -3.8, 200.0));
+
+    // 2. Same-body C-bracket: R5 inside fillet on the lower arm, overhanging flange at z = 21..26
+    // above it, wide enough that the default run-on column reaches the upper flange.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -250, 0], "length": 30, "width": 500, "height": 15, "body_name": "Bracket"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-10, -250, 15], "length": 10, "width": 500, "height": 11, "operation": "join", "targets": ["Bracket"]}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [0, -250, 21], "length": 20, "width": 500, "height": 5, "operation": "join", "targets": ["Bracket"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5, "body": "Bracket"}));
+    let a30 = 30.0_f64.to_radians();
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [5.0 - 5.0 * a30.sin(), 0.0, 20.0 - 5.0 * a30.cos()],
+            "direction": [0, 0, -1],
+            "diameter": 4,
+            "depth": 8,
+            "name": "H",
+        }),
+    );
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 0.7, 0.0, 17.1), "fillet mouth lip must be open");
+    assert!(!solid_at(&s, 2.5, 0.0, 10.0));
+    assert!(solid_at(&s, 2.5, 0.0, 23.0), "overhanging upper flange on same body must stay uncut");
+}
+
+/// When a radial hole from inside a bore is wide enough that its run-on column spans across to
+/// the opposite bore wall while still connected around the bore perimeter, the opposite bore wall
+/// stays uncut and the entry mouth lips open cleanly.
+#[test]
+fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 600, "body_name": "Tube"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 0, 300], "direction": [1, 0, 0], "diameter": 10, "depth": 4, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
+    assert!(!solid_at(&s, 3.0, 4.2, 300.0) && !solid_at(&s, 3.0, -4.2, 300.0), "entry lips must be open");
+    assert!(!solid_at(&s, 7.0, 0.0, 300.0), "hole bore must be drilled into entry wall");
+    assert!(solid_at(&s, -5.5, 0.0, 300.0), "opposite bore wall must stay uncut");
 }

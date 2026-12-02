@@ -310,6 +310,14 @@ fn construct<'a>(st: &'a ModelState, name: &str) -> Result<&'a ConstructGeom> {
     st.construct.iter().find(|c| c.name == name).map(|c| &c.geom).ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
 }
 
+/// The body and face a face reference picks, as the model is now.
+pub(crate) fn face_pick<'a>(st: &'a ModelState, g: &GeoRef) -> Result<(&'a ModelBody, usize)> {
+    match g {
+        GeoRef::Face { at, name } => face_of(st, *at, name).map(|(b, i, _)| (b, i)),
+        _ => Err(bad("pick a face")),
+    }
+}
+
 /// The face picked: (body, face index, point on it). A face picked with a name is the face the
 /// name finds, or the reference fails, asking for it to be picked again.
 fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec3)> {
@@ -358,7 +366,12 @@ fn edge_points(st: &ModelState, at: Vec3, name: &Option<String>) -> Result<Vec<V
 fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec<Vec3>)> {
     let mut at = at;
     if let Some(n) = name {
-        at = bodies(st).find_map(|b| crate::naming::find_edge(b, n, at).ok()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+        // Bodies one feature made share edge names (a frame's members): the named edge nearest the pick.
+        let pick = at;
+        at = bodies(st)
+            .filter_map(|b| crate::naming::find_edge(b, n, pick).ok())
+            .min_by(|p, q| p.dist(pick).total_cmp(&q.dist(pick)))
+            .ok_or_else(|| DocError::reselect(n.as_str()))?;
     }
     let mut best: Option<(f64, &ModelBody, usize, Vec<Vec3>)> = None;
     for b in bodies(st) {
@@ -490,11 +503,9 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
             // it, so a vertex took that edge's end (#8650).
             bodies(st).find_map(|b| {
                 let hit = crate::name_lookup::locate_edge(b, n, at).ok()?;
-                let rec = b.body.record();
-                let edge = rec.edges.get(hit.edge)?;
-                let [v0, v1] = edge.vertices;
-                let p0 = rec.vertices.get(v0 as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))?;
-                let p1 = rec.vertices.get(v1 as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))?;
+                let [v0, v1] = b.body.topology().edge_vertices(hit.edge)?;
+                let p0 = b.body.vertex_point(v0 as usize)?;
+                let p1 = b.body.vertex_point(v1 as usize)?;
                 Some((std::ptr::from_ref(b), hit.edge, [p0, p1]))
             })
         })
@@ -870,11 +881,80 @@ pub fn model_axis(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
 }
 
 /// Coil's model axis. Keep the index of a named edge even when its pick is on a shared vertex.
+/// A flat end face starts the coil at its centre, growing along its outward normal
+/// ([`coil_end_face`]); other faces and edges give their axis as [`model_axis`] does.
 pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
+    if let GeoRef::Face { at, name } = geo
+        && let Some((centre, normal, _)) = coil_end_face(st, *at, name)?
+    {
+        return Ok((centre, normal));
+    }
     let GeoRef::Edge { at, name: Some(name) } = geo else { return model_axis(st, geo) };
     let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
     let points = indexed_edge_points(body, hit.edge).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, hit.edge, &points)?)
+}
+
+/// A Coil started on a flat face: the face's centre, its outward normal and the diameter of the
+/// largest whole circle among its edges (a cylinder's end, a boss's top). The centre is that
+/// circle's centre, or the face's area centroid when no edge of it is a whole circle. `None` when
+/// the face is not flat.
+pub fn coil_end_face(st: &ModelState, at: Vec3, name: &Option<String>) -> Result<Option<(Vec3, Vec3, Option<f64>)>> {
+    let (b, fi, _) = face_of(st, at, name)?;
+    let Some(FaceSurface::Plane { normal, .. }) = kernel::face_surface(&b.body, fi) else { return Ok(None) };
+    let circle = kernel::face_edge_indices(&b.body, fi)
+        .into_iter()
+        .filter_map(|edge| kernel::edge_circle(&b.body, edge))
+        .filter(|c| c.angle >= std::f64::consts::TAU - 1e-9 && c.radius > 0.0 && c.center.is_finite())
+        .max_by(|a, b| a.radius.total_cmp(&b.radius));
+    let centre = match circle {
+        Some(c) => c.center,
+        None => {
+            let tol = (b.body.size() * 2e-3).max(1e-3);
+            let faces = b.body.faces(tol).map_err(|e| bad(format!("the face has no centre: {e}")))?;
+            faces
+                .into_iter()
+                .find(|f| f.index == fi && f.area > 0.0 && f.centroid.is_finite())
+                .map(|f| f.centroid)
+                .ok_or_else(|| bad("the face has no centre"))?
+        }
+    };
+    Ok(Some((centre, *normal, circle.map(|c| 2.0 * c.radius))))
+}
+
+/// The diameter a Coil's picked edge or face gives it when the coil has no `diameter` of its own:
+/// a circular edge's, a cylinder face's, or a flat end face's largest whole circle
+/// ([`coil_end_face`]). `None` for any other pick.
+pub fn coil_model_diameter(st: &ModelState, geo: &GeoRef) -> Result<Option<f64>> {
+    match geo {
+        GeoRef::Edge { at, name: Some(name) } => {
+            let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+            Ok(kernel::edge_circle(&body.body, hit.edge).map(|c| 2.0 * c.radius))
+        }
+        GeoRef::Edge { at, name } => {
+            let (b, i, _) = edge_pick(st, *at, name)?;
+            Ok(kernel::edge_circle(&b.body, i).map(|c| 2.0 * c.radius))
+        }
+        GeoRef::Face { at, name } => {
+            if let Some((_, _, d)) = coil_end_face(st, *at, name)? {
+                return Ok(d);
+            }
+            let (b, fi, _) = face_of(st, *at, name)?;
+            Ok(match kernel::face_surface(&b.body, fi) {
+                Some(FaceSurface::Cylinder { radius, .. }) => Some(2.0 * radius),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// [`coil_model_diameter`] for an edge picked on a placed component (its size is the same in
+/// any placement).
+pub fn coil_placed_edge_diameter(doc: &Document, st: &ModelState, geo: &GeoRef) -> Result<Option<f64>> {
+    let GeoRef::PlacedEdge { body, path, at, name, .. } = geo else { return Ok(None) };
+    let (body, _, hit) = placed_edge(doc, st, body.as_ref(), path, *at, name)?;
+    Ok(kernel::edge_circle(&body.body, hit.edge).map(|c| 2.0 * c.radius))
 }
 
 fn oriented_axis((origin, direction): (Vec3, Vec3)) -> Result<(Vec3, Vec3)> {
@@ -963,6 +1043,15 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             _ => Err(bad(format!("`{name}` is not an axis"))),
         },
         _ => Err(bad("pick an edge, line or axis")),
+    }
+}
+
+/// The plane of a verified planar B-rep face at `at` (rejects curved faces and mesh bodies).
+pub fn planar_face_plane(st: &ModelState, at: Vec3) -> Result<Plane> {
+    let (b, fi, _) = face_of(st, at, &None)?;
+    match kernel::face_surface(&b.body, fi) {
+        Some(FaceSurface::Plane { normal, point }) => Plane::from_normal(point, normal).ok_or_else(|| bad("degenerate face")),
+        _ => Err(bad("the face is not planar")),
     }
 }
 
@@ -1206,7 +1295,8 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
             let (b, fi, _) = face_of(ctx.st, *at, name)?;
             Ok(kernel::face_surface(&b.body, fi).map_or(Touched::Face(b, fi), Touched::Surface))
         }
-        GeoRef::Plane { .. } => {
+        // A construction or origin plane, or a component's origin plane (#23006).
+        GeoRef::Plane { .. } | GeoRef::Datum { .. } => {
             let pl = plane(ctx, g)?;
             Ok(Touched::Surface(FaceSurface::Plane { normal: pl.normal().unit().ok_or_else(|| bad("degenerate plane"))?, point: pl.origin }))
         }
@@ -1336,10 +1426,14 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             let (o, dir) = plane_plane(&pa, &pb).ok_or_else(|| bad("two of the planes are parallel"))?;
             line_plane(o, dir, &pc).ok_or_else(|| bad("the planes don't meet in a point"))
         }
-        PointDef::EdgeAndPlane { edge, plane: p } => {
-            let (o, dir) = line(ctx, edge)?;
-            line_plane(o, dir, &plane(ctx, p)?).ok_or_else(|| bad("the edge is parallel to the plane"))
-        }
+        PointDef::EdgeAndPlane { edge, plane: p } => match line(ctx, edge) {
+            Ok((o, dir)) => line_plane(o, dir, &plane(ctx, p)?).ok_or_else(|| bad("the edge is parallel to the plane")),
+            // A sketch curve or model edge that is no line and has no axis meets the plane itself.
+            Err(e) => match curve_pieces(ctx, edge)? {
+                pieces if pieces.is_empty() => Err(e),
+                pieces => curve_plane(&pieces, &plane(ctx, p)?),
+            },
+        },
         PointDef::AlongPath { path, t } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             along(ctx, path, t).map(|(p, _)| p)
@@ -1357,6 +1451,46 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
     }
 }
 
+/// The exact curves of a picked sketch curve or model edge, each over its interval; none for a
+/// curve held only as points or as a 3D sketch arc or fit-point spline without them.
+fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurve>> {
+    Ok(match g {
+        GeoRef::SketchCurve { sketch, curve } => {
+            let ss = ctx.st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+            match ss.sketch.wires.iter().find(|wire| wire.id == *curve) {
+                Some(wire) => wire.control_curve().map_or_else(|| wire.exact.clone(), |c| vec![c]),
+                None => {
+                    let ci = ss.sketch.curve_index(curve).ok_or_else(|| DocError::Unknown(format!("curve `{curve}`")))?;
+                    crate::project::sketch_curves(ss, ci)
+                }
+            }
+        }
+        GeoRef::Edge { at, name } => {
+            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let edge = b.body.record().edges.get(i);
+            edge.map(|e| solidcraft_sketch::WireCurve { curve: e.parameters().clone(), interval: e.interval }).into_iter().collect()
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// Where a curve crosses or touches a plane, when it does so at one point only.
+fn curve_plane(pieces: &[solidcraft_sketch::WireCurve], p: &Plane) -> Result<Vec3> {
+    let failed = |e: kernel::curves::CurveRefused| bad(e.to_string());
+    for piece in pieces {
+        match kernel::curves::plane_section(&piece.curve, piece.interval, p).map_err(failed)? {
+            kernel::curves::PlaneSection::Meets { in_plane, .. } if in_plane.is_empty() => {}
+            _ => return Err(bad("the curve lies in the plane, or part of it does")),
+        }
+    }
+    let refs: Vec<_> = pieces.iter().map(|piece| (&piece.curve, piece.interval)).collect();
+    match kernel::curves::piece_plane_crossings(&refs, p).map_err(failed)?.as_slice() {
+        [q] => Ok(p.to_world(*q)),
+        [] => Err(bad("the curve does not cross the plane")),
+        _ => Err(bad("the curve crosses the plane more than once")),
+    }
+}
+
 fn line_plane(o: Vec3, d: Vec3, p: &Plane) -> Option<Vec3> {
     let n = p.normal();
     let den = d.dot(n);
@@ -1366,6 +1500,18 @@ fn line_plane(o: Vec3, d: Vec3, p: &Plane) -> Option<Vec3> {
     Some(o + d * ((p.origin - o).dot(n) / den))
 }
 
+/// Drop `at` onto the plane midway between two parallel planes. `None` when they are not
+/// parallel; the bisector of planes that meet is the midplane constructor's, below.
+pub(crate) fn midway(a: (Vec3, Vec3), b: (Vec3, Vec3), at: Vec3) -> Option<Vec3> {
+    let (pa, na) = a;
+    let (pb, nb) = b;
+    // Measure both levels from `at`. `square_plane_offset` also checks that the normals are
+    // parallel.
+    let a = kernel::affine::square_plane_offset(&crate::IDENTITY, (pa - at).into(), na.into(), nb.into()).ok()??;
+    let b = kernel::affine::distance_along(at.into(), nb.into(), pb.into());
+    Some(at + nb * a.midpoint(b))
+}
+
 /// Planes built from model geometry (the `PlaneRef` kinds that need the model).
 pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
     let degenerate = || bad("degenerate plane");
@@ -1373,10 +1519,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
         PlaneRef::Midplane { a, b, old_frame } => {
             let (pa, pb) = (plane(ctx, a)?, plane(ctx, b)?);
             let (na, nb) = (pa.normal(), pb.normal());
-            if na.cross(nb).len() < 1e-9 {
-                // Parallel: half way between them.
-                let half = nb * ((pb.origin - pa.origin).dot(nb) * 0.5);
-                let center = pa.origin + half;
+            if let Some(center) = midway((pa.origin, na), (pb.origin, nb), pa.origin) {
                 // A design saved before the midplane took a world plane's frame keeps the
                 // frame it was saved with: the first plane's own origin and axes (#18260).
                 if *old_frame {
