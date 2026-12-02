@@ -2290,6 +2290,7 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (inspect_exec, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.inspect", "params": {}}));
     let (inspect_direct, _) = crate::control::ControlRequest::new("document.inspect", json!({}));
     let (bodies_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "body.list", "params": {}}));
+    let (comp_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.list", "params": {}}));
     let (doc_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
@@ -2297,12 +2298,14 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&inspect_exec));
     assert!(crate::control_job::is_read_only_request(&inspect_direct));
     assert!(crate::control_job::is_read_only_request(&bodies_list));
+    assert!(crate::control_job::is_read_only_request(&comp_list));
     assert!(crate::control_job::is_read_only_request(&doc_list));
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
 
     assert!(!w.app.request_must_hold(&inspect_exec, true, false));
     assert!(!w.app.request_must_hold(&bodies_list, true, false));
+    assert!(!w.app.request_must_hold(&comp_list, true, false));
     assert!(w.app.request_must_hold(&mutate_box, true, false));
     assert!(w.app.request_must_hold(&open_req, true, false));
 }

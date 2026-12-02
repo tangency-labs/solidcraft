@@ -307,7 +307,10 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
     match req.method.as_str() {
         "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
         "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
-        "engine.execute" | "command" => executed(&req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| {
+        "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, _)| {
+            let Some(id) = spec_id(command) else {
+                return true;
+            };
             READ_ON_A_COPY.contains(&id)
                 || matches!(
                     id,
@@ -317,11 +320,9 @@ pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
                         | "doc.info"
                         | "engine.commands"
                         | "engine.describe"
-                        | "body.list"
                         | "body.topology"
                         | "component.list"
                         | "component.links"
-                        | "sketch.list"
                         | "feature.list"
                         | "timeline.list"
                         | "parameter.list"
