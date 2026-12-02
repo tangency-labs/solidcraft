@@ -4626,6 +4626,62 @@ fn replay_entry(entry: &Path, e: &Value) -> Value {
     })
 }
 
+/// Two bands on one torus can have different trims and identical surface charts. A rim's
+/// new chart must stay distinct from the other band's so the shell can restore each seam.
+#[test]
+fn a_notched_torus_band_leaves_another_bands_seam_in_place() {
+    use solidcore::offset::shell_seams::{placement, Leave, Placement};
+    use solidcore::topology::brep::seam_turn::turn_seam;
+
+    let entry = corpus().join("shell/25115-shell-half-torus-notched-at-its-seam.json");
+    let e = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    let record: Record =
+        serde_json::from_value(records(&entry, &e).remove("b12").unwrap()).unwrap();
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    // The plane clears the top of the notch at 0.25, producing intact bands beside it.
+    let plane = Tool {
+        surface: RecordSurface::Plane {
+            origin: [0.0, 0.0, 0.30],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-502.0, 502.0]; 2],
+    };
+    let (bands, _) = split_faces(&body, &order, &[0], &[plane]).unwrap().unwrap();
+    let (record, _) = bands.to_record().unwrap();
+    let mut k = solidcore::Kernel {
+        fixes: solidcraft_fixes::solidcraft_fixes(),
+        ..Default::default()
+    };
+    let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let mut notched = None;
+    let mut intact = None;
+    for f in order.faces {
+        match placement(&k, &mut b, f).unwrap() {
+            Placement::Turn(preferred) => notched = Some((f, preferred)),
+            Placement::Leave(Leave::NoHole)
+                if matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    solidcore::surface::surface::SurfaceKind::Torus(_)
+                ) =>
+            {
+                intact = Some(f);
+            }
+            Placement::Leave(_) => {}
+        }
+    }
+    let (f, occupied) = notched.unwrap();
+    turn_seam(&mut k, &mut b, intact.unwrap(), *occupied.clone()).unwrap();
+    let Placement::Turn(clear) = placement(&k, &mut b, f).unwrap() else {
+        panic!("the notched rim still has room for a meridian");
+    };
+    assert!(!clear.approx_eq(&k, &occupied).unwrap());
+    assert!(!clear
+        .approx_eq(&k, b.face(f).unwrap().surface.as_ref().unwrap())
+        .unwrap());
+}
+
 /// #655 / #710: the tangent bore seam's two chamfers (the corpus case
 /// `fillets/14283-chamfer-tangent-bore-edges`, #20026) build and grade. Their rails share the
 /// seam's end vertices, which is what sets them apart from the square-to-circle loft's creases:

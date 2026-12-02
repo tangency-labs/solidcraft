@@ -6947,6 +6947,115 @@ fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
     assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
 }
 
+/// The volume a round notch of radius `r` takes out of a torus of ring radius `ring` and tube
+/// radius `tube`: the notch's axis is parallel to the torus's and passes through its outer
+/// equator, and the notch is cut from the equator's plane to one side, deeper than the tube. At
+/// the distance rho from the torus's axis the notch covers the angle
+/// 2 acos((rho² + b² − r²) / (2 rho b)), b = ring + tube the equator's radius, over the tube's
+/// half height sqrt(tube² − (rho − ring)²). The integral over rho from b − r to b, by the
+/// midpoint rule in t, rho = b − r (1 − cos t) / 2 (the integrand ends in a square root at
+/// both ends).
+#[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
+fn notch_in_a_torus_s_equator(ring: f64, tube: f64, r: f64) -> f64 {
+    let b = ring + tube;
+    let n = 20_000;
+    let mut v = 0.0;
+    for i in 0..n {
+        let t = (f64::from(i) + 0.5) * PI / f64::from(n);
+        let rho = b - r * (1.0 - det::cos(t)) / 2.0;
+        let cover = 2.0 * det::acos(((rho * rho + b * b - r * r) / (2.0 * rho * b)).min(1.0));
+        let height = (tube * tube - det::powi(rho - ring, 2)).max(0.0).sqrt();
+        v += height * rho * cover * r * det::sin(t) / 2.0;
+    }
+    v * PI / f64::from(n)
+}
+
+/// tangency-labs/solidcraft#19261: a whole torus of radii 1.8 and 0.6 as SolidCraft revolves
+/// it (about −z, from the profile circle's outer point: the seam meridian in the xz plane on
+/// +x, the other seam the outer equator), and a round notch of radius 0.07 cut 0.3 deep under
+/// the equator's plane, its axis through the outer equator at the arc length 0.07 + `d` from
+/// the seam, on either side of it; both through their records, as SolidCraft hands them on.
+/// The notch's wall lies 2.4 sin((0.07 + d) / 2.4) − 0.07 = d − 9.93e-6 from the seam
+/// meridian's plane: it crosses the seam for d = 1e-6 and 5e-6, and passes it without meeting
+/// it 7.14e-8 away for d = 1e-5, 1.01e-5 for 2e-5 and 4.0e-5 for 5e-5. At d = 1e-5 the
+/// torus's intersection with the wall runs beside the seam, 7.14e-8 from it at its nearest
+/// (0.035 under the equator), and reaches the equator 7.5e-6 from the seam's end there.
+///
+/// There the surface intersection took the seam's nearest point to the wall, within its
+/// approximation tolerance of the wall, for a point of the curve: as a start point the trace
+/// passed through (the wall on the side the torus's parameter ends at), or as the end of a
+/// trace that stopped there as at a boundary (the other side). The cut's edge then lay on the
+/// seam in the face's parameters where the intersection never is, and the check refused the
+/// result ("Face crosses Seam", face test 29). A trace now has a point on a seam only where
+/// the intersection does.
+///
+/// The notch is deeper than the tube under its whole footprint (the tube's half height there
+/// is at most sqrt(0.6² − 0.53²) = 0.281), so it takes [`notch_in_a_torus_s_equator`] out of
+/// the torus's 2 π² 1.8 0.6², wherever on the equator it is: V = 12.7896771. Three faces: the
+/// torus, the notch's wall and its top in the equator's plane.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
+    all_fixes();
+    let (ring, tube, r, depth) = (1.8, 0.6, 0.07, 0.3);
+    let rim = ring + tube;
+    let want = 2.0 * PI * PI * ring * tube * tube - notch_in_a_torus_s_equator(ring, tube, r);
+    assert!((want - 12.789_677_1).abs() < 5e-8, "{want}");
+    let torus = || {
+        let profile = [Curve::Arc {
+            center: [ring, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: tube,
+            start: 0.0,
+            end: TAU,
+        }];
+        revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap()
+    };
+    // the notch as SolidCraft extrudes its sketch circle: the wall's seam on +x of its axis
+    let notch = |x: f64, y: f64| {
+        let circle = [Curve::Arc {
+            center: [x, y, -depth],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            depth,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    for d in [1e-6, 5e-6, 1e-5, 2e-5, 5e-5] {
+        for side in [1.0, -1.0] {
+            let (sin, cos) = det::sin_cos((r + d) / rim);
+            let (x, y) = (rim * cos, rim * sin);
+            let cut = boolean(
+                round_tripped(&torus()),
+                round_tripped(&notch(x, side * y)),
+                BooleanOp::Subtract,
+            )
+            .unwrap_or_else(|e| panic!("d {d} side {side}: {e:?}"))
+            .unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "d {d} side {side}: {}", report.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "d {d} side {side}");
+            assert_eq!(cut.counts().unwrap()[0], 3, "d {d} side {side}");
+            let v = volume(&cut);
+            assert!(
+                (v - want).abs() <= 1e-8 * want,
+                "d {d} side {side}: {v} vs {want}"
+            );
+        }
+    }
+}
+
 /// SolidCraft #24635: a tilted sketch extrusion cuts the tube close to its seam.
 /// In the cutter's circular cross section, each axial interval runs through the
 /// radial wall from `sqrt(36 − z²)` to `sqrt(144 − z²)`, divided
