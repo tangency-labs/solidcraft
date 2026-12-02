@@ -1251,6 +1251,23 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
         let [line] = written.as_slice() else { panic!("from {from}: {} cylinders", written.len()) };
         let r: f64 = line.rsplit(',').next().unwrap().trim_end_matches([')', ';']).parse().unwrap();
         assert!((r - radius).abs() <= 16.0 * f64::EPSILON * radius, "from {from}: radius {r}");
+
+        // The whole file reads back as the strip: one face on the form that winds as far, with as
+        // many edges and vertices (`one_solid` checks the record, each edge on its face too).
+        let body =
+            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+        let again = one_solid(&p21::parse(&text).unwrap());
+        assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");
+        let [back] = again.brep.faces.as_slice() else { panic!("from {from}: {} faces read back", again.brep.faces.len()) };
+        assert!(matches!(back.surface, BSurface::RationalSpline { .. }), "from {from}");
+        assert_eq!(back.domain[0][1] - back.domain[0][0], 10.0, "from {from}");
+        // Its area is the strip's: 0.5 high all along 2.5 turns of the cylinder, so
+        // 0.5 * radius * 5 pi (the helices' pieces are symmetric, see `rising_quarters`).
+        let area = 0.5 * radius * 5.0 * PI;
+        let (body, _) = solidcore_ops::body::Body::from_record(&again.brep, false).unwrap();
+        let mass = body.mass_properties(1e-6).unwrap();
+        assert!((mass.area - area).abs() < 1e-3 * area, "from {from}: area {} for {area}", mass.area);
     }
 }
 
