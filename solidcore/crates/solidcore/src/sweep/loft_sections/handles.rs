@@ -22,7 +22,7 @@ use crate::math::{det, Vec3};
 /// the first.
 #[must_use]
 pub fn outline_lengths(points: &[[f64; 3]]) -> (Vec<f64>, bool) {
-    let mut lengths = Vec::with_capacity(points.len());
+    let mut lengths = Vec::new();
     let mut sum = 0.0;
     let mut last: Option<Vec3> = None;
     for p in points.iter().map(|p| Vec3::from_array(*p)) {
@@ -56,7 +56,7 @@ fn outline_point(points: &[[f64; 3]], lengths: &[f64], s: f64) -> Option<Vec3> {
         .min(n - 2);
     let (a, b) = (*lengths.get(i)?, *lengths.get(i + 1)?);
     let t = if b > a {
-        ((s - a) / (b - a)).max(0.0).min(1.0)
+        ((s - a) / (b - a)).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -80,7 +80,7 @@ pub fn outline_place(points: &[[f64; 3]], lengths: &[f64], point: [f64; 3]) -> f
         let ab = b - a;
         let len2 = ab.dot(ab);
         let t = if len2 > 0.0 {
-            ((p - a).dot(ab) / len2).max(0.0).min(1.0)
+            ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -161,12 +161,19 @@ pub fn end_arrows(given: &EndArrowsGiven) -> Option<EndArrows> {
         (None, None) if !outline.is_empty() => towards_other(unit(turn)?),
         (None, None) => return None,
     };
-    let tangent = given.tangent.map(Vec3::from_array).and_then(unit).or_else(|| {
-        let (points, lengths) = (&given.outline, &given.lengths);
-        let s = outline_place(points, lengths, given.foot);
-        let span = lengths.last().copied().unwrap_or(0.0) * 0.001;
-        unit(outline_point(points, lengths, s + span)? - outline_point(points, lengths, s - span)?)
-    });
+    let tangent = given
+        .tangent
+        .map(Vec3::from_array)
+        .and_then(unit)
+        .or_else(|| {
+            let (points, lengths) = (&given.outline, &given.lengths);
+            let s = outline_place(points, lengths, given.foot);
+            let span = lengths.last().copied().unwrap_or(0.0) * 0.001;
+            unit(
+                outline_point(points, lengths, s + span)?
+                    - outline_point(points, lengths, s - span)?,
+            )
+        });
     let outward = given.outward.map(Vec3::from_array).and_then(unit);
     let side = match (tangent.and_then(|t| unit(t.cross(direction))), outward) {
         (Some(s), Some(out)) => Some(if s.dot(out) < 0.0 { -s } else { s }),
@@ -263,11 +270,23 @@ mod tests {
         assert!(side[0].abs() < 1e-12 && (side[1] + 1.0).abs() < 1e-12 && side[2].abs() < 1e-12);
         let looking = [1.0, 0.0, 0.0];
         let at = |p: [f64; 3]| {
-            arrow_angle([p[0] - 10.0, p[1], p[2]], looking, given.foot, arrows.direction, side)
+            arrow_angle(
+                [p[0] - 10.0, p[1], p[2]],
+                looking,
+                given.foot,
+                arrows.direction,
+                side,
+            )
         };
         assert!(at([0.0, -2.0, 0.0]).expect("on the side").abs() < 1e-9);
         assert!((at([0.0, -1.0, -1.0]).expect("up the arrow") + 90.0).abs() < 1e-9);
-        let along = arrow_angle([0.0; 3], [0.0, 1.0, 0.0], given.foot, arrows.direction, side);
+        let along = arrow_angle(
+            [0.0; 3],
+            [0.0, 1.0, 0.0],
+            given.foot,
+            arrows.direction,
+            side,
+        );
         assert_eq!(along, None);
     }
 }

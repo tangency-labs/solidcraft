@@ -16282,7 +16282,7 @@ fn feature_tools_with_constructor(
             } else {
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
-                    secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss: *ss, segs: r.outer.segs.as_slice() }).collect();
+                    secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
