@@ -6078,6 +6078,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "component.move_features",
     "component.relink",
     "drawing.sketch.create",
+    "note.add",
     "occurrence.properties",
     "select.filter",
     "select.mode",
