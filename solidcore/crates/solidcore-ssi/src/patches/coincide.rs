@@ -11,12 +11,12 @@
 //! boundary if it must, where the exact surface goes on), and its parameters
 //! are compared with the patch's domain. No distance decides anything.
 
-use crate::field::{relate_field, Field, Relation};
-use crate::intersect::{CurvePoint, Param};
-use crate::invert::Side;
-use crate::patch::Patch;
-use crate::piece::{dot, norm, sub, Piece, V3};
-use crate::Error;
+use crate::patches::field::{relate_field, Field, Relation};
+use crate::patches::intersect::{CurvePoint, Param};
+use crate::patches::invert::Side;
+use crate::patches::patch::Patch;
+use crate::patches::piece::{dot, norm, sub, Piece, V3};
+use crate::patches::Error;
 
 /// Sampling of an edge: the longest chord and the largest sag between chord and curve.
 pub(crate) struct Spacing {

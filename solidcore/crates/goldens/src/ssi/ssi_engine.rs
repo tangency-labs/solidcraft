@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use ::solidcore_ssi_core::{densify, intersect_bodies, shapes, Intersection, Options, Patch};
+use ::solidcore_ssi::patches::{densify, intersect_bodies, shapes, Intersection, Options, Patch};
 
 use super::case::{SsiCase, SurfaceSpec};
 use super::raw::{RawCurve, RawOutput, SM_SUCCESS};

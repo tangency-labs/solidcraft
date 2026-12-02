@@ -25,15 +25,15 @@
 
 use std::f64::consts::TAU;
 
-use crate::algebraic::{Algebraic, Fitter};
-use crate::field::Field;
-use crate::geom3::{Frame, V3 as Exact3};
-use crate::intersect::{Curve, CurvePoint, Param};
-use crate::invert::Side;
-use crate::patch::Patch;
-use crate::piece::{add, cross, dot, norm, scale, sub, Piece, V3};
-use crate::surface3::Surf;
-use crate::Error;
+use crate::patches::algebraic::{Algebraic, Fitter};
+use crate::patches::field::Field;
+use crate::patches::geom3::{Frame, V3 as Exact3};
+use crate::patches::intersect::{Curve, CurvePoint, Param};
+use crate::patches::invert::Side;
+use crate::patches::patch::Patch;
+use crate::patches::piece::{add, cross, dot, norm, scale, sub, Piece, V3};
+use crate::patches::surface3::Surf;
+use crate::patches::Error;
 use solidcore::math::det;
 
 /// What the closed forms take from the run.

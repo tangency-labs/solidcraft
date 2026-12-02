@@ -31,7 +31,7 @@ use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use solidcore::surface::surface::Surface;
-use solidcore_ssi_core::{CurvePoint, Intersection, Patch};
+use crate::patches::{CurvePoint, Intersection, Patch};
 
 use crate::Error;
 use solidcore::math::det;
@@ -598,7 +598,7 @@ fn seam_step(
 /// pass through the crossings and meetings `ssi` reports, as the corpus's branches do.
 fn runs(
     pair: &Pair<'_>,
-    curve: &solidcore_ssi_core::Curve,
+    curve: &crate::patches::Curve,
     domains: &Domains,
     tol: f64,
 ) -> Vec<Vec<Node>> {

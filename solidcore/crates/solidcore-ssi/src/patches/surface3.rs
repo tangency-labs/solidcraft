@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use crate::geom3::{clamp, insert_knot, Frame, V3};
+use crate::patches::geom3::{clamp, insert_knot, Frame, V3};
 use solidcore::math::det;
 
 /// An exact surface: analytic in its frame, or a rational B-spline surface.

@@ -12,11 +12,11 @@
 
 use std::cell::Cell;
 
-use crate::geom3::{Frame, V3};
-use crate::surface3::Surf;
+use crate::patches::geom3::{Frame, V3};
+use crate::patches::surface3::Surf;
 
-use crate::algebraic::Algebraic;
-use crate::piece::Piece;
+use crate::patches::algebraic::Algebraic;
+use crate::patches::piece::Piece;
 use solidcore::math::det;
 
 /// A tensor Bernstein polynomial of degree (du, dv), coefficient (i, j) at i * (dv + 1) + j.
@@ -743,7 +743,7 @@ impl Field<'_> {
                 [f.x, f.y, f.z]
             }
             Field::Algebraic(form) => form.foot(p),
-            Field::Local(piece, dir) => crate::taylor::ray(piece, *dir, p, (0.5, 0.5, 0.0))
+            Field::Local(piece, dir) => crate::patches::taylor::ray(piece, *dir, p, (0.5, 0.5, 0.0))
                 .map_or([f64::NAN; 3], |(_, _, l)| {
                     [p[0] + l * dir[0], p[1] + l * dir[1], p[2] + l * dir[2]]
                 }),

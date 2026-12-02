@@ -24,13 +24,13 @@
 //! Points of the other patch Q come from inverting each point onto Q
 //! (`invert::Side`), and Q's domain clips the curves.
 
-use crate::coincide::{sample_points, Spacing};
-use crate::field::{casteljau, elevate1, roots, split1, Bern, Field};
-use crate::intersect::{CurvePoint, Param};
-use crate::invert::Side;
-use crate::patch::Patch;
-use crate::piece::{box_of, boxes_apart, cross, dot, norm, sub, Piece, V3};
-use crate::Error;
+use crate::patches::coincide::{sample_points, Spacing};
+use crate::patches::field::{casteljau, elevate1, roots, split1, Bern, Field};
+use crate::patches::intersect::{CurvePoint, Param};
+use crate::patches::invert::Side;
+use crate::patches::patch::Patch;
+use crate::patches::piece::{box_of, boxes_apart, cross, dot, norm, sub, Piece, V3};
+use crate::patches::Error;
 use solidcore::math::det;
 
 /// What the field path takes from the run.
@@ -225,12 +225,12 @@ pub(crate) fn trace_local(
     side: &Side,
     settings: &Settings,
 ) -> Option<(Vec<Vec<CurvePoint>>, Vec<CurvePoint>, Vec<V3>)> {
-    let dir = crate::taylor::normal(a, 0.5, 0.5);
+    let dir = crate::patches::taylor::normal(a, 0.5, 0.5);
     let start = [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
         .iter()
-        .find_map(|&(u, v)| crate::taylor::separation(a, b, dir, (0.5, 0.5), (u, v, 0.0)))?;
+        .find_map(|&(u, v)| crate::patches::taylor::separation(a, b, dir, (0.5, 0.5), (u, v, 0.0)))?;
     let grown = (-GROW, 1.0 + GROW, -GROW, 1.0 + GROW);
-    let local = crate::taylor::local_field(a, b, dir, grown, start, LOCAL_ORDER)?;
+    let local = crate::patches::taylor::local_field(a, b, dir, grown, start, LOCAL_ORDER)?;
     let (lo, hi) = (GROW / (1.0 + 2.0 * GROW), (1.0 + GROW) / (1.0 + 2.0 * GROW));
     let g = local.g.restrict(lo, hi, lo, hi);
     // The value's band as the cells' scale; the derivatives' at each cell's width.
@@ -1959,7 +1959,7 @@ impl Emit<'_> {
     /// (s, t) polished onto the intersection for a local field, as it is otherwise.
     fn placed(&self, at: (f64, f64)) -> (f64, f64) {
         match self.local {
-            Some((b, dir)) => crate::taylor::polish(self.piece, b, dir, at),
+            Some((b, dir)) => crate::patches::taylor::polish(self.piece, b, dir, at),
             None => at,
         }
     }
@@ -2018,7 +2018,7 @@ impl Emit<'_> {
         b: &Piece,
         dir: V3,
     ) -> Option<(CurvePoint, f64, (f64, f64))> {
-        let (u, v, l) = crate::taylor::ray(b, dir, p, (0.5, 0.5, 0.0))?;
+        let (u, v, l) = crate::patches::taylor::ray(b, dir, p, (0.5, 0.5, 0.0))?;
         let quv = (b.u0 + u * (b.u1 - b.u0), b.v0 + v * (b.v1 - b.v0));
         let d = self.side.domain;
         let (su, sv) = (d[1] - d[0], d[3] - d[2]);

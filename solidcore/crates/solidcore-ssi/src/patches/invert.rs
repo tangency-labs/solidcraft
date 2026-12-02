@@ -4,13 +4,13 @@
 //! comes from a hint (the previous point along a curve) or, failing that, from
 //! `ImplicitCAM`'s certified closest point.
 
-use crate::geom3::V3 as Exact3;
-use crate::surface3::NurbsSurf;
+use crate::patches::geom3::V3 as Exact3;
+use crate::patches::surface3::NurbsSurf;
 
-use crate::patch::Patch;
-use crate::piece::{cross, dot, norm, sub, Piece, V3};
-use crate::small::{solve_regularized, System};
-use crate::Error;
+use crate::patches::patch::Patch;
+use crate::patches::piece::{cross, dot, norm, sub, Piece, V3};
+use crate::patches::small::{solve_regularized, System};
+use crate::patches::Error;
 
 /// A knot rectangle: [u0, u1] x [v0, v1].
 type Rect = (f64, f64, f64, f64);

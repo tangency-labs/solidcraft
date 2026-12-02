@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use solidcore::math::det;
-use solidcore_ssi_core::piece::{norm, sub, V3};
-use solidcore_ssi_core::{intersect_bodies, shapes, Intersection, Options, Patch};
+use solidcore_ssi::patches::piece::{norm, sub, V3};
+use solidcore_ssi::patches::{intersect_bodies, shapes, Intersection, Options, Patch};
 
 const S: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
@@ -173,7 +173,7 @@ fn two_exact_spheres_meet_in_the_circle_x_one_half_across_both_seams_and_every_s
     // Seen from outside A, B's inside lies to the left: T × nA points out of B.
     let (first, second) = (curve.points[0].p, curve.points[1].p);
     let t = sub(second, first);
-    let right = solidcore_ssi_core::piece::cross(t, first);
+    let right = solidcore_ssi::patches::piece::cross(t, first);
     assert!(right[0] < 0.0, "moving right on A leaves B, toward -x");
 }
 
@@ -260,7 +260,7 @@ fn free_form_surfaces_that_touch_meet_at_their_one_point() {
 
 /// A square on the plane z = height, with the plane as its analytic surface.
 fn square_on_plane(corner: [f64; 2], side: f64, height: f64) -> Patch {
-    use solidcore_ssi_core::geom3::{Frame, V3 as Exact3};
+    use solidcore_ssi::patches::geom3::{Frame, V3 as Exact3};
     let mut patch = square(
         [corner[0], corner[1], height],
         [side, 0.0, 0.0],
@@ -271,7 +271,7 @@ fn square_on_plane(corner: [f64; 2], side: f64, height: f64) -> Patch {
         x: Exact3::new(1.0, 0.0, 0.0),
         z: Exact3::new(0.0, 0.0, 1.0),
     };
-    patch.analytic = Some(solidcore_ssi_core::surface3::Surf::Plane { f });
+    patch.analytic = Some(solidcore_ssi::patches::surface3::Surf::Plane { f });
     patch
 }
 
