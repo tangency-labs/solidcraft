@@ -2,7 +2,7 @@
 use crate::{
     Result, Session,
     params::bad,
-    schema::appearance::{AppearancePaintResult, AppearancePickUpResult, LookReply},
+    schema::appearance::{AppearanceCopyResult, AppearancePaintResult, AppearancePickUpResult, LookReply},
 };
 use serde_json::{Value, json};
 use solidcraft_doc::appearance::Look;
@@ -30,13 +30,16 @@ fn resolved(s: &mut Session, p: &Value) -> Result<Look> {
     let body = p
         .pointer("/target/body")
         .and_then(Value::as_str)
-        .and_then(|name| state.body(name))
+        // A placed copy's name means the body it shows, as the chain takes it (#9740).
+        .and_then(|name| s.own_body_name(name))
+        .and_then(|name| state.body(&name))
         .ok_or_else(|| bad("appearance.pick_up", "target has no resolved look"))?;
-    let displayed = p
-        .pointer("/target/face")
-        .and_then(Value::as_u64)
-        .and_then(|face| usize::try_from(face).ok())
-        .map_or_else(|| s.doc.model_display_look(body), |face| s.doc.model_face_look(body, face));
+    // The chain above accepted the target, so a face given by name finds its index again.
+    let face = match p.pointer("/target/face") {
+        Some(face) => Some(super::appearance_chain::face_index(s, "appearance.pick_up", &body.name, face)?),
+        None => None,
+    };
+    let displayed = face.map_or_else(|| s.doc.model_display_look(body), |face| s.doc.model_face_look(body, face));
     if let Some(look) = displayed {
         return Ok(look);
     }
@@ -56,9 +59,9 @@ pub(in crate::cmd) fn pick_up(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(in crate::cmd) fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let look = resolved(s, p)?;
-    let reply = json!({"look":super::look_json(&look)});
+    let copied = AppearanceCopyResult { look: LookReply::from(&look), param_warnings: Vec::new() };
     s.appearance_clipboard = Some(look);
-    Ok(reply)
+    reply("appearance.copy", copied)
 }
 
 pub(in crate::cmd) fn favorite(_s: &mut Session, p: &Value) -> Result<Value> {

@@ -1,10 +1,12 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
-    ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams, InfiniteLineParams, LineTypeResult,
-    MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams,
-    SplineRemovePointResult, SplineReverseParams, SplineReverseResult, TextResult, ThreeTangentCircleParams, TwoTangentCircleParams,
+    ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams,
+    InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineInsertPointParams,
+    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineReverseParams, SplineReverseResult, TextResult,
+    ThreeTangentCircleParams, TwoTangentCircleParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -242,7 +244,8 @@ fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ArcSlotCenterParams>(), &["center", "end", "sketch", "start", "sweep", "width"]);
     assert_keys(input_schema_for::<EllipseParams>(), &["axes", "center", "construction", "major", "minor", "minor_radius", "sketch"]);
     assert_keys(input_schema_for::<FitPointSplineParams>(), &["construction", "periodic", "points", "sketch"]);
-    assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "periodic", "points", "sketch"]);
+    assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "control_polygon", "periodic", "points", "sketch"]);
+    assert_keys(input_schema_for::<ControlPointDegreeSplineParams>(), &["construction", "control_polygon", "degree", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ConicParams>(), &["apex", "construction", "end", "rho", "sketch", "start"]);
     assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "continuity", "sketch"]);
     assert_keys(input_schema_for::<CenterlineParams>(), &["curves", "sketch", "value"]);
@@ -345,7 +348,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0]})),
         ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0], "width": 0})),
         ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0], "width": -2})),
-        ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0], "width": "2"})),
+        ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0], "width": "nope"})),
+        ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0], "width": true})),
         ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5, 0], "width": null})),
         ("sketch.slot.center_point", json!({"center": [0, 0], "end": [5], "width": 2})),
         ("sketch.slot.arc_three_point", json!({})),
@@ -381,6 +385,17 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.spline.fit_point", json!({"periodic": 1, "points": [[0, 0], [1, 1]]})),
         ("sketch.spline.control_point", json!({"periodic": true, "points": [[0, 0], [1, 1]]})),
         ("sketch.spline.control_point", json!({"periodic": null})),
+        // #12323: a degree that is not a whole number from 1 to 9.
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 0})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 10})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": -1})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 2.5})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 6.0})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": "6"})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": true})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 1e300})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": [3]})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": null})),
         ("sketch.spline.control_point_5", json!({"periodic": true})),
         ("sketch.blend_curve", json!({"continuity": "g9"})),
         ("sketch.blend_curve", json!({"continuity": "g0"})),
@@ -428,7 +443,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
-        ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "2"})),
+        ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
+        ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "no_such_parameter"})),
         ("sketch.text", json!({"at": at, "text": "x", "path": 5})),
     ]);
 }
@@ -858,7 +874,10 @@ fn the_creation_schemas_take_what_the_handlers_read() {
             (json!({"center": [0, 0], "start": [5, 0], "width": 1, "end": [0, 5]}), true),
             (json!({"center": [0, 0], "start": [5, 0], "width": 1}), false),
             (json!({"center": [0, 0], "start": [5, 0], "sweep": 90}), false),
-            (json!({"center": [0, 0], "start": [5, 0], "width": 0, "sweep": 90}), false),
+            // A width is a number or an expression, as a circle's radius is (#15857); whether it
+            // is positive is the handler's to say.
+            (json!({"center": [0, 0], "start": [5, 0], "width": "slot_w / 2", "sweep": 90}), true),
+            (json!({"center": [0, 0], "start": [5, 0], "width": true, "sweep": 90}), false),
         ],
     );
     takes(
@@ -894,6 +913,18 @@ fn the_creation_schemas_take_what_the_handlers_read() {
     takes(
         input_schema_for::<ControlPointSplineParams>(),
         &[(json!({"points": [[0, 0], [1, 1]], "periodic": false}), true), (json!({"points": [[0, 0]]}), false)],
+    );
+    takes(
+        input_schema_for::<ControlPointDegreeSplineParams>(),
+        &[
+            (json!({"points": [[0, 0], [1, 1]], "degree": 6, "periodic": false}), true),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 1}), true),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 9}), true),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 0}), false),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 10}), false),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 2.5}), false),
+            (json!({"points": [[0, 0], [1, 1]], "degree": "6"}), false),
+        ],
     );
     takes(
         input_schema_for::<BlendCurveParams>(),

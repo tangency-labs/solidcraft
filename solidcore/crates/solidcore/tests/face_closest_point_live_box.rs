@@ -3,8 +3,7 @@
 //! B-rep as made (not renumbered or renamed), its geometry named by the B-rep's own
 //! owner identities (`Brep::owner_identity`). At the centre of each of the box's faces
 //! the face's closest point is the centre itself, at distance 0 (the SolidCraft fork's
-//! C API picks faces by their centres): plan/findings
-//! `query.api_queries--face-closest-point-solve-answers-a-vertex.md`.
+//! C API picks faces by their centres): finding `query.api_queries--face-closest-point-solve-answers-a-vertex`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,6 +12,7 @@
 )] // test helpers
 
 use solidcore::geom::object::{ObjectRef, Shape};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::face_closest_point_in_shape;
@@ -72,7 +72,9 @@ fn box_face_centres_are_their_own_closest_points() {
         assert_eq!(on, 1, "centre {c:?}: exactly its own face at distance 0");
         // every other face's answer is no farther than its nearest corner
         for (_, _, d) in answers {
-            assert!(d <= ((5.0f64).powi(2) + 10.0f64.powi(2) + 30.0f64.powi(2)).sqrt());
+            assert!(
+                d <= (det::powi(5.0f64, 2) + det::powi(10.0f64, 2) + det::powi(30.0f64, 2)).sqrt()
+            );
         }
     }
 }
