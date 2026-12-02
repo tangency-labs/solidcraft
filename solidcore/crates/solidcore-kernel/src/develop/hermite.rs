@@ -22,12 +22,12 @@
 //! Deviations: none (no upstream counterpart). No recursion: [`nodes`] halves on an explicit
 //! stack, at most `MAX_PIECES` pieces.
 
-use solidcore::eval::query::bezier_spans;
-use solidcore::eval::vec::{VecExt, v3};
-use solidcore::eval::{Curve, Frame};
-use solidcore::math::det;
-use solidcore::math::{Vec2, Vec3};
-use solidcore::prism::profile::Seg2;
+use crate::eval::query::bezier_spans;
+use crate::eval::vec::{VecExt, v3};
+use crate::eval::{Curve, Frame};
+use crate::math::det;
+use crate::math::{Vec2, Vec3};
+use crate::prism::profile::Seg2;
 
 /// The rounding a bound allows for: 64 units in the last place of the sizes it is made of, more
 /// than the rounding of computing them (a few operations each, or a level of de Casteljau's or of
@@ -377,10 +377,10 @@ mod tests {
     use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
     use super::{ROUNDING, cubic, fourth, nodes, remainder, smooth_pieces};
-    use crate::flat::plane::Planar;
-    use solidcore::eval::{Curve, Frame, Surface};
-    use solidcore::math::{Vec2, Vec3};
-    use solidcore::prism::profile::Seg2;
+    use super::super::plane::Planar;
+    use crate::eval::{Curve, Frame, Surface};
+    use crate::math::{Vec2, Vec3};
+    use crate::prism::profile::Seg2;
 
     /// The quarter of the unit circle as its rational quadratic, (1, 0) and (0, 1) of weight 1
     /// and (1, 1) of weight √½ between.
