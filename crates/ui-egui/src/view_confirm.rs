@@ -16,6 +16,10 @@ use solidcraft_theme::Tokens;
 /// Each target's side: large enough to hit without aiming.
 const TARGET: f32 = 40.0;
 
+fn target(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) { Tokens::get().space_24 * 2.0 } else { TARGET }
+}
+
 /// What the pair answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answers {
@@ -26,7 +30,7 @@ enum Answers {
 }
 
 fn answers(app: &SolveApp) -> Option<Answers> {
-    if !app.preferences.view_confirm_corner || app.home.open || crate::render_workspace::active(app) {
+    if !(app.preferences.view_confirm_corner || crate::tablet::chrome(app)) || app.home.open || crate::render_workspace::active(app) {
         return None;
     }
     match &app.dialog {
@@ -41,7 +45,8 @@ pub(crate) fn size(app: &SolveApp) -> egui::Vec2 {
         return egui::Vec2::ZERO;
     }
     let t = Tokens::get();
-    vec2(TARGET * 2.0 + t.space_4 * 3.0, TARGET + t.space_4 * 2.0)
+    let target = target(app);
+    vec2(target * 2.0 + t.space_4 * 3.0, target + t.space_4 * 2.0)
 }
 
 /// Where the pair is while it is shown.
@@ -94,6 +99,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     };
     let t = Tokens::get();
+    let target = target(app);
     let container = Container::new(ctx, Surface::Navigation);
     let frame = container.frame(ctx, t.overlay, crate::frame::Side::Right);
     let mut clicked = None;
@@ -104,7 +110,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Container::paint_frame(ui.painter(), frame, outer.shrink(frame.stroke.width));
         // The check, then the cross in the very corner, where a close sits on a title bar.
         for (index, choice) in choices.iter().enumerate() {
-            let at = Rect::from_min_size(outer.min + vec2(t.space_4 + index as f32 * (TARGET + t.space_4), t.space_4), vec2(TARGET, TARGET));
+            let at = Rect::from_min_size(outer.min + vec2(t.space_4 + index as f32 * (target + t.space_4), t.space_4), vec2(target, target));
             let response = ui.interact(at, ui.scope_id().with(choice.key), if choice.enabled { Sense::click() } else { Sense::hover() });
             if choice.enabled && response.hovered() {
                 ui.painter().rect_filled(at, t.radius_sm, t.hover);

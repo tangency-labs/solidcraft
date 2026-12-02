@@ -434,6 +434,7 @@ pub mod starting;
 mod status_bar;
 #[cfg(test)]
 mod sweep_dialog_tests;
+mod tablet;
 pub(crate) mod test_boat;
 pub mod theme;
 pub use solidcraft_ui_kit::theme_accent;
@@ -5409,6 +5410,12 @@ impl SolveApp {
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        let cancelled = self.pointers.native_pen_pointer(ctx, raw, &input);
+        if input.lost || cancelled {
+            // A press deferred behind text input must not return after UIKit cancels it.
+            self.held_click.clear();
+            self.held_pen_release = None;
+        }
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);

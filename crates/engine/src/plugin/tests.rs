@@ -1368,7 +1368,7 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     assert_eq!(failure("part{reason}.smp", "no {file} solids").text(), "Sample does not support part{reason}.smp: no {file} solids");
     assert_eq!(failure("part.smp", "no solids").text(), "Sample does not support part.smp: no solids");
 }
-#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod native {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4521,7 +4521,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
 }
 
 /// Importer plugins: an installed importer opens the files it claims as new, unsaved designs.
-#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod importers {
     use super::*;
 
@@ -5511,7 +5511,7 @@ mod importers {
 }
 
 /// Exporter plugins: an export slot writes the open design as a file of an extension it claims.
-#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod exporters {
     use super::*;
 
@@ -7571,9 +7571,9 @@ fn a_body_a_plugin_run_hides_stays_hidden_beside_one_hidden_meanwhile() {
 fn precompile_refuses_unknown_plugin() {
     let mut s = Session::default();
     let error = s.execute("plugin.precompile", &json!({"plugin":"missing-precompile-plugin"})).unwrap_err();
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     assert!(error.to_string().contains("unknown installed plugin") || error.to_string().contains("no plugins folder"), "{error}");
-    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     assert!(error.to_string().contains("requires the plugins feature"), "{error}");
 }
 

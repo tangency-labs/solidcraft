@@ -176,11 +176,15 @@ pub fn navigation_button(ui: &mut Ui, rect: Rect, button: NavigationButton<'_>) 
 
 pub fn navigation_button_editable(ui: &mut Ui, rect: Rect, button: NavigationButton<'_>, editing: bool) -> Response {
     let t = Tokens::get();
-    let metrics = NavigationMetrics::for_size(if rect.height() < NavigationMetrics::for_size(NavigationSize::Regular).button {
+    let mut metrics = NavigationMetrics::for_size(if rect.height() < NavigationMetrics::for_size(NavigationSize::Regular).button {
         NavigationSize::Compact
     } else {
         NavigationSize::Regular
     });
+    if rect.height() >= t.space_24 * 2.0 {
+        // Larger touch targets also give their icons room to remain legible.
+        metrics.icon = t.space_24;
+    }
     let response = ui.interact(rect, ui.make_persistent_id(("nav_slot", button.id)), if editing { Sense::click_and_drag() } else { Sense::click() });
     let pressed = response.is_pointer_button_down_on();
     if pressed || response.clicked_by(egui::PointerButton::Primary) {

@@ -386,6 +386,8 @@ features = [
     "UIPinchGestureRecognizer",
     "UIResponder",
     "UIRotationGestureRecognizer",
+    "UIScene",
+    "UIWindowScene",
     "UIScreen",
     "UIScreenMode",
     "UITapGestureRecognizer",

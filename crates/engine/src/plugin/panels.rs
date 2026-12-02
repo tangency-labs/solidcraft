@@ -179,7 +179,7 @@ pub(super) fn show_panel(session: Option<&mut Session>, panel: &str, visible: bo
 }
 
 /// Only the host envelope opts into event delivery; entry input remains plugin-owned.
-#[cfg(any(test, all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(test, all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn event_for(manifest: &Manifest, entry: &str, event: Option<&ui::UiEvent>) -> Result<Option<ui::UiEvent>> {
     let Some(event) = event else { return Ok(None) };
     let declarations = manifest

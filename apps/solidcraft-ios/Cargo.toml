@@ -1,0 +1,24 @@
+[package]
+name = "solidcraft-ios"
+description = "SolidCraft native iPad development app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe = { workspace = true, features = ["default_fonts", "wgpu_no_default_features"] }
+egui = { workspace = true }
+solidcraft-engine = { workspace = true }
+solidcraft-look = { workspace = true }
+solidcraft-ui-egui = { workspace = true }
+solidcraft-ui-text = { workspace = true }
+solidcraft-viewport-gpu = { workspace = true }
+wgpu = { workspace = true, features = ["metal"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -9,7 +9,7 @@ pub use craft_plugin::{
 };
 use craft_plugin::{CommandSchema, PluginHost};
 /// A live screen's runtime (`screen@0.1`), for the app's worker thread.
-#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use craft_plugin_wasm::{RuntimeOptions, ScreenSession, screen_thread_stack_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,7 +37,7 @@ pub fn configure_process_plugins(plugins: Option<PathBuf>, keep_grants: bool) ->
 /// cache folder ([`crate::recovery::cache_dir`]), so a large importer compiles once per version
 /// rather than at the first file of every session. Call it once at startup, before any plugin runs.
 pub fn configure_compile_cache() {
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     craft_plugin_wasm::set_compile_cache_dir(crate::recovery::cache_dir().map(|dir| dir.join("plugin-compile")));
 }
 pub fn configure_process_host_limits(limits: HostLimits) -> Result<()> {
@@ -193,7 +193,7 @@ impl AppState {
     /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
     /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
     /// Built only where the importers that call it are.
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -694,7 +694,7 @@ pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
 
 /// Who a plugin's storage reads and writes are for during its run: the plugin itself, when it has
 /// the storage capability and says which data format it writes.
-#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn storage_caller(manifest: &Manifest, rt: &RuntimeManifest) -> Option<storage::StorageCaller> {
     rt.data_format.filter(|_| manifest.granted_capabilities().iter().any(|c| c.starts_with("storage@"))).map(|data_format| storage::StorageCaller {
         id: manifest.id.clone(),
@@ -743,7 +743,7 @@ fn update_dialog_with_schema(
     if !declared.dialog_hook {
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
     }
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     let result = {
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
@@ -776,7 +776,7 @@ fn update_dialog_with_schema(
         );
         result
     };
-    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let result: craft_plugin::Result<String> = Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() });
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
@@ -975,7 +975,7 @@ fn run_package(
     };
     let params = prepared.as_ref().unwrap_or(params);
     let input_folders = folders::for_entry(session, &package, entry, params, consent.as_ref())?;
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
@@ -1034,7 +1034,7 @@ fn run_package(
             messages: host.messages,
         })
     }
-    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (params, input_folders, ui_event, read_only);
         Err(error("plugin execution requires an x86-64 or AArch64 native build with the plugins feature"))

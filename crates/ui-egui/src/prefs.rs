@@ -2016,7 +2016,7 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
             let text = solidcraft_engine::io::vfs::read_to_string(&path, crate::theme_files::MAX_BYTES).map_err(|e| e.to_string());
             import_theme_text(app, text);
         }),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
         Some("paste") => {
             let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
             if looks_like_theme(&text) {
@@ -2025,6 +2025,8 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
                 app.set_status(tr!(app, "prefs.theme_paste_none").to_string(), true);
             }
         }
+        #[cfg(target_os = "ios")]
+        Some("paste") => app.set_status(tr!("ipad.clipboard.unavailable").to_string(), true),
         Some("export") => {
             let system_dark = system_dark(app, ui.ctx()).unwrap_or_else(|| app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
             let file = theme_file(app, action_theme.as_deref().unwrap_or(&app.preferences.theme), system_dark);

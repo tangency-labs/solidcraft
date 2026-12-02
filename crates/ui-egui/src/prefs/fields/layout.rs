@@ -183,6 +183,8 @@ macro_rules! layout_preferences {
             /// renames the view; off, a double-click on a tab maximizes the window as the rest of the
             /// title bar does, and one on a sub-tab only shows the view, as before.
             tab_double_click_renames: bool = true, PAGE_LAYOUT;
+            /// Touch-sized SolidCraft ribbon and application controls, enabled by the native iPad host.
+            tablet_layout: bool = false, PAGE_LAYOUT => check_id_help("prefs.tablet_layout", "prefs.tablet_layout_help");
             /// Two-dimensional (2D) Timeline with multi-track component layout,
             /// two-tier header, movable corridor brackets, and feature grouping.
             timeline_2d: bool = false, PAGE_LAYOUT;

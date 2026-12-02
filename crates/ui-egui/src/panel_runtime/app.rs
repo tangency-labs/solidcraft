@@ -1781,7 +1781,7 @@ impl crate::SolveApp {
         // visibility to that document before the host delivers its lifecycle events.
         let restoring = self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_some());
         let refresh = if restoring { super::production::refresh_production(self) } else { Ok(()) };
-        match &mut self.panel_runtime {
+        let prepared = match &mut self.panel_runtime {
             Some(integration) => {
                 let result = (|| {
                     refresh?;
@@ -1799,7 +1799,21 @@ impl crate::SolveApp {
                 result.is_ok()
             }
             None => false,
+        };
+        // A restored layout replaces requested_open directly. Its closed panels
+        // need not receive a Close lifecycle event, so publish the same Browser
+        // and History visibility mirrors as an explicit layout replacement.
+        if restoring
+            && prepared
+            && self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_none())
+            && let Err(reason) = super::production::after_layout_replace(self, false)
+        {
+            if let Some(integration) = &mut self.panel_runtime {
+                integration.last_error = Some(reason);
+            }
+            return false;
         }
+        prepared
     }
 
     /// The caller keeps the app bar, ribbon, existing

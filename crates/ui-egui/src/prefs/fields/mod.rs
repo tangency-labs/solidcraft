@@ -42,6 +42,20 @@ macro_rules! all_preferences {
 mod tests {
     use super::super::{FIELD_PAGES, Prefs};
 
+    #[test]
+    fn tablet_layout_is_opt_in_and_round_trips_without_changing_desktop_layout() {
+        let legacy: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.tablet_layout);
+        assert_eq!(FIELD_PAGES.iter().find(|(name, _)| *name == "tablet_layout").unwrap().1, Some(super::super::PAGE_LAYOUT));
+        let mut tablet = legacy.clone();
+        tablet.tablet_layout = true;
+        let saved = serde_json::to_string(&tablet).unwrap();
+        let mut restored: Prefs = serde_json::from_str(&saved).unwrap();
+        assert!(restored.tablet_layout);
+        restored.tablet_layout = false;
+        assert_eq!(restored, legacy, "switching layouts preserves every other preference");
+    }
+
     /// The stored text has exactly one key per field, whichever page file holds it, and reads
     /// back to the same preferences.
     #[test]

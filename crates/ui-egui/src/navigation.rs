@@ -923,7 +923,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // Pencil mode assigns finger gestures to navigation even when the separate preference is off.
     // Without a pen a finger is the only pointer, so a tool or a dialog keeps it; with a pen (one
     // used since the app started, or Pencil mode) the pen does their work and fingers move the view.
-    let pen = app.pen_seen || app.preferences.pencil_mode;
+    // The tablet's explicit Finger mode lets fingers use tools again after a Pencil was used.
+    let pen = app.preferences.pencil_mode || (!app.preferences.tablet_layout && app.pen_seen);
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
         && app.viewport.context_menu.is_none();
@@ -946,7 +947,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         });
     }
     let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now };
-    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
+    // Every contact must start off controls, including a second finger joining a canvas gesture.
+    let touch =
+        app.viewport.touch.frame(ui, resp.rect, &[axes, nav_bar, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();
@@ -2106,6 +2109,9 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
+/// A touch that travels farther than this starts camera navigation and cannot remain a tap.
+pub(crate) const TOUCH_DRAG_SLOP: f32 = 6.0;
+
 /// What the platform's input says about this frame's touches beyond egui's events
 /// (`pencil::filter` reads it from `input_sources`).
 #[derive(Clone, Copy, Default)]
@@ -2136,6 +2142,12 @@ impl TouchNavigation {
         if !enabled || !ui.input(|i| i.focused) {
             *self = Self::default();
             return TouchMotion::default();
+        }
+        // A resting finger can become a palm when a Pencil lands after it. Forget its prior
+        // navigation position so it cannot move the camera or jump when promoted later.
+        self.contacts.retain(|(device, id, _)| !sources.ignore.contains(&(*device, *id)));
+        if self.contacts.is_empty() && !sources.ignore.is_empty() {
+            *self = Self::default();
         }
         let before = self.contacts.clone();
         let old_mode = self.mode;
@@ -2250,7 +2262,7 @@ impl TouchNavigation {
                 let distance =
                     point_distance([f64::from(origin.x), f64::from(origin.y), 0.0], [current_summary.centroid[0], current_summary.centroid[1], 0.0]);
                 match distance {
-                    Ok(distance) if distance.value > 6.0 => {
+                    Ok(distance) if distance.value > f64::from(TOUCH_DRAG_SLOP) => {
                         self.mode = Some(if orbit { NavMode::Orbit } else { NavMode::Pan });
                     }
                     Ok(_) => {}

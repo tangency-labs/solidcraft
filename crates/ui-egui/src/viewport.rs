@@ -5383,6 +5383,12 @@ pub fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     pick_with_sketch_points(app, proj, pos, false)
 }
 
+/// A deliberate finger tap uses the same visibility, selection filters and edge identities as
+/// ordinary picking, with more screen-space room around a model edge.
+fn pick_touch(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
+    pick_hits(app, proj, pos, PickOptions { edge_reach: Some(14.0), include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
+}
+
 /// Operand picking excludes idle MID selection, including while a tool is temporarily taken
 /// out of `app.tool` to handle its click.
 pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
@@ -5527,6 +5533,7 @@ pub(crate) fn interaction_session(app: &SolveApp) -> Option<solidcraft_engine::S
 
 #[derive(Default)]
 struct PickOptions<'a> {
+    edge_reach: Option<f32>,
     other_sketch_points: bool,
     all: bool,
     include_midpoints: bool,
@@ -5969,15 +5976,19 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
-    let reach = crate::pick_index::reach(proj, pos, 8.0);
     // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
-    let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
+    let edge_reach =
+        options.edge_reach.unwrap_or(if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 });
+    let broad_reach = edge_reach.max(8.0);
+    let reach = crate::pick_index::reach(proj, pos, broad_reach);
     let mut bestv = Near::new(all);
     let mut beste = Near::new(all);
-    // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
-    // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
+    // The broad phase must include the same finger reach as the per-edge screen-space test.
+    // A conservative 0.01-point margin avoids f32 projection rounding misses on ancestor boxes.
     let edge_bodies = match &tree {
-        Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, 8.01).is_none_or(|r| r.contains(pos))).into_iter()),
+        Some(t) => {
+            BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, broad_reach + 0.01).is_none_or(|r| r.contains(pos))).into_iter())
+        }
         None => BodyIndices::All(0..st.bodies.len()),
     };
     for i in edge_bodies {
@@ -5992,7 +6003,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
-            if screen_box(proj, &bb, 8.0).is_some_and(|r| !r.contains(pos)) {
+            if screen_box(proj, &bb, broad_reach).is_some_and(|r| !r.contains(pos)) {
                 continue;
             }
             body_slack = pick_slack(bb.diagonal());
@@ -9958,6 +9969,39 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
+    // A solitary tablet finger tap can pick an edge even with Pencil mode on. Drawing tools
+    // retain their own lifecycle; selection and dialog operands use the shared candidate path.
+    // Canvas point picking lives outside app.tool and keeps the normal Finger-mode click path.
+    let canvas_finger_pick = !app.preferences.pencil_mode && app.tree.canvas_panel.as_ref().is_some_and(|panel| panel.picks_points() || panel.trace);
+    let touch_tap = app.viewport.fingers.tap.take().filter(|p| {
+        app.preferences.tablet_layout
+            && app.tool.is_none()
+            && !canvas_finger_pick
+            && !app.pointers.pen_down()
+            && !held
+            && !joint_handle_pointer
+            && !brush_pointer
+            && rect.contains(*p)
+            && !crate::shell::covered(app, *p)
+    });
+    if let Some(p) = touch_tap {
+        let hits = pick_touch(app, &proj, p);
+        if let Some((hit, selected)) = candidate(app, &hits) {
+            if matches!(hit, Hit::Edge { .. }) {
+                // Repeated edge taps toggle multi-selection; they must not sketch on the
+                // adjacent face through the separate finger double-tap gesture.
+                app.viewport.fingers.double_tap = None;
+            }
+            if app.dialog.as_ref().is_some_and(|dialog| dialog.wants_picks()) {
+                dialog_pick(app, &hit, selected);
+            } else if app.dialog.is_none() {
+                select(app, Some(selected), true, true);
+                crate::brush_3d::remember_pick(app, &hit);
+            }
+        } else if app.dialog.is_none() {
+            select(app, None, false, false);
+        }
+    }
     // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
     if let Some(p) = app.viewport.fingers.double_tap.take()
         && app.preferences.pencil_mode
@@ -10153,7 +10197,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
-        if resp.clicked() && !ink_color_pick && !held && !reference_pick && !dim_accept && !joint_handle_pointer && !app.viewport.draw_drag_handled {
+        if resp.clicked()
+            && touch_tap.is_none()
+            && !ink_color_pick
+            && !held
+            && !reference_pick
+            && !dim_accept
+            && !joint_handle_pointer
+            && !app.viewport.draw_drag_handled
+        {
             if crate::browser_canvas::click(app, &proj, p, add) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
