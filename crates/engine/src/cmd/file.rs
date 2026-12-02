@@ -3840,6 +3840,9 @@ fn export_to(
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
+    // An exact file states its faces as proved: the blends built with Certify Geometry off are
+    // proved first, and those the proof cannot hold are written as built, with a warning.
+    let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
         if !bodies.is_empty() {
@@ -3866,15 +3869,41 @@ fn export_to(
         )?;
         bytes
     };
-    write_export_reply(path, format, &bytes, warnings)
+    write_export_reply(path, format, &bytes, warnings, proof_notes)
 }
 
-fn write_export_reply(path: &str, format: Format, bytes: &[u8], warnings: Vec<String>) -> Result<Value> {
+/// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
+/// ([`prove_for_export`]), reported after what the exporter skipped.
+fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
     solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let skipped = skipped_from_warnings(&warnings);
+    warnings.extend(proof_notes);
     let reply =
         ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), skipped, warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Proves the blend faces of the bodies an exact export writes (`bodies`, or every body) that were
+/// built with Certify Geometry off ([`solidcraft_kernel::Body::prove`]): one warning
+/// for each body with faces the proof could not hold, written as they were built. Nothing is
+/// refused: the geometry is what was built either way.
+fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
+    let state = s.model.state();
+    let mut notes = Vec::new();
+    for b in state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {
+        if b.body.unchecked_faces().is_empty() {
+            continue;
+        }
+        let proof = b.body.prove(None).map_err(|e| EngineError::Other(format!("{}: {e}", b.name)))?;
+        let unchecked = proof.count(solidcraft_kernel::rigor::Certainty::Unchecked);
+        if unchecked > 0 {
+            notes.push(format!(
+                "{}: {unchecked} of its blend faces built with Certify Geometry off could not be proved within their bounds; they are written as built",
+                b.name
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
@@ -4132,8 +4161,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
             }
             let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+            let proof_notes = prove_for_export(s, &bodies)?;
             let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
-            return write_export_reply(path, Format::Step, &bytes, warnings);
+            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes);
         }
     }
     export_to(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true)

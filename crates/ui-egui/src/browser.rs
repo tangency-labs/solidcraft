@@ -2493,6 +2493,20 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.prefs_window.shell.open = true;
         }
     }
+    // "Certify geometry": a click turns it over; the row says whether it is on.
+    let certify = app.session.doc.certify_geometry;
+    let label = if certify { tr!("browser.certify_geometry_on") } else { tr!("browser.certify_geometry_off") };
+    let tip = tr!("browser.certify_geometry_tip");
+    if node_row(
+        rows,
+        Spec { key: "certify_geometry", ..Default::default() },
+        Row { depth: depth + 1, icon: "settings", label, tip: Some(tip), ..Default::default() },
+    )
+    .clicked
+        && let Err(e) = app.run("document.certify_geometry", json!({ "on": !certify }))
+    {
+        app.set_status(e, true);
+    }
     let params = format!("Parameters ({})", app.session.doc.params.len());
     if node_row(rows, Spec { key: "params", ..Default::default() }, Row { depth: depth + 1, icon: "params", label: &params, ..Default::default() })
         .clicked

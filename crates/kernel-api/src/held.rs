@@ -16,6 +16,7 @@
 //! numbered as in the record the body exports, so a pick names the face the record has, should
 //! the record be made later (to store the pick, say).
 
+use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
@@ -243,6 +244,34 @@ pub enum Validity {
     Invalid(String),
 }
 
+/// How hard a kernel works to prove the geometry it builds: the design's "Certify geometry"
+/// setting. A kernel whose constructions approximate an exact definition (a blend's net, a corner
+/// patch, an offset sheet) either proves each approximation within its bound ([`Rigor::Certified`],
+/// the default) or decides it by sampling the definition, faster ([`Rigor::Fast`]), and reports
+/// the faces so built as [`Certainty::Unchecked`]. A kernel that has nothing to prove ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rigor {
+    /// Sampled, not proved: several times faster where the proofs are the cost.
+    Fast,
+    /// Every approximation proved within its bound.
+    #[default]
+    Certified,
+}
+
+/// How sure a kernel is of one face's geometry: whether the bound of its approximation of the
+/// face's exact definition is proved ([`HeldBody::prove`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Certainty {
+    /// Proved within the bound it was built with (or exact, with nothing to approximate).
+    Proved,
+    /// Proved, within a looser bound than it was built with, which it now carries.
+    Checked,
+    /// Built with [`Rigor::Fast`]: its bound sampled, not proved.
+    Unchecked,
+}
+
 /// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
 /// which the router tags with the kernel's name. A build reads it back only through that kernel,
 /// and only from the same version of it; any other build replays the design's timeline.
@@ -421,8 +450,22 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The kernel's own full validity check of the body: what the router asks of a body a
-    /// feature keeps (the check at the end of a feature). `None`: the router checks the record.
-    fn check(&self) -> Option<Result<Validity, BackendError>> {
+    /// feature keeps (the check at the end of a feature). `faces`: the faces to check, by
+    /// [`HeldTopology`] id (`None`: the whole body; a kernel may check the whole body anyway).
+    /// `rigor`: the rigor the work runs at (the session's), as the kernel builds at it; the full
+    /// check runs either way, and nothing is refused for want of a proof ([`HeldBody::prove`]).
+    /// `None`: the router checks the record.
+    fn check(&self, _faces: Option<&[u64]>, _rigor: Rigor) -> Option<Result<Validity, BackendError>> {
+        None
+    }
+
+    /// Proves the faces the kernel built with [`Rigor::Fast`], `faces` of them by [`HeldTopology`]
+    /// id or every one: what an export, a check of the body on request and a feature run again
+    /// certified ask. Each face looked at, with its certainty after its proof
+    /// ([`Certainty::Proved`], [`Certainty::Checked`], or [`Certainty::Unchecked`] when it
+    /// cannot be proved: it is kept as built, never refused). Proving changes no geometry.
+    /// `None`: the kernel builds nothing it has to prove.
+    fn prove(&self, _faces: Option<&[u64]>) -> Option<Result<Vec<(u64, Certainty)>, BackendError>> {
         None
     }
 }
