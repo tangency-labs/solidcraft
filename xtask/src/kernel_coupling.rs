@@ -45,7 +45,6 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
 pub const STAGE_A: &[&str] = &[
     "crates/develop",
-    "crates/features-cam",
     "crates/features-cell-grid",
     "crates/features-fabrication",
     "crates/features-frames",
@@ -461,8 +460,8 @@ mod tests {
 
     #[test]
     fn stage_a_feature_crates_are_not_counted() {
-        let crates = [krate("crates/features-cam", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
-        let now = measure(&crates, &refs(&[("crates/features-cam", 17), ("crates/doc", 3)]));
+        let crates = [krate("crates/features-plastic", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[("crates/features-plastic", 17), ("crates/doc", 3)]));
         assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
         assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }

@@ -20,8 +20,6 @@
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore::math::det;
-
 /// Maximum number of angular stages accepted in one cam specification.
 pub const MAX_STAGES: usize = 64;
 
@@ -263,16 +261,16 @@ pub fn evaluate_stage(stage: &CamStage, u: f64) -> (f64, f64, f64) {
         LiftLaw::Linear => (stage.start_lift + h * u, h / beta, 0.0),
         LiftLaw::Harmonic => {
             let arg = PI * u;
-            let s = stage.start_lift + 0.5 * h * (1.0 - det::cos(arg));
-            let s_p = (0.5 * PI * h / beta) * det::sin(arg);
-            let s_pp = (0.5 * PI * PI * h / (beta * beta)) * det::cos(arg);
+            let s = stage.start_lift + 0.5 * h * (1.0 - arg.cos());
+            let s_p = (0.5 * PI * h / beta) * arg.sin();
+            let s_pp = (0.5 * PI * PI * h / (beta * beta)) * arg.cos();
             (s, s_p, s_pp)
         }
         LiftLaw::Cycloidal => {
             let arg = TAU * u;
-            let s = stage.start_lift + h * (u - det::sin(arg) / TAU);
-            let s_p = (h / beta) * (1.0 - det::cos(arg));
-            let s_pp = (TAU * h / (beta * beta)) * det::sin(arg);
+            let s = stage.start_lift + h * (u - arg.sin() / TAU);
+            let s_p = (h / beta) * (1.0 - arg.cos());
+            let s_pp = (TAU * h / (beta * beta)) * arg.sin();
             (s, s_p, s_pp)
         }
     }
@@ -281,9 +279,9 @@ pub fn evaluate_stage(stage: &CamStage, u: f64) -> (f64, f64, f64) {
 /// Pitch-curve point and roller-follower offset cam surface point at angle `theta` (radians).
 fn evaluate_point(theta: f64, base_radius: f64, roller_radius: f64, s: f64, s_prime: f64) -> ([f64; 2], [f64; 2], [f64; 2]) {
     let r_p = base_radius + roller_radius + s;
-    let (sin_t, cos_t) = det::sin_cos(theta);
+    let (sin_t, cos_t) = theta.sin_cos();
     let pitch = [r_p * cos_t, r_p * sin_t];
-    let speed = det::hypot(r_p, s_prime);
+    let speed = r_p.hypot(s_prime);
     let normal = if speed > 0.0 { [(r_p * cos_t + s_prime * sin_t) / speed, (r_p * sin_t - s_prime * cos_t) / speed] } else { [cos_t, sin_t] };
     let cam = [pitch[0] - roller_radius * normal[0], pitch[1] - roller_radius * normal[1]];
     (pitch, cam, normal)
@@ -402,7 +400,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
 
             let r_p = cam_r + spec.roller_radius;
             let lever = s_p.abs();
-            let pressure_deg = det::atan(lever / r_p).to_degrees();
+            let pressure_deg = (lever / r_p).atan().to_degrees();
             stage_max_lever = stage_max_lever.max(lever);
             stage_max_pressure = stage_max_pressure.max(pressure_deg);
 
@@ -461,8 +459,8 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
                 let (s_curr, v_curr, _) = evaluate_stage(st, 0.0);
                 let (pitch_pt, _, n_prev) = evaluate_point(theta_start, spec.base_radius, spec.roller_radius, s_prev, v_prev);
                 let (_, _, n_curr) = evaluate_point(theta_start, spec.base_radius, spec.roller_radius, s_curr, v_curr);
-                let a0 = det::atan2(-n_prev[1], -n_prev[0]);
-                let mut a1 = det::atan2(-n_curr[1], -n_curr[0]);
+                let a0 = (-n_prev[1]).atan2(-n_prev[0]);
+                let mut a1 = (-n_curr[1]).atan2(-n_curr[0]);
                 while a1 - a0 > PI {
                     a1 -= TAU;
                 }
@@ -473,7 +471,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
                 for k in 0..=CONCAVE_FILLET_STEPS {
                     let frac = k as f64 / CONCAVE_FILLET_STEPS as f64;
                     let ang = a0 + frac * (a1 - a0);
-                    let (sa, ca) = det::sin_cos(ang);
+                    let (sa, ca) = ang.sin_cos();
                     let pt = [pitch_pt[0] + spec.roller_radius * ca, pitch_pt[1] + spec.roller_radius * sa];
                     fillet.push(pt);
                     if k < CONCAVE_FILLET_STEPS {
@@ -557,11 +555,11 @@ mod tests {
         assert!(p.max_pressure_angle_deg.abs() < 1e-12);
         assert!((p.min_curvature_radius - 25.0).abs() < 1e-12);
         for pt in &p.profile_points {
-            let r = det::hypot(pt[0], pt[1]);
+            let r = pt[0].hypot(pt[1]);
             assert!((r - 20.0).abs() < 1e-12, "cam radius {r} != 20");
         }
         for pt in &p.pitch_points {
-            let r = det::hypot(pt[0], pt[1]);
+            let r = pt[0].hypot(pt[1]);
             assert!((r - 25.0).abs() < 1e-12, "pitch radius {r} != 25");
         }
     }
@@ -573,7 +571,7 @@ mod tests {
         assert!(p.c1_continuous);
         assert!((p.max_lever_radius - 10.0).abs() < 1e-3, "got {}", p.max_lever_radius);
         // At midpoint u = 0.5 of rise, R_p = 25 + 4 + 5 = 34, R' = 10 -> phi >= atan(10/34).
-        let phi_mid = det::atan(10.0_f64 / 34.0).to_degrees();
+        let phi_mid = (10.0_f64 / 34.0).atan().to_degrees();
         assert!(p.max_pressure_angle_deg >= phi_mid - 1e-3, "max pressure {} < midpoint {}", p.max_pressure_angle_deg, phi_mid);
 
         // Cycloidal rise h = 12 mm over beta = pi/2: max |dR/dtheta| = 2*h/beta = 48/pi mm/rad.
@@ -611,7 +609,7 @@ mod tests {
         let want_lever = 10.0 / PI;
         assert!((p.max_lever_radius - want_lever).abs() < 1e-12);
         // Max pressure angle occurs at smallest R = 20 mm: atan((10/pi)/20).
-        let want_phi = det::atan(want_lever / 20.0).to_degrees();
+        let want_phi = (want_lever / 20.0).atan().to_degrees();
         assert!((p.max_pressure_angle_deg - want_phi).abs() < 1e-9);
     }
 

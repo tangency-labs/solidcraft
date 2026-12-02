@@ -30,4 +30,10 @@ impl ExactCurve {
             .interval_derivs(range, fraction)
             .map(solidcore_convert::record_pair)
     }
+
+    /// The point at parameter `t` on the curve itself (not an interval's fraction); `None` for
+    /// a parameter that is not finite or a point the curve does not give.
+    pub fn point(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    }
 }

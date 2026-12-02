@@ -110,6 +110,12 @@ pub trait Queries: Backend {
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
 
+    /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
+    /// shell's `forward` is about the face's surface, so the side the form is used on is
+    /// `forward != turns`. `Some(false)` for a face without a form or whose form is its
+    /// geometry (a blend, a sweep); `None` where the form does not evaluate.
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool>;
+
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;
     /// Face `face` of `record`'s exact surface.
