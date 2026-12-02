@@ -29,12 +29,12 @@ bounding_solid	false
 box	false
 break	false
 bug_report	false
-c_group	false
 c_coincident	false
 c_collinear	false
 c_concentric	false
 c_equal	false
 c_fix	false
+c_group	false
 c_horizontal	false
 c_hv	false
 c_midpoint	false
