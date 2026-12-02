@@ -389,7 +389,9 @@ fn skin_through_fields(
         .iter()
         .any(|f| matches!(f, Some(f) if f.len() != nc + 1))
     {
-        return Err(bad("one end derivative for each control point of the section"));
+        return Err(bad(
+            "one end derivative for each control point of the section",
+        ));
     }
     let (d_start, d_end) = (start.is_some(), end.is_some());
     if !(d_start || d_end) {
@@ -447,7 +449,9 @@ fn fields_net(
         }
         let column = skin_column(&qw, ps, &kv, ds, de, &cm)?;
         if column.len() != ns + 1 {
-            return Err(bad("the interpolation gave another number of control points"));
+            return Err(bad(
+                "the interpolation gave another number of control points",
+            ));
         }
         for (row, p) in net.iter_mut().zip(column) {
             row.push(p);
@@ -617,7 +621,8 @@ pub(crate) fn skin_leaving(
                 },
             ));
         }
-        if !(l.angle.abs() <= LEAVE_MOST_ANGLE) {
+        // (not a number refused too)
+        if l.angle.is_nan() || l.angle.abs() > LEAVE_MOST_ANGLE {
             return Err(SolidError::sweep(
                 OP_LEAVE,
                 SweepFailure::LoftEndAngle {
@@ -681,25 +686,20 @@ pub(crate) fn skin_leaving(
 ///
 /// [`SweepFailure::LoftEndFolds`] naming the ends whose leave is not the default where
 /// regularity is not proved; `PortInvariant` for a skin with no NURB; those of the proof.
-pub(crate) fn leave_regular(
-    k: &Kernel,
-    skin: &BSplineSurface,
-    leaves: [Leave; 2],
-) -> Result<()> {
+pub(crate) fn leave_regular(k: &Kernel, skin: &BSplineSurface, leaves: [Leave; 2]) -> Result<()> {
     let nurb = skin.gw_nurb().ok_or(SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "a skin made from its NURB has one",
     })?;
-    match crate::offset::construction::sheets::certify_regular(k, nurb, 0.0, None)? {
-        crate::offset::construction::sheets::Regularity::Regular => Ok(()),
-        _ => {
-            let [first, last] = leaves.map(|l| !l.is_default());
-            Err(SolidError::sweep(
-                OP_LEAVE,
-                SweepFailure::LoftEndFolds { first, last },
-            ))
-        }
+    use crate::offset::construction::sheets::{certify_regular, Regularity};
+    if certify_regular(k, nurb, 0.0, None)? == Regularity::Regular {
+        return Ok(());
     }
+    let [first, last] = leaves.map(|l| !l.is_default());
+    Err(SolidError::sweep(
+        OP_LEAVE,
+        SweepFailure::LoftEndFolds { first, last },
+    ))
 }
 
 /// The unit tangent of `c` at `u`, from the span `side` says.
@@ -720,7 +720,7 @@ fn winding(c: &Curve, n: Vec3) -> Option<f64> {
         let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
             continue;
         };
-        if !(b > a) {
+        if a.is_nan() || b.is_nan() || b <= a {
             continue;
         }
         let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
@@ -791,12 +791,16 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
         let through = window.first() == window.last();
         let (before, after) = if through {
             let before = if j == 0 {
-                closed.then(|| unit_tangent(section, u_max, Side::Right)).flatten()
+                closed
+                    .then(|| unit_tangent(section, u_max, Side::Right))
+                    .flatten()
             } else {
                 unit_tangent(section, greville, Side::Right)
             };
             let after = if j == last {
-                closed.then(|| unit_tangent(section, u_min, Side::Left)).flatten()
+                closed
+                    .then(|| unit_tangent(section, u_min, Side::Left))
+                    .flatten()
             } else {
                 unit_tangent(section, greville, Side::Left)
             };
@@ -818,7 +822,8 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
                     let h = ll.dot(n);
                     let (a1, a2) = (ll.dot(n1), ll.dot(n2));
                     let (h1, h2) = (h * cos - a1 * sin, h * cos - a2 * sin);
-                    if !(h1 * h2 > 0.0) {
+                    let same_side = h1 * h2;
+                    if same_side.is_nan() || same_side <= 0.0 {
                         return Err(flat());
                     }
                     let mean = 0.5 * (h1 + h2);
@@ -833,7 +838,8 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
             (a, b) => inside(ll, b.or(a).ok_or_else(off)?),
         };
         // One rule for every point: the turned direction leaves into the loft.
-        if !(turned.dot(n) > 0.0) {
+        let height = turned.dot(n);
+        if height.is_nan() || height <= 0.0 {
             return Err(flat());
         }
         let (at, w) = point(cp);
@@ -949,7 +955,10 @@ pub fn loft_end_frames(
         let (head, tail) = (curve(0)?, curve(count - 1)?);
         let start = head.evaluate_point(k, head.natural_interval().min())?;
         let end = tail.evaluate_point(k, tail.natural_interval().max())?;
-        given.push((foot, (start - end).length() <= MODEL_TOL.max(1e-9 * start.length())));
+        given.push((
+            foot,
+            (start - end).length() <= MODEL_TOL.max(1e-9 * start.length()),
+        ));
     }
     // The skin of matched sections, as a leave conditions it: starts kept.
     let skin = crate::sweep::api_surfaces::create_skin_primitive_with_ends(
@@ -997,7 +1006,7 @@ pub fn loft_end_frames(
                 (edge - u).abs() <= crate::math::EFF_ZERO_SQRT
             })
             .map(|(d, nurb)| EndPatch {
-                nurb: *nurb,
+                nurb,
                 v: (d.min().y, d.max().y),
             })
             .collect();
@@ -1024,7 +1033,12 @@ fn nearest_on_end(
             .map_or(f64::INFINITY, |q| (q - p).length())
     };
     let mut breaks = vec![v.0];
-    breaks.extend(nurb.v_knots().iter().copied().filter(|t| *t > v.0 && *t < v.1));
+    breaks.extend(
+        nurb.v_knots()
+            .iter()
+            .copied()
+            .filter(|t| *t > v.0 && *t < v.1),
+    );
     breaks.push(v.1);
     breaks.dedup();
     let mut best: Option<(f64, f64, f64)> = None;
@@ -1104,10 +1118,13 @@ fn end_frame(
         }
     }
     let (i, v, d) = best.ok_or_else(|| bad("a loft end's point is not on its section"))?;
-    if !(d <= MODEL_TOL.max(1e-9 * foot.length())) {
+    let tolerance = MODEL_TOL.max(1e-9 * foot.length());
+    if d.is_nan() || d > tolerance {
         return Err(bad("a loft end's point is not on its section"));
     }
-    let patch = patches.get(i).ok_or_else(|| bad("a loft end's point is not on its section"))?;
+    let patch = patches
+        .get(i)
+        .ok_or_else(|| bad("a loft end's point is not on its section"))?;
     let v_last = patch.nurb.v_knots().last().copied().unwrap_or(v);
     let v_side = if v >= v_last { Side::Right } else { Side::Left };
     let sd = patch.nurb.derivs(u, v, side, v_side, false, 1, 1)?;
@@ -1147,7 +1164,11 @@ fn end_frame(
             let l = CPoint::diff(*q, *p);
             let l3 = Vec3::new(l.x, l.y, l.z);
             points.push(at);
-            leaves.push(if l.w == NOW { l3 } else { (l3 - at * l.w) * (1.0 / w) });
+            leaves.push(if l.w == NOW {
+                l3
+            } else {
+                (l3 - at * l.w) * (1.0 / w)
+            });
         }
     }
     // Twice the area the section sweeps about a normal, along the skin's parameter.
@@ -1170,13 +1191,16 @@ fn end_frame(
                 let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
                     continue;
                 };
-                if !(b > a) {
+                if a.is_nan() || b.is_nan() || b <= a {
                     continue;
                 }
                 let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
                 for (x, w) in GAUSS_8 {
                     let t = mid + half * x;
-                    let d = patch.nurb.derivs(u, t, side, Side::Left, false, 0, 1).ok()?;
+                    let d = patch
+                        .nurb
+                        .derivs(u, t, side, Side::Left, false, 0, 1)
+                        .ok()?;
                     let row = d.first()?;
                     let (q, dq) = (*row.first()?, *row.get(1)?);
                     area += w * half * (q - origin).cross(dq).dot(n);
@@ -1624,10 +1648,16 @@ mod tests {
     #[test]
     fn an_angle_turns_a_square_end_about_its_sides() {
         let square = Curve::new(
-            [(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0), (50.0, -50.0)]
-                .iter()
-                .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
-                .collect(),
+            [
+                (50.0, -50.0),
+                (50.0, 50.0),
+                (-50.0, 50.0),
+                (-50.0, -50.0),
+                (50.0, -50.0),
+            ]
+            .iter()
+            .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+            .collect(),
             1,
             vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
         )
@@ -1648,7 +1678,9 @@ mod tests {
                 rim(c, -c),
             ],
             2,
-            vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+            vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
         )
         .unwrap();
         let cs = vec![square, circle];
@@ -1663,7 +1695,9 @@ mod tests {
         ];
         let s = skin_leaving(&mut cs.clone(), &today, leaves, 0.0, None, None).unwrap();
         let across = |surface: &Surface, v: f64, side: Side| {
-            surface.derivs(0.0, v, Side::Left, side, false, 1, 1).unwrap()[1][0]
+            surface
+                .derivs(0.0, v, Side::Left, side, false, 1, 1)
+                .unwrap()[1][0]
         };
         // The leaving direction's angle about a side, from the plane's normal (up, into the
         // loft) towards the side's outward normal.
@@ -1671,11 +1705,20 @@ mod tests {
         let east = Vec3::new(1.0, 0.0, 0.0);
         let north = Vec3::new(0.0, 1.0, 0.0);
         // The middle of the side x = 50.
-        let (now, was) = (across(&s, 0.125, Side::Left), across(&today, 0.125, Side::Left));
-        assert!((tilt(now, east) - tilt(was, east) - turn).abs() < 1e-9, "{now:?} {was:?}");
+        let (now, was) = (
+            across(&s, 0.125, Side::Left),
+            across(&today, 0.125, Side::Left),
+        );
+        assert!(
+            (tilt(now, east) - tilt(was, east) - turn).abs() < 1e-9,
+            "{now:?} {was:?}"
+        );
         // The corner (50, 50), between the side x = 50 and the side y = 50.
         let (left, right) = (across(&s, 0.25, Side::Left), across(&s, 0.25, Side::Right));
-        assert!((left - right).length() < 1e-9 * left.length(), "{left:?} {right:?}");
+        assert!(
+            (left - right).length() < 1e-9 * left.length(),
+            "{left:?} {right:?}"
+        );
         let was = across(&today, 0.25, Side::Left);
         for out in [east, north] {
             assert!(
@@ -1709,14 +1752,22 @@ mod tests {
                 rim(c, -c),
             ],
             2,
-            vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+            vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
         )
         .unwrap();
         let square = Curve::new(
-            [(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0), (50.0, -50.0)]
-                .iter()
-                .map(|&(x, y)| CPoint::new(x, y, 80.0, NOW))
-                .collect(),
+            [
+                (50.0, -50.0),
+                (50.0, 50.0),
+                (-50.0, 50.0),
+                (-50.0, -50.0),
+                (50.0, -50.0),
+            ]
+            .iter()
+            .map(|&(x, y)| CPoint::new(x, y, 80.0, NOW))
+            .collect(),
             1,
             vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
         )
@@ -1734,14 +1785,22 @@ mod tests {
         let s = skin_leaving(&mut cs.clone(), &today, leaves, 0.0, None, None).unwrap();
         // Into the loft at the last section: down, against the derivative across.
         let into = |surface: &Surface| {
-            -surface.derivs(1.0, 0.125, Side::Right, Side::Left, false, 1, 1).unwrap()[1][0]
+            -surface
+                .derivs(1.0, 0.125, Side::Right, Side::Left, false, 1, 1)
+                .unwrap()[1][0]
         };
         let (now, was) = (into(&s), into(&today));
         let (down, east) = (-UP, Vec3::new(1.0, 0.0, 0.0));
         let tilt = |d: Vec3| det::atan2(d.dot(east), d.dot(down));
-        assert!((tilt(now) - tilt(was) - turn).abs() < 1e-9, "{now:?} {was:?}");
+        assert!(
+            (tilt(now) - tilt(was) - turn).abs() < 1e-9,
+            "{now:?} {was:?}"
+        );
         // Square to the side (the side runs along y).
         let across = |d: Vec3| Vec3::new(d.x, 0.0, d.z).length();
-        assert!((across(now) - 1.5 * across(was)).abs() < 1e-9 * across(was), "{now:?} {was:?}");
+        assert!(
+            (across(now) - 1.5 * across(was)).abs() < 1e-9 * across(was),
+            "{now:?} {was:?}"
+        );
     }
 }

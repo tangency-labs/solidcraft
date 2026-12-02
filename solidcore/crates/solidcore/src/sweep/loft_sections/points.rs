@@ -51,9 +51,7 @@ pub fn section_point_nearest(
     }
     let d = point - section.origin;
     let normal = section.x.cross(section.y);
-    let height = normal
-        .unitize()
-        .map_or(0.0, |n| d.dot(n));
+    let height = normal.unitize().map_or(0.0, |n| d.dot(n));
     let local = Vec2::new(d.dot(section.x), d.dot(section.y));
     let mut best: Option<(usize, f64, f64)> = None;
     for (i, s) in section.segs.iter().enumerate() {
@@ -74,7 +72,9 @@ pub fn section_point_nearest(
 /// piece `floor(fraction n)`, the rest of `fraction n` its parameter (the last piece takes 1).
 fn share(n: usize, fraction: f64) -> (usize, f64) {
     let nf = n as f64;
-    let at = (fraction * nf).clamp(0.0, nf);
+    // (max and min, not clamp: they never panic, and a fraction that is not a number lands
+    // at 0, which its callers refused before)
+    let at = (fraction * nf).max(0.0).min(nf);
     // (a whole number below n: the cast is of a small number)
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let piece = (at.floor() as usize).min(n.saturating_sub(1));
@@ -152,10 +152,10 @@ fn section_curve(s: &LoftSection, seg: &Seg2) -> Option<runs::SectionCurve> {
         }
         if i + 1 < count {
             let k = (i + 1) as f64 / count as f64;
-            knots.extend(std::iter::repeat(k).take(degree));
+            knots.extend(std::iter::repeat_n(k, degree));
         }
     }
-    knots.extend(std::iter::repeat(1.0).take(degree + 1));
+    knots.extend(std::iter::repeat_n(1.0, degree + 1));
     Some(runs::SectionCurve {
         degree,
         knots,

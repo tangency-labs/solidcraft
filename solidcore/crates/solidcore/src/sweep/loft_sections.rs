@@ -786,8 +786,7 @@ impl Traced {
                 out.from.push(from.clone());
                 out.hard.push(self.is_hard(i) || pending);
                 let own = self.mark(i);
-                out.marks
-                    .push(pending_mark.map_or(own, |m| own.merged(m)));
+                out.marks.push(pending_mark.map_or(own, |m| own.merged(m)));
                 pending = false;
                 pending_mark = None;
             } else {
@@ -1708,22 +1707,21 @@ fn pair_loops(
             ));
         }
         let (lo, hi) = pinned_bounds(m, n, &pins);
-        match walk(&g, s, &lo, &hi) {
-            Some(w) => w,
+        if let Some(w) = walk(&g, s, &lo, &hi) {
+            w
+        } else {
             // A strip with a path always has one: named by its pins, never an invariant.
-            None => {
-                let pin = |r: usize| a.mark(r).pin.unwrap_or(0);
-                let first = pins.first().map_or(0, |p| pin(p.0));
-                let second = pins.get(1).map_or(first, |p| pin(p.0));
-                return Err(SolidError::sweep(
-                    OP,
-                    SweepFailure::LoftConnectorsCross {
-                        first,
-                        second,
-                        section,
-                    },
-                ));
-            }
+            let pin = |r: usize| a.mark(r).pin.unwrap_or(0);
+            let first = pins.first().map_or(0, |p| pin(p.0));
+            let second = pins.get(1).map_or(first, |p| pin(p.0));
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftConnectorsCross {
+                    first,
+                    second,
+                    section,
+                },
+            ));
         }
     } else if cells > MAX_CELLS {
         banded_walk(&g, true, MAX_CELLS)?
@@ -2478,10 +2476,9 @@ fn checked_points(
             SolidError::sweep(
                 OP,
                 match label {
-                    Label::Connector(connector) => SweepFailure::LoftConnectorOffSection {
-                        connector,
-                        section,
-                    },
+                    Label::Connector(connector) => {
+                        SweepFailure::LoftConnectorOffSection { connector, section }
+                    }
                     Label::Rail(rail) => SweepFailure::LoftRailOffSection { rail, section },
                 },
             )
@@ -2714,9 +2711,10 @@ fn circle_pinned(
     // Today's break of each followed vertex, measured along the travel: increasing over one
     // turn.
     let along: Vec<f64> = angles.iter().map(|a| sign * a).collect();
-    let today: Vec<f64> = match (along.len() == n).then(|| one_turn(&along)).flatten() {
-        Some(run) => run,
-        None => {
+    let today: Vec<f64> =
+        if let Some(run) = (along.len() == n).then(|| one_turn(&along)).flatten() {
+            run
+        } else {
             let start = along
                 .first()
                 .copied()
@@ -2728,8 +2726,7 @@ fn circle_pinned(
                 (0..n).map(|i| i as f64 / nf).collect()
             };
             f.iter().map(|f| start + TAU * f).collect()
-        }
-    };
+        };
     // Today's angle of a place `x` round the followed loop (any number of turns on): between
     // the breaks of the segment it is on, by the segment's parameter.
     let first_today = today.first().copied().unwrap_or(0.0);
@@ -3390,7 +3387,7 @@ fn match_runs(
     for (_, t) in &mut out {
         t.rotate_left(start);
     }
-    let shown = shown_connectors(sections, &wound, &out, count)?;
+    let shown = shown_connectors(sections, &wound, &out, count);
     Ok(LoftMatch {
         sections: out
             .into_iter()
@@ -3413,7 +3410,7 @@ fn shown_connectors(
     wound: &[Wound],
     out: &[(usize, Traced)],
     count: usize,
-) -> Result<Vec<ShownConnector>> {
+) -> Vec<ShownConnector> {
     let round: Vec<bool> = out
         .iter()
         .map(|(si, _)| wound.get(*si).is_some_and(|w| is_circle(&w.l.segs)))
@@ -3447,7 +3444,7 @@ fn shown_connectors(
             points,
         });
     }
-    Ok(shown)
+    shown
 }
 
 /// Vertex `k` of the matched loop `t` as a point of its section as given (`given`, the
@@ -4974,13 +4971,19 @@ mod tests {
         let turn = 30f64.to_radians();
         for (q, c) in starts(square).iter().zip(starts(circle)) {
             assert!((len(c) - 30.0).abs() < 1e-9);
-            assert!(apart(angle(c), angle(*q) + turn) < 1e-9, "{q:?} runs to {c:?}");
+            assert!(
+                apart(angle(c), angle(*q) + turn) < 1e-9,
+                "{q:?} runs to {c:?}"
+            );
         }
         let given_one: Vec<&ShownConnector> =
             m.shown.iter().filter(|c| c.connector.is_some()).collect();
         assert_eq!(m.shown.len(), 4);
         assert_eq!(given_one.len(), 1);
-        assert!(near(square.segs[given_one[0].vertex].start(), (50.0, -50.0)));
+        assert!(near(
+            square.segs[given_one[0].vertex].start(),
+            (50.0, -50.0)
+        ));
     }
 
     /// A 100 x 100 square with corners rounded to radius 13 on z = 19 (arcs and lines in turn,
@@ -5055,11 +5058,13 @@ mod tests {
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
-                Some(crate::error::Reason::Sweep(SweepFailure::LoftConnectorsCross {
-                    first: 1,
-                    second: 2,
-                    section: 1
-                }))
+                Some(crate::error::Reason::Sweep(
+                    SweepFailure::LoftConnectorsCross {
+                        first: 1,
+                        second: 2,
+                        section: 1
+                    }
+                ))
             ),
             "{e:?}"
         );
@@ -5104,7 +5109,10 @@ mod tests {
         assert_eq!(m.sections[1].segs.len(), 8);
         let turn = 20f64.to_radians();
         for (was, now) in starts(&plain[1]).iter().zip(starts(&m.sections[1])) {
-            assert!(apart(angle(now), angle(*was) + turn) < 1e-9, "{was:?} turned to {now:?}");
+            assert!(
+                apart(angle(now), angle(*was) + turn) < 1e-9,
+                "{was:?} turned to {now:?}"
+            );
         }
     }
 
@@ -5147,7 +5155,10 @@ mod tests {
         for (i, c) in plain.shown.iter().enumerate() {
             let q = c.points[0];
             let at_rect = rect[q.piece].point_at(q.fraction);
-            assert!(corners.iter().any(|k| dist(*k, at_rect) < 1e-9), "{i}: {at_rect:?}");
+            assert!(
+                corners.iter().any(|k| dist(*k, at_rect) < 1e-9),
+                "{i}: {at_rect:?}"
+            );
         }
         let all: Vec<Vec<SectionPoint>> = plain.shown.iter().map(|c| c.points.clone()).collect();
         let mut sets: Vec<Vec<Vec<SectionPoint>>> = Vec::new();
@@ -5177,7 +5188,11 @@ mod tests {
         let m = match_loft_section_runs(&given, &joins, &moved, &[], 1000).unwrap();
         sound(&m.sections);
         for c in 0..2 {
-            assert!(m.shown.iter().any(|s| s.connector == Some(c)), "{:?}", m.shown);
+            assert!(
+                m.shown.iter().any(|s| s.connector == Some(c)),
+                "{:?}",
+                m.shown
+            );
         }
     }
 
@@ -5211,7 +5226,9 @@ mod tests {
         assert!(first.is_some() && second.is_some(), "{:?}", m.sections);
         for (c, k) in [(0, first), (1, second)] {
             assert!(
-                m.shown.iter().any(|s| s.connector == Some(c) && Some(s.vertex) == k),
+                m.shown
+                    .iter()
+                    .any(|s| s.connector == Some(c) && Some(s.vertex) == k),
                 "{:?}",
                 m.shown
             );
@@ -5290,7 +5307,10 @@ mod tests {
     /// vertex.
     #[test]
     fn open_sections_pair_strip_by_strip_at_a_connector() {
-        let first = vec![line((0.0, 0.0), (60.0, 0.0)), line((60.0, 0.0), (100.0, 0.0))];
+        let first = vec![
+            line((0.0, 0.0), (60.0, 0.0)),
+            line((60.0, 0.0), (100.0, 0.0)),
+        ];
         let second = vec![line((0.0, 10.0), (80.0, 20.0))];
         let given = [at(0.0, first), at(40.0, second)];
         let point = |piece, fraction| SectionPoint { piece, fraction };
@@ -5307,9 +5327,9 @@ mod tests {
             given[s].segs[c.points[s].piece].point_at(c.points[s].fraction)
         };
         let has = |a: (f64, f64), b: (f64, f64), named: Option<usize>| {
-            m.shown.iter().any(|c| {
-                c.connector == named && near(at_point(c, 0), a) && near(at_point(c, 1), b)
-            })
+            m.shown
+                .iter()
+                .any(|c| c.connector == named && near(at_point(c, 0), a) && near(at_point(c, 1), b))
         };
         assert!(has((0.0, 0.0), (0.0, 10.0), None), "{:?}", m.shown);
         assert!(has((100.0, 0.0), (80.0, 20.0), None), "{:?}", m.shown);

@@ -131,7 +131,10 @@ fn cut_at(
         } else if super::dist(q, seg.end()) <= MIN_EDGE {
             Place::End(p.piece)
         } else {
-            inside.get_mut(p.piece).ok_or_else(|| off(c, k))?.push((p.fraction, c));
+            inside
+                .get_mut(p.piece)
+                .ok_or_else(|| off(c, k))?
+                .push((p.fraction, c));
             Place::Inside
         });
     }
@@ -187,11 +190,7 @@ fn cut_at(
             Place::Inside => {}
         }
     }
-    Ok(Open {
-        pieces,
-        joined,
-        at,
-    })
+    Ok(Open { pieces, joined, at })
 }
 
 /// The connectors in the order they come along the first section (two that meet there in the
@@ -352,7 +351,9 @@ pub fn match_open_loft_sections(
     if sections.iter().any(|s| {
         s.segs.is_empty()
             || !axes_fit(s)
-            || s.segs.iter().any(|g| !(finite(g.start()) && finite(g.end())))
+            || s.segs
+                .iter()
+                .any(|g| !(finite(g.start()) && finite(g.end())))
     }) {
         return Err(invalid(
             "an open loft section has no pieces, a point that is not finite or axes that are not a frame",
@@ -512,7 +513,11 @@ pub fn match_open_loft_sections(
                 },
             ));
         }
-        matched.push(MatchedSection { segs, from, joins: joined });
+        matched.push(MatchedSection {
+            segs,
+            from,
+            joins: joined,
+        });
         joints.push(at_joint);
     }
     let owners = bounding.first().map_or(&[][..], Vec::as_slice);
@@ -599,7 +604,7 @@ fn open_shown(
                 .find(|o| place(**o) == place(c))
                 .and_then(|o| vertex_of.get(*o).copied().flatten())
         });
-        let vertex = vertex.unwrap_or(if place(c) == Some(0) { 0 } else { runs });
+        let vertex = vertex.unwrap_or_else(|| if place(c) == Some(0) { 0 } else { runs });
         shown.push(ShownConnector {
             connector: Some(c),
             vertex,
