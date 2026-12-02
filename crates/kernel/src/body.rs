@@ -1234,7 +1234,7 @@ impl Body {
                 | HeldSurface::Torus { .. }
                 | HeldSurface::Spline => {}
                 HeldSurface::Cylinder { origin, axis, radius } => {
-                    // Only the axis (x ├ù y) and a point on it are read of the frame.
+                    // Only the axis (x × y) and a point on it are read of the frame.
                     let [x_axis, y_axis] = solidcore_ops::affine::frame_axes(axis, [1.0, 0.0, 0.0])
                         .or_else(|_| solidcore_ops::affine::frame_axes(axis, [0.0, 1.0, 0.0]))
                         .ok()?;
@@ -1846,27 +1846,6 @@ impl Body {
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
-    /// Whether the plane normals of two faces of this body are parallel (same or
-    /// opposite direction). Returns alse when either face is not planar or has no normal.
-    pub fn face_normals_are_parallel(&self, face_a: usize, face_b: usize) -> Result<bool> {
-        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("body has no solidcore ops representation".into()))?;
-        let (body, order) = &*form;
-        body.face_normals_are_parallel(order, face_a, face_b).map_err(|e| KernelError::Failed(e.to_string()))
-    }
-
-    /// Whether face index is the current output of an OffsetFace feature whose recorded
-    /// pick point is pick_point and whose offset distance is distance (in the same units).
-    /// Verifies that the pick point lies at the expected signed distance from the face's current
-    /// plane (matching -distance to catch a normal flip), projects inside the face's 2D
-    /// bounds (bounding circle from area/centroid). All geometry is computed in solidcore;
-    /// the app/kernel holds no geometry. Returns Ok(false) when the face is not planar,
-    /// not the offset's output, or the body has no solidcore-ops representation.
-    pub fn is_offset_face_output(&self, index: usize, pick_point: solidcore_record::Vec3, distance: f64, tolerance: f64) -> Result<bool> {
-        let form = self.ops_body().ok_or_else(|| KernelError::Failed("no ops body".to_string()))?;
-        let (ops, order) = &*form;
-        ops.is_offset_face_output(order, index, [pick_point.x, pick_point.y, pick_point.z], distance, tolerance)
-            .map_err(|e| KernelError::Failed(e.to_string()))
-    }
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
             return Vec::new();
@@ -3653,7 +3632,7 @@ impl Body {
     }
 
     /// The half width of face `face`'s plane band for the zone tolerance `zone`
-    /// ([`solidcore_ops::Body::face_run`]): a unit direction `d` with `|n ┬À d|` within it, `n` the
+    /// ([`solidcore_ops::Body::face_run`]): a unit direction `d` with `|n · d|` within it, `n` the
     /// plane's unit normal, is one the face runs straight along within the zone. `None` for a face
     /// the kernel gives no plane band.
     ///
@@ -4167,7 +4146,7 @@ fn exact_boxes_separate(a: &Body, b: &Body, gap: f64, tol: f64) -> bool {
 
 /// `chord`, or a thousandth of the edge's own extent where that is finer: the body's size says
 /// nothing of how finely a small edge on a large body must be followed (a 1 mm chord on a 1 m body
-/// draws a ├ÿ0.9 mm circle as two segments over its diameter, which cross a notch beside it, #19687).
+/// draws a Ø0.9 mm circle as two segments over its diameter, which cross a notch beside it, #19687).
 fn edge_chord(e: &brep::Edge, chord: f64) -> f64 {
     let mut b = Aabb3::EMPTY;
     curve_hull(e.parameters(), e.interval, &mut b);
@@ -4307,7 +4286,7 @@ pub enum EdgeCurveKind {
     /// A B-spline or NURBS curve.
     Spline,
     /// Any other curve (a traced intersection of two surfaces), a circle whose numbers do not
-    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2¤Ç]), or one
+    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2π]), or one
     /// whose kind is not given.
     Other,
 }
@@ -4373,7 +4352,7 @@ impl EdgeCurveKind {
         }
     }
 
-    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2¤Ç]);
+    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2π]);
     /// [`EdgeCurveKind::Other`] for one that does not.
     fn checked(self) -> EdgeCurveKind {
         match self {

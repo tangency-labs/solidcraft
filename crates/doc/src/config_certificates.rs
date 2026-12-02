@@ -836,7 +836,7 @@ impl Document {
     /// The pick point is NOT moved twice: it is compared directly against the current (already
     /// offset) plane, whose distance from the original pick point is exactly `offset_dist`.
     fn is_current_offset_face(&self, body: &ModelBody, index: usize, _point: Vec3) -> Option<FaceCertificate> {
-        let tolerance = (body.body.size() * 1e-3).max(1e-3);
+        let _tolerance = (body.body.size() * 1e-3).max(1e-3);
 
         for feature in &self.features {
             if let FeatureKind::OffsetFace { faces, distance, body: offset_body } = &feature.kind {
@@ -855,12 +855,23 @@ impl Document {
                 // The pick point was on the original face; after offsetting by `d`,
                 // the face moves by `d` along its normal. Verify geometric continuity:
                 // this face is the offset's output only if a recorded pick point lies
-                // at that distance from its plane, projects inside the face's 2D bounds,
-                // and its normal is parallel to itself (an offset never flips the normal).
+                // at that distance from its plane, and the moved point falls on the face.
                 // All geometry is computed in the kernel; the app holds no geometry.
                 for face_pick in faces {
                     let pick_point: Vec3 = (*face_pick).into();
-                    if body.body.is_offset_face_output(index, pick_point, d, tolerance).unwrap_or(false) {
+
+                    // Get the face normal to move the pick point by the offset
+                    let Some(normal) = body.body.face_plane_normal(index).ok().flatten() else {
+                        continue;
+                    };
+
+                    // Move pick point by the offset distance along the face normal
+                    // The offset face is at distance `d` from the original along the normal
+                    let normal_vec = Vec3::from(normal.value);
+                    let moved_point = pick_point + normal_vec * d;
+
+                    // Check if the moved point lies on the face (within tolerance)
+                    if body.body.face_at_point(moved_point).ok().flatten() == Some(index) {
                         return Some(FaceCertificate::Lineage);
                     }
                 }

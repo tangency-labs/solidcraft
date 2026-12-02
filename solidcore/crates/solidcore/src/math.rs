@@ -67,8 +67,8 @@ pub const INFINITE_PARAMETER_SQRT: f64 = 1111.111;
 /// `SM_BOUNDED_INFINITE_PARAM`: half size used to approximate an unbounded interval.
 pub const BOUNDED_INFINITE_PARAM: f64 = 33.0;
 
-/// `SM_IS_INFINITE(a)`: true when `a` is `±INFINITE_PARAMETER` or
-/// `±INFINITE_PARAMETER_SQRT` (exact comparison, as upstream).
+/// `SM_IS_INFINITE(a)`: true when `a` is `Â±INFINITE_PARAMETER` or
+/// `Â±INFINITE_PARAMETER_SQRT` (exact comparison, as upstream).
 #[must_use]
 pub fn is_infinite_param(a: f64) -> bool {
     a == INFINITE_PARAMETER
@@ -150,7 +150,7 @@ pub fn rad_to_deg(a: f64) -> f64 {
     a * (180.0 / PI)
 }
 
-/// The determinant of the 3×3 matrix of the first three entries of `m`'s rows, expanded
+/// The determinant of the 3Ã—3 matrix of the first three entries of `m`'s rows, expanded
 /// along the first row.
 #[must_use]
 pub(crate) fn det3(m: &[[f64; 4]; 3]) -> f64 {
@@ -185,13 +185,13 @@ pub fn compose_turn(first: Vec3, radians: f64, world: Vec3, turn: f64) -> Option
     })
 }
 
-/// An affine 3D transform stored as upstream's row-vector 4×4 matrix
+/// An affine 3D transform stored as upstream's row-vector 4Ã—4 matrix
 /// (`SmTransform::m_adT`): `out = [p.x p.y p.z 1] * m`.
 ///
 /// Rows 0..3 are the images of the X, Y, Z axes; row 3 is the translation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
-    /// The 4×4 matrix, `m[row][col]`.
+    /// The 4Ã—4 matrix, `m[row][col]`.
     pub m: [[f64; 4]; 4],
 }
 
@@ -611,13 +611,13 @@ impl Transform {
     }
 
     /// Not upstream: the axes `x` and `y` of a frame whose normal runs along `d`: `x` is the unit
-    /// cross product of `v`'s part square to `d` with `d`, and `y = d × x`; so `x`, `y` and `d` are
-    /// unit and square to each other within a few ulps for any `v` taken, `x × y` runs along `d`,
+    /// cross product of `v`'s part square to `d` with `d`, and `y = d Ã— x`; so `x`, `y` and `d` are
+    /// unit and square to each other within a few ulps for any `v` taken, `x Ã— y` runs along `d`,
     /// and `y` runs along `v`'s part square to `d`. `d` and `v` are made unit first, at any finite
     /// length (nothing is squared before it is scaled). `None` when a coordinate is not finite, `d`
     /// or `v` has no length, or `v`'s part square to `d` is no longer than its own rounding
     /// ([`FRAME_LEAN`]): `y` would then follow the rounding, not `v`. Otherwise `y`'s direction is
-    /// off `v`'s part square to `d` by about `4ε / sin`, `sin` the sine of the angle between `v`
+    /// off `v`'s part square to `d` by about `4Îµ / sin`, `sin` the sine of the angle between `v`
     /// and `d`; a caller that needs it closer compares that sine itself.
     #[must_use]
     pub fn frame_axes(d: Vec3, v: Vec3) -> Option<[Vec3; 2]> {
@@ -753,7 +753,7 @@ const OP_MAPS: &str = "math::Transform";
 /// The remainder [`Transform::frame_axes`] refuses: taking the unit `v`'s part along the unit `d`
 /// out leaves a remainder of length `sin` (the sine of the angle between them) but for its
 /// rounding. For a `v` along `d` (or against it) the computed remainder is at most about 10 ulps:
-/// `|1 - |d|²|` for `d` unit within 2 ulps (4), the three-term `v · d` (`γ₃`, 3), and the product,
+/// `|1 - |d|Â²|` for `d` unit within 2 ulps (4), the three-term `v Â· d` (`Î³â‚ƒ`, 3), and the product,
 /// the difference and the length (an ulp each). So a remainder no longer than 16 ulps is
 /// rounding, not `v`, and gives no direction (brett19 on #22066).
 pub const FRAME_LEAN: f64 = 16.0 * f64::EPSILON;
@@ -771,7 +771,7 @@ pub const PLANE_ONTO_LINE_SQUARE_SIN: f64 = 1e-6;
 /// Not upstream: the plane through `origin` with the unit, square axes `x` and `y` brought onto
 /// the line through `at` along the unit direction `dir`, as a plane at an angle through an axis
 /// starts from its base: tilted by the least turn that makes it parallel to the line (about the
-/// axis square to both its normal `x × y` and the line), then moved along its normal until it
+/// axis square to both its normal `x Ã— y` and the line), then moved along its normal until it
 /// holds the line. A plane that already holds the line comes back unchanged. Returns the new
 /// origin and axes; `None` for a number not finite or a line within
 /// [`PLANE_ONTO_LINE_SQUARE_SIN`] of the normal, which no tilt makes the plane hold.
@@ -1202,7 +1202,7 @@ impl Transform {
 
     /// The turn by `angle` radians, right-handed about `axis`, about the line through
     /// `point` along `axis` (any length, made unit here): Rodrigues' rotation formula,
-    /// `R = c I + s [k]x + (1 - c) k kᵀ` with `k` the unit axis, `c` and `s` the cosine and
+    /// `R = c I + s [k]x + (1 - c) k káµ€` with `k` the unit axis, `c` and `s` the cosine and
     /// sine of the angle, transposed for the row-vector convention.
     ///
     /// # Errors
@@ -1255,8 +1255,8 @@ impl Transform {
     }
 
     /// The mirror in the plane through `origin` square to `normal` (any length, made unit
-    /// here): `p' = p - 2 ((p - origin)·n) n`, its linear part `I - 2 n nᵀ` (symmetric, so
-    /// the same in either convention) and its translation `2 (origin·n) n`. For a normal
+    /// here): `p' = p - 2 ((p - origin)Â·n) n`, its linear part `I - 2 n náµ€` (symmetric, so
+    /// the same in either convention) and its translation `2 (originÂ·n) n`. For a normal
     /// along an axis every entry is exact, so the mirror twice is the identity exactly.
     ///
     /// # Errors
@@ -1285,14 +1285,14 @@ impl Transform {
 
     /// The rigid map from world coordinates into the frame of the plane through `origin` with
     /// x axis along `x` and y axis on `y`'s side in the plane of the two (each any length):
-    /// the unit axes `x̂`, `n = unit(x̂ × y)` and `ŷ = n × x̂` become X, Z and Y, and `origin`
+    /// the unit axes `xÌ‚`, `n = unit(xÌ‚ Ã— y)` and `Å· = n Ã— xÌ‚` become X, Z and Y, and `origin`
     /// the origin. A point's Z after the map is its level above the plane along its normal.
-    /// The linear part's columns are `x̂`, `ŷ` and `n` (the transpose of the frame's rows),
-    /// its translation `-(origin·x̂, origin·ŷ, origin·n)`.
+    /// The linear part's columns are `xÌ‚`, `Å·` and `n` (the transpose of the frame's rows),
+    /// its translation `-(originÂ·xÌ‚, originÂ·Å·, originÂ·n)`.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for an origin or axis not finite, or an `x` or `x̂ × y` whose squared
+    /// `InvalidInput` for an origin or axis not finite, or an `x` or `xÌ‚ Ã— y` whose squared
     /// length is below [`EFF_ZERO_SQ`] (an axis of no length, or axes along one line).
     pub fn into_plane_frame(origin: Point3, x: Vec3, y: Vec3) -> crate::error::Result<Self> {
         use crate::error::SolidError;
@@ -1315,10 +1315,10 @@ impl Transform {
         ))
     }
 
-    /// The map that undoes this one: `p = (p' - t) A⁻¹`, its linear part `A⁻¹` (the adjugate
+    /// The map that undoes this one: `p = (p' - t) Aâ»Â¹`, its linear part `Aâ»Â¹` (the adjugate
     /// over the determinant: with `a`, `b`, `c` the rows of `A`, row `i` holds the `i`-th
-    /// components of `b × c`, `c × a` and `a × b`, over `a · (b × c)`) and its translation
-    /// `-t A⁻¹`. A mirror in a plane through the origin square to an axis is its own inverse
+    /// components of `b Ã— c`, `c Ã— a` and `a Ã— b`, over `a Â· (b Ã— c)`) and its translation
+    /// `-t Aâ»Â¹`. A mirror in a plane through the origin square to an axis is its own inverse
     /// exactly.
     ///
     /// # Errors
@@ -1625,29 +1625,6 @@ pub fn left_side_inside_circle_2d(
     on.then_some(sweep > 0.0)
 }
 
-/// Not upstream: whether two 3D unit vectors are parallel (same or opposite direction).
-/// Compares component-wise with a tight tolerance. Returns `false` if either vector
-/// is not finite or not unit length (within 1e-12).
-#[must_use]
-pub fn normals_are_parallel(a: Vec3, b: Vec3) -> bool {
-    if !a.x.is_finite()
-        || !a.y.is_finite()
-        || !a.z.is_finite()
-        || !b.x.is_finite()
-        || !b.y.is_finite()
-        || !b.z.is_finite()
-    {
-        return false;
-    }
-    // Check they are unit vectors (upstream expects this for plane normals).
-    if (a.length() - 1.0).abs() > 1e-12 || (b.length() - 1.0).abs() > 1e-12 {
-        return false;
-    }
-    let same = a.x == b.x && a.y == b.y && a.z == b.z;
-    let opposite = a.x == -b.x && a.y == -b.y && a.z == -b.z;
-    same || opposite
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,7 +1759,7 @@ mod tests {
             rectangle_three_point([0.0, 0.0], [1e150, 1e150], [1e200, 0.0], true),
             Some([[0.0, 0.0], [1e150, 1e150], [2e150, 0.0], [1e150, -1e150]])
         );
-        // The products round to the same double, but (1+e)(1-e)-1 is exactly -e².
+        // The products round to the same double, but (1+e)(1-e)-1 is exactly -eÂ².
         let e = f64::EPSILON;
         assert_eq!(
             rectangle_three_point([0.0, 0.0], [1.0 + e, 1.0], [1.0, 1.0 - e], true),
@@ -2162,7 +2139,7 @@ mod tests {
     /// Into a plane's frame: the plane's origin goes to the origin, a point along its x axis
     /// to X, along its normal to Z (its level above the plane), and the map is rigid. The
     /// plane through (3, 4, 5) with x = 2Z and y = (1, -1, 0) has the unit normal
-    /// x̂ × ŷ = (1, 1, 0)/√2; a skew `y` in that plane gives the same frame.
+    /// xÌ‚ Ã— Å· = (1, 1, 0)/âˆš2; a skew `y` in that plane gives the same frame.
     #[test]
     fn into_a_planes_frame_its_normal_is_z() {
         let o = Point3::new(3.0, 4.0, 5.0);
@@ -2189,8 +2166,8 @@ mod tests {
         }
     }
 
-    /// Onto a line: the top plane brought onto a line 30° above it through (1, 2, 3) along
-    /// (0, cos 30°, sin 30°) tilts 30° about X (its x axis stays) and holds the line; onto a
+    /// Onto a line: the top plane brought onto a line 30Â° above it through (1, 2, 3) along
+    /// (0, cos 30Â°, sin 30Â°) tilts 30Â° about X (its x axis stays) and holds the line; onto a
     /// line it lies parallel to it only moves; a line square to it, or within
     /// [`PLANE_ONTO_LINE_SQUARE_SIN`] of square, and numbers not finite are refused.
     #[test]
