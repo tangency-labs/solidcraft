@@ -1912,8 +1912,9 @@ impl Sketch {
                 // nearest to where it was. The two end corners of a thin arm have the same lines;
                 // the lines leave them in opposite senses, which tells them apart when the box the
                 // points are compared in shrinks with the face (#12086).
-                same_order_agrees = same && loop_roles.as_ref().is_some_and(|roles| {
-                    (0..points.len()).all(|k| {
+                same_order_agrees = same
+                    && loop_roles.as_ref().is_some_and(|roles| {
+                        (0..points.len()).all(|k| {
                         let (Some(&fresh_i), Some(p)) = (order.get(k), a.get(k)) else { return false };
                         let mut candidates: Vec<(usize, f64)> = b
                             .iter()
@@ -1929,7 +1930,7 @@ impl Sketch {
                         candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
                         matches!(candidates.first(), Some((i, d)) if *i == fresh_i && candidates.get(1).is_none_or(|(_, second)| *d < *second * 0.75))
                     })
-                });
+                    });
             }
         }
         // Equal topology alone does not identify a face boundary: an outer rim and a
