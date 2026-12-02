@@ -2099,7 +2099,10 @@ mod conic_factor_tests {
         let (c, sh) = (det::cosh(1.), det::sinh(1.));
         assert!(share(c).is_some_and(|v| (v - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12));
         for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
-            assert!(share(w).is_some_and(|v| (v - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8), "{w}");
+            assert!(
+                share(w).is_some_and(|v| (v - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8),
+                "{w}"
+            );
         }
         for w in [0., -0.5, f64::NAN] {
             assert!(share(w).is_none(), "{w}");

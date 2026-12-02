@@ -114,9 +114,14 @@ impl Flatten {
         }
         if let Flatten::Cone { shift, scale } = *self {
             // Every line [`Flatten::seg`] follows by a spiral, within its piece budget.
-            for s in std::iter::once(&r.outer).chain(&r.holes).flat_map(|lp| &lp.segs) {
+            for s in std::iter::once(&r.outer)
+                .chain(&r.holes)
+                .flat_map(|lp| &lp.segs)
+            {
                 if let Seg2::Line { a, b } = *s {
-                    if is_spiral(a, b) && spiral_pieces(a, b, shift, scale) > MAX_SPIRAL_PIECES as f64 {
+                    if is_spiral(a, b)
+                        && spiral_pieces(a, b, shift, scale) > MAX_SPIRAL_PIECES as f64
+                    {
                         return Err(FlattenRefusal::ConeSpiral);
                     }
                 }
@@ -141,16 +146,38 @@ impl Flatten {
     fn seg(&self, s: &Seg2, out: &mut Vec<Seg2>) {
         match (self, *s) {
             (Flatten::Same, _) => out.push(*s),
-            (Flatten::Roll { .. }, Seg2::Arc { center, radius, start, sweep }) => {
-                out.extend(arc_as_conics(center, radius, start, sweep).iter().map(|c| self.controls(c)));
+            (
+                Flatten::Roll { .. },
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                },
+            ) => {
+                out.extend(
+                    arc_as_conics(center, radius, start, sweep)
+                        .iter()
+                        .map(|c| self.controls(c)),
+                );
             }
             // An affine map keeps every Bezier and conic: its control points move.
             (Flatten::Roll { .. }, _) => out.push(self.controls(s)),
             (&Flatten::Cone { .. }, Seg2::Line { a, b }) if (a.y - b.y).abs() <= PARAM_TOL => {
-                out.push(Seg2::Line { a: self.point(a), b: self.point(b) });
+                out.push(Seg2::Line {
+                    a: self.point(a),
+                    b: self.point(b),
+                });
             }
-            (&Flatten::Cone { shift, scale }, Seg2::Line { a, b }) if (a.x - b.x).abs() <= PARAM_TOL => {
-                out.push(Seg2::Arc { center: Vec2::ZERO, radius: a.x + shift, start: a.y * scale, sweep: (b.y - a.y) * scale });
+            (&Flatten::Cone { shift, scale }, Seg2::Line { a, b })
+                if (a.x - b.x).abs() <= PARAM_TOL =>
+            {
+                out.push(Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: a.x + shift,
+                    start: a.y * scale,
+                    sweep: (b.y - a.y) * scale,
+                });
             }
             (&Flatten::Cone { shift, scale }, Seg2::Line { a, b }) => {
                 out.extend(spiral(a, b, shift, scale));
@@ -159,7 +186,11 @@ impl Flatten {
                 // Chords close enough in the flat: an angle step moves a point by its distance
                 // from the apex times the step.
                 let reach = 1.0 + s.start().x.abs().max(s.end().x.abs()) + shift.abs();
-                let pts: Vec<Vec2> = s.polyline(CHORD_TOL / reach).into_iter().map(|p| self.point(p)).collect();
+                let pts: Vec<Vec2> = s
+                    .polyline(CHORD_TOL / reach)
+                    .into_iter()
+                    .map(|p| self.point(p))
+                    .collect();
                 out.extend(pts.windows(2).filter_map(|w| match w {
                     [a, b] => Some(Seg2::Line { a: *a, b: *b }),
                     _ => None,
@@ -174,8 +205,18 @@ impl Flatten {
         match *s {
             Seg2::Line { a, b } => Seg2::Line { a: m(a), b: m(b) },
             Seg2::Arc { .. } => *s,
-            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: m(p0), p1: m(p1), p2: m(p2), p3: m(p3) },
-            Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: m(a), apex: m(apex), b: m(b), w },
+            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
+                p0: m(p0),
+                p1: m(p1),
+                p2: m(p2),
+                p3: m(p3),
+            },
+            Seg2::Conic { a, apex, b, w } => Seg2::Conic {
+                a: m(a),
+                apex: m(apex),
+                b: m(b),
+                w,
+            },
             Seg2::Bezier { n, mut p } => {
                 for q in p.iter_mut().take(usize::from(n) + 1) {
                     *q = m(*q);
@@ -190,7 +231,8 @@ impl Flatten {
 /// (counter-clockwise where above 0): at most the sweep round from the start, the way the arc
 /// turns.
 fn on_arc(d: Vec2, start: f64, sweep: f64) -> bool {
-    sweep.abs() >= TAU || ((det::atan2(d.y, d.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
+    sweep.abs() >= TAU
+        || ((det::atan2(d.y, d.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
 }
 
 /// The points of segment `s` that reach furthest along each of `ways` and against it: a line's
@@ -202,11 +244,25 @@ fn on_arc(d: Vec2, start: f64, sweep: f64) -> bool {
 fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
     match *s {
         Seg2::Line { a, b } => vec![a, b],
-        Seg2::Arc { center, radius, start, sweep } => {
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => {
             let mut pts = vec![s.start(), s.end()];
             // Any way of some length, however small: along one of none, the ends answer.
-            for w in ways.iter().filter(|w| w.len() > 0.0).map(|w| w.over(w.len())) {
-                pts.extend([w, -w].into_iter().filter(|d| on_arc(*d, start, sweep)).map(|d| center + d * radius));
+            for w in ways
+                .iter()
+                .filter(|w| w.len() > 0.0)
+                .map(|w| w.over(w.len()))
+            {
+                pts.extend(
+                    [w, -w]
+                        .into_iter()
+                        .filter(|d| on_arc(*d, start, sweep))
+                        .map(|d| center + d * radius),
+                );
             }
             pts
         }
@@ -242,14 +298,29 @@ fn spiral(a: Vec2, b: Vec2, shift: f64, scale: f64) -> Vec<Seg2> {
     let at = |t: f64| {
         let p = a * (1.0 - t) + b * t;
         let out = from_angle(p.y * scale);
-        (out * (p.x + shift), out * dr + out.perp() * ((p.x + shift) * dt))
+        (
+            out * (p.x + shift),
+            out * dr + out.perp() * ((p.x + shift) * dt),
+        )
     };
     (0..n)
         .map(|k| {
-            let (t0, t1) = (k as f64 / n as f64, if k + 1 == n { 1.0 } else { (k + 1) as f64 / n as f64 });
+            let (t0, t1) = (
+                k as f64 / n as f64,
+                if k + 1 == n {
+                    1.0
+                } else {
+                    (k + 1) as f64 / n as f64
+                },
+            );
             let ((p0, d0), (p3, d3)) = (at(t0), at(t1));
             let step = (t1 - t0) / 3.0;
-            Seg2::Cubic { p0, p1: p0 + d0 * step, p2: p3 - d3 * step, p3 }
+            Seg2::Cubic {
+                p0,
+                p1: p0 + d0 * step,
+                p2: p3 - d3 * step,
+                p3,
+            }
         })
         .collect()
 }
@@ -266,7 +337,9 @@ fn spiral_pieces(a: Vec2, b: Vec2, shift: f64, scale: f64) -> f64 {
     let (dr, dt) = (b.x - a.x, (b.y - a.y) * scale);
     let far = (a.x + shift).abs().max((b.x + shift).abs());
     let fourth = det::powi(dt.abs(), 3) * (dt * dt * far * far + 16.0 * dr * dr).sqrt();
-    det::powf(fourth / (384.0 * CHORD_TOL), 0.25).ceil().max(1.0)
+    det::powf(fourth / (384.0 * CHORD_TOL), 0.25)
+        .ceil()
+        .max(1.0)
 }
 
 /// A circular arc as rational quadratic pieces of at most a quarter turn each: exact, and kept
@@ -290,8 +363,8 @@ pub fn arc_as_conics(center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<S
 
 #[cfg(test)]
 mod tests {
-    use super::{Flatten, FlattenRefusal, spiral_pieces};
     use super::super::plane::Planar;
+    use super::{spiral_pieces, Flatten, FlattenRefusal};
     use crate::math::Vec2;
     use crate::prism::profile::{Loop2, Region2, Seg2};
 
@@ -305,7 +378,10 @@ mod tests {
     /// 200 (cos 0.5, sin 0.5), lay 12.66 mm from it at its middle.
     #[test]
     fn a_line_across_a_cones_parameters_flattens_to_its_spiral() {
-        let cone = Flatten::Cone { shift: 0.0, scale: 0.5 };
+        let cone = Flatten::Cone {
+            shift: 0.0,
+            scale: 0.5,
+        };
         let (a, b) = (Vec2::new(100.0, 0.0), Vec2::new(200.0, 1.0));
         let mut out = Vec::new();
         cone.seg(&Seg2::Line { a, b }, &mut out);
@@ -314,7 +390,9 @@ mod tests {
             assert!(matches!(s, Seg2::Cubic { .. }), "{s:?}");
             for i in 0..=8 {
                 let x = f64::from(i) / 8.0;
-                let off = s.point_at(x).dist(cone.point(a.lerp(b, (k as f64 + x) / 7.0)));
+                let off = s
+                    .point_at(x)
+                    .dist(cone.point(a.lerp(b, (k as f64 + x) / 7.0)));
                 assert!(off <= 5.6e-5, "piece {k} at {x}: {off}");
             }
         }
@@ -332,13 +410,25 @@ mod tests {
     /// angle) and an arc (one distance).
     #[test]
     fn a_spiral_past_the_piece_budget_is_refused() {
-        let cone = Flatten::Cone { shift: 0.0, scale: 1.0 };
+        let cone = Flatten::Cone {
+            shift: 0.0,
+            scale: 1.0,
+        };
         let triangle = |s: f64| Region2 {
             outer: Loop2 {
                 segs: vec![
-                    Seg2::Line { a: Vec2::new(1e10 * s, 0.0), b: Vec2::new(2e10 * s, 0.0) },
-                    Seg2::Line { a: Vec2::new(2e10 * s, 0.0), b: Vec2::new(2e10 * s, 6.0) },
-                    Seg2::Line { a: Vec2::new(2e10 * s, 6.0), b: Vec2::new(1e10 * s, 0.0) },
+                    Seg2::Line {
+                        a: Vec2::new(1e10 * s, 0.0),
+                        b: Vec2::new(2e10 * s, 0.0),
+                    },
+                    Seg2::Line {
+                        a: Vec2::new(2e10 * s, 0.0),
+                        b: Vec2::new(2e10 * s, 6.0),
+                    },
+                    Seg2::Line {
+                        a: Vec2::new(2e10 * s, 6.0),
+                        b: Vec2::new(1e10 * s, 0.0),
+                    },
                 ],
             },
             holes: Vec::new(),

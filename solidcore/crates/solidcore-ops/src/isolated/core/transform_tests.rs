@@ -7,12 +7,17 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use super::transform::{copy, transform};
-use super::{Body, bounds, counts, make_box, make_cylinder, to_arrays, volume};
-use crate::isolated::Error;
+use super::{bounds, counts, make_box, make_cylinder, to_arrays, volume, Body};
 use crate::isolated::export::native;
+use crate::isolated::Error;
 
 /// The identity, as the capi reads a matrix: rows 0-2 the images of x, y and z, row 3 the move.
-const ID: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+const ID: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
@@ -48,10 +53,18 @@ impl Shape {
     fn corners(self) -> Vec<[f64; 3]> {
         let (lo, hi) = match self {
             Shape::Box(o, s) => (o, [o[0] + s[0], o[1] + s[1], o[2] + s[2]]),
-            Shape::Cylinder(o, r, h) => ([o[0] - r, o[1] - r, o[2]], [o[0] + r, o[1] + r, o[2] + h]),
+            Shape::Cylinder(o, r, h) => {
+                ([o[0] - r, o[1] - r, o[2]], [o[0] + r, o[1] + r, o[2] + h])
+            }
         };
         (0..8)
-            .map(|k| [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }])
+            .map(|k| {
+                [
+                    if k & 1 == 0 { lo[0] } else { hi[0] },
+                    if k & 2 == 0 { lo[1] } else { hi[1] },
+                    if k & 4 == 0 { lo[2] } else { hi[2] },
+                ]
+            })
             .collect()
     }
 }
@@ -62,13 +75,19 @@ fn apply(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
 }
 
 fn det(m: &[[f64; 4]; 4]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
 fn rotation_z(a: f64) -> [[f64; 4]; 4] {
     let (s, c) = det::sin_cos(a);
-    [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 }
 
 struct Case {
@@ -82,21 +101,73 @@ const BOX: Shape = Shape::Box([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]);
 const CYL: Shape = Shape::Cylinder([0.0, 0.0, 0.0], 5.0, 12.0);
 
 fn case(name: &str) -> Case {
-    let ok = |shape, matrix| Case { shape, matrix, fails: None };
+    let ok = |shape, matrix| Case {
+        shape,
+        matrix,
+        fails: None,
+    };
     let mut moved = ID;
     moved[3] = [5.0, -7.0, 11.0, 1.0];
     match name {
         "identity" => ok(BOX, ID),
         "translation" => ok(BOX, moved),
         "rotation_about_z" => ok(BOX, rotation_z(PI / 2.0)),
-        "uniform_scale" => ok(BOX, [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [1.0, 1.0, 1.0, 1.0]]),
-        "mirror_in_x" => ok(BOX, [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]]),
-        "non_uniform_scale" => ok(BOX, [[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0], [0.0; 4]]),
-        "shear" => ok(BOX, [[1.0, 0.5, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [2.0, 3.0, 4.0, 1.0]]),
+        "uniform_scale" => ok(
+            BOX,
+            [
+                [2.0, 0.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ],
+        ),
+        "mirror_in_x" => ok(
+            BOX,
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0; 4],
+            ],
+        ),
+        "non_uniform_scale" => ok(
+            BOX,
+            [
+                [2.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0; 4],
+            ],
+        ),
+        "shear" => ok(
+            BOX,
+            [
+                [1.0, 0.5, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [2.0, 3.0, 4.0, 1.0],
+            ],
+        ),
         "cylinder_moved" => ok(CYL, moved),
         "cylinder_rotated" => ok(CYL, rotation_z(0.3)),
-        "cylinder_mirrored" => ok(CYL, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0; 4]]),
-        "cylinder_scaled" => ok(CYL, [[3.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], [0.0, 0.0, 3.0, 0.0], [0.0; 4]]),
+        "cylinder_mirrored" => ok(
+            CYL,
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0; 4],
+            ],
+        ),
+        "cylinder_scaled" => ok(
+            CYL,
+            [
+                [3.0, 0.0, 0.0, 0.0],
+                [0.0, 3.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 0.0],
+                [0.0; 4],
+            ],
+        ),
         _ => panic!("no case {name}"),
     }
 }
@@ -115,7 +186,8 @@ fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for f in &rec.faces {
         let v = serde_json::to_value(&f.surface).unwrap();
-        *out.entry(v["kind"].as_str().unwrap_or("?").to_owned()).or_default() += 1;
+        *out.entry(v["kind"].as_str().unwrap_or("?").to_owned())
+            .or_default() += 1;
     }
     out
 }
@@ -131,10 +203,25 @@ fn expected_bounds(c: &Case) -> ([f64; 3], [f64; 3]) {
     let pts: Vec<[f64; 3]> = match c.shape {
         Shape::Cylinder(o, r, h) => {
             let s = (c.matrix[0][0] * c.matrix[0][0] + c.matrix[0][1] * c.matrix[0][1]).sqrt();
-            let centre = [apply(&c.matrix, o), apply(&c.matrix, [o[0], o[1], o[2] + h])];
-            centre.iter().flat_map(|p| [[p[0] - r * s, p[1] - r * s, p[2]], [p[0] + r * s, p[1] + r * s, p[2]]]).collect()
+            let centre = [
+                apply(&c.matrix, o),
+                apply(&c.matrix, [o[0], o[1], o[2] + h]),
+            ];
+            centre
+                .iter()
+                .flat_map(|p| {
+                    [
+                        [p[0] - r * s, p[1] - r * s, p[2]],
+                        [p[0] + r * s, p[1] + r * s, p[2]],
+                    ]
+                })
+                .collect()
         }
-        s => s.corners().into_iter().map(|p| apply(&c.matrix, p)).collect(),
+        s => s
+            .corners()
+            .into_iter()
+            .map(|p| apply(&c.matrix, p))
+            .collect(),
     };
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -155,11 +242,20 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
         (None, Err(g)) => panic!("{name}: {who} failed: {g}"),
         (None, Ok(m)) => {
             let v = c.shape.volume() * det(&c.matrix).abs();
-            assert!(rel(m.volume, v) < 1e-9, "{name}: {who} volume {} vs analytic {v}", m.volume);
+            assert!(
+                rel(m.volume, v) < 1e-9,
+                "{name}: {who} volume {} vs analytic {v}",
+                m.volume
+            );
             assert_eq!(m.counts, c.shape.counts(), "{name}: {who} counts");
             let (lo, hi) = expected_bounds(&c);
-            let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6);
-            assert!(near(m.bounds.0, lo) && near(m.bounds.1, hi), "{name}: {who} bounds {:?}, expected {lo:?} {hi:?}", m.bounds);
+            let near =
+                |a: [f64; 3], b: [f64; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6);
+            assert!(
+                near(m.bounds.0, lo) && near(m.bounds.1, hi),
+                "{name}: {who} bounds {:?}, expected {lo:?} {hi:?}",
+                m.bounds
+            );
         }
     }
     got
@@ -168,9 +264,15 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
 fn solidcore_case(name: &str) -> Got {
     let c = case(name);
     let got = transform(&c.shape.core(), &c.matrix).map(|b| {
-        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
+        let (rec, _) =
+            native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
-        Measured { volume: volume(&b, 1e-8).unwrap(), bounds: bounds(&b).unwrap(), counts: counts(&b).unwrap(), kinds: kinds(&rec) }
+        Measured {
+            volume: volume(&b, 1e-8).unwrap(),
+            bounds: bounds(&b).unwrap(),
+            counts: counts(&b).unwrap(),
+            kinds: kinds(&rec),
+        }
     });
     judge(name, "solidcore", got)
 }
@@ -209,7 +311,11 @@ fn hostile_matrices_are_refused() {
         for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut m = ID;
             m[i][j] = x;
-            assert_eq!(transform(&b, &m).err(), Some(Error::Argument), "m[{i}][{j}] = {x}");
+            assert_eq!(
+                transform(&b, &m).err(),
+                Some(Error::Argument),
+                "m[{i}][{j}] = {x}"
+            );
         }
     }
 }
@@ -219,8 +325,18 @@ fn hostile_matrices_are_refused() {
 fn degenerate_matrices_do_not_crash() {
     let b = BOX.core();
     let zero = [[0.0; 4]; 4];
-    let flat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0; 4]];
-    let huge = [[1e300, 0.0, 0.0, 0.0], [0.0, 1e300, 0.0, 0.0], [0.0, 0.0, 1e300, 0.0], [0.0; 4]];
+    let flat = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0; 4],
+    ];
+    let huge = [
+        [1e300, 0.0, 0.0, 0.0],
+        [0.0, 1e300, 0.0, 0.0],
+        [0.0, 0.0, 1e300, 0.0],
+        [0.0; 4],
+    ];
     for m in [zero, flat, huge] {
         let _ = transform(&b, &m);
     }

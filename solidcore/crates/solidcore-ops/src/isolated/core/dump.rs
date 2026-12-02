@@ -62,7 +62,15 @@ fn bytes(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<u8>> {
 }
 
 fn safe(call: &str) -> String {
-    call.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+    call.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// The running call failed: its `inputs` go to the folder, as they are now (a call that edits a
@@ -71,7 +79,10 @@ pub(super) fn failed(k: &Kernel, call: &str, why: &str, inputs: Inputs<'_>) {
     if DIR.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
         return;
     }
-    let inputs: Vec<_> = inputs.iter().map(|&(what, body)| (what, serialise(k, &body.kernel()))).collect();
+    let inputs: Vec<_> = inputs
+        .iter()
+        .map(|&(what, body)| (what, serialise(k, &body.kernel())))
+        .collect();
     written(call, why, &inputs);
 }
 
@@ -102,7 +113,9 @@ pub(super) fn failed_ops(call: &str, why: &str, inputs: Inputs<'_>) {
 /// A failed call's inputs, each already a binary `.smb` (or why it could not be written), go to
 /// the folder.
 fn written(call: &str, why: &str, inputs: &[(&'static str, std::result::Result<Vec<u8>, String>)]) {
-    let Some(dir) = DIR.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
+    let Some(dir) = DIR.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return;
+    };
     let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let stem = format!("{n:06}-{}", safe(call));
     let mut text = format!("{call} -> {why}\nnumeric arguments are not recorded\n");
@@ -162,7 +175,8 @@ impl<T> Answer for Option<T> {}
 /// Points classified one by one ([`super::classify_points`]): the first point's refusal is the call's.
 impl Answer for Vec<Result<crate::isolated::PointClass>> {
     fn refusal(&self) -> Option<String> {
-        self.iter().find_map(|r| r.as_ref().err().map(Error::to_string))
+        self.iter()
+            .find_map(|r| r.as_ref().err().map(Error::to_string))
     }
 }
 
@@ -183,7 +197,10 @@ impl Drop for InFlight {
 
 /// `call` is running from now until the answer is dropped.
 pub(super) fn in_flight(call: &'static str) -> InFlight {
-    IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).push(call);
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(call);
     InFlight(call)
 }
 

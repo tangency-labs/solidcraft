@@ -40,7 +40,11 @@ pub fn clip(x: f64, lo: f64, hi: f64) -> f64 {
         return x;
     }
     let y = if x < lo { lo } else { x };
-    if y > hi { hi } else { y }
+    if y > hi {
+        hi
+    } else {
+        y
+    }
 }
 
 /// numpy's `ndarray.max()`: NaN wins; `-inf` for an empty slice (numpy raises, never reached).
@@ -70,12 +74,20 @@ pub fn np_minimum(a: f64, b: f64) -> f64 {
 
 /// Python's builtin `max(a, b)`: keeps `a` unless `b > a`.
 pub fn py_max(a: f64, b: f64) -> f64 {
-    if b > a { b } else { a }
+    if b > a {
+        b
+    } else {
+        a
+    }
 }
 
 /// Python's builtin `min(a, b)`: keeps `a` unless `b < a`.
 pub fn py_min(a: f64, b: f64) -> f64 {
-    if b < a { b } else { a }
+    if b < a {
+        b
+    } else {
+        a
+    }
 }
 
 /// numpy's `linspace(start, stop, num)`.
@@ -122,11 +134,17 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
 }
 
 fn f64_field(v: &Value, key: &str) -> Result<f64, String> {
-    field(v, key)?.as_f64().ok_or_else(|| format!("{key} is not a number"))
+    field(v, key)?
+        .as_f64()
+        .ok_or_else(|| format!("{key} is not a number"))
 }
 
 fn f64_list(v: &Value) -> Result<Vec<f64>, String> {
-    v.as_array().ok_or_else(|| format!("not a list: {v}"))?.iter().map(|x| x.as_f64().ok_or_else(|| format!("not a number: {x}"))).collect()
+    v.as_array()
+        .ok_or_else(|| format!("not a list: {v}"))?
+        .iter()
+        .map(|x| x.as_f64().ok_or_else(|| format!("not a number: {x}")))
+        .collect()
 }
 
 /// A 2D coefficient array `c[i][j]` (numpy `atleast_2d`: a scalar is 1x1, a flat list one row).
@@ -165,15 +183,46 @@ pub struct ParamPatch {
 /// One exact surface description of a case (`truth` entries).
 #[derive(Clone, Debug)]
 pub enum Truth {
-    Plane { point: V3, normal: V3 },
-    Sphere { center: V3, radius: f64 },
-    Cylinder { point: V3, axis: V3, radius: f64 },
-    Cone { point: V3, axis: V3, half_angle_deg: f64 },
-    Torus { point: V3, axis: V3, major: f64, minor: f64 },
-    HeightField { coeffs: Poly2, axes: [usize; 3] },
+    Plane {
+        point: V3,
+        normal: V3,
+    },
+    Sphere {
+        center: V3,
+        radius: f64,
+    },
+    Cylinder {
+        point: V3,
+        axis: V3,
+        radius: f64,
+    },
+    Cone {
+        point: V3,
+        axis: V3,
+        half_angle_deg: f64,
+    },
+    Torus {
+        point: V3,
+        axis: V3,
+        major: f64,
+        minor: f64,
+    },
+    HeightField {
+        coeffs: Poly2,
+        axes: [usize; 3],
+    },
     Param(Box<ParamPatch>),
-    Quadric { center: V3, axes: [V3; 3], abc: V3, signs: V3 },
-    Ellipsoid { center: V3, axes: [V3; 3], abc: V3 },
+    Quadric {
+        center: V3,
+        axes: [V3; 3],
+        abc: V3,
+        signs: V3,
+    },
+    Ellipsoid {
+        center: V3,
+        axes: [V3; 3],
+        abc: V3,
+    },
 }
 
 fn axes3(v: &Value) -> Result<[V3; 3], String> {
@@ -188,13 +237,30 @@ impl Truth {
     pub fn from_json(t: &Value) -> Result<Truth, String> {
         let kind = field(t, "kind")?.as_str().ok_or("kind: not a string")?;
         Ok(match kind {
-            "plane" => Truth::Plane { point: v3(field(t, "point")?)?, normal: v3(field(t, "normal")?)? },
-            "sphere" => Truth::Sphere { center: v3(field(t, "center")?)?, radius: f64_field(t, "radius")? },
-            "cylinder" => Truth::Cylinder { point: v3(field(t, "point")?)?, axis: v3(field(t, "axis")?)?, radius: f64_field(t, "radius")? },
-            "cone" => Truth::Cone { point: v3(field(t, "point")?)?, axis: v3(field(t, "axis")?)?, half_angle_deg: f64_field(t, "half_angle_deg")? },
-            "torus" => {
-                Truth::Torus { point: v3(field(t, "point")?)?, axis: v3(field(t, "axis")?)?, major: f64_field(t, "R")?, minor: f64_field(t, "r")? }
-            }
+            "plane" => Truth::Plane {
+                point: v3(field(t, "point")?)?,
+                normal: v3(field(t, "normal")?)?,
+            },
+            "sphere" => Truth::Sphere {
+                center: v3(field(t, "center")?)?,
+                radius: f64_field(t, "radius")?,
+            },
+            "cylinder" => Truth::Cylinder {
+                point: v3(field(t, "point")?)?,
+                axis: v3(field(t, "axis")?)?,
+                radius: f64_field(t, "radius")?,
+            },
+            "cone" => Truth::Cone {
+                point: v3(field(t, "point")?)?,
+                axis: v3(field(t, "axis")?)?,
+                half_angle_deg: f64_field(t, "half_angle_deg")?,
+            },
+            "torus" => Truth::Torus {
+                point: v3(field(t, "point")?)?,
+                axis: v3(field(t, "axis")?)?,
+                major: f64_field(t, "R")?,
+                minor: f64_field(t, "r")?,
+            },
             "heightfield" => {
                 let axes = match t.get("axes") {
                     None => [0, 1, 2],
@@ -206,14 +272,22 @@ impl Truth {
                         [a[0] as usize, a[1] as usize, a[2] as usize]
                     }
                 };
-                Truth::HeightField { coeffs: poly2(field(t, "coeffs")?)?, axes }
+                Truth::HeightField {
+                    coeffs: poly2(field(t, "coeffs")?)?,
+                    axes,
+                }
             }
             "param" => {
                 let hom = field(t, "hom")?.as_array().ok_or("hom: not a list")?;
                 if hom.len() != 4 {
                     return Err("hom: need 4 coefficient arrays".into());
                 }
-                let hom = [poly2(&hom[0])?, poly2(&hom[1])?, poly2(&hom[2])?, poly2(&hom[3])?];
+                let hom = [
+                    poly2(&hom[0])?,
+                    poly2(&hom[1])?,
+                    poly2(&hom[2])?,
+                    poly2(&hom[3])?,
+                ];
                 let d = f64_list(field(t, "domain")?)?;
                 if d.len() != 4 {
                     return Err("param domain".into());
@@ -238,7 +312,11 @@ impl Truth {
                 if abc.len() != 3 {
                     return Err("ellipsoid abc".into());
                 }
-                Truth::Ellipsoid { center: v3(field(t, "center")?)?, axes: axes3(field(t, "axes")?)?, abc: [abc[0], abc[1], abc[2]] }
+                Truth::Ellipsoid {
+                    center: v3(field(t, "center")?)?,
+                    axes: axes3(field(t, "axes")?)?,
+                    abc: [abc[0], abc[1], abc[2]],
+                }
             }
             other => return Err(format!("unknown truth kind {other}")),
         })
@@ -254,16 +332,29 @@ impl Truth {
         match self {
             Truth::Plane { point, normal } => dot(sub(p, *point), unit(*normal)).abs(),
             Truth::Sphere { center, radius } => (norm(sub(p, *center)) - radius).abs(),
-            Truth::Cylinder { point, axis, radius } => {
+            Truth::Cylinder {
+                point,
+                axis,
+                radius,
+            } => {
                 let (_, rho) = axial(p, *point, *axis);
                 (rho - radius).abs()
             }
-            Truth::Cone { point, axis, half_angle_deg } => {
+            Truth::Cone {
+                point,
+                axis,
+                half_angle_deg,
+            } => {
                 let (h, rho) = axial(p, *point, *axis);
                 let al = half_angle_deg.to_radians();
                 (rho * al.cos() - h * al.sin()).abs()
             }
-            Truth::Torus { point, axis, major, minor } => {
+            Truth::Torus {
+                point,
+                axis,
+                major,
+                minor,
+            } => {
                 let (h, rho) = axial(p, *point, *axis);
                 ((rho - major).hypot(h) - minor).abs()
             }
@@ -287,8 +378,15 @@ impl Truth {
                 (z - h).abs() / (1.0 + hx * hx + hy * hy).sqrt()
             }
             Truth::Param(patch) => patch.distance(p),
-            Truth::Quadric { center, axes, abc, signs } => quadric_distance(p, *center, axes, *abc, Some(*signs)),
-            Truth::Ellipsoid { center, axes, abc } => quadric_distance(p, *center, axes, *abc, None),
+            Truth::Quadric {
+                center,
+                axes,
+                abc,
+                signs,
+            } => quadric_distance(p, *center, axes, *abc, Some(*signs)),
+            Truth::Ellipsoid { center, axes, abc } => {
+                quadric_distance(p, *center, axes, *abc, None)
+            }
         }
     }
 }
@@ -341,20 +439,52 @@ fn p2_du(c: &Poly2) -> Poly2 {
     if c.len() <= 1 {
         return vec![vec![0.0; cols]];
     }
-    c.iter().enumerate().skip(1).map(|(i, row)| row.iter().map(|&x| x * i as f64).collect()).collect()
+    c.iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, row)| row.iter().map(|&x| x * i as f64).collect())
+        .collect()
 }
 
 fn p2_dv(c: &Poly2) -> Poly2 {
-    c.iter().map(|row| if row.len() <= 1 { vec![0.0] } else { row.iter().enumerate().skip(1).map(|(j, &x)| x * j as f64).collect() }).collect()
+    c.iter()
+        .map(|row| {
+            if row.len() <= 1 {
+                vec![0.0]
+            } else {
+                row.iter()
+                    .enumerate()
+                    .skip(1)
+                    .map(|(j, &x)| x * j as f64)
+                    .collect()
+            }
+        })
+        .collect()
 }
 
 const N_SEED: usize = 41;
 
 impl ParamPatch {
     fn new(hom: [Poly2; 4], domain: [f64; 4]) -> ParamPatch {
-        let dhu = [p2_du(&hom[0]), p2_du(&hom[1]), p2_du(&hom[2]), p2_du(&hom[3])];
-        let dhv = [p2_dv(&hom[0]), p2_dv(&hom[1]), p2_dv(&hom[2]), p2_dv(&hom[3])];
-        let mut patch = ParamPatch { hom, dhu, dhv, domain, seeds: Vec::new() };
+        let dhu = [
+            p2_du(&hom[0]),
+            p2_du(&hom[1]),
+            p2_du(&hom[2]),
+            p2_du(&hom[3]),
+        ];
+        let dhv = [
+            p2_dv(&hom[0]),
+            p2_dv(&hom[1]),
+            p2_dv(&hom[2]),
+            p2_dv(&hom[3]),
+        ];
+        let mut patch = ParamPatch {
+            hom,
+            dhu,
+            dhv,
+            domain,
+            seeds: Vec::new(),
+        };
         let us = linspace(domain[0], domain[1], N_SEED);
         let vs = linspace(domain[2], domain[3], N_SEED);
         let mut seeds = Vec::with_capacity(N_SEED * N_SEED);
@@ -369,7 +499,12 @@ impl ParamPatch {
 
     fn pows(&self, u: f64, v: f64) -> (Vec<f64>, Vec<f64>) {
         let rows = self.hom.iter().map(Vec::len).max().unwrap_or(1);
-        let cols = self.hom.iter().flat_map(|c| c.iter().map(Vec::len)).max().unwrap_or(1);
+        let cols = self
+            .hom
+            .iter()
+            .flat_map(|c| c.iter().map(Vec::len))
+            .max()
+            .unwrap_or(1);
         (pow_table(u, rows), pow_table(v, cols))
     }
 
@@ -450,7 +585,10 @@ pub fn bspline_basis(knots: &[f64], p: usize, t: f64) -> (usize, Vec<f64>) {
     let mut left = vec![0.0; p + 1];
     let mut rightv = vec![0.0; p + 1];
     for j in 1..=p {
-        left[j] = t - knots.get((span + 1).wrapping_sub(j)).copied().unwrap_or(f64::NAN);
+        left[j] = t - knots
+            .get((span + 1).wrapping_sub(j))
+            .copied()
+            .unwrap_or(f64::NAN);
         rightv[j] = knots.get(span + j).copied().unwrap_or(f64::NAN) - t;
         let mut saved = 0.0;
         for r in 0..j {
@@ -488,11 +626,28 @@ impl Nurbs {
         let nv = f64_field(s, "nv")? as usize;
         let pts = v3_list(Some(field(s, "points")?))?;
         let w = f64_list(field(s, "weights")?)?;
-        if nu <= p || nv <= q || pts.len() != nu * nv || w.len() != nu * nv || knots_u.len() != nu + p + 1 || knots_v.len() != nv + q + 1 {
+        if nu <= p
+            || nv <= q
+            || pts.len() != nu * nv
+            || w.len() != nu * nv
+            || knots_u.len() != nu + p + 1
+            || knots_v.len() != nv + q + 1
+        {
             return Err("nurbs: inconsistent sizes".into());
         }
-        let net = pts.iter().zip(&w).map(|(pt, &wt)| [pt[0] * wt, pt[1] * wt, pt[2] * wt, wt]).collect();
-        Ok(Nurbs { p, q, knots_u, knots_v, net, nv })
+        let net = pts
+            .iter()
+            .zip(&w)
+            .map(|(pt, &wt)| [pt[0] * wt, pt[1] * wt, pt[2] * wt, wt])
+            .collect();
+        Ok(Nurbs {
+            p,
+            q,
+            knots_u,
+            knots_v,
+            net,
+            nv,
+        })
     }
 
     /// The point at (u, v) of the natural parameter box.
@@ -502,7 +657,12 @@ impl Nurbs {
         let mut h = [0.0; 4];
         for (i, bu) in nu.iter().enumerate() {
             for (j, bv) in nvb.iter().enumerate() {
-                let Some(c) = self.net.get((su - self.p + i) * self.nv + (sv - self.q + j)) else { continue };
+                let Some(c) = self
+                    .net
+                    .get((su - self.p + i) * self.nv + (sv - self.q + j))
+                else {
+                    continue;
+                };
                 for k in 0..4 {
                     h[k] += bu * bv * c[k];
                 }
@@ -513,7 +673,19 @@ impl Nurbs {
 
     /// The natural parameter box `[u0, u1, v0, v1]`.
     pub fn domain(&self) -> [f64; 4] {
-        let f = |k: &[f64], first: bool| if first { k.first().copied() } else { k.last().copied() }.unwrap_or(f64::NAN);
-        [f(&self.knots_u, true), f(&self.knots_u, false), f(&self.knots_v, true), f(&self.knots_v, false)]
+        let f = |k: &[f64], first: bool| {
+            if first {
+                k.first().copied()
+            } else {
+                k.last().copied()
+            }
+            .unwrap_or(f64::NAN)
+        };
+        [
+            f(&self.knots_u, true),
+            f(&self.knots_u, false),
+            f(&self.knots_v, true),
+            f(&self.knots_v, false),
+        ]
     }
 }

@@ -4,7 +4,7 @@
 //! Upstream fixes ([`fixes`]) are solidcore's opt-in corrections of SMLib defects that the C++
 //! fork fixed in its own sources; each one turned on here says which fork commit it matches.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
@@ -53,8 +53,9 @@ mod trim_tests;
 pub(crate) use convert::from_arrays;
 pub(crate) use convert::{from_arrays_with_shell_order, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
-    face_flat_corners, is_manifold_solid, mass_properties, solid_count,
+    area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points,
+    curve_face_gap_bound, edge_face_distance, face_flat_corners, is_manifold_solid,
+    mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -76,7 +77,11 @@ pub(crate) fn fixes() -> UpstreamFixes {
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = fixes();
-    if let Some(m) = SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+    if let Some(m) = SHARED_MEMOS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
         k.share_memos(m);
     }
     k
@@ -124,7 +129,12 @@ impl<K> Pool<K> {
 /// Most calls at once. Far above what any work needs: an operation runs on at most 16 threads.
 const MOST_RUNNING: usize = 256;
 
-static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 0, most_idle: 8, most_running: MOST_RUNNING });
+static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool {
+    idle: Vec::new(),
+    running: 0,
+    most_idle: 8,
+    most_running: MOST_RUNNING,
+});
 
 /// The memos every kernel of this pool shares with solidcore-ops' session's ([`start`] names
 /// them there: `SharedMemos`, the blends recertified, the loop area signs certified and the
@@ -157,7 +167,9 @@ pub(crate) fn start() {
 
 fn take_kernel() -> Option<Kernel> {
     start();
-    POOL.lock().unwrap_or_else(PoisonError::into_inner).take(fresh)
+    POOL.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(fresh)
 }
 
 fn put_kernel(k: Option<Kernel>) {
@@ -203,7 +215,10 @@ pub(crate) fn hold_a_kernel() -> HeldKernel {
 /// Runs `f` on a kernel of its own. A panic in solidcore is caught: the kernel, which it may have
 /// left half-updated, is dropped and the call fails with [`Error::Internal`]. A token over this
 /// thread's work ([`crate::isolated::stop`]) stops it.
-pub(crate) fn run<T: dump::Answer>(call: &'static str, f: impl FnOnce(&mut Kernel) -> std::result::Result<T, solidcore::SolidError>) -> Result<T> {
+pub(crate) fn run<T: dump::Answer>(
+    call: &'static str,
+    f: impl FnOnce(&mut Kernel) -> std::result::Result<T, solidcore::SolidError>,
+) -> Result<T> {
     run_on(call, &[], f)
 }
 
@@ -241,7 +256,9 @@ fn call_on<T: dump::Answer>(
 ) -> Result<T> {
     let Some(mut k) = take_kernel() else {
         log::warn!(target: "smlib", "{call}: refused, {MOST_RUNNING} kernel calls are still running");
-        return Err(Error::Solidcore(format!("{call}: {MOST_RUNNING} kernel calls are still running")));
+        return Err(Error::Solidcore(format!(
+            "{call}: {MOST_RUNNING} kernel calls are still running"
+        )));
     };
     start_clean(&mut k);
     k.cancel = stop.clone();
@@ -275,7 +292,11 @@ fn call_on<T: dump::Answer>(
                 class: crate::ErrorClass::Unclassed,
             });
             k = fresh();
-            let why = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            let why = p
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
             log::warn!(target: "smlib", "solidcore panicked in {call}: {why}");
             Err(Error::Internal(format!("{call}: {why}")))
         }
@@ -317,10 +338,18 @@ fn call_on<T: dump::Answer>(
 /// certificate that spent its work budget
 /// ([`SolidError::is_not_certified`](solidcore::SolidError::is_not_certified)), the rule of
 /// solidcore-ops' `session::answer`.
-pub(crate) fn answer<T>(r: std::result::Result<T, solidcore::SolidError>) -> std::result::Result<Option<T>, solidcore::SolidError> {
+pub(crate) fn answer<T>(
+    r: std::result::Result<T, solidcore::SolidError>,
+) -> std::result::Result<Option<T>, solidcore::SolidError> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_status_answer() && !std::iter::successors(Some(&e), |e| e.cause()).any(|e| e.is_not_certified()) => Ok(None),
+        Err(e)
+            if e.is_status_answer()
+                && !std::iter::successors(Some(&e), |e| e.cause())
+                    .any(|e| e.is_not_certified()) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(e),
     }
 }
@@ -329,11 +358,16 @@ pub(crate) fn answer<T>(r: std::result::Result<T, solidcore::SolidError>) -> std
 pub(crate) fn with_body<T: dump::Answer>(
     call: &'static str,
     body: &Body,
-    f: impl FnOnce(&mut Kernel, &mut solidcore::topology::Brep) -> std::result::Result<T, solidcore::SolidError>,
+    f: impl FnOnce(
+        &mut Kernel,
+        &mut solidcore::topology::Brep,
+    ) -> std::result::Result<T, solidcore::SolidError>,
 ) -> Result<T> {
     // A body a panic interrupted may be half-edited: it is never used again.
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal(format!("{call}: the body was left unfinished by an earlier panic")));
+        return Err(Error::Internal(format!(
+            "{call}: the body was left unfinished by an earlier panic"
+        )));
     }
     // No token stops it: stopped part way, solidcore may leave the body it borrows half-changed.
     call_on(call, &[("brep", body)], None, |k| f(k, &mut body.kernel()))
@@ -344,10 +378,15 @@ pub(crate) fn with_body<T: dump::Answer>(
 pub(crate) fn with_own_body<T: dump::Answer>(
     call: &'static str,
     body: &Body,
-    f: impl FnOnce(&mut Kernel, &mut solidcore::topology::Brep) -> std::result::Result<T, solidcore::SolidError>,
+    f: impl FnOnce(
+        &mut Kernel,
+        &mut solidcore::topology::Brep,
+    ) -> std::result::Result<T, solidcore::SolidError>,
 ) -> Result<T> {
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal(format!("{call}: the body was left unfinished by an earlier panic")));
+        return Err(Error::Internal(format!(
+            "{call}: the body was left unfinished by an earlier panic"
+        )));
     }
     let stop = crate::isolated::stop::token();
     if stop.as_ref().is_some_and(CancelToken::is_cancelled) {
@@ -365,7 +404,9 @@ pub(crate) fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
 /// A cylinder about +Z from its base centre, radius and height positive
 /// ([`crate::make_cylinder`]).
 pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Body> {
-    call::ops("create_cylinder", || crate::make_cylinder(origin, radius, height))
+    call::ops("create_cylinder", || {
+        crate::make_cylinder(origin, radius, height)
+    })
 }
 
 /// A sphere, radius positive ([`crate::make_sphere`]).
@@ -375,13 +416,22 @@ pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
 
 /// A cone or frustum about +Z: base radius and height positive, top radius at least 0 and not
 /// the base radius ([`crate::make_cone`]).
-pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Body> {
-    call::ops("create_cone", || crate::make_cone(origin, base_radius, top_radius, height))
+pub(crate) fn make_cone(
+    origin: [f64; 3],
+    base_radius: f64,
+    top_radius: f64,
+    height: f64,
+) -> Result<Body> {
+    call::ops("create_cone", || {
+        crate::make_cone(origin, base_radius, top_radius, height)
+    })
 }
 
 /// A ring torus about +Z, major radius > minor radius > 0 ([`crate::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
-    call::ops("create_torus", || crate::make_torus(center, major_radius, minor_radius))
+    call::ops("create_torus", || {
+        crate::make_torus(center, major_radius, minor_radius)
+    })
 }
 
 /// The enclosed volume (`SmApiBrepComputeVolume`, [`Body::volume`]), its accuracy clamped as
@@ -389,12 +439,18 @@ pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64)
 pub(crate) fn volume(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let relative_accuracy = measure::accuracy(relative_accuracy)?;
     // A read on a body itself is not stopped by a cancelled token (as before with `with_body`).
-    crate::isolated::stop::unstoppable(|| call::ops_on("brep_volume", &[("brep", body)], || body.volume(relative_accuracy)))
+    crate::isolated::stop::unstoppable(|| {
+        call::ops_on("brep_volume", &[("brep", body)], || {
+            body.volume(relative_accuracy)
+        })
+    })
 }
 
 /// Face, edge and vertex counts ([`Body::counts`]).
 pub(crate) fn counts(body: &Body) -> Result<[usize; 3]> {
-    crate::isolated::stop::unstoppable(|| call::ops_on("counts", &[("brep", body)], || body.counts()))
+    crate::isolated::stop::unstoppable(|| {
+        call::ops_on("counts", &[("brep", body)], || body.counts())
+    })
 }
 
 #[cfg(test)]
@@ -403,7 +459,11 @@ mod tests {
 
     #[test]
     fn every_upstream_fix_is_on() {
-        let off: Vec<&str> = fixes().flags().filter(|(_, on)| !on).map(|(name, _)| name).collect();
+        let off: Vec<&str> = fixes()
+            .flags()
+            .filter(|(_, on)| !on)
+            .map(|(name, _)| name)
+            .collect();
         assert!(off.is_empty(), "UpstreamFixes flags are off: {off:?}");
     }
 
@@ -421,7 +481,10 @@ mod tests {
     fn a_volume_accuracy_out_of_range_is_clamped() {
         let ball = make_sphere([1.0, 2.0, 3.0], 5.0).unwrap();
         let at = volume(&ball, 1e-8).unwrap();
-        assert!((at - 4.0 / 3.0 * std::f64::consts::PI * 125.0).abs() < 1e-6, "{at}");
+        assert!(
+            (at - 4.0 / 3.0 * std::f64::consts::PI * 125.0).abs() < 1e-6,
+            "{at}"
+        );
         for acc in [0.0, -1.0, 1e-15] {
             assert_eq!(volume(&ball, acc).ok(), Some(at), "accuracy {acc}");
         }
@@ -438,7 +501,10 @@ mod tests {
     #[test]
     fn a_panic_is_an_error_and_the_kernel_is_fresh_after() {
         let r: Result<()> = run("test", |_| panic!("boom"));
-        assert!(matches!(r, Err(Error::Internal(ref m)) if m.contains("boom")), "{r:?}");
+        assert!(
+            matches!(r, Err(Error::Internal(ref m)) if m.contains("boom")),
+            "{r:?}"
+        );
         assert!(make_box([0.0; 3], [1.0; 3]).is_ok());
     }
 }

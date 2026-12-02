@@ -1095,7 +1095,8 @@ mod tests {
                 (series.bernstein(-ha, ha, -hb, hb), error)
             })
             .collect();
-        let edge_roots = |g: &Bern, e: usize, band: f64| crate::patches::field::roots(&g.edge(e), band);
+        let edge_roots =
+            |g: &Bern, e: usize, band: f64| crate::patches::field::roots(&g.edge(e), band);
         let from_left = edge_roots(&fields[0].0, 1, fields[0].1);
         let from_right = edge_roots(&fields[1].0, 0, fields[1].1);
         // The separation itself along the edge: its sign changes, by bisection.

@@ -1,9 +1,10 @@
-use solidcore::math::det;
 use super::*;
-use solidcore_record::brep::{
-    Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
-};
 use crate::isolated::vec::Vec3Geom as _;
+use solidcore::math::det;
+use solidcore_record::brep::{
+    Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace,
+    Region, Shell, Surface, Vertex,
+};
 
 /// A closed polyhedron record from its corner points and its faces, each a cycle of corner
 /// indices counter-clockwise seen from outside: planar faces, straight edges, canonical order.
@@ -36,7 +37,12 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]]) -> Record {
                     (e, true)
                 }
             };
-            uses[e as usize].push(EdgeUseRef { face: fi as u32, r#loop: 0, position: k as u32, upper: !forward });
+            uses[e as usize].push(EdgeUseRef {
+                face: fi as u32,
+                r#loop: 0,
+                position: k as u32,
+                upper: !forward,
+            });
             let (s, t) = ends[e as usize];
             for p in [uv(corners[s]), uv(corners[t])] {
                 for i in 0..2 {
@@ -47,12 +53,19 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]]) -> Record {
             edges.push(OrientedEdge {
                 edge: e,
                 forward,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] },
+                pcurve: Curve2::Spline {
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![uv(corners[s]), uv(corners[t])],
+                },
             });
         }
         faces.push(Face {
             nurbs: None,
-            surface: Surface::Plane { origin: o, u_axis: x, v_axis: y },
+            surface: Surface::Plane {
+                origin: o,
+                u_axis: x,
+                v_axis: y,
+            },
             domain: [[lo[0], hi[0]], [lo[1], hi[1]]],
             loops: vec![Loop::Edges { edges }],
         });
@@ -62,7 +75,10 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]]) -> Record {
     let mut vertices = Vec::new();
     let mut number = |c: usize, vertices: &mut Vec<Vertex>| {
         *vertex_of.entry(c).or_insert_with(|| {
-            vertices.push(Vertex { point: corners[c], tolerance: 1e-6 });
+            vertices.push(Vertex {
+                point: corners[c],
+                tolerance: 1e-6,
+            });
             vertices.len() as u32 - 1
         })
     };
@@ -71,14 +87,41 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]]) -> Record {
         .zip(uses)
         .map(|(&(s, t), uses)| {
             let vs = [number(s, &mut vertices), number(t, &mut vertices)];
-            Edge { nurbs: None, curve: Curve::Line { start: corners[s], end: corners[t] }, interval: [0.0, 1.0], vertices: vs, tolerance: 1e-6, uses }
+            Edge {
+                nurbs: None,
+                curve: Curve::Line {
+                    start: corners[s],
+                    end: corners[t],
+                },
+                interval: [0.0, 1.0],
+                vertices: vs,
+                tolerance: 1e-6,
+                uses,
+            }
         })
         .collect();
     Record {
         version: solidcore_record::brep::VERSION,
         tolerance: 1e-6,
-        regions: vec![Region { shells: vec![0], void: false }, Region { shells: vec![0], void: false }],
-        shells: vec![Shell::Faces { faces: (0..cycles.len() as u32).map(|face| OrientedFace { face, forward: true }).collect(), wires: vec![] }],
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..cycles.len() as u32)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: vec![],
+        }],
         faces,
         edges,
         vertices,
@@ -86,8 +129,27 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]]) -> Record {
 }
 
 fn cube(s: f64) -> Record {
-    let c = [[0., 0., 0.], [s, 0., 0.], [s, s, 0.], [0., s, 0.], [0., 0., s], [s, 0., s], [s, s, s], [0., s, s]];
-    polyhedron(&c, &[&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]])
+    let c = [
+        [0., 0., 0.],
+        [s, 0., 0.],
+        [s, s, 0.],
+        [0., s, 0.],
+        [0., 0., s],
+        [s, 0., s],
+        [s, s, s],
+        [0., s, s],
+    ];
+    polyhedron(
+        &c,
+        &[
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ],
+    )
 }
 
 #[test]
@@ -99,13 +161,25 @@ fn a_cube_record_is_valid_and_maps_to_two_shells() {
     assert_eq!(a.ints[&flat::REGION_SHELL_COUNT], vec![1, 1]);
     assert_eq!(a.ints[&flat::REGION_TYPE], vec![1, 0]);
     assert_eq!(a.ints[&flat::SHELL_FACEUSE_COUNT], vec![6, 6]);
-    assert_eq!(a.ints[&flat::FACEUSE_ORIENTATION], [vec![1; 6], vec![0; 6]].concat());
-    assert_eq!(a.ints[&flat::EDGE_CURVE_TYPE], vec![i64::from(flat::CURVE_LINE); 12]);
-    assert_eq!(a.ints[&flat::FACE_SURFACE_TYPE], vec![i64::from(flat::SURFACE_PLANE); 6]);
+    assert_eq!(
+        a.ints[&flat::FACEUSE_ORIENTATION],
+        [vec![1; 6], vec![0; 6]].concat()
+    );
+    assert_eq!(
+        a.ints[&flat::EDGE_CURVE_TYPE],
+        vec![i64::from(flat::CURVE_LINE); 12]
+    );
+    assert_eq!(
+        a.ints[&flat::FACE_SURFACE_TYPE],
+        vec![i64::from(flat::SURFACE_PLANE); 6]
+    );
     // Each edge's two uses cycle into each other; no trims on analytic faces.
     let next = &a.ints[&flat::EDGEUSE_NEXT_RADIAL];
     assert_eq!(next.len(), 24);
-    assert!(next.iter().enumerate().all(|(i, &n)| n != i as i64 && next[n as usize] == i as i64));
+    assert!(next
+        .iter()
+        .enumerate()
+        .all(|(i, &n)| n != i as i64 && next[n as usize] == i as i64));
     assert!(!a.ints.contains_key(&flat::EDGEUSE_NURBS_VERTEX_COUNT));
 }
 
@@ -133,7 +207,13 @@ fn a_plane_on_other_axes_goes_as_smlibs_plane() {
     // non-unit and check it still goes as SMLib's plane, the volume unchanged.
     let c = [[0., 0., 0.], [6., 0., 0.], [0., 6., 0.], [0., 0., 6.]];
     let mut r = polyhedron(&c, &[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]]);
-    if let Some(Face { nurbs: None, surface: Surface::Plane { u_axis, v_axis, .. }, domain, loops }) = r.faces.get_mut(0) {
+    if let Some(Face {
+        nurbs: None,
+        surface: Surface::Plane { u_axis, v_axis, .. },
+        domain,
+        loops,
+    }) = r.faces.get_mut(0)
+    {
         *u_axis = scale(*u_axis, 2.0);
         *v_axis = scale(*v_axis, 2.0);
         *domain = domain.map(|d| d.map(|x| x / 2.0));
@@ -147,14 +227,24 @@ fn a_plane_on_other_axes_goes_as_smlibs_plane() {
     }
     crate::record_check::validate(&r).unwrap();
     let a = arrays(&r, true).unwrap();
-    assert_eq!(a.ints[&flat::FACE_SURFACE_TYPE][0], i64::from(flat::SURFACE_PLANE));
+    assert_eq!(
+        a.ints[&flat::FACE_SURFACE_TYPE][0],
+        i64::from(flat::SURFACE_PLANE)
+    );
     let b = crate::isolated::Brep::from_record(&r, true).unwrap();
-    assert!((b.volume(1e-7).unwrap() - 36.0).abs() < 1e-6, "{:?}", b.volume(1e-7));
+    assert!(
+        (b.volume(1e-7).unwrap() - 36.0).abs() < 1e-6,
+        "{:?}",
+        b.volume(1e-7)
+    );
 }
 
 /// The surface `arrays` wrote for the first face, back as a schema 4 rational spline, with its range.
 fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
-    let (nu, nv) = (a.ints[&flat::FACE_NURBS_U_VERTEX_COUNT][0] as usize, a.ints[&flat::FACE_NURBS_V_VERTEX_COUNT][0] as usize);
+    let (nu, nv) = (
+        a.ints[&flat::FACE_NURBS_U_VERTEX_COUNT][0] as usize,
+        a.ints[&flat::FACE_NURBS_V_VERTEX_COUNT][0] as usize,
+    );
     let cvs = &a.reals[&flat::FACE_NURBS_CVS];
     let w = &a.reals[&flat::FACE_NURBS_WEIGHTS];
     let homogeneous = (0..nu)
@@ -162,7 +252,12 @@ fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
             (0..nv)
                 .map(|j| {
                     let k = i * nv + j;
-                    [cvs[3 * k] * w[k], cvs[3 * k + 1] * w[k], cvs[3 * k + 2] * w[k], w[k]]
+                    [
+                        cvs[3 * k] * w[k],
+                        cvs[3 * k + 1] * w[k],
+                        cvs[3 * k + 2] * w[k],
+                        w[k],
+                    ]
                 })
                 .collect()
         })
@@ -185,37 +280,77 @@ fn revolutions_become_the_same_surface_as_a_rational_spline() {
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let profile = Curve::RationalSpline {
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        homogeneous: vec![[3.0, 0.0, 0.0, 1.0], [3.0 * s, 0.0, 1.0 * s, s], [2.0, 0.0, 1.0, 1.0]],
+        homogeneous: vec![
+            [3.0, 0.0, 0.0, 1.0],
+            [3.0 * s, 0.0, 1.0 * s, s],
+            [2.0, 0.0, 1.0, 1.0],
+        ],
     };
-    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let mirror = [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [1.0, -2.0, 3.0, 1.0]];
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mirror = [
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+        [1.0, -2.0, 3.0, 1.0],
+    ];
     for matrix in [identity, mirror] {
         for forward in [true, false] {
-            let rev =
-                Surface::PlacedRevolution { profile: Box::new(profile.clone()), origin: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], matrix, forward };
+            let rev = Surface::PlacedRevolution {
+                profile: Box::new(profile.clone()),
+                origin: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                matrix,
+                forward,
+            };
             let (angles, prof) = ([0.4, 0.4 + 1.9 * std::f64::consts::PI], [0.0, 1.0]);
-            let domain = if forward { [prof, angles] } else { [angles, prof] };
+            let domain = if forward {
+                [prof, angles]
+            } else {
+                [angles, prof]
+            };
             let mut a = Arrays::default();
             surface(&mut a, &rev, domain, true).unwrap();
             let (nurbs, range) = first_nurbs(&a);
-            let (re, ne) = (SurfaceEval::new(&rev).unwrap(), SurfaceEval::new(&nurbs).unwrap());
+            let (re, ne) = (
+                SurfaceEval::new(&rev).unwrap(),
+                SurfaceEval::new(&nurbs).unwrap(),
+            );
             let det = {
                 let col = |c: usize| [matrix[c][0], matrix[c][1], matrix[c][2]];
                 dot(cross(col(0), col(1)), col(2))
             };
             for i in 0..=6 {
                 for j in 0..=6 {
-                    let (sp, ang) = (i as f64 / 6.0, angles[0] + (angles[1] - angles[0]) * j as f64 / 6.0);
+                    let (sp, ang) = (
+                        i as f64 / 6.0,
+                        angles[0] + (angles[1] - angles[0]) * j as f64 / 6.0,
+                    );
                     let uv = if forward { [sp, ang] } else { [ang, sp] };
                     let (p, du, dv) = re.derivs(uv[0], uv[1]).unwrap();
                     let n = du.cross(dv) * det.signum();
                     let t = circle_param(ang - angles[0]);
                     let profile_first = forward == (det > 0.0);
                     let q = if profile_first { [sp, t] } else { [t, sp] };
-                    assert!(q[0] >= range[0] - 1e-12 && q[0] <= range[2] + 1e-12 && q[1] >= range[1] - 1e-12 && q[1] <= range[3] + 1e-12);
+                    assert!(
+                        q[0] >= range[0] - 1e-12
+                            && q[0] <= range[2] + 1e-12
+                            && q[1] >= range[1] - 1e-12
+                            && q[1] <= range[3] + 1e-12
+                    );
                     let (pn, nu_, nv_) = ne.derivs(q[0], q[1]).unwrap();
-                    assert!((pn - p).len() < 1e-12, "forward {forward} det {det}: {p:?} vs {pn:?}");
-                    assert!(nu_.cross(nv_).dot(n) > 0.0, "normal flipped: forward {forward} det {det}");
+                    assert!(
+                        (pn - p).len() < 1e-12,
+                        "forward {forward} det {det}: {p:?} vs {pn:?}"
+                    );
+                    assert!(
+                        nu_.cross(nv_).dot(n) > 0.0,
+                        "normal flipped: forward {forward} det {det}"
+                    );
                 }
             }
         }
@@ -227,14 +362,27 @@ fn revolutions_become_the_same_surface_as_a_rational_spline() {
 #[test]
 fn arcs_past_a_turn_come_a_turn_back() {
     use std::f64::consts::{FRAC_PI_2, TAU};
-    let frame = solidcore_record::brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let frame = solidcore_record::brep::Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
     let circle = Curve::Circle { frame, radius: 2.0 };
-    assert_eq!(turned(&circle, [TAU, TAU + FRAC_PI_2]), ([0.0, FRAC_PI_2], -TAU));
-    assert_eq!(turned(&circle, [-TAU - FRAC_PI_2, -TAU]), ([-FRAC_PI_2, 0.0], TAU));
+    assert_eq!(
+        turned(&circle, [TAU, TAU + FRAC_PI_2]),
+        ([0.0, FRAC_PI_2], -TAU)
+    );
+    assert_eq!(
+        turned(&circle, [-TAU - FRAC_PI_2, -TAU]),
+        ([-FRAC_PI_2, 0.0], TAU)
+    );
     let (i, s) = turned(&circle, [5.0, 5.0 + TAU]);
     assert!(s == -TAU && i[0] >= -TAU && i[1] <= TAU, "{i:?}");
     assert_eq!(turned(&circle, [0.5, 2.0]), ([0.5, 2.0], 0.0));
-    let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+    };
     assert_eq!(turned(&line, [7.0, 9.0]), ([7.0, 9.0], 0.0));
 }
 
@@ -244,14 +392,33 @@ fn arcs_past_a_turn_come_a_turn_back() {
 #[test]
 fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     let ring = |major: f64| {
-        let frame = solidcore_record::brep::Frame { origin: [major, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
+        let frame = solidcore_record::brep::Frame {
+            origin: [major, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 0.0, 1.0],
+        };
         let circle = solidcore_convert::curve(&Curve::Circle { frame, radius: 1.0 }).unwrap();
         let (profile, _) = solidcore::eval::form::curve(&circle, [-1.0, 1.0]).unwrap();
         let profile = solidcore_convert::record_curve(profile).unwrap();
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let surface =
-            Surface::PlacedRevolution { profile: Box::new(profile), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix: identity, forward: false };
-        let face = Face { surface, nurbs: None, domain: [[0.0, 1.0], [-0.5, 0.5]], loops: Vec::new() };
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let surface = Surface::PlacedRevolution {
+            profile: Box::new(profile),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: identity,
+            forward: false,
+        };
+        let face = Face {
+            surface,
+            nurbs: None,
+            domain: [[0.0, 1.0], [-0.5, 0.5]],
+            loops: Vec::new(),
+        };
         let record = Record {
             version: b::VERSION,
             tolerance: 1e-6,
@@ -266,7 +433,10 @@ fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     };
     assert!(matches!(ring(1.5), Surface::Torus { .. }));
     for major in [1.0, 1.0 + 4.0 * f64::EPSILON, 0.5] {
-        assert!(matches!(ring(major), Surface::PlacedRevolution { .. }), "major {major}");
+        assert!(
+            matches!(ring(major), Surface::PlacedRevolution { .. }),
+            "major {major}"
+        );
     }
 }
 
@@ -280,9 +450,22 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
     let (r, h, half) = (3000.0, 7.0, 0.001);
     let c = [10.0 - r, 0.0, 0.0];
     let w = std::f64::consts::FRAC_1_SQRT_2;
-    let profile = [([c[0], -r], 1.0), ([c[0] + r, -r], w), ([c[0] + r, 0.0], 1.0), ([c[0] + r, r], w), ([c[0], r], 1.0)];
-    let homogeneous = profile.iter().map(|&([x, y], wt)| vec![[x * wt, y * wt, 0.0, wt], [x * wt, y * wt, h * wt, wt]]).collect();
-    let surface = Surface::RationalSpline { u_knots: vec![3.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 5.0], v_knots: vec![0.0, 0.0, h, h], homogeneous };
+    let profile = [
+        ([c[0], -r], 1.0),
+        ([c[0] + r, -r], w),
+        ([c[0] + r, 0.0], 1.0),
+        ([c[0] + r, r], w),
+        ([c[0], r], 1.0),
+    ];
+    let homogeneous = profile
+        .iter()
+        .map(|&([x, y], wt)| vec![[x * wt, y * wt, 0.0, wt], [x * wt, y * wt, h * wt, wt]])
+        .collect();
+    let surface = Surface::RationalSpline {
+        u_knots: vec![3.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 5.0],
+        v_knots: vec![0.0, 0.0, h, h],
+        homogeneous,
+    };
     // The quarter span after the seam reaches `half` at quarter_param(half); the one before it
     // ends there, so the trims run symmetrically round the knot.
     let (u0, u1) = (4.0 - quarter_param(half), 4.0 + quarter_param(half));
@@ -291,58 +474,125 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
         .map(|k| OrientedEdge {
             edge: k as u32,
             forward: true,
-            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+            pcurve: Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![corners[k], corners[(k + 1) % 4]],
+            },
         })
         .collect();
-    let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+    };
     let record = Record {
         version: b::VERSION,
         tolerance: 1e-6,
         regions: Vec::new(),
         shells: Vec::new(),
-        faces: vec![Face { surface, nurbs: None, domain: [[3.0, 5.0], [0.0, h]], loops: vec![Loop::Edges { edges }] }],
+        faces: vec![Face {
+            surface,
+            nurbs: None,
+            domain: [[3.0, 5.0], [0.0, h]],
+            loops: vec![Loop::Edges { edges }],
+        }],
         edges: (0..4)
-            .map(|_| Edge { nurbs: None, curve: line.clone(), interval: [0.0, 1.0], vertices: [0, 0], tolerance: 1e-6, uses: Vec::new() })
+            .map(|_| Edge {
+                nurbs: None,
+                curve: line.clone(),
+                interval: [0.0, 1.0],
+                vertices: [0, 0],
+                tolerance: 1e-6,
+                uses: Vec::new(),
+            })
             .collect(),
         vertices: Vec::new(),
     };
     let made = analytic::analytic(&record).unwrap();
     let f = &made.faces[0];
-    let Surface::Cylinder { frame, radius } = &f.surface else { panic!("{:?}", f.surface) };
+    let Surface::Cylinder { frame, radius } = &f.surface else {
+        panic!("{:?}", f.surface)
+    };
     assert!((radius - r).abs() <= 1e-10, "radius {radius}");
     let z = cross(frame.x_axis, frame.y_axis);
-    assert!(z[0].abs() <= 1e-15 && z[1].abs() <= 1e-15 && frame.x_axis[2].abs() <= 1e-15, "axis {z:?}, x {:?}", frame.x_axis);
-    assert!(frame.origin[2].abs() <= 1e-12 && (frame.origin[0] - c[0]).abs() <= 1e-9 && frame.origin[1].abs() <= 1e-9, "centre {:?}", frame.origin);
+    assert!(
+        z[0].abs() <= 1e-15 && z[1].abs() <= 1e-15 && frame.x_axis[2].abs() <= 1e-15,
+        "axis {z:?}, x {:?}",
+        frame.x_axis
+    );
+    assert!(
+        frame.origin[2].abs() <= 1e-12
+            && (frame.origin[0] - c[0]).abs() <= 1e-9
+            && frame.origin[1].abs() <= 1e-9,
+        "centre {:?}",
+        frame.origin
+    );
     // u from the patch's first edge, 2 * half round; v its height.
     let [[a0, a1], [v0, v1]] = f.domain;
-    assert!(a0 == 0.0 && (a1 - 2.0 * half).abs() <= 1e-12, "{:?}", f.domain);
-    assert!(v0.abs() <= 1e-12 && (v1 - h).abs() <= 1e-12, "{:?}", f.domain);
+    assert!(
+        a0 == 0.0 && (a1 - 2.0 * half).abs() <= 1e-12,
+        "{:?}",
+        f.domain
+    );
+    assert!(
+        v0.abs() <= 1e-12 && (v1 - h).abs() <= 1e-12,
+        "{:?}",
+        f.domain
+    );
     let start = det::sin_cos(-half);
-    assert!((frame.x_axis[0] - start.1).abs() <= 1e-12 && (frame.x_axis[1] - start.0).abs() <= 1e-12, "x {:?}", frame.x_axis);
+    assert!(
+        (frame.x_axis[0] - start.1).abs() <= 1e-12 && (frame.x_axis[1] - start.0).abs() <= 1e-12,
+        "x {:?}",
+        frame.x_axis
+    );
 }
 
 /// One face on the rational quadratic arc `profile` (points in x and z with their weights, one
 /// span) extruded `length` along y, trimmed to the whole of it: the record of that face alone.
 fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
-    let homogeneous = profile.iter().map(|&([x, z], wt)| vec![[x * wt, 0.0, z * wt, wt], [x * wt, length * wt, z * wt, wt]]).collect();
-    let surface = Surface::RationalSpline { u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, length, length], homogeneous };
+    let homogeneous = profile
+        .iter()
+        .map(|&([x, z], wt)| vec![[x * wt, 0.0, z * wt, wt], [x * wt, length * wt, z * wt, wt]])
+        .collect();
+    let surface = Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, length, length],
+        homogeneous,
+    };
     let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, length], [0.0, length]];
     let edges: Vec<OrientedEdge> = (0..4)
         .map(|k| OrientedEdge {
             edge: k as u32,
             forward: true,
-            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+            pcurve: Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![corners[k], corners[(k + 1) % 4]],
+            },
         })
         .collect();
-    let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+    };
     Record {
         version: b::VERSION,
         tolerance: 1e-6,
         regions: Vec::new(),
         shells: Vec::new(),
-        faces: vec![Face { surface, nurbs: None, domain: [[0.0, 1.0], [0.0, length]], loops: vec![Loop::Edges { edges }] }],
+        faces: vec![Face {
+            surface,
+            nurbs: None,
+            domain: [[0.0, 1.0], [0.0, length]],
+            loops: vec![Loop::Edges { edges }],
+        }],
         edges: (0..4)
-            .map(|_| Edge { nurbs: None, curve: line.clone(), interval: [0.0, 1.0], vertices: [0, 0], tolerance: 1e-6, uses: Vec::new() })
+            .map(|_| Edge {
+                nurbs: None,
+                curve: line.clone(),
+                interval: [0.0, 1.0],
+                vertices: [0, 0],
+                tolerance: 1e-6,
+                uses: Vec::new(),
+            })
             .collect(),
         vertices: Vec::new(),
     }
@@ -360,10 +610,21 @@ fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
 fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
     let (r, tilt, half) = (12.5_f64, 3e-4_f64, 0.19_f64);
     let short = r * det::sin(tilt);
-    let profile = [([0.0, short], 1.0), ([r * det::tan(half), short], det::cos(half)), ([r * det::sin(2.0 * half), short * det::cos(2.0 * half)], 1.0)];
+    let profile = [
+        ([0.0, short], 1.0),
+        ([r * det::tan(half), short], det::cos(half)),
+        (
+            [r * det::sin(2.0 * half), short * det::cos(2.0 * half)],
+            1.0,
+        ),
+    ];
     let record = extruded_arc(profile, 50.0);
     let made = analytic::analytic(&record).unwrap();
-    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
+    assert!(
+        matches!(made.faces[0].surface, Surface::RationalSpline { .. }),
+        "{:?}",
+        made.faces[0].surface
+    );
 }
 
 /// A 100 degree arc of a circle of radius 7 with its weights scaled along it (1, λ cos 50°, λ²:
@@ -371,13 +632,22 @@ fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
 #[test]
 fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     let (r, half, speed) = (7.0_f64, 50.0_f64.to_radians(), 1.7_f64);
-    let profile =
-        [([r * det::cos(half), -r * det::sin(half)], 1.0), ([r / det::cos(half), 0.0], speed * det::cos(half)), ([r * det::cos(half), r * det::sin(half)], speed * speed)];
+    let profile = [
+        ([r * det::cos(half), -r * det::sin(half)], 1.0),
+        ([r / det::cos(half), 0.0], speed * det::cos(half)),
+        ([r * det::cos(half), r * det::sin(half)], speed * speed),
+    ];
     let record = extruded_arc(profile, 3.0);
     let made = analytic::analytic(&record).unwrap();
-    let Surface::Cylinder { frame, radius } = &made.faces[0].surface else { panic!("{:?}", made.faces[0].surface) };
+    let Surface::Cylinder { frame, radius } = &made.faces[0].surface else {
+        panic!("{:?}", made.faces[0].surface)
+    };
     assert!((radius - r).abs() <= 1e-12, "radius {radius}");
-    assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
+    assert!(
+        frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12,
+        "centre {:?}",
+        frame.origin
+    );
 }
 
 /// Equal plane coefficients mean equal parameters. Projecting the domain corners back onto
@@ -389,9 +659,12 @@ fn a_plane_import_with_identical_axes_keeps_its_domain() {
         for sign_v in [-1.0, 1.0] {
             let u = scale([c, s, 0.0], sign_u);
             let v = scale([-s, c, 0.0], sign_v);
-            for [[u0, u1], [v0, v1]] in
-                [[[0.0, 1.0], [0.0, 1.0]], [[-2.0, 18.0], [3.0, 33.0]], [[-1000.0, -3.0], [-0.25, 0.5]], [[-0.0, 1.0], [-0.0, 2.0]]]
-            {
+            for [[u0, u1], [v0, v1]] in [
+                [[0.0, 1.0], [0.0, 1.0]],
+                [[-2.0, 18.0], [3.0, 33.0]],
+                [[-1000.0, -3.0], [-0.25, 0.5]],
+                [[-0.0, 1.0], [-0.0, 2.0]],
+            ] {
                 let mut a = Arrays::default();
                 plane(&mut a, [7.0, -11.0, 23.0], u, v, [[u0, u1], [v0, v1]], true).unwrap();
                 assert_eq!(a.reals[&flat::FACE_PLANE_REF_DIRECTION], u);
@@ -406,9 +679,20 @@ fn a_plane_import_with_identical_axes_keeps_its_domain() {
 
 #[test]
 fn a_plane_import_still_maps_scaled_and_skew_axes() {
-    for (v, range) in [([0.0, 3.0, 0.0], [-4.0, 9.0, 36.0, 99.0]), ([1.0, 3.0, 0.0], [-1.0, 9.0, 69.0, 99.0])] {
+    for (v, range) in [
+        ([0.0, 3.0, 0.0], [-4.0, 9.0, 36.0, 99.0]),
+        ([1.0, 3.0, 0.0], [-1.0, 9.0, 69.0, 99.0]),
+    ] {
         let mut a = Arrays::default();
-        plane(&mut a, [7.0, -11.0, 23.0], [2.0, 0.0, 0.0], v, [[-2.0, 18.0], [3.0, 33.0]], true).unwrap();
+        plane(
+            &mut a,
+            [7.0, -11.0, 23.0],
+            [2.0, 0.0, 0.0],
+            v,
+            [[-2.0, 18.0], [3.0, 33.0]],
+            true,
+        )
+        .unwrap();
         // X = 2u (+ v for the skew frame), Y = 3v, so these are the exact corner bounds.
         assert_eq!(a.reals[&flat::FACE_RANGE], range);
     }

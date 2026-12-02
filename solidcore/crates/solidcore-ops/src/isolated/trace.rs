@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use solidcore_record::brep as b;
 
 use crate::isolated::sweeps::{Affine, Curve};
@@ -68,7 +68,9 @@ impl Run {
             Event::Import { id, .. } => {
                 log.known.insert(*id);
             }
-            Event::Call { outputs: Ok(made), .. } => log.known.extend(made.iter().copied()),
+            Event::Call {
+                outputs: Ok(made), ..
+            } => log.known.extend(made.iter().copied()),
             _ => {}
         }
         log.events.push(e);
@@ -76,7 +78,11 @@ impl Run {
 
     /// Whether the run knows body `id`: made from a record in it, or by an operation it traced.
     fn knows(&self, id: u64) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).known.contains(&id)
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .known
+            .contains(&id)
     }
 }
 
@@ -104,7 +110,12 @@ pub fn scoped<R>(run: Option<Run>, f: impl FnOnce() -> R) -> R {
 #[derive(Clone, Debug)]
 pub enum Event {
     /// Body `id` was made from `record` ([`Brep::from_record`]).
-    Import { id: u64, record: Box<b::Brep>, trusted: bool, keeping_splines: bool },
+    Import {
+        id: u64,
+        record: Box<b::Brep>,
+        trusted: bool,
+        keeping_splines: bool,
+    },
     /// An operation: its name, its operand bodies, its parameters, and the bodies it made
     /// (`Ok`) or its error's message (`Err`); for a failed one, the stable code of the kernel
     /// call it failed with ([`crate::isolated::failure`]), when one failed in it.
@@ -127,13 +138,22 @@ pub fn start() {
 
 /// Stops the calling thread's trace ([`start`]) and hands over what it recorded.
 pub fn finish() -> Vec<Event> {
-    CURRENT.try_with(|c| c.borrow_mut().take()).ok().flatten().map(|r| r.take()).unwrap_or_default()
+    CURRENT
+        .try_with(|c| c.borrow_mut().take())
+        .ok()
+        .flatten()
+        .map(|r| r.take())
+        .unwrap_or_default()
 }
 
 /// The names of solidcore's upstream fixes this crate turns on: the fix set every traced
 /// operation ran with.
 pub fn fixes() -> Vec<&'static str> {
-    crate::isolated::core::fixes().flags().filter(|&(_, on)| on).map(|(name, _)| name).collect()
+    crate::isolated::core::fixes()
+        .flags()
+        .filter(|&(_, on)| on)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 pub(crate) fn on() -> bool {
@@ -156,7 +176,12 @@ pub(crate) fn imported(r: &Result<Brep>, record: &b::Brep, trusted: bool, keepin
         return;
     }
     if let Ok(body) = r {
-        push(Event::Import { id: body.id, record: Box::new(record.clone()), trusted, keeping_splines });
+        push(Event::Import {
+            id: body.id,
+            record: Box::new(record.clone()),
+            trusted,
+            keeping_splines,
+        });
     }
 }
 
@@ -164,13 +189,22 @@ pub(crate) fn imported(r: &Result<Brep>, record: &b::Brep, trusted: bool, keepin
 /// is an export; when the kernel proves the operation was a no-op it is the original record.
 pub fn exported(body: &Brep, record: &b::Brep) {
     if on() {
-        push(Event::Export { id: body.id, record: Box::new(record.clone()) });
+        push(Event::Export {
+            id: body.id,
+            record: Box::new(record.clone()),
+        });
     }
 }
 
 /// Records operation `op` on `inputs`, whose result `r` made the bodies `outputs` reads from it.
 /// `params` is only built while tracing, after the operation ran.
-pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs: impl FnOnce(&T) -> Vec<u64>, params: impl FnOnce() -> Value) {
+pub(crate) fn call<T>(
+    op: &'static str,
+    inputs: &[&Brep],
+    r: &Result<T>,
+    outputs: impl FnOnce(&T) -> Vec<u64>,
+    params: impl FnOnce() -> Value,
+) {
     if !on() {
         return;
     }
@@ -180,7 +214,9 @@ pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs
         // operation's error is that call's or was made from it
         Err(e) => {
             let message = e.to_string();
-            let code = crate::isolated::failure::last().filter(|(_, m)| !m.is_empty() && message.contains(m.as_str())).map(|(c, _)| c);
+            let code = crate::isolated::failure::last()
+                .filter(|(_, m)| !m.is_empty() && message.contains(m.as_str()))
+                .map(|(c, _)| c);
             (Err(message), code)
         }
     };
@@ -190,20 +226,41 @@ pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs
         for body in inputs.iter().filter(|b| !run.knows(b.id)) {
             // written outside the run: the record is no export of the run's
             if let Ok(record) = scoped(None, || body.to_native()) {
-                run.push(Event::Import { id: body.id, record: Box::new(record), trusted: true, keeping_splines: false });
+                run.push(Event::Import {
+                    id: body.id,
+                    record: Box::new(record),
+                    trusted: true,
+                    keeping_splines: false,
+                });
             }
         }
     }
-    push(Event::Call { op, inputs: inputs.iter().map(|b| b.id).collect(), params: params(), outputs, code });
+    push(Event::Call {
+        op,
+        inputs: inputs.iter().map(|b| b.id).collect(),
+        params: params(),
+        outputs,
+        code,
+    });
 }
 
 /// [`call`] for an operation that makes one body.
-pub(crate) fn made(op: &'static str, inputs: &[&Brep], r: &Result<Brep>, params: impl FnOnce() -> Value) {
+pub(crate) fn made(
+    op: &'static str,
+    inputs: &[&Brep],
+    r: &Result<Brep>,
+    params: impl FnOnce() -> Value,
+) {
     call(op, inputs, r, |b| vec![b.id], params);
 }
 
 /// [`call`] for an operation that may make no body.
-pub(crate) fn maybe(op: &'static str, inputs: &[&Brep], r: &Result<Option<Brep>>, params: impl FnOnce() -> Value) {
+pub(crate) fn maybe(
+    op: &'static str,
+    inputs: &[&Brep],
+    r: &Result<Option<Brep>>,
+    params: impl FnOnce() -> Value,
+) {
     call(op, inputs, r, |b| b.iter().map(|b| b.id).collect(), params);
 }
 
@@ -233,7 +290,11 @@ pub struct Pick {
 
 impl Pick {
     pub(crate) fn missed(why: &'static str) -> Pick {
-        Pick { index: None, at: Vec::new(), miss: Some(why) }
+        Pick {
+            index: None,
+            at: Vec::new(),
+            miss: Some(why),
+        }
     }
 }
 
@@ -263,10 +324,21 @@ pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance:
 pub(crate) fn curve(c: &Curve) -> Value {
     match c {
         Curve::Line { start, end } => json!({"line": {"start": start, "end": end}}),
-        Curve::Arc { center, axis, reference, radius, start, end } => {
+        Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start,
+            end,
+        } => {
             json!({"arc": {"center": center, "axis": axis, "reference": reference, "radius": radius, "start": start, "end": end}})
         }
-        Curve::Nurbs { degree, points, knots } => json!({"nurbs": {"degree": degree, "points": points, "knots": knots}}),
+        Curve::Nurbs {
+            degree,
+            points,
+            knots,
+        } => json!({"nurbs": {"degree": degree, "points": points, "knots": knots}}),
     }
 }
 
@@ -282,20 +354,62 @@ pub(crate) fn affine(a: &Affine) -> Value {
 pub(crate) fn surface(s: &crate::isolated::ssi::Spec) -> Value {
     use crate::isolated::ssi::Spec;
     match s {
-        Spec::Plane { origin, xaxis, yaxis, u, v } => json!({"plane": {"origin": origin, "xaxis": xaxis, "yaxis": yaxis, "u": u, "v": v}}),
-        Spec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height } => {
+        Spec::Plane {
+            origin,
+            xaxis,
+            yaxis,
+            u,
+            v,
+        } => json!({"plane": {"origin": origin, "xaxis": xaxis, "yaxis": yaxis, "u": u, "v": v}}),
+        Spec::Cylinder {
+            origin,
+            xaxis,
+            yaxis,
+            radius,
+            angle_deg,
+            height,
+        } => {
             json!({"cylinder": {"origin": origin, "xaxis": xaxis, "yaxis": yaxis, "radius": radius, "angle_deg": angle_deg, "height": height}})
         }
-        Spec::Cone { apex, xaxis, yaxis, half_angle_deg, height } => {
+        Spec::Cone {
+            apex,
+            xaxis,
+            yaxis,
+            half_angle_deg,
+            height,
+        } => {
             json!({"cone": {"apex": apex, "xaxis": xaxis, "yaxis": yaxis, "half_angle_deg": half_angle_deg, "height": height}})
         }
-        Spec::Sphere { center, xaxis, yaxis, radius, lon_deg, lat_deg } => {
+        Spec::Sphere {
+            center,
+            xaxis,
+            yaxis,
+            radius,
+            lon_deg,
+            lat_deg,
+        } => {
             json!({"sphere": {"center": center, "xaxis": xaxis, "yaxis": yaxis, "radius": radius, "lon_deg": lon_deg, "lat_deg": lat_deg}})
         }
-        Spec::Torus { center, xaxis, yaxis, major_radius, minor_radius, major_deg, minor_deg } => json!({"torus": {
+        Spec::Torus {
+            center,
+            xaxis,
+            yaxis,
+            major_radius,
+            minor_radius,
+            major_deg,
+            minor_deg,
+        } => json!({"torus": {
             "center": center, "xaxis": xaxis, "yaxis": yaxis, "major_radius": major_radius, "minor_radius": minor_radius,
             "major_deg": major_deg, "minor_deg": minor_deg}}),
-        Spec::Nurbs { degree, nu, nv, knots_u, knots_v, points, weights } => json!({"nurbs": {
+        Spec::Nurbs {
+            degree,
+            nu,
+            nv,
+            knots_u,
+            knots_v,
+            points,
+            weights,
+        } => json!({"nurbs": {
             "degree": degree, "nu": nu, "nv": nv, "knots_u": knots_u, "knots_v": knots_v, "points": points, "weights": weights}}),
     }
 }
@@ -319,7 +433,13 @@ mod tests {
         let call = events
             .iter()
             .find_map(|e| match e {
-                Event::Call { op: "fillet", inputs, params, outputs, .. } if inputs == &vec![block.id] => Some((params, outputs)),
+                Event::Call {
+                    op: "fillet",
+                    inputs,
+                    params,
+                    outputs,
+                    ..
+                } if inputs == &vec![block.id] => Some((params, outputs)),
                 _ => None,
             })
             .unwrap();
@@ -327,10 +447,17 @@ mod tests {
         let picked = &call.0["edges"]["picked"][0];
         assert!(picked["index"].as_u64().is_some(), "{picked}");
         // The point (10, 10, 30) is on the top edge x = 10, z = 30, from y = 0 to y = 20.
-        let mut ends: Vec<Vec<f64>> = picked["at"].as_array().unwrap().iter().map(|p| serde_json::from_value(p.clone()).unwrap()).collect();
+        let mut ends: Vec<Vec<f64>> = picked["at"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| serde_json::from_value(p.clone()).unwrap())
+            .collect();
         ends.sort_by(|a, b| a[1].total_cmp(&b[1]));
         assert_eq!(ends, vec![vec![10.0, 0.0, 30.0], vec![10.0, 20.0, 30.0]]);
-        assert!(events.iter().any(|e| matches!(e, Event::Export { id, record: r } if *id == round.id && **r == record)));
+        assert!(events.iter().any(
+            |e| matches!(e, Event::Export { id, record: r } if *id == round.id && **r == record)
+        ));
         assert!(events.iter().any(|e| matches!(e, Event::Import { id, record: r, trusted: true, .. } if *id == again.id && **r == record)));
         assert_ne!(again.id, round.id);
     }
@@ -338,21 +465,37 @@ mod tests {
     #[test]
     fn transform_face_records_the_resolved_pick_and_motion() {
         let block = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
-        let index = block.face_points().unwrap().iter().position(|p| p[2] == 10.0).unwrap();
+        let index = block
+            .face_points()
+            .unwrap()
+            .iter()
+            .position(|p| p[2] == 10.0)
+            .unwrap();
         // A pick on the rim: record the face supplied by the caller, never an ambiguous re-pick.
-        let face = crate::isolated::PickedFace { index, at: [5.0, 0.0, 10.0], tolerance: 0.02 };
+        let face = crate::isolated::PickedFace {
+            index,
+            at: [5.0, 0.0, 10.0],
+            tolerance: 0.02,
+        };
         let origin = [0.0, 0.0, 10.0];
         let axis = [1.0, 0.0, 0.0];
         let angle = std::f64::consts::FRAC_PI_4;
         let translate = [0.0, 0.0, 2.0];
         let run = Run::new();
-        let (roof, changed) = run.within(|| block.transform_face(face, translate, origin, axis, angle)).unwrap();
+        let (roof, changed) = run
+            .within(|| block.transform_face(face, translate, origin, axis, angle))
+            .unwrap();
         assert!(changed);
         let events = run.take();
         let (params, outputs) = events
             .iter()
             .find_map(|e| match e {
-                Event::Call { op: "transform_face", params, outputs, .. } => Some((params, outputs)),
+                Event::Call {
+                    op: "transform_face",
+                    params,
+                    outputs,
+                    ..
+                } => Some((params, outputs)),
                 _ => None,
             })
             .unwrap();
@@ -384,12 +527,23 @@ mod tests {
             let calls: Vec<_> = events
                 .iter()
                 .filter_map(|e| match e {
-                    Event::Call { op: "fillet", inputs, outputs, .. } => Some((inputs.clone(), outputs.clone())),
+                    Event::Call {
+                        op: "fillet",
+                        inputs,
+                        outputs,
+                        ..
+                    } => Some((inputs.clone(), outputs.clone())),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(calls, vec![(vec![block], Ok(vec![round]))], "only this run's fillet");
-            assert!(!events.iter().any(|e| matches!(e, Event::Call { outputs: Ok(o), .. } if o.contains(&untraced))));
+            assert_eq!(
+                calls,
+                vec![(vec![block], Ok(vec![round]))],
+                "only this run's fillet"
+            );
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Event::Call { outputs: Ok(o), .. } if o.contains(&untraced))));
         }
     }
 
@@ -399,11 +553,18 @@ mod tests {
     fn a_failed_call_keeps_its_kernel_code() {
         let wall = Brep::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
         start();
-        let e = wall.fillet(&[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3, 1.5).unwrap_err();
+        let e = wall
+            .fillet(&[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3, 1.5)
+            .unwrap_err();
         let events = finish();
         let (code, _) = crate::isolated::failure::last().unwrap();
         let traced = events.iter().find_map(|ev| match ev {
-            Event::Call { op: "fillet", outputs: Err(m), code, .. } => Some((m.clone(), *code)),
+            Event::Call {
+                op: "fillet",
+                outputs: Err(m),
+                code,
+                ..
+            } => Some((m.clone(), *code)),
             _ => None,
         });
         assert_eq!(traced, Some((e.to_string(), Some(code))));

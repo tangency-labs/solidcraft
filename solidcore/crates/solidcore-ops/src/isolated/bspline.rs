@@ -25,25 +25,43 @@ pub struct HPoint {
 }
 
 impl HPoint {
-    const ZERO: HPoint = HPoint { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+    const ZERO: HPoint = HPoint {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 0.0,
+    };
 }
 
 impl Add for HPoint {
     type Output = HPoint;
     fn add(self, o: HPoint) -> HPoint {
-        HPoint { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z, w: self.w + o.w }
+        HPoint {
+            x: self.x + o.x,
+            y: self.y + o.y,
+            z: self.z + o.z,
+            w: self.w + o.w,
+        }
     }
 }
 
 impl Mul<f64> for HPoint {
     type Output = HPoint;
     fn mul(self, k: f64) -> HPoint {
-        HPoint { x: self.x * k, y: self.y * k, z: self.z * k, w: self.w * k }
+        HPoint {
+            x: self.x * k,
+            y: self.y * k,
+            z: self.z * k,
+            w: self.w * k,
+        }
     }
 }
 
 fn check_knots(knots: &[f64]) -> R<()> {
-    if knots.len() > MAX_KNOTS || knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
+    if knots.len() > MAX_KNOTS
+        || knots.iter().any(|k| !k.is_finite())
+        || knots.windows(2).any(|w| matches!(w, [a, b] if b < a))
+    {
         return Err(Invalid);
     }
     Ok(())
@@ -104,12 +122,21 @@ fn insert_knot(p: usize, knots: &[f64], ctrl: &[HPoint], u: f64) -> R<(Vec<f64>,
 
 /// The piece of a B-spline (degree `p`) on `[a, b]` within its domain, as a clamped B-spline
 /// whose domain is exactly `[a, b]`.
-pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> R<(Vec<f64>, Vec<HPoint>)> {
+pub fn segment(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[HPoint],
+    a: f64,
+    b: f64,
+) -> R<(Vec<f64>, Vec<HPoint>)> {
     let n = ctrl.len();
     if n <= p || knots.len() != n + p + 1 {
         return Err(Invalid);
     }
-    let (lo, hi) = (knots.get(p).copied().unwrap_or(f64::NAN), knots.get(n).copied().unwrap_or(f64::NAN));
+    let (lo, hi) = (
+        knots.get(p).copied().unwrap_or(f64::NAN),
+        knots.get(n).copied().unwrap_or(f64::NAN),
+    );
     if !(lo <= a && a < b && b <= hi) {
         return Err(Invalid);
     }
@@ -122,8 +149,16 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> R<(V
             (k, c) = insert_knot(p, &k, &c, t)?;
         }
     }
-    let j0 = k.iter().rposition(|&x| x == a).filter(|&j| j >= p).ok_or(Invalid)?;
-    let j1 = k.iter().position(|&x| x == b).filter(|&j| j > j0).ok_or(Invalid)?;
+    let j0 = k
+        .iter()
+        .rposition(|&x| x == a)
+        .filter(|&j| j >= p)
+        .ok_or(Invalid)?;
+    let j1 = k
+        .iter()
+        .position(|&x| x == b)
+        .filter(|&j| j > j0)
+        .ok_or(Invalid)?;
     let points = c.get(j0 - p..j1).ok_or(Invalid)?.to_vec();
     let inner = k.get(j0 + 1..j1).ok_or(Invalid)?;
     let mut out = Vec::with_capacity(inner.len() + 2 * p + 2);
@@ -154,7 +189,16 @@ fn subdivide(ctrl: &[HPoint], x: f64) -> (Vec<HPoint>, Vec<HPoint>) {
     while let (Some(&f), Some(&l)) = (pts.first(), pts.last()) {
         left.push(f);
         right.push(l);
-        pts = pts.windows(2).map(|w| if let [a, b] = w { *a * (1.0 - x) + *b * x } else { HPoint::ZERO }).collect();
+        pts = pts
+            .windows(2)
+            .map(|w| {
+                if let [a, b] = w {
+                    *a * (1.0 - x) + *b * x
+                } else {
+                    HPoint::ZERO
+                }
+            })
+            .collect();
     }
     right.reverse();
     (left, right)

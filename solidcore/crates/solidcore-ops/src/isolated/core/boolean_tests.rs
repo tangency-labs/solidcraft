@@ -15,7 +15,10 @@ use solidcore::mass::integrator::properties::brep_area;
 use solidcore::primitive::primitive_creation::p1::create_rectangle;
 
 use super::boolean::{boolean, boolean2d, imprint, union_all};
-use super::{Body, counts, make_box, make_cylinder, make_sphere, run, solid_count, to_arrays, volume, with_body};
+use super::{
+    counts, make_box, make_cylinder, make_sphere, run, solid_count, to_arrays, volume, with_body,
+    Body,
+};
 use crate::isolated::export::native;
 use crate::isolated::{BooleanOp, Error};
 
@@ -61,38 +64,81 @@ struct Case {
 const A: Shape = Shape::Box([0.0; 3], [10.0; 3]);
 
 fn case(name: &str) -> Case {
-    let plain = |op, volume: Option<f64>, faces| Case { op, volume, faces, solids: 1 };
+    let plain = |op, volume: Option<f64>, faces| Case {
+        op,
+        volume,
+        faces,
+        solids: 1,
+    };
     match name {
         // |A| + |B| - |A ∩ B|: two 10 mm cubes overlapping in a 5 mm cube.
-        "union_overlapping" => plain(Op::Boolean(A, Shape::Box([5.0; 3], [10.0; 3]), BooleanOp::Union), Some(1000.0 + 1000.0 - 125.0), Some(12)),
+        "union_overlapping" => plain(
+            Op::Boolean(A, Shape::Box([5.0; 3], [10.0; 3]), BooleanOp::Union),
+            Some(1000.0 + 1000.0 - 125.0),
+            Some(12),
+        ),
         // Two 10 mm cubes 10 mm apart: one body of two solids, 12 faces.
-        "union_disjoint" => {
-            Case { solids: 2, ..plain(Op::Boolean(A, Shape::Box([20.0, 0.0, 0.0], [10.0; 3]), BooleanOp::Union), Some(2000.0), Some(12)) }
-        }
-        "intersect_overlapping" => plain(Op::Boolean(A, Shape::Box([5.0; 3], [10.0; 3]), BooleanOp::Intersect), Some(125.0), Some(6)),
+        "union_disjoint" => Case {
+            solids: 2,
+            ..plain(
+                Op::Boolean(A, Shape::Box([20.0, 0.0, 0.0], [10.0; 3]), BooleanOp::Union),
+                Some(2000.0),
+                Some(12),
+            )
+        },
+        "intersect_overlapping" => plain(
+            Op::Boolean(A, Shape::Box([5.0; 3], [10.0; 3]), BooleanOp::Intersect),
+            Some(125.0),
+            Some(6),
+        ),
         // A slot 5 mm wide and 5 mm deep from the top, right through a 30 x 20 x 10 block.
         "subtract_through_slot" => plain(
-            Op::Boolean(Shape::Box([0.0; 3], [30.0, 20.0, 10.0]), Shape::Box([10.0, -1.0, 5.0], [5.0, 22.0, 6.0]), BooleanOp::Subtract),
+            Op::Boolean(
+                Shape::Box([0.0; 3], [30.0, 20.0, 10.0]),
+                Shape::Box([10.0, -1.0, 5.0], [5.0, 22.0, 6.0]),
+                BooleanOp::Subtract,
+            ),
             Some(6000.0 - 5.0 * 20.0 * 5.0),
             Some(10),
         ),
         // A notch whose tool is flush with the block's front, back and top faces.
         "subtract_flush_notch" => plain(
-            Op::Boolean(Shape::Box([0.0; 3], [30.0, 20.0, 10.0]), Shape::Box([10.0, 0.0, 5.0], [10.0, 20.0, 5.0]), BooleanOp::Subtract),
+            Op::Boolean(
+                Shape::Box([0.0; 3], [30.0, 20.0, 10.0]),
+                Shape::Box([10.0, 0.0, 5.0], [10.0, 20.0, 5.0]),
+                BooleanOp::Subtract,
+            ),
             Some(6000.0 - 10.0 * 20.0 * 5.0),
             Some(10),
         ),
         // A 4 mm cube inside a 10 mm one: a void, still one solid.
-        "subtract_inside_void" => plain(Op::Boolean(A, Shape::Box([3.0; 3], [4.0; 3]), BooleanOp::Subtract), Some(1000.0 - 64.0), Some(12)),
+        "subtract_inside_void" => plain(
+            Op::Boolean(A, Shape::Box([3.0; 3], [4.0; 3]), BooleanOp::Subtract),
+            Some(1000.0 - 64.0),
+            Some(12),
+        ),
         // abc - πr²c: a 3 mm hole through a 20 x 20 x 10 block.
         "subtract_cylinder_hole" => plain(
-            Op::Boolean(Shape::Box([0.0; 3], [20.0, 20.0, 10.0]), Shape::Cylinder([10.0, 10.0, -1.0], 3.0, 12.0), BooleanOp::Subtract),
+            Op::Boolean(
+                Shape::Box([0.0; 3], [20.0, 20.0, 10.0]),
+                Shape::Cylinder([10.0, 10.0, -1.0], 3.0, 12.0),
+                BooleanOp::Subtract,
+            ),
             Some(4000.0 - PI * 9.0 * 10.0),
             None,
         ),
         // Nine 10 mm cubes, each touching its neighbours face to face.
         "union_all_grid" => plain(
-            Op::UnionAll((0..9).map(|i| Shape::Box([f64::from(i % 3) * 10.0, f64::from(i / 3) * 10.0, 0.0], [10.0; 3])).collect()),
+            Op::UnionAll(
+                (0..9)
+                    .map(|i| {
+                        Shape::Box(
+                            [f64::from(i % 3) * 10.0, f64::from(i / 3) * 10.0, 0.0],
+                            [10.0; 3],
+                        )
+                    })
+                    .collect(),
+            ),
             Some(9000.0),
             None,
         ),
@@ -101,22 +147,38 @@ fn case(name: &str) -> Case {
         // one-by-one retry builds them all into one 80 x 10 x 10 cuboid, 8000 mm3 (each of the
         // 14 adjacent overlaps is 5 x 10 x 10 = 500).
         "union_all_fifteen_chain" => plain(
-            Op::UnionAll((0..15).map(|i| Shape::Box([f64::from(i) * 5.0, 0.0, 0.0], [10.0; 3])).collect()),
+            Op::UnionAll(
+                (0..15)
+                    .map(|i| Shape::Box([f64::from(i) * 5.0, 0.0, 0.0], [10.0; 3]))
+                    .collect(),
+            ),
             Some(15.0 * 1000.0 - 14.0 * 500.0),
             None,
         ),
-        "intersect_disjoint" => plain(Op::Boolean(A, Shape::Box([20.0; 3], [10.0; 3]), BooleanOp::Intersect), None, None),
+        "intersect_disjoint" => plain(
+            Op::Boolean(A, Shape::Box([20.0; 3], [10.0; 3]), BooleanOp::Intersect),
+            None,
+            None,
+        ),
         // A 10 mm sphere less a cap of height h = 5: 4/3 πr³ - πh²(3r - h)/3.
         // (solidcore#1431, brep_volume of a whole sphere failing at 1e-8, does not touch the cut
         // sphere: it measures at 1e-8.)
         "sphere_minus_box" => plain(
-            Op::Boolean(Shape::Sphere([0.0; 3], 10.0), Shape::Box([-20.0, -20.0, 5.0], [40.0, 40.0, 20.0]), BooleanOp::Subtract),
+            Op::Boolean(
+                Shape::Sphere([0.0; 3], 10.0),
+                Shape::Box([-20.0, -20.0, 5.0], [40.0, 40.0, 20.0]),
+                BooleanOp::Subtract,
+            ),
             Some(4.0 / 3.0 * PI * 1000.0 - PI * 25.0 * 25.0 / 3.0),
             Some(2),
         ),
         // A 4 mm square tool through the cube's top face: that face is cut in two (a square and
         // the ring round it), nothing else changes.
-        "imprint_top_face" => plain(Op::Imprint(A, Shape::Box([3.0, 3.0, 8.0], [4.0; 3])), Some(1000.0), Some(7)),
+        "imprint_top_face" => plain(
+            Op::Imprint(A, Shape::Box([3.0, 3.0, 8.0], [4.0; 3])),
+            Some(1000.0),
+            Some(7),
+        ),
         _ => panic!("{name}"),
     }
 }
@@ -139,7 +201,8 @@ fn kinds(rec: &solidcore_record::brep::Brep) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for f in &rec.faces {
         let v = serde_json::to_value(&f.surface).unwrap();
-        *out.entry(v["kind"].as_str().unwrap_or("?").to_owned()).or_default() += 1;
+        *out.entry(v["kind"].as_str().unwrap_or("?").to_owned())
+            .or_default() += 1;
     }
     out
 }
@@ -169,7 +232,9 @@ fn timed<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) 
             Err(p) => std::panic::resume_unwind(p),
             Ok(()) => panic!("{name}: no result"),
         },
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{name}: solidcore hung (no result after {TIMEOUT:?})"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{name}: solidcore hung (no result after {TIMEOUT:?})")
+        }
     }
 }
 
@@ -179,20 +244,34 @@ fn solidcore_case(name: &'static str) -> Option<Measured> {
         let c = case(name);
         let r = on_core(&c).unwrap_or_else(|e| panic!("{name}: solidcore failed: {e}"));
         let (Some(body), Some(expected)) = (&r, c.volume) else {
-            assert!(r.is_none() && c.volume.is_none(), "{name}: solidcore gave {}, expected {:?}", r.is_some(), c.volume);
+            assert!(
+                r.is_none() && c.volume.is_none(),
+                "{name}: solidcore gave {}, expected {:?}",
+                r.is_some(),
+                c.volume
+            );
             return None;
         };
         let v = volume(body, 1e-8).unwrap_or_else(|e| panic!("{name}: volume: {e}"));
-        assert!(rel(v, expected) < 1e-9, "{name}: solidcore volume {v} vs analytic {expected}");
+        assert!(
+            rel(v, expected) < 1e-9,
+            "{name}: solidcore volume {v} vs analytic {expected}"
+        );
         let n = counts(body).unwrap();
         if let Some(f) = c.faces {
             assert_eq!(n[0], f, "{name}: faces {n:?}");
         }
         let solids = solid_count(body).unwrap_or_else(|e| panic!("{name}: solid count: {e}"));
         assert_eq!(solids, c.solids, "{name}: solids");
-        let (rec, _) = native(&to_arrays(body).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
+        let (rec, _) =
+            native(&to_arrays(body).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
-        Some(Measured { volume: v, counts: n, kinds: kinds(&rec), solids })
+        Some(Measured {
+            volume: v,
+            counts: n,
+            kinds: kinds(&rec),
+            solids,
+        })
     })
 }
 
@@ -225,8 +304,16 @@ cases!(
 
 /// A `w` x `h` planar sheet on z = 0 from `(x, y)`, solidcore's `CreateRectangle`.
 fn rectangle(x: f64, y: f64, w: f64, h: f64) -> Body {
-    let frame = Axis2Placement::new(Vec3::new(x, y, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-    run("create_rectangle", |k| create_rectangle(k, 0.0, w, h, &frame)).map(Body::from_kernel).unwrap()
+    let frame = Axis2Placement::new(
+        Vec3::new(x, y, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    run("create_rectangle", |k| {
+        create_rectangle(k, 0.0, w, h, &frame)
+    })
+    .map(Body::from_kernel)
+    .unwrap()
 }
 
 fn area(b: &Body) -> f64 {
@@ -236,15 +323,35 @@ fn area(b: &Body) -> f64 {
 /// Two 10 mm squares overlapping in a 5 mm one, as regions of their plane.
 #[test]
 fn boolean2d_combines_overlapping_squares() {
-    for (op, expected) in [(BooleanOp::Union, 175.0), (BooleanOp::Intersect, 25.0), (BooleanOp::Subtract, 75.0)] {
-        let (a, b) = (rectangle(0.0, 0.0, 10.0, 10.0), rectangle(5.0, 5.0, 10.0, 10.0));
-        let r = timed("boolean2d", move || boolean2d(&a, &b, op).map(|r| r.map(|r| (area(&r), counts(&r).unwrap()))));
-        let (got, n) = r.unwrap_or_else(|e| panic!("{op:?}: {e}")).unwrap_or_else(|| panic!("{op:?}: empty"));
-        assert!(rel(got, expected) < 1e-9, "{op:?}: area {got} vs {expected}");
+    for (op, expected) in [
+        (BooleanOp::Union, 175.0),
+        (BooleanOp::Intersect, 25.0),
+        (BooleanOp::Subtract, 75.0),
+    ] {
+        let (a, b) = (
+            rectangle(0.0, 0.0, 10.0, 10.0),
+            rectangle(5.0, 5.0, 10.0, 10.0),
+        );
+        let r = timed("boolean2d", move || {
+            boolean2d(&a, &b, op).map(|r| r.map(|r| (area(&r), counts(&r).unwrap())))
+        });
+        let (got, n) = r
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"))
+            .unwrap_or_else(|| panic!("{op:?}: empty"));
+        assert!(
+            rel(got, expected) < 1e-9,
+            "{op:?}: area {got} vs {expected}"
+        );
         assert_eq!(n[0], 1, "{op:?}: {n:?}");
     }
-    let (a, far) = (rectangle(0.0, 0.0, 10.0, 10.0), rectangle(20.0, 0.0, 10.0, 10.0));
-    assert!(boolean2d(&a, &far, BooleanOp::Intersect).unwrap().is_none(), "disjoint squares intersected");
+    let (a, far) = (
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(20.0, 0.0, 10.0, 10.0),
+    );
+    assert!(
+        boolean2d(&a, &far, BooleanOp::Intersect).unwrap().is_none(),
+        "disjoint squares intersected"
+    );
 }
 
 /// The classification refusal keeps its type through smlib's error mapping, so the `union_all`
@@ -254,11 +361,19 @@ fn boolean2d_combines_overlapping_squares() {
 /// without the retry; the kernel-to-ops mapping has its own test in solidcore-ops.
 #[test]
 fn not_one_foot_travels_by_its_type() {
-    let typed = super::call::error("smlib_boolean_union_all", crate::Error::NotOneFoot { found: 3 }, None);
+    let typed = super::call::error(
+        "smlib_boolean_union_all",
+        crate::Error::NotOneFoot { found: 3 },
+        None,
+    );
     assert_eq!(typed, Error::NotOneFoot { found: 3 });
     // a deliberate refusal of its own kind is not the classification's, and is not retried
     let other = super::call::error("smlib_boolean_union_all", crate::Error::Exception, None);
-    assert_ne!(other, Error::NotOneFoot { found: 3 }, "a deliberate refusal is not the classification's");
+    assert_ne!(
+        other,
+        Error::NotOneFoot { found: 3 },
+        "a deliberate refusal is not the classification's"
+    );
 }
 
 /// Two 10 mm cubes touching along one edge, joined: a closed body whose two solids meet along
@@ -268,7 +383,8 @@ fn cubes_touching_along_an_edge_join_closed_nonmanifold() {
     let r = timed("edge_touching", || {
         let a = Shape::Box([0.0; 3], [10.0; 3]).core();
         let b = Shape::Box([10.0, 10.0, 0.0], [10.0; 3]).core();
-        boolean(&a, &b, BooleanOp::Union).map(|r| r.map(|r| (volume(&r, 1e-8).unwrap(), solid_count(&r).unwrap())))
+        boolean(&a, &b, BooleanOp::Union)
+            .map(|r| r.map(|r| (volume(&r, 1e-8).unwrap(), solid_count(&r).unwrap())))
     });
     let (v, solids) = r.unwrap().unwrap();
     assert!(rel(v, 2000.0) < 1e-9, "volume {v}");
@@ -286,7 +402,9 @@ fn hostile_operands_are_refused() {
 /// A tool that meets no face cuts none.
 #[test]
 fn imprint_of_a_far_tool_is_none() {
-    let r = timed("imprint_far", || imprint(&A.core(), &Shape::Box([20.0; 3], [1.0; 3]).core()).map(|r| r.is_none()));
+    let r = timed("imprint_far", || {
+        imprint(&A.core(), &Shape::Box([20.0; 3], [1.0; 3]).core()).map(|r| r.is_none())
+    });
     assert!(r.unwrap());
 }
 
@@ -298,7 +416,13 @@ fn operands_stay_as_they_were() {
         let b = Shape::Box([5.0; 3], [10.0; 3]).core();
         let u = boolean(&a, &b, BooleanOp::Union).map(|r| r.is_some());
         let same = boolean(&a, &a, BooleanOp::Union).map(|r| r.map(|r| volume(&r, 1e-8)));
-        (u, same, counts(&a).unwrap(), volume(&a, 1e-8).unwrap(), counts(&b).unwrap())
+        (
+            u,
+            same,
+            counts(&a).unwrap(),
+            volume(&a, 1e-8).unwrap(),
+            counts(&b).unwrap(),
+        )
     });
     let (u, same, ca, va, cb) = r;
     assert!(u.unwrap());
@@ -320,18 +444,35 @@ fn a_failed_closest_point_counts_as_off_the_piece() {
     let adjacency = body.adjacency(&order).unwrap();
     let [s, f] = adjacency.edge_vertices[0].expect("an edge with no ends");
     let (s, f) = (adjacency.vertex_points[s], adjacency.vertex_points[f]);
-    let at = [s, f, [0.5 * (s[0] + f[0]), 0.5 * (s[1] + f[1]), 0.5 * (s[2] + f[2])]];
+    let at = [
+        s,
+        f,
+        [
+            0.5 * (s[0] + f[0]),
+            0.5 * (s[1] + f[1]),
+            0.5 * (s[2] + f[2]),
+        ],
+    ];
     let tol = body.tolerance().unwrap();
-    assert!(!super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol), "still where it lay");
+    assert!(
+        !super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol),
+        "still where it lay"
+    );
     with_body("moved", &body, |k, b| {
         let e = b.edge_list()[0];
         b.edge_mut(e)?.curve = None;
         let q = solidcore::geom::vector3d::Point3::new(at[2][0], at[2][1], at[2][2]);
-        assert!(edge_closest_point(k, b, e, q).is_err_and(|e| e.sm_status().is_none()), "fails with no status");
+        assert!(
+            edge_closest_point(k, b, e, q).is_err_and(|e| e.sm_status().is_none()),
+            "fails with no status"
+        );
         Ok(())
     })
     .unwrap();
-    assert!(super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol), "off the piece");
+    assert!(
+        super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol),
+        "off the piece"
+    );
 }
 
 /// Rig case booleans/2928, reduced (fork c2e3d9d): a ring, r 3..5 about (0, 10), z 0..2, unioned
@@ -347,17 +488,39 @@ fn a_ring_and_a_lip_with_walls_nearly_together() {
     use crate::isolated::sweeps::DraftCorner;
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
     let up = |p: &[Curve], d| extrude(p, Z, d, 0.0, DraftCorner::default(), true).unwrap();
-    let arc = |c: [f64; 3], radius, start, end| Curve::Arc { center: c, axis: Z, reference: [1.0, 0.0, 0.0], radius, start, end };
+    let arc = |c: [f64; 3], radius, start, end| Curve::Arc {
+        center: c,
+        axis: Z,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
     let disc = |r| up(&[arc([0.0, 10.0, 0.0], r, 0.0, 2.0 * PI)], 2.0);
-    let ring = boolean(&disc(5.0), &disc(3.0), BooleanOp::Subtract).unwrap().unwrap();
+    let ring = boolean(&disc(5.0), &disc(3.0), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
     for e in [0.0, 1e-4, 1e-3, 1e-2] {
         let c = [e, 10.0, 2.0];
         let lip = up(
             &[
                 arc(c, 5.0, 0.0, PI),
-                Curve::Line { start: [e - 5.0, 10.0, 2.0], end: [e - 4.0, 10.0, 2.0] },
-                Curve::Arc { center: c, axis: [0.0, 0.0, -1.0], reference: [-1.0, 0.0, 0.0], radius: 4.0, start: 0.0, end: PI },
-                Curve::Line { start: [e + 4.0, 10.0, 2.0], end: [e + 5.0, 10.0, 2.0] },
+                Curve::Line {
+                    start: [e - 5.0, 10.0, 2.0],
+                    end: [e - 4.0, 10.0, 2.0],
+                },
+                Curve::Arc {
+                    center: c,
+                    axis: [0.0, 0.0, -1.0],
+                    reference: [-1.0, 0.0, 0.0],
+                    radius: 4.0,
+                    start: 0.0,
+                    end: PI,
+                },
+                Curve::Line {
+                    start: [e + 4.0, 10.0, 2.0],
+                    end: [e + 5.0, 10.0, 2.0],
+                },
             ],
             18.0,
         );
@@ -403,20 +566,51 @@ fn box_with_an_edge_off_its_vertex(gap: f64, tol: f64) -> crate::isolated::Brep 
 #[test]
 fn union_all_of_a_body_with_an_edge_off_its_vertex_passes_the_check_a_chain_of_unions_passes() {
     let target = box_with_an_edge_off_its_vertex(4e-4, 2.6e-4);
-    assert!(!target.check(crate::isolated::check::CheckLevel::All).unwrap().is_valid(), "the target is the body whose own check fails");
+    assert!(
+        !target
+            .check(crate::isolated::check::CheckLevel::All)
+            .unwrap()
+            .is_valid(),
+        "the target is the body whose own check fails"
+    );
     let a = crate::isolated::Brep::make_box([9.0, 2.0, 2.0], [3.0, 2.0, 2.0]).unwrap();
     let b = crate::isolated::Brep::make_box([9.0, 6.0, 2.0], [3.0, 2.0, 2.0]).unwrap();
     let once = target.boolean(&a, BooleanOp::Union).unwrap().unwrap();
-    assert!(once.check(crate::isolated::check::CheckLevel::All).unwrap().is_valid(), "one union");
-    assert!((once.volume(1e-8).unwrap() - 1008.0).abs() < 1e-6, "{}", once.volume(1e-8).unwrap());
-    let chain = target.boolean(&a, BooleanOp::Union).unwrap().unwrap().boolean(&b, BooleanOp::Union).unwrap().unwrap();
-    let chain_report = chain.check(crate::isolated::check::CheckLevel::All).unwrap();
+    assert!(
+        once.check(crate::isolated::check::CheckLevel::All)
+            .unwrap()
+            .is_valid(),
+        "one union"
+    );
+    assert!(
+        (once.volume(1e-8).unwrap() - 1008.0).abs() < 1e-6,
+        "{}",
+        once.volume(1e-8).unwrap()
+    );
+    let chain = target
+        .boolean(&a, BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+        .boolean(&b, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let chain_report = chain
+        .check(crate::isolated::check::CheckLevel::All)
+        .unwrap();
     assert!(chain_report.is_valid(), "the chain: {chain_report}");
-    assert!((chain.volume(1e-8).unwrap() - 1016.0).abs() < 1e-6, "{}", chain.volume(1e-8).unwrap());
+    assert!(
+        (chain.volume(1e-8).unwrap() - 1016.0).abs() < 1e-6,
+        "{}",
+        chain.volume(1e-8).unwrap()
+    );
     let all = crate::isolated::Brep::union_all(&[&target, &a, &b]).unwrap();
     let report = all.check(crate::isolated::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
-    assert!((all.volume(1e-8).unwrap() - 1016.0).abs() < 1e-6, "{}", all.volume(1e-8).unwrap());
+    assert!(
+        (all.volume(1e-8).unwrap() - 1016.0).abs() < 1e-6,
+        "{}",
+        all.volume(1e-8).unwrap()
+    );
 }
 
 /// Face and edge tags (`Brep::tagged`) through booleans: each operand tagged, the result's history
@@ -428,11 +622,17 @@ mod history {
     use crate::isolated::{BooleanOp, Brep};
 
     fn tagged_box(origin: [f64; 3], size: [f64; 3], operand: usize) -> Brep {
-        Brep::make_box(origin, size).unwrap().tagged(operand).unwrap()
+        Brep::make_box(origin, size)
+            .unwrap()
+            .tagged(operand)
+            .unwrap()
     }
 
     fn tagged_cylinder(origin: [f64; 3], radius: f64, height: f64, operand: usize) -> Brep {
-        Brep::make_cylinder(origin, radius, height).unwrap().tagged(operand).unwrap()
+        Brep::make_cylinder(origin, radius, height)
+            .unwrap()
+            .tagged(operand)
+            .unwrap()
     }
 
     /// A 40 x 40 x 10 plate with a round hole r 5 at (20, 20), made before tagging: its hole's rims
@@ -440,7 +640,12 @@ mod history {
     fn holed_plate(operand: usize) -> Brep {
         let plate = Brep::make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
         let rod = Brep::make_cylinder([20.0, 20.0, -5.0], 5.0, 20.0).unwrap();
-        plate.boolean(&rod, BooleanOp::Subtract).unwrap().unwrap().tagged(operand).unwrap()
+        plate
+            .boolean(&rod, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+            .tagged(operand)
+            .unwrap()
     }
 
     fn boolean(a: &Brep, b: &Brep, op: BooleanOp) -> Raw {
@@ -453,18 +658,34 @@ mod history {
 
     /// Faces of operand 0 with this change.
     fn of_first(h: &Raw, c: Change) -> usize {
-        h.faces.iter().filter(|f| !f.origins.is_empty() && f.origins.iter().all(|o| o.0 == 0) && f.change == c).count()
+        h.faces
+            .iter()
+            .filter(|f| {
+                !f.origins.is_empty() && f.origins.iter().all(|o| o.0 == 0) && f.change == c
+            })
+            .count()
     }
 
     /// Two 10 mm cubes overlapping in a 5 mm one (the capi's `overlapping_boxes_union`): 12
     /// faces, each from one face of one box, six from each.
     #[test]
     fn tags_cross_a_boolean() {
-        let h = boolean(&tagged_box([0.0; 3], [10.0; 3], 0), &tagged_box([5.0; 3], [10.0; 3], 1), BooleanOp::Union);
+        let h = boolean(
+            &tagged_box([0.0; 3], [10.0; 3], 0),
+            &tagged_box([5.0; 3], [10.0; 3], 1),
+            BooleanOp::Union,
+        );
         assert_eq!(h.faces.len(), 12, "{h:?}");
-        assert!(h.faces.iter().all(|f| f.origins.len() == 1), "a face without exactly one origin: {h:?}");
+        assert!(
+            h.faces.iter().all(|f| f.origins.len() == 1),
+            "a face without exactly one origin: {h:?}"
+        );
         for operand in [0, 1] {
-            assert_eq!(h.faces.iter().filter(|f| f.origins[0].0 == operand).count(), 6, "operand {operand}: {h:?}");
+            assert_eq!(
+                h.faces.iter().filter(|f| f.origins[0].0 == operand).count(),
+                6,
+                "operand {operand}: {h:?}"
+            );
         }
     }
 
@@ -485,7 +706,10 @@ mod history {
     /// x = 0, x = 40 and the bottom.
     #[test]
     fn a_face_whose_edge_is_only_cut_by_a_vertex_is_kept() {
-        let h = imprint(&tagged_box([0.0; 3], [40.0, 30.0, 20.0], 0), &tagged_box([10.0, -5.0, 20.0], [10.0, 40.0, 10.0], 1));
+        let h = imprint(
+            &tagged_box([0.0; 3], [40.0, 30.0, 20.0], 0),
+            &tagged_box([10.0, -5.0, 20.0], [10.0, 40.0, 10.0], 1),
+        );
         assert_eq!(of_first(&h, Change::Kept), 5, "{h:?}");
         assert_eq!(of_first(&h, Change::Modified), 0, "{h:?}");
     }
@@ -496,7 +720,10 @@ mod history {
     /// child the split edge's `at`), so the side x = 0 is still all of itself and Kept.
     #[test]
     fn an_imprint_split_edge_lies_where_the_edge_lay() {
-        let h = imprint(&tagged_box([0.0; 3], [20.0; 3], 0), &tagged_box([0.0, 5.0, 20.0], [10.0; 3], 1));
+        let h = imprint(
+            &tagged_box([0.0; 3], [20.0; 3], 0),
+            &tagged_box([0.0, 5.0, 20.0], [10.0; 3], 1),
+        );
         // The top's edge along x = 0 is in three pieces, each standing for it alone.
         let pieces = |e: usize| h.edges.iter().filter(|x| x.origins == [(0, e)]).count();
         assert!((0..12).any(|e| pieces(e) == 3), "{h:?}");
@@ -510,9 +737,18 @@ mod history {
     /// leaves a target that already has a tag alone, so the top stands for the cube's top only.
     #[test]
     fn a_copy_onto_a_tagged_face_keeps_its_own_tag() {
-        let h = boolean(&tagged_box([0.0; 3], [20.0; 3], 0), &tagged_box([5.0, 5.0, 20.0], [10.0; 3], 1), BooleanOp::Subtract);
+        let h = boolean(
+            &tagged_box([0.0; 3], [20.0; 3], 0),
+            &tagged_box([5.0, 5.0, 20.0], [10.0; 3], 1),
+            BooleanOp::Subtract,
+        );
         assert_eq!(h.faces.len(), 6, "{h:?}");
-        assert!(h.faces.iter().all(|f| f.change == Change::Kept && f.origins.len() == 1 && f.origins[0].0 == 0), "{h:?}");
+        assert!(
+            h.faces
+                .iter()
+                .all(|f| f.change == Change::Kept && f.origins.len() == 1 && f.origins[0].0 == 0),
+            "{h:?}"
+        );
     }
 
     /// A corner cut far from the hole: the hole's wall keeps its two whole circles, each a closed
@@ -520,7 +756,11 @@ mod history {
     /// corner misses.
     #[test]
     fn a_face_bounded_by_closed_edges_is_kept() {
-        let h = boolean(&holed_plate(0), &tagged_box([35.0, 35.0, -5.0], [10.0, 10.0, 20.0], 1), BooleanOp::Subtract);
+        let h = boolean(
+            &holed_plate(0),
+            &tagged_box([35.0, 35.0, -5.0], [10.0, 10.0, 20.0], 1),
+            BooleanOp::Subtract,
+        );
         assert_eq!(of_first(&h, Change::Kept), 3, "{h:?}");
     }
 
@@ -530,7 +770,10 @@ mod history {
     fn a_curved_face_split_across_its_seam_is_split() {
         let slab = || tagged_box([-20.0, -1.0, -20.0], [40.0, 2.0, 40.0], 1);
         let sphere = Brep::make_sphere([0.0; 3], 7.0).unwrap().tagged(0).unwrap();
-        for (name, a) in [("cylinder", tagged_cylinder([0.0, 0.0, -5.0], 5.0, 10.0, 0)), ("sphere", sphere)] {
+        for (name, a) in [
+            ("cylinder", tagged_cylinder([0.0, 0.0, -5.0], 5.0, 10.0, 0)),
+            ("sphere", sphere),
+        ] {
             let h = boolean(&a, &slab(), BooleanOp::Subtract);
             assert!(of_first(&h, Change::Split) >= 2, "{name}: {h:?}");
         }
@@ -539,9 +782,20 @@ mod history {
     /// A chain of three overlapping boxes in one `union_all`: the result names all three.
     #[test]
     fn a_union_of_three_names_each() {
-        let (a, b, c) = (tagged_box([0.0; 3], [10.0; 3], 0), tagged_box([5.0; 3], [10.0; 3], 1), tagged_box([10.0; 3], [10.0; 3], 2));
+        let (a, b, c) = (
+            tagged_box([0.0; 3], [10.0; 3], 0),
+            tagged_box([5.0; 3], [10.0; 3], 1),
+            tagged_box([10.0; 3], [10.0; 3], 2),
+        );
         let h = Brep::union_all(&[&a, &b, &c]).unwrap().history().unwrap();
-        assert_eq!(h.faces.iter().flat_map(|f| f.origins.iter().map(|o| o.0)).max(), Some(2), "{h:?}");
+        assert_eq!(
+            h.faces
+                .iter()
+                .flat_map(|f| f.origins.iter().map(|o| o.0))
+                .max(),
+            Some(2),
+            "{h:?}"
+        );
     }
 
     /// A plate, three pegs standing in it apart from each other and a box far from all, in one
@@ -553,17 +807,35 @@ mod history {
     #[test]
     fn a_union_of_bodies_apart_names_each() {
         let plate = tagged_box([0.0; 3], [30.0, 10.0, 10.0], 0);
-        let pegs: Vec<Brep> =
-            [(5.0, 1), (15.0, 2), (25.0, 3)].into_iter().map(|(x, operand)| tagged_cylinder([x, 5.0, 8.0], 2.0, 12.0, operand)).collect();
+        let pegs: Vec<Brep> = [(5.0, 1), (15.0, 2), (25.0, 3)]
+            .into_iter()
+            .map(|(x, operand)| tagged_cylinder([x, 5.0, 8.0], 2.0, 12.0, operand))
+            .collect();
         let far = tagged_box([100.0, 0.0, 0.0], [5.0; 3], 4);
         let mut all = vec![&plate];
         all.extend(pegs.iter());
         all.push(&far);
         let h = Brep::union_all(&all).unwrap().history().unwrap();
-        let of = |operand: usize| h.faces.iter().filter(|f| f.origins.len() == 1 && f.origins[0].0 == operand).count();
+        let of = |operand: usize| {
+            h.faces
+                .iter()
+                .filter(|f| f.origins.len() == 1 && f.origins[0].0 == operand)
+                .count()
+        };
         assert_eq!(h.faces.len(), 6 + 3 * 2 + 6, "{h:?}");
-        assert_eq!((of(0), of(1), of(2), of(3), of(4)), (6, 2, 2, 2, 6), "{h:?}");
-        let kept = |operand: usize| h.faces.iter().filter(|f| f.origins.len() == 1 && f.origins[0].0 == operand && f.change == Change::Kept).count();
+        assert_eq!(
+            (of(0), of(1), of(2), of(3), of(4)),
+            (6, 2, 2, 2, 6),
+            "{h:?}"
+        );
+        let kept = |operand: usize| {
+            h.faces
+                .iter()
+                .filter(|f| {
+                    f.origins.len() == 1 && f.origins[0].0 == operand && f.change == Change::Kept
+                })
+                .count()
+        };
         assert_eq!((kept(1), kept(2), kept(3), kept(4)), (1, 1, 1, 6), "{h:?}");
     }
 
@@ -574,14 +846,24 @@ mod history {
         let a = super::Shape::Box([0.0; 3], [10.0; 3]).core();
         let b = super::Shape::Box([5.0; 3], [10.0; 3]).core();
         let c = super::Shape::Box([10.0; 3], [10.0; 3]).core();
-        let u = super::super::boolean::boolean_tagged(&a, &b, BooleanOp::Union).unwrap().unwrap();
+        let u = super::super::boolean::boolean_tagged(&a, &b, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
         let uh = super::super::history::read(&u).unwrap();
         assert_eq!(uh.faces.len(), 12, "{uh:?}");
-        let u_origins: BTreeSet<usize> = uh.faces.iter().flat_map(|f| f.origins.iter().map(|o| o.0)).collect();
+        let u_origins: BTreeSet<usize> = uh
+            .faces
+            .iter()
+            .flat_map(|f| f.origins.iter().map(|o| o.0))
+            .collect();
         assert_eq!(u_origins, BTreeSet::from([0, 1]), "{uh:?}");
         let all = super::super::boolean::union_all_tagged(&[&a, &b, &c]).unwrap();
         let ah = super::super::history::read(&all).unwrap();
-        let a_origins: BTreeSet<usize> = ah.faces.iter().flat_map(|f| f.origins.iter().map(|o| o.0)).collect();
+        let a_origins: BTreeSet<usize> = ah
+            .faces
+            .iter()
+            .flat_map(|f| f.origins.iter().map(|o| o.0))
+            .collect();
         assert_eq!(a_origins, BTreeSet::from([0, 1, 2]), "{ah:?}");
     }
 
@@ -590,9 +872,13 @@ mod history {
     /// stands for all four.
     #[test]
     fn a_merge_of_several_origins_on_each_side_stands_for_all() {
-        let boxes: Vec<Brep> = (0..4u32).map(|i| tagged_box([f64::from(i) * 10.0, 0.0, 0.0], [10.0; 3], i as usize)).collect();
+        let boxes: Vec<Brep> = (0..4u32)
+            .map(|i| tagged_box([f64::from(i) * 10.0, 0.0, 0.0], [10.0; 3], i as usize))
+            .collect();
         let u = |x: &Brep, y: &Brep| x.boolean(y, BooleanOp::Union).unwrap().unwrap();
-        let h = u(&u(&boxes[0], &boxes[1]), &u(&boxes[2], &boxes[3])).history().unwrap();
+        let h = u(&u(&boxes[0], &boxes[1]), &u(&boxes[2], &boxes[3]))
+            .history()
+            .unwrap();
         assert!(h.faces.iter().any(|f| f.origins.len() == 4), "{h:?}");
     }
 }
@@ -603,12 +889,16 @@ mod history {
 /// chain fails when `answer` reads only the error on top.)
 #[test]
 fn a_status_error_with_a_port_failure_or_cancellation_as_cause_fails_the_call() {
-    use solidcore::SolidError;
     use solidcore::error::{Failure, Reason};
+    use solidcore::SolidError;
 
     use super::answer;
 
-    let wrap = |cause: SolidError| Failure::new("test::stage", Reason::Failed("a stage failed")).caused_by(cause).into_error();
+    let wrap = |cause: SolidError| {
+        Failure::new("test::stage", Reason::Failed("a stage failed"))
+            .caused_by(cause)
+            .into_error()
+    };
 
     let status = wrap(SolidError::sm_err("test::inner"));
     assert!(status.sm_status().is_some());
@@ -633,13 +923,16 @@ fn a_status_error_with_a_port_failure_or_cancellation_as_cause_fails_the_call() 
 /// its message.
 #[test]
 fn a_boolean_failure_from_another_operation_keeps_its_status() {
-    use solidcore::SolidError;
     use solidcore::error::{Failure, Reason};
+    use solidcore::SolidError;
 
     use super::blend::status;
 
     let boolean = |cause: Option<SolidError>| {
-        let f = Failure::new("boolean::merge::p3", Reason::Failed("a Boolean of the tree failed"));
+        let f = Failure::new(
+            "boolean::merge::p3",
+            Reason::Failed("a Boolean of the tree failed"),
+        );
         match cause {
             Some(c) => f.caused_by(c),
             None => f,
@@ -647,37 +940,89 @@ fn a_boolean_failure_from_another_operation_keeps_its_status() {
         .into_error()
     };
     assert!(matches!(status(boolean(None)), Error::Status(1001)));
-    assert!(matches!(status(boolean(Some(SolidError::sm_err("test::inner")))), Error::Status(1001)));
-    assert!(matches!(status(boolean(Some(SolidError::unported("test::callee", "test.unit")))), Error::Unsupported));
-    let offset = Failure::new("offset::offset_executive::p2", Reason::Failed("the offset could not be built")).into_error();
+    assert!(matches!(
+        status(boolean(Some(SolidError::sm_err("test::inner")))),
+        Error::Status(1001)
+    ));
+    assert!(matches!(
+        status(boolean(Some(SolidError::unported(
+            "test::callee",
+            "test.unit"
+        )))),
+        Error::Unsupported
+    ));
+    let offset = Failure::new(
+        "offset::offset_executive::p2",
+        Reason::Failed("the offset could not be built"),
+    )
+    .into_error();
     assert!(matches!(status(offset), Error::Solidcore(_)));
     // an intersection or classification failure passes on as the status it replaced
     use solidcore::error::intersect::IntersectFailure;
     let intersect = |f| Failure::new("intersect::point_class", f).into_error();
-    assert!(matches!(status(intersect(IntersectFailure::Failed("no point"))), Error::Status(1001)));
-    assert!(matches!(status(intersect(IntersectFailure::Missing("the face's surface"))), Error::Status(1006)));
+    assert!(matches!(
+        status(intersect(IntersectFailure::Failed("no point"))),
+        Error::Status(1001)
+    ));
+    assert!(matches!(
+        status(intersect(IntersectFailure::Missing("the face's surface"))),
+        Error::Status(1006)
+    ));
     // a primitive, extrusion, revolution, skin or taper failure passes on as the status it replaced
     use solidcore::error::primitive::PrimitiveFailure;
     let primitive = |f| Failure::new("primitive::primitive_creation::p3", f).into_error();
-    assert!(matches!(status(primitive(PrimitiveFailure::Failed("no profiles to sweep"))), Error::Status(1001)));
-    assert!(matches!(status(primitive(PrimitiveFailure::Missing("the target region"))), Error::Status(1006)));
-    assert!(matches!(status(primitive(PrimitiveFailure::AxisInsideFace)), Error::Status(1025)));
-    let helix = PrimitiveFailure::HelixDeviates { deviation: 0.5, tolerance: 0.25 };
+    assert!(matches!(
+        status(primitive(PrimitiveFailure::Failed("no profiles to sweep"))),
+        Error::Status(1001)
+    ));
+    assert!(matches!(
+        status(primitive(PrimitiveFailure::Missing("the target region"))),
+        Error::Status(1006)
+    ));
+    assert!(matches!(
+        status(primitive(PrimitiveFailure::AxisInsideFace)),
+        Error::Status(1025)
+    ));
+    let helix = PrimitiveFailure::HelixDeviates {
+        deviation: 0.5,
+        tolerance: 0.25,
+    };
     assert!(matches!(status(primitive(helix)), Error::Status(1021)));
     // a mass-property, healing or geometry-utility failure passes on as the status it replaced
     use solidcore::error::geom::GeomFailure;
     use solidcore::error::heal::HealFailure;
     use solidcore::error::mass::MassFailure;
     let mass = |f| Failure::new("mass::integrator", f).into_error();
-    assert!(matches!(status(mass(MassFailure::StepControl)), Error::Status(1001)));
-    assert!(matches!(status(mass(MassFailure::Missing("the edge's curve"))), Error::Status(1006)));
+    assert!(matches!(
+        status(mass(MassFailure::StepControl)),
+        Error::Status(1001)
+    ));
+    assert!(matches!(
+        status(mass(MassFailure::Missing("the edge's curve"))),
+        Error::Status(1006)
+    ));
     let heal = |f| Failure::new("heal::stitch::p1", f).into_error();
-    assert!(matches!(status(heal(HealFailure::Failed("the edges could not be glued"))), Error::Status(1001)));
-    assert!(matches!(status(heal(HealFailure::NotYetHealable)), Error::Status(1040)));
+    assert!(matches!(
+        status(heal(HealFailure::Failed("the edges could not be glued"))),
+        Error::Status(1001)
+    ));
+    assert!(matches!(
+        status(heal(HealFailure::NotYetHealable)),
+        Error::Status(1040)
+    ));
     let geom = |f| Failure::new("geom::matrix", f).into_error();
-    assert!(matches!(status(geom(GeomFailure::Failed("the matrix is singular"))), Error::Status(1001)));
-    assert!(matches!(status(geom(GeomFailure::CoincidentPoints)), Error::Status(0)));
-    assert!(matches!(status(geom(GeomFailure::ToleranceTooSmall { tolerance: 0.0 })), Error::Status(1007)));
+    assert!(matches!(
+        status(geom(GeomFailure::Failed("the matrix is singular"))),
+        Error::Status(1001)
+    ));
+    assert!(matches!(
+        status(geom(GeomFailure::CoincidentPoints)),
+        Error::Status(0)
+    ));
+    assert!(matches!(
+        status(geom(GeomFailure::ToleranceTooSmall { tolerance: 0.0 })),
+        Error::Status(1007)
+    ));
 }
 
 /// Two 9 mm-diameter circular tubes meeting end-to-end across a shared cut plane at z = 0
@@ -695,10 +1040,20 @@ fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
             } else {
                 let raw = make_cylinder([0.0, 0.0, -25.0], radius, 30.0).unwrap();
                 let (s, c) = det::sin_cos(tilt_deg.to_radians());
-                let tilted =
-                    super::transform::transform(&raw, &[[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+                let tilted = super::transform::transform(
+                    &raw,
+                    &[
+                        [c, 0.0, -s, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [s, 0.0, c, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                )
+                .unwrap();
                 let cut_halfspace = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
-                boolean(&tilted, &cut_halfspace, BooleanOp::Subtract).unwrap().unwrap()
+                boolean(&tilted, &cut_halfspace, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap()
             };
             let tube_b = make_cylinder([0.0, 0.0, 0.0], radius, 20.0).unwrap();
             (tube_a, tube_b)
@@ -710,15 +1065,27 @@ fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
         let shared = super::boolean::boolean_tagged_owned(Ok(&a0), Ok(&b0), BooleanOp::Union)
             .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg shared: {e:?}"))
             .unwrap();
-        assert_eq!(solid_count(&shared).unwrap(), 1, "tilt {tilt_deg} deg shared");
+        assert_eq!(
+            solid_count(&shared).unwrap(),
+            1,
+            "tilt {tilt_deg} deg shared"
+        );
         assert!(
             (volume(&shared, 1e-6).unwrap() - expected_vol).abs() <= 1e-5 * expected_vol,
             "tilt {tilt_deg} deg shared: {} vs {expected_vol}",
             volume(&shared, 1e-6).unwrap()
         );
         let sh = super::history::read(&shared).unwrap();
-        let s_origins: BTreeSet<usize> = sh.faces.iter().flat_map(|f| f.origins.iter().map(|o| o.0)).collect();
-        assert_eq!(s_origins, BTreeSet::from([0, 1]), "tilt {tilt_deg} deg shared");
+        let s_origins: BTreeSet<usize> = sh
+            .faces
+            .iter()
+            .flat_map(|f| f.origins.iter().map(|o| o.0))
+            .collect();
+        assert_eq!(
+            s_origins,
+            BTreeSet::from([0, 1]),
+            "tilt {tilt_deg} deg shared"
+        );
 
         let (a1, b1) = make_pair();
         let owned = super::boolean::boolean_tagged_owned(Err(a1), Err(b1), BooleanOp::Union)
@@ -732,8 +1099,13 @@ fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
         );
 
         let (a2, b2) = make_pair();
-        let all = super::boolean::union_all_tagged(&[&a2, &b2]).unwrap_or_else(|e| panic!("tilt {tilt_deg} deg union_all_tagged: {e:?}"));
-        assert_eq!(solid_count(&all).unwrap(), 1, "tilt {tilt_deg} deg union_all_tagged");
+        let all = super::boolean::union_all_tagged(&[&a2, &b2])
+            .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg union_all_tagged: {e:?}"));
+        assert_eq!(
+            solid_count(&all).unwrap(),
+            1,
+            "tilt {tilt_deg} deg union_all_tagged"
+        );
         assert!(
             (volume(&all, 1e-6).unwrap() - expected_vol).abs() <= 1e-5 * expected_vol,
             "tilt {tilt_deg} deg union_all_tagged: {} vs {expected_vol}",

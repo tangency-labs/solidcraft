@@ -8,31 +8,77 @@ use crate::isolated::{CheckLevel, Error};
 
 fn solid_volume(b: &Brep, what: &str) -> f64 {
     let report = b.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{what}: {} failed validity tests:\n{}", report.failures, report.text);
+    assert!(
+        report.is_valid(),
+        "{what}: {} failed validity tests:\n{}",
+        report.failures,
+        report.text
+    );
     b.volume(1e-7).unwrap()
 }
 
 fn assert_close(got: f64, want: f64, rel: f64, what: &str) {
-    assert!((got - want).abs() <= rel * want.abs(), "{what}: {got} vs analytic {want}");
+    assert!(
+        (got - want).abs() <= rel * want.abs(),
+        "{what}: {got} vs analytic {want}"
+    );
 }
 
 fn polygon(pts: &[[f64; 3]]) -> Vec<Curve> {
-    (0..pts.len()).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % pts.len()] }).collect()
+    (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect()
 }
 
 fn circle(center: [f64; 3], radius: f64) -> Curve {
-    Curve::Arc { center, axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius, start: 0.0, end: TAU }
+    Curve::Arc {
+        center,
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: 0.0,
+        end: TAU,
+    }
 }
 
 #[test]
 fn extrusions_straight_and_drafted() {
-    let rect = polygon(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 6.0, 0.0], [0.0, 6.0, 0.0]]);
-    let b = Brep::extrude(&rect, [0.0, 0.0, 1.0], 5.0, 0.0, DraftCorner::default(), true).unwrap();
+    let rect = polygon(&[
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 6.0, 0.0],
+        [0.0, 6.0, 0.0],
+    ]);
+    let b = Brep::extrude(
+        &rect,
+        [0.0, 0.0, 1.0],
+        5.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
     assert_close(solid_volume(&b, "prism"), 300.0, 1e-9, "prism");
     // A disc drafted 5 degrees in over 4 mm: a frustum of radii 5 and 5 - 4 tan 5.
     let r2 = 5.0 - 4.0 * det::tan(5f64.to_radians());
-    let b = Brep::extrude(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 1.0], 4.0, 5f64.to_radians(), DraftCorner::default(), true).unwrap();
-    assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
+    let b = Brep::extrude(
+        &[circle([0.0; 3], 5.0)],
+        [0.0, 0.0, 1.0],
+        4.0,
+        5f64.to_radians(),
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    assert_close(
+        solid_volume(&b, "frustum"),
+        PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2),
+        1e-6,
+        "drafted disc",
+    );
 }
 
 /// Two cubic pieces of a closed spline that run within 3e-7 mm of one straight line, from the
@@ -77,11 +123,22 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
         cubic(pieces[0]),
         cubic(pieces[1]),
         arc([end[0], end[1] - r], PI / 2.0),
-        Curve::Line { start: [end[0], end[1] - 2.0 * r, z], end: [start[0], start[1] - 2.0 * r, z] },
+        Curve::Line {
+            start: [end[0], end[1] - 2.0 * r, z],
+            end: [start[0], start[1] - 2.0 * r, z],
+        },
         arc([start[0], start[1] - r], 1.5 * PI),
     ];
     let taper = 10f64.to_radians();
-    let b = Brep::extrude(&profile, [0.0, 0.0, -1.0], z, -taper, DraftCorner::Curvature, true).unwrap();
+    let b = Brep::extrude(
+        &profile,
+        [0.0, 0.0, -1.0],
+        z,
+        -taper,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
     // A and L by Green's theorem and arc length, 16-point Gauss-Legendre on each piece (exact
     // for the cubics' area, the circles' closed forms for theirs).
     let nodes: Vec<(f64, f64)> = (1..=16)
@@ -106,7 +163,12 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
             let m = 1.0 - t;
             let (b, db) = (
                 [m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t],
-                [-3.0 * m * m, 3.0 * m * m - 6.0 * m * t, 6.0 * m * t - 3.0 * t * t, 3.0 * t * t],
+                [
+                    -3.0 * m * m,
+                    3.0 * m * m - 6.0 * m * t,
+                    6.0 * m * t - 3.0 * t * t,
+                    3.0 * t * t,
+                ],
             );
             let at = |c: &[f64; 4], i: usize| c.iter().zip(&p).map(|(c, q)| c * q[i]).sum::<f64>();
             let (x, y, dx, dy) = (at(&b, 0), at(&b, 1), at(&db, 0), at(&db, 1));
@@ -115,9 +177,14 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
         }
     }
     // The half circles about (cx, cy) from angle a over pi: 0.5 (r^2 pi + r (cx (sin b - sin a) - cy (cos b - cos a))).
-    for (c, a) in [([end[0], end[1] - r], PI / 2.0), ([start[0], start[1] - r], 1.5 * PI)] {
+    for (c, a) in [
+        ([end[0], end[1] - r], PI / 2.0),
+        ([start[0], start[1] - r], 1.5 * PI),
+    ] {
         let b2 = a + PI;
-        area += 0.5 * (r * r * PI + r * (c[0] * (det::sin(b2) - det::sin(a)) - c[1] * (det::cos(b2) - det::cos(a))));
+        area += 0.5
+            * (r * r * PI
+                + r * (c[0] * (det::sin(b2) - det::sin(a)) - c[1] * (det::cos(b2) - det::cos(a))));
         length += r * PI;
     }
     let (y0, x0, x1) = (end[1] - 2.0 * r, end[0], start[0]);
@@ -125,7 +192,12 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
     length += det::hypot(x1 - x0, start[1] - end[1]);
     let t = det::tan(taper);
     let want = z * area + length * t * z * z / 2.0 + PI * t * t * z * z * z / 3.0;
-    assert_close(solid_volume(&b, "drafted stadium"), want, 1e-6, "drafted stadium");
+    assert_close(
+        solid_volume(&b, "drafted stadium"),
+        want,
+        1e-6,
+        "drafted stadium",
+    );
 }
 
 /// #11394: a profile with a cubic 0.89 mm long and 4.3e-7 mm off its chord, extruded 10 mm. The
@@ -152,30 +224,72 @@ fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
     let profiles: [(&str, [[f64; 2]; 4], [[f64; 2]; 2], f64); 3] = [
         (
             "the issue's",
-            [[-69.446366, 2.808157], [-69.743002617, 2.828967043], [-70.039639304, 2.849776091], [-70.336276, 2.870585]],
+            [
+                [-69.446366, 2.808157],
+                [-69.743002617, 2.828967043],
+                [-70.039639304, 2.849776091],
+                [-70.336276, 2.870585],
+            ],
             [[-70.336276, -5.0], [-69.446366, -5.0]],
             5_581_067_920_105_950_431.0 / 80_000_000_000_000_000.0,
         ),
-        ("round numbers", [[0.0, 0.0], [0.3, 1e-6], [0.6, 1e-6], [0.9, 0.0]], [[0.9, 5.0], [0.0, 5.0]], 89_999_991.0 / 2_000_000.0),
-        ("symmetric", [[20.0, 3.0], [20.3, 2.969999], [20.6, 2.939999], [20.9, 2.91]], [[20.9, -5.0], [20.0, -5.0]], 143_189_991.0 / 2_000_000.0),
+        (
+            "round numbers",
+            [[0.0, 0.0], [0.3, 1e-6], [0.6, 1e-6], [0.9, 0.0]],
+            [[0.9, 5.0], [0.0, 5.0]],
+            89_999_991.0 / 2_000_000.0,
+        ),
+        (
+            "symmetric",
+            [
+                [20.0, 3.0],
+                [20.3, 2.969999],
+                [20.6, 2.939999],
+                [20.9, 2.91],
+            ],
+            [[20.9, -5.0], [20.0, -5.0]],
+            143_189_991.0 / 2_000_000.0,
+        ),
     ];
     for (name, cubic, rest, want) in profiles {
         // The loop as drawn, and the same loop the other way round.
-        let corners: Vec<[f64; 2]> = std::iter::once(cubic[3]).chain(rest).chain([cubic[0]]).collect();
+        let corners: Vec<[f64; 2]> = std::iter::once(cubic[3])
+            .chain(rest)
+            .chain([cubic[0]])
+            .collect();
         let at = |q: [f64; 2]| [q[0], q[1], 0.0];
         let spline = |p: &[[f64; 2]]| Curve::Nurbs {
             degree: 3,
             points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(),
             knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         };
-        let forward: Vec<Curve> =
-            std::iter::once(spline(&cubic)).chain(corners.windows(2).map(|w| Curve::Line { start: at(w[0]), end: at(w[1]) })).collect();
+        let forward: Vec<Curve> = std::iter::once(spline(&cubic))
+            .chain(corners.windows(2).map(|w| Curve::Line {
+                start: at(w[0]),
+                end: at(w[1]),
+            }))
+            .collect();
         let reversed: Vec<[f64; 2]> = cubic.iter().rev().copied().collect();
-        let backward: Vec<Curve> =
-            corners.windows(2).rev().map(|w| Curve::Line { start: at(w[1]), end: at(w[0]) }).chain([spline(&reversed)]).collect();
+        let backward: Vec<Curve> = corners
+            .windows(2)
+            .rev()
+            .map(|w| Curve::Line {
+                start: at(w[1]),
+                end: at(w[0]),
+            })
+            .chain([spline(&reversed)])
+            .collect();
         for (way, profile) in [("as drawn", forward), ("the other way round", backward)] {
             let what = format!("{name} profile, {way}");
-            let b = Brep::extrude(&profile, [0.0, 0.0, 1.0], height, 0.0, DraftCorner::default(), true).unwrap();
+            let b = Brep::extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
             // A wall a curve and two caps; the cubic's wall is the one spline, on the cubic's control
             // points at the profile's plane and `height` above it, and no face is a cylinder.
             let record = b.to_native().unwrap();
@@ -189,22 +303,37 @@ fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
                     other => panic!("{what}: a face on {other:?}"),
                 })
                 .collect();
-            let [net] = walls.as_slice() else { panic!("{what}: {} spline walls", walls.len()) };
+            let [net] = walls.as_slice() else {
+                panic!("{what}: {} spline walls", walls.len())
+            };
             let net: Vec<[f64; 3]> = net.iter().flatten().copied().collect();
             assert_eq!(net.len(), 8, "{what}: {net:?}");
             for q in cubic {
                 for z in [0.0, height] {
-                    assert!(net.contains(&[q[0], q[1], z]), "{what}: the wall's net lacks ({}, {}, {z}): {net:?}", q[0], q[1]);
+                    assert!(
+                        net.contains(&[q[0], q[1], z]),
+                        "{what}: the wall's net lacks ({}, {}, {z}): {net:?}",
+                        q[0],
+                        q[1]
+                    );
                 }
             }
             assert_close(solid_volume(&b, &what), want, 1e-7, &what);
             // As every later operation takes it: read back from its record.
-            let back = Brep::from_record(&record, true).unwrap_or_else(|e| panic!("{what}: read back: {e}"));
+            let back = Brep::from_record(&record, true)
+                .unwrap_or_else(|e| panic!("{what}: read back: {e}"));
             assert_close(solid_volume(&back, &what), want, 1e-7, &what);
             // The issue's join: a unit box apart from the body.
             let cube = Brep::make_box([100.0, 100.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
-            let joined = cube.boolean(&back, crate::isolated::BooleanOp::Union).unwrap_or_else(|e| panic!("{what}: join: {e}")).unwrap();
-            assert_eq!(joined.counts().unwrap()[0], 12, "{what}: the box's faces and the body's");
+            let joined = cube
+                .boolean(&back, crate::isolated::BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{what}: join: {e}"))
+                .unwrap();
+            assert_eq!(
+                joined.counts().unwrap()[0],
+                12,
+                "{what}: the box's faces and the body's"
+            );
             assert_close(solid_volume(&joined, &what), want + 1.0, 1e-7, &what);
         }
     }
@@ -214,14 +343,39 @@ fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
 fn revolutions_whole_and_partial() {
     // A half disc on the z axis, in the xz plane: a sphere; a quarter turn of a square off it.
     let half = vec![
-        Curve::Line { start: [0.0, 0.0, -5.0], end: [0.0, 0.0, 5.0] },
-        Curve::Arc { center: [0.0; 3], axis: [0.0, -1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: 5.0, start: 0.0, end: PI },
+        Curve::Line {
+            start: [0.0, 0.0, -5.0],
+            end: [0.0, 0.0, 5.0],
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, 1.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI,
+        },
     ];
     let b = Brep::revolve(&half, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
-    assert_close(solid_volume(&b, "sphere"), 4.0 / 3.0 * PI * 125.0, 1e-5, "sphere");
-    let sq = polygon(&[[6.0, 0.0, 0.0], [8.0, 0.0, 0.0], [8.0, 0.0, 2.0], [6.0, 0.0, 2.0]]);
+    assert_close(
+        solid_volume(&b, "sphere"),
+        4.0 / 3.0 * PI * 125.0,
+        1e-5,
+        "sphere",
+    );
+    let sq = polygon(&[
+        [6.0, 0.0, 0.0],
+        [8.0, 0.0, 0.0],
+        [8.0, 0.0, 2.0],
+        [6.0, 0.0, 2.0],
+    ]);
     let b = Brep::revolve(&sq, [0.0; 3], [0.0, 0.0, 1.0], PI / 2.0, true).unwrap();
-    assert_close(solid_volume(&b, "quarter ring"), PI / 2.0 * 7.0 * 4.0, 1e-6, "quarter ring");
+    assert_close(
+        solid_volume(&b, "quarter ring"),
+        PI / 2.0 * 7.0 * 4.0,
+        1e-6,
+        "quarter ring",
+    );
 }
 
 #[test]
@@ -236,16 +390,40 @@ fn a_stopped_revolve_refuses_before_parsing_its_profile() {
 fn a_revolved_arc_split_into_pieces_keeps_one_spherical_wall() {
     // The open path in issue #18537 splits one circular sketch arc. Its pieces still
     // define one sphere; the extra face boundary used to block the handle's fillet.
-    let arc = |start, end| Curve::Arc { center: [0.0; 3], axis: [0.0, -1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: 5.0, start, end };
-    let profile = vec![arc(0.0, PI / 3.0), arc(PI / 3.0, PI), Curve::Line { start: [0.0, 0.0, -5.0], end: [0.0, 0.0, 5.0] }];
+    let arc = |start, end| Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, -1.0, 0.0],
+        reference: [0.0, 0.0, 1.0],
+        radius: 5.0,
+        start,
+        end,
+    };
+    let profile = vec![
+        arc(0.0, PI / 3.0),
+        arc(PI / 3.0, PI),
+        Curve::Line {
+            start: [0.0, 0.0, -5.0],
+            end: [0.0, 0.0, 5.0],
+        },
+    ];
     for angle in [TAU, PI / 2.0] {
         for offset in 0..profile.len() {
             let mut pieces = profile.clone();
             pieces.rotate_left(offset);
-            let b = Brep::revolve_joining_arcs(&pieces, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+            let b = Brep::revolve_joining_arcs(&pieces, [0.0; 3], [0.0, 0.0, 1.0], angle, true)
+                .unwrap();
             let record = b.to_native().unwrap();
-            assert_eq!(record.faces.len(), if angle == TAU { 1 } else { 3 }, "angle {angle}, offset {offset}");
-            assert_close(solid_volume(&b, "split sphere"), angle / TAU * 4.0 / 3.0 * PI * 125.0, 1e-5, "split sphere");
+            assert_eq!(
+                record.faces.len(),
+                if angle == TAU { 1 } else { 3 },
+                "angle {angle}, offset {offset}"
+            );
+            assert_close(
+                solid_volume(&b, "split sphere"),
+                angle / TAU * 4.0 / 3.0 * PI * 125.0,
+                1e-5,
+                "split sphere",
+            );
         }
     }
 }
@@ -257,61 +435,159 @@ fn a_revolved_arc_split_into_pieces_keeps_one_spherical_wall() {
 #[test]
 fn a_horn_torus_comes_out_as_its_nurbs() {
     let half = vec![
-        Curve::Arc { center: [14.0, 0.0, 0.0], axis: [0.0, -1.0, 0.0], reference: [1.0, 0.0, 0.0], radius: 14.0, start: -PI / 2.0, end: PI / 2.0 },
-        Curve::Line { start: [14.0, 0.0, 14.0], end: [14.0, 0.0, -14.0] },
+        Curve::Arc {
+            center: [14.0, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 14.0,
+            start: -PI / 2.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: [14.0, 0.0, 14.0],
+            end: [14.0, 0.0, -14.0],
+        },
     ];
     let b = Brep::revolve(&half, [0.0; 3], [0.0, 0.0, 1.0], 1.5 * PI, true).unwrap();
     let want = 1.5 * PI * (14.0 + 56.0 / (3.0 * PI)) * PI * 98.0;
     assert_close(solid_volume(&b, "horn torus"), want, 1e-6, "horn torus");
     let record = b.to_native().unwrap();
     crate::record_check::validate(&record).unwrap();
-    assert!(record.faces.iter().all(|f| !matches!(f.surface, solidcore_record::brep::Surface::Torus { .. })), "a torus label on a horn torus");
+    assert!(
+        record
+            .faces
+            .iter()
+            .all(|f| !matches!(f.surface, solidcore_record::brep::Surface::Torus { .. })),
+        "a torus label on a horn torus"
+    );
 }
 
 #[test]
 fn sweeps_lofts_and_screws() {
     let disc = [circle([5.0, 0.0, 0.0], 2.0)];
-    let bend =
-        [Curve::Arc { center: [-20.0, 0.0, 0.0], axis: [0.0, -1.0, 0.0], reference: [1.0, 0.0, 0.0], radius: 20.0, start: 0.0, end: PI / 2.0 }];
+    let bend = [Curve::Arc {
+        center: [-20.0, 0.0, 0.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 20.0,
+        start: 0.0,
+        end: PI / 2.0,
+    }];
     // The disc keeps its 5 mm offset from the path: Pappus about the arc's centre at 25.
     let b = Brep::sweep(&disc, &bend, SweepFrame::Follow, true).unwrap();
-    assert_close(solid_volume(&b, "bent tube"), PI * 4.0 * (PI / 2.0 * 25.0), 1e-4, "bent tube");
-    let sections = vec![vec![circle([0.0; 3], 5.0)], vec![circle([0.0, 0.0, 6.0], 3.0)]];
+    assert_close(
+        solid_volume(&b, "bent tube"),
+        PI * 4.0 * (PI / 2.0 * 25.0),
+        1e-4,
+        "bent tube",
+    );
+    let sections = vec![
+        vec![circle([0.0; 3], 5.0)],
+        vec![circle([0.0, 0.0, 6.0], 3.0)],
+    ];
     let b = Brep::loft(&sections, 1, true).unwrap();
-    assert_close(solid_volume(&b, "frustum"), PI * 2.0 * (25.0 + 9.0 + 15.0), 1e-5, "lofted frustum");
+    assert_close(
+        solid_volume(&b, "frustum"),
+        PI * 2.0 * (25.0 + 9.0 + 15.0),
+        1e-5,
+        "lofted frustum",
+    );
     // A ring lofted to a ring: the outline and the hole are one section, lofted loop to loop.
     let ring = |z: f64| {
-        let hole = Curve::Arc { center: [0.0, 0.0, z], axis: [0.0, 0.0, -1.0], reference: [1.0, 0.0, 0.0], radius: 12.0, start: 0.0, end: TAU };
+        let hole = Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 12.0,
+            start: 0.0,
+            end: TAU,
+        };
         vec![circle([0.0, 0.0, z], 20.0), hole]
     };
     let b = Brep::loft(&[ring(0.0), ring(20.0)], 1, true).unwrap();
-    assert_close(solid_volume(&b, "tube"), PI * (400.0 - 144.0) * 20.0, 1e-5, "lofted tube");
+    assert_close(
+        solid_volume(&b, "tube"),
+        PI * (400.0 - 144.0) * 20.0,
+        1e-5,
+        "lofted tube",
+    );
     // A square to a point 15 above it: a pyramid, A h / 3.
-    let base = polygon(&[[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]]);
+    let base = polygon(&[
+        [-10.0, -10.0, 0.0],
+        [10.0, -10.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [-10.0, 10.0, 0.0],
+    ]);
     let b = Brep::loft_to_point(&base, [0.0, 0.0, 15.0]).unwrap();
     assert_close(solid_volume(&b, "pyramid"), 2000.0, 1e-9, "pyramid");
-    assert_eq!(Brep::loft_to_point(&base, [3.0, 4.0, 0.0]).err(), Some(Error::Argument), "apex in the base's plane");
+    assert_eq!(
+        Brep::loft_to_point(&base, [3.0, 4.0, 0.0]).err(),
+        Some(Error::Argument),
+        "apex in the base's plane"
+    );
     // A circle to a point 5 above it: the cone, pi r^2 h / 3 (#11216); in its plane it is refused.
     let b = Brep::loft_to_point(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 5.0]).unwrap();
     assert_close(solid_volume(&b, "cone"), 125.0 * PI / 3.0, 1e-6, "cone");
-    assert_eq!(Brep::loft_to_point(&[circle([0.0; 3], 5.0)], [1.0, 2.0, 0.0]).err(), Some(Error::Argument), "circle, apex in its plane");
+    assert_eq!(
+        Brep::loft_to_point(&[circle([0.0; 3], 5.0)], [1.0, 2.0, 0.0]).err(),
+        Some(Error::Argument),
+        "circle, apex in its plane"
+    );
     // With a tangent tip the same circle and point make the hemisphere, 2/3 pi r^3, and the
     // square a dome of 2/3 A h (#12195); in the base's plane the point is refused.
     let b = Brep::loft_to_point_tangent(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 5.0]).unwrap();
-    assert_close(solid_volume(&b, "hemisphere"), 250.0 * PI / 3.0, 1e-6, "hemisphere");
+    assert_close(
+        solid_volume(&b, "hemisphere"),
+        250.0 * PI / 3.0,
+        1e-6,
+        "hemisphere",
+    );
     let b = Brep::loft_to_point_tangent(&base, [0.0, 0.0, 15.0]).unwrap();
     assert_close(solid_volume(&b, "dome"), 4000.0, 1e-6, "dome");
-    assert_eq!(Brep::loft_to_point_tangent(&base, [3.0, 4.0, 0.0]).err(), Some(Error::Argument), "tangent tip, apex in the base's plane");
-    let tooth = polygon(&[[4.0, 0.0, 0.0], [4.4, 0.0, 0.0], [4.4, 0.0, 0.4], [4.0, 0.0, 0.4]]);
+    assert_eq!(
+        Brep::loft_to_point_tangent(&base, [3.0, 4.0, 0.0]).err(),
+        Some(Error::Argument),
+        "tangent tip, apex in the base's plane"
+    );
+    let tooth = polygon(&[
+        [4.0, 0.0, 0.0],
+        [4.4, 0.0, 0.0],
+        [4.4, 0.0, 0.4],
+        [4.0, 0.0, 0.4],
+    ]);
     let b = Brep::screw_sweep(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 3.0, 1e-4).unwrap();
-    assert_close(solid_volume(&b, "screw"), 0.16 * TAU * 4.2 * 3.0, 1e-4, "screw sweep");
+    assert_close(
+        solid_volume(&b, "screw"),
+        0.16 * TAU * 4.2 * 3.0,
+        1e-4,
+        "screw sweep",
+    );
     let historical = b.to_native().unwrap();
-    assert!(historical.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. })).count() > 2);
-    let options = ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 1e-4 };
-    let b = Brep::screw_sweep_with_options(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 3.0, options).unwrap();
+    assert!(
+        historical
+            .faces
+            .iter()
+            .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. }))
+            .count()
+            > 2
+    );
+    let options = ScrewSweepOptions {
+        law: None,
+        join_spline_walls: true,
+        tolerance: 1e-4,
+    };
+    let b = Brep::screw_sweep_with_options(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 3.0, options)
+        .unwrap();
     let record = b.to_native().unwrap();
-    let flanks = record.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. })).count();
-    assert_eq!(flanks, 2, "each screw flank must remain one face across the cylinder seams");
+    let flanks = record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. }))
+        .count();
+    assert_eq!(
+        flanks, 2,
+        "each screw flank must remain one face across the cylinder seams"
+    );
     // The tooth moved out 1 mm over its three turns, linearly: A 2 pi (c turns + int offset dt).
     let b = Brep::screw_sweep_with_options(
         &tooth,
@@ -319,11 +595,24 @@ fn sweeps_lofts_and_screws() {
         [0.0, 0.0, 1.0],
         1.0,
         3.0,
-        ScrewSweepOptions { law: Some(&[(0.0, 0.0), (3.0, 1.0)]), join_spline_walls: true, tolerance: 1e-4 },
+        ScrewSweepOptions {
+            law: Some(&[(0.0, 0.0), (3.0, 1.0)]),
+            join_spline_walls: true,
+            tolerance: 1e-4,
+        },
     )
     .unwrap();
-    assert_close(solid_volume(&b, "radial screw"), 0.16 * TAU * (4.2 * 3.0 + 1.5), 1e-4, "radial screw sweep");
-    assert_eq!(b.to_native().unwrap().faces.len(), 6, "a linear radial law needs four continuous walls and two caps");
+    assert_close(
+        solid_volume(&b, "radial screw"),
+        0.16 * TAU * (4.2 * 3.0 + 1.5),
+        1e-4,
+        "radial screw sweep",
+    );
+    assert_eq!(
+        b.to_native().unwrap().faces.len(),
+        6,
+        "a linear radial law needs four continuous walls and two caps"
+    );
     // Two constant intervals around a sloping interval, with a partial last turn: keep the
     // law's corners as face boundaries, while joining the half-turn pieces within each interval.
     let law = [(0.0, 0.0), (0.65, 0.0), (1.9, 0.4), (3.2, 0.4)];
@@ -333,14 +622,37 @@ fn sweeps_lofts_and_screws() {
         [0.0, 0.0, 1.0],
         1.0,
         3.2,
-        ScrewSweepOptions { law: Some(&law), join_spline_walls: true, tolerance: 1e-4 },
+        ScrewSweepOptions {
+            law: Some(&law),
+            join_spline_walls: true,
+            tolerance: 1e-4,
+        },
     )
     .unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let record = b.to_native().unwrap();
-    let splines = record.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. })).count();
-    assert_eq!(splines, 8, "two flanks across three law intervals and two sloping radial walls");
-    assert_eq!(Brep::screw_sweep_radial(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 3.0, &[(2.0, 0.0), (1.0, 1.0)], 1e-4).err(), Some(Error::Argument));
+    let splines = record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Sweep { .. }))
+        .count();
+    assert_eq!(
+        splines, 8,
+        "two flanks across three law intervals and two sloping radial walls"
+    );
+    assert_eq!(
+        Brep::screw_sweep_radial(
+            &tooth,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            1.0,
+            3.0,
+            &[(2.0, 0.0), (1.0, 1.0)],
+            1e-4
+        )
+        .err(),
+        Some(Error::Argument)
+    );
 }
 
 /// a 40×20 rounded rectangle, corner radius 2, and a centred rectangle of width
@@ -349,23 +661,52 @@ fn sweeps_lofts_and_screws() {
 #[test]
 fn near_centre_closed_rounded_rectangle_keeps_its_offset() {
     let z = [0.0, 0.0, 1.0];
-    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc { center, axis: z, reference, radius: 2.0, start: 0.0, end: PI / 2.0 };
+    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc {
+        center,
+        axis: z,
+        reference,
+        radius: 2.0,
+        start: 0.0,
+        end: PI / 2.0,
+    };
     let path = vec![
-        Curve::Line { start: [-18.0, -10.0, 0.0], end: [18.0, -10.0, 0.0] },
+        Curve::Line {
+            start: [-18.0, -10.0, 0.0],
+            end: [18.0, -10.0, 0.0],
+        },
         arc([18.0, -8.0, 0.0], [0.0, -1.0, 0.0]),
-        Curve::Line { start: [20.0, -8.0, 0.0], end: [20.0, 8.0, 0.0] },
+        Curve::Line {
+            start: [20.0, -8.0, 0.0],
+            end: [20.0, 8.0, 0.0],
+        },
         arc([18.0, 8.0, 0.0], [1.0, 0.0, 0.0]),
-        Curve::Line { start: [18.0, 10.0, 0.0], end: [-18.0, 10.0, 0.0] },
+        Curve::Line {
+            start: [18.0, 10.0, 0.0],
+            end: [-18.0, 10.0, 0.0],
+        },
         arc([-18.0, 8.0, 0.0], [0.0, 1.0, 0.0]),
-        Curve::Line { start: [-20.0, 8.0, 0.0], end: [-20.0, -8.0, 0.0] },
+        Curve::Line {
+            start: [-20.0, 8.0, 0.0],
+            end: [-20.0, -8.0, 0.0],
+        },
         arc([-18.0, -8.0, 0.0], [-1.0, 0.0, 0.0]),
     ];
     for w in [2.0 - 1e-6, 2.0 - 1e-9, 2.0, 1.5] {
-        let profile = polygon(&[[-18.0, -10.0 - w, 0.0], [-18.0, -10.0 + w, 0.0], [-18.0, -10.0 + w, 1.0], [-18.0, -10.0 - w, 1.0]]);
+        let profile = polygon(&[
+            [-18.0, -10.0 - w, 0.0],
+            [-18.0, -10.0 + w, 0.0],
+            [-18.0, -10.0 + w, 1.0],
+            [-18.0, -10.0 - w, 1.0],
+        ]);
         let want = (2.0 * w) * (104.0 + 4.0 * PI);
         let (b, _) = Brep::sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
         let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "w={w}: {} failed\n{}", report.failures, report.text);
+        assert!(
+            report.is_valid(),
+            "w={w}: {} failed\n{}",
+            report.failures,
+            report.text
+        );
         let got = b.volume(1e-12).unwrap();
         assert_close(got, want, 1e-9, &format!("w={w}"));
     }
@@ -376,21 +717,45 @@ fn near_centre_closed_rounded_rectangle_keeps_its_offset() {
 #[test]
 fn a_closed_rounded_sweep_inner_edge_8e_6_to_1_2e_5_inside_builds() {
     let z = [0.0, 0.0, 1.0];
-    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc { center, axis: z, reference, radius: 2.0, start: 0.0, end: PI / 2.0 };
+    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc {
+        center,
+        axis: z,
+        reference,
+        radius: 2.0,
+        start: 0.0,
+        end: PI / 2.0,
+    };
     let path = vec![
-        Curve::Line { start: [-18.0, -10.0, 0.0], end: [18.0, -10.0, 0.0] },
+        Curve::Line {
+            start: [-18.0, -10.0, 0.0],
+            end: [18.0, -10.0, 0.0],
+        },
         arc([18.0, -8.0, 0.0], [0.0, -1.0, 0.0]),
-        Curve::Line { start: [20.0, -8.0, 0.0], end: [20.0, 8.0, 0.0] },
+        Curve::Line {
+            start: [20.0, -8.0, 0.0],
+            end: [20.0, 8.0, 0.0],
+        },
         arc([18.0, 8.0, 0.0], [1.0, 0.0, 0.0]),
-        Curve::Line { start: [18.0, 10.0, 0.0], end: [-18.0, 10.0, 0.0] },
+        Curve::Line {
+            start: [18.0, 10.0, 0.0],
+            end: [-18.0, 10.0, 0.0],
+        },
         arc([-18.0, 8.0, 0.0], [0.0, 1.0, 0.0]),
-        Curve::Line { start: [-20.0, 8.0, 0.0], end: [-20.0, -8.0, 0.0] },
+        Curve::Line {
+            start: [-20.0, 8.0, 0.0],
+            end: [-20.0, -8.0, 0.0],
+        },
         arc([-18.0, -8.0, 0.0], [-1.0, 0.0, 0.0]),
     ];
     let mut failed = String::new();
     for delta in [6e-6, 8e-6, 9e-6, 1e-5, 1.2e-5, 1.5e-5] {
         let w = 2.0 - delta;
-        let profile = polygon(&[[-18.0, -10.0 - w, 0.0], [-18.0, -10.0 + w, 0.0], [-18.0, -10.0 + w, 1.0], [-18.0, -10.0 - w, 1.0]]);
+        let profile = polygon(&[
+            [-18.0, -10.0 - w, 0.0],
+            [-18.0, -10.0 + w, 0.0],
+            [-18.0, -10.0 + w, 1.0],
+            [-18.0, -10.0 - w, 1.0],
+        ]);
         let want = (2.0 * w) * (104.0 + 4.0 * PI);
         let (b, _) = match Brep::sweep_placed(&profile, &path, SweepFrame::Follow, true) {
             Ok(built) => built,
@@ -407,7 +772,10 @@ fn a_closed_rounded_sweep_inner_edge_8e_6_to_1_2e_5_inside_builds() {
             }
         };
         if !report.is_valid() {
-            failed.push_str(&format!("delta={delta}: {} failed\n{}", report.failures, report.text));
+            failed.push_str(&format!(
+                "delta={delta}: {} failed\n{}",
+                report.failures, report.text
+            ));
             continue;
         }
         let got = match b.volume(1e-12) {
@@ -425,49 +793,130 @@ fn a_closed_rounded_sweep_inner_edge_8e_6_to_1_2e_5_inside_builds() {
 /// `x` turned by `a` about z, then lifted `z`.
 fn turn_up(a: f64, k: f64, z: f64) -> Affine {
     let (s, c) = det::sin_cos(a);
-    Affine { m: [[k * c, k * s, 0.0], [-k * s, k * c, 0.0], [0.0, 0.0, 1.0]], t: [0.0, 0.0, z] }
+    Affine {
+        m: [[k * c, k * s, 0.0], [-k * s, k * c, 0.0], [0.0, 0.0, 1.0]],
+        t: [0.0, 0.0, z],
+    }
 }
 
 #[test]
 fn sweeps_through_stations() {
     // A 10 x 10 square up 40, turning 90 degrees: the section area stays, V = 100 * 40.
-    let sq = polygon(&[[-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [5.0, 5.0, 0.0], [-5.0, 5.0, 0.0]]);
+    let sq = polygon(&[
+        [-5.0, -5.0, 0.0],
+        [5.0, -5.0, 0.0],
+        [5.0, 5.0, 0.0],
+        [-5.0, 5.0, 0.0],
+    ]);
     // Stations 1.4 degrees of twist apart: the skin's free ends keep it within 2e-7 of V = A L.
     let n = 65;
     let f = |i: usize| i as f64 / (n - 1) as f64;
-    let twist: Vec<Affine> = (0..n).map(|i| turn_up(PI / 2.0 * f(i), 1.0, 40.0 * f(i))).collect();
+    let twist: Vec<Affine> = (0..n)
+        .map(|i| turn_up(PI / 2.0 * f(i), 1.0, 40.0 * f(i)))
+        .collect();
     let b = Brep::sweep_stations(&sq, &twist, Ends::Capped).unwrap();
-    assert_close(solid_volume(&b, "twisted square"), 4000.0, 1e-6, "twisted square");
+    assert_close(
+        solid_volume(&b, "twisted square"),
+        4000.0,
+        1e-6,
+        "twisted square",
+    );
     // A disc of radius 5 grown to 10 over 30: a cone frustum.
-    let grow: Vec<Affine> = (0..n).map(|i| turn_up(0.0, 1.0 + f(i), 30.0 * f(i))).collect();
+    let grow: Vec<Affine> = (0..n)
+        .map(|i| turn_up(0.0, 1.0 + f(i), 30.0 * f(i)))
+        .collect();
     let b = Brep::sweep_stations(&[circle([0.0; 3], 5.0)], &grow, Ends::Capped).unwrap();
-    assert_close(solid_volume(&b, "frustum"), 10.0 * PI * 175.0, 1e-6, "scaled disc");
+    assert_close(
+        solid_volume(&b, "frustum"),
+        10.0 * PI * 175.0,
+        1e-6,
+        "scaled disc",
+    );
     // The square turned a quarter about z at every station: it ends on itself, joined.
-    let ring = polygon(&[[26.0, 0.0, -4.0], [34.0, 0.0, -4.0], [34.0, 0.0, 4.0], [26.0, 0.0, 4.0]]);
+    let ring = polygon(&[
+        [26.0, 0.0, -4.0],
+        [34.0, 0.0, -4.0],
+        [34.0, 0.0, 4.0],
+        [26.0, 0.0, 4.0],
+    ]);
     let m = 97;
-    let round: Vec<Affine> = (0..m).map(|i| turn_up(TAU * i as f64 / (m - 1) as f64, 1.0, 0.0)).collect();
+    let round: Vec<Affine> = (0..m)
+        .map(|i| turn_up(TAU * i as f64 / (m - 1) as f64, 1.0, 0.0))
+        .collect();
     let b = Brep::sweep_stations(&ring, &round, Ends::Joined).unwrap();
-    assert_close(solid_volume(&b, "ring"), 64.0 * TAU * 30.0, 1e-5, "joined ring");
+    assert_close(
+        solid_volume(&b, "ring"),
+        64.0 * TAU * 30.0,
+        1e-5,
+        "joined ring",
+    );
     // A singular station, too few stations.
     let mut flat = twist.clone();
     flat[4].m[0] = [0.0; 3];
-    assert_eq!(Brep::sweep_stations(&sq, &flat, Ends::Capped).err(), Some(Error::Argument));
-    assert_eq!(Brep::sweep_stations(&sq, &twist[..1], Ends::Capped).err(), Some(Error::Argument));
+    assert_eq!(
+        Brep::sweep_stations(&sq, &flat, Ends::Capped).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        Brep::sweep_stations(&sq, &twist[..1], Ends::Capped).err(),
+        Some(Error::Argument)
+    );
 }
 
 #[test]
 fn hostile_curve_lists_are_refused() {
-    let nan = [Curve::Line { start: [0.0, f64::NAN, 0.0], end: [1.0, 0.0, 0.0] }];
-    assert_eq!(Brep::extrude(&nan, [0.0, 0.0, 1.0], 1.0, 0.0, DraftCorner::default(), true).err(), Some(Error::Argument));
-    let bad = [Curve::Nurbs { degree: 3, points: vec![[0.0, 0.0, 0.0, 1.0]; 2], knots: vec![0.0; 6] }];
-    assert_eq!(Brep::extrude(&bad, [0.0, 0.0, 1.0], 1.0, 0.0, DraftCorner::default(), true).err(), Some(Error::Argument));
+    let nan = [Curve::Line {
+        start: [0.0, f64::NAN, 0.0],
+        end: [1.0, 0.0, 0.0],
+    }];
+    assert_eq!(
+        Brep::extrude(
+            &nan,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::default(),
+            true
+        )
+        .err(),
+        Some(Error::Argument)
+    );
+    let bad = [Curve::Nurbs {
+        degree: 3,
+        points: vec![[0.0, 0.0, 0.0, 1.0]; 2],
+        knots: vec![0.0; 6],
+    }];
+    assert_eq!(
+        Brep::extrude(
+            &bad,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::default(),
+            true
+        )
+        .err(),
+        Some(Error::Argument)
+    );
     for profile in [&nan[..], &bad[..], &[]] {
-        assert_eq!(Brep::revolve_joining_arcs(profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).err(), Some(Error::Argument));
+        assert_eq!(
+            Brep::revolve_joining_arcs(profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).err(),
+            Some(Error::Argument)
+        );
     }
-    assert_eq!(Brep::loft(&[vec![circle([0.0; 3], 1.0)]], 1, true).err(), Some(Error::Argument));
+    assert_eq!(
+        Brep::loft(&[vec![circle([0.0; 3], 1.0)]], 1, true).err(),
+        Some(Error::Argument)
+    );
     let sq = polygon(&[[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
-    assert_eq!(Brep::revolve_joining_arcs(&sq, [0.0; 3], [0.0, 1.0, 0.0], 7.0, true).err(), Some(Error::Argument));
-    assert_eq!(Brep::screw_sweep(&sq, [0.0; 3], [0.0, 0.0, 1.0], 0.0, 1.0, 1e-4).err(), Some(Error::Argument));
+    assert_eq!(
+        Brep::revolve_joining_arcs(&sq, [0.0; 3], [0.0, 1.0, 0.0], 7.0, true).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        Brep::screw_sweep(&sq, [0.0; 3], [0.0, 0.0, 1.0], 0.0, 1.0, 1e-4).err(),
+        Some(Error::Argument)
+    );
 }
 
 /// #21092: a circle of radius 2 in the XZ plane, swept round a circle of radius 30 in the same
@@ -480,17 +929,45 @@ fn hostile_curve_lists_are_refused() {
 fn a_circle_swept_round_a_circle_in_its_own_plane_returns() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let ring = [Curve::Arc { center: [30.0, 0.0, 0.0], axis: [0.0, -1.0, 0.0], reference: [1.0, 0.0, 0.0], radius: 2.0, start: 0.0, end: TAU }];
+        let ring = [Curve::Arc {
+            center: [30.0, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: 0.0,
+            end: TAU,
+        }];
         let path = [
-            Curve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [1.0, 0.0, 0.0], radius: 30.0, start: 0.0, end: PI },
-            Curve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [-1.0, 0.0, 0.0], radius: 30.0, start: 0.0, end: PI },
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 30.0,
+                start: 0.0,
+                end: PI,
+            },
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 1.0, 0.0],
+                reference: [-1.0, 0.0, 0.0],
+                radius: 30.0,
+                start: 0.0,
+                end: PI,
+            },
         ];
-        let valid =
-            Brep::sweep(&ring, &path, SweepFrame::Follow, false).ok().and_then(|b| b.check(CheckLevel::All).ok()).is_some_and(|r| r.is_valid());
+        let valid = Brep::sweep(&ring, &path, SweepFrame::Follow, false)
+            .ok()
+            .and_then(|b| b.check(CheckLevel::All).ok())
+            .is_some_and(|r| r.is_valid());
         let _ = tx.send(valid);
     });
-    let valid = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the sweep did not return within 60 s");
-    assert!(!valid, "a circle swept within its own plane is no valid sheet");
+    let valid = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the sweep did not return within 60 s");
+    assert!(
+        !valid,
+        "a circle swept within its own plane is no valid sheet"
+    );
 }
 
 /// the closed rounded sweep scaled by `s = 1e-3`, with an absolute inner offset of
@@ -501,15 +978,34 @@ fn a_circle_swept_round_a_circle_in_its_own_plane_returns() {
 fn small_closed_rounded_sweep_absolute_offset_does_not_drift() {
     let s = 1e-3;
     let z = [0.0, 0.0, 1.0];
-    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc { center, axis: z, reference, radius: 2.0 * s, start: 0.0, end: PI / 2.0 };
+    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc {
+        center,
+        axis: z,
+        reference,
+        radius: 2.0 * s,
+        start: 0.0,
+        end: PI / 2.0,
+    };
     let path = vec![
-        Curve::Line { start: [-18.0 * s, -10.0 * s, 0.0], end: [18.0 * s, -10.0 * s, 0.0] },
+        Curve::Line {
+            start: [-18.0 * s, -10.0 * s, 0.0],
+            end: [18.0 * s, -10.0 * s, 0.0],
+        },
         arc([18.0 * s, -8.0 * s, 0.0], [0.0, -1.0, 0.0]),
-        Curve::Line { start: [20.0 * s, -8.0 * s, 0.0], end: [20.0 * s, 8.0 * s, 0.0] },
+        Curve::Line {
+            start: [20.0 * s, -8.0 * s, 0.0],
+            end: [20.0 * s, 8.0 * s, 0.0],
+        },
         arc([18.0 * s, 8.0 * s, 0.0], [1.0, 0.0, 0.0]),
-        Curve::Line { start: [18.0 * s, 10.0 * s, 0.0], end: [-18.0 * s, 10.0 * s, 0.0] },
+        Curve::Line {
+            start: [18.0 * s, 10.0 * s, 0.0],
+            end: [-18.0 * s, 10.0 * s, 0.0],
+        },
         arc([-18.0 * s, 8.0 * s, 0.0], [0.0, 1.0, 0.0]),
-        Curve::Line { start: [-20.0 * s, 8.0 * s, 0.0], end: [-20.0 * s, -8.0 * s, 0.0] },
+        Curve::Line {
+            start: [-20.0 * s, 8.0 * s, 0.0],
+            end: [-20.0 * s, -8.0 * s, 0.0],
+        },
         arc([-18.0 * s, -8.0 * s, 0.0], [-1.0, 0.0, 0.0]),
     ];
     let w = 2.0 * s - 1e-5;
@@ -529,7 +1025,12 @@ fn small_closed_rounded_sweep_absolute_offset_does_not_drift() {
         }
         Ok((b, _)) => {
             let report = b.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "{} failed\n{}", report.failures, report.text);
+            assert!(
+                report.is_valid(),
+                "{} failed\n{}",
+                report.failures,
+                report.text
+            );
             assert_close(b.volume(1e-12).unwrap(), want, 1e-9, "scaled closed sweep");
         }
     }
@@ -544,20 +1045,43 @@ fn closed_sweep_corner_under_half_mm_keeps_base_on_axis() {
     let s = 5e-4;
     let delta = 1.555_634_918_610_404_7e-7_f64;
     let z = [0.0, 0.0, 1.0];
-    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc { center, axis: z, reference, radius: 2.0 * s, start: 0.0, end: PI / 2.0 };
+    let arc = |center: [f64; 3], reference: [f64; 3]| Curve::Arc {
+        center,
+        axis: z,
+        reference,
+        radius: 2.0 * s,
+        start: 0.0,
+        end: PI / 2.0,
+    };
     let path = vec![
-        Curve::Line { start: [-18.0 * s, -10.0 * s, 0.0], end: [18.0 * s, -10.0 * s, 0.0] },
+        Curve::Line {
+            start: [-18.0 * s, -10.0 * s, 0.0],
+            end: [18.0 * s, -10.0 * s, 0.0],
+        },
         arc([18.0 * s, -8.0 * s, 0.0], [0.0, -1.0, 0.0]),
-        Curve::Line { start: [20.0 * s, -8.0 * s, 0.0], end: [20.0 * s, 8.0 * s, 0.0] },
+        Curve::Line {
+            start: [20.0 * s, -8.0 * s, 0.0],
+            end: [20.0 * s, 8.0 * s, 0.0],
+        },
         arc([18.0 * s, 8.0 * s, 0.0], [1.0, 0.0, 0.0]),
-        Curve::Line { start: [18.0 * s, 10.0 * s, 0.0], end: [-18.0 * s, 10.0 * s, 0.0] },
+        Curve::Line {
+            start: [18.0 * s, 10.0 * s, 0.0],
+            end: [-18.0 * s, 10.0 * s, 0.0],
+        },
         arc([-18.0 * s, 8.0 * s, 0.0], [0.0, 1.0, 0.0]),
-        Curve::Line { start: [-20.0 * s, 8.0 * s, 0.0], end: [-20.0 * s, -8.0 * s, 0.0] },
+        Curve::Line {
+            start: [-20.0 * s, 8.0 * s, 0.0],
+            end: [-20.0 * s, -8.0 * s, 0.0],
+        },
         arc([-18.0 * s, -8.0 * s, 0.0], [-1.0, 0.0, 0.0]),
     ];
     let w = 1e-3 - delta;
-    let profile =
-        polygon(&[[-18.0 * s, -10.0 * s - w, 0.0], [-18.0 * s, -10.0 * s + w, 0.0], [-18.0 * s, -10.0 * s + w, s], [-18.0 * s, -10.0 * s - w, s]]);
+    let profile = polygon(&[
+        [-18.0 * s, -10.0 * s - w, 0.0],
+        [-18.0 * s, -10.0 * s + w, 0.0],
+        [-18.0 * s, -10.0 * s + w, s],
+        [-18.0 * s, -10.0 * s - w, s],
+    ]);
     let want = 2.0 * w * s * (104.0 + 4.0 * PI) * s;
     let (b, _) = match Brep::sweep_placed(&profile, &path, SweepFrame::Follow, true) {
         Ok(built) => built,
@@ -567,7 +1091,12 @@ fn closed_sweep_corner_under_half_mm_keeps_base_on_axis() {
         Ok(report) => report,
         Err(e) => panic!("{e}"),
     };
-    assert!(report.is_valid(), "{} failed\n{}", report.failures, report.text);
+    assert!(
+        report.is_valid(),
+        "{} failed\n{}",
+        report.failures,
+        report.text
+    );
     let got = match b.volume(1e-12) {
         Ok(got) => got,
         Err(e) => panic!("{e}"),
@@ -584,14 +1113,32 @@ fn closed_sweep_corner_under_half_mm_keeps_base_on_axis() {
 fn an_open_rounded_sweep_with_the_inner_edge_near_a_corner_centre_still_builds() {
     let z = [0.0, 0.0, 1.0];
     let path = vec![
-        Curve::Line { start: [-18.0, -10.0, 0.0], end: [18.0, -10.0, 0.0] },
-        Curve::Arc { center: [18.0, -8.0, 0.0], axis: z, reference: [0.0, -1.0, 0.0], radius: 2.0, start: 0.0, end: PI / 2.0 },
-        Curve::Line { start: [20.0, -8.0, 0.0], end: [20.0, 8.0, 0.0] },
+        Curve::Line {
+            start: [-18.0, -10.0, 0.0],
+            end: [18.0, -10.0, 0.0],
+        },
+        Curve::Arc {
+            center: [18.0, -8.0, 0.0],
+            axis: z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 2.0,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: [20.0, -8.0, 0.0],
+            end: [20.0, 8.0, 0.0],
+        },
     ];
     let mut failed = String::new();
     for delta in [1e-6, 6e-6, 1e-5, 1.5e-5] {
         let w = 2.0 - delta;
-        let profile = polygon(&[[-18.0, -10.0 - w, 0.0], [-18.0, -10.0 + w, 0.0], [-18.0, -10.0 + w, 1.0], [-18.0, -10.0 - w, 1.0]]);
+        let profile = polygon(&[
+            [-18.0, -10.0 - w, 0.0],
+            [-18.0, -10.0 + w, 0.0],
+            [-18.0, -10.0 + w, 1.0],
+            [-18.0, -10.0 - w, 1.0],
+        ]);
         let want = (2.0 * w) * (36.0 + PI + 16.0);
         match Brep::sweep(&profile, &path, SweepFrame::Follow, true).map(|b| b.volume(1e-12)) {
             Ok(Ok(got)) if (got - want).abs() <= 1e-9 * want => {}

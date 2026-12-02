@@ -39,11 +39,13 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
-use solidcore::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
+use solidcore::nurbs::b_spline_surface::{
+    BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+};
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
-use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
+use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
 use solidcore::surface::plane::Plane;
@@ -51,14 +53,18 @@ use solidcore::surface::sphere::Sphere;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::surface::torus::{Torus, TorusOptions};
 use solidcore::topology::brep::p1 as bl;
-use solidcore::topology::brep::p10::{HEALER_VERSION, MakeTopologyOptions, TopologyEnv, make_topology_from_data};
+use solidcore::topology::brep::p10::{
+    make_topology_from_data, MakeTopologyOptions, TopologyEnv, HEALER_VERSION,
+};
 use solidcore::topology::brep_data::{
-    BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, NO_OBJECT, RegionData, ShellData, UNDEF_ULONG, UNSURE,
-    VertexData,
+    BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, RegionData,
+    ShellData, VertexData, NO_OBJECT, UNDEF_ULONG, UNSURE,
 };
 use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::topology::NotifyRecords;
-use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
+use solidcore::topology::{
+    edge, shell, vertex, Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId,
+};
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
 use solidcore_record::brep::approximation_tolerance;
 
@@ -66,7 +72,7 @@ use crate::isolated::flat::*;
 use crate::isolated::import::Arrays;
 use crate::isolated::{Error, Result};
 
-use super::{Body, answer, run, with_body, with_own_body};
+use super::{answer, run, with_body, with_own_body, Body};
 
 // ---- shared ------------------------------------------------------------------------------------
 
@@ -85,7 +91,11 @@ fn get<T: Copy>(v: &[T], i: usize) -> Result<T> {
 }
 
 fn get3(v: &[f64], i: usize) -> Result<Vec3> {
-    let at = |k: usize| i.checked_mul(3).and_then(|j| j.checked_add(k)).map_or_else(|| Err(bad("index past its array")), |j| get(v, j));
+    let at = |k: usize| {
+        i.checked_mul(3)
+            .and_then(|j| j.checked_add(k))
+            .map_or_else(|| Err(bad("index past its array")), |j| get(v, j))
+    };
     Ok(Vec3::new(at(0)?, at(1)?, at(2)?))
 }
 
@@ -247,7 +257,10 @@ const SURFACE_BALL_PATCH_I: i64 = SURFACE_BALL_PATCH as i64;
 /// NURB (`GetOrCreateGwNurbPointer`: a lazy line or conic makes it on a copy); `None` for the
 /// other kinds. The kernel's [`Curve::bspline_part`], its failure named by the call that made
 /// the NURB.
-pub(super) fn bspline_curve_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<Cow<'c, BSplineCurve>>> {
+pub(super) fn bspline_curve_part<'c>(
+    k: &Kernel,
+    c: &'c Curve,
+) -> Result<Option<Cow<'c, BSplineCurve>>> {
     let call = match c.kind() {
         CurveKind::Line(_) => "SmLine::GetOrCreateGwNurbPointer",
         CurveKind::Ellipse(_) => "SmEllipse::MakeNurb",
@@ -260,22 +273,30 @@ pub(super) fn bspline_curve_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<
 
 /// The `SmBSplineSurface` part of a surface that is one (`IsKindOf(SmBSplineSurface_TYPE)`), its
 /// NURB made first (`GetOrCreateGwNurbPointer`); `None` for the other kinds.
-pub(super) fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Option<&'s BSplineSurface>> {
-    Ok(match s.kind_with_nurb(k).map_err(sc("SmSurface::GetOrCreateGwNurbPointer"))? {
-        SurfaceKind::BSpline(b) => Some(b),
-        // A procedural round (solidcore#2274) and a Ball corner's
-        // patch (solidcore#2319, `fixes.fillet_blend_corner`) are their nets, as the fork casts them
-        // to `SmBSplineSurface`: the face goes out as that NURBS, exactly.
-        SurfaceKind::BallPatch(bp) => Some(bp.net()),
-        SurfaceKind::ProceduralBlend(pb) => Some(pb.net()),
-        SurfaceKind::Plane(p) => Some(p.base()),
-        SurfaceKind::Cone(c) => Some(c.rev().base()),
-        SurfaceKind::Sphere(s) => Some(s.base().base()),
-        SurfaceKind::Torus(t) => Some(t.base().base()),
-        SurfaceKind::SurfOfRevolution(r) => Some(r.base()),
-        SurfaceKind::SurfOfExtrusion(e) => Some(e.base()),
-        _ => None,
-    })
+pub(super) fn bspline_surface_part<'s>(
+    k: &Kernel,
+    s: &'s Surface,
+) -> Result<Option<&'s BSplineSurface>> {
+    Ok(
+        match s
+            .kind_with_nurb(k)
+            .map_err(sc("SmSurface::GetOrCreateGwNurbPointer"))?
+        {
+            SurfaceKind::BSpline(b) => Some(b),
+            // A procedural round (solidcore#2274) and a Ball corner's
+            // patch (solidcore#2319, `fixes.fillet_blend_corner`) are their nets, as the fork casts them
+            // to `SmBSplineSurface`: the face goes out as that NURBS, exactly.
+            SurfaceKind::BallPatch(bp) => Some(bp.net()),
+            SurfaceKind::ProceduralBlend(pb) => Some(pb.net()),
+            SurfaceKind::Plane(p) => Some(p.base()),
+            SurfaceKind::Cone(c) => Some(c.rev().base()),
+            SurfaceKind::Sphere(s) => Some(s.base().base()),
+            SurfaceKind::Torus(t) => Some(t.base().base()),
+            SurfaceKind::SurfOfRevolution(r) => Some(r.base()),
+            SurfaceKind::SurfOfExtrusion(e) => Some(e.base()),
+            _ => None,
+        },
+    )
 }
 
 // ---- export: FlatFromBrep ----------------------------------------------------------------------
@@ -293,7 +314,9 @@ pub(crate) fn to_arrays(body: &Body) -> Result<Arrays> {
 /// thread's work stops it ([`with_own_body`]): a work limit there stops a trim whose edge never
 /// drops onto its surface within the tolerance (#20575).
 pub(crate) fn to_arrays_sampled_trims(body: &Body) -> Result<Arrays> {
-    with_own_body("FlatFromBrep", body, |k, b| Ok(k.with_sampled_trim_raise(|k| flat_from_brep(k, b))))?
+    with_own_body("FlatFromBrep", body, |k, b| {
+        Ok(k.with_sampled_trim_raise(|k| flat_from_brep(k, b)))
+    })?
 }
 
 /// One NURBS curve's arrays (`smu_AddSmBSplineCurve3d`, `smu_AddSmBSplineCurve2d`): counts and
@@ -327,14 +350,21 @@ fn add_bspline_curve_3d(nurb: &NurbCurve, o: NurbsOut<'_>) -> Result<()> {
 
 /// The NURB of a B-spline part (`GetOrCreateGwNurbPointer`, NULL being `SM_ERR`).
 fn nurb_of(part: &BSplineCurve) -> Result<&NurbCurve> {
-    part.gw_nurb().ok_or_else(|| bad("a B-spline curve without its NURB"))
+    part.gw_nurb()
+        .ok_or_else(|| bad("a B-spline curve without its NURB"))
 }
 
 /// `smu_AddSmBSplineCurve2d`: an edgeuse's UV trim, reversed when the edgeuse runs against its
 /// edge; `None` appends the empty curve. `remap` maps the knots from the edge's interval
 /// `[remap[0], remap[1]]` onto `[remap[2], remap[3]]`, `affine` the face's NURBS (u, v) onto the
 /// arrays' plane (u, v).
-fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap: Option<[f64; 4]>, affine: Option<[f64; 6]>) -> Result<()> {
+fn add_bspline_curve_2d(
+    o: &mut Out,
+    trim: Option<&NurbCurve>,
+    same: bool,
+    remap: Option<[f64; 4]>,
+    affine: Option<[f64; 6]>,
+) -> Result<()> {
     let Some(nurb) = trim else {
         o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(0);
         o.i(EDGEUSE_NURBS_ORDER).push(0);
@@ -347,8 +377,10 @@ fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap
         reversed = nurb.reversed().map_err(sc("N_CrvReverse"))?;
         &reversed
     };
-    o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(count(nurb.cpts().len())?);
-    o.i(EDGEUSE_NURBS_ORDER).push(count(nurb.degree())?.saturating_add(1));
+    o.i(EDGEUSE_NURBS_VERTEX_COUNT)
+        .push(count(nurb.cpts().len())?);
+    o.i(EDGEUSE_NURBS_ORDER)
+        .push(count(nurb.degree())?.saturating_add(1));
     for &k in nurb.knots() {
         let k = match remap {
             Some(r) if k == r[1] => r[3],
@@ -381,13 +413,17 @@ fn add_bspline_surface(o: &mut Out, nurb: &NurbSurface) -> Result<()> {
     let (u, v) = (nurb.u_knots(), nurb.v_knots());
     let spans = |k: &[f64]| matches!((k.first(), k.last()), (Some(a), Some(b)) if a < b);
     if !spans(u) || !spans(v) {
-        return Err(bad("NURBS surface has degenerate knots and can't be converted"));
+        return Err(bad(
+            "NURBS surface has degenerate knots and can't be converted",
+        ));
     }
     let (nu, nv) = (nurb.n().saturating_add(1), nurb.m().saturating_add(1));
     o.i(FACE_NURBS_U_VERTEX_COUNT).push(count(nu)?);
     o.i(FACE_NURBS_V_VERTEX_COUNT).push(count(nv)?);
-    o.i(FACE_NURBS_U_ORDER).push(count(nurb.p())?.saturating_add(1));
-    o.i(FACE_NURBS_V_ORDER).push(count(nurb.q())?.saturating_add(1));
+    o.i(FACE_NURBS_U_ORDER)
+        .push(count(nurb.p())?.saturating_add(1));
+    o.i(FACE_NURBS_V_ORDER)
+        .push(count(nurb.q())?.saturating_add(1));
     o.r(FACE_NURBS_U_KNOTS).extend_from_slice(u);
     o.r(FACE_NURBS_V_KNOTS).extend_from_slice(v);
     for row in nurb.rows() {
@@ -417,11 +453,21 @@ fn compact_index(i: u64, removed: &[u64]) -> Result<i64> {
 
 /// `EdgeCurveAsBSpline`: an edge curve's B-spline part, else its approximation within
 /// `approx_tol` over the edge interval (`ApproximateCurve`); `None` when it has neither.
-fn edge_curve_as_bspline<'c>(k: &Kernel, c: &'c Curve, ivl: &Extent1d, approx_tol: f64) -> Result<Option<Cow<'c, BSplineCurve>>> {
+fn edge_curve_as_bspline<'c>(
+    k: &Kernel,
+    c: &'c Curve,
+    ivl: &Extent1d,
+    approx_tol: f64,
+) -> Result<Option<Cow<'c, BSplineCurve>>> {
     if let Some(part) = bspline_curve_part(k, c)? {
         return Ok(Some(part));
     }
-    let Ok(approx) = c.approximate_curve(k, &[ivl.min(), ivl.max()], approx_tol, &ApproximateCurveOptions::default()) else {
+    let Ok(approx) = c.approximate_curve(
+        k,
+        &[ivl.min(), ivl.max()],
+        approx_tol,
+        &ApproximateCurveOptions::default(),
+    ) else {
         return Ok(None);
     };
     Ok(bspline_curve_part(k, &approx.curve)?.map(|p| Cow::Owned(p.clone_exact())))
@@ -430,8 +476,19 @@ fn edge_curve_as_bspline<'c>(k: &Kernel, c: &'c Curve, ivl: &Extent1d, approx_to
 /// `BuildAnalyticEdgeCurve`: the curve the import builds for a line (unbounded,
 /// `center + s * axis`), circle or ellipse (over `[d_min, d_max]` degrees, its NURBS parameter
 /// then set to that interval with its notification, `EditParameterization`).
-fn build_analytic_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, center: Point3, axis: Vec3, refd: Vec3, r1: f64, r2: f64) -> Result<Curve> {
-    analytic_edge_curve(k, ty, d_min, d_max, center, axis, refd, r1, r2).map_err(|(call, e)| sc(call)(e))
+fn build_analytic_edge_curve(
+    k: &Kernel,
+    ty: i64,
+    d_min: f64,
+    d_max: f64,
+    center: Point3,
+    axis: Vec3,
+    refd: Vec3,
+    r1: f64,
+    r2: f64,
+) -> Result<Curve> {
+    analytic_edge_curve(k, ty, d_min, d_max, center, axis, refd, r1, r2)
+        .map_err(|(call, e)| sc(call)(e))
 }
 
 /// [`build_analytic_edge_curve`] with solidcore's own error, and the call that gave it.
@@ -451,14 +508,19 @@ fn analytic_edge_curve(
         return Ok(Curve::from(Line::create_canonical(center, axis)));
     }
     let mut placement = Axis2Placement::default();
-    placement.set_canonical(center, refd, axis.cross(refd)).map_err(|e| ("SmAxis2Placement::SetCanonical", e))?;
+    placement
+        .set_canonical(center, refd, axis.cross(refd))
+        .map_err(|e| ("SmAxis2Placement::SetCanonical", e))?;
     let degrees = Extent1d::from_min_max(d_min, d_max);
     let mut e = if ty == CURVE_CIRCLE_I {
-        Ellipse::create_canonical_circle(k, &placement, r1, Some(&degrees), None).map_err(|e| ("SmCircle::CreateCanonical", e))?
+        Ellipse::create_canonical_circle(k, &placement, r1, Some(&degrees), None)
+            .map_err(|e| ("SmCircle::CreateCanonical", e))?
     } else {
-        Ellipse::create_canonical(k, &placement, r1, r2, Some(&degrees), None).map_err(|e| ("SmEllipse::CreateCanonical", e))?
+        Ellipse::create_canonical(k, &placement, r1, r2, Some(&degrees), None)
+            .map_err(|e| ("SmEllipse::CreateCanonical", e))?
     };
-    e.edit_parameterization(k, &degrees, true, None).map_err(|e| ("SmEllipse::EditParameterization", e))?;
+    e.edit_parameterization(k, &degrees, true, None)
+        .map_err(|e| ("SmEllipse::EditParameterization", e))?;
     Ok(Curve::from(e))
 }
 
@@ -506,9 +568,12 @@ const NURBS_EXPORT: EdgeExport = EdgeExport {
 /// its NURBS.
 fn classify_edge_curve(k: &Kernel, c: Option<&Curve>, ivl: &Extent1d) -> Result<EdgeExport> {
     let Some(c) = c else { return Ok(NURBS_EXPORT) };
-    let e = classify(k, c, ivl).map_err(sc("ClassifyEdgeCurve"))?.unwrap_or(NURBS_EXPORT);
+    let e = classify(k, c, ivl)
+        .map_err(sc("ClassifyEdgeCurve"))?
+        .unwrap_or(NURBS_EXPORT);
     if e.ty == CURVE_CIRCLE_I {
-        let part = bspline_curve_part(k, c)?.ok_or_else(|| bad("a conic that is not a B-spline"))?;
+        let part =
+            bspline_curve_part(k, c)?.ok_or_else(|| bad("a conic that is not a B-spline"))?;
         if !circle_test_finds(k, &part)? {
             return Ok(NURBS_EXPORT);
         }
@@ -521,20 +586,35 @@ fn classify_edge_curve(k: &Kernel, c: Option<&Curve>, ivl: &Extent1d) -> Result<
 /// an edge as its NURBS ([`classify_edge_curve`]).
 fn circle_test_finds(k: &Kernel, nurbs: &BSplineCurve) -> Result<bool> {
     let test = Curve::from(nurbs.clone_exact());
-    Ok(answer(Ellipse::is_nurb_curve_circle(k, &test, None)).map_err(sc("SmCircle::IsNurbCurveCircle"))?.flatten().is_some())
+    Ok(answer(Ellipse::is_nurb_curve_circle(k, &test, None))
+        .map_err(sc("SmCircle::IsNurbCurveCircle"))?
+        .flatten()
+        .is_some())
 }
 
-fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option<EdgeExport>, SolidError> {
+fn classify(
+    k: &Kernel,
+    c: &Curve,
+    ivl: &Extent1d,
+) -> std::result::Result<Option<EdgeExport>, SolidError> {
     let mut e = NURBS_EXPORT;
     match c.kind() {
         CurveKind::Ellipse(el) => {
             let can = el.canonical();
-            e.ty = if el.is_circle_class() { CURVE_CIRCLE_I } else { CURVE_ELLIPSE_I };
+            e.ty = if el.is_circle_class() {
+                CURVE_CIRCLE_I
+            } else {
+                CURVE_ELLIPSE_I
+            };
             e.center = can.position.origin();
             e.axis = can.position.z_axis();
             e.refd = can.position.x_axis();
             e.r1 = can.radius_x;
-            e.r2 = if el.is_circle_class() { can.radius_x } else { can.radius_y };
+            e.r2 = if el.is_circle_class() {
+                can.radius_x
+            } else {
+                can.radius_y
+            };
         }
         CurveKind::Line(l) => {
             let can = l.canonical();
@@ -545,11 +625,15 @@ fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option
         _ => return Ok(None),
     }
     let mut s0 = {
-        let Some(x) = answer(c.convert_t_from_nurbs_to_step(k, ivl.min()))? else { return Ok(None) };
+        let Some(x) = answer(c.convert_t_from_nurbs_to_step(k, ivl.min()))? else {
+            return Ok(None);
+        };
         x
     };
     let mut s1 = {
-        let Some(x) = answer(c.convert_t_from_nurbs_to_step(k, ivl.max()))? else { return Ok(None) };
+        let Some(x) = answer(c.convert_t_from_nurbs_to_step(k, ivl.max()))? else {
+            return Ok(None);
+        };
         x
     };
     if !s0.is_finite() || !s1.is_finite() {
@@ -598,17 +682,27 @@ fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option
     }
 
     let built = {
-        let Some(x) = answer(analytic_edge_curve(k, e.ty, e.sm_lo, e.sm_hi, e.center, e.axis, e.refd, e.r1, e.r2).map_err(|(_, e)| e))? else {
+        let Some(x) = answer(
+            analytic_edge_curve(
+                k, e.ty, e.sm_lo, e.sm_hi, e.center, e.axis, e.refd, e.r1, e.r2,
+            )
+            .map_err(|(_, e)| e),
+        )?
+        else {
             return Ok(None);
         };
         x
     };
     let a = {
-        let Some(x) = answer(c.evaluate_point(k, ivl.min()))? else { return Ok(None) };
+        let Some(x) = answer(c.evaluate_point(k, ivl.min()))? else {
+            return Ok(None);
+        };
         x
     };
     let b = {
-        let Some(x) = answer(c.evaluate_point(k, ivl.max()))? else { return Ok(None) };
+        let Some(x) = answer(c.evaluate_point(k, ivl.max()))? else {
+            return Ok(None);
+        };
         x
     };
     let tol = conic_match_tol(e.r1, e.r2, a, b);
@@ -619,19 +713,27 @@ fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option
         let s_new = e.sm_lo + f * (e.sm_hi - e.sm_lo);
         let s_old = (s_new - shift) * sign;
         let t_old = {
-            let Some(x) = answer(c.convert_t_from_step_to_nurbs(k, s_old))? else { return Ok(None) };
+            let Some(x) = answer(c.convert_t_from_step_to_nurbs(k, s_old))? else {
+                return Ok(None);
+            };
             x
         };
         let t_new = {
-            let Some(x) = answer(built.convert_t_from_step_to_nurbs(k, s_new))? else { return Ok(None) };
+            let Some(x) = answer(built.convert_t_from_step_to_nurbs(k, s_new))? else {
+                return Ok(None);
+            };
             x
         };
         let p_old = {
-            let Some(x) = answer(c.evaluate_point(k, t_old))? else { return Ok(None) };
+            let Some(x) = answer(c.evaluate_point(k, t_old))? else {
+                return Ok(None);
+            };
             x
         };
         let p_new = {
-            let Some(x) = answer(built.evaluate_point(k, t_new))? else { return Ok(None) };
+            let Some(x) = answer(built.evaluate_point(k, t_new))? else {
+                return Ok(None);
+            };
             x
         };
         if !(p_old.distance(p_new) <= tol) {
@@ -639,11 +741,17 @@ fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option
         }
         // the same point by each edge's NURBS parameter, affinely matched
         let q_old = {
-            let Some(x) = answer(c.evaluate_point(k, ivl.min() + f * (ivl.max() - ivl.min())))? else { return Ok(None) };
+            let Some(x) = answer(c.evaluate_point(k, ivl.min() + f * (ivl.max() - ivl.min())))?
+            else {
+                return Ok(None);
+            };
             x
         };
         let q_new = {
-            let Some(x) = answer(built.evaluate_point(k, e.sm_lo + f * (e.sm_hi - e.sm_lo)))? else { return Ok(None) };
+            let Some(x) = answer(built.evaluate_point(k, e.sm_lo + f * (e.sm_hi - e.sm_lo)))?
+            else {
+                return Ok(None);
+            };
             x
         };
         let d = q_old.distance(q_new);
@@ -658,16 +766,31 @@ fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option
 
 /// `WriteEdgeCurve`: one edge's kind, range and geometry. A circle or ellipse also goes with its
 /// own NURBS form (`*_NURBS_FORM`), whose interval its range is.
-fn write_edge_curve(k: &Kernel, o: &mut Out, ids: &EdgeIds, e: &EdgeExport, c: Option<&Curve>, ivl: &Extent1d, approx_tol: f64) -> Result<()> {
+fn write_edge_curve(
+    k: &Kernel,
+    o: &mut Out,
+    ids: &EdgeIds,
+    e: &EdgeExport,
+    c: Option<&Curve>,
+    ivl: &Extent1d,
+    approx_tol: f64,
+) -> Result<()> {
     o.i(ids.ty).push(e.ty);
     let form = e.ty == CURVE_CIRCLE_I || e.ty == CURVE_ELLIPSE_I;
     o.i(ids.form).push(i64::from(form));
     let c = c.ok_or_else(|| bad("an edge without a curve"))?;
     let nurbs = |o: &mut Out, part: &BSplineCurve| -> Result<()> {
-        let (mut count, mut order, mut cvs, mut knots, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut count, mut order, mut cvs, mut knots, mut weights) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         add_bspline_curve_3d(
             nurb_of(part)?,
-            NurbsOut { count: &mut count, order: &mut order, cvs: &mut cvs, knots: &mut knots, weights: &mut weights },
+            NurbsOut {
+                count: &mut count,
+                order: &mut order,
+                cvs: &mut cvs,
+                knots: &mut knots,
+                weights: &mut weights,
+            },
         )?;
         o.i(ids.count).append(&mut count);
         o.i(ids.order).append(&mut order);
@@ -679,7 +802,8 @@ fn write_edge_curve(k: &Kernel, o: &mut Out, ids: &EdgeIds, e: &EdgeExport, c: O
     if e.ty == CURVE_NURBS_I {
         o.r(ids.range).extend([ivl.min(), ivl.max()]);
         // SmuConvert asserts and dereferences NULL
-        let part = edge_curve_as_bspline(k, c, ivl, approx_tol)?.ok_or_else(|| bad("an edge curve SMLib could not approximate"))?;
+        let part = edge_curve_as_bspline(k, c, ivl, approx_tol)?
+            .ok_or_else(|| bad("an edge curve SMLib could not approximate"))?;
         return nurbs(o, &part);
     }
     if form {
@@ -767,7 +891,9 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// face as creased, though the face is smooth.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
     match crate::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
+        Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => {
+            return Ok(net)
+        }
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
         Ok(_) | Err(_) => {}
     }
@@ -786,10 +912,17 @@ fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
     };
     let (p, q) = nurb.degrees();
     let c0 = |knots: &[f64], deg: usize| {
-        let (Some(&lo), Some(&hi)) = (knots.get(deg), knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i))) else {
+        let (Some(&lo), Some(&hi)) = (
+            knots.get(deg),
+            knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i)),
+        ) else {
             return false;
         };
-        let interior: Vec<f64> = knots.iter().copied().filter(|&x| x > lo && x < hi).collect();
+        let interior: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|&x| x > lo && x < hi)
+            .collect();
         deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
     };
     Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
@@ -829,7 +962,10 @@ pub(crate) fn key_of(e: EntityRef) -> ObjectRef {
         EntityRef::Vertexuse(x) => (16006, 9, x.index()),
         EntityRef::Vertex(x) => (16021, 10, x.index()),
     };
-    ObjectRef { type_code, key: ObjectKey(((kind + 1) << 32) | u64::from(i)) }
+    ObjectRef {
+        type_code,
+        key: ObjectKey(((kind + 1) << 32) | u64::from(i)),
+    }
 }
 
 /// `FlatFromBrep`: `b` as flat arrays, through `SmBrepData::FromBrep`. Every edgeuse on a face
@@ -837,7 +973,8 @@ pub(crate) fn key_of(e: EntityRef) -> ObjectRef {
 /// vertices and point-shell vertices, edgeuses and wire edgeuses are split apart, every index
 /// compacted for the split.
 fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
-    solidcore::topology::brep::create_missing_uv_trim_curves(k, b).map_err(sc("GetOrCreateUVTrimCurve"))?;
+    solidcore::topology::brep::create_missing_uv_trim_curves(k, b)
+        .map_err(sc("GetOrCreateUVTrimCurve"))?;
     let b: &Brep = b;
 
     // the BrepData; its records keep the B-rep's lists' order
@@ -851,7 +988,8 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
         surface_key: &|_: FaceId| ObjectKey(0),
     };
-    let bd = BrepData::from_brep(k, b, &env, &mut Vec::new()).map_err(sc("SmBrepData::FromBrep"))?;
+    let bd =
+        BrepData::from_brep(k, b, &env, &mut Vec::new()).map_err(sc("SmBrepData::FromBrep"))?;
     let shell_ids = shells_in_order(b)?;
     let face_ids = bl::faces(b, None).map_err(sc("GetFaces"))?;
     let edge_ids = bl::edges(b, None).map_err(sc("GetEdges"))?;
@@ -872,10 +1010,23 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     // approximated to its own tolerance ([`solidcore_record::brep::approximation_tolerance`]).
     let zone = max_zone_tol(b)?;
     let brep_tol = b.tolerance();
-    let xsect = 2.0 * if brep_tol.is_finite() && brep_tol > 0.0 && brep_tol < zone { brep_tol } else { zone };
+    let xsect = 2.0
+        * if brep_tol.is_finite() && brep_tol > 0.0 && brep_tol < zone {
+            brep_tol
+        } else {
+            zone
+        };
     let approx_tol = zone / 2.0;
-    let bbox = calculate_bounding_box(k, b, BoundingBoxOptions { approx: false, tight: false, expand_by_zone_tol_3d: false })
-        .map_err(sc("CalculateBoundingBox"))?;
+    let bbox = calculate_bounding_box(
+        k,
+        b,
+        BoundingBoxOptions {
+            approx: false,
+            tight: false,
+            expand_by_zone_tol_3d: false,
+        },
+    )
+    .map_err(sc("CalculateBoundingBox"))?;
 
     let mut o = Out::new();
     o.r(TOLERANCE).push(xsect);
@@ -883,8 +1034,11 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     o.r(EXTENT).extend([lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]);
     o.i(SOURCE).push(1);
 
-    let edge_index: HashMap<EdgeId, usize> = edge_ids.iter().enumerate().map(|(i, &e)| (e, i)).collect();
-    let edge_curve = |i: usize| -> Result<Option<&Curve>> { edge::curve(b, get(&edge_ids, i)?).map_err(sc("SmEdge::GetCurve")) };
+    let edge_index: HashMap<EdgeId, usize> =
+        edge_ids.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+    let edge_curve = |i: usize| -> Result<Option<&Curve>> {
+        edge::curve(b, get(&edge_ids, i)?).map_err(sc("SmEdge::GetCurve"))
+    };
     let mut exports = Vec::with_capacity(bd.edges.len());
     for (i, ed) in bd.edges.iter().enumerate() {
         exports.push(classify_edge_curve(k, edge_curve(i)?, &ed.interval)?);
@@ -892,7 +1046,8 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
 
     // Regions
     for r in &bd.regions {
-        o.i(REGION_SHELL_COUNT).push(i64::try_from(r.num_shells).map_err(|_| bad("count"))?);
+        o.i(REGION_SHELL_COUNT)
+            .push(i64::try_from(r.num_shells).map_err(|_| bad("count"))?);
         o.i(REGION_TYPE).push(i64::from(r.is_void != 0));
     }
 
@@ -909,14 +1064,27 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         o.i(SHELL_WIRE_EDGE_COUNT).push(count(wires.len())?);
         o.i(SHELL_POINT_TYPE).push(i64::from(point));
         for w in wires {
-            let i = *edge_index.get(&w).ok_or_else(|| bad("a wire edge not in the B-rep"))?;
+            let i = *edge_index
+                .get(&w)
+                .ok_or_else(|| bad("a wire edge not in the B-rep"))?;
             let wd = bd.edges.get(i).ok_or_else(|| bad("wire edge record"))?;
             wire_edges.push(i as u64);
             wire_vertices_raw.extend([wd.start_vertex, wd.end_vertex]);
-            write_edge_curve(k, &mut o, &WIRE_EDGES, &get(&exports, i)?, edge_curve(i)?, &wd.interval, approx_tol)?;
+            write_edge_curve(
+                k,
+                &mut o,
+                &WIRE_EDGES,
+                &get(&exports, i)?,
+                edge_curve(i)?,
+                &wd.interval,
+                approx_tol,
+            )?;
         }
         if point {
-            let v = sh.vertex(b).map_err(sc("SmShell::GetVertex"))?.ok_or_else(|| bad("a point shell without its vertex"))?;
+            let v = sh
+                .vertex(b)
+                .map_err(sc("SmShell::GetVertex"))?
+                .ok_or_else(|| bad("a point shell without its vertex"))?;
             point_shell_vertices.push(sd.vertex);
             let p = vertex::point(b, v).map_err(sc("SmVertex::GetPoint"))?;
             o.r3(SHELL_POINT_POSITION, p);
@@ -931,8 +1099,10 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
 
     // Faceuses
     for fu in &bd.faceuses {
-        o.i(FACEUSE_FACE).push(i64::try_from(fu.face).map_err(|_| bad("faceuse face"))?);
-        o.i(FACEUSE_ORIENTATION).push(i64::from(fu.orientation == 1));
+        o.i(FACEUSE_FACE)
+            .push(i64::try_from(fu.face).map_err(|_| bad("faceuse face"))?);
+        o.i(FACEUSE_ORIENTATION)
+            .push(i64::from(fu.orientation == 1));
     }
 
     // Faces and their surfaces
@@ -940,7 +1110,12 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     let mut loop_exports_uv = vec![false; n_loops];
     let mut loop_plane_map: Vec<Option<[f64; 6]>> = vec![None; n_loops];
     for (fd, &f) in bd.faces.iter().zip(&face_ids) {
-        let surface = b.face(f).map_err(sc("GetFace"))?.surface.as_ref().ok_or_else(|| bad("a face without a surface"))?;
+        let surface = b
+            .face(f)
+            .map_err(sc("GetFace"))?
+            .surface
+            .as_ref()
+            .ok_or_else(|| bad("a face without a surface"))?;
         // `m_lSurface >= m_vSurfaces.GetSize()`: a surface no face of the B-rep owns.
         if !usize::try_from(fd.surface).is_ok_and(|s| s < bd.surfaces.len()) {
             return Err(bad("a face whose surface its B-rep does not hold"));
@@ -967,8 +1142,14 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             let scale = p.uv_scale();
             let mut q = [Point2::new(0.0, 0.0); 3];
             let mut ok = true;
-            for (qk, at) in q.iter_mut().zip([Point2::new(0.0, 0.0), Point2::new(1.0, 0.0), Point2::new(0.0, 1.0)]) {
-                match answer(surface.convert_uv_from_nurbs_to_step(k, at)).map_err(sc("SmSurface::ConvertUVFromNURBSToSTEP"))? {
+            for (qk, at) in q.iter_mut().zip([
+                Point2::new(0.0, 0.0),
+                Point2::new(1.0, 0.0),
+                Point2::new(0.0, 1.0),
+            ]) {
+                match answer(surface.convert_uv_from_nurbs_to_step(k, at))
+                    .map_err(sc("SmSurface::ConvertUVFromNURBSToSTEP"))?
+                {
                     Some(st) => *qk = Point2::new(st.x * scale.x, st.y * scale.y),
                     None => {
                         ok = false;
@@ -978,12 +1159,20 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             }
             if ok {
                 let [q0, q1, q2] = q;
-                plane_map = Some([q0.x, q1.x - q0.x, q2.x - q0.x, q0.y, q1.y - q0.y, q2.y - q0.y]);
+                plane_map = Some([
+                    q0.x,
+                    q1.x - q0.x,
+                    q2.x - q0.x,
+                    q0.y,
+                    q1.y - q0.y,
+                    q2.y - q0.y,
+                ]);
             }
         }
         for l in 0..fd.num_loops {
             let li = index_u64(fd.start_loop.saturating_add(l))?;
-            let (Some(x), Some(m)) = (loop_exports_uv.get_mut(li), loop_plane_map.get_mut(li)) else {
+            let (Some(x), Some(m)) = (loop_exports_uv.get_mut(li), loop_plane_map.get_mut(li))
+            else {
                 return Err(bad("face loop index is out of bounds"));
             };
             *x = nurbs_kind || nurbs_form || plane_map.is_some();
@@ -997,17 +1186,33 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         if !nurbs_kind && !nurbs_form {
             let step = surface.step_uv_domain();
             if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
-                (umin, vmin, umax, vmax) = (deg2rad(step.u_min()), deg2rad(step.v_min()), deg2rad(step.u_max()), deg2rad(step.v_max()));
+                (umin, vmin, umax, vmax) = (
+                    deg2rad(step.u_min()),
+                    deg2rad(step.v_min()),
+                    deg2rad(step.u_max()),
+                    deg2rad(step.v_max()),
+                );
             } else if ty == SURFACE_CYLINDER_I || ty == SURFACE_CONE_I {
-                (umin, vmin, umax, vmax) = (deg2rad(step.u_min()), step.v_min(), deg2rad(step.u_max()), step.v_max());
+                (umin, vmin, umax, vmax) = (
+                    deg2rad(step.u_min()),
+                    step.v_min(),
+                    deg2rad(step.u_max()),
+                    step.v_max(),
+                );
             } else if let SurfaceKind::Plane(p) = surface.kind() {
                 // plane parameters are distances along unit placement axes (SmExtent2d::Scale)
                 let s = p.uv_scale();
                 let scale = |x: f64, by: f64| if is_infinite(x) { x } else { x * by };
-                (umin, vmin, umax, vmax) = (scale(step.u_min(), s.x), scale(step.v_min(), s.y), scale(step.u_max(), s.x), scale(step.v_max(), s.y));
+                (umin, vmin, umax, vmax) = (
+                    scale(step.u_min(), s.x),
+                    scale(step.v_min(), s.y),
+                    scale(step.u_max(), s.x),
+                    scale(step.v_max(), s.y),
+                );
             }
         }
-        o.i(FACE_LOOP_COUNT).push(i64::try_from(fd.num_loops).map_err(|_| bad("count"))?);
+        o.i(FACE_LOOP_COUNT)
+            .push(i64::try_from(fd.num_loops).map_err(|_| bad("count"))?);
         o.i(FACE_SURFACE_TYPE).push(ty);
         o.i(FACE_TRIM_TYPE).push(trim_type);
         o.i(FACE_NURBS_FORM).push(i64::from(nurbs_form));
@@ -1066,18 +1271,28 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    approximated = approximate_face_surface(k, surface, approximation_tolerance(face_tolerance(b, f)?, xsect))?;
-                    bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
+                    approximated = approximate_face_surface(
+                        k,
+                        surface,
+                        approximation_tolerance(face_tolerance(b, f)?, xsect),
+                    )?;
+                    bspline_surface_part(k, &approximated)?
+                        .ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
-            add_bspline_surface(&mut o, part.gw_nurb().ok_or_else(|| bad("a B-spline surface without its NURB"))?)?;
+            add_bspline_surface(
+                &mut o,
+                part.gw_nurb()
+                    .ok_or_else(|| bad("a B-spline surface without its NURB"))?,
+            )?;
         }
     }
 
     // Loops
     for l in &bd.loops {
         if l.loop_type == 0 && l.num_eu > 0 {
-            o.i(LOOP_EDGEUSE_COUNT).push(i64::try_from(l.num_eu).map_err(|_| bad("count"))?);
+            o.i(LOOP_EDGEUSE_COUNT)
+                .push(i64::try_from(l.num_eu).map_err(|_| bad("count"))?);
             o.i(LOOP_VERTEX).push(-1);
         } else if l.loop_type == 1 && l.vertex != NO_OBJECT && l.vertex != UNDEF_ULONG {
             o.i(LOOP_EDGEUSE_COUNT).push(0);
@@ -1090,26 +1305,48 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
 
     // Edgeuses connecting edges to faces; wire edges' edgeuses are removed. A pair's radial
     // entry: 1 when its top edgeuse's next is its own bottom one.
-    let non_face: Vec<u64> = bd.edgeuses.iter().enumerate().filter(|(_, e)| e.eu_type != 0).map(|(i, _)| i as u64).collect();
+    let non_face: Vec<u64> = bd
+        .edgeuses
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.eu_type != 0)
+        .map(|(i, _)| i as u64)
+        .collect();
     for (j, eu) in bd.edgeuses.iter().enumerate() {
         if eu.eu_type != 0 {
             continue;
         }
         let j = count(j)?;
         o.i(EDGEUSE_EDGE).push(compact_index(eu.edge, &wire_edges)?);
-        o.i(EDGEUSE_ORIENTATION).push(i64::from(eu.orientation == 1));
-        let top_next = if eu.next_eu >= 0 { eu.next_eu } else { -eu.next_eu - 1 };
-        let bot_next = if eu.mate_next_eu >= 0 { eu.mate_next_eu } else { -eu.mate_next_eu - 1 };
+        o.i(EDGEUSE_ORIENTATION)
+            .push(i64::from(eu.orientation == 1));
+        let top_next = if eu.next_eu >= 0 {
+            eu.next_eu
+        } else {
+            -eu.next_eu - 1
+        };
+        let bot_next = if eu.mate_next_eu >= 0 {
+            eu.mate_next_eu
+        } else {
+            -eu.mate_next_eu - 1
+        };
         let top_entry = top_next == j;
         o.i(EDGEUSE_RADIAL_ENTRY).push(i64::from(top_entry));
-        let next = u64::try_from(if top_entry { bot_next } else { top_next }).map_err(|_| bad("radial index"))?;
+        let next = u64::try_from(if top_entry { bot_next } else { top_next })
+            .map_err(|_| bad("radial index"))?;
         let next = compact_index(next, &non_face)?;
         o.i(EDGEUSE_NEXT_RADIAL).push(next);
 
         // the UV trim, on faces whose loops carry them
         let li = index_u64(eu.loop_)?;
-        let exports_uv = *loop_exports_uv.get(li).ok_or_else(|| bad("edgeuse loop index is out of bounds"))?;
-        let trim = if exports_uv && eu.uv_curve != NO_OBJECT { bd.uv_curves.get(index_u64(eu.uv_curve)?) } else { None };
+        let exports_uv = *loop_exports_uv
+            .get(li)
+            .ok_or_else(|| bad("edgeuse loop index is out of bounds"))?;
+        let trim = if exports_uv && eu.uv_curve != NO_OBJECT {
+            bd.uv_curves.get(index_u64(eu.uv_curve)?)
+        } else {
+            None
+        };
         let part = match trim {
             Some(t) => bspline_curve_part(k, &t.object)?,
             None => None,
@@ -1134,7 +1371,9 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         }
         let affine = loop_plane_map.get(li).copied().flatten();
         let before = o.i(EDGEUSE_NURBS_VERTEX_COUNT).len();
-        if add_bspline_curve_2d(&mut o, nurb, eu.orientation == 1, remap, affine).is_err() && o.i(EDGEUSE_NURBS_VERTEX_COUNT).len() == before {
+        if add_bspline_curve_2d(&mut o, nurb, eu.orientation == 1, remap, affine).is_err()
+            && o.i(EDGEUSE_NURBS_VERTEX_COUNT).len() == before
+        {
             // UV trims are optional: keep the edgeuse / trim records one to one
             o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(0);
             o.i(EDGEUSE_NURBS_ORDER).push(0);
@@ -1152,8 +1391,17 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         o.i(EDGE_VERTICES).extend([start, end]);
         let faces = edge::faces(b, e, None).map_err(sc("SmEdge::GetFaces"))?;
         let own = edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?;
-        o.r(EDGE_TOLERANCE).push(2.0 * zone_tol_with_faces(b, own, brep_tol, &faces)?);
-        write_edge_curve(k, &mut o, &EDGES, &get(&exports, j)?, edge_curve(j)?, &ed.interval, approx_tol)?;
+        o.r(EDGE_TOLERANCE)
+            .push(2.0 * zone_tol_with_faces(b, own, brep_tol, &faces)?);
+        write_edge_curve(
+            k,
+            &mut o,
+            &EDGES,
+            &get(&exports, j)?,
+            edge_curve(j)?,
+            &ed.interval,
+            approx_tol,
+        )?;
     }
 
     // Vertices (point-shell vertices went with their shells)
@@ -1166,7 +1414,8 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         let v: VertexId = get(&vertex_ids, j)?;
         let faces = vertex::faces(b, v).map_err(sc("SmVertex::GetFaces"))?;
         let own = vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?;
-        o.r(VERTEX_TOLERANCE).push(2.0 * zone_tol_with_faces(b, own, brep_tol, &faces)?);
+        o.r(VERTEX_TOLERANCE)
+            .push(2.0 * zone_tol_with_faces(b, own, brep_tol, &faces)?);
     }
     Ok(o.0)
 }
@@ -1237,15 +1486,21 @@ fn has_form(form: &[i64], i: usize) -> bool {
 
 /// `GoodFrame`: an axis and a reference direction that span a plane.
 fn good_frame(axis: &[f64], refd: &[f64], i: usize) -> bool {
-    let (Ok(a), Ok(r)) = (get3(axis, i), get3(refd, i)) else { return false };
+    let (Ok(a), Ok(r)) = (get3(axis, i), get3(refd, i)) else {
+        return false;
+    };
     let (la, lr) = (a.length(), r.length());
     la > 1e-12 && lr > 1e-12 && a.cross(r).length() > 1e-9 * la * lr
 }
 
 /// `GoodKnots`: `count + order` knots, non-decreasing, with a non-empty interval.
 fn good_knots(k: &[f64], count: i64, order: i64) -> bool {
-    let (Ok(n), Ok(o)) = (usize::try_from(count), usize::try_from(order)) else { return false };
-    let Some(k) = n.checked_add(o).and_then(|m| k.get(..m)) else { return false };
+    let (Ok(n), Ok(o)) = (usize::try_from(count), usize::try_from(order)) else {
+        return false;
+    };
+    let Some(k) = n.checked_add(o).and_then(|m| k.get(..m)) else {
+        return false;
+    };
     if !k.windows(2).all(|w| matches!(w, [a, b] if b >= a)) {
         return false;
     }
@@ -1258,7 +1513,15 @@ fn good_weights(w: &[f64]) -> bool {
 
 /// `GoodNurbsCurves`: one family of NURBS curves; with `optional`, a curve of count and order 0
 /// is none.
-fn good_nurbs_curves(count: &[i64], order: &[i64], cvs: &[f64], knots: &[f64], weights: &[f64], dim: i64, optional: bool) -> bool {
+fn good_nurbs_curves(
+    count: &[i64],
+    order: &[i64],
+    cvs: &[f64],
+    knots: &[f64],
+    weights: &[f64],
+    dim: i64,
+    optional: bool,
+) -> bool {
     if count.len() != order.len() {
         return false;
     }
@@ -1276,10 +1539,14 @@ fn good_nurbs_curves(count: &[i64], order: &[i64], cvs: &[f64], knots: &[f64], w
             return false;
         }
     }
-    if i64::try_from(cvs.len()).ok() != Some(dim * points) || i64::try_from(knots.len()).ok() != Some(knot_total) {
+    if i64::try_from(cvs.len()).ok() != Some(dim * points)
+        || i64::try_from(knots.len()).ok() != Some(knot_total)
+    {
         return false;
     }
-    if !weights.is_empty() && (i64::try_from(weights.len()).ok() != Some(points) || !good_weights(weights)) {
+    if !weights.is_empty()
+        && (i64::try_from(weights.len()).ok() != Some(points) || !good_weights(weights))
+    {
         return false;
     }
     let mut k = 0usize;
@@ -1352,10 +1619,16 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
     if !e.form.is_empty() && (e.form.len() != n || !bits(e.form)) {
         return false;
     }
-    if e.form.iter().zip(e.ty).any(|(&f, &t)| f == 1 && t != CURVE_CIRCLE_I && t != CURVE_ELLIPSE_I) {
+    if e.form
+        .iter()
+        .zip(e.ty)
+        .any(|(&f, &t)| f == 1 && t != CURVE_CIRCLE_I && t != CURVE_ELLIPSE_I)
+    {
         return false;
     }
-    let Ok(last_vertex) = i64::try_from(n_vertices).map(|v| v - 1) else { return false };
+    let Ok(last_vertex) = i64::try_from(n_vertices).map(|v| v - 1) else {
+        return false;
+    };
     if e.ty.len() != n
         || Some(e.vertices.len()) != n.checked_mul(2)
         || Some(e.range.len()) != n.checked_mul(2)
@@ -1371,7 +1644,9 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
         n_l += usize::from(t == CURVE_LINE_I);
         n_e += usize::from(t == CURVE_ELLIPSE_I);
     }
-    if e.count.len() != n_n || !good_nurbs_curves(e.count, e.order, e.cvs, e.knots, e.weights, 3, false) {
+    if e.count.len() != n_n
+        || !good_nurbs_curves(e.count, e.order, e.cvs, e.knots, e.weights, 3, false)
+    {
         return false;
     }
     if e.circle_center.len() != 3 * n_c
@@ -1389,7 +1664,9 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
         return false;
     }
     for i in 0..n_c {
-        if !(e.circle_radius.get(i).is_some_and(|&r| r > 0.0)) || !good_frame(e.circle_axis, e.circle_ref, i) {
+        if !(e.circle_radius.get(i).is_some_and(|&r| r > 0.0))
+            || !good_frame(e.circle_axis, e.circle_ref, i)
+        {
             return false;
         }
     }
@@ -1399,7 +1676,8 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
         }
     }
     for i in 0..n_e {
-        if !(e.ellipse_x.get(i).is_some_and(|&r| r > 0.0) && e.ellipse_y.get(i).is_some_and(|&r| r > 0.0))
+        if !(e.ellipse_x.get(i).is_some_and(|&r| r > 0.0)
+            && e.ellipse_y.get(i).is_some_and(|&r| r > 0.0))
             || !good_frame(e.ellipse_axis, e.ellipse_ref, i)
         {
             return false;
@@ -1409,15 +1687,24 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
     // for circles and ellipses (radians)
     let (mut i_nurbs, mut knot) = (0usize, 0usize);
     for i in 0..n {
-        let (Some(&lo), Some(&hi)) = (e.range.get(2 * i), e.range.get(2 * i + 1)) else { return false };
+        let (Some(&lo), Some(&hi)) = (e.range.get(2 * i), e.range.get(2 * i + 1)) else {
+            return false;
+        };
         let t = e.ty.get(i).copied().unwrap_or(-1);
         if !(lo < hi) {
             return false;
         }
         if t == CURVE_NURBS_I || has_form(e.form, i) {
-            let (Some(&c), Some(&o)) = (e.count.get(i_nurbs), e.order.get(i_nurbs)) else { return false };
-            let (Ok(cu), Ok(ou)) = (usize::try_from(c), usize::try_from(o)) else { return false };
-            let (Some(&k0), Some(&k1)) = (e.knots.get(knot + ou - 1), e.knots.get(knot + cu)) else { return false };
+            let (Some(&c), Some(&o)) = (e.count.get(i_nurbs), e.order.get(i_nurbs)) else {
+                return false;
+            };
+            let (Ok(cu), Ok(ou)) = (usize::try_from(c), usize::try_from(o)) else {
+                return false;
+            };
+            let (Some(&k0), Some(&k1)) = (e.knots.get(knot + ou - 1), e.knots.get(knot + cu))
+            else {
+                return false;
+            };
             let tol = 1e-9 * (k1 - k0).max(1.0);
             if lo < k0 - tol || hi > k1 + tol {
                 return false;
@@ -1430,7 +1717,9 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
                 || hi.abs() > std::f64::consts::TAU * (1.0 + 1e-9))
         {
             return false; // SmCircle/SmEllipse::CreateCanonical take [-360, 360] degrees
-        } else if t == CURVE_LINE_I && (lo.abs() > INFINITE_PARAMETER || hi.abs() > INFINITE_PARAMETER) {
+        } else if t == CURVE_LINE_I
+            && (lo.abs() > INFINITE_PARAMETER || hi.abs() > INFINITE_PARAMETER)
+        {
             return false; // an imported line is unbounded over +-SM_INFINITE_PARAMETER
         }
     }
@@ -1438,14 +1727,22 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
 }
 
 fn face_has_nurbs(f: &In<'_>, i: usize) -> bool {
-    matches!(f.i(FACE_SURFACE_TYPE).get(i), Some(&(SURFACE_NURBS_I | SURFACE_BALL_PATCH_I))) || has_form(f.i(FACE_NURBS_FORM), i)
+    matches!(
+        f.i(FACE_SURFACE_TYPE).get(i),
+        Some(&(SURFACE_NURBS_I | SURFACE_BALL_PATCH_I))
+    ) || has_form(f.i(FACE_NURBS_FORM), i)
 }
 
 /// `Validate`: every check the build relies on; `None` on anything malformed.
 fn validate(f: &In<'_>) -> Option<Shape> {
     let mut s = Shape::default();
     // every double is finite and of sane magnitude
-    if f.0.reals.values().flatten().any(|x| !x.is_finite() || x.abs() > MAX_VALUE) {
+    if f.0
+        .reals
+        .values()
+        .flatten()
+        .any(|x| !x.is_finite() || x.abs() > MAX_VALUE)
+    {
         return None;
     }
 
@@ -1464,14 +1761,27 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     // Regions
     s.regions = f.i(REGION_SHELL_COUNT).len();
     let shells = sum_counts(f.i(REGION_SHELL_COUNT))?;
-    if s.regions < 1 || s.regions > MAX_TOPOLOGY as usize || f.i(REGION_TYPE).len() != s.regions || !bits(f.i(REGION_TYPE)) {
+    if s.regions < 1
+        || s.regions > MAX_TOPOLOGY as usize
+        || f.i(REGION_TYPE).len() != s.regions
+        || !bits(f.i(REGION_TYPE))
+    {
         return None;
     }
     s.shells = shells as usize;
 
     // Shells: a faceuse shell, a wire-edge shell (one edge) or a point shell
-    let (fu_count, we_count, pt_type) = (f.i(SHELL_FACEUSE_COUNT), f.i(SHELL_WIRE_EDGE_COUNT), f.i(SHELL_POINT_TYPE));
-    if fu_count.len() != s.shells || we_count.len() != s.shells || pt_type.len() != s.shells || !bits(we_count) || !bits(pt_type) {
+    let (fu_count, we_count, pt_type) = (
+        f.i(SHELL_FACEUSE_COUNT),
+        f.i(SHELL_WIRE_EDGE_COUNT),
+        f.i(SHELL_POINT_TYPE),
+    );
+    if fu_count.len() != s.shells
+        || we_count.len() != s.shells
+        || pt_type.len() != s.shells
+        || !bits(we_count)
+        || !bits(pt_type)
+    {
         return None;
     }
     let faceuses = sum_counts(fu_count)?;
@@ -1500,7 +1810,11 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     s.faceuses = faceuses as usize;
     s.faces = s.faceuses / 2;
     let (fu_face, fu_orient) = (f.i(FACEUSE_FACE), f.i(FACEUSE_ORIENTATION));
-    if fu_face.len() != s.faceuses || fu_orient.len() != s.faceuses || !bits(fu_orient) || !in_range(fu_face, 0, s.faces as i64 - 1) {
+    if fu_face.len() != s.faceuses
+        || fu_orient.len() != s.faceuses
+        || !bits(fu_orient)
+        || !in_range(fu_face, 0, s.faces as i64 - 1)
+    {
         return None;
     }
     let mut sides = vec![0u8; s.faces];
@@ -1514,7 +1828,12 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     }
 
     // Faces
-    let (loop_count, surface_type, trim_type, range) = (f.i(FACE_LOOP_COUNT), f.i(FACE_SURFACE_TYPE), f.i(FACE_TRIM_TYPE), f.r(FACE_RANGE));
+    let (loop_count, surface_type, trim_type, range) = (
+        f.i(FACE_LOOP_COUNT),
+        f.i(FACE_SURFACE_TYPE),
+        f.i(FACE_TRIM_TYPE),
+        f.r(FACE_RANGE),
+    );
     if loop_count.len() != s.faces
         || surface_type.len() != s.faces
         || trim_type.len() != s.faces
@@ -1526,9 +1845,15 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         return None;
     }
     // A ball patch's definition: four reals (its sphere's centre and radius) each, in face order.
-    let patches = surface_type.iter().filter(|&&t| t == SURFACE_BALL_PATCH_I).count();
+    let patches = surface_type
+        .iter()
+        .filter(|&&t| t == SURFACE_BALL_PATCH_I)
+        .count();
     let definitions = f.i(FACE_DEFINITION_REAL_COUNT);
-    if definitions.len() != patches || definitions.iter().any(|&c| c != 4) || f.r(FACE_DEFINITION_REALS).len() != 4 * patches {
+    if definitions.len() != patches
+        || definitions.iter().any(|&c| c != 4)
+        || f.r(FACE_DEFINITION_REALS).len() != 4 * patches
+    {
         return None;
     }
     let form = f.i(FACE_NURBS_FORM);
@@ -1536,19 +1861,33 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         if form.len() != s.faces || !bits(form) {
             return None;
         }
-        if form.iter().zip(surface_type).any(|(&fm, &t)| fm == 1 && (t == SURFACE_NURBS_I || t == SURFACE_PLANE_I || t == SURFACE_BALL_PATCH_I)) {
+        if form.iter().zip(surface_type).any(|(&fm, &t)| {
+            fm == 1 && (t == SURFACE_NURBS_I || t == SURFACE_PLANE_I || t == SURFACE_BALL_PATCH_I)
+        }) {
             return None;
         }
     }
     for i in 0..s.faces {
-        let (u0, v0, u1, v1) = (*range.get(4 * i)?, *range.get(4 * i + 1)?, *range.get(4 * i + 2)?, *range.get(4 * i + 3)?);
+        let (u0, v0, u1, v1) = (
+            *range.get(4 * i)?,
+            *range.get(4 * i + 1)?,
+            *range.get(4 * i + 2)?,
+            *range.get(4 * i + 3)?,
+        );
         if !(u0 < u1) || !(v0 < v1) {
             return None;
         }
         // angular parameters (radians): at most one turn, near the principal range; a sphere's
         // latitude within [-pi/2, pi/2]. A face given with its NURBS form has a NURBS range.
-        let t = if face_has_nurbs(f, i) { SURFACE_NURBS_I } else { *surface_type.get(i)? };
-        let u_angle = t == SURFACE_SPHERE_I || t == SURFACE_TORUS_I || t == SURFACE_CYLINDER_I || t == SURFACE_CONE_I;
+        let t = if face_has_nurbs(f, i) {
+            SURFACE_NURBS_I
+        } else {
+            *surface_type.get(i)?
+        };
+        let u_angle = t == SURFACE_SPHERE_I
+            || t == SURFACE_TORUS_I
+            || t == SURFACE_CYLINDER_I
+            || t == SURFACE_CONE_I;
         let v_angle = t == SURFACE_SPHERE_I || t == SURFACE_TORUS_I;
         let pi = std::f64::consts::PI;
         let (turn, far) = (2.0 * pi * (1.0 + 1e-9), 4.0 * pi);
@@ -1571,7 +1910,9 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         return None;
     }
     // per-edge and per-vertex tolerances: none, or one each
-    let tolerances_ok = |t: &[f64], n: usize| t.is_empty() || (t.len() == n && t.iter().all(|&x| x.is_finite() && x > 0.0 && x <= 1.0));
+    let tolerances_ok = |t: &[f64], n: usize| {
+        t.is_empty() || (t.len() == n && t.iter().all(|&x| x.is_finite() && x > 0.0 && x <= 1.0))
+    };
     if !tolerances_ok(f.r(VERTEX_TOLERANCE), s.vertices) {
         return None;
     }
@@ -1583,25 +1924,39 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     }
     s.edgeuses = sum_counts(lp_count)? as usize;
     for (&n, &v) in lp_count.iter().zip(lp_vertex) {
-        if if n == 0 { !(v >= 0 && v < s.vertices as i64) } else { v != -1 } {
+        if if n == 0 {
+            !(v >= 0 && v < s.vertices as i64)
+        } else {
+            v != -1
+        } {
             return None;
         }
     }
 
     // Edges and wire edges
     s.edges = f.i(EDGE_CURVE_TYPE).len();
-    if s.edges > MAX_TOPOLOGY as usize || s.edges + s.wire_edges > MAX_TOPOLOGY as usize || s.wire_edges + s.edgeuses > MAX_TOPOLOGY as usize {
+    if s.edges > MAX_TOPOLOGY as usize
+        || s.edges + s.wire_edges > MAX_TOPOLOGY as usize
+        || s.wire_edges + s.edgeuses > MAX_TOPOLOGY as usize
+    {
         return None;
     }
     if !tolerances_ok(f.r(EDGE_TOLERANCE), s.edges) {
         return None;
     }
-    if !good_edges(&EdgeIn::new(f, &EDGES), s.edges, s.vertices) || !good_edges(&EdgeIn::new(f, &WIRE_EDGES), s.wire_edges, s.vertices) {
+    if !good_edges(&EdgeIn::new(f, &EDGES), s.edges, s.vertices)
+        || !good_edges(&EdgeIn::new(f, &WIRE_EDGES), s.wire_edges, s.vertices)
+    {
         return None;
     }
 
     // Edgeuses
-    let (eu_edge, eu_orient, eu_next, eu_entry) = (f.i(EDGEUSE_EDGE), f.i(EDGEUSE_ORIENTATION), f.i(EDGEUSE_NEXT_RADIAL), f.i(EDGEUSE_RADIAL_ENTRY));
+    let (eu_edge, eu_orient, eu_next, eu_entry) = (
+        f.i(EDGEUSE_EDGE),
+        f.i(EDGEUSE_ORIENTATION),
+        f.i(EDGEUSE_NEXT_RADIAL),
+        f.i(EDGEUSE_RADIAL_ENTRY),
+    );
     if eu_edge.len() != s.edgeuses
         || eu_orient.len() != s.edgeuses
         || eu_next.len() != s.edgeuses
@@ -1686,10 +2041,22 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         return None;
     }
     s.uv_curves = !uv_count.is_empty();
-    if uv_count.iter().zip(uv_order).any(|(&c, &o)| (c == 0) != (o == 0)) {
+    if uv_count
+        .iter()
+        .zip(uv_order)
+        .any(|(&c, &o)| (c == 0) != (o == 0))
+    {
         return None;
     }
-    if !good_nurbs_curves(uv_count, uv_order, f.r(EDGEUSE_NURBS_CVS), f.r(EDGEUSE_NURBS_KNOTS), f.r(EDGEUSE_NURBS_WEIGHTS), 2, true) {
+    if !good_nurbs_curves(
+        uv_count,
+        uv_order,
+        f.r(EDGEUSE_NURBS_CVS),
+        f.r(EDGEUSE_NURBS_KNOTS),
+        f.r(EDGEUSE_NURBS_WEIGHTS),
+        2,
+        true,
+    ) {
         return None;
     }
 
@@ -1700,7 +2067,12 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     }
     let n_n = (0..s.faces).filter(|&i| face_has_nurbs(f, i)).count();
     let [_, n_p, n_cy, n_co, n_s, n_to, _] = n_t;
-    let (cu_v, cv_v, ou_v, ov_v) = (f.i(FACE_NURBS_U_VERTEX_COUNT), f.i(FACE_NURBS_V_VERTEX_COUNT), f.i(FACE_NURBS_U_ORDER), f.i(FACE_NURBS_V_ORDER));
+    let (cu_v, cv_v, ou_v, ov_v) = (
+        f.i(FACE_NURBS_U_VERTEX_COUNT),
+        f.i(FACE_NURBS_V_VERTEX_COUNT),
+        f.i(FACE_NURBS_U_ORDER),
+        f.i(FACE_NURBS_V_ORDER),
+    );
     if cu_v.len() != n_n || cv_v.len() != n_n || ou_v.len() != n_n || ov_v.len() != n_n {
         return None;
     }
@@ -1726,7 +2098,10 @@ fn validate(f: &In<'_>) -> Option<Shape> {
                 return None;
             }
         }
-        if f.r(FACE_NURBS_CVS).len() as i64 != 3 * points || uks.len() as i64 != uk || vks.len() as i64 != vk {
+        if f.r(FACE_NURBS_CVS).len() as i64 != 3 * points
+            || uks.len() as i64 != uk
+            || vks.len() as i64 != vk
+        {
             return None;
         }
         let w = f.r(FACE_NURBS_WEIGHTS);
@@ -1749,7 +2124,12 @@ fn validate(f: &In<'_>) -> Option<Shape> {
             if !face_has_nurbs(f, i) {
                 continue;
             }
-            let (cu, cv, ou, ov) = (*cu_v.get(i_n)? as usize, *cv_v.get(i_n)? as usize, *ou_v.get(i_n)? as usize, *ov_v.get(i_n)? as usize);
+            let (cu, cv, ou, ov) = (
+                *cu_v.get(i_n)? as usize,
+                *cv_v.get(i_n)? as usize,
+                *ou_v.get(i_n)? as usize,
+                *ov_v.get(i_n)? as usize,
+            );
             let (u_lo, u_hi) = (*uks.get(uk + ou - 1)?, *uks.get(uk + cu)?);
             let (v_lo, v_hi) = (*vks.get(vk + ov - 1)?, *vks.get(vk + cv)?);
             if !(range.get(4 * i + 2)?.min(u_hi) > range.get(4 * i)?.max(u_lo))
@@ -1794,21 +2174,28 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         }
     }
     for i in 0..n_cy {
-        if !positive(FACE_CYLINDER_RADIUS, i) || !good_frame(f.r(FACE_CYLINDER_AXIS), f.r(FACE_CYLINDER_REF_DIRECTION), i) {
+        if !positive(FACE_CYLINDER_RADIUS, i)
+            || !good_frame(f.r(FACE_CYLINDER_AXIS), f.r(FACE_CYLINDER_REF_DIRECTION), i)
+        {
             return None;
         }
     }
     for i in 0..n_co {
         let half = 0.5 * std::f64::consts::PI * (1.0 - 1e-9);
         if !f.r(FACE_CONE_RADIUS).get(i).is_some_and(|&r| r >= 0.0)
-            || !f.r(FACE_CONE_SEMI_ANGLE).get(i).is_some_and(|a| a.abs() < half)
+            || !f
+                .r(FACE_CONE_SEMI_ANGLE)
+                .get(i)
+                .is_some_and(|a| a.abs() < half)
             || !good_frame(f.r(FACE_CONE_AXIS), f.r(FACE_CONE_REF_DIRECTION), i)
         {
             return None;
         }
     }
     for i in 0..n_s {
-        if !positive(FACE_SPHERE_RADIUS, i) || !good_frame(f.r(FACE_SPHERE_AXIS), f.r(FACE_SPHERE_REF_DIRECTION), i) {
+        if !positive(FACE_SPHERE_RADIUS, i)
+            || !good_frame(f.r(FACE_SPHERE_AXIS), f.r(FACE_SPHERE_REF_DIRECTION), i)
+        {
             return None;
         }
     }
@@ -1843,7 +2230,9 @@ fn is_clamped(knots: &[f64], degree: usize) -> bool {
     if n < 2 || degree > (n - 2) / 2 {
         return false;
     }
-    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else { return false };
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return false;
+    };
     (1..=degree).all(|i| knots.get(i) == Some(&first) && knots.get(n - 1 - i) == Some(&last))
 }
 
@@ -1865,7 +2254,13 @@ fn compress_knots(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
 /// `smu_CreateSmBSplineCurve_FromArrays`: a curve of `dim` 2 or 3; an unclamped knot vector goes
 /// through `SmBSplineCurve::CreateCanonical`, which clamps it. Curves whose weights are all 1 are
 /// built polynomial (`w = NOW`, matching `SmBSplineCurve::CreateCanonical`).
-fn bspline_curve_from_arrays(points: &[Point3], weights: &[f64], knots: &[f64], degree: usize, dim: u64) -> Result<BSplineCurve> {
+fn bspline_curve_from_arrays(
+    points: &[Point3],
+    weights: &[f64],
+    knots: &[f64],
+    degree: usize,
+    dim: u64,
+) -> Result<BSplineCurve> {
     let rational = weights.iter().any(|&w| w != 1.0);
     if !is_clamped(knots, degree) {
         let (unique, mults) = compress_knots(knots);
@@ -1880,7 +2275,8 @@ fn bspline_curve_from_arrays(points: &[Point3], weights: &[f64], knots: &[f64], 
             weights: rational.then_some(weights),
             trim: None,
         };
-        return BSplineCurve::create_canonical(&data).map_err(sc("SmBSplineCurve::CreateCanonical"));
+        return BSplineCurve::create_canonical(&data)
+            .map_err(sc("SmBSplineCurve::CreateCanonical"));
     }
     let mut pw = Vec::with_capacity(points.len());
     for (p, &w) in points.iter().zip(weights) {
@@ -1897,7 +2293,8 @@ fn bspline_curve_from_arrays(points: &[Point3], weights: &[f64], knots: &[f64], 
     }
     let nurb = NurbCurve::new(pw, degree, knots.to_vec()).map_err(sc("sm_AllocateNurbCurve"))?;
     let mut c = BSplineCurve::new(dim);
-    c.set_from_gw_nurb(Some(&nurb)).map_err(sc("SmBSplineCurve::SetFromGwNurb"))?;
+    c.set_from_gw_nurb(Some(&nurb))
+        .map_err(sc("SmBSplineCurve::SetFromGwNurb"))?;
     Ok(c)
 }
 
@@ -1927,10 +2324,17 @@ pub(super) fn bspline_surface_from_arrays(
             weights: Some(weights),
             uv_domain: None,
         };
-        return BSplineSurface::create_canonical(&data).map_err(sc("SmBSplineSurface::CreateCanonical"));
+        return BSplineSurface::create_canonical(&data)
+            .map_err(sc("SmBSplineSurface::CreateCanonical"));
     }
-    let nu = u_knots.len().checked_sub(u_degree + 1).ok_or_else(|| bad("u knots"))?;
-    let nv = v_knots.len().checked_sub(v_degree + 1).ok_or_else(|| bad("v knots"))?;
+    let nu = u_knots
+        .len()
+        .checked_sub(u_degree + 1)
+        .ok_or_else(|| bad("u knots"))?;
+    let nv = v_knots
+        .len()
+        .checked_sub(v_degree + 1)
+        .ok_or_else(|| bad("v knots"))?;
     let mut net = Vec::with_capacity(nu);
     for i in 0..nu {
         let mut row = Vec::with_capacity(nv);
@@ -1941,18 +2345,30 @@ pub(super) fn bspline_surface_from_arrays(
         }
         net.push(row);
     }
-    let nurb = NurbSurface::new(net, u_degree, v_degree, u_knots.to_vec(), v_knots.to_vec()).map_err(sc("sm_AllocateNurbSurface"))?;
+    let nurb = NurbSurface::new(net, u_degree, v_degree, u_knots.to_vec(), v_knots.to_vec())
+        .map_err(sc("sm_AllocateNurbSurface"))?;
     Ok(BSplineSurface::from_nurb(nurb, false))
 }
 
 /// The packed control points `[c, c + n)` of `dim` coordinates (z 0 for 2D) and their weights,
 /// all 1 without a weight array.
-fn packed_points(cvs: &[f64], weights: &[f64], c: usize, n: usize, dim: usize, reversed: bool) -> Result<(Vec<Point3>, Vec<f64>)> {
+fn packed_points(
+    cvs: &[f64],
+    weights: &[f64],
+    c: usize,
+    n: usize,
+    dim: usize,
+    reversed: bool,
+) -> Result<(Vec<Point3>, Vec<f64>)> {
     let weighted = weights.len() * dim == cvs.len();
     let (mut pts, mut ws) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for j in 0..n {
         let src = c + if reversed { n - 1 - j } else { j };
-        let p = if dim == 3 { get3(cvs, src)? } else { Vec3::new(get(cvs, 2 * src)?, get(cvs, 2 * src + 1)?, 0.0) };
+        let p = if dim == 3 {
+            get3(cvs, src)?
+        } else {
+            Vec3::new(get(cvs, 2 * src)?, get(cvs, 2 * src + 1)?, 0.0)
+        };
         pts.push(p);
         ws.push(if weighted { get(weights, src)? } else { 1.0 });
     }
@@ -1965,7 +2381,10 @@ fn bspline_curve_3d(e: &EdgeIn<'_>, c: &mut Cursor) -> Result<BSplineCurve> {
     let n = idx(get(e.count, c.nurbs)?)?;
     let n_knots = n + degree + 1;
     let (points, weights) = packed_points(e.cvs, e.weights, c.cv, n, 3, false)?;
-    let knots = e.knots.get(c.knot..c.knot + n_knots).ok_or_else(|| bad("edge knots"))?;
+    let knots = e
+        .knots
+        .get(c.knot..c.knot + n_knots)
+        .ok_or_else(|| bad("edge knots"))?;
     let curve = bspline_curve_from_arrays(&points, &weights, knots, degree, 3);
     c.nurbs += 1;
     c.cv += n;
@@ -1976,8 +2395,17 @@ fn bspline_curve_3d(e: &EdgeIn<'_>, c: &mut Cursor) -> Result<BSplineCurve> {
 /// `smu_CreateSmBSplineCurve2d_ForEdgeuseIndex`: edgeuse `k`'s UV trim, reversed onto its edge's
 /// direction and its knots mapped affinely onto the edge's range (in SMLib units); `None` when it
 /// has none, or its face no NURBS block (an analytic face's trims are rebuilt from the edges).
-fn bspline_curve_2d(f: &In<'_>, c: &mut Cursor, k: usize, face_has_nurbs: bool, same: bool) -> Result<Option<BSplineCurve>> {
-    let (order, n) = (get(f.i(EDGEUSE_NURBS_ORDER), k)?, get(f.i(EDGEUSE_NURBS_VERTEX_COUNT), k)?);
+fn bspline_curve_2d(
+    f: &In<'_>,
+    c: &mut Cursor,
+    k: usize,
+    face_has_nurbs: bool,
+    same: bool,
+) -> Result<Option<BSplineCurve>> {
+    let (order, n) = (
+        get(f.i(EDGEUSE_NURBS_ORDER), k)?,
+        get(f.i(EDGEUSE_NURBS_VERTEX_COUNT), k)?,
+    );
     if order == 0 || n == 0 {
         return Ok(None);
     }
@@ -1990,22 +2418,39 @@ fn bspline_curve_2d(f: &In<'_>, c: &mut Cursor, k: usize, face_has_nurbs: bool, 
     if !face_has_nurbs {
         return Ok(None);
     }
-    let (points, weights) = packed_points(f.r(EDGEUSE_NURBS_CVS), f.r(EDGEUSE_NURBS_WEIGHTS), cv, n, 2, !same)?;
+    let (points, weights) = packed_points(
+        f.r(EDGEUSE_NURBS_CVS),
+        f.r(EDGEUSE_NURBS_WEIGHTS),
+        cv,
+        n,
+        2,
+        !same,
+    )?;
     // SMLib requires every UV trim to run over its edge's interval: map the knots affinely onto
     // the edge's range (degrees for an analytic circle or ellipse)
     let e = idx(get(f.i(EDGEUSE_EDGE), k)?)?;
-    let (mut lo, mut hi) = (get(f.r(EDGE_RANGE), 2 * e)?, get(f.r(EDGE_RANGE), 2 * e + 1)?);
+    let (mut lo, mut hi) = (
+        get(f.r(EDGE_RANGE), 2 * e)?,
+        get(f.r(EDGE_RANGE), 2 * e + 1)?,
+    );
     let ty = get(f.i(EDGE_CURVE_TYPE), e)?;
     if (ty == CURVE_CIRCLE_I || ty == CURVE_ELLIPSE_I) && !has_form(f.i(EDGE_NURBS_FORM), e) {
         lo = radians_to_smlib_degrees(lo);
         hi = radians_to_smlib_degrees(hi);
     }
-    let src = f.r(EDGEUSE_NURBS_KNOTS).get(knot..knot + n_knots).ok_or_else(|| bad("trim knots"))?;
+    let src = f
+        .r(EDGEUSE_NURBS_KNOTS)
+        .get(knot..knot + n_knots)
+        .ok_or_else(|| bad("trim knots"))?;
     let (s_lo, s_hi) = (get(src, degree)?, get(src, n)?);
     let scale = (hi - lo) / (s_hi - s_lo);
     let mut knots = Vec::with_capacity(n_knots);
     for j in 0..n_knots {
-        let s = if same { get(src, j)? } else { s_lo + s_hi - get(src, n_knots - 1 - j)? };
+        let s = if same {
+            get(src, j)?
+        } else {
+            s_lo + s_hi - get(src, n_knots - 1 - j)?
+        };
         knots.push(lo + (s - s_lo) * scale);
     }
     bspline_curve_from_arrays(&points, &weights, &knots, degree, 2).map(Some)
@@ -2018,9 +2463,22 @@ fn bspline_surface_3d(f: &In<'_>, c: &mut Cursor) -> Result<BSplineSurface> {
     let nu = idx(get(f.i(FACE_NURBS_U_VERTEX_COUNT), c.nurbs)?)?;
     let nv = idx(get(f.i(FACE_NURBS_V_VERTEX_COUNT), c.nurbs)?)?;
     let (nuk, nvk, n) = (nu + ud + 1, nv + vd + 1, nu * nv);
-    let (points, weights) = packed_points(f.r(FACE_NURBS_CVS), f.r(FACE_NURBS_WEIGHTS), c.cv, n, 3, false)?;
-    let uk = f.r(FACE_NURBS_U_KNOTS).get(c.knot..c.knot + nuk).ok_or_else(|| bad("u knots"))?;
-    let vk = f.r(FACE_NURBS_V_KNOTS).get(c.vknot..c.vknot + nvk).ok_or_else(|| bad("v knots"))?;
+    let (points, weights) = packed_points(
+        f.r(FACE_NURBS_CVS),
+        f.r(FACE_NURBS_WEIGHTS),
+        c.cv,
+        n,
+        3,
+        false,
+    )?;
+    let uk = f
+        .r(FACE_NURBS_U_KNOTS)
+        .get(c.knot..c.knot + nuk)
+        .ok_or_else(|| bad("u knots"))?;
+    let vk = f
+        .r(FACE_NURBS_V_KNOTS)
+        .get(c.vknot..c.vknot + nvk)
+        .ok_or_else(|| bad("v knots"))?;
     let s = bspline_surface_from_arrays(&points, &weights, uk, vk, ud, vd);
     c.nurbs += 1;
     c.cv += n;
@@ -2037,36 +2495,75 @@ pub(super) fn same_nurbs(a: &NurbSurface, b: &NurbSurface, tol: f64) -> bool {
     if add_bspline_surface(&mut fa, a).is_err() || add_bspline_surface(&mut fb, b).is_err() {
         return false;
     }
-    for id in [FACE_NURBS_U_VERTEX_COUNT, FACE_NURBS_V_VERTEX_COUNT, FACE_NURBS_U_ORDER, FACE_NURBS_V_ORDER] {
+    for id in [
+        FACE_NURBS_U_VERTEX_COUNT,
+        FACE_NURBS_V_VERTEX_COUNT,
+        FACE_NURBS_U_ORDER,
+        FACE_NURBS_V_ORDER,
+    ] {
         if fa.i(id) != fb.i(id) {
             return false;
         }
     }
-    let size = fa.r(FACE_NURBS_CVS).iter().fold(1.0_f64, |m, x| m.max(x.abs()));
-    let close = |x: &[f64], y: &[f64], t: f64| x.len() == y.len() && x.iter().zip(y).all(|(a, b)| (a - b).abs() <= t * a.abs().max(1.0));
+    let size = fa
+        .r(FACE_NURBS_CVS)
+        .iter()
+        .fold(1.0_f64, |m, x| m.max(x.abs()));
+    let close = |x: &[f64], y: &[f64], t: f64| {
+        x.len() == y.len()
+            && x.iter()
+                .zip(y)
+                .all(|(a, b)| (a - b).abs() <= t * a.abs().max(1.0))
+    };
     close(fa.r(FACE_NURBS_U_KNOTS), fb.r(FACE_NURBS_U_KNOTS), 1e-12)
         && close(fa.r(FACE_NURBS_V_KNOTS), fb.r(FACE_NURBS_V_KNOTS), 1e-12)
-        && close(fa.r(FACE_NURBS_WEIGHTS), fb.r(FACE_NURBS_WEIGHTS), 1e-12 * size)
+        && close(
+            fa.r(FACE_NURBS_WEIGHTS),
+            fb.r(FACE_NURBS_WEIGHTS),
+            1e-12 * size,
+        )
         && close(fa.r(FACE_NURBS_CVS), fb.r(FACE_NURBS_CVS), tol)
 }
 
 /// `AnalyticOfNurbs`: the analytic surface of kind `ty` SMLib's own test finds in `nurbs`, kept
 /// only when its NURBS is `nurbs` (the face's trims are in its parameters).
-fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> Result<Option<Surface>> {
+fn analytic_of_nurbs(
+    k: &Kernel,
+    nurbs: &BSplineSurface,
+    ty: i64,
+    tol: f64,
+) -> Result<Option<Surface>> {
     let found: Option<Surface> = if ty == SURFACE_CONE_I {
-        answer(Cone::is_nurb_surface_cone(k, nurbs, 1.0)).map_err(sc("SmCone::IsNurbSurfaceCone"))?.flatten().map(Surface::from)
+        answer(Cone::is_nurb_surface_cone(k, nurbs, 1.0))
+            .map_err(sc("SmCone::IsNurbSurfaceCone"))?
+            .flatten()
+            .map(Surface::from)
     } else if ty == SURFACE_SPHERE_I {
-        answer(Sphere::is_nurb_surface_sphere(k, nurbs, 1.0)).map_err(sc("SmSphere::IsNurbSurfaceSphere"))?.flatten().map(Surface::from)
+        answer(Sphere::is_nurb_surface_sphere(k, nurbs, 1.0))
+            .map_err(sc("SmSphere::IsNurbSurfaceSphere"))?
+            .flatten()
+            .map(Surface::from)
     } else if ty == SURFACE_CYLINDER_I {
-        answer(Cone::is_nurb_surface_cylinder(k, nurbs, 1.0)).map_err(sc("SmCylinder::IsNurbSurfaceCylinder"))?.flatten().map(Surface::from)
+        answer(Cone::is_nurb_surface_cylinder(k, nurbs, 1.0))
+            .map_err(sc("SmCylinder::IsNurbSurfaceCylinder"))?
+            .flatten()
+            .map(Surface::from)
     } else if ty == SURFACE_TORUS_I {
-        answer(Torus::is_nurb_surface_torus(k, nurbs, 1.0)).map_err(sc("SmTorus::IsNurbSurfaceTorus"))?.flatten().map(Surface::from)
+        answer(Torus::is_nurb_surface_torus(k, nurbs, 1.0))
+            .map_err(sc("SmTorus::IsNurbSurfaceTorus"))?
+            .flatten()
+            .map(Surface::from)
     } else {
         None
     };
     let Some(found) = found else { return Ok(None) };
-    let (Some(want), Some(part)) = (nurbs.gw_nurb(), bspline_surface_part(k, &found)?) else { return Ok(None) };
-    Ok(part.gw_nurb().is_some_and(|got| same_nurbs(want, got, tol)).then_some(found))
+    let (Some(want), Some(part)) = (nurbs.gw_nurb(), bspline_surface_part(k, &found)?) else {
+        return Ok(None);
+    };
+    Ok(part
+        .gw_nurb()
+        .is_some_and(|got| same_nurbs(want, got, tol))
+        .then_some(found))
 }
 
 /// The cone SMLib's test found in a face's NURBS form ([`analytic_of_nurbs`]), carried on that
@@ -2120,19 +2617,37 @@ fn same_cone(a: &Surface, b: &Surface) -> bool {
 /// about 0.3 degrees none was found. There the arrays' own numbers, the ones the torus was made
 /// with, are the face's torus where the kernel proves the form on them. `None` too where it does
 /// not, and where the arrays name no frame for the torus (too short, or axes that make none).
-fn torus_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface, found: Option<&Surface>) -> Result<Option<Surface>> {
+fn torus_of_arrays(
+    k: &Kernel,
+    f: &In<'_>,
+    j: usize,
+    nurbs: &BSplineSurface,
+    found: Option<&Surface>,
+) -> Result<Option<Surface>> {
     let numbers = || -> Result<(Axis2Placement, f64, f64)> {
-        let p = placement(get3(f.r(FACE_TORUS_ORIGIN), j)?, get3(f.r(FACE_TORUS_AXIS), j)?, get3(f.r(FACE_TORUS_REF_DIRECTION), j)?)?;
-        Ok((p, get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?, get(f.r(FACE_TORUS_MINOR_RADIUS), j)?))
+        let p = placement(
+            get3(f.r(FACE_TORUS_ORIGIN), j)?,
+            get3(f.r(FACE_TORUS_AXIS), j)?,
+            get3(f.r(FACE_TORUS_REF_DIRECTION), j)?,
+        )?;
+        Ok((
+            p,
+            get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?,
+            get(f.r(FACE_TORUS_MINOR_RADIUS), j)?,
+        ))
     };
-    let Ok((p, major, minor)) = numbers() else { return Ok(None) };
-    Torus::from_label_unless_found_stands(k, p, major, minor, nurbs, found).map_err(sc("Torus::from_label_unless_found_stands"))
+    let Ok((p, major, minor)) = numbers() else {
+        return Ok(None);
+    };
+    Torus::from_label_unless_found_stands(k, p, major, minor, nurbs, found)
+        .map_err(sc("Torus::from_label_unless_found_stands"))
 }
 
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
-    p.set_canonical(origin, x, z.cross(x)).map_err(|_| bad("a frame that spans no plane"))?;
+    p.set_canonical(origin, x, z.cross(x))
+        .map_err(|_| bad("a frame that spans no plane"))?;
     Ok(p)
 }
 
@@ -2140,17 +2655,37 @@ fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
 /// within rounding of the curve's size (`smu_AddSmBSplineCurve3d` of each).
 fn same_nurbs_curve(a: &NurbCurve, b: &NurbCurve) -> bool {
     let arrays = |n: &NurbCurve| {
-        let (mut count, mut order, mut cvs, mut knots, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let o = NurbsOut { count: &mut count, order: &mut order, cvs: &mut cvs, knots: &mut knots, weights: &mut weights };
-        add_bspline_curve_3d(n, o).ok().map(|()| (count, order, cvs, knots, weights))
+        let (mut count, mut order, mut cvs, mut knots, mut weights) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let o = NurbsOut {
+            count: &mut count,
+            order: &mut order,
+            cvs: &mut cvs,
+            knots: &mut knots,
+            weights: &mut weights,
+        };
+        add_bspline_curve_3d(n, o)
+            .ok()
+            .map(|()| (count, order, cvs, knots, weights))
     };
-    let (Some((ac, ao, ap, ak, aw)), Some((bc, bo, bp, bk, bw))) = (arrays(a), arrays(b)) else { return false };
-    if ac != bc || ao != bo || ap.len() != bp.len() || ak.len() != bk.len() || aw.len() != bw.len() {
+    let (Some((ac, ao, ap, ak, aw)), Some((bc, bo, bp, bk, bw))) = (arrays(a), arrays(b)) else {
+        return false;
+    };
+    if ac != bc || ao != bo || ap.len() != bp.len() || ak.len() != bk.len() || aw.len() != bw.len()
+    {
         return false;
     }
     let size = ap.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
-    let near = |x: &[f64], y: &[f64]| x.iter().zip(y).all(|(a, b)| (a - b).abs() <= 1e-12 * a.abs().max(1.0));
-    ap.iter().zip(&bp).all(|(a, b)| (a - b).abs() <= 1e-12 * size) && near(&ak, &bk) && near(&aw, &bw)
+    let near = |x: &[f64], y: &[f64]| {
+        x.iter()
+            .zip(y)
+            .all(|(a, b)| (a - b).abs() <= 1e-12 * a.abs().max(1.0))
+    };
+    ap.iter()
+        .zip(&bp)
+        .all(|(a, b)| (a - b).abs() <= 1e-12 * size)
+        && near(&ak, &bk)
+        && near(&aw, &bw)
 }
 
 /// `MakeEdgeCurve` (capi/src/smlib_flat.cpp): one edge's 3D curve, as its kind says;
@@ -2159,7 +2694,15 @@ fn same_nurbs_curve(a: &NurbCurve, b: &NurbCurve) -> bool {
 /// A circle's NURBS must pass SMLib's own test (`SmCircle::IsNurbCurveCircle`), whose circle is
 /// not the one kept (its frame has its x axis towards the NURBS's start), and the kept circle
 /// must hold the same NURBS (`SameNurbsCurve`); either failing is `SM_ERR_INVALID_INPUT`.
-fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, c: &mut Cursor, form: bool) -> Result<Curve> {
+fn make_edge_curve(
+    k: &Kernel,
+    ty: i64,
+    d_min: f64,
+    d_max: f64,
+    e: &EdgeIn<'_>,
+    c: &mut Cursor,
+    form: bool,
+) -> Result<Curve> {
     if form {
         let circle = ty == CURVE_CIRCLE_I;
         let i = if circle {
@@ -2172,24 +2715,46 @@ fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, 
         let nurbs = bspline_curve_3d(e, c)?;
         let (o, mut z, mut x, rx, ry) = if circle {
             let r = get(e.circle_radius, i)?;
-            (get3(e.circle_center, i)?, get3(e.circle_axis, i)?, get3(e.circle_ref, i)?, r, r)
+            (
+                get3(e.circle_center, i)?,
+                get3(e.circle_axis, i)?,
+                get3(e.circle_ref, i)?,
+                r,
+                r,
+            )
         } else {
-            (get3(e.ellipse_center, i)?, get3(e.ellipse_axis, i)?, get3(e.ellipse_ref, i)?, get(e.ellipse_x, i)?, get(e.ellipse_y, i)?)
+            (
+                get3(e.ellipse_center, i)?,
+                get3(e.ellipse_axis, i)?,
+                get3(e.ellipse_ref, i)?,
+                get(e.ellipse_x, i)?,
+                get(e.ellipse_y, i)?,
+            )
         };
         if circle && !circle_test_finds(k, &nurbs)? {
             return Err(bad("a circle NURBS SMLib's circle test rejects"));
         }
-        let domain = conic_domain_of_nurbs(&nurbs, o, &mut z, &mut x, rx, ry).ok_or_else(|| bad("a conic NURBS off its conic"))?;
-        let opts = EllipseOptions { dim: 3, nurb: Some(&nurbs), inside_out: false };
+        let domain = conic_domain_of_nurbs(&nurbs, o, &mut z, &mut x, rx, ry)
+            .ok_or_else(|| bad("a conic NURBS off its conic"))?;
+        let opts = EllipseOptions {
+            dim: 3,
+            nurb: Some(&nurbs),
+            inside_out: false,
+        };
         if circle {
-            let cir = Ellipse::new_circle(k, o, x, z.cross(x), domain, rx, &opts).map_err(sc("SmCircle::SmCircle"))?;
+            let cir = Ellipse::new_circle(k, o, x, z.cross(x), domain, rx, &opts)
+                .map_err(sc("SmCircle::SmCircle"))?;
             let kept = nurb_of(cir.base())?;
-            if !nurbs.gw_nurb().is_some_and(|want| same_nurbs_curve(want, kept)) {
+            if !nurbs
+                .gw_nurb()
+                .is_some_and(|want| same_nurbs_curve(want, kept))
+            {
                 return Err(bad("a circle that does not keep its NURBS"));
             }
             return Ok(Curve::from(cir));
         }
-        let el = Ellipse::new(k, o, x, z.cross(x), domain, rx, ry, &opts).map_err(sc("SmEllipse::SmEllipse"))?;
+        let el = Ellipse::new(k, o, x, z.cross(x), domain, rx, ry, &opts)
+            .map_err(sc("SmEllipse::SmEllipse"))?;
         return Ok(Curve::from(el));
     }
     if ty == CURVE_NURBS_I {
@@ -2199,13 +2764,33 @@ fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, 
         let i = c.circle;
         c.circle += 1;
         let r = get(e.circle_radius, i)?;
-        return build_analytic_edge_curve(k, ty, d_min, d_max, get3(e.circle_center, i)?, get3(e.circle_axis, i)?, get3(e.circle_ref, i)?, r, r);
+        return build_analytic_edge_curve(
+            k,
+            ty,
+            d_min,
+            d_max,
+            get3(e.circle_center, i)?,
+            get3(e.circle_axis, i)?,
+            get3(e.circle_ref, i)?,
+            r,
+            r,
+        );
     }
     if ty == CURVE_LINE_I {
         let i = c.line;
         c.line += 1;
         let zero = Vec3::new(0.0, 0.0, 0.0);
-        return build_analytic_edge_curve(k, ty, d_min, d_max, get3(e.line_origin, i)?, get3(e.line_direction, i)?, zero, 0.0, 0.0);
+        return build_analytic_edge_curve(
+            k,
+            ty,
+            d_min,
+            d_max,
+            get3(e.line_origin, i)?,
+            get3(e.line_direction, i)?,
+            zero,
+            0.0,
+            0.0,
+        );
     }
     let i = c.ellipse;
     c.ellipse += 1;
@@ -2233,7 +2818,14 @@ fn conic_match_tol(r1: f64, r2: f64, a: Point3, b: Point3) -> f64 {
 /// `ConicDomainOfNurbs`: the domain in degrees of the conic (centre `o`, axis `z`, reference `x`,
 /// radii `rx`, `ry`) the NURBS traces, `z` and `x` made an orthonormal frame; `None` when a point
 /// is off that conic by more than [`conic_match_tol`] or the NURBS turns clockwise about `z`.
-fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut Vec3, rx: f64, ry: f64) -> Option<Extent1d> {
+fn conic_domain_of_nurbs(
+    nurbs: &BSplineCurve,
+    o: Point3,
+    z: &mut Vec3,
+    x: &mut Vec3,
+    rx: f64,
+    ry: f64,
+) -> Option<Extent1d> {
     *z = z.unitize().ok()?;
     *x = (*x - *z * x.dot(*z)).unitize().ok()?;
     if !(rx > 0.0 && ry > 0.0) {
@@ -2241,7 +2833,12 @@ fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut 
     }
     let y = z.cross(*x);
     let ivl = nurbs.natural_interval();
-    let tol = conic_match_tol(rx, ry, nurbs.evaluate_point(ivl.min()).ok()?, nurbs.evaluate_point(ivl.max()).ok()?);
+    let tol = conic_match_tol(
+        rx,
+        ry,
+        nurbs.evaluate_point(ivl.min()).ok()?,
+        nurbs.evaluate_point(ivl.max()).ok()?,
+    );
     let angle = |t: f64| -> Option<f64> {
         let p = nurbs.evaluate_point(t).ok()?;
         let d = p - o;
@@ -2265,7 +2862,11 @@ fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut 
     if sweep <= 1e-9 {
         sweep = 360.0;
     }
-    if a0 + sweep > 360.0 { Some(Extent1d::from_raw(a0 - 360.0, a0 - 360.0 + sweep)) } else { Some(Extent1d::from_raw(a0, a0 + sweep)) }
+    if a0 + sweep > 360.0 {
+        Some(Extent1d::from_raw(a0 - 360.0, a0 - 360.0 + sweep))
+    } else {
+        Some(Extent1d::from_raw(a0, a0 + sweep))
+    }
 }
 
 /// `std::remainder`: `x - n * y` with `n` the integer nearest `x / y`, ties to even.
@@ -2321,7 +2922,10 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
     let mut point = 0usize;
     for i in 0..s.shells {
         let mut sd = ShellData::default();
-        let (n_fu, n_we) = (get(f.i(SHELL_FACEUSE_COUNT), i)? as u64, get(f.i(SHELL_WIRE_EDGE_COUNT), i)? as u64);
+        let (n_fu, n_we) = (
+            get(f.i(SHELL_FACEUSE_COUNT), i)? as u64,
+            get(f.i(SHELL_WIRE_EDGE_COUNT), i)? as u64,
+        );
         sd.shell_type = if n_fu > 0 {
             0
         } else if n_we > 0 {
@@ -2377,19 +2981,33 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
     // Faces and their surfaces
     let mut start_loop = 0u64;
     let mut nurbs_cursor = Cursor::default();
-    let (mut i_sphere, mut i_plane, mut i_cyl, mut i_cone, mut i_torus, mut i_ball) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut i_sphere, mut i_plane, mut i_cyl, mut i_cone, mut i_torus, mut i_ball) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for i in 0..s.faces {
         let ty = get(f.i(FACE_SURFACE_TYPE), i)?;
         let form = ty != SURFACE_NURBS_I && ty != SURFACE_BALL_PATCH_I && face_has_nurbs(f, i);
         // "rectangular" -> TRUE; "general" -> UNSURE (not determined)
-        let rectangular = if get(f.i(FACE_TRIM_TYPE), i)? == 1 { 1 } else { UNSURE };
+        let rectangular = if get(f.i(FACE_TRIM_TYPE), i)? == 1 {
+            1
+        } else {
+            UNSURE
+        };
         let r = f.r(FACE_RANGE);
-        let (mut u0, mut v0, mut u1, mut v1) = (get(r, 4 * i)?, get(r, 4 * i + 1)?, get(r, 4 * i + 2)?, get(r, 4 * i + 3)?);
+        let (mut u0, mut v0, mut u1, mut v1) = (
+            get(r, 4 * i)?,
+            get(r, 4 * i + 1)?,
+            get(r, 4 * i + 2)?,
+            get(r, 4 * i + 3)?,
+        );
         // analytic angles: radians to SMLib's degrees (a NURBS form's range is its own)
         if !form {
             if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
-                (u0, v0, u1, v1) =
-                    (radians_to_smlib_degrees(u0), radians_to_smlib_degrees(v0), radians_to_smlib_degrees(u1), radians_to_smlib_degrees(v1));
+                (u0, v0, u1, v1) = (
+                    radians_to_smlib_degrees(u0),
+                    radians_to_smlib_degrees(v0),
+                    radians_to_smlib_degrees(u1),
+                    radians_to_smlib_degrees(v1),
+                );
             } else if ty == SURFACE_CYLINDER_I || ty == SURFACE_CONE_I {
                 (u0, u1) = (radians_to_smlib_degrees(u0), radians_to_smlib_degrees(u1));
             }
@@ -2421,7 +3039,9 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     None => found,
                 }
             } else if ty == SURFACE_CONE_I {
-                found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()?
+                found
+                    .map(|cone| cone_on_its_form(k, &nurbs, cone))
+                    .transpose()?
             } else {
                 found
             };
@@ -2433,24 +3053,46 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
                 // arrays' own numbers are not proved on the form.
                 None if ty == SURFACE_CONE_I || ty == SURFACE_TORUS_I => Surface::from(nurbs),
-                None => return Err(Error::Solidcore(format!("flat arrays: face {i}: a NURBS form that is not its analytic surface"))),
+                None => {
+                    return Err(Error::Solidcore(format!(
+                        "flat arrays: face {i}: a NURBS form that is not its analytic surface"
+                    )))
+                }
             }
         } else if ty == SURFACE_SPHERE_I {
             let j = i_sphere;
             i_sphere += 1;
-            let p = placement(get3(f.r(FACE_SPHERE_CENTER), j)?, get3(f.r(FACE_SPHERE_AXIS), j)?, get3(f.r(FACE_SPHERE_REF_DIRECTION), j)?)?;
-            Surface::from(Sphere::create_canonical(k, &p, get(f.r(FACE_SPHERE_RADIUS), j)?).map_err(sc("SmSphere::CreateCanonical"))?)
+            let p = placement(
+                get3(f.r(FACE_SPHERE_CENTER), j)?,
+                get3(f.r(FACE_SPHERE_AXIS), j)?,
+                get3(f.r(FACE_SPHERE_REF_DIRECTION), j)?,
+            )?;
+            Surface::from(
+                Sphere::create_canonical(k, &p, get(f.r(FACE_SPHERE_RADIUS), j)?)
+                    .map_err(sc("SmSphere::CreateCanonical"))?,
+            )
         } else if ty == SURFACE_PLANE_I {
             let j = i_plane;
             i_plane += 1;
-            let p = placement(get3(f.r(FACE_PLANE_ORIGIN), j)?, get3(f.r(FACE_PLANE_AXIS), j)?, get3(f.r(FACE_PLANE_REF_DIRECTION), j)?)?;
+            let p = placement(
+                get3(f.r(FACE_PLANE_ORIGIN), j)?,
+                get3(f.r(FACE_PLANE_AXIS), j)?,
+                get3(f.r(FACE_PLANE_REF_DIRECTION), j)?,
+            )?;
             // its domain is restricted below without changing its parameterisation
             Surface::from(Plane::create_canonical(&p).map_err(sc("SmPlane::CreateCanonical"))?)
         } else if ty == SURFACE_CYLINDER_I {
             let j = i_cyl;
             i_cyl += 1;
-            let p = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
-            Surface::from(Cone::create_canonical_cylinder(k, &p, get(f.r(FACE_CYLINDER_RADIUS), j)?).map_err(sc("SmCylinder::CreateCanonical"))?)
+            let p = placement(
+                get3(f.r(FACE_CYLINDER_ORIGIN), j)?,
+                get3(f.r(FACE_CYLINDER_AXIS), j)?,
+                get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?,
+            )?;
+            Surface::from(
+                Cone::create_canonical_cylinder(k, &p, get(f.r(FACE_CYLINDER_RADIUS), j)?)
+                    .map_err(sc("SmCylinder::CreateCanonical"))?,
+            )
         } else if ty == SURFACE_CONE_I {
             let j = i_cone;
             i_cone += 1;
@@ -2463,7 +3105,12 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             if semi < 0.0 {
                 semi = -semi;
                 z = Vec3::new(-z.x, -z.y, -z.z);
-                domain = extent2d(-domain.u_max(), -domain.v_max(), -domain.u_min(), -domain.v_min())?;
+                domain = extent2d(
+                    -domain.u_max(),
+                    -domain.v_max(),
+                    -domain.u_min(),
+                    -domain.v_min(),
+                )?;
             }
             let mut cone = None;
             if domain.is_bounded() {
@@ -2476,30 +3123,58 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     origin += z * vmin;
                     let p = placement(origin, z, x)?;
                     cone = Some(
-                        Cone::create_canonical(k, &p, bottom.max(0.0), top.max(0.0), height, false, false).map_err(sc("SmCone::CreateCanonical")),
+                        Cone::create_canonical(
+                            k,
+                            &p,
+                            bottom.max(0.0),
+                            top.max(0.0),
+                            height,
+                            false,
+                            false,
+                        )
+                        .map_err(sc("SmCone::CreateCanonical")),
                     );
                     domain = extent2d(domain.u_min(), 0.0, domain.u_max(), height)?;
                 }
             } else {
                 let p = placement(origin, z, x)?;
-                cone = Some(Cone::create_canonical_with_semi_angle(k, &p, radius, semi, None, false, false).map_err(sc("SmCone::CreateCanonical")));
+                cone = Some(
+                    Cone::create_canonical_with_semi_angle(k, &p, radius, semi, None, false, false)
+                        .map_err(sc("SmCone::CreateCanonical")),
+                );
             }
             Surface::from(cone.ok_or_else(|| bad("a cone segment through its apex"))??)
         } else if ty == SURFACE_TORUS_I {
             let j = i_torus;
             i_torus += 1;
-            let p = placement(get3(f.r(FACE_TORUS_ORIGIN), j)?, get3(f.r(FACE_TORUS_AXIS), j)?, get3(f.r(FACE_TORUS_REF_DIRECTION), j)?)?;
-            let (major, minor) = (get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?, get(f.r(FACE_TORUS_MINOR_RADIUS), j)?);
-            Surface::from(Torus::create_canonical(k, &p, major, minor, TorusOptions::default(), None).map_err(sc("SmTorus::CreateCanonical"))?)
+            let p = placement(
+                get3(f.r(FACE_TORUS_ORIGIN), j)?,
+                get3(f.r(FACE_TORUS_AXIS), j)?,
+                get3(f.r(FACE_TORUS_REF_DIRECTION), j)?,
+            )?;
+            let (major, minor) = (
+                get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?,
+                get(f.r(FACE_TORUS_MINOR_RADIUS), j)?,
+            );
+            Surface::from(
+                Torus::create_canonical(k, &p, major, minor, TorusOptions::default(), None)
+                    .map_err(sc("SmTorus::CreateCanonical"))?,
+            )
         } else if ty == SURFACE_BALL_PATCH_I {
             // its net, on the sphere of its definition (`SmBallPatch::Create`)
             let j = i_ball;
             i_ball += 1;
             let net = bspline_surface_3d(f, &mut nurbs_cursor)?;
             let reals = f.r(FACE_DEFINITION_REALS);
-            let at = |c: usize| j.checked_mul(4).and_then(|x| x.checked_add(c)).map_or_else(|| Err(bad("index past its array")), |x| get(reals, x));
+            let at = |c: usize| {
+                j.checked_mul(4)
+                    .and_then(|x| x.checked_add(c))
+                    .map_or_else(|| Err(bad("index past its array")), |x| get(reals, x))
+            };
             let (centre, radius) = (Point3::new(at(0)?, at(1)?, at(2)?), at(3)?);
-            Surface::from(BallPatch::create(&net, centre, radius).map_err(sc("SmBallPatch::Create"))?)
+            Surface::from(
+                BallPatch::create(&net, centre, radius).map_err(sc("SmBallPatch::Create"))?,
+            )
         } else {
             Surface::from(bspline_surface_3d(f, &mut nurbs_cursor)?)
         };
@@ -2507,11 +3182,23 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         // An analytic surface over its STEP range, and the face's domain its NURBS image (the
         // natural domain the topology build intersects with).
         if ty != SURFACE_NURBS_I && ty != SURFACE_BALL_PATCH_I && !form && domain.is_bounded() {
-            surface.adjust_step_uv_domain(k, &domain).map_err(sc("AdjustSTEPUVDomain"))?;
-            let nurbs_domain = surface.convert_domain_from_step_to_nurbs(k, &domain).map_err(sc("ConvertDomainFromSTEPToNURBS"))?;
-            fd.uv_domain = extent2d(nurbs_domain.u_min(), nurbs_domain.v_min(), nurbs_domain.u_max(), nurbs_domain.v_max())?;
+            surface
+                .adjust_step_uv_domain(k, &domain)
+                .map_err(sc("AdjustSTEPUVDomain"))?;
+            let nurbs_domain = surface
+                .convert_domain_from_step_to_nurbs(k, &domain)
+                .map_err(sc("ConvertDomainFromSTEPToNURBS"))?;
+            fd.uv_domain = extent2d(
+                nurbs_domain.u_min(),
+                nurbs_domain.v_min(),
+                nurbs_domain.u_max(),
+                nurbs_domain.v_max(),
+            )?;
         }
-        d.surfaces.push(Keyed { key: key(), object: surface });
+        d.surfaces.push(Keyed {
+            key: key(),
+            object: surface,
+        });
         start_loop += fd.num_loops;
         d.faces.push(fd);
     }
@@ -2524,7 +3211,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
     {
         let mut next_eu = n_wire;
         let (mut eu, mut face) = (0usize, 0usize);
-        let mut face_loop_end = if s.faces > 0 { get(f.i(FACE_LOOP_COUNT), 0)? as usize } else { 0 };
+        let mut face_loop_end = if s.faces > 0 {
+            get(f.i(FACE_LOOP_COUNT), 0)? as usize
+        } else {
+            0
+        };
         for l in 0..s.loops {
             while l >= face_loop_end && face + 1 < s.faces {
                 face += 1;
@@ -2562,7 +3253,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         let next_index = (n_wire as i64) + next as i64;
         let this_top = get(eu_entry, kk)? == 1;
         let next_top = get(eu_entry, next)? == 1;
-        let next_flag = if next_top { next_index } else { -next_index - 1 };
+        let next_flag = if next_top {
+            next_index
+        } else {
+            -next_index - 1
+        };
         let same = get(f.i(EDGEUSE_ORIENTATION), kk)? == 1;
         let mut eu = EuData::default();
         eu.eu_type = 0;
@@ -2581,13 +3276,24 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         }
         eu.uv_curve = NO_OBJECT;
         if s.uv_curves {
-            if let Some(trim) = bspline_curve_2d(f, &mut uv_cursor, kk, face_has_nurbs(f, get(&eu_face, kk)?), same)? {
+            if let Some(trim) = bspline_curve_2d(
+                f,
+                &mut uv_cursor,
+                kk,
+                face_has_nurbs(f, get(&eu_face, kk)?),
+                same,
+            )? {
                 eu.uv_curve = d.uv_curves.len() as u64;
-                d.uv_curves.push(Keyed { key: key(), object: Curve::from(trim) });
+                d.uv_curves.push(Keyed {
+                    key: key(),
+                    object: Curve::from(trim),
+                });
             }
         }
         // the primary edgeuse is the first on the radial list (its mate the second)
-        let slot = prim_eu.get_mut(index_u64(eu.edge)?).ok_or_else(|| bad("edgeuse edge"))?;
+        let slot = prim_eu
+            .get_mut(index_u64(eu.edge)?)
+            .ok_or_else(|| bad("edgeuse edge"))?;
         if *slot == NO_OBJECT as i64 {
             *slot = if this_top { here } else { -here - 1 };
         }
@@ -2595,13 +3301,24 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
     }
 
     // Edges, then wire edges
-    for (family, n, offset) in [(&EDGES, s.edges, 0u64), (&WIRE_EDGES, s.wire_edges, n_edges)] {
+    for (family, n, offset) in [
+        (&EDGES, s.edges, 0u64),
+        (&WIRE_EDGES, s.wire_edges, n_edges),
+    ] {
         let e = EdgeIn::new(f, family);
-        let tolerances = if offset == 0 { f.r(EDGE_TOLERANCE) } else { &[] };
+        let tolerances = if offset == 0 {
+            f.r(EDGE_TOLERANCE)
+        } else {
+            &[]
+        };
         let mut c = Cursor::default();
         for i in 0..n {
             let mut ed = EdgeData::default();
-            ed.zone_tol_3d = if tolerances.is_empty() { zone } else { get(tolerances, i)? / 2.0 };
+            ed.zone_tol_3d = if tolerances.is_empty() {
+                zone
+            } else {
+                get(tolerances, i)? / 2.0
+            };
             let ty = get(e.ty, i)?;
             let form = has_form(e.form, i);
             let (mut lo, mut hi) = (get(e.range, 2 * i)?, get(e.range, 2 * i + 1)?);
@@ -2617,10 +3334,17 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             ed.start_vertex = n_point + get(e.vertices, 2 * i)? as u64;
             ed.end_vertex = n_point + get(e.vertices, 2 * i + 1)? as u64;
             // a wire edge's edgeuse index is its index among the wire edges
-            ed.prim_eu = if offset == 0 { get(&prim_eu, i)? } else { i as i64 };
+            ed.prim_eu = if offset == 0 {
+                get(&prim_eu, i)?
+            } else {
+                i as i64
+            };
             undefined(&mut ed.topology);
             let curve = make_edge_curve(k, ty, lo, hi, &e, &mut c, form)?;
-            d.curves_3d.push(Keyed { key: key(), object: curve });
+            d.curves_3d.push(Keyed {
+                key: key(),
+                object: curve,
+            });
             d.edges.push(ed);
         }
     }
@@ -2646,7 +3370,13 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
 /// each crossing between the kernels spread the largest over the whole body. Each written edge or
 /// vertex tolerance is at least the B-rep's and its faces' (`ZoneTolWithFaces`), so the B-rep's is
 /// at most the least of them and a face's at most the least of its edges' and loop vertices'.
-fn own_tolerances(d: &mut BrepData, f: &In<'_>, eu_face: &[usize], loop_vertices: &[(usize, u64)], n_point: u64) -> Result<()> {
+fn own_tolerances(
+    d: &mut BrepData,
+    f: &In<'_>,
+    eu_face: &[usize],
+    loop_vertices: &[(usize, u64)],
+    n_point: u64,
+) -> Result<()> {
     if f.r(EDGE_TOLERANCE).is_empty() || f.r(VERTEX_TOLERANCE).is_empty() {
         return Ok(());
     }
@@ -2659,14 +3389,36 @@ fn own_tolerances(d: &mut BrepData, f: &In<'_>, eu_face: &[usize], loop_vertices
     };
     for (kk, &face) in eu_face.iter().enumerate() {
         let edge = index_u64(get(f.i(EDGEUSE_EDGE), kk)? as u64)?;
-        lower(face, d.edges.get(edge).ok_or_else(|| bad("edgeuse edge"))?.zone_tol_3d)?;
+        lower(
+            face,
+            d.edges
+                .get(edge)
+                .ok_or_else(|| bad("edgeuse edge"))?
+                .zone_tol_3d,
+        )?;
     }
     for &(face, vertex) in loop_vertices {
-        lower(face, d.vertices.get(index_u64(vertex)?).ok_or_else(|| bad("loop vertex"))?.zone_tol_3d)?;
+        lower(
+            face,
+            d.vertices
+                .get(index_u64(vertex)?)
+                .ok_or_else(|| bad("loop vertex"))?
+                .zone_tol_3d,
+        )?;
     }
     let face_edges = d.edges.len().min(f.r(EDGE_TOLERANCE).len());
-    let own_vertices = d.vertices.iter().skip(index_u64(n_point)?).map(|v| v.zone_tol_3d);
-    let least = d.edges.iter().take(face_edges).map(|e| e.zone_tol_3d).chain(own_vertices).fold(zone, f64::min);
+    let own_vertices = d
+        .vertices
+        .iter()
+        .skip(index_u64(n_point)?)
+        .map(|v| v.zone_tol_3d);
+    let least = d
+        .edges
+        .iter()
+        .take(face_edges)
+        .map(|e| e.zone_tol_3d)
+        .chain(own_vertices)
+        .fold(zone, f64::min);
     if !(least.is_finite() && least > 0.0) {
         return Ok(());
     }
@@ -2694,23 +3446,45 @@ pub(crate) fn from_arrays(a: &Arrays) -> Result<Body> {
 }
 
 /// Reuse an enclosing shell order only for trusted arrays exported from a checked body.
-pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<(Body, bool)> {
+pub(crate) fn from_arrays_with_shell_order(
+    a: &Arrays,
+    shell_order_proven: bool,
+) -> Result<(Body, bool)> {
     let f = In(a);
-    let s = validate(&f).ok_or(Error::Record(crate::isolated::import::Unsupported::Invalid("flat arrays")))?;
-    let (b, proven) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
+    let s = validate(&f).ok_or(Error::Record(
+        crate::isolated::import::Unsupported::Invalid("flat arrays"),
+    ))?;
+    let (b, proven) = run("BrepFromFlat", |k| {
+        Ok(brep_from_flat(k, &f, &s, shell_order_proven))
+    })??;
     Ok((Body::from_kernel(b), proven))
 }
 
-fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool)> {
+fn brep_from_flat(
+    k: &mut Kernel,
+    f: &In<'_>,
+    s: &Shape,
+    shell_order_proven: bool,
+) -> Result<(Brep, bool)> {
     let mut data = flat_to_brep_data(k, f, s)?;
     // no heal for B-reps SMLib wrote
     let trusted = f.i(SOURCE).first() == Some(&1);
-    data.set_healer_version(if trusted { HEALER_VERSION } else { HEALER_VERSION - 2 });
+    data.set_healer_version(if trusted {
+        HEALER_VERSION
+    } else {
+        HEALER_VERSION - 2
+    });
     let mut b = Brep::new_with_infinite_region().map_err(sc("SmBrep::SmBrep"))?;
     let mut store = AttributeStore::default();
     let mut records = NotifyRecords::new();
     let next_key = (data.uv_curves.len() + data.curves_3d.len() + data.surfaces.len()) as u64 + 1;
-    let mut env = TopologyEnv { all_attributes: &[], attributes: &mut store, key_of: &key_of, records: &mut records, next_key };
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut store,
+        key_of: &key_of,
+        records: &mut records,
+        next_key,
+    };
     let options = MakeTopologyOptions {
         make_uv_trim_curves: false,
         add_analytics: false,
@@ -2719,7 +3493,8 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
         always_heal: false,
         healer_enabled: true,
     };
-    make_topology_from_data(k, &mut b, &mut data, &mut env, options).map_err(sc("SmBrep::MakeTopologyFromData"))?;
+    make_topology_from_data(k, &mut b, &mut data, &mut env, options)
+        .map_err(sc("SmBrep::MakeTopologyFromData"))?;
     // Trusted data keeps its region shell lists verbatim (build_regions appends them in
     // order). Other data can go through the healer before the order is checked.
     let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
@@ -2791,7 +3566,10 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(bad("too many shells to order (SmShell::IsInnerShellOf)"));
                 }
-                if shell::is_inner_shell_of(k, b, s, Some(candidate)).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
+                if shell::is_inner_shell_of(k, b, s, Some(candidate))
+                    .map_err(sc("SmShell::IsInnerShellOf"))?
+                    != shell::SM_TRUE
+                {
                     encloses = false;
                     break;
                 }
@@ -2820,7 +3598,11 @@ mod tests {
     /// rational curves keep every homogeneous weight (#20422).
     #[test]
     fn clamped_polynomial_bspline_curves_import_as_non_rational() {
-        let pts3 = [Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 2.0, 0.0), Point3::new(2.0, 0.0, 1.0)];
+        let pts3 = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(2.0, 0.0, 1.0),
+        ];
         let clamped = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let poly3 = bspline_curve_from_arrays(&pts3, &[1.0; 3], &clamped, 2, 3).unwrap();
         let nurb = poly3.gw_nurb().unwrap();
@@ -2828,16 +3610,40 @@ mod tests {
 
         let unclamped = [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0];
         let poly_unclamped = bspline_curve_from_arrays(&pts3, &[1.0; 3], &unclamped, 2, 3).unwrap();
-        assert!(poly_unclamped.gw_nurb().unwrap().cpts().iter().all(|p| p.w == NOW));
+        assert!(poly_unclamped
+            .gw_nurb()
+            .unwrap()
+            .cpts()
+            .iter()
+            .all(|p| p.w == NOW));
 
         let pts2 = [Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 2.0, 0.0)];
-        let poly2 = bspline_curve_from_arrays(&pts2, &[1.0, 1.0], &[0.0, 0.0, 1.0, 1.0], 1, 2).unwrap();
-        assert!(poly2.gw_nurb().unwrap().cpts().iter().all(|p| p.w == NOW && p.z == NOZ));
+        let poly2 =
+            bspline_curve_from_arrays(&pts2, &[1.0, 1.0], &[0.0, 0.0, 1.0, 1.0], 1, 2).unwrap();
+        assert!(poly2
+            .gw_nurb()
+            .unwrap()
+            .cpts()
+            .iter()
+            .all(|p| p.w == NOW && p.z == NOZ));
 
         let w = std::f64::consts::FRAC_1_SQRT_2;
-        let arc = [Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, 1.0, 0.0), Point3::new(0.0, 1.0, 0.0)];
+        let arc = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
         let rat = bspline_curve_from_arrays(&arc, &[1.0, w, 1.0], &clamped, 2, 3).unwrap();
-        let got: Vec<[f64; 4]> = rat.gw_nurb().unwrap().cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
-        assert_eq!(got, vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]]);
+        let got: Vec<[f64; 4]> = rat
+            .gw_nurb()
+            .unwrap()
+            .cpts()
+            .iter()
+            .map(|p| [p.x, p.y, p.z, p.w])
+            .collect();
+        assert_eq!(
+            got,
+            vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]]
+        );
     }
 }

@@ -11,12 +11,16 @@ const OP: &str = "region_inward_bound";
 pub const REFUSED_OUTLINE: &str = "the outline is not finite or not a curve the bound covers";
 
 fn refused() -> Error {
-    Error::Refused { operation: OP, reason: REFUSED_OUTLINE }
+    Error::Refused {
+        operation: OP,
+        reason: REFUSED_OUTLINE,
+    }
 }
 
 fn inward(region: &Region2, at: Vec2, dx: Ivl, dy: Ivl) -> Result<f64> {
     let mut lo = f64::INFINITY;
-    let project = |p: Vec2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
+    let project =
+        |p: Vec2| (Ivl::from(p.x) - Ivl::from(at.x)) * dx + (Ivl::from(p.y) - Ivl::from(at.y)) * dy;
     let extend = |p: Vec2| {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Err(refused());
@@ -32,7 +36,12 @@ fn inward(region: &Region2, at: Vec2, dx: Ivl, dy: Ivl) -> Result<f64> {
             Seg2::Line { a, b } => {
                 lo = lo.min(extend(a)?).min(extend(b)?);
             }
-            Seg2::Arc { center, radius, start, sweep } => {
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
                 if !radius.is_finite() || !start.is_finite() || !sweep.is_finite() {
                     return Err(refused());
                 }
@@ -84,7 +93,17 @@ pub fn region_inward_bound(region: &Region2, at: Vec2, dx: f64, dy: f64) -> Resu
 ///
 /// # Errors
 /// As [`region_inward_bound`].
-pub fn region_inward_bound_dotted(region: &Region2, at: Vec2, x: [f64; 3], y: [f64; 3], radial: [f64; 3]) -> Result<f64> {
-    let dot = |v: [f64; 3]| Ivl::from(v[0]) * Ivl::from(radial[0]) + Ivl::from(v[1]) * Ivl::from(radial[1]) + Ivl::from(v[2]) * Ivl::from(radial[2]);
+pub fn region_inward_bound_dotted(
+    region: &Region2,
+    at: Vec2,
+    x: [f64; 3],
+    y: [f64; 3],
+    radial: [f64; 3],
+) -> Result<f64> {
+    let dot = |v: [f64; 3]| {
+        Ivl::from(v[0]) * Ivl::from(radial[0])
+            + Ivl::from(v[1]) * Ivl::from(radial[1])
+            + Ivl::from(v[2]) * Ivl::from(radial[2])
+    };
     inward(region, at, dot(x), dot(y))
 }

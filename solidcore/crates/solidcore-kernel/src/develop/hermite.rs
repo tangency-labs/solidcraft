@@ -23,7 +23,7 @@
 //! stack, at most `MAX_PIECES` pieces.
 
 use crate::eval::query::bezier_spans;
-use crate::eval::vec::{VecExt, v3};
+use crate::eval::vec::{v3, VecExt};
 use crate::eval::{Curve, Frame};
 use crate::math::det;
 use crate::math::{Vec2, Vec3};
@@ -70,27 +70,43 @@ struct Hom {
 }
 
 impl Hom {
-    const ZERO: Hom = Hom { xyz: Vec3::ZERO, w: 0.0 };
+    const ZERO: Hom = Hom {
+        xyz: Vec3::ZERO,
+        w: 0.0,
+    };
 
     /// The record's `[x w, y w, z w, w]`.
     fn of([x, y, z, w]: [f64; 4]) -> Hom {
-        Hom { xyz: Vec3::new(x, y, z), w }
+        Hom {
+            xyz: Vec3::new(x, y, z),
+            w,
+        }
     }
 
     /// The point it weights, where its weight can be divided by and the point is finite.
     fn point(self) -> Option<Vec3> {
-        let p = Vec3::new(self.xyz.x / self.w, self.xyz.y / self.w, self.xyz.z / self.w);
+        let p = Vec3::new(
+            self.xyz.x / self.w,
+            self.xyz.y / self.w,
+            self.xyz.z / self.w,
+        );
         (self.w.abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
     }
 
     /// The point a fraction `u` of the way to `o`.
     fn lerp(self, o: Hom, u: f64) -> Hom {
-        Hom { xyz: self.xyz * (1.0 - u) + o.xyz * u, w: self.w * (1.0 - u) + o.w * u }
+        Hom {
+            xyz: self.xyz * (1.0 - u) + o.xyz * u,
+            w: self.w * (1.0 - u) + o.w * u,
+        }
     }
 
     /// From this point to `o`, `k` times.
     fn toward(self, o: Hom, k: f64) -> Hom {
-        Hom { xyz: (o.xyz - self.xyz) * k, w: (o.w - self.w) * k }
+        Hom {
+            xyz: (o.xyz - self.xyz) * k,
+            w: (o.w - self.w) * k,
+        }
     }
 }
 
@@ -140,7 +156,11 @@ impl Smooth {
                     if let [first, second] = level.as_slice() {
                         rate = first.toward(*second, degree / width);
                     }
-                    level = level.iter().zip(level.iter().skip(1)).map(|(a, b)| a.lerp(*b, u)).collect();
+                    level = level
+                        .iter()
+                        .zip(level.iter().skip(1))
+                        .map(|(a, b)| a.lerp(*b, u))
+                        .collect();
                 }
                 let h = *level.first()?;
                 if !(h.w > 0.0) {
@@ -148,7 +168,10 @@ impl Smooth {
                 }
                 // The curve is the homogeneous point's `xyz / w`, its rate
                 // `(xyz′ w − xyz w′) / w²`.
-                (h.xyz * (1.0 / h.w), (rate.xyz * h.w - h.xyz * rate.w) * (1.0 / (h.w * h.w)))
+                (
+                    h.xyz * (1.0 / h.w),
+                    (rate.xyz * h.w - h.xyz * rate.w) * (1.0 / (h.w * h.w)),
+                )
             }
         };
         (p.is_finite() && d.is_finite()).then_some((p, d))
@@ -211,7 +234,10 @@ pub fn smooth_pieces(curve: &Curve, [a, b]: [f64; 2]) -> Option<Vec<Smooth>> {
     // The pieces run from `a` to `b`, each from where the one before ends.
     let covered = out.first().is_some_and(|s| s.span[0] == a)
         && out.last().is_some_and(|s| s.span[1] == b)
-        && out.iter().zip(out.iter().skip(1)).all(|(s, next)| s.span[1] == next.span[0]);
+        && out
+            .iter()
+            .zip(out.iter().skip(1))
+            .all(|(s, next)| s.span[1] == next.span[0]);
     let finite = |s: &Smooth| s.rates.iter().all(|r| r.is_finite()) && s.slack.is_finite();
     (covered && out.iter().all(finite)).then_some(out)
 }
@@ -230,9 +256,18 @@ fn line(p: Vec3, d: Vec3, from: f64, span: [f64; 2]) -> Smooth {
 
 /// A circle or an ellipse in `frame`, of `radii` along its axes, over `span`.
 fn conic(frame: &Frame, [rx, ry]: [f64; 2], span: [f64; 2]) -> Smooth {
-    let (o, x, y) = (v3(frame.origin), v3(frame.x_axis) * rx, v3(frame.y_axis) * ry);
+    let (o, x, y) = (
+        v3(frame.origin),
+        v3(frame.x_axis) * rx,
+        v3(frame.y_axis) * ry,
+    );
     let r = (x.len2().max(y.len2()) + x.dot(y).abs()).sqrt() * (1.0 + ROUNDING);
-    Smooth { span, form: Form::Conic { o, x, y }, rates: [r; 4], slack: ROUNDING * (o.len() + r) }
+    Smooth {
+        span,
+        form: Form::Conic { o, x, y },
+        rates: [r; 4],
+        slack: ROUNDING * (o.len() + r),
+    }
 }
 
 /// The spline on `knots` of homogeneous control points `ctrl`, cut into its Bézier pieces within
@@ -241,7 +276,10 @@ fn bezier(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Option<Vec<Smoo
     let degree = knots.len().checked_sub(ctrl.len() + 1)?;
     // The sizes knot insertion rounds within: the curve's longest weighted point and heaviest
     // weight (a fraction of the way between two points never lies past the larger).
-    let long = ctrl.iter().map(|&h| Hom::of(h).xyz.len()).fold(0.0, f64::max);
+    let long = ctrl
+        .iter()
+        .map(|&h| Hom::of(h).xyz.len())
+        .fold(0.0, f64::max);
     let heavy = ctrl.iter().map(|&[.., w]| w.abs()).fold(0.0, f64::max);
     let levels = 5.0 * degree as f64 * ROUNDING;
     let mut out = Vec::new();
@@ -254,7 +292,12 @@ fn bezier(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Option<Vec<Smoo
         let ctrl: Vec<Hom> = piece.into_iter().map(Hom::of).collect();
         let (rates, light, far) = bezier_rates(&ctrl, s1 - s0)?;
         let slack = levels * (long + far * heavy) / light * (1.0 + ROUNDING);
-        out.push(Smooth { span: [lo, hi], form: Form::Bezier { over, ctrl }, rates, slack });
+        out.push(Smooth {
+            span: [lo, hi],
+            form: Form::Bezier { over, ctrl },
+            rates,
+            slack,
+        });
     }
     Some(out)
 }
@@ -276,7 +319,10 @@ fn bezier_rates(ctrl: &[Hom], width: f64) -> Option<([f64; 4], f64, f64)> {
     let weighted: Vec<Vec3> = ctrl.iter().map(|h| h.xyz - c * h.w).collect();
     let weights: Vec<f64> = ctrl.iter().map(|h| h.w).collect();
     // The sizes the differences are made of, for their rounding.
-    let size = ctrl.iter().map(|h| h.xyz.len() + c.len() * h.w.abs()).fold(0.0, f64::max);
+    let size = ctrl
+        .iter()
+        .map(|h| h.xyz.len() + c.len() * h.w.abs())
+        .fold(0.0, f64::max);
     let heavy = weights.iter().map(|w| w.abs()).fold(0.0, f64::max);
     let light = weights.iter().copied().fold(f64::INFINITY, f64::min) - ROUNDING * heavy;
     let far = points.iter().map(|q| q.len()).fold(0.0, f64::max);
@@ -293,8 +339,16 @@ fn bezier_rates(ctrl: &[Hom], width: f64) -> Option<([f64; 4], f64, f64)> {
         if da.len() < 2 {
             break;
         }
-        da = da.iter().zip(da.iter().skip(1)).map(|(x, y)| *y - *x).collect();
-        dw = dw.iter().zip(dw.iter().skip(1)).map(|(x, y)| y - x).collect();
+        da = da
+            .iter()
+            .zip(da.iter().skip(1))
+            .map(|(x, y)| *y - *x)
+            .collect();
+        dw = dw
+            .iter()
+            .zip(dw.iter().skip(1))
+            .map(|(x, y)| y - x)
+            .collect();
         falling *= (p + 1 - k) as f64;
         let scale = falling / det::powi(width, k as i32);
         let spread = f64::from(1u32 << k) * ROUNDING;
@@ -314,7 +368,9 @@ fn bezier_rates(ctrl: &[Hom], width: f64) -> Option<([f64; 4], f64, f64)> {
         return None;
     };
     let out = [*d1, *d2, *d3, *d4];
-    out.iter().all(|x| x.is_finite()).then_some((out, light, far))
+    out.iter()
+        .all(|x| x.is_finite())
+        .then_some((out, light, far))
 }
 
 /// The binomial coefficient `C(k, j)`, `j ≤ k`.
@@ -329,7 +385,11 @@ fn choose(k: usize, j: usize) -> f64 {
 #[must_use]
 pub fn fourth(c: [f64; 4], g: [f64; 4]) -> f64 {
     let ([c1, c2, c3, c4], [g1, g2, g3, g4]) = (c, g);
-    (g1 * c4 + g2 * (4.0 * c1 * c3 + 3.0 * c2 * c2) + 6.0 * g3 * c1 * c1 * c2 + g4 * det::powi(c1, 4)) * (1.0 + ROUNDING)
+    (g1 * c4
+        + g2 * (4.0 * c1 * c3 + 3.0 * c2 * c2)
+        + 6.0 * g3 * c1 * c1 * c2
+        + g4 * det::powi(c1, 4))
+        * (1.0 + ROUNDING)
 }
 
 /// How far a cubic piece over a step `h` lies at most from the carried curve it follows, where
@@ -344,7 +404,11 @@ pub fn remainder(h: f64, fourth: f64) -> f64 {
 /// `t₁` lies from it (`None` where none is had over so long a step), and a step whose bound passes
 /// `tol` is halved. `None` where a step is still over it at `MAX_PIECES` pieces, or can't be
 /// halved any more.
-pub fn nodes(off: impl Fn(f64, f64) -> Option<f64>, [a, b]: [f64; 2], tol: f64) -> Option<Vec<f64>> {
+pub fn nodes(
+    off: impl Fn(f64, f64) -> Option<f64>,
+    [a, b]: [f64; 2],
+    tol: f64,
+) -> Option<Vec<f64>> {
     let mut out = vec![a];
     // The last pushed is looked at first: pushing the right half before the left keeps the
     // output in order.
@@ -369,15 +433,20 @@ pub fn nodes(off: impl Fn(f64, f64) -> Option<f64>, [a, b]: [f64; 2], tol: f64) 
 #[must_use]
 pub fn cubic(p0: Vec2, d0: Vec2, p3: Vec2, d3: Vec2, h: f64) -> Seg2 {
     let third = h / 3.0;
-    Seg2::Cubic { p0, p1: p0 + d0 * third, p2: p3 - d3 * third, p3 }
+    Seg2::Cubic {
+        p0,
+        p1: p0 + d0 * third,
+        p2: p3 - d3 * third,
+        p3,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
-    use super::{ROUNDING, cubic, fourth, nodes, remainder, smooth_pieces};
     use super::super::plane::Planar;
+    use super::{cubic, fourth, nodes, remainder, smooth_pieces, ROUNDING};
     use crate::eval::{Curve, Frame, Surface};
     use crate::math::{Vec2, Vec3};
     use crate::prism::profile::Seg2;
@@ -410,16 +479,23 @@ mod tests {
     fn a_quarter_circle_is_followed_by_cubic_pieces_within_their_bound() {
         let s = FRAC_1_SQRT_2;
         let curve = quarter();
-        let pieces = smooth_pieces(&curve, [0.0, 1.0]).unwrap_or_else(|| panic!("a rational quadratic is smooth"));
-        let [piece] = pieces.as_slice() else { panic!("one Bézier piece: {pieces:?}") };
+        let pieces = smooth_pieces(&curve, [0.0, 1.0])
+            .unwrap_or_else(|| panic!("a rational quadratic is smooth"));
+        let [piece] = pieces.as_slice() else {
+            panic!("one Bézier piece: {pieces:?}")
+        };
         let rates = piece.rates();
         for (got, want) in rates.iter().zip([4.11882, 12.2289, 50.865, 290.12]) {
             assert!((got - want).abs() < 1e-4 * want, "{rates:?}");
         }
         let f4 = fourth(rates, [1.0, 0.0, 0.0, 0.0]);
         let bound = remainder(1.0 / 32.0, f4);
-        assert!((bound - 7.21e-7).abs() < 1e-9 && remainder(1.0 / 16.0, f4) > 1e-5, "{bound}");
-        let ts = nodes(|t0, t1| Some(remainder(t1 - t0, f4)), [0.0, 1.0], 1e-5).unwrap_or_else(|| panic!("followed"));
+        assert!(
+            (bound - 7.21e-7).abs() < 1e-9 && remainder(1.0 / 16.0, f4) > 1e-5,
+            "{bound}"
+        );
+        let ts = nodes(|t0, t1| Some(remainder(t1 - t0, f4)), [0.0, 1.0], 1e-5)
+            .unwrap_or_else(|| panic!("followed"));
         assert_eq!(ts.len(), 33, "{ts:?}");
         let exact = |t: f64| {
             let (u, v) = ((1.0 - t) * (1.0 - t), t * t);
@@ -428,7 +504,9 @@ mod tests {
         };
         for w in ts.windows(2) {
             let [t0, t1] = [w[0], w[1]];
-            let (Some((p0, d0)), Some((p3, d3))) = (piece.at(t0), piece.at(t1)) else { panic!("{t0} {t1}") };
+            let (Some((p0, d0)), Some((p3, d3))) = (piece.at(t0), piece.at(t1)) else {
+                panic!("{t0} {t1}")
+            };
             let flat = |p: Vec3| Vec2::new(p.x, p.y);
             let seg = cubic(flat(p0), flat(d0), flat(p3), flat(d3), t1 - t0);
             assert!(matches!(seg, Seg2::Cubic { .. }));
@@ -436,7 +514,11 @@ mod tests {
                 let u = f64::from(i) / 8.0;
                 let q = seg.point_at(u);
                 let off = q.dist(exact(t0 + u * (t1 - t0)));
-                assert!(off <= bound && (q.len() - 1.0).abs() <= bound, "at {t0} + {u}: {off}, {}", q.len());
+                assert!(
+                    off <= bound && (q.len() - 1.0).abs() <= bound,
+                    "at {t0} + {u}: {off}, {}",
+                    q.len()
+                );
             }
         }
     }
@@ -444,10 +526,20 @@ mod tests {
     /// A traced intersection holds no derivatives: it has no smooth pieces to follow.
     #[test]
     fn a_traced_intersection_has_no_smooth_pieces() {
-        let leader = Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] };
-        let plane = |n: [f64; 3]| Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: n };
+        let leader = Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [1.0, 0.0, 0.0],
+        };
+        let plane = |n: [f64; 3]| Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: n,
+        };
         let traced = Curve::SurfaceIntersection {
-            surfaces: [Box::new(plane([0.0, 1.0, 0.0])), Box::new(plane([0.0, 0.0, 1.0]))],
+            surfaces: [
+                Box::new(plane([0.0, 1.0, 0.0])),
+                Box::new(plane([0.0, 0.0, 1.0])),
+            ],
             leader: Box::new(leader),
             tolerance: 1e-6,
         };
@@ -465,18 +557,38 @@ mod tests {
     #[test]
     fn a_pieces_slack_is_the_rounding_of_reading_it() {
         let near = |got: f64, want: f64| (got - want).abs() <= 1e-9 * want;
-        let line = Curve::Line { start: [1.0, 2.0, 2.0], end: [4.0, 6.0, 2.0] };
+        let line = Curve::Line {
+            start: [1.0, 2.0, 2.0],
+            end: [4.0, 6.0, 2.0],
+        };
         let pieces = smooth_pieces(&line, [0.0, 1.0]).unwrap_or_else(|| panic!("a line"));
-        let [piece] = pieces.as_slice() else { panic!("one piece: {pieces:?}") };
+        let [piece] = pieces.as_slice() else {
+            panic!("one piece: {pieces:?}")
+        };
         assert!(near(piece.slack(), 8.0 * ROUNDING), "{}", piece.slack());
-        let circle = Curve::Circle { frame: Frame { origin: [0.0, 3.0, 4.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 2.0 };
+        let circle = Curve::Circle {
+            frame: Frame {
+                origin: [0.0, 3.0, 4.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 2.0,
+        };
         let pieces = smooth_pieces(&circle, [0.0, 1.0]).unwrap_or_else(|| panic!("a circle"));
-        let [piece] = pieces.as_slice() else { panic!("one piece: {pieces:?}") };
+        let [piece] = pieces.as_slice() else {
+            panic!("one piece: {pieces:?}")
+        };
         assert!(near(piece.rates()[0], 2.0), "{:?}", piece.rates());
         assert!(near(piece.slack(), 7.0 * ROUNDING), "{}", piece.slack());
         let pieces = smooth_pieces(&quarter(), [0.0, 1.0]).unwrap_or_else(|| panic!("smooth"));
-        let [piece] = pieces.as_slice() else { panic!("one piece: {pieces:?}") };
+        let [piece] = pieces.as_slice() else {
+            panic!("one piece: {pieces:?}")
+        };
         let want = 10.0 * ROUNDING * (2.0 + SQRT_2);
-        assert!((piece.slack() - want).abs() <= 1e-3 * want, "{} {want}", piece.slack());
+        assert!(
+            (piece.slack() - want).abs() <= 1e-3 * want,
+            "{} {want}",
+            piece.slack()
+        );
     }
 }

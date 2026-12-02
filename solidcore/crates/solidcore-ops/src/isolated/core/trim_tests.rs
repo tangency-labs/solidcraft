@@ -10,7 +10,7 @@ use solidcore::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::trim::{extend_sheet, untrim_face};
-use super::{Body, area, counts, make_box, make_cylinder, to_arrays};
+use super::{area, counts, make_box, make_cylinder, to_arrays, Body};
 use crate::isolated::export::native;
 use crate::isolated::trim::Continuation;
 use crate::isolated::{BooleanOp, Error};
@@ -25,8 +25,20 @@ const RIM: [f64; 3] = [13.0, 10.0, 5.0];
 fn holed_sheet() -> Body {
     use crate::isolated::sweeps::Curve;
     let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
-    let (a, b, c, d) = ([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]);
-    let hole = Curve::Arc { center: [10.0, 10.0, 0.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 3.0, start: 0.0, end: 2.0 * PI };
+    let (a, b, c, d) = (
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [0.0, 20.0, 0.0],
+    );
+    let hole = Curve::Arc {
+        center: [10.0, 10.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 3.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    };
     super::sweep::planar_faces(&[line(a, b), line(b, c), line(c, d), line(d, a), hole]).unwrap()
 }
 
@@ -52,7 +64,9 @@ impl Input {
 fn plate() -> Body {
     let block = make_box([0.0; 3], [20.0, 20.0, 5.0]).unwrap();
     let pin = make_cylinder([10.0, 10.0, -1.0], 3.0, 7.0).unwrap();
-    super::boolean::boolean(&block, &pin, BooleanOp::Subtract).unwrap().unwrap()
+    super::boolean::boolean(&block, &pin, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,26 +87,59 @@ enum Expect {
 }
 
 fn case(name: &str) -> (Case, Expect) {
-    let c = |input, point, holes, outer, in_place| Case { input, point, holes, outer, in_place };
+    let c = |input, point, holes, outer, in_place| Case {
+        input,
+        point,
+        holes,
+        outer,
+        in_place,
+    };
     let square = 400.0;
     let holed = 400.0 - 9.0 * PI;
     let (plate, sheet) = (Input::Plate, Input::Sheet);
     match name {
         // The plate's top face, alone.
         "every_hole_taken_away" => (c(plate, TOP, None, false, false), Expect::Sheet(square, 1)),
-        "the_hole_at_a_point_taken_away" => (c(plate, TOP, Some(&[RIM]), false, false), Expect::Sheet(square, 1)),
+        "the_hole_at_a_point_taken_away" => (
+            c(plate, TOP, Some(&[RIM]), false, false),
+            Expect::Sheet(square, 1),
+        ),
         // The outer boundary back on the plane's box of the face's span, the hole kept.
-        "outer_boundary_back_hole_kept" => (c(plate, TOP, Some(&[]), true, false), Expect::Sheet(holed, 1)),
-        "outer_boundary_back_holes_gone" => (c(plate, TOP, None, true, false), Expect::Sheet(square, 1)),
+        "outer_boundary_back_hole_kept" => (
+            c(plate, TOP, Some(&[]), true, false),
+            Expect::Sheet(holed, 1),
+        ),
+        "outer_boundary_back_holes_gone" => {
+            (c(plate, TOP, None, true, false), Expect::Sheet(square, 1))
+        }
         // In the solid, the hole's edges are the bore's too: no hole of a sheet.
-        "a_hole_of_a_solid_in_place" => (c(plate, TOP, None, false, true), Expect::Fails(Error::Unsupported)),
-        "a_point_near_no_face" => (c(plate, [50.0, 50.0, 50.0], None, false, false), Expect::Fails(Error::NoMatch { point: 0 })),
+        "a_hole_of_a_solid_in_place" => (
+            c(plate, TOP, None, false, true),
+            Expect::Fails(Error::Unsupported),
+        ),
+        "a_point_near_no_face" => (
+            c(plate, [50.0, 50.0, 50.0], None, false, false),
+            Expect::Fails(Error::NoMatch { point: 0 }),
+        ),
         // The holed sheet, in place.
-        "sheet_every_hole_taken_away" => (c(sheet, SHEET, None, false, true), Expect::Sheet(square, 1)),
-        "sheet_the_hole_at_a_point_taken_away" => (c(sheet, SHEET, Some(&[SHEET_RIM]), false, true), Expect::Sheet(square, 1)),
-        "sheet_outer_boundary_back_hole_kept" => (c(sheet, SHEET, Some(&[]), true, true), Expect::Sheet(holed, 1)),
-        "sheet_outer_boundary_back_holes_gone" => (c(sheet, SHEET, None, true, true), Expect::Sheet(square, 1)),
-        "sheet_a_point_near_no_hole" => (c(sheet, SHEET, Some(&[SHEET]), false, true), Expect::Fails(Error::NoMatch { point: 0 })),
+        "sheet_every_hole_taken_away" => {
+            (c(sheet, SHEET, None, false, true), Expect::Sheet(square, 1))
+        }
+        "sheet_the_hole_at_a_point_taken_away" => (
+            c(sheet, SHEET, Some(&[SHEET_RIM]), false, true),
+            Expect::Sheet(square, 1),
+        ),
+        "sheet_outer_boundary_back_hole_kept" => (
+            c(sheet, SHEET, Some(&[]), true, true),
+            Expect::Sheet(holed, 1),
+        ),
+        "sheet_outer_boundary_back_holes_gone" => {
+            (c(sheet, SHEET, None, true, true), Expect::Sheet(square, 1))
+        }
+        "sheet_a_point_near_no_hole" => (
+            c(sheet, SHEET, Some(&[SHEET]), false, true),
+            Expect::Fails(Error::NoMatch { point: 0 }),
+        ),
         _ => panic!("no case {name}"),
     }
 }
@@ -116,7 +163,11 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
         (Expect::Fails(e), Ok(m)) => panic!("{name}: {who} gave {m:?}, expected {e:?}"),
         (_, Err(g)) => panic!("{name}: {who} failed: {g}"),
         (Expect::Sheet(a, faces), Ok(m)) => {
-            assert!(rel(m.area, *a) < 1e-9, "{name}: {who} area {} vs analytic {a}", m.area);
+            assert!(
+                rel(m.area, *a) < 1e-9,
+                "{name}: {who} area {} vs analytic {a}",
+                m.area
+            );
             assert_eq!(m.counts[0], *faces, "{name}: {who} faces");
         }
     }
@@ -126,9 +177,13 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
 fn solidcore_case(name: &str) -> Got {
     let (c, _) = case(name);
     let got = untrim_face(&c.input.core(), c.point, TOL, c.holes, c.outer, c.in_place).map(|b| {
-        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
+        let (rec, _) =
+            native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
-        Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }
+        Measured {
+            area: area(&b, 1e-8).unwrap(),
+            counts: counts(&b).unwrap(),
+        }
     });
     judge(name, "solidcore", got)
 }
@@ -164,14 +219,31 @@ cases!(
 fn hostile_arguments_are_refused() {
     let b = make_box([0.0; 3], [10.0; 3]).unwrap();
     let p = [5.0, 5.0, 10.0];
-    assert_eq!(untrim_face(&b, [f64::NAN, 0.0, 0.0], TOL, None, true, false).err(), Some(Error::Argument));
+    assert_eq!(
+        untrim_face(&b, [f64::NAN, 0.0, 0.0], TOL, None, true, false).err(),
+        Some(Error::Argument)
+    );
     for t in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(untrim_face(&b, p, t, None, true, false).err(), Some(Error::Argument), "tolerance {t}");
+        assert_eq!(
+            untrim_face(&b, p, t, None, true, false).err(),
+            Some(Error::Argument),
+            "tolerance {t}"
+        );
     }
-    assert_eq!(untrim_face(&b, p, TOL, Some(&[]), false, false).err(), Some(Error::Argument), "nothing to do");
-    assert_eq!(untrim_face(&b, p, TOL, Some(&[[f64::INFINITY; 3]]), false, false).err(), Some(Error::Argument));
+    assert_eq!(
+        untrim_face(&b, p, TOL, Some(&[]), false, false).err(),
+        Some(Error::Argument),
+        "nothing to do"
+    );
+    assert_eq!(
+        untrim_face(&b, p, TOL, Some(&[[f64::INFINITY; 3]]), false, false).err(),
+        Some(Error::Argument)
+    );
     let many = vec![p; 10_001];
-    assert_eq!(untrim_face(&b, p, TOL, Some(&many), false, false).err(), Some(Error::Argument));
+    assert_eq!(
+        untrim_face(&b, p, TOL, Some(&many), false, false).err(),
+        Some(Error::Argument)
+    );
 }
 
 /// The body untrimmed is never changed.
@@ -189,9 +261,15 @@ fn whole_face(surface: solidcore::surface::surface::Surface) -> Body {
     use solidcore::topology::brep::p3::new_brep;
     use solidcore::topology::brep::p8::create_face_from_surface;
     super::run("sheet", |k| {
-        let mut b = new_brep(k, solidcore::geom::tol::USE_DEFAULT, solidcore::geom::tol::USE_DEFAULT)?;
+        let mut b = new_brep(
+            k,
+            solidcore::geom::tol::USE_DEFAULT,
+            solidcore::geom::tol::USE_DEFAULT,
+        )?;
         let domain = surface.natural_uv_domain_with_nurb(k)?;
-        super::sweep::build_faces(&mut b, |b, fenv| create_face_from_surface(k, b, Some(surface), &domain, fenv))?;
+        super::sweep::build_faces(&mut b, |b, fenv| {
+            create_face_from_surface(k, b, Some(surface), &domain, fenv)
+        })?;
         b.refresh_cached_topology();
         Ok(b)
     })
@@ -215,10 +293,22 @@ impl Sheet {
         use solidcore::surface::cone::p1::Cone;
         use solidcore::surface::plane::p1::Plane;
         use solidcore::surface::surface::Surface;
-        let (o, x, y) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let (o, x, y) = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
         match self {
-            Sheet::Square => whole_face(Surface::from(Plane::new(o, x, y, Vec2::new(1.0, 1.0), &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0)))),
-            Sheet::QuarterCylinder => whole_face(Surface::from(Cone::new_cylinder_bounded(o, x, y, 10.0, 0.0, 90.0, 10.0, false, false, false))),
+            Sheet::Square => whole_face(Surface::from(Plane::new(
+                o,
+                x,
+                y,
+                Vec2::new(1.0, 1.0),
+                &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+            ))),
+            Sheet::QuarterCylinder => whole_face(Surface::from(Cone::new_cylinder_bounded(
+                o, x, y, 10.0, 0.0, 90.0, 10.0, false, false, false,
+            ))),
         }
     }
 }
@@ -226,25 +316,65 @@ impl Sheet {
 fn extend_case(name: &str) -> (Sheet, [f64; 3], f64, Continuation, Expect) {
     let quarter = 5.0 * PI;
     match name {
-        "extend_a_square" => (Sheet::Square, [10.0, 5.0, 0.0], 5.0, Continuation::Natural, Expect::Sheet(150.0, 1)),
-        "extend_a_square_tangent" => (Sheet::Square, [5.0, 10.0, 0.0], 5.0, Continuation::Tangent, Expect::Sheet(150.0, 1)),
-        "extend_a_square_curvature" => (Sheet::Square, [0.0, 5.0, 0.0], 2.0, Continuation::Curvature, Expect::Sheet(120.0, 1)),
-        "extend_a_cylinder_along_its_axis" => {
-            (Sheet::QuarterCylinder, [FRAC_1_SQRT_2 * 10.0, FRAC_1_SQRT_2 * 10.0, 10.0], 5.0, Continuation::Natural, Expect::Sheet(quarter * 15.0, 1))
-        }
-        "extend_a_cylinder_round_its_axis" => {
-            (Sheet::QuarterCylinder, [10.0, 0.0, 5.0], 5.0, Continuation::Natural, Expect::Sheet(10.0 * (quarter + 5.0), 1))
-        }
+        "extend_a_square" => (
+            Sheet::Square,
+            [10.0, 5.0, 0.0],
+            5.0,
+            Continuation::Natural,
+            Expect::Sheet(150.0, 1),
+        ),
+        "extend_a_square_tangent" => (
+            Sheet::Square,
+            [5.0, 10.0, 0.0],
+            5.0,
+            Continuation::Tangent,
+            Expect::Sheet(150.0, 1),
+        ),
+        "extend_a_square_curvature" => (
+            Sheet::Square,
+            [0.0, 5.0, 0.0],
+            2.0,
+            Continuation::Curvature,
+            Expect::Sheet(120.0, 1),
+        ),
+        "extend_a_cylinder_along_its_axis" => (
+            Sheet::QuarterCylinder,
+            [FRAC_1_SQRT_2 * 10.0, FRAC_1_SQRT_2 * 10.0, 10.0],
+            5.0,
+            Continuation::Natural,
+            Expect::Sheet(quarter * 15.0, 1),
+        ),
+        "extend_a_cylinder_round_its_axis" => (
+            Sheet::QuarterCylinder,
+            [10.0, 0.0, 5.0],
+            5.0,
+            Continuation::Natural,
+            Expect::Sheet(10.0 * (quarter + 5.0), 1),
+        ),
         // Run-offs 5 long across the surface whatever their curvature: the strip stays its section
         // swept 10 along z. A circle's G2 run-off runs about 2.3 times what it is asked and more
         // than doubles with it (fork 0f7b209), so the ask must be solved for.
-        "extend_a_cylinder_tangent_run_off" => {
-            (Sheet::QuarterCylinder, [10.0, 0.0, 5.0], 5.0, Continuation::Tangent, Expect::Sheet(10.0 * (quarter + 5.0), 1))
-        }
-        "extend_a_cylinder_curvature_run_off" => {
-            (Sheet::QuarterCylinder, [10.0, 0.0, 5.0], 5.0, Continuation::Curvature, Expect::Sheet(10.0 * (quarter + 5.0), 1))
-        }
-        "extend_picks_near_no_edge" => (Sheet::Square, [50.0, 50.0, 0.0], 5.0, Continuation::Natural, Expect::Fails(Error::NoMatch { point: 0 })),
+        "extend_a_cylinder_tangent_run_off" => (
+            Sheet::QuarterCylinder,
+            [10.0, 0.0, 5.0],
+            5.0,
+            Continuation::Tangent,
+            Expect::Sheet(10.0 * (quarter + 5.0), 1),
+        ),
+        "extend_a_cylinder_curvature_run_off" => (
+            Sheet::QuarterCylinder,
+            [10.0, 0.0, 5.0],
+            5.0,
+            Continuation::Curvature,
+            Expect::Sheet(10.0 * (quarter + 5.0), 1),
+        ),
+        "extend_picks_near_no_edge" => (
+            Sheet::Square,
+            [50.0, 50.0, 0.0],
+            5.0,
+            Continuation::Natural,
+            Expect::Fails(Error::NoMatch { point: 0 }),
+        ),
         _ => panic!("no case {name}"),
     }
 }
@@ -256,7 +386,11 @@ fn extend_judge(name: &str, who: &str, got: Got) -> Got {
         (Expect::Fails(e), Ok(m)) => panic!("{name}: {who} gave {m:?}, expected {e:?}"),
         (_, Err(g)) => panic!("{name}: {who} failed: {g}"),
         (Expect::Sheet(a, faces), Ok(m)) => {
-            assert!(rel(m.area, *a) < 1e-6, "{name}: {who} area {} vs analytic {a}", m.area);
+            assert!(
+                rel(m.area, *a) < 1e-6,
+                "{name}: {who} area {} vs analytic {a}",
+                m.area
+            );
             assert_eq!(m.counts[0], *faces, "{name}: {who} faces");
         }
     }
@@ -266,9 +400,13 @@ fn extend_judge(name: &str, who: &str, got: Got) -> Got {
 fn extend_solidcore(name: &str) -> Got {
     let (sheet, point, distance, how, _) = extend_case(name);
     let got = extend_sheet(&sheet.core(), point, TOL, distance, how).map(|b| {
-        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
+        let (rec, _) =
+            native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
-        Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }
+        Measured {
+            area: area(&b, 1e-8).unwrap(),
+            counts: counts(&b).unwrap(),
+        }
     });
     extend_judge(name, "solidcore", got)
 }
@@ -300,8 +438,15 @@ extend_cases!(
 fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     let sheet = Sheet::Square.core();
     let was = native(&to_arrays(&sheet).unwrap()).unwrap().0;
-    for how in [Continuation::Natural, Continuation::Tangent, Continuation::Curvature] {
-        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NotExact));
+    for how in [
+        Continuation::Natural,
+        Continuation::Tangent,
+        Continuation::Curvature,
+    ] {
+        assert_eq!(
+            extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(),
+            Some(Error::NotExact)
+        );
         assert_eq!(native(&to_arrays(&sheet).unwrap()).unwrap().0, was);
     }
 }
@@ -312,13 +457,27 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
 fn hostile_extend_arguments_are_refused() {
     let s = Sheet::Square.core();
     let p = [10.0, 5.0, 0.0];
-    assert_eq!(extend_sheet(&s, [f64::NAN; 3], TOL, 5.0, Continuation::Natural).err(), Some(Error::Argument));
+    assert_eq!(
+        extend_sheet(&s, [f64::NAN; 3], TOL, 5.0, Continuation::Natural).err(),
+        Some(Error::Argument)
+    );
     for t in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(extend_sheet(&s, p, t, 5.0, Continuation::Natural).err(), Some(Error::Argument), "tolerance {t}");
-        assert_eq!(extend_sheet(&s, p, TOL, t, Continuation::Natural).err(), Some(Error::Argument), "distance {t}");
+        assert_eq!(
+            extend_sheet(&s, p, t, 5.0, Continuation::Natural).err(),
+            Some(Error::Argument),
+            "tolerance {t}"
+        );
+        assert_eq!(
+            extend_sheet(&s, p, TOL, t, Continuation::Natural).err(),
+            Some(Error::Argument),
+            "distance {t}"
+        );
     }
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
+    assert_eq!(
+        extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(),
+        Some(Error::Unsupported)
+    );
 }
 
 /// A plane face that is not its plane's whole box, a 20 mm square with a 3 mm hole, grows its trim
@@ -326,7 +485,14 @@ fn hostile_extend_arguments_are_refused() {
 /// 25 x 20 less the hole.
 #[test]
 fn a_holed_plane_sheet_grows_its_trim() {
-    let grown = extend_sheet(&holed_sheet(), [20.0, 5.0, 0.0], TOL, 5.0, Continuation::Natural).unwrap();
+    let grown = extend_sheet(
+        &holed_sheet(),
+        [20.0, 5.0, 0.0],
+        TOL,
+        5.0,
+        Continuation::Natural,
+    )
+    .unwrap();
     let want = 25.0 * 20.0 - PI * 9.0;
     let got = area(&grown, 1e-8).unwrap();
     assert!(rel(got, want) < 1e-6, "area {got}, {want}");
@@ -347,19 +513,32 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     let mut sides = std::collections::BTreeSet::new();
     for &p in &pts {
         assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
-        assert_eq!(super::classify_point(&b, p).unwrap(), crate::isolated::measure::PointClass::OnBoundary, "{p:?}");
+        assert_eq!(
+            super::classify_point(&b, p).unwrap(),
+            crate::isolated::measure::PointClass::OnBoundary,
+            "{p:?}"
+        );
         let mut on = None;
         for axis in 0..3 {
-            assert!(p[axis] >= lo[axis] - 1e-9 && p[axis] <= hi[axis] + 1e-9, "{p:?}");
+            assert!(
+                p[axis] >= lo[axis] - 1e-9 && p[axis] <= hi[axis] + 1e-9,
+                "{p:?}"
+            );
             if (p[axis] - lo[axis]).abs() < 1e-9 {
                 assert!(on.replace((axis, false)).is_none(), "edge/corner {p:?}");
             } else if (p[axis] - hi[axis]).abs() < 1e-9 {
                 assert!(on.replace((axis, true)).is_none(), "edge/corner {p:?}");
             } else {
-                assert!(p[axis] > lo[axis] + 1e-6 && p[axis] < hi[axis] - 1e-6, "too close to edge: {p:?}");
+                assert!(
+                    p[axis] > lo[axis] + 1e-6 && p[axis] < hi[axis] - 1e-6,
+                    "too close to edge: {p:?}"
+                );
             }
         }
-        assert!(sides.insert(on.expect("point must lie on a box face")), "duplicate face {p:?}");
+        assert!(
+            sides.insert(on.expect("point must lie on a box face")),
+            "duplicate face {p:?}"
+        );
     }
     assert_eq!(sides.len(), 6);
 
@@ -374,7 +553,11 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
     let mut plate_faces = std::collections::BTreeSet::new();
     for &pt in &plate_pts {
         assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");
-        assert_eq!(super::classify_point(&p, pt).unwrap(), crate::isolated::measure::PointClass::OnBoundary, "{pt:?}");
+        assert_eq!(
+            super::classify_point(&p, pt).unwrap(),
+            crate::isolated::measure::PointClass::OnBoundary,
+            "{pt:?}"
+        );
         let [x, y, z] = pt;
         let r = det::hypot(x - 10.0, y - 10.0);
         let in_x = x > 1e-6 && x < 20.0 - 1e-6;
@@ -397,7 +580,10 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
         } else {
             panic!("point {pt:?} not strictly inside any face of the holed plate");
         };
-        assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {pt:?}");
+        assert!(
+            plate_faces.insert(tag),
+            "duplicate plate face {tag}: {pt:?}"
+        );
     }
     assert_eq!(plate_faces.len(), 7);
 }

@@ -3,7 +3,14 @@
 //!
 //! Every call runs in a solidcore kernel of its own, never changes its inputs, turns solidcore's
 //! errors into [`Error`] and catches its panics ([`Error::Internal`]).
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
 // The module is the adapter's geometry checks, moved in unchanged from the crate it came from:
 // ops' no-geometry bans (`disallowed_methods`, `float_arithmetic`) do not hold for it. Libm calls
 // go through `solidcore::math::det`.
@@ -67,18 +74,18 @@ mod vec;
 
 pub use check::CheckLevel;
 pub use check::CheckReport;
-pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
+pub use measure::MEASURE_ACCURACY;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferSecond;
 pub use ops::Hole;
 pub use ops::HoleEdge;
-pub use ops::MAX_POINTS;
-pub use ops::MAX_UNION_BREPS;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::MAX_POINTS;
+pub use ops::MAX_UNION_BREPS;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,14 +119,24 @@ pub enum Error {
     /// (solidcore's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
     /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
     /// when the refusal names them.
-    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason> },
+    TooLarge {
+        size: f64,
+        kind: FitKind,
+        at: Option<[f64; 3]>,
+        face: Option<[f64; 3]>,
+        why: Option<RoomReason>,
+    },
     /// A corner's setback too short for its fill: solidcore's `BlendRefusal::SetbackTooShort`
     /// from the fill's test, the corner's fill not certified at the setback asked. `least` is
     /// the least setback solidcore's fill takes, `at` the corner's point when solidcore gives
     /// it. `builds`: solidcore's fill is the corner, so a setback of `least` builds it; where
     /// another patch replaces it (a G2 corner), `least` is only what solidcore's corner needs,
     /// not a setback shown to build.
-    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
+    SetbackTooShort {
+        least: f64,
+        at: Option<[f64; 3]>,
+        builds: bool,
+    },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
     /// when solidcore names one.
@@ -139,7 +156,10 @@ pub enum Error {
     BlendsNotFollowed { exact: bool, why: String },
     /// A blend's edges meet at a vertex of a kind no SMLib blend corner handles yet: solidcore's
     /// reason and the vertex's point, where it notes them.
-    CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
+    CornerUnsupported {
+        why: Option<String>,
+        at: Option<[f64; 3]>,
+    },
     /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
     /// that face narrows to a point, so no blend of any size fits there (#16404).
     FaceClosesToPoint { at: Option<[f64; 3]> },
@@ -147,7 +167,11 @@ pub enum Error {
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
     /// four edges, a curved, drafted or tangent side edge); `why` is solidcore's reason.
-    TurnRefused { room: bool, why: String, at: Option<[f64; 3]> },
+    TurnRefused {
+        room: bool,
+        why: String,
+        at: Option<[f64; 3]>,
+    },
     /// SMLib does not set back the corner of corner point `corner`: SMLib sets back a corner
     /// only where every edge meeting it is blended and they are all convex or all concave.
     CornerRefused { corner: usize },
@@ -161,7 +185,10 @@ pub enum Error {
     /// surface, an analytic surface whose speed across a side varies along it).
     NotExact,
     /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`.
-    Corner { why: sweeps::CornerRefusal, at: [f64; 3] },
+    Corner {
+        why: sweeps::CornerRefusal,
+        at: [f64; 3],
+    },
     /// solidcore found its own state inconsistent part way through a call (a hole it rebuilt did
     /// not close).
     Exception,
@@ -176,10 +203,16 @@ pub enum Error {
     /// SMLib rejected its input and solidcore said why (`SM_ERR_INVALID_INPUT` with its reason:
     /// `SolidError::InvalidInput`, or solidcore-ops' `Refused`): the routine that rejected it and
     /// what was wrong, rather than the bare status.
-    Rejected { operation: &'static str, reason: &'static str },
+    Rejected {
+        operation: &'static str,
+        reason: &'static str,
+    },
     /// A typed refusal together with the kernel's complete diagnostic, including its
     /// operation, entities and nested causes. The refusal remains available as data.
-    RefusedWithDiagnostic { refusal: crate::Error, diagnostic: String },
+    RefusedWithDiagnostic {
+        refusal: crate::Error,
+        diagnostic: String,
+    },
     /// solidcore panicked; the guard caught it (the call, then the panic's message).
     Internal(String),
     /// A classification that needs one nearest point on a face's surface found `found` of them
@@ -394,9 +427,12 @@ pub use crate::session::profiled;
 /// (`diagnostics.crash_test`'s kernel mode). The crate's one deliberate panic.
 #[allow(clippy::panic)]
 pub fn crash_test() -> Result<()> {
-    core::run("crash test", |_| -> std::result::Result<(), solidcore::SolidError> {
-        std::panic::panic_any(String::from("crash test: an internal error in the kernel"))
-    })
+    core::run(
+        "crash test",
+        |_| -> std::result::Result<(), solidcore::SolidError> {
+            std::panic::panic_any(String::from("crash test: an internal error in the kernel"))
+        },
+    )
 }
 
 /// A B-rep. Immutable: operations return new bodies.
@@ -417,7 +453,11 @@ impl std::fmt::Debug for Brep {
 impl Brep {
     /// A body solidcore made.
     fn made_core(body: core::Body) -> Brep {
-        Brep { body, enclosing_shell_order_proven: false, id: trace::next_id() }
+        Brep {
+            body,
+            enclosing_shell_order_proven: false,
+            id: trace::next_id(),
+        }
     }
 
     /// solidcore's body.
@@ -428,7 +468,12 @@ impl Brep {
     /// An axis-aligned box from its lower corner, with positive edge lengths (mm).
     pub fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Brep> {
         let r = core::make_box(origin, size).map(Brep::made_core);
-        trace::made("make_box", &[], &r, || serde_json::json!({"origin": origin, "size": size}));
+        trace::made(
+            "make_box",
+            &[],
+            &r,
+            || serde_json::json!({"origin": origin, "size": size}),
+        );
         r
     }
 
@@ -455,7 +500,12 @@ impl Brep {
     /// with it.
     pub fn transformed(&self, matrix: &[[f64; 4]; 4]) -> Result<Brep> {
         let r = core::transform::transform(self.core(), matrix).map(Brep::made_core);
-        trace::made("transform", &[self], &r, || serde_json::json!({"matrix": matrix}));
+        trace::made(
+            "transform",
+            &[self],
+            &r,
+            || serde_json::json!({"matrix": matrix}),
+        );
         r
     }
 
