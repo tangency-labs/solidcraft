@@ -290,6 +290,7 @@ crates/solidcore-blend/src/blend/fillet_executive/p1.rs	FilletExecutive::remove_
 crates/solidcore-blend/src/blend/fillet_executive/p2.rs	FilletExecutive::collect_tangent_edge_sequence_narrow	Vec::insert	1	proven	insert(0, prev)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionEdgeLookup::solver_pair_ops_mut	split_at	1	open	split_at_mut(hi)	
 crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionObjects::calc_solver_geometry_noting	split_at	1	open	split_at_mut(index)	
+crates/solidcore-blend/src/blend/fillet_executive/session.rs	band_reach_bound	windows	1	proven	windows(span_len)	span_len = (deg + 1).min(points.len()) with deg >= 1 and points checked non-empty just above, so the window size is at least 1
 crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	1	open	Vec::with_capacity(STEPS)	
 crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	2	open	Vec::with_capacity(STEPS)	
 crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	3	open	Vec::with_capacity(STEPS)	
