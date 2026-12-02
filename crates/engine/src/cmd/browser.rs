@@ -2215,7 +2215,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
         }
     } else {
         // An Import keeps its names by the file's body index, its skipped bodies' too (#2175).
-        let slots = f.body_name_slots(siblings.len().max(k + 1));
+        let slots = f.body_name_slots_left_out(siblings.len().max(k + 1), &own_left_out);
         if let Some(slot) = slots.get(k) {
             f.set_requested_body_name(*slot, name);
         }

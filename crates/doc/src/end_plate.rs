@@ -533,7 +533,8 @@ fn cut_back(st: &ModelState, fr: &EndFrame, depth: f64) -> Result<(usize, ModelB
     let i = st.bodies.iter().position(|b| b.name == fr.body).ok_or_else(|| invalid("the member's body no longer exists"))?;
     let mb = st.bodies.get(i).ok_or_else(|| invalid("the member's body no longer exists"))?;
     let bb: solidcraft_geom::Aabb2 = fr.section.first().into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect();
-    let m = 1.0 + 0.01 * (bb.max - bb.min).len();
+    // Behind a face tilted by θ the section lies `depth·tan θ` further along the tilt.
+    let m = 1.0 + 0.01 * (bb.max - bb.min).len() + depth * fr.variant.tilt.tan().abs();
     let (lo, hi) = (bb.min - Vec2::new(m, m), bb.max + Vec2::new(m, m));
     let slab = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
     let at = Plane::new(
@@ -581,8 +582,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     let (t, ft) = (ep.t, fp.map_or(0.0, |p| p.t));
     let inward = *direction == crate::end_cap::Direction::Inward;
     let mut skipped: Vec<String> = Vec::new();
-    let mut fitted: Vec<(String, EndFrame)> = Vec::with_capacity(ends.len());
-    for end in ends {
+    let mut fitted: Vec<(usize, String, EndFrame)> = Vec::with_capacity(ends.len());
+    for (i, end) in ends.iter().enumerate() {
         let name = format!("{mark}.{}", end.number);
         let fr = match end_frame(doc, vals, f.component, st, end) {
             Ok(fr) => fr,
@@ -603,20 +604,28 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         let same = |o: &EndFrame| {
             o.body == fr.body && o.plane.origin.dist(fr.plane.origin) < 1e-6 && (o.plane.normal() * f64::from(o.hand)).dot(out) > 1.0 - 1e-9
         };
-        if let Some((other, _)) = fitted.iter().find(|(_, o)| same(o)) {
+        if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
             return Err(invalid(format!("an end is picked twice ({other} and {name})")));
         }
-        fitted.push((name, fr));
+        fitted.push((i, name, fr));
     }
     // Every plate solid is built here, at most once per kind and hand; the ends only place copies.
-    let hands = [1, -1].map(|h| fitted.iter().any(|(_, fr)| fr.hand == h));
+    let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
     let end_solids = both_hands(&ep, &at, hands)?;
     let face_solids = fp.map(|p| both_hands(&p, &at, hands)).transpose()?;
     let (end_z, face_z) = if inward { (-(t + ft), -ft) } else { (0.0, t) };
-    let mut k = 0;
-    for (name, fr) in &fitted {
+    // Body-name slots are fixed by end: 2·i for end i's plate, 2·i + 1 for its face plate. A
+    // stored name (a pin or a rename) in its slot wins.
+    let named = |slot: usize, label: String| f.body_names.get(slot).filter(|n| !n.is_empty()).cloned().unwrap_or(label);
+    let mut filled: Vec<usize> = Vec::new();
+    for (i, name, fr) in &fitted {
+        let (slot, face_slot) = (2 * i, 2 * i + 1);
         let made = (|| -> Result<_> {
-            if let Some(b) = [name.clone(), format!("{name} FP")].into_iter().find(|n| st.body(n).is_some()) {
+            let mut names = vec![named(slot, name.clone())];
+            if face_solids.is_some() {
+                names.push(named(face_slot, format!("{name} FP")));
+            }
+            if let Some(b) = names.iter().find(|n| st.body(n).is_some()) {
                 return Err(invalid(format!("another body is already named {b}")));
             }
             let cut = if inward { Some(cut_back(st, fr, t + ft)?) } else { None };
@@ -635,14 +644,21 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         {
             *slot = mb;
         }
-        for (body, label) in std::iter::once((plate, name.clone())).chain(face.map(|b| (b, format!("{name} FP")))) {
-            let body_name = if f.body_names.get(k).is_some_and(|n| !n.is_empty()) { crate::eval::new_name(st, f, k) } else { label };
+        for (body, (slot, label)) in std::iter::once(plate).chain(face).zip([(slot, name.clone()), (face_slot, format!("{name} FP"))]) {
+            // `new_name` for a stored one: a pinned `BodyN` counts as handed out.
+            let body_name = if f.body_names.get(slot).is_some_and(|n| !n.is_empty()) { crate::eval::new_name(st, f, slot) } else { label };
             st.bodies.push(ModelBody::traced_new(body_name, crate::lineage::numbered_tool(body), f.id));
-            k += 1;
+            filled.push(slot);
         }
     }
     *warning = crate::eval::import_warning(&skipped);
-    if k == 0 {
+    // The slots left empty, so the session pins each name in its own (`Feature::body_name_slots_left_out`).
+    let left_out: Vec<usize> = (0..2 * ends.len()).filter(|s| !filled.contains(s)).collect();
+    st.pattern_left_out.remove(&f.id);
+    if !left_out.is_empty() {
+        st.pattern_left_out.insert(f.id, left_out);
+    }
+    if filled.is_empty() {
         return Err(invalid(skipped.into_iter().next().unwrap_or_else(|| "no end takes a plate".into())));
     }
     Ok(())
@@ -1199,6 +1215,94 @@ mod tests {
         assert!(a.min.x.abs() < 1e-6 && (b.max.x - 600.0).abs() < 1e-6, "{a:?} {b:?}");
         // Mirror images across the member's middle.
         assert!((a.min.y - b.min.y).abs() < 1e-6 && (a.max.y - b.max.y).abs() < 1e-6 && (a.max.y + a.min.y).abs() > 10.0, "{a:?} {b:?}");
+    }
+
+    /// Stores the names `fid`'s bodies have in `st` as the session pins them.
+    fn pin(doc: &mut Document, st: &ModelState, fid: u64) {
+        let made: Vec<String> = st.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.clone()).collect();
+        doc.feature_mut(fid).unwrap().pin_body_names(&made, st.pattern_left_out(fid));
+    }
+
+    #[test]
+    fn pinned_names_stay_with_their_ends_when_one_is_skipped() {
+        let mut doc = Document::new("end plates");
+        let first = add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], beam("200"), "B1", serde_json::json!({}));
+        add_member(&mut doc, [[0.0, 500.0], [600.0, 500.0]], beam("200"), "B2", serde_json::json!({}));
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let ends = vec![end_at(&doc, &st, "B1", Vec3::X, 600.0, 1), end_at(&doc, &st, "B2", Vec3::X, 600.0, 2)];
+        let kind = connector(&doc, &st, ends, rect(-60.0, 60.0, -110.0, 110.0, 10.0), vec![], None, crate::end_cap::Direction::Inward);
+        let fid = doc.add_feature(kind, None).unwrap();
+        let (_, st) = run(&doc, fid);
+        pin(&mut doc, &st, fid);
+        // Slot 2·i for end i's plate; no face plate, so slot 1 stays empty.
+        assert_eq!(doc.feature(fid).unwrap().body_names, ["EP-1.1", "", "EP-1.2"]);
+        doc.feature_mut(fid).unwrap().body_names[2] = "Right plate".into();
+        let sketch = doc.features.iter().find(|f| f.id == first).and_then(|f| match &f.kind {
+            FeatureKind::FrameMember { path_sketch, .. } => *path_sketch,
+            _ => None,
+        });
+        doc.feature_mut(first).unwrap().kind = member_kind(sketch.unwrap().0, beam("220"), "B1", serde_json::json!({}));
+        let (_, st) = run(&doc, fid);
+        let names: Vec<&str> = st.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Right plate"]);
+        pin(&mut doc, &st, fid);
+        // The skipped end keeps its stored name for when it comes back.
+        assert_eq!(doc.feature(fid).unwrap().body_names, ["EP-1.1", "", "Right plate"]);
+    }
+
+    #[test]
+    fn turning_the_face_plate_on_keeps_the_pinned_names() {
+        let (mut doc, st) = tube_doc();
+        let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1), end_at(&doc, &st, "T", Vec3::X, 600.0, 2)];
+        let kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Inward);
+        let fid = doc.add_feature(kind, None).unwrap();
+        let (_, st) = run(&doc, fid);
+        pin(&mut doc, &st, fid);
+        let FeatureKind::FrameEndPlate { face, .. } = &mut doc.feature_mut(fid).unwrap().kind else { panic!() };
+        *face = Some(FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") });
+        let (warning, st) = run(&doc, fid);
+        assert_eq!(warning, None);
+        let names: Vec<&str> = st.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["EP-1.1", "EP-1.1 FP", "EP-1.2", "EP-1.2 FP"]);
+        pin(&mut doc, &st, fid);
+        assert_eq!(doc.feature(fid).unwrap().body_names, ["EP-1.1", "EP-1.1 FP", "EP-1.2", "EP-1.2 FP"]);
+    }
+
+    #[test]
+    fn an_inward_plate_on_a_mitred_end_cuts_the_whole_section_back() {
+        // An L of 40 tubes mitred at (600, 0); the plate goes on the first member's 45° end.
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p: Vec<usize> =
+            [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(solidcore_record::Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_line_pts(p[0], p[1], None).unwrap();
+        sk.add_line_pts(p[1], p[2], None).unwrap();
+        let mut doc = Document::new("end plates");
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(member_kind(sketch, tube(), "T", serde_json::json!({"corner": "mitre"})), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let name = st.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.x < 1.0).unwrap().name.clone();
+        let dir = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let end = end_at(&doc, &st, &name, dir, 600.0 * dir.x, 1);
+        let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
+        assert!((fr.variant.tilt - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+        let face = FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+        let kind = connector(&doc, &st, vec![end], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Inward);
+        let fid = doc.add_feature(kind, None).unwrap();
+        let (_, st) = run(&doc, fid);
+        // In the end's frame (z out of the member from the face), nothing of it is left past z = −22.
+        let h = f64::from(fr.hand);
+        let (x, y, n) = (fr.plane.x * h, fr.plane.y, fr.plane.normal() * h);
+        let o = fr.plane.origin;
+        let to_end = [[x.x, y.x, n.x, 0.0], [x.y, y.y, n.y, 0.0], [x.z, y.z, n.z, 0.0], [-o.dot(x), -o.dot(y), -o.dot(n), 1.0]];
+        let member = &st.body(&name).unwrap().body;
+        let z = solidcraft_kernel::transform_matrix(member, to_end).unwrap().exact_bounds().unwrap().max.z;
+        assert!((z + 22.0).abs() < 1e-6, "{z}");
+        let overlap = solidcraft_kernel::boolean(member, &st.body("EP-1.1").unwrap().body, solidcraft_kernel::BoolOp::Intersect).unwrap();
+        assert!(overlap.is_none_or(|b| volume(&b) < 1e-6));
     }
 
     #[test]
