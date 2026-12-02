@@ -109,6 +109,64 @@ fn plugin_field_text_prefers_context_and_falls_back_to_legacy_keys() {
 }
 
 #[test]
+fn omitted_field_titles_help_and_option_labels_resolve_without_changing_values() {
+    let mut command = entry("cabinet", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "finish":{"type":"string","default":"oak","oneOf":[{"const":"oak"}]},
+        "depth":{"type":"number","default":12}
+    }});
+    let mut plugin = listed("woodwork", vec![command]);
+    plugin.localizations = std::collections::BTreeMap::from([
+        (
+            "en".into(),
+            std::collections::BTreeMap::from([
+                ("entry.cabinet.field.finish.title".into(), "Finish".into()),
+                ("entry.cabinet.field.finish.option.oak".into(), "Oak".into()),
+                ("entry.cabinet.field.depth.description".into(), "Distance from the front".into()),
+            ]),
+        ),
+        (
+            "pt-BR".into(),
+            std::collections::BTreeMap::from([
+                ("entry.cabinet.field.finish.title".into(), "Acabamento".into()),
+                ("entry.cabinet.field.finish.option.oak".into(), "Carvalho".into()),
+                ("entry.cabinet.field.depth.description".into(), "Distância da frente".into()),
+            ]),
+        ),
+    ]);
+    let mut fields = form(&plugin.entries[0].input_schema).unwrap();
+    let before = params(&fields).unwrap();
+    for (field, _) in fields.iter_mut() {
+        translated_field(field, &plugin, "cabinet", "en");
+    }
+    assert_eq!(fields.iter().find(|(field, _)| field.key == "finish").unwrap().0.label, "Finish");
+    assert_eq!(fields.iter().find(|(field, _)| field.key == "depth").unwrap().0.tip.as_deref(), Some("Distance from the front"));
+    for (field, _) in fields.iter_mut() {
+        translated_field(field, &plugin, "cabinet", "pt-BR");
+    }
+    assert_eq!(fields.iter().find(|(field, _)| field.key == "finish").unwrap().0.label, "Acabamento");
+    assert_eq!(fields.iter().find(|(field, _)| field.key == "depth").unwrap().0.tip.as_deref(), Some("Distância da frente"));
+    let Kind::Choice { values, titles } = &fields.iter().find(|(field, _)| field.key == "finish").unwrap().0.kind else { panic!("choice field") };
+    assert_eq!(values, &["oak"]);
+    assert_eq!(titles, &["Carvalho"]);
+    assert_eq!(params(&fields).unwrap(), before, "language changes alter labels only, not canonical values");
+}
+
+#[test]
+fn escaped_field_key_segments_avoid_collisions_with_option_values() {
+    let mut plugin = listed("woodwork", vec![entry("cabinet", "edit", json!([]))]);
+    plugin.localizations = std::collections::BTreeMap::from([(
+        "en".into(),
+        std::collections::BTreeMap::from([
+            ("entry.cabinet.field.finish%2Eoption%2Eoak.title".into(), "The field".into()),
+            ("entry.cabinet.field.finish.option.oak".into(), "The oak option".into()),
+        ]),
+    )]);
+    assert_eq!(localized_field_text(&plugin, "cabinet", "finish.option.oak", "title", "en", "fallback"), "The field");
+    assert_eq!(localized_field_text(&plugin, "cabinet", "finish", "option.oak", "en", "fallback"), "The oak option");
+}
+
+#[test]
 fn prefilled_validation_runs_off_thread_and_discards_changed_inputs() {
     let mut h = box_and_pick_plugin();
     open_form(&mut h.app, "inserts", "seats", &json!({"depth":2,"edges":[],"body":[]})).unwrap();

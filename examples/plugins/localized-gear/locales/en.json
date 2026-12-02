@@ -1,0 +1,10 @@
+{
+  "plugin.name": "Localized Gear",
+  "plugin.description": "An original example of a plugin with a translated menu and form.",
+  "entry.make.menu": "Make gear",
+  "entry.make.description": "Builds a gear from the chosen dimensions.",
+  "entry.make.field.width.title": "Width",
+  "entry.make.field.width.description": "Width across the gear.",
+  "entry.make.field.finish.title": "Finish",
+  "entry.make.field.finish.option.oak": "Oak"
+}

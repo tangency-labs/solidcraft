@@ -64,15 +64,25 @@ pub fn format_slots(session: &Session, kind: EntryKind) -> Vec<FormatSlot> {
         }
         // An installed format slot is read with the app's authority: a caller names a file, not it.
         let Ok(manifest) = with_installed(session, &folder, || read_manifest(&folder)) else { continue };
+        let catalogs = with_installed(session, &folder, || read_localizations_for_ui(Path::new(&folder), &manifest));
+        let language = if session.interface_language.is_empty() { "en" } else { &session.interface_language };
+        let plugin_name = craft_plugin::localization::translate(&catalogs, language, "plugin.name", Some(&manifest.name));
         let Some(runtime) = manifest.runtime.as_ref() else { continue };
         for entry in runtime.entries.iter().filter(|e| e.kind == kind && kind.is_format()) {
+            let label = craft_plugin::localization::translate_optional(
+                &catalogs,
+                language,
+                &format!("entry.{}.label", entry.name),
+                (!entry.label.is_empty()).then_some(entry.label.as_str()),
+            )
+            .unwrap_or_default();
             found.push(FormatSlot {
                 id: format!("{}.{}", manifest.id, entry.name),
                 plugin_id: manifest.id.clone(),
                 entry: entry.name.clone(),
                 kind,
-                name: manifest.name.clone(),
-                label: entry.label.clone(),
+                name: plugin_name.clone(),
+                label,
                 extensions: entry.extensions.clone(),
                 input_schema: entry.input_schema.clone(),
                 needs_plugin_data: entry.needs_plugin_data,

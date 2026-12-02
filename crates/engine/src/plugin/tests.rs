@@ -1419,11 +1419,15 @@ mod native {
             s.execute("plugin.run", &json!({"path":self.path(),"approval":approval,"entry":"make","params":{}}))
         }
         fn install(&self, s: &mut Session, approve: Value) -> String {
-            let bytes = solidcraft_io::safe_zip::write(&[
-                ("plugin.json", &std::fs::read(self.0.join("sample/plugin.json")).unwrap()),
-                ("plugin.wasm", &std::fs::read(self.0.join("sample/plugin.wasm")).unwrap()),
-            ])
-            .unwrap();
+            let manifest = std::fs::read(self.0.join("sample/plugin.json")).unwrap();
+            let wasm = std::fs::read(self.0.join("sample/plugin.wasm")).unwrap();
+            let catalog = self.0.join("sample/locales/en.json");
+            let catalog = catalog.exists().then(|| std::fs::read(catalog).unwrap());
+            let mut files = vec![("plugin.json", manifest.as_slice()), ("plugin.wasm", wasm.as_slice())];
+            if let Some(catalog) = &catalog {
+                files.push(("locales/en.json", catalog.as_slice()));
+            }
+            let bytes = solidcraft_io::safe_zip::write(&files).unwrap();
             let zip = self.0.join("package.zip");
             std::fs::write(&zip, bytes).unwrap();
             s.plugin_state.plugins_dir = Some(self.0.join("installed"));
@@ -4138,10 +4142,19 @@ mod native {
     fn installed_entries_are_tools_that_run_as_one_undo_step_until_removed() {
         let f = Fixture::new("call $box");
         let mut m = manifest();
-        m["description"] = json!("Makes a box");
-        m["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"size":{"type":"number"}}}}]);
+        m.as_object_mut().unwrap().remove("name");
+        m.as_object_mut().unwrap().remove("description");
+        m["localizations"] = json!({"en":"locales/en.json"});
+        m["runtime"]["entries"] = json!([{"name":"make","description":"Builds an item","input_schema":{"type":"object","properties":{"size":{"type":"number","default":2}}}}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        std::fs::create_dir_all(f.0.join("sample/locales")).unwrap();
+        std::fs::write(
+            f.0.join("sample/locales/en.json"),
+            r#"{"plugin.name":"Localized Sample","entry.make.description":"Builds a box with translated context."}"#,
+        )
+        .unwrap();
         let mut s = Session::default();
+        s.interface_language.clear();
         f.install(&mut s, json!({}));
         let listed = s.execute("plugin.tools", &json!({})).unwrap();
         let tools = listed["tools"].as_array().unwrap();
@@ -4151,8 +4164,9 @@ mod native {
             (&tool["name"], &tool["kind"], &tool["plugin"], &tool["effect"]),
             (&json!("sample.make"), &json!("command"), &json!("sample"), &json!("edit"))
         );
-        assert_eq!((&tool["plugin_name"], &tool["description"]), (&json!("Sample"), &json!("Makes a box")));
+        assert_eq!((&tool["plugin_name"], &tool["description"]), (&json!("Localized Sample"), &json!("Builds a box with translated context.")));
         assert_eq!(tool["input_schema"]["additionalProperties"], false, "the listed inputs are as strict as the check");
+        assert_eq!(tool["input_schema"]["properties"]["size"]["default"], 2, "presentation lookup never changes the execution schema");
         assert!(tool.get("approval").is_none(), "a listing reads no component");
         let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
         assert!(approval.is_string());

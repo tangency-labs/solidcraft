@@ -30,31 +30,65 @@ code. SolidCraft retains approval, cancellation and plugin preferences.
 Plugins may ship optional JSON catalogs for static interface text. Add a top-level `localizations`
 object to `plugin.json`; each key is a BCP-47 language tag and each value is a safe package-relative
 JSON path. The host reads at most 64 catalogs, each no larger than 256 KiB, with at most 2,048
-messages. A catalog is a flat object from stable message keys to text. Keep command IDs, field keys,
-enum values and execution arguments unchanged.
+messages. A key is at most 256 bytes and its text is at most 2,048 characters. A catalog is a flat
+object from stable message keys to text. Keep command IDs, field keys, enum values and execution
+arguments unchanged. `plugin.json` keeps its 64 KiB limit; catalog text has the separate limits above.
 
 ```json
 {
   "id": "localized-gear",
-  "name": "Localized Gear",
   "version": "1.0.0",
-  "localizations": {"pt-BR": "locales/pt-BR.json"}
+  "localizations": {
+    "en": "locales/en.json",
+    "pt-BR": "locales/pt-BR.json"
+  }
 }
 ```
 
-Catalog keys use `plugin.name`, `plugin.description`, `entry.<entry-id>.menu`,
-`entry.<entry-id>.ribbon`, `ribbon.<zero-based-index>.label`,
+The example omits `name` and `description`; `plugin.name` supplies its display name, and the package
+id remains the fallback name. A command can also omit presentation text from its schema:
+
+```json
+{"type":"object","properties":{
+  "width":{"type":"number","default":20},
+  "finish":{"type":"string","default":"oak","oneOf":[{"const":"oak"}]}
+}}
+```
+
+The English catalog supplies the missing text:
+
+```json
+{
+  "entry.make.menu": "Make gear",
+  "entry.make.description": "Builds a gear from the chosen dimensions.",
+  "entry.make.field.width.title": "Width",
+  "entry.make.field.width.description": "Width across the gear.",
+  "entry.make.field.finish.title": "Finish",
+  "entry.make.field.finish.option.oak": "Oak"
+}
+```
+
+Catalog keys include `plugin.name`, `plugin.description`, `entry.<entry-id>.menu`,
+`entry.<entry-id>.description`, `entry.<entry-id>.label` for format slots,
+`entry.<entry-id>.ribbon`, `ribbon.<zero-based-index>.label`, and
 `entry.<entry-id>.field.<field-key>.title`, `.description`, `.section`, and
-`.option.<enum-value>`. Context-specific field keys take precedence; legacy
-`field.<field-key>.*` keys remain a fallback for plugins with shared wording. Omit any message
-that should retain its source text.
+`.option.<canonical-value>`. A choice's `const` remains its submitted value; only its display title
+is localized. A missing field title uses its field key, a missing choice title uses its canonical
+value, and a missing plugin name uses its id. A missing optional description stays hidden when no
+catalog message or source text exists. Field keys and option values that contain `.` or `%` escape
+those characters as `%2E` and `%25` in new contextual keys. The host still reads older unescaped
+contextual keys and legacy `field.<field-key>.*` keys. Contextual keys take precedence over the
+legacy field keys.
+
 The host chooses an exact language tag first, then the base language (`pt` for `pt-BR`), then
-English (`en`), and falls back per message to the supplied source text or, when absent, the key.
-A malformed, unreadable, oversized or duplicate-key
-catalog is ignored as a whole; a missing translation never prevents a plugin from loading.
-Duplicate keys in JSON are rejected, not resolved by order. Legacy packages without `localizations`
-continue to display their authored labels. Changing the interface language updates open plugin forms
-in place, preserving their current values and the arguments sent when Run is pressed.
+English (`en`), and falls back per message to the supplied source text. With no source text, the
+host keeps the existing identifier fallback or hides an optional description. A malformed,
+unreadable, oversized or duplicate-key catalog is ignored as a whole; a missing translation never
+prevents a plugin from loading. Duplicate message keys and duplicate language declarations are
+rejected, not resolved by order. Legacy packages without `localizations` continue to display their
+authored labels. Changing the interface language updates open plugin forms in place, preserving
+their current values and the arguments sent when Run is pressed. MCP tool discovery uses English
+when the session has no interface language; its execution input schema is unchanged.
 
 Guest code may also ask the host to translate a string at runtime. Declare `localization@0.1` and
 import `craft:plugin/localization`; call `localization.translate(key, optional-default)` (Rust component
@@ -62,7 +96,7 @@ bindings expose the imported `localization::translate` function). The host uses 
 language fallback as the UI. Pass `none` to fall back to the key itself. The call only returns text; it does not change command IDs, form values
 or arguments. Plugins that do not request this capability keep working unchanged.
 
-See the original minimal package in [`examples/plugins/localized-gear`](../examples/plugins/localized-gear/plugin.json).
+See the original catalog example in [`examples/plugins/localized-gear`](../examples/plugins/localized-gear/plugin.json).
 
 ## Design revisions and notifications
 

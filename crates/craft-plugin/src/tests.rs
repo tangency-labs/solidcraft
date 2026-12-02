@@ -16,6 +16,8 @@ fn plugin_localization_manifest_is_optional_and_paths_are_bounded() {
     assert_eq!(parsed.localizations.len(), 2);
     value["localizations"] = json!({"pt-BR":"locales/pt-BR.json", "pt-br":"locales/pt-lower.json"});
     assert!(parse(&value).is_err(), "language tags are case-insensitive identifiers");
+    let duplicate = br#"{"id":"sample","name":"Sample","version":"1","localizations":{"en":"locales/a.json","en":"locales/b.json"}}"#;
+    assert!(parse_manifest(duplicate, "sample").is_err(), "duplicate JSON language keys are refused");
     for (language, path, valid) in [
         ("pt-BR", "locales/pt-BR.json", true),
         ("en", "../outside.json", false),
@@ -25,6 +27,16 @@ fn plugin_localization_manifest_is_optional_and_paths_are_bounded() {
     ] {
         assert_eq!(valid_localization(language, path), valid, "{language} {path}");
     }
+}
+
+#[test]
+fn a_missing_manifest_name_falls_back_to_the_stable_plugin_id() {
+    let mut value = manifest();
+    value.as_object_mut().unwrap().remove("name");
+    let parsed = parse(&value).unwrap();
+    assert_eq!(parsed.name, parsed.id);
+    value["name"] = json!("");
+    assert!(parse(&value).is_err(), "an explicitly empty legacy name remains invalid");
 }
 fn parse(value: &Value) -> Result<Manifest> {
     parse_manifest(&serde_json::to_vec(value).unwrap(), "sample")
@@ -396,7 +408,6 @@ fn ribbon_groups_refuse_unknown_entries_empty_groups_and_duplicates() {
 #[test]
 fn ribbon_groups_refuse_hostile_labels_icons_and_malformed_fields() {
     for group in [
-        json!({"label":"","entries":["make"]}),
         json!({"label":"   ","entries":["make"]}),
         json!({"label":"Gears\n","entries":["make"]}),
         json!({"label":"x".repeat(81),"entries":["make"]}),
@@ -417,6 +428,15 @@ fn ribbon_groups_refuse_hostile_labels_icons_and_malformed_fields() {
     let mut value = manifest();
     value["runtime"]["ribbon_groups"] = json!(vec![json!({"label":"Gears","entries":["make"]}); 33]);
     assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ribbon_groups"));
+}
+
+#[test]
+fn a_ribbon_group_can_omit_its_display_label() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!(["make"]);
+    value["runtime"]["ribbon_groups"] = json!([{"entries":["make"]}]);
+    let group = &parse(&value).unwrap().runtime.unwrap().ribbon_groups[0];
+    assert!(group.label.is_empty());
 }
 
 #[test]

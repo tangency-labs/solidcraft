@@ -21,6 +21,10 @@ pub fn tools(session: &mut Session, name: Option<&str>) -> Vec<PluginTool> {
         }
         let Ok(manifest) = with_installed(session, &folder, || import::read_manifest(&folder)) else { continue };
         let Some(runtime) = manifest.runtime.as_ref() else { continue };
+        let catalogs = with_installed(session, &folder, || read_localizations_for_ui(std::path::Path::new(&folder), &manifest));
+        let language = if session.interface_language.is_empty() { "en" } else { &session.interface_language };
+        let plugin_name = craft_plugin::localization::translate(&catalogs, language, "plugin.name", Some(&manifest.name));
+        let plugin_description = craft_plugin::localization::translate(&catalogs, language, "plugin.description", Some(&manifest.description));
         // A command entry runs through `<plugin>.<entry>`, which needs the package's hash.
         let approval = if runtime.is_importer() || runtime.is_exporter() || name.is_none() {
             None
@@ -41,9 +45,15 @@ pub fn tools(session: &mut Session, name: Option<&str>) -> Vec<PluginTool> {
                 kind,
                 plugin: manifest.id.clone(),
                 entry: entry.name.clone(),
-                plugin_name: manifest.name.clone(),
+                plugin_name: plugin_name.clone(),
                 plugin_version: manifest.version.clone(),
-                description: manifest.description.clone(),
+                description: craft_plugin::localization::translate_optional(
+                    &catalogs,
+                    language,
+                    &format!("entry.{}.description", entry.name),
+                    Some(&plugin_description),
+                )
+                .unwrap_or_default(),
                 effect: entry.effect,
                 extensions: entry.extensions.clone(),
                 input_schema,

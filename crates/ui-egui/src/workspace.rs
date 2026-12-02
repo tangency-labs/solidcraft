@@ -1544,6 +1544,7 @@ mod tests {
             name: manifest.name,
             version: manifest.version,
             description: manifest.description,
+            localizations: Default::default(),
             path: String::new(),
             approval: "reviewed-cam".into(),
             disabled: false,

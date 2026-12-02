@@ -9,6 +9,31 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+fn unique_localizations<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueMap;
+    impl<'de> serde::de::Visitor<'de> for UniqueMap {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("unique language tags mapped to catalog paths")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((language, path)) = map.next_entry::<String, String>()? {
+                if entries.insert(language.clone(), path).is_some() {
+                    return Err(serde::de::Error::custom(format!("duplicate localization language `{language}`")));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(UniqueMap)
+}
+
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
@@ -887,6 +912,7 @@ impl From<EntryDeclaration> for Entry {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     pub version: String,
     /// The oldest supported host version, as a complete semantic version (`1.2.3`).
@@ -896,7 +922,7 @@ pub struct Manifest {
     pub description: String,
     /// Optional package-local interface catalogs keyed by BCP-47 language tag. Catalog files
     /// contain presentation strings only; they never change command schemas or values.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "unique_localizations", skip_serializing_if = "BTreeMap::is_empty")]
     pub localizations: BTreeMap<String, String>,
     /// The host capabilities the plugin needs, as `name@major.minor` (`commands@0.1`). A runtime
     /// needs `commands`. The host refuses a capability it does not serve, before any code runs.
@@ -1018,6 +1044,7 @@ pub struct RuntimeManifest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RibbonGroup {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// A package-relative SVG path, checked and loaded by the host like an entry icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1183,10 +1210,10 @@ impl RuntimeManifest {
         let mut grouped = BTreeSet::new();
         for (index, group) in self.ribbon_groups.iter().enumerate() {
             let field = format!("runtime.ribbon_groups.{index}");
-            if !plain(&group.label, 80) {
+            if !group.label.is_empty() && !plain(&group.label, 80) {
                 return Err(invalid(format!("{field}.label"), "requires 1..80 printable characters"));
             }
-            if !labels.insert(group.label.trim()) {
+            if !group.label.is_empty() && !labels.insert(group.label.trim()) {
                 return Err(invalid(format!("{field}.label"), format!("ribbon group `{}` is listed twice", group.label.trim())));
             }
             if group.icon.as_deref().is_some_and(|icon| !valid_icon_path(icon)) {
@@ -1522,6 +1549,7 @@ pub fn parse_manifest_with_layouts(
     // Read with each schema's declared property order stored beside it: expansion below works on
     // a sorted JSON value, and a schema's order would be alphabetical by then.
     let mut parsed = serde_json::from_slice::<schema_order::MarkedManifest>(text).ok().map(|marked| marked.0);
+    let name_missing = serde_json::from_slice::<Value>(text).ok().is_some_and(|value| value.get("name").is_none());
     if let Some(value) = &parsed {
         if let Some(minimum) = value.get("min_host_version") {
             let minimum = minimum.as_str().ok_or_else(|| invalid("min_host_version", "must be a semantic version string, e.g. \"1.2.3\""))?;
@@ -1564,6 +1592,9 @@ pub fn parse_manifest_with_layouts(
         None => serde_json::from_slice(text),
     }
     .map_err(|error| invalid("manifest", error.to_string()))?;
+    if name_missing {
+        manifest.name = manifest.id.clone();
+    }
     manifest.name = manifest.name.trim().to_string();
     manifest.version = manifest.version.trim().to_string();
     manifest.description = manifest.description.trim().to_string();
