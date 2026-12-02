@@ -51,6 +51,7 @@ pub mod sections;
 pub mod shaft_spline;
 pub mod sweep;
 pub mod tessellate;
+pub mod topology;
 pub mod tube_cope;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SquareFaceLevel};
@@ -80,6 +81,7 @@ pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use shaft_spline::ShaftSplines;
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
+pub use topology::{FaceLoop, Topologies, TopologyCounts};
 pub use tube_cope::{CopeFailed, CopeRefusal, TemplateRefusal, TubeCopes};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
