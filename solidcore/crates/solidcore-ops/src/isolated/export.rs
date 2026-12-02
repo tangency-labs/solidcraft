@@ -35,14 +35,14 @@
 //!   `VERTEX_TOLERANCE`), never below a floor of 10⁻⁶ of the body's size (at least 10⁻⁵ mm),
 //!   which is the body's; from a library without them, SMLib's intersection tolerance (or the
 //!   floor where larger) for the body, every edge and every vertex.
-use solidcore::math::det;
 use crate::isolated::vec::Vec3Geom as _;
+use solidcore::math::det;
 use std::f64::consts::TAU;
 
 use std::collections::{HashMap, HashSet};
 
-use solidcore_record::Vec3;
 use solidcore_record::brep as b;
+use solidcore_record::Vec3;
 
 use crate::isolated::flat::{self, *};
 use crate::isolated::history::{Order, Piece};
@@ -53,21 +53,37 @@ impl Brep {
     /// A cylinder about +Z: base centre, radius and height (mm, > 0).
     pub fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Brep> {
         let r = crate::isolated::core::make_cylinder(origin, radius, height).map(Brep::made_core);
-        crate::isolated::trace::made("make_cylinder", &[], &r, || serde_json::json!({"origin": origin, "radius": radius, "height": height}));
+        crate::isolated::trace::made(
+            "make_cylinder",
+            &[],
+            &r,
+            || serde_json::json!({"origin": origin, "radius": radius, "height": height}),
+        );
         r
     }
 
     /// A sphere: centre and radius (mm, > 0).
     pub fn make_sphere(center: [f64; 3], radius: f64) -> Result<Brep> {
         let r = crate::isolated::core::make_sphere(center, radius).map(Brep::made_core);
-        crate::isolated::trace::made("make_sphere", &[], &r, || serde_json::json!({"center": center, "radius": radius}));
+        crate::isolated::trace::made(
+            "make_sphere",
+            &[],
+            &r,
+            || serde_json::json!({"center": center, "radius": radius}),
+        );
         r
     }
 
     /// A cone or frustum about +Z: base centre, base radius (> 0), top radius (≥ 0, not the base
     /// radius) and height (> 0), in mm.
-    pub fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Brep> {
-        let r = crate::isolated::core::make_cone(origin, base_radius, top_radius, height).map(Brep::made_core);
+    pub fn make_cone(
+        origin: [f64; 3],
+        base_radius: f64,
+        top_radius: f64,
+        height: f64,
+    ) -> Result<Brep> {
+        let r = crate::isolated::core::make_cone(origin, base_radius, top_radius, height)
+            .map(Brep::made_core);
         crate::isolated::trace::made(
             "make_cone",
             &[],
@@ -79,7 +95,8 @@ impl Brep {
 
     /// A ring torus about +Z: centre, major radius > minor radius > 0 (mm).
     pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Brep> {
-        let r = crate::isolated::core::make_torus(center, major_radius, minor_radius).map(Brep::made_core);
+        let r = crate::isolated::core::make_torus(center, major_radius, minor_radius)
+            .map(Brep::made_core);
         crate::isolated::trace::made(
             "make_torus",
             &[],
@@ -117,11 +134,14 @@ impl Brep {
     /// SMLib's export lists faces and edges in the body's own order (`SmBrep::GetFaces`,
     /// `GetEdges`), the order its history uses.
     pub fn to_native_ordered(&self) -> std::result::Result<(b::Brep, Order), ExportError> {
-        self.to_native_ordered_report().map(|(brep, order, _)| (brep, order))
+        self.to_native_ordered_report()
+            .map(|(brep, order, _)| (brep, order))
     }
 
     /// [`Brep::to_native_ordered`], with what the mapping kept as SMLib wrote it and repaired.
-    pub fn to_native_ordered_report(&self) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
+    pub fn to_native_ordered_report(
+        &self,
+    ) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
         let arrays = self.arrays().map_err(ExportError::Smlib)?;
         let r = native_ordered(&arrays).and_then(|(mut brep, report, order)| {
             self.with_definitions(&mut brep, &order)?;
@@ -137,8 +157,11 @@ impl Brep {
     /// ([`crate::isolated::pcurves`]): the trims SMLib builds for it raise their edges by upstream's
     /// sampled distance, not a proved one (see [`crate::isolated::core::to_arrays_sampled_trims`] and
     /// [`solidcore::Kernel::with_sampled_trim_raise`]).
-    pub(crate) fn to_native_ordered_sampled_trims(&self) -> std::result::Result<(b::Brep, Order), ExportError> {
-        let arrays = crate::isolated::core::to_arrays_sampled_trims(self.core()).map_err(ExportError::Smlib)?;
+    pub(crate) fn to_native_ordered_sampled_trims(
+        &self,
+    ) -> std::result::Result<(b::Brep, Order), ExportError> {
+        let arrays = crate::isolated::core::to_arrays_sampled_trims(self.core())
+            .map_err(ExportError::Smlib)?;
         native_ordered(&arrays).and_then(|(mut brep, _, order)| {
             self.with_definitions(&mut brep, &order)?;
             Ok((brep, order))
@@ -150,9 +173,14 @@ impl Brep {
     /// is built from this export so it agrees with the body reconstructed from a saved file.
     pub fn to_native_prepared(&self) -> Res<(b::Brep, Order, Option<Brep>, Report)> {
         let (record, order, report) = self.to_native_ordered_report()?;
-        let ready = (self.enclosing_shell_order_proven && record.regions.iter().skip(1).any(|region| region.shells.len() > 1))
-            .then(|| Self::from_proven_shell_order(&record).ok())
-            .flatten();
+        let ready = (self.enclosing_shell_order_proven
+            && record
+                .regions
+                .iter()
+                .skip(1)
+                .any(|region| region.shells.len() > 1))
+        .then(|| Self::from_proven_shell_order(&record).ok())
+        .flatten();
         Ok((record, order, ready, report))
     }
 }
@@ -163,29 +191,70 @@ impl Brep {
     /// analytic label) is written as that definition, with its net, the face's NURBS, as its form.
     /// The arrays carry the net alone; `order` places this body's faces in the record.
     fn with_definitions(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
-        let definitions = crate::isolated::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
+        let definitions = crate::isolated::core::definition::definitions(self.core())
+            .map_err(ExportError::Smlib)?;
         for (i, definition) in definitions.into_iter().enumerate() {
-            let Some(definition) = definition else { continue };
-            let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
-            let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
+            let Some(definition) = definition else {
+                continue;
+            };
+            let at = if order.faces.is_empty() {
+                i
+            } else {
+                *order
+                    .faces
+                    .get(i)
+                    .ok_or_else(|| invalid("a face the order does not place"))?
+            };
+            let face = record
+                .faces
+                .get_mut(at)
+                .ok_or_else(|| invalid("a face the record does not have"))?;
             let net = face.nurbs.as_ref().unwrap_or(&face.surface);
-            if !matches!(net, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }) {
+            if !matches!(
+                net,
+                b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }
+            ) {
                 continue;
             }
             let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
-            face.surface = b::Surface::Blend { definition: Box::new(definition) };
+            face.surface = b::Surface::Blend {
+                definition: Box::new(definition),
+            };
             face.nurbs = Some(net);
         }
         // A screw-swept wall: its definition as its label, its net as its form.
-        let sweeps = crate::isolated::core::definition::sweeps(self.core()).map_err(ExportError::Smlib)?;
+        let sweeps =
+            crate::isolated::core::definition::sweeps(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in sweeps.into_iter().enumerate() {
-            let Some(definition) = definition else { continue };
-            let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
-            let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
-            if face.nurbs.is_some() || !matches!(face.surface, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }) {
+            let Some(definition) = definition else {
+                continue;
+            };
+            let at = if order.faces.is_empty() {
+                i
+            } else {
+                *order
+                    .faces
+                    .get(i)
+                    .ok_or_else(|| invalid("a face the order does not place"))?
+            };
+            let face = record
+                .faces
+                .get_mut(at)
+                .ok_or_else(|| invalid("a face the record does not have"))?;
+            if face.nurbs.is_some()
+                || !matches!(
+                    face.surface,
+                    b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }
+                )
+            {
                 continue;
             }
-            let net = std::mem::replace(&mut face.surface, b::Surface::Sweep { definition: Box::new(definition) });
+            let net = std::mem::replace(
+                &mut face.surface,
+                b::Surface::Sweep {
+                    definition: Box::new(definition),
+                },
+            );
             face.nurbs = Some(net);
         }
         Ok(())
@@ -265,28 +334,43 @@ impl View<'_> {
 }
 
 fn at<T: Copy>(a: &[T], k: usize, what: &str) -> Res<T> {
-    a.get(k).copied().ok_or_else(|| invalid(format!("{what}: index {k} out of range")))
+    a.get(k)
+        .copied()
+        .ok_or_else(|| invalid(format!("{what}: index {k} out of range")))
 }
 fn idx(x: i64, n: usize, what: &str) -> Res<usize> {
-    usize::try_from(x).ok().filter(|i| *i < n).ok_or_else(|| invalid(format!("{what}: {x} out of range")))
+    usize::try_from(x)
+        .ok()
+        .filter(|i| *i < n)
+        .ok_or_else(|| invalid(format!("{what}: {x} out of range")))
 }
 /// A count in the arrays: at most SMLib's longest array ([`flat::MAX_LEN`], checked on entry), as
 /// no block is longer than the array it lies in, so offsets worked out from counts cannot overflow.
 fn count(x: i64, what: &str) -> Res<usize> {
-    usize::try_from(x).ok().filter(|n| *n <= MAX_LEN).ok_or_else(|| invalid(format!("{what}: count {x}")))
+    usize::try_from(x)
+        .ok()
+        .filter(|n| *n <= MAX_LEN)
+        .ok_or_else(|| invalid(format!("{what}: count {x}")))
 }
 fn index(i: usize) -> Res<u32> {
     u32::try_from(i).map_err(|_| invalid("index"))
 }
 fn v3(a: &[f64], k: usize, what: &str) -> Res<[f64; 3]> {
-    Ok([at(a, 3 * k, what)?, at(a, 3 * k + 1, what)?, at(a, 3 * k + 2, what)?])
+    Ok([
+        at(a, 3 * k, what)?,
+        at(a, 3 * k + 1, what)?,
+        at(a, 3 * k + 2, what)?,
+    ])
 }
 /// Consecutive blocks of `counts` covering `0..total`.
 fn blocks(counts: &[i64], total: usize, what: &str) -> Res<Vec<std::ops::Range<usize>>> {
     let mut start = 0usize;
     let mut out = Vec::with_capacity(counts.len());
     for &c in counts {
-        let end = start.checked_add(count(c, what)?).filter(|e| *e <= total).ok_or_else(|| invalid(format!("{what}: blocks overrun")))?;
+        let end = start
+            .checked_add(count(c, what)?)
+            .filter(|e| *e <= total)
+            .ok_or_else(|| invalid(format!("{what}: blocks overrun")))?;
         out.push(start..end);
         start = end;
     }
@@ -297,11 +381,19 @@ fn blocks(counts: &[i64], total: usize, what: &str) -> Res<Vec<std::ops::Range<u
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 /// A frame from an origin, z axis and x axis (y = z × x).
 fn frame(origin: [f64; 3], axis: [f64; 3], x: [f64; 3]) -> b::Frame {
-    b::Frame { origin, x_axis: x, y_axis: cross(axis, x) }
+    b::Frame {
+        origin,
+        x_axis: x,
+        y_axis: cross(axis, x),
+    }
 }
 
 // ---- Geometry ---------------------------------------------------------------------------
@@ -324,40 +416,93 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
     }
     let next_nurbs = |at_: &mut At| -> Res<b::Surface> {
         let j = at_.j;
-        let nu = count(at(flat.i(FACE_NURBS_U_VERTEX_COUNT), j, "NURBS face")?, "NURBS face")?;
-        let nv = count(at(flat.i(FACE_NURBS_V_VERTEX_COUNT), j, "NURBS face")?, "NURBS face")?;
-        let ou = count(at(flat.i(FACE_NURBS_U_ORDER), j, "NURBS face")?, "NURBS face")?;
-        let ov = count(at(flat.i(FACE_NURBS_V_ORDER), j, "NURBS face")?, "NURBS face")?;
-        let n = nu.checked_mul(nv).filter(|n| *n <= MAX_LEN).ok_or_else(|| invalid("NURBS face size"))?;
-        let slice = |v: &[f64], from: usize, len: usize| v.get(from..from + len).map(<[f64]>::to_vec).ok_or_else(|| invalid("NURBS face arrays"));
+        let nu = count(
+            at(flat.i(FACE_NURBS_U_VERTEX_COUNT), j, "NURBS face")?,
+            "NURBS face",
+        )?;
+        let nv = count(
+            at(flat.i(FACE_NURBS_V_VERTEX_COUNT), j, "NURBS face")?,
+            "NURBS face",
+        )?;
+        let ou = count(
+            at(flat.i(FACE_NURBS_U_ORDER), j, "NURBS face")?,
+            "NURBS face",
+        )?;
+        let ov = count(
+            at(flat.i(FACE_NURBS_V_ORDER), j, "NURBS face")?,
+            "NURBS face",
+        )?;
+        let n = nu
+            .checked_mul(nv)
+            .filter(|n| *n <= MAX_LEN)
+            .ok_or_else(|| invalid("NURBS face size"))?;
+        let slice = |v: &[f64], from: usize, len: usize| {
+            v.get(from..from + len)
+                .map(<[f64]>::to_vec)
+                .ok_or_else(|| invalid("NURBS face arrays"))
+        };
         let pts = slice(flat.f(FACE_NURBS_CVS), 3 * at_.cv, 3 * n)?;
         let u_knots = slice(flat.f(FACE_NURBS_U_KNOTS), at_.uk, nu + ou)?;
         let v_knots = slice(flat.f(FACE_NURBS_V_KNOTS), at_.vk, nv + ov)?;
-        let weights = if flat.f(FACE_NURBS_WEIGHTS).is_empty() { vec![1.0; n] } else { slice(flat.f(FACE_NURBS_WEIGHTS), at_.w, n)? };
-        *at_ = At { j: j + 1, cv: at_.cv + n, uk: at_.uk + nu + ou, vk: at_.vk + nv + ov, w: at_.w + n };
+        let weights = if flat.f(FACE_NURBS_WEIGHTS).is_empty() {
+            vec![1.0; n]
+        } else {
+            slice(flat.f(FACE_NURBS_WEIGHTS), at_.w, n)?
+        };
+        *at_ = At {
+            j: j + 1,
+            cv: at_.cv + n,
+            uk: at_.uk + nu + ou,
+            vk: at_.vk + nv + ov,
+            w: at_.w + n,
+        };
         let point = |p: usize| -> [f64; 3] { [pts[3 * p], pts[3 * p + 1], pts[3 * p + 2]] };
         Ok(if weights.iter().all(|x| *x == 1.0) {
-            b::Surface::Spline { u_knots, v_knots, points: (0..nu).map(|r| (0..nv).map(|c| point(r * nv + c)).collect()).collect() }
+            b::Surface::Spline {
+                u_knots,
+                v_knots,
+                points: (0..nu)
+                    .map(|r| (0..nv).map(|c| point(r * nv + c)).collect())
+                    .collect(),
+            }
         } else {
             let h = |p: usize| {
                 let (q, wt) = (point(p), weights[p]);
                 [q[0] * wt, q[1] * wt, q[2] * wt, wt]
             };
-            b::Surface::RationalSpline { u_knots, v_knots, homogeneous: (0..nu).map(|r| (0..nv).map(|c| h(r * nv + c)).collect()).collect() }
+            b::Surface::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous: (0..nu)
+                    .map(|r| (0..nv).map(|c| h(r * nv + c)).collect())
+                    .collect(),
+            }
         })
     };
-    let mut nurbs_at = At { j: 0, cv: 0, uk: 0, vk: 0, w: 0 };
+    let mut nurbs_at = At {
+        j: 0,
+        cv: 0,
+        uk: 0,
+        vk: 0,
+        w: 0,
+    };
     let forms = flat.i(FACE_NURBS_FORM);
     if !forms.is_empty() && forms.len() != n_faces {
         return Err(invalid("face NURBS forms"));
     }
     // The definitions, face by face: each defined face's count, then its reals from `defined`.
-    let (counts, reals) = (flat.i(FACE_DEFINITION_REAL_COUNT), flat.f(FACE_DEFINITION_REALS));
+    let (counts, reals) = (
+        flat.i(FACE_DEFINITION_REAL_COUNT),
+        flat.f(FACE_DEFINITION_REALS),
+    );
     let mut defined = 0usize;
     let mut k = [0usize; 7];
     let mut out = Vec::with_capacity(n_faces);
     for (f, &kind) in kinds.iter().enumerate() {
-        let slot = usize::try_from(kind).ok().filter(|s| *s < 7).ok_or_else(|| unsupported(format!("SMLib surface kind {kind}")))?;
+        let slot = usize::try_from(kind)
+            .ok()
+            .filter(|s| *s < 7)
+            .ok_or_else(|| unsupported(format!("SMLib surface kind {kind}")))?;
         let i = at(&k, slot, "kind")?;
         if let Some(c) = k.get_mut(slot) {
             *c += 1;
@@ -369,7 +514,11 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
                     v3(flat.f(FACE_PLANE_AXIS), i, "plane")?,
                     v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?,
                 );
-                b::Surface::Plane { origin: f.origin, u_axis: f.x_axis, v_axis: f.y_axis }
+                b::Surface::Plane {
+                    origin: f.origin,
+                    u_axis: f.x_axis,
+                    v_axis: f.y_axis,
+                }
             }
             SURFACE_CYLINDER => b::Surface::Cylinder {
                 frame: frame(
@@ -385,13 +534,20 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
                     v3(flat.f(FACE_CONE_AXIS), i, "cone")?,
                     v3(flat.f(FACE_CONE_REF_DIRECTION), i, "cone")?,
                 );
-                let (radius, half) = (at(flat.f(FACE_CONE_RADIUS), i, "cone")?, at(flat.f(FACE_CONE_SEMI_ANGLE), i, "cone")?);
+                let (radius, half) = (
+                    at(flat.f(FACE_CONE_RADIUS), i, "cone")?,
+                    at(flat.f(FACE_CONE_SEMI_ANGLE), i, "cone")?,
+                );
                 // SMLib's cone of semi-angle 0 is its cylinder, and one within rounding of it (a thread's
                 // cone of 1e-13 comes out of the trims) is too: the portable record refuses it as a cone.
                 if half.abs() < 1e-12 {
                     b::Surface::Cylinder { frame: f, radius }
                 } else {
-                    b::Surface::Cone { frame: f, radius_at_origin: radius, half_angle: half }
+                    b::Surface::Cone {
+                        frame: f,
+                        radius_at_origin: radius,
+                        half_angle: half,
+                    }
                 }
             }
             SURFACE_SPHERE => b::Surface::Sphere {
@@ -418,9 +574,14 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
                 if at(counts, i, "ball patch definition")? != 4 {
                     return Err(invalid("ball patch definition"));
                 }
-                let d = reals.get(defined..defined + 4).ok_or_else(|| invalid("ball patch definition"))?;
+                let d = reals
+                    .get(defined..defined + 4)
+                    .ok_or_else(|| invalid("ball patch definition"))?;
                 defined += 4;
-                b::Surface::BallPatch { center: [d[0], d[1], d[2]], radius: d[3] }
+                b::Surface::BallPatch {
+                    center: [d[0], d[1], d[2]],
+                    radius: d[3],
+                }
             }
             other => return Err(unsupported(format!("SMLib surface kind {other}"))),
         };
@@ -428,7 +589,9 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
         // follows the analytic face's canonical entry.
         let form = match kind {
             SURFACE_NURBS => None,
-            SURFACE_BALL_PATCH if forms.get(f) == Some(&1) => return Err(invalid("ball patch with a NURBS form")),
+            SURFACE_BALL_PATCH if forms.get(f) == Some(&1) => {
+                return Err(invalid("ball patch with a NURBS form"))
+            }
             SURFACE_BALL_PATCH => Some(next_nurbs(&mut nurbs_at)?),
             _ if forms.get(f) == Some(&1) => Some(next_nurbs(&mut nurbs_at)?),
             _ => None,
@@ -437,7 +600,14 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
         // revolved about a line through its rim's end, its tube touching the axis, the major
         // radius a rounding below the minor): such a face is its NURBS form, unlabelled.
         let (surface, form) = match (surface, form) {
-            (b::Surface::Torus { major_radius, minor_radius, .. }, Some(n)) if !(major_radius > minor_radius) => (n, None),
+            (
+                b::Surface::Torus {
+                    major_radius,
+                    minor_radius,
+                    ..
+                },
+                Some(n),
+            ) if !(major_radius > minor_radius) => (n, None),
             other => other,
         };
         out.push((surface, form));
@@ -449,14 +619,28 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
 /// `form`, the NURBS the edge runs on over `range`: what [`b::Edge::curve_interval`] reads (an
 /// ellipse's radii scale its axes, not the way its angle turns).
 fn along(f: b::Frame, form: &b::Curve, range: [f64; 2]) -> Res<b::Frame> {
-    let eval = crate::isolated::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
+    let eval = crate::isolated::eval::CurveEval::new(form)
+        .map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
     let [t0, t1] = range;
     let (p, q) = (eval.point(t0), eval.point(t0 + 1e-3 * (t1 - t0)));
-    let (Some(p), Some(q)) = (p, q) else { return Err(invalid("circle NURBS form")) };
-    let (o, x, y) = (Vec3::from(f.origin), Vec3::from(f.x_axis), Vec3::from(f.y_axis));
+    let (Some(p), Some(q)) = (p, q) else {
+        return Err(invalid("circle NURBS form"));
+    };
+    let (o, x, y) = (
+        Vec3::from(f.origin),
+        Vec3::from(f.x_axis),
+        Vec3::from(f.y_axis),
+    );
     let angle = |s: Vec3| det::atan2((s - o).dot(y), (s - o).dot(x));
     let step = (angle(q) - angle(p)).rem_euclid(TAU);
-    Ok(if step > std::f64::consts::PI { b::Frame { y_axis: [-f.y_axis[0], -f.y_axis[1], -f.y_axis[2]], ..f } } else { f })
+    Ok(if step > std::f64::consts::PI {
+        b::Frame {
+            y_axis: [-f.y_axis[0], -f.y_axis[1], -f.y_axis[2]],
+            ..f
+        }
+    } else {
+        f
+    })
 }
 
 /// A NURBS curve: full knots, cartesian control points and weights.
@@ -469,11 +653,19 @@ struct Nurbs {
 impl Nurbs {
     fn record(&self) -> b::Curve {
         if self.weights.iter().all(|w| *w == 1.0) {
-            b::Curve::Spline { knots: self.knots.clone(), points: self.points.clone() }
+            b::Curve::Spline {
+                knots: self.knots.clone(),
+                points: self.points.clone(),
+            }
         } else {
             b::Curve::RationalSpline {
                 knots: self.knots.clone(),
-                homogeneous: self.points.iter().zip(&self.weights).map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w]).collect(),
+                homogeneous: self
+                    .points
+                    .iter()
+                    .zip(&self.weights)
+                    .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w])
+                    .collect(),
             }
         }
     }
@@ -483,7 +675,8 @@ impl Nurbs {
 fn edge_ends(flat: View, e: usize) -> Res<[[f64; 3]; 2]> {
     let ends = flat.i(EDGE_VERTICES);
     let point = |k: usize| -> Res<[f64; 3]> {
-        let v = usize::try_from(at(ends, k, "edge vertices")?).map_err(|_| invalid("edge vertex"))?;
+        let v =
+            usize::try_from(at(ends, k, "edge vertices")?).map_err(|_| invalid("edge vertex"))?;
         v3(flat.f(VERTEX_POSITION), v, "edge vertex")
     };
     Ok([point(2 * e)?, point(2 * e + 1)?])
@@ -500,20 +693,37 @@ const INFINITE_PARAMETER: f64 = 1_234_567.0;
 /// is longer than 810 mm, pass the 1e9 the flat arrays take back, so the mirrored body could not
 /// be measured or used again. None for anything else: a B-spline with knots of its own (a round's
 /// straight piece) stays as SMLib holds it.
-fn straight_piece(n: &Nurbs, r: [f64; 2], ends: [[f64; 3]; 2]) -> Option<(b::Curve, [f64; 2], [f64; 2])> {
+fn straight_piece(
+    n: &Nurbs,
+    r: [f64; 2],
+    ends: [[f64; 3]; 2],
+) -> Option<(b::Curve, [f64; 2], [f64; 2])> {
     let ([k0, k1], [w0, w1]) = match (n.knots.as_slice(), n.points.len(), n.weights.as_slice()) {
         ([a, b, c, d], 2, [w0, w1]) if a == b && c == d => ([*a, *c], [*w0, *w1]),
         _ => return None,
     };
     let (lo, hi) = (r[0].min(r[1]), r[0].max(r[1]));
-    if w0 != w1 || k0 != -INFINITE_PARAMETER || k1 != INFINITE_PARAMETER || !(k0 < lo && lo < hi && hi < k1) || ends[0] == ends[1] {
+    if w0 != w1
+        || k0 != -INFINITE_PARAMETER
+        || k1 != INFINITE_PARAMETER
+        || !(k0 < lo && lo < hi && hi < k1)
+        || ends[0] == ends[1]
+    {
         return None;
     }
     // The vertex at `lo` starts the line: SMLib's start vertex sits at r[0].
-    let (start, end) = if r[0] <= r[1] { (ends[0], ends[1]) } else { (ends[1], ends[0]) };
+    let (start, end) = if r[0] <= r[1] {
+        (ends[0], ends[1])
+    } else {
+        (ends[1], ends[0])
+    };
     let scale = 1.0 / (hi - lo);
     let on = |t: f64| (t - lo) * scale;
-    Some((b::Curve::Line { start, end }, [on(r[0]), on(r[1])], [scale, -lo * scale]))
+    Some((
+        b::Curve::Line { start, end },
+        [on(r[0]), on(r[1])],
+        [scale, -lo * scale],
+    ))
 }
 
 /// How a UV trim's parameter (SMLib's edge parameter, as the arrays carry it) becomes the edge
@@ -523,7 +733,10 @@ type TrimMap = Option<[f64; 2]>;
 
 /// Each edge's record and interval (in SMLib's direction along it) and its [`TrimMap`], and how
 /// many edges are NURBS.
-fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [f64; 2], TrimMap)>, usize)> {
+fn curves(
+    flat: View,
+    n_edges: usize,
+) -> Res<(Vec<(b::Curve, Option<b::Curve>, [f64; 2], TrimMap)>, usize)> {
     let kinds = flat.i(EDGE_CURVE_TYPE);
     let range = flat.f(EDGE_RANGE);
     if kinds.len() != n_edges || range.len() != 2 * n_edges {
@@ -537,29 +750,63 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
     let (mut cv, mut kn) = (0usize, 0usize);
     // The next NURBS block, in edge order: a NURBS edge's curve or a circle's or ellipse's form.
     let mut next_nurbs = || -> Res<Nurbs> {
-        let n = count(at(flat.i(EDGE_NURBS_VERTEX_COUNT), nurbs, "NURBS edge")?, "NURBS edge")?;
-        let o = count(at(flat.i(EDGE_NURBS_ORDER), nurbs, "NURBS edge")?, "NURBS edge")?;
-        let cvs = flat.f(EDGE_NURBS_CVS).get(3 * cv..3 * (cv + n)).ok_or_else(|| invalid("NURBS edge points"))?;
-        let knots = flat.f(EDGE_NURBS_KNOTS).get(kn..kn + n + o).ok_or_else(|| invalid("NURBS edge knots"))?.to_vec();
+        let n = count(
+            at(flat.i(EDGE_NURBS_VERTEX_COUNT), nurbs, "NURBS edge")?,
+            "NURBS edge",
+        )?;
+        let o = count(
+            at(flat.i(EDGE_NURBS_ORDER), nurbs, "NURBS edge")?,
+            "NURBS edge",
+        )?;
+        let cvs = flat
+            .f(EDGE_NURBS_CVS)
+            .get(3 * cv..3 * (cv + n))
+            .ok_or_else(|| invalid("NURBS edge points"))?;
+        let knots = flat
+            .f(EDGE_NURBS_KNOTS)
+            .get(kn..kn + n + o)
+            .ok_or_else(|| invalid("NURBS edge knots"))?
+            .to_vec();
         let weights = match flat.f(EDGE_NURBS_WEIGHTS) {
             [] => vec![1.0; n],
-            w => w.get(cv..cv + n).ok_or_else(|| invalid("NURBS edge weights"))?.to_vec(),
+            w => w
+                .get(cv..cv + n)
+                .ok_or_else(|| invalid("NURBS edge weights"))?
+                .to_vec(),
         };
         nurbs += 1;
         cv += n;
         kn += n + o;
-        Ok(Nurbs { knots, points: cvs.as_chunks::<3>().0.to_vec(), weights })
+        Ok(Nurbs {
+            knots,
+            points: cvs.as_chunks::<3>().0.to_vec(),
+            weights,
+        })
     };
     let mut kept = 0usize;
     let mut out = Vec::with_capacity(n_edges);
     for (e, &kind) in kinds.iter().enumerate() {
-        let r = [at(range, 2 * e, "edge range")?, at(range, 2 * e + 1, "edge range")?];
+        let r = [
+            at(range, 2 * e, "edge range")?,
+            at(range, 2 * e + 1, "edge range")?,
+        ];
         out.push(match kind {
             CURVE_LINE => {
-                let (o, d) = (v3(flat.f(EDGE_LINE_ORIGIN), lines, "line")?, v3(flat.f(EDGE_LINE_DIRECTION), lines, "line")?);
+                let (o, d) = (
+                    v3(flat.f(EDGE_LINE_ORIGIN), lines, "line")?,
+                    v3(flat.f(EDGE_LINE_DIRECTION), lines, "line")?,
+                );
                 lines += 1;
                 // The C side maps a line's trims onto the line's STEP parameter, the record's.
-                (b::Curve::Line { start: o, end: [o[0] + d[0], o[1] + d[1], o[2] + d[2]] }, None, r, Some([1.0, 0.0]))
+                (
+                    b::Curve::Line {
+                        start: o,
+                        end: [o[0] + d[0], o[1] + d[1], o[2] + d[2]],
+                    },
+                    None,
+                    r,
+                    Some([1.0, 0.0]),
+                )
             }
             CURVE_CIRCLE => {
                 let f = frame(
@@ -573,7 +820,15 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 // on it are that NURBS's, so the trims carry over as they are.
                 if forms.get(e) == Some(&1) {
                     let form = next_nurbs()?.record();
-                    (b::Curve::Circle { frame: along(f, &form, r)?, radius }, Some(form), r, Some([1.0, 0.0]))
+                    (
+                        b::Curve::Circle {
+                            frame: along(f, &form, r)?,
+                            radius,
+                        },
+                        Some(form),
+                        r,
+                        Some([1.0, 0.0]),
+                    )
                 } else {
                     (b::Curve::Circle { frame: f, radius }, None, r, None)
                 }
@@ -584,12 +839,23 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                     v3(flat.f(EDGE_ELLIPSE_AXIS), ellipses, "ellipse")?,
                     v3(flat.f(EDGE_ELLIPSE_REF_DIRECTION), ellipses, "ellipse")?,
                 );
-                let radii = [at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?, at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?];
+                let radii = [
+                    at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?,
+                    at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?,
+                ];
                 ellipses += 1;
                 // Like a circle: on its NURBS form, the trims on it carry over as they are.
                 if forms.get(e) == Some(&1) {
                     let form = next_nurbs()?.record();
-                    (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
+                    (
+                        b::Curve::Ellipse {
+                            frame: along(f, &form, r)?,
+                            radii,
+                        },
+                        Some(form),
+                        r,
+                        Some([1.0, 0.0]),
+                    )
                 } else {
                     (b::Curve::Ellipse { frame: f, radii }, None, r, None)
                 }
@@ -621,14 +887,21 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
 /// a + b − t of the edge's interval [a, b]); none where the arrays carry none for it (an analytic
 /// face's, or an analytic edge's).
 fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
-    let (counts, orders) = (flat.i(EDGEUSE_NURBS_VERTEX_COUNT), flat.i(EDGEUSE_NURBS_ORDER));
+    let (counts, orders) = (
+        flat.i(EDGEUSE_NURBS_VERTEX_COUNT),
+        flat.i(EDGEUSE_NURBS_ORDER),
+    );
     if counts.is_empty() && orders.is_empty() {
         return Ok(vec![None; n_edgeuses]);
     }
     if counts.len() != n_edgeuses || orders.len() != n_edgeuses {
         return Err(invalid("UV trim arrays"));
     }
-    let (cvs, knots, weights) = (flat.f(EDGEUSE_NURBS_CVS), flat.f(EDGEUSE_NURBS_KNOTS), flat.f(EDGEUSE_NURBS_WEIGHTS));
+    let (cvs, knots, weights) = (
+        flat.f(EDGEUSE_NURBS_CVS),
+        flat.f(EDGEUSE_NURBS_KNOTS),
+        flat.f(EDGEUSE_NURBS_WEIGHTS),
+    );
     let (mut cv, mut kn) = (0usize, 0usize);
     let mut out = Vec::with_capacity(n_edgeuses);
     for (&n, &o) in counts.iter().zip(orders) {
@@ -640,19 +913,37 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
         if o < 2 || n < o {
             return Err(invalid("UV trim order"));
         }
-        let pts = cvs.get(2 * cv..2 * (cv + n)).ok_or_else(|| invalid("UV trim points"))?;
-        let k = knots.get(kn..kn + n + o).ok_or_else(|| invalid("UV trim knots"))?.to_vec();
+        let pts = cvs
+            .get(2 * cv..2 * (cv + n))
+            .ok_or_else(|| invalid("UV trim points"))?;
+        let k = knots
+            .get(kn..kn + n + o)
+            .ok_or_else(|| invalid("UV trim knots"))?
+            .to_vec();
         let w = match weights {
             [] => vec![1.0; n],
-            w => w.get(cv..cv + n).ok_or_else(|| invalid("UV trim weights"))?.to_vec(),
+            w => w
+                .get(cv..cv + n)
+                .ok_or_else(|| invalid("UV trim weights"))?
+                .to_vec(),
         };
         cv += n;
         kn += n + o;
         let pts = pts.as_chunks::<2>().0;
         out.push(Some(if w.iter().all(|x| *x == 1.0) {
-            b::Curve2::Spline { knots: k, points: pts.to_vec() }
+            b::Curve2::Spline {
+                knots: k,
+                points: pts.to_vec(),
+            }
         } else {
-            b::Curve2::RationalSpline { knots: k, homogeneous: pts.iter().zip(&w).map(|(p, w)| [p[0] * w, p[1] * w, *w]).collect() }
+            b::Curve2::RationalSpline {
+                knots: k,
+                homogeneous: pts
+                    .iter()
+                    .zip(&w)
+                    .map(|(p, w)| [p[0] * w, p[1] * w, *w])
+                    .collect(),
+            }
         }));
     }
     if 2 * cv != cvs.len() || kn != knots.len() {
@@ -688,7 +979,10 @@ fn mapped(
         // ending at 3e-4 came back 1e-20 lower, off the edge's curve where it starts on the
         // curve's first knot, and the whole solid was refused.
         let degree = knots.len().saturating_sub(points.len() + 1);
-        let (a, b) = (knots.get(degree).copied().unwrap_or(0.0), knots.get(points.len()).copied().unwrap_or(0.0));
+        let (a, b) = (
+            knots.get(degree).copied().unwrap_or(0.0),
+            knots.get(points.len()).copied().unwrap_or(0.0),
+        );
         let reversed = |t: f64| {
             if t == a {
                 b
@@ -698,7 +992,10 @@ fn mapped(
                 a + b - t
             }
         };
-        (knots.iter().rev().map(|t| reversed(*t)).collect(), points.iter().rev().cloned().collect())
+        (
+            knots.iter().rev().map(|t| reversed(*t)).collect(),
+            points.iter().rev().cloned().collect(),
+        )
     }
     // The knots mapped, and the points with them: a knot within the slack of an end of the edge's
     // interval, inside or past it, is that end, and the end spans that leaves without length are
@@ -722,8 +1019,14 @@ fn mapped(
     ) -> Res<(Vec<f64>, Vec<T>)> {
         let mut k: Vec<f64> = k.into_iter().map(|t| scale * t + offset).collect();
         let n = points.len();
-        let degree = k.len().checked_sub(n + 1).ok_or_else(|| invalid("UV trim knots"))?;
-        let (a, z) = (at(&k, degree, "UV trim knots")?, at(&k, n, "UV trim knots")?);
+        let degree = k
+            .len()
+            .checked_sub(n + 1)
+            .ok_or_else(|| invalid("UV trim knots"))?;
+        let (a, z) = (
+            at(&k, degree, "UV trim knots")?,
+            at(&k, n, "UV trim knots")?,
+        );
         let rounding = 1e-9 * t0.abs().max(t1.abs());
         // Each end's slack: the rounding, or the gap where it is one point of the edge (less
         // than a quarter of the interval, so the two ends' slacks never meet).
@@ -739,7 +1042,10 @@ fn mapped(
         };
         let trim_on = || format!("a UV trim on [{a}, {z}], its edge on [{t0}, {t1}]");
         if t1 - t0 <= 1e-12 {
-            return Err(invalid(format!("{}: the edge's interval is no longer than SMLib's knot resolution (1e-12)", trim_on())));
+            return Err(invalid(format!(
+                "{}: the edge's interval is no longer than SMLib's knot resolution (1e-12)",
+                trim_on()
+            )));
         }
         let (Some(s0), Some(s1)) = (end(a, t0), end(z, t1)) else {
             // SMLib gives the trim of an edge that runs further off its face than it tolerates
@@ -751,7 +1057,8 @@ fn mapped(
             // before), and the edge is not a micro edge, whose [0, 1] trim stays refused. The
             // carried trim is then checked against the edge ([`along_edge`]): a [0, 1] trim that is
             // not the edge's own unit trim is refused as before.
-            let far = |x: f64, t: f64| end(x, t).is_some() || (x - t).abs() >= 0.25 * (t1 - t0).abs();
+            let far =
+                |x: f64, t: f64| end(x, t).is_some() || (x - t).abs() >= 0.25 * (t1 - t0).abs();
             if a == 0.0 && z == 1.0 && t1 - t0 > 1e-6 && far(a, t0) && far(z, t1) {
                 let carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
                 if carried_along_edge(&build(&carried, &points)) {
@@ -773,7 +1080,9 @@ fn mapped(
         // A knot within the rounding of an end is that end, and so is one past the end on the
         // side the trim runs over it, up to the trim's end; a knot inside the edge's interval
         // farther than the rounding stays (moving it would change the curve).
-        let snaps = |x: f64, t: f64, end: f64, slack: f64| (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack);
+        let snaps = |x: f64, t: f64, end: f64, slack: f64| {
+            (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack)
+        };
         for x in &mut k {
             if snaps(*x, t0, a, s0) {
                 *x = t0;
@@ -783,12 +1092,16 @@ fn mapped(
         }
         let mut points = points;
         let run_at_start = k.iter().take_while(|x| **x == t0).count();
-        let surplus = run_at_start.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
+        let surplus = run_at_start
+            .saturating_sub(degree + 1)
+            .min(n.saturating_sub(degree + 1));
         k.drain(..surplus);
         points.drain(..surplus);
         let run_at_end = k.iter().rev().take_while(|x| **x == t1).count();
         let n = points.len();
-        let surplus = run_at_end.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
+        let surplus = run_at_end
+            .saturating_sub(degree + 1)
+            .min(n.saturating_sub(degree + 1));
         k.truncate(k.len() - surplus);
         points.truncate(n - surplus);
         Ok((k, points))
@@ -796,15 +1109,36 @@ fn mapped(
     Ok(match trim {
         b::Curve2::Spline { knots, points } => {
             let (k, points) = along(knots, points, same);
-            let build = |knots: &[f64], points: &[[f64; 2]]| b::Curve2::Spline { knots: knots.to_vec(), points: points.to_vec() };
-            let (knots, points) = map(k, points, [scale, offset], [t0, t1], on_edge, carried_along_edge, &build)?;
+            let build = |knots: &[f64], points: &[[f64; 2]]| b::Curve2::Spline {
+                knots: knots.to_vec(),
+                points: points.to_vec(),
+            };
+            let (knots, points) = map(
+                k,
+                points,
+                [scale, offset],
+                [t0, t1],
+                on_edge,
+                carried_along_edge,
+                &build,
+            )?;
             b::Curve2::Spline { knots, points }
         }
         b::Curve2::RationalSpline { knots, homogeneous } => {
             let (k, homogeneous) = along(knots, homogeneous, same);
-            let build =
-                |knots: &[f64], homogeneous: &[[f64; 3]]| b::Curve2::RationalSpline { knots: knots.to_vec(), homogeneous: homogeneous.to_vec() };
-            let (knots, homogeneous) = map(k, homogeneous, [scale, offset], [t0, t1], on_edge, carried_along_edge, &build)?;
+            let build = |knots: &[f64], homogeneous: &[[f64; 3]]| b::Curve2::RationalSpline {
+                knots: knots.to_vec(),
+                homogeneous: homogeneous.to_vec(),
+            };
+            let (knots, homogeneous) = map(
+                k,
+                homogeneous,
+                [scale, offset],
+                [t0, t1],
+                on_edge,
+                carried_along_edge,
+                &build,
+            )?;
             b::Curve2::RationalSpline { knots, homogeneous }
         }
     })
@@ -814,18 +1148,42 @@ fn mapped(
 /// parameters, evenly spaced, the face's `surface` at the trim's point is the edge `curve`'s point
 /// at the same parameter, within `reach` (the edge's tolerance). False where any of them cannot be
 /// evaluated.
-fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&crate::pcurve::EdgePointEval>, [t0, t1]: [f64; 2], reach: f64) -> bool {
+fn along_edge(
+    trim: &b::Curve2,
+    surface: &b::Surface,
+    curve: Option<&crate::pcurve::EdgePointEval>,
+    [t0, t1]: [f64; 2],
+    reach: f64,
+) -> bool {
     let Some(curve) = curve else { return false };
     const STEPS: u8 = 5;
-    let ts: Vec<f64> = (0..=STEPS).map(|i| if i == STEPS { t1 } else { t0 + (t1 - t0) * f64::from(i) / f64::from(STEPS) }).collect();
-    let Some(uvs) = ts.iter().map(|t| crate::pcurve::eval(trim, *t)).collect::<Option<Vec<_>>>() else {
+    let ts: Vec<f64> = (0..=STEPS)
+        .map(|i| {
+            if i == STEPS {
+                t1
+            } else {
+                t0 + (t1 - t0) * f64::from(i) / f64::from(STEPS)
+            }
+        })
+        .collect();
+    let Some(uvs) = ts
+        .iter()
+        .map(|t| crate::pcurve::eval(trim, *t))
+        .collect::<Option<Vec<_>>>()
+    else {
         return false;
     };
     let Some(on_face) = crate::pcurve::surface_points(surface, &uvs) else {
         return false;
     };
     ts.iter().zip(&on_face).all(|(t, p)| match curve.point(*t) {
-        Some(q) => (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt() <= reach,
+        Some(q) => {
+            (0..3)
+                .map(|c| det::powi(p[c] - q[c], 2))
+                .sum::<f64>()
+                .sqrt()
+                <= reach
+        }
         None => false,
     })
 }
@@ -900,7 +1258,13 @@ pub fn native(arrays: &Arrays) -> Res<(b::Brep, Report)> {
 fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     let flat = View(arrays);
     let mut report = Report::default();
-    if arrays.ints.values().map(Vec::len).chain(arrays.reals.values().map(Vec::len)).any(|n| n > MAX_LEN) {
+    if arrays
+        .ints
+        .values()
+        .map(Vec::len)
+        .chain(arrays.reals.values().map(Vec::len))
+        .any(|n| n > MAX_LEN)
+    {
         return Err(invalid("array too long"));
     }
 
@@ -915,7 +1279,9 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     let own = |id: i32, n: usize| -> Res<Option<Vec<f64>>> {
         match flat.f(id) {
             [] => Ok(None),
-            t if t.len() == n && t.iter().all(|x| x.is_finite() && *x > 0.0) => Ok(Some(t.to_vec())),
+            t if t.len() == n && t.iter().all(|x| x.is_finite() && *x > 0.0) => {
+                Ok(Some(t.to_vec()))
+            }
             _ => Err(invalid("edge or vertex tolerances")),
         }
     };
@@ -926,7 +1292,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         (Some(e), Some(v)) => e.iter().chain(v).copied().fold(largest, f64::min),
         _ => largest,
     };
-    let tolerances = Tolerances { body: tolerance, edges: edge_tolerances, vertices: vertex_tolerances };
+    let tolerances = Tolerances {
+        body: tolerance,
+        edges: edge_tolerances,
+        vertices: vertex_tolerances,
+    };
 
     // Topology blocks.
     let n_faceuses = flat.i(FACEUSE_FACE).len();
@@ -944,10 +1314,15 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         return Err(invalid("array lengths"));
     }
     let n_shells = flat.i(SHELL_FACEUSE_COUNT).len();
-    if n_shells > 2 * b::MAX_SHELLS || flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
+    if n_shells > 2 * b::MAX_SHELLS
+        || flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells
+        || flat.i(SHELL_POINT_TYPE).len() != n_shells
+    {
         return Err(invalid("shell arrays"));
     }
-    if flat.i(SHELL_WIRE_EDGE_COUNT).iter().any(|c| *c != 0) || flat.i(SHELL_POINT_TYPE).iter().any(|c| *c != 0) {
+    if flat.i(SHELL_WIRE_EDGE_COUNT).iter().any(|c| *c != 0)
+        || flat.i(SHELL_POINT_TYPE).iter().any(|c| *c != 0)
+    {
         return Err(unsupported("wire and point shells from SMLib"));
     }
     let region_shells = blocks(flat.i(REGION_SHELL_COUNT), n_shells, "region shells")?;
@@ -966,8 +1341,16 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         if !(a.is_finite() && z.is_finite()) || a == z {
             return Err(invalid("edge interval"));
         }
-        let start = index(idx(at(flat.i(EDGE_VERTICES), 2 * e, "edge vertices")?, n_vertices, "edge vertex")?)?;
-        let end = index(idx(at(flat.i(EDGE_VERTICES), 2 * e + 1, "edge vertices")?, n_vertices, "edge vertex")?)?;
+        let start = index(idx(
+            at(flat.i(EDGE_VERTICES), 2 * e, "edge vertices")?,
+            n_vertices,
+            "edge vertex",
+        )?)?;
+        let end = index(idx(
+            at(flat.i(EDGE_VERTICES), 2 * e + 1, "edge vertices")?,
+            n_vertices,
+            "edge vertex",
+        )?)?;
         let reversed = a > z;
         edges.push(Edge {
             curve,
@@ -988,21 +1371,35 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     }
     let mut faces = Vec::with_capacity(n_faces);
     for (f, ((surface, nurbs), loops)) in surfaces.into_iter().zip(&face_loops).enumerate() {
-        let r = range.get(4 * f..4 * f + 4).ok_or_else(|| invalid("face range"))?;
+        let r = range
+            .get(4 * f..4 * f + 4)
+            .ok_or_else(|| invalid("face range"))?;
         // A face with a NURBS form is parameterised on it: its range and trims are that NURBS's.
         let params = nurbs.as_ref().unwrap_or(&surface);
         let natural = crate::label::surface_natural(params);
-        let domain = [onto([r[0], r[2]], natural[0]), onto([r[1], r[3]], natural[1])];
+        let domain = [
+            onto([r[0], r[2]], natural[0]),
+            onto([r[1], r[3]], natural[1]),
+        ];
         // SMLib's own trims are taken where the arrays carry them: B-spline faces, NURBS forms, and
         // planes (mapped onto the plane's own (u, v) by the export).
-        let spline = matches!(params, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. } | b::Surface::Plane { .. });
+        let spline = matches!(
+            params,
+            b::Surface::Spline { .. }
+                | b::Surface::RationalSpline { .. }
+                | b::Surface::Plane { .. }
+        );
         let mut out = Vec::with_capacity(loops.len());
         let mut records = Vec::with_capacity(loops.len());
         let mut given = Vec::with_capacity(loops.len());
         for l in loops.clone() {
             let uses = loop_edgeuses.get(l).ok_or_else(|| invalid("loop"))?;
             if uses.is_empty() {
-                let v = idx(at(flat.i(LOOP_VERTEX), l, "loop vertex")?, n_vertices, "loop vertex")?;
+                let v = idx(
+                    at(flat.i(LOOP_VERTEX), l, "loop vertex")?,
+                    n_vertices,
+                    "loop vertex",
+                )?;
                 out.push(Loop::Vertex(index(v)?));
                 records.push(Vec::new());
                 given.push(Vec::new());
@@ -1012,7 +1409,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             let mut g = Vec::with_capacity(uses.len());
             records.push(uses.clone().collect());
             for u in uses.clone() {
-                let e = idx(at(flat.i(EDGEUSE_EDGE), u, "edgeuse")?, n_edges, "edgeuse edge")?;
+                let e = idx(
+                    at(flat.i(EDGEUSE_EDGE), u, "edgeuse")?,
+                    n_edges,
+                    "edgeuse edge",
+                )?;
                 let same = at(flat.i(EDGEUSE_ORIENTATION), u, "edgeuse")? == 1;
                 let edge = edges.get(e).ok_or_else(|| invalid("edge"))?;
                 l.push((index(e)?, same != edge.reversed));
@@ -1021,14 +1422,37 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                     (true, Some(map), Some(trim)) => {
                         // The edge's points at two of its parameters lie within its tolerance.
                         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
-                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
+                        let reach = tolerances
+                            .edges
+                            .as_ref()
+                            .and_then(|t| t.get(e))
+                            .copied()
+                            .unwrap_or(tolerance);
                         let evaluator = crate::pcurve::EdgePointEval::new(curve);
-                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
-                            Some((p, q)) => (0..3).map(|c| det::powi(p[c] - q[c], 2)).sum::<f64>().sqrt() <= reach,
+                        let on_edge = |s: f64, t: f64| match evaluator
+                            .as_ref()
+                            .and_then(|c| Some((c.point(s)?, c.point(t)?)))
+                        {
+                            Some((p, q)) => {
+                                (0..3)
+                                    .map(|c| det::powi(p[c] - q[c], 2))
+                                    .sum::<f64>()
+                                    .sqrt()
+                                    <= reach
+                            }
                             _ => false,
                         };
-                        let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);
-                        Some(mapped(trim, same, map, edge.interval, &on_edge, &carried_along_edge)?)
+                        let carried_along_edge = |carried: &b::Curve2| {
+                            along_edge(carried, params, evaluator.as_ref(), edge.interval, reach)
+                        };
+                        Some(mapped(
+                            trim,
+                            same,
+                            map,
+                            edge.interval,
+                            &on_edge,
+                            &carried_along_edge,
+                        )?)
                     }
                     _ => None,
                 });
@@ -1036,7 +1460,15 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             out.push(Loop::Edges(l));
             given.push(g);
         }
-        faces.push(Face { nurbs, surface, domain, agrees: true, loops: out, records, given });
+        faces.push(Face {
+            nurbs,
+            surface,
+            domain,
+            agrees: true,
+            loops: out,
+            records,
+            given,
+        });
     }
     for face in &mut faces {
         if outer_is_clockwise(face, &edges, largest)? {
@@ -1065,13 +1497,23 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         }
     }
     let faceuse = |fu: usize| -> Res<(usize, bool)> {
-        Ok((idx(at(flat.i(FACEUSE_FACE), fu, "faceuse")?, n_faces, "faceuse face")?, at(flat.i(FACEUSE_ORIENTATION), fu, "faceuse")? == 1))
+        Ok((
+            idx(
+                at(flat.i(FACEUSE_FACE), fu, "faceuse")?,
+                n_faces,
+                "faceuse face",
+            )?,
+            at(flat.i(FACEUSE_ORIENTATION), fu, "faceuse")? == 1,
+        ))
     };
     let mut face_uses: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n_faces];
     for (s, uses) in shell_faceuses.iter().enumerate() {
         for fu in uses.clone() {
             let (f, same) = faceuse(fu)?;
-            face_uses.get_mut(f).ok_or_else(|| invalid("face"))?.push((s, same));
+            face_uses
+                .get_mut(f)
+                .ok_or_else(|| invalid("face"))?
+                .push((s, same));
         }
     }
     // Each record shell is one closed boundary of material: the faces of one runtime shell on the
@@ -1093,7 +1535,10 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                 }
                 Some([(a, _), (b, _)]) => {
                     let other = if *a == s { *b } else { *a };
-                    let (here, there) = (region_of.get(s).copied().unwrap_or(0), region_of.get(other).copied().unwrap_or(0));
+                    let (here, there) = (
+                        region_of.get(s).copied().unwrap_or(0),
+                        region_of.get(other).copied().unwrap_or(0),
+                    );
                     match (material(here), material(there)) {
                         (false, true) => Side::Solid(other),
                         (true, false) => continue,
@@ -1110,7 +1555,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             let at = match groups.iter().position(|g| g.side == key) {
                 Some(at) => at,
                 None => {
-                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new() });
+                    groups.push(Group {
+                        side: key,
+                        empty: Vec::new(),
+                        faces: Vec::new(),
+                    });
                     groups.len() - 1
                 }
             };
@@ -1132,25 +1581,51 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             }
         }
     }
-    let renumber: HashMap<u32, u32> = order.iter().enumerate().map(|(new, old)| Ok((*old, index(new)?))).collect::<Res<_>>()?;
+    let renumber: HashMap<u32, u32> = order
+        .iter()
+        .enumerate()
+        .map(|(new, old)| Ok((*old, index(new)?)))
+        .collect::<Res<_>>()?;
     for r in &mut regions {
-        r.shells.iter_mut().for_each(|s| *s = renumber.get(s).copied().unwrap_or(*s));
+        r.shells
+            .iter_mut()
+            .for_each(|s| *s = renumber.get(s).copied().unwrap_or(*s));
     }
-    let shells: Vec<Vec<(u32, bool)>> = order.iter().filter_map(|s| shells.get(*s as usize).cloned()).collect();
+    let shells: Vec<Vec<(u32, bool)>> = order
+        .iter()
+        .filter_map(|s| shells.get(*s as usize).cloned())
+        .collect();
 
     // Round each edge: SMLib's radial order of its uses, and the side of each face the material
     // is on, which say which faces bound the same material where a solid touches itself.
-    let material_same =
-        face_uses.iter().map(|uses| uses.iter().find(|(s, _)| material(region_of.get(*s).copied().unwrap_or(0))).map(|(_, same)| *same)).collect();
+    let material_same = face_uses
+        .iter()
+        .map(|uses| {
+            uses.iter()
+                .find(|(s, _)| material(region_of.get(*s).copied().unwrap_or(0)))
+                .map(|(_, same)| *same)
+        })
+        .collect();
     let radial = radial(flat, n_edgeuses, n_edges, material_same)?;
 
-    let parts = Parts { faces, edges, shells, regions, radial, omitted_faces };
+    let parts = Parts {
+        faces,
+        edges,
+        shells,
+        regions,
+        radial,
+        omitted_faces,
+    };
     let made = match canonical(parts.clone(), n_vertices, flat, &tolerances) {
         // SMLib's own tolerance for an edge or vertex can understate what its approximated
         // geometry needs here (a blend's end curve 2.3e-5 mm off its plane at 2e-5): then the
         // largest SMLib reports for the body, everywhere, as without per-edge tolerances.
         Err(e) if tolerances.edges.is_some() || tolerances.vertices.is_some() => {
-            let uniform = Tolerances { body: largest, edges: None, vertices: None };
+            let uniform = Tolerances {
+                body: largest,
+                edges: None,
+                vertices: None,
+            };
             canonical(parts, n_vertices, flat, &uniform).map_err(|_| e)
         }
         other => other,
@@ -1196,7 +1671,12 @@ fn record_regions(
     material: impl Fn(usize) -> bool,
 ) -> Res<Vec<b::Region>> {
     let n = region_shells.len();
-    let region = |s: usize| region_of.get(s).copied().ok_or_else(|| invalid("shell region"));
+    let region = |s: usize| {
+        region_of
+            .get(s)
+            .copied()
+            .ok_or_else(|| invalid("shell region"))
+    };
     // The empty regions each solid's boundary faces, joined (each set's root its lowest region).
     let mut root: Vec<usize> = (0..n).collect();
     fn find(root: &[usize], mut r: usize) -> usize {
@@ -1222,7 +1702,12 @@ fn record_regions(
     // A region's outer runtime shell bounds it alone when every solid it faces faces no region
     // but this one.
     let alone = |r: usize| -> Res<bool> {
-        let Some(outer) = region_shells.get(r).and_then(|b| (b.start < b.end).then_some(b.start)) else { return Ok(false) };
+        let Some(outer) = region_shells
+            .get(r)
+            .and_then(|b| (b.start < b.end).then_some(b.start))
+        else {
+            return Ok(false);
+        };
         for g in groups.iter().filter(|g| g.empty.contains(&outer)) {
             for &s in &g.empty {
                 if region(s)? != r {
@@ -1251,7 +1736,11 @@ fn record_regions(
             }
             match candidates.as_slice() {
                 [q] => *q,
-                _ => return Err(unsupported("solids touching round pockets of empty space that no one shell bounds")),
+                _ => {
+                    return Err(unsupported(
+                        "solids touching round pockets of empty space that no one shell bounds",
+                    ))
+                }
             }
         };
         if let Some(slot) = kept.get_mut(r) {
@@ -1284,7 +1773,8 @@ fn record_regions(
                 continue;
             }
             // This region's shells first, its outer shell the record region's, then the pockets'.
-            let members = std::iter::once(r).chain((0..n).filter(|q| *q != r && set.get(*q) == Some(&s)));
+            let members =
+                std::iter::once(r).chain((0..n).filter(|q| *q != r && set.get(*q) == Some(&s)));
             for q in members {
                 for s in region_shells.get(q).cloned().unwrap_or_default() {
                     list(s, &mut listed)?;
@@ -1294,7 +1784,10 @@ fn record_regions(
         if r > 0 && !material(r) && listed.is_empty() {
             continue;
         }
-        regions.push(b::Region { shells: listed, void: r > 0 && !material(r) });
+        regions.push(b::Region {
+            shells: listed,
+            void: r > 0 && !material(r),
+        });
     }
     Ok(regions)
 }
@@ -1329,7 +1822,12 @@ struct Radial {
 
 /// The radial arrays, checked: in range, entries 0 or 1, each edge's records one cycle or more.
 /// None where the arrays have neither (the export of a library without them).
-fn radial(flat: View, n_edgeuses: usize, n_edges: usize, material_same: Vec<Option<bool>>) -> Res<Option<Radial>> {
+fn radial(
+    flat: View,
+    n_edgeuses: usize,
+    n_edges: usize,
+    material_same: Vec<Option<bool>>,
+) -> Res<Option<Radial>> {
     let (next, entry) = (flat.i(EDGEUSE_NEXT_RADIAL), flat.i(EDGEUSE_RADIAL_ENTRY));
     if next.is_empty() && entry.is_empty() {
         return Ok(None);
@@ -1337,12 +1835,21 @@ fn radial(flat: View, n_edgeuses: usize, n_edges: usize, material_same: Vec<Opti
     if next.len() != n_edgeuses || entry.len() != n_edgeuses {
         return Err(invalid("radial arrays"));
     }
-    let edge = flat.i(EDGEUSE_EDGE).iter().map(|e| idx(*e, n_edges, "edgeuse edge")).collect::<Res<Vec<_>>>()?;
-    let next = next.iter().map(|n| idx(*n, n_edgeuses, "next radial edgeuse")).collect::<Res<Vec<_>>>()?;
+    let edge = flat
+        .i(EDGEUSE_EDGE)
+        .iter()
+        .map(|e| idx(*e, n_edges, "edgeuse edge"))
+        .collect::<Res<Vec<_>>>()?;
+    let next = next
+        .iter()
+        .map(|n| idx(*n, n_edgeuses, "next radial edgeuse"))
+        .collect::<Res<Vec<_>>>()?;
     // Each record is some record's next (the lists are cycles), on its own edge.
     let mut reached = vec![false; n_edgeuses];
     for (u, n) in next.iter().enumerate() {
-        let slot = reached.get_mut(*n).ok_or_else(|| invalid("next radial edgeuse"))?;
+        let slot = reached
+            .get_mut(*n)
+            .ok_or_else(|| invalid("next radial edgeuse"))?;
         if *slot || edge.get(u) != edge.get(*n) {
             return Err(invalid("a radial list that is not a cycle round its edge"));
         }
@@ -1356,7 +1863,11 @@ fn radial(flat: View, n_edgeuses: usize, n_edges: usize, material_same: Vec<Opti
             _ => Err(invalid("radial entry")),
         })
         .collect::<Res<Vec<_>>>()?;
-    Ok(Some(Radial { next, top_entry, material_same }))
+    Ok(Some(Radial {
+        next,
+        top_entry,
+        material_same,
+    }))
 }
 
 /// The record in canonical order: faces in first appearance through the shells, edges through
@@ -1372,27 +1883,56 @@ struct Tolerances {
 
 impl Tolerances {
     fn edge(&self, e: usize) -> f64 {
-        self.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(self.body)
+        self.edges
+            .as_ref()
+            .and_then(|t| t.get(e))
+            .copied()
+            .unwrap_or(self.body)
     }
 
     fn vertex(&self, v: usize) -> f64 {
-        self.vertices.as_ref().and_then(|t| t.get(v)).copied().unwrap_or(self.body)
+        self.vertices
+            .as_ref()
+            .and_then(|t| t.get(v))
+            .copied()
+            .unwrap_or(self.body)
     }
 }
 
-fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerances) -> Res<(b::Brep, Order, usize)> {
+fn canonical(
+    parts: Parts,
+    n_vertices: usize,
+    flat: View,
+    tolerances: &Tolerances,
+) -> Res<(b::Brep, Order, usize)> {
     let tolerance = tolerances.body;
-    let Parts { mut faces, mut edges, shells, regions, radial, omitted_faces } = parts;
+    let Parts {
+        mut faces,
+        mut edges,
+        shells,
+        regions,
+        radial,
+        omitted_faces,
+    } = parts;
     let n_edges = edges.len();
     // A copy made by the splits keeps the tolerance of the array edge or vertex it copies.
-    let (mut edge_source, vertex_source) = split_shared(&mut faces, &mut edges, &shells, n_vertices)?;
-    let split = split_touching(&mut faces, &mut edges, &mut edge_source, radial.as_ref(), &shells)?;
+    let (mut edge_source, vertex_source) =
+        split_shared(&mut faces, &mut edges, &shells, n_vertices)?;
+    let split = split_touching(
+        &mut faces,
+        &mut edges,
+        &mut edge_source,
+        radial.as_ref(),
+        &shells,
+    )?;
     let n_vertices = vertex_source.len();
     let mut face_new: Vec<Option<u32>> = vec![None; faces.len()];
     let (mut face_order, mut direction) = (Vec::new(), Vec::new());
     for shell in &shells {
         for &(f, forward) in shell {
-            let slot = face_new.get_mut(f as usize).ok_or_else(|| invalid("face"))?;
+            let slot = face_new
+                .get_mut(f as usize)
+                .ok_or_else(|| invalid("face"))?;
             if slot.is_none() {
                 *slot = Some(index(face_order.len())?);
                 face_order.push(f);
@@ -1416,7 +1956,9 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             for k in 0..n {
                 let p = if forward { k } else { n - 1 - k };
                 let &(e, fwd) = uses.get(p).ok_or_else(|| invalid("loop"))?;
-                let slot = edge_new.get_mut(e as usize).ok_or_else(|| invalid("edge"))?;
+                let slot = edge_new
+                    .get_mut(e as usize)
+                    .ok_or_else(|| invalid("edge"))?;
                 let id = match slot {
                     Some(id) => *id,
                     None => {
@@ -1427,8 +1969,16 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
                         id
                     }
                 };
-                let at = b::EdgeUseRef { face: index(fi)?, r#loop: index(li)?, position: index(p)?, upper: !fwd };
-                edge_uses.get_mut(id as usize).ok_or_else(|| invalid("edge"))?.push(at);
+                let at = b::EdgeUseRef {
+                    face: index(fi)?,
+                    r#loop: index(li)?,
+                    position: index(p)?,
+                    upper: !fwd,
+                };
+                edge_uses
+                    .get_mut(id as usize)
+                    .ok_or_else(|| invalid("edge"))?
+                    .push(at);
             }
         }
     }
@@ -1457,7 +2007,9 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
     let mut vertex_new: Vec<Option<u32>> = vec![None; n_vertices];
     let mut vertex_order = Vec::new();
     let mut visit = |v: u32| -> Res<u32> {
-        let slot = vertex_new.get_mut(v as usize).ok_or_else(|| invalid("vertex"))?;
+        let slot = vertex_new
+            .get_mut(v as usize)
+            .ok_or_else(|| invalid("vertex"))?;
         Ok(match slot {
             Some(id) => *id,
             None => {
@@ -1470,12 +2022,21 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
     };
     let mut edge_vertices = Vec::with_capacity(edge_order.len());
     for &e in &edge_order {
-        let [a, z] = edges.get(e as usize).ok_or_else(|| invalid("edge"))?.vertices;
+        let [a, z] = edges
+            .get(e as usize)
+            .ok_or_else(|| invalid("edge"))?
+            .vertices;
         edge_vertices.push([visit(a)?, visit(z)?]);
     }
     let mut loop_vertices: HashMap<(usize, usize), u32> = HashMap::new();
     for (fi, &f) in face_order.iter().enumerate() {
-        for (li, l) in faces.get(f as usize).ok_or_else(|| invalid("face"))?.loops.iter().enumerate() {
+        for (li, l) in faces
+            .get(f as usize)
+            .ok_or_else(|| invalid("face"))?
+            .loops
+            .iter()
+            .enumerate()
+        {
             if let Loop::Vertex(v) = l {
                 loop_vertices.insert((fi, li), visit(*v)?);
             }
@@ -1508,12 +2069,21 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             return Err(unsupported("vertices no edge or vertex loop uses"));
         }
     }
-    let edge_id = |e: u32| edge_new.get(e as usize).copied().flatten().ok_or_else(|| invalid("edge"));
+    let edge_id = |e: u32| {
+        edge_new
+            .get(e as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| invalid("edge"))
+    };
 
     let mut edge_records = Vec::with_capacity(edge_order.len());
     for ((&e, vertices), uses) in edge_order.iter().zip(edge_vertices).zip(edge_uses) {
         let edge = edges.get(e as usize).ok_or_else(|| invalid("edge"))?;
-        let source = edge_source.get(e as usize).copied().ok_or_else(|| invalid("edge"))?;
+        let source = edge_source
+            .get(e as usize)
+            .copied()
+            .ok_or_else(|| invalid("edge"))?;
         edge_records.push(b::Edge {
             nurbs: edge.nurbs.clone(),
             curve: edge.curve.clone(),
@@ -1525,7 +2095,11 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
     }
     let record_geometry = |e: u32| {
         let edge = edge_records.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
+        Some(EdgeGeometry {
+            curve: edge.nurbs.as_ref().unwrap_or(&edge.curve),
+            interval: edge.interval,
+            tolerance: edge.tolerance,
+        })
     };
     let mut face_records = Vec::with_capacity(face_order.len());
     for (fi, &f) in face_order.iter().enumerate() {
@@ -1534,35 +2108,69 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             .loops
             .iter()
             .map(|l| match l {
-                Loop::Edges(u) => u.iter().map(|&(e, fw)| Ok((edge_id(e)?, fw))).collect::<Res<Vec<_>>>().map(Loop::Edges),
+                Loop::Edges(u) => u
+                    .iter()
+                    .map(|&(e, fw)| Ok((edge_id(e)?, fw)))
+                    .collect::<Res<Vec<_>>>()
+                    .map(Loop::Edges),
                 Loop::Vertex(v) => Ok(Loop::Vertex(*v)),
             })
             .collect::<Res<_>>()?;
-        let mut curves =
-            pcurves(face.nurbs.as_ref().unwrap_or(&face.surface), face.domain, &renumbered, &face.given, record_geometry, tolerance)?.into_iter();
+        let mut curves = pcurves(
+            face.nurbs.as_ref().unwrap_or(&face.surface),
+            face.domain,
+            &renumbered,
+            &face.given,
+            record_geometry,
+            tolerance,
+        )?
+        .into_iter();
         let mut loops = Vec::with_capacity(renumbered.len());
         for (li, l) in renumbered.iter().enumerate() {
             loops.push(match l {
-                Loop::Vertex(_) => b::Loop::Vertex { vertex: *loop_vertices.get(&(fi, li)).ok_or_else(|| invalid("vertex loop"))? },
+                Loop::Vertex(_) => b::Loop::Vertex {
+                    vertex: *loop_vertices
+                        .get(&(fi, li))
+                        .ok_or_else(|| invalid("vertex loop"))?,
+                },
                 Loop::Edges(uses) => {
                     let pcs = curves.next().ok_or_else(|| invalid("pcurves"))?;
                     if pcs.len() != uses.len() {
                         return Err(invalid("pcurves"));
                     }
                     b::Loop::Edges {
-                        edges: uses.iter().zip(pcs).map(|(&(edge, forward), pcurve)| b::OrientedEdge { edge, forward, pcurve }).collect(),
+                        edges: uses
+                            .iter()
+                            .zip(pcs)
+                            .map(|(&(edge, forward), pcurve)| b::OrientedEdge {
+                                edge,
+                                forward,
+                                pcurve,
+                            })
+                            .collect(),
                     }
                 }
             });
         }
-        face_records.push(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops });
+        face_records.push(b::Face {
+            nurbs: face.nurbs.clone(),
+            surface: face.surface.clone(),
+            domain: face.domain,
+            loops,
+        });
     }
     let positions = flat.f(VERTEX_POSITION);
     let vertices = vertex_order
         .iter()
         .map(|&v| {
-            let at = vertex_source.get(v as usize).copied().ok_or_else(|| invalid("vertex"))?;
-            Ok(b::Vertex { point: v3(positions, at, "vertex")?, tolerance: tolerances.vertex(at) })
+            let at = vertex_source
+                .get(v as usize)
+                .copied()
+                .ok_or_else(|| invalid("vertex"))?;
+            Ok(b::Vertex {
+                point: v3(positions, at, "vertex")?,
+                tolerance: tolerances.vertex(at),
+            })
         })
         .collect::<Res<Vec<_>>>()?;
     let shells = shells
@@ -1571,14 +2179,33 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             let faces = s
                 .into_iter()
                 .map(|(f, forward)| {
-                    Ok(b::OrientedFace { face: face_new.get(f as usize).copied().flatten().ok_or_else(|| invalid("face"))?, forward })
+                    Ok(b::OrientedFace {
+                        face: face_new
+                            .get(f as usize)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| invalid("face"))?,
+                        forward,
+                    })
                 })
                 .collect::<Res<Vec<_>>>()?;
-            Ok(b::Shell::Faces { faces, wires: Vec::new() })
+            Ok(b::Shell::Faces {
+                faces,
+                wires: Vec::new(),
+            })
         })
         .collect::<Res<Vec<_>>>()?;
-    let brep = b::Brep { version: b::VERSION, tolerance, regions, shells, faces: face_records, edges: edge_records, vertices };
-    crate::record_check::validate_built(&brep).map_err(|e| invalid(format!("the mapped B-rep does not validate: {e}")))?;
+    let brep = b::Brep {
+        version: b::VERSION,
+        tolerance,
+        regions,
+        shells,
+        faces: face_records,
+        edges: edge_records,
+        vertices,
+    };
+    crate::record_check::validate_built(&brep)
+        .map_err(|e| invalid(format!("the mapped B-rep does not validate: {e}")))?;
     let placed_faces = |new: &[Option<u32>]| -> Res<Vec<usize>> {
         new.iter()
             .enumerate()
@@ -1614,8 +2241,13 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         let edge = edge_source.get(e).copied().ok_or_else(|| invalid("edge"))?;
         if copies.get(&edge).is_some_and(|n| *n > 1) {
             let record = brep.edges.get(canonical).ok_or_else(|| invalid("edge"))?;
-            let faces: std::collections::BTreeSet<usize> = record.uses.iter().map(|u| u.face as usize).collect();
-            pieces.push(Piece { edge, canonical, faces: faces.into_iter().collect() });
+            let faces: std::collections::BTreeSet<usize> =
+                record.uses.iter().map(|u| u.face as usize).collect();
+            pieces.push(Piece {
+                edge,
+                canonical,
+                faces: faces.into_iter().collect(),
+            });
         }
     }
     pieces.sort_by_key(|p| (p.edge, p.canonical));
@@ -1632,7 +2264,11 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         };
         edges_out.push(canonical_edge);
     }
-    let order = Order { faces: placed_faces(&face_new)?, edges: edges_out, pieces };
+    let order = Order {
+        faces: placed_faces(&face_new)?,
+        edges: edges_out,
+        pieces,
+    };
     Ok((brep, order, split))
 }
 
@@ -1640,11 +2276,18 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
 /// them), split into one copy per shell, so each shell is a closed manifold boundary of its own.
 /// The geometry is unchanged. Returns, for every edge and vertex after the split, the array edge
 /// and vertex it is (a copy's original).
-fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, bool)>], n_vertices: usize) -> Res<(Vec<usize>, Vec<usize>)> {
+fn split_shared(
+    faces: &mut [Face],
+    edges: &mut Vec<Edge>,
+    shells: &[Vec<(u32, bool)>],
+    n_vertices: usize,
+) -> Res<(Vec<usize>, Vec<usize>)> {
     let mut shell_of = vec![None; faces.len()];
     for (k, shell) in shells.iter().enumerate() {
         for &(f, _) in shell {
-            *shell_of.get_mut(f as usize).ok_or_else(|| invalid("face"))? = Some(k);
+            *shell_of
+                .get_mut(f as usize)
+                .ok_or_else(|| invalid("face"))? = Some(k);
         }
     }
     let mut edge_source: Vec<usize> = (0..edges.len()).collect();
@@ -1652,11 +2295,15 @@ fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, b
     let mut edge_shell: Vec<Option<usize>> = vec![None; edges.len()];
     let mut copies: HashMap<(u32, usize), u32> = HashMap::new();
     for (f, face) in faces.iter_mut().enumerate() {
-        let Some(k) = shell_of.get(f).copied().flatten() else { continue };
+        let Some(k) = shell_of.get(f).copied().flatten() else {
+            continue;
+        };
         for l in &mut face.loops {
             let Loop::Edges(uses) = l else { continue };
             for (e, _) in uses.iter_mut() {
-                let slot = edge_shell.get_mut(*e as usize).ok_or_else(|| invalid("edge"))?;
+                let slot = edge_shell
+                    .get_mut(*e as usize)
+                    .ok_or_else(|| invalid("edge"))?;
                 match slot {
                     None => *slot = Some(k),
                     Some(owner) if *owner == k => {}
@@ -1665,7 +2312,12 @@ fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, b
                             Some(c) => *c,
                             None => {
                                 let c = index(edges.len())?;
-                                edges.push(edges.get(*e as usize).ok_or_else(|| invalid("edge"))?.clone());
+                                edges.push(
+                                    edges
+                                        .get(*e as usize)
+                                        .ok_or_else(|| invalid("edge"))?
+                                        .clone(),
+                                );
                                 edge_source.push(*e as usize);
                                 edge_shell.push(Some(k));
                                 copies.insert((*e, k), c);
@@ -1683,7 +2335,9 @@ fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, b
     let mut vertex_shell: Vec<Option<usize>> = vec![None; n_vertices];
     let mut vertex_copies: HashMap<(u32, usize), u32> = HashMap::new();
     let mut place = |v: &mut u32, k: usize| -> Res<()> {
-        let slot = vertex_shell.get_mut(*v as usize).ok_or_else(|| invalid("vertex"))?;
+        let slot = vertex_shell
+            .get_mut(*v as usize)
+            .ok_or_else(|| invalid("vertex"))?;
         match slot {
             None => *slot = Some(k),
             Some(owner) if *owner == k => {}
@@ -1704,13 +2358,17 @@ fn split_shared(faces: &mut [Face], edges: &mut Vec<Edge>, shells: &[Vec<(u32, b
         Ok(())
     };
     for (e, edge) in edges.iter_mut().enumerate() {
-        let Some(k) = edge_shell.get(e).copied().flatten() else { continue };
+        let Some(k) = edge_shell.get(e).copied().flatten() else {
+            continue;
+        };
         for v in &mut edge.vertices {
             place(v, k)?;
         }
     }
     for (f, face) in faces.iter_mut().enumerate() {
-        let Some(k) = shell_of.get(f).copied().flatten() else { continue };
+        let Some(k) = shell_of.get(f).copied().flatten() else {
+            continue;
+        };
         for l in &mut face.loops {
             if let Loop::Vertex(v) = l {
                 place(v, k)?;
@@ -1739,7 +2397,11 @@ fn split_touching(
     radial: Option<&Radial>,
     shells: &[Vec<(u32, bool)>],
 ) -> Res<usize> {
-    let in_shell = |f: usize| shells.iter().any(|s| s.iter().any(|&(sf, _)| sf as usize == f));
+    let in_shell = |f: usize| {
+        shells
+            .iter()
+            .any(|s| s.iter().any(|&(sf, _)| sf as usize == f))
+    };
     // The records using each edge, and where each record is: (face, loop, position).
     let mut records_of: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
     let mut place: HashMap<usize, (usize, usize, usize)> = HashMap::new();
@@ -1753,23 +2415,46 @@ fn split_touching(
                 return Err(invalid("loop records"));
             }
             for (p, (&(e, _), &r)) in uses.iter().zip(records).enumerate() {
-                records_of.get_mut(e as usize).ok_or_else(|| invalid("edge"))?.push(r);
+                records_of
+                    .get_mut(e as usize)
+                    .ok_or_else(|| invalid("edge"))?
+                    .push(r);
                 if place.insert(r, (f, li, p)).is_some() {
                     return Err(invalid("an edgeuse record in two loops"));
                 }
             }
         }
     }
-    let crowded: Vec<usize> = (0..edges.len()).filter(|e| records_of.get(*e).is_some_and(|r| r.len() > 2)).collect();
+    let crowded: Vec<usize> = (0..edges.len())
+        .filter(|e| records_of.get(*e).is_some_and(|r| r.len() > 2))
+        .collect();
     if crowded.is_empty() {
         return Ok(0);
     }
-    let radial = radial.ok_or_else(|| unsupported("a solid touching itself along an edge, without SMLib's radial order"))?;
-    let face_of = |r: usize| place.get(&r).map(|p| p.0).ok_or_else(|| invalid("edgeuse record"));
-    let material_same = |r: usize| -> Res<bool> {
-        radial.material_same.get(face_of(r)?).copied().flatten().ok_or_else(|| unsupported("a sheet touching itself along an edge"))
+    let radial = radial.ok_or_else(|| {
+        unsupported("a solid touching itself along an edge, without SMLib's radial order")
+    })?;
+    let face_of = |r: usize| {
+        place
+            .get(&r)
+            .map(|p| p.0)
+            .ok_or_else(|| invalid("edgeuse record"))
     };
-    let top_entry = |r: usize| radial.top_entry.get(r).copied().ok_or_else(|| invalid("radial entry"));
+    let material_same = |r: usize| -> Res<bool> {
+        radial
+            .material_same
+            .get(face_of(r)?)
+            .copied()
+            .flatten()
+            .ok_or_else(|| unsupported("a sheet touching itself along an edge"))
+    };
+    let top_entry = |r: usize| {
+        radial
+            .top_entry
+            .get(r)
+            .copied()
+            .ok_or_else(|| invalid("radial entry"))
+    };
     // Whether the sector the traversal leaves a record into, and the one it enters a record
     // from, is material: it leaves from the side it did not enter.
     let after = |r: usize| -> Res<bool> { Ok(material_same(r)? != top_entry(r)?) };
@@ -1782,18 +2467,32 @@ fn split_touching(
         // An edge only sheet faces use (no material on either side of any of them) has no
         // sectors to pair across: the first two uses keep it, every further use gets a copy of
         // its own, so the sheet stays one open body with the extra uses as boundary edges.
-        let only_sheets = mine.iter().all(|r| face_of(*r).ok().and_then(|f| radial.material_same.get(f).copied()).is_some_and(|m| m.is_none()));
+        let only_sheets = mine.iter().all(|r| {
+            face_of(*r)
+                .ok()
+                .and_then(|f| radial.material_same.get(f).copied())
+                .is_some_and(|m| m.is_none())
+        });
         if only_sheets {
             split_sheets += 1;
             for &r in mine.iter().skip(2) {
                 let c = edges.len();
                 edges.push(edges.get(e).ok_or_else(|| invalid("edge"))?.clone());
                 edge_source.push(edge_source.get(e).copied().ok_or_else(|| invalid("edge"))?);
-                let (f, li, p) = place.get(&r).copied().ok_or_else(|| invalid("edgeuse record"))?;
+                let (f, li, p) = place
+                    .get(&r)
+                    .copied()
+                    .ok_or_else(|| invalid("edgeuse record"))?;
                 let slot = faces
                     .get_mut(f)
                     .and_then(|face| face.loops.get_mut(li))
-                    .and_then(|l| if let Loop::Edges(u) = l { u.get_mut(p) } else { None })
+                    .and_then(|l| {
+                        if let Loop::Edges(u) = l {
+                            u.get_mut(p)
+                        } else {
+                            None
+                        }
+                    })
                     .ok_or_else(|| invalid("edgeuse record"))?;
                 slot.0 = index(c)?;
             }
@@ -1808,16 +2507,27 @@ fn split_touching(
             if mine.contains(&r) {
                 cycle.push(r);
             }
-            r = radial.next.get(r).copied().ok_or_else(|| invalid("next radial edgeuse"))?;
+            r = radial
+                .next
+                .get(r)
+                .copied()
+                .ok_or_else(|| invalid("next radial edgeuse"))?;
             if r == start {
                 break;
             }
         }
         if r != start || cycle.len() != mine.len() {
-            return Err(invalid("a radial list that does not go once round its edge's uses"));
+            return Err(invalid(
+                "a radial list that does not go once round its edge's uses",
+            ));
         }
         let k = cycle.len();
-        let at = |i: usize| cycle.get(i % k).copied().ok_or_else(|| invalid("radial list"));
+        let at = |i: usize| {
+            cycle
+                .get(i % k)
+                .copied()
+                .ok_or_else(|| invalid("radial list"))
+        };
         // Sectors alternate material and space, each seen alike from the records on its sides.
         let mut alternate = k % 2 == 0;
         for i in 0..k {
@@ -1840,7 +2550,11 @@ fn split_touching(
             }
             Ok(true)
         };
-        let first = if one_copy_per_face(material)? || !one_copy_per_face(1 - material)? { material } else { 1 - material };
+        let first = if one_copy_per_face(material)? || !one_copy_per_face(1 - material)? {
+            material
+        } else {
+            1 - material
+        };
         for pair in 0..k / 2 {
             let (a, b) = (at(first + 2 * pair)?, at(first + 2 * pair + 1)?);
             let copy = if pair == 0 {
@@ -1852,11 +2566,20 @@ fn split_touching(
                 c
             };
             for r in [a, b] {
-                let (f, li, p) = place.get(&r).copied().ok_or_else(|| invalid("edgeuse record"))?;
+                let (f, li, p) = place
+                    .get(&r)
+                    .copied()
+                    .ok_or_else(|| invalid("edgeuse record"))?;
                 let slot = faces
                     .get_mut(f)
                     .and_then(|face| face.loops.get_mut(li))
-                    .and_then(|l| if let Loop::Edges(u) = l { u.get_mut(p) } else { None })
+                    .and_then(|l| {
+                        if let Loop::Edges(u) = l {
+                            u.get_mut(p)
+                        } else {
+                            None
+                        }
+                    })
                     .ok_or_else(|| invalid("edgeuse record"))?;
                 slot.0 = index(copy)?;
             }
@@ -1907,36 +2630,66 @@ fn pcurves<'a>(
         }
         uses.push(loop_uses);
     }
-    let mut curves = crate::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|e| invalid(format!("pcurve: {e}")))?;
+    let mut curves = crate::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain))
+        .map_err(|e| invalid(format!("pcurve: {e}")))?;
     into_domain(surface, domain, &mut curves);
     Ok(curves)
 }
 
 /// The outer loop's pcurves in the same parameters as the native record.
-fn outer_pcurves(face: &Face, outer: &[(u32, bool)], edges: &[Edge], tolerance: f64) -> Res<Vec<b::Curve2>> {
+fn outer_pcurves(
+    face: &Face,
+    outer: &[(u32, bool)],
+    edges: &[Edge],
+    tolerance: f64,
+) -> Res<Vec<b::Curve2>> {
     let geometry = |e: u32| {
         let edge = edges.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance })
+        Some(EdgeGeometry {
+            curve: edge.nurbs.as_ref().unwrap_or(&edge.curve),
+            interval: edge.interval,
+            tolerance,
+        })
     };
     let given = face.given.first().map(std::slice::from_ref).unwrap_or(&[]);
-    let curves = pcurves(face.nurbs.as_ref().unwrap_or(&face.surface), face.domain, &[Loop::Edges(outer.to_vec())], given, geometry, tolerance)?;
-    curves.into_iter().next().ok_or_else(|| invalid("outer loop pcurves"))
+    let curves = pcurves(
+        face.nurbs.as_ref().unwrap_or(&face.surface),
+        face.domain,
+        &[Loop::Edges(outer.to_vec())],
+        given,
+        geometry,
+        tolerance,
+    )?;
+    curves
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("outer loop pcurves"))
 }
 
 /// The native record uses counter-clockwise outer loops. Reverse a face only when
 /// the curve integral certifies clockwise winding: coarse sampling can give the
 /// opposite sign for a narrow loop whose curves have different parameterizations.
 fn outer_is_clockwise(face: &Face, edges: &[Edge], tolerance: f64) -> Res<bool> {
-    let Some(Loop::Edges(outer)) = face.loops.first() else { return Ok(false) };
+    let Some(Loop::Edges(outer)) = face.loops.first() else {
+        return Ok(false);
+    };
     let curves = outer_pcurves(face, outer, edges, tolerance)?;
-    let uses: Vec<_> = curves.iter().zip(outer).map(|(curve, &(_, forward))| (curve, forward)).collect();
-    Ok(crate::pcurve::loop_is_clockwise(&uses).map_err(|e| invalid(format!("pcurve orientation: {e}")))? == Some(true))
+    let uses: Vec<_> = curves
+        .iter()
+        .zip(outer)
+        .map(|(curve, &(_, forward))| (curve, forward))
+        .collect();
+    Ok(crate::pcurve::loop_is_clockwise(&uses)
+        .map_err(|e| invalid(format!("pcurve orientation: {e}")))?
+        == Some(true))
 }
 
 /// The sampled area used by the edge-lookup parity test.
 #[cfg(test)]
 fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
-    let Some(Loop::Edges(outer)) = face.loops.first() else { return Ok(0.0) };
+    let Some(Loop::Edges(outer)) = face.loops.first() else {
+        return Ok(0.0);
+    };
     let curves = outer_pcurves(face, outer, edges, tolerance)?;
     let mut pts: Vec<[f64; 2]> = Vec::new();
     for (pc, &(e, forward)) in curves.iter().zip(outer) {
@@ -1946,10 +2699,24 @@ fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
             b::Curve2::Spline { knots, points } => (knots, points.len()),
             b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
         };
-        let Some(degree) = knots.len().checked_sub(count + 1) else { continue };
-        let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(count)) else { continue };
+        let Some(degree) = knots.len().checked_sub(count + 1) else {
+            continue;
+        };
+        let (Some(&lo), Some(&hi)) = (knots.get(degree), knots.get(count)) else {
+            continue;
+        };
         let mut run: Vec<[f64; 2]> = (0..=32)
-            .filter_map(|i| crate::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
+            .filter_map(|i| {
+                crate::pcurve::eval(
+                    pc,
+                    (if i == 32 {
+                        z
+                    } else {
+                        a + (z - a) * f64::from(i) / 32.0
+                    })
+                    .clamp(lo, hi),
+                )
+            })
             .collect();
         if !forward {
             run.reverse();
@@ -1957,12 +2724,19 @@ fn outer_area(face: &Face, edges: &[Edge], tolerance: f64) -> Res<f64> {
         pts.extend(run);
     }
     let n = pts.len();
-    Ok(0.5 * (0..n).filter_map(|k| Some((pts.get(k)?, pts.get((k + 1) % n)?))).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum::<f64>())
+    Ok(0.5
+        * (0..n)
+            .filter_map(|k| Some((pts.get(k)?, pts.get((k + 1) % n)?)))
+            .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+            .sum::<f64>())
 }
 
 /// Moves each loop's pcurves by whole periods so the loop's middle is nearest the domain's.
 fn into_domain(surface: &b::Surface, domain: [[f64; 2]; 2], curves: &mut [Vec<b::Curve2>]) {
-    for (d, natural) in crate::label::surface_natural(surface).into_iter().enumerate() {
+    for (d, natural) in crate::label::surface_natural(surface)
+        .into_iter()
+        .enumerate()
+    {
         if natural != b::Natural::Periodic {
             continue;
         }
@@ -1986,8 +2760,13 @@ fn into_domain(surface: &b::Surface, domain: [[f64; 2]; 2], curves: &mut [Vec<b:
 
 fn coordinates(c: &b::Curve2, d: usize) -> Vec<f64> {
     match c {
-        b::Curve2::Spline { points, .. } => points.iter().filter_map(|p| p.get(d).copied()).collect(),
-        b::Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().filter_map(|p| Some(p.get(d)? / p[2])).collect(),
+        b::Curve2::Spline { points, .. } => {
+            points.iter().filter_map(|p| p.get(d).copied()).collect()
+        }
+        b::Curve2::RationalSpline { homogeneous, .. } => homogeneous
+            .iter()
+            .filter_map(|p| Some(p.get(d)? / p[2]))
+            .collect(),
     }
 }
 

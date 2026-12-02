@@ -12,7 +12,8 @@ use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::{Brep, Result, SolidError};
 
 use self::geometry::{
-    MeshPlane, PlanarVector, circle, corners, distance_to_segment, nest_regions, normalize, polygon, ring_at_sharpest_corner, segment_length,
+    circle, corners, distance_to_segment, nest_regions, normalize, polygon,
+    ring_at_sharpest_corner, segment_length, MeshPlane, PlanarVector,
 };
 
 mod cap;
@@ -44,7 +45,11 @@ impl TriMesh {
         let origin = self.positions.first().copied().unwrap_or(Vec3::ZERO);
         let mut volume = crate::mesh_reduce::volume::Volume::new(origin);
         for &[a, b, c] in &self.triangles {
-            if let (Some(a), Some(b), Some(c)) = (self.positions.get(a as usize), self.positions.get(b as usize), self.positions.get(c as usize)) {
+            if let (Some(a), Some(b), Some(c)) = (
+                self.positions.get(a as usize),
+                self.positions.get(b as usize),
+                self.positions.get(c as usize),
+            ) {
                 volume.add([*a, *b, *c]);
             }
         }
@@ -58,7 +63,10 @@ fn mesh_size(positions: &[Vec3]) -> f64 {
         return 0.;
     };
     let (lo, hi) = positions.iter().fold((first, first), |(lo, hi), p| {
-        (Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)), Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)))
+        (
+            Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)),
+            Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
+        )
     });
     (hi - lo).length()
 }
@@ -108,7 +116,12 @@ pub struct MeshReconstruction {
 /// # Errors
 /// Malformed source geometry, an invalid tolerance, an original input over its hard budget,
 /// cancellation, or a kernel failure while constructing or exporting the solid.
-pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction> {
+pub fn reconstruct(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> Result<MeshReconstruction> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
         return Err(invalid("tolerance must be between 0.000001 and 1 mm"));
     }
@@ -116,7 +129,11 @@ pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], t
     let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
     let mut axes: BTreeMap<(i64, i64, i64), (Vec3, f64)> = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
-        let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a as usize), mesh.positions.get(b as usize), mesh.positions.get(c as usize)) else {
+        let (Some(pa), Some(pb), Some(pc)) = (
+            mesh.positions.get(a as usize),
+            mesh.positions.get(b as usize),
+            mesh.positions.get(c as usize),
+        ) else {
             return Err(invalid("triangle refers to a missing vertex"));
         };
         let cross = (*pb - *pa).cross(*pc - *pa);
@@ -132,48 +149,89 @@ pub fn reconstruct(k: &mut Kernel, positions: &[Vec3], triangles: &[[u32; 3]], t
         if n.x < -1e-8 || (n.x.abs() <= 1e-8 && (n.y < -1e-8 || (n.y.abs() <= 1e-8 && n.z < 0.))) {
             n = -n;
         }
-        let key = ((n.x * 1e7).round() as i64, (n.y * 1e7).round() as i64, (n.z * 1e7).round() as i64);
+        let key = (
+            (n.x * 1e7).round() as i64,
+            (n.y * 1e7).round() as i64,
+            (n.z * 1e7).round() as i64,
+        );
         let entry = axes.entry(key).or_insert((n, 0.));
         entry.1 += cross.length();
     }
-    if edges.values().any(|&(count, balance)| count != 2 || balance != 0) {
-        return Err(invalid("mesh must be closed and consistently oriented, with two triangles per edge"));
+    if edges
+        .values()
+        .any(|&(count, balance)| count != 2 || balance != 0)
+    {
+        return Err(invalid(
+            "mesh must be closed and consistently oriented, with two triangles per edge",
+        ));
     }
     let mut axes: Vec<_> = axes.into_values().collect();
     axes.sort_by(|a, b| b.1.total_cmp(&a.1));
     for &(axis, _) in axes.iter().take(16) {
         if let Some(result) = extrusion(k, &mesh, axis, tolerance)? {
-            return Ok(MeshReconstruction { body: result, kind: ReconstructionKind::Analytic });
+            return Ok(MeshReconstruction {
+                body: result,
+                kind: ReconstructionKind::Analytic,
+            });
         }
     }
     if let Some(body) = parts::reconstruct(k, &mesh, tolerance)? {
-        return Ok(MeshReconstruction { body, kind: ReconstructionKind::Analytic });
+        return Ok(MeshReconstruction {
+            body,
+            kind: ReconstructionKind::Analytic,
+        });
     }
     if let Ok(body) = crossed::reconstruct(k, &mesh, tolerance)? {
-        return Ok(MeshReconstruction { body, kind: ReconstructionKind::Analytic });
+        return Ok(MeshReconstruction {
+            body,
+            kind: ReconstructionKind::Analytic,
+        });
     }
-    Ok(MeshReconstruction { body: faceted::build(k, &mesh)?, kind: ReconstructionKind::Faceted })
+    Ok(MeshReconstruction {
+        body: faceted::build(k, &mesh)?,
+        kind: ReconstructionKind::Faceted,
+    })
 }
 
 fn check_budget(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<()> {
     if triangles.len() > MAX_TRIANGLES {
-        return Err(invalid("mesh exceeds the conversion limit of 50000 triangles"));
+        return Err(invalid(
+            "mesh exceeds the conversion limit of 50000 triangles",
+        ));
     }
     if positions.len() > MAX_TRIANGLES * 3 {
-        return Err(invalid("mesh exceeds the conversion limit of 150000 vertices"));
+        return Err(invalid(
+            "mesh exceeds the conversion limit of 150000 vertices",
+        ));
     }
     Ok(())
 }
 
 /// Merge nearby source vertices, discard degenerate triangles and unused vertices, and enforce bounded welding work.
-fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64) -> Result<TriMesh> {
+fn weld(
+    source_positions: &[Vec3],
+    source_triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> Result<TriMesh> {
     check_budget(source_positions, source_triangles)?;
     let size = mesh_size(source_positions);
     let epsilon = (size.max(1.) * 1e-7).min(tolerance * 0.01).max(1e-9);
-    if !epsilon.is_finite() || source_positions.iter().any(|p| [p.x, p.y, p.z].iter().any(|v| !v.is_finite() || (v / epsilon).abs() > 1e15)) {
+    if !epsilon.is_finite()
+        || source_positions.iter().any(|p| {
+            [p.x, p.y, p.z]
+                .iter()
+                .any(|v| !v.is_finite() || (v / epsilon).abs() > 1e15)
+        })
+    {
         return Err(invalid("mesh coordinates exceed the conversion budget"));
     }
-    let key = |p: Vec3| ((p.x / epsilon).floor() as i64, (p.y / epsilon).floor() as i64, (p.z / epsilon).floor() as i64);
+    let key = |p: Vec3| {
+        (
+            (p.x / epsilon).floor() as i64,
+            (p.y / epsilon).floor() as i64,
+            (p.z / epsilon).floor() as i64,
+        )
+    };
     let mut grid = BTreeMap::<_, Vec<u32>>::new();
     let mut positions: Vec<Vec3> = Vec::new();
     let mut remap = Vec::new();
@@ -184,12 +242,19 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    for &i in grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz)).into_iter().flatten() {
+                    for &i in grid
+                        .get(&(k.0 + dx, k.1 + dy, k.2 + dz))
+                        .into_iter()
+                        .flatten()
+                    {
                         comparisons += 1;
                         if comparisons > 8_000_000 {
                             return Err(invalid("vertex welding exceeds its work budget"));
                         }
-                        if positions.get(i as usize).is_some_and(|q| q.distance(p) <= epsilon) {
+                        if positions
+                            .get(i as usize)
+                            .is_some_and(|q| q.distance(p) <= epsilon)
+                        {
                             found = Some(i);
                             break;
                         }
@@ -212,20 +277,32 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     let mut kept = Vec::new();
     let mut slivers = Vec::new();
     for &[a, b, c] in source_triangles {
-        let (Some(&a), Some(&b), Some(&c)) = (remap.get(a as usize), remap.get(b as usize), remap.get(c as usize)) else {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            remap.get(a as usize),
+            remap.get(b as usize),
+            remap.get(c as usize),
+        ) else {
             return Err(invalid("missing triangle vertex"));
         };
-        let (Some(&pa), Some(&pb), Some(&pc)) = (positions.get(a as usize), positions.get(b as usize), positions.get(c as usize)) else {
+        let (Some(&pa), Some(&pb), Some(&pc)) = (
+            positions.get(a as usize),
+            positions.get(b as usize),
+            positions.get(c as usize),
+        ) else {
             return Err(invalid("missing triangle vertex"));
         };
         if normalize((pb - pa).cross(pc - pa)).is_some() {
             kept.push([a, b, c]);
         } else if a != b && b != c && c != a {
             slivers.extend(
-                [(pa.distance(pb), c, a, b), (pb.distance(pc), a, b, c), (pc.distance(pa), b, c, a)]
-                    .into_iter()
-                    .max_by(|x, y| x.0.total_cmp(&y.0))
-                    .map(|(_, middle, u, v)| (u, v, middle)),
+                [
+                    (pa.distance(pb), c, a, b),
+                    (pb.distance(pc), a, b, c),
+                    (pc.distance(pa), b, c, a),
+                ]
+                .into_iter()
+                .max_by(|x, y| x.0.total_cmp(&y.0))
+                .map(|(_, middle, u, v)| (u, v, middle)),
             );
         }
     }
@@ -235,12 +312,20 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     let mut triangles = Vec::new();
     for [a, b, c] in kept {
         let mut keep = |i: u32| -> Result<u32> {
-            let slot = used.get_mut(i as usize).ok_or_else(|| invalid("missing triangle vertex"))?;
+            let slot = used
+                .get_mut(i as usize)
+                .ok_or_else(|| invalid("missing triangle vertex"))?;
             if let Some(k) = *slot {
                 return Ok(k);
             }
-            let k = u32::try_from(kept_positions.len()).map_err(|_| invalid("too many vertices"))?;
-            kept_positions.push(positions.get(i as usize).copied().ok_or_else(|| invalid("missing triangle vertex"))?);
+            let k =
+                u32::try_from(kept_positions.len()).map_err(|_| invalid("too many vertices"))?;
+            kept_positions.push(
+                positions
+                    .get(i as usize)
+                    .copied()
+                    .ok_or_else(|| invalid("missing triangle vertex"))?,
+            );
             *slot = Some(k);
             Ok(k)
         };
@@ -249,7 +334,10 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     if triangles.is_empty() {
         return Err(invalid("the mesh has no triangle of any area"));
     }
-    let mut mesh = TriMesh { positions: kept_positions, triangles };
+    let mut mesh = TriMesh {
+        positions: kept_positions,
+        triangles,
+    };
     // Welding can join formerly separate patches, so make their winding consistent
     // before testing manifoldness and orient a closed shell outward.
     parts::orient(&mut mesh);
@@ -270,8 +358,14 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
         let Some(&[i]) = users.get(&edge(u, v)).map(Vec::as_slice) else {
             continue;
         };
-        let t = kept.get(i).copied().ok_or_else(|| invalid("missing sliver neighbour"))?;
-        let Some((x, y, z)) = sides(t).into_iter().find(|&(a, b, _)| edge(a, b) == edge(u, v)) else {
+        let t = kept
+            .get(i)
+            .copied()
+            .ok_or_else(|| invalid("missing sliver neighbour"))?;
+        let Some((x, y, z)) = sides(t)
+            .into_iter()
+            .find(|&(a, b, _)| edge(a, b) == edge(u, v))
+        else {
             continue;
         };
         for (a, b, _) in sides(t) {
@@ -282,7 +376,9 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
         let j = kept.len();
         let left = [x, middle, z];
         let right = [middle, y, z];
-        *kept.get_mut(i).ok_or_else(|| invalid("missing sliver neighbour"))? = left;
+        *kept
+            .get_mut(i)
+            .ok_or_else(|| invalid("missing sliver neighbour"))? = left;
         kept.push(right);
         for (index, tri) in [(i, left), (j, right)] {
             for (a, b, _) in sides(tri) {
@@ -325,12 +421,21 @@ fn extrusion(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64) -> Resu
     };
     let (size, epsilon) = (mesh.size(), prism.epsilon);
     let height = prism.hi - prism.lo;
-    let perimeter: f64 = prism.loops.iter().flat_map(|lp| &lp.segs).map(segment_length).sum();
+    let perimeter: f64 = prism
+        .loops
+        .iter()
+        .flat_map(|lp| &lp.segs)
+        .map(segment_length)
+        .sum();
     let original = mesh.volume();
     let Some(rebuilt) = native::volume(k, &mut prism.body)? else {
         return Ok(None);
     };
-    if !original.is_finite() || original <= 0. || (rebuilt - original).abs() > perimeter * height * tolerance + epsilon * det::powi(size, 2) {
+    if !original.is_finite()
+        || original <= 0.
+        || (rebuilt - original).abs()
+            > perimeter * height * tolerance + epsilon * det::powi(size, 2)
+    {
         return Ok(None);
     }
     Ok(Some(prism.body))
@@ -339,9 +444,21 @@ fn extrusion(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64) -> Resu
 /// Read the mesh's two end caps along `axis`, certify that they match and, for [`Sides::Walls`],
 /// that every other triangle is a straight wall of their section; build the section's valid
 /// extrusion between them.
-fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Sides) -> Result<Option<Prism>> {
+fn prism(
+    k: &mut Kernel,
+    mesh: &TriMesh,
+    axis: Vec3,
+    tolerance: f64,
+    sides: Sides,
+) -> Result<Option<Prism>> {
     type Boundary = BTreeMap<(i64, i64), Vec<(i64, i64)>>;
-    let (lo, hi) = mesh.positions.iter().map(|p| p.dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
+    let (lo, hi) = mesh
+        .positions
+        .iter()
+        .map(|p| p.dot(axis))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+            (lo.min(h), hi.max(h))
+        });
     let height = hi - lo;
     let size = mesh.size();
     let epsilon = (size.max(1.) * 1e-7).min(tolerance * 0.01).max(1e-9);
@@ -354,7 +471,11 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
     let mut caps = [BTreeMap::<(u32, u32), usize>::new(), BTreeMap::new()];
     for triangle in &mesh.triangles {
         let [a, b, c] = *triangle;
-        let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a as usize), mesh.positions.get(b as usize), mesh.positions.get(c as usize)) else {
+        let (Some(pa), Some(pb), Some(pc)) = (
+            mesh.positions.get(a as usize),
+            mesh.positions.get(b as usize),
+            mesh.positions.get(c as usize),
+        ) else {
             return Err(invalid("missing triangle vertex"));
         };
         let hs = [pa.dot(axis), pb.dot(axis), pc.dot(axis)];
@@ -368,7 +489,11 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
             // STL stores coordinates as f32. Test the projected triangle's
             // distance from a line rather than amplifying that rounding into
             // an angular error on narrow side triangles.
-            let [a, b, c] = [plane.to_local(*pa), plane.to_local(*pb), plane.to_local(*pc)];
+            let [a, b, c] = [
+                plane.to_local(*pa),
+                plane.to_local(*pb),
+                plane.to_local(*pc),
+            ];
             let length = a.dist(b).max(b.dist(c)).max(c.dist(a));
             if (b - a).cross(c - a).abs() > epsilon * 3. * length {
                 return Ok(None);
@@ -386,7 +511,12 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
     if caps.iter().any(BTreeMap::is_empty) {
         return Ok(None);
     }
-    let raw_key = |p: Vec2| ((p.x / epsilon).floor() as i64, (p.y / epsilon).floor() as i64);
+    let raw_key = |p: Vec2| {
+        (
+            (p.x / epsilon).floor() as i64,
+            (p.y / epsilon).floor() as i64,
+        )
+    };
     let mut positions = BTreeMap::<(i64, i64), Vec2>::new();
     let mut projected = Vec::new();
     for p in &mesh.positions {
@@ -396,7 +526,10 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
         for dx in -1..=1 {
             for dy in -1..=1 {
                 let candidate = (k.0 + dx, k.1 + dy);
-                if positions.get(&candidate).is_some_and(|q| q.distance(p) <= epsilon) {
+                if positions
+                    .get(&candidate)
+                    .is_some_and(|q| q.distance(p) <= epsilon)
+                {
                     canonical = Some(candidate);
                 }
             }
@@ -446,7 +579,11 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
             if a == b {
                 return None;
             }
-            let (pa, pb, p) = (*positions.get(&a)?, *positions.get(&b)?, *positions.get(&key)?);
+            let (pa, pb, p) = (
+                *positions.get(&a)?,
+                *positions.get(&b)?,
+                *positions.get(&key)?,
+            );
             if distance_to_segment(&Seg2::Line { a: pa, b: pb }, p) > epsilon * 3. {
                 continue;
             }
@@ -467,15 +604,25 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
     if simplify(&mut adjacency).is_none() || simplify(&mut other).is_none() {
         return Ok(None);
     }
-    if adjacency != other || adjacency.is_empty() || adjacency.len() > MAX_BOUNDARY || adjacency.values().any(|n| n.len() != 2) {
+    if adjacency != other
+        || adjacency.is_empty()
+        || adjacency.len() > MAX_BOUNDARY
+        || adjacency.values().any(|n| n.len() != 2)
+    {
         return Ok(None);
     }
     // With walls only, every side vertex must lie on an unchanged straight extrusion of the
     // cap. This excludes twisted, tapered and stepped meshes before fitting any circles.
     let walls = sides == Sides::Walls;
     let point = |k: (i64, i64)| Vec2::new(k.0 as f64 * epsilon, k.1 as f64 * epsilon);
-    let boundary_segments: Vec<_> =
-        adjacency.iter().flat_map(|(&a, bs)| bs.iter().filter(move |&&b| a < b).map(move |&b| (point(a), point(b)))).collect();
+    let boundary_segments: Vec<_> = adjacency
+        .iter()
+        .flat_map(|(&a, bs)| {
+            bs.iter()
+                .filter(move |&&b| a < b)
+                .map(move |&b| (point(a), point(b)))
+        })
+        .collect();
     if walls && mesh.positions.len().saturating_mul(boundary_segments.len()) > MAX_WALL_WORK {
         return Ok(None);
     }
@@ -485,7 +632,10 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
             continue;
         }
         let p = plane.to_local(*p);
-        if !boundary_segments.iter().any(|&(a, b)| distance_to_segment(&Seg2::Line { a, b }, p) <= epsilon * 3.) {
+        if !boundary_segments
+            .iter()
+            .any(|&(a, b)| distance_to_segment(&Seg2::Line { a, b }, p) <= epsilon * 3.)
+        {
             return Ok(None);
         }
     }
@@ -499,7 +649,12 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
             let Some(neighbours) = adjacency.remove(&current) else {
                 return Ok(None);
             };
-            chain.push(positions.get(&current).copied().unwrap_or_else(|| point(current)));
+            chain.push(
+                positions
+                    .get(&current)
+                    .copied()
+                    .unwrap_or_else(|| point(current)),
+            );
             let next = neighbours.into_iter().find(|n| Some(*n) != previous);
             let Some(next) = next else { return Ok(None) };
             if next == start {
@@ -527,11 +682,26 @@ fn prism(k: &mut Kernel, mesh: &TriMesh, axis: Vec3, tolerance: f64, sides: Side
     if !native::is_valid(k, &mut body)? {
         return Ok(None);
     }
-    Ok(Some(Prism { body, axis, epsilon, plane, lo, hi, loops, regions }))
+    Ok(Some(Prism {
+        body,
+        axis,
+        epsilon,
+        plane,
+        lo,
+        hi,
+        loops,
+        regions,
+    }))
 }
 
 /// Whether fitted boundaries keep containment, within the bounded pairwise Boolean work.
-fn certify_nesting(k: &mut Kernel, raw: &[Loop2], fitted: &[Loop2], epsilon: f64, size: f64) -> Result<bool> {
+fn certify_nesting(
+    k: &mut Kernel,
+    raw: &[Loop2],
+    fitted: &[Loop2],
+    epsilon: f64,
+    size: f64,
+) -> Result<bool> {
     if raw.len() > MAX_LOOPS || raw.len() != fitted.len() {
         return Ok(false);
     }
@@ -542,17 +712,38 @@ fn certify_nesting(k: &mut Kernel, raw: &[Loop2], fitted: &[Loop2], epsilon: f64
             if work > 16_000_000 {
                 return Ok(false);
             }
-            let (Some(ab), Some(ba)) = (geometry::contains_loop(a, b), geometry::contains_loop(b, a)) else {
+            let (Some(ab), Some(ba)) =
+                (geometry::contains_loop(a, b), geometry::contains_loop(b, a))
+            else {
                 return Ok(false);
             };
             if ab && ba {
                 return Ok(false);
             }
-            for (a, b) in
-                [(a, b), (fitted.get(i).ok_or_else(|| invalid("missing fitted loop"))?, fitted.get(j).ok_or_else(|| invalid("missing fitted loop"))?)]
-            {
-                let region = |l: &Loop2| -> Result<Region2> { Ok(Region2 { outer: geometry::ccw(l)?, holes: Vec::new() }) };
-                let Some(area) = native::intersection_area(k, &region(a)?, &region(b)?, epsilon.clamp(1e-9, 1.))? else {
+            for (a, b) in [
+                (a, b),
+                (
+                    fitted
+                        .get(i)
+                        .ok_or_else(|| invalid("missing fitted loop"))?,
+                    fitted
+                        .get(j)
+                        .ok_or_else(|| invalid("missing fitted loop"))?,
+                ),
+            ] {
+                let region = |l: &Loop2| -> Result<Region2> {
+                    Ok(Region2 {
+                        outer: geometry::ccw(l)?,
+                        holes: Vec::new(),
+                    })
+                };
+                let Some(area) = native::intersection_area(
+                    k,
+                    &region(a)?,
+                    &region(b)?,
+                    epsilon.clamp(1e-9, 1.),
+                )?
+                else {
                     return Ok(false);
                 };
                 let expected = if ab {
@@ -576,30 +767,50 @@ fn fit_loop(points: &[Vec2], tolerance: f64, epsilon: f64) -> Loop2 {
     // Fit a complete circular boundary only with enough samples to distinguish it
     // from a polygon. Certify the chord deviation, not just the vertex residual.
     if points.len() >= 12 {
-        let (Some(&a), Some(&b), Some(&c)) = (points.first(), points.get(points.len() / 3), points.get(2 * points.len() / 3)) else {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            points.first(),
+            points.get(points.len() / 3),
+            points.get(2 * points.len() / 3),
+        ) else {
             return polygon(points);
         };
         let u = b - a;
         let v = c - a;
         let d = 2. * u.cross(v);
         if d.abs() > epsilon * epsilon {
-            let center = a + Vec2::new(v.y * u.len2() - u.y * v.len2(), u.x * v.len2() - v.x * u.len2()).divided_by(d);
+            let center = a + Vec2::new(
+                v.y * u.len2() - u.y * v.len2(),
+                u.x * v.len2() - v.x * u.len2(),
+            )
+            .divided_by(d);
             let radius = center.dist(a);
-            if radius.is_finite() && radius > epsilon && points.iter().all(|p| (center.dist(*p) - radius).abs() <= epsilon * 3.) {
+            if radius.is_finite()
+                && radius > epsilon
+                && points
+                    .iter()
+                    .all(|p| (center.dist(*p) - radius).abs() <= epsilon * 3.)
+            {
                 let mut sweep = 0.;
                 let mut direction = 0f64;
-                let valid = points.iter().zip(points.iter().cycle().skip(1)).all(|(a, b)| {
-                    let signed = det::atan2((*a - center).cross(*b - center), (*a - center).dot(*b - center));
-                    if direction == 0. {
-                        direction = signed.signum();
-                    }
-                    if signed * direction <= 0. {
-                        return false;
-                    }
-                    sweep += signed;
-                    let angle = signed.abs();
-                    angle <= std::f64::consts::PI / 6. + 1e-8 && radius * (1. - det::cos(angle * 0.5)) + epsilon * 10. <= tolerance
-                });
+                let valid = points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .all(|(a, b)| {
+                        let signed = det::atan2(
+                            (*a - center).cross(*b - center),
+                            (*a - center).dot(*b - center),
+                        );
+                        if direction == 0. {
+                            direction = signed.signum();
+                        }
+                        if signed * direction <= 0. {
+                            return false;
+                        }
+                        sweep += signed;
+                        let angle = signed.abs();
+                        angle <= std::f64::consts::PI / 6. + 1e-8
+                            && radius * (1. - det::cos(angle * 0.5)) + epsilon * 10. <= tolerance
+                    });
                 if valid && (sweep.abs() - std::f64::consts::TAU).abs() <= 1e-7 {
                     return circle(center, radius);
                 }
@@ -619,7 +830,9 @@ fn straight_corners(points: &[Vec2], epsilon: f64) -> Vec<Vec2> {
         if n <= 3 {
             break;
         }
-        let remove = corners(&points).position(|(a, b, c)| distance_to_segment(&Seg2::Line { a, b: c }, b) <= linear_tolerance);
+        let remove = corners(&points).position(|(a, b, c)| {
+            distance_to_segment(&Seg2::Line { a, b: c }, b) <= linear_tolerance
+        });
         let Some(index) = remove else { break };
         let mut at = 0;
         points.retain(|_| {
@@ -644,7 +857,11 @@ fn partial_arc(points: &[Vec2], tolerance: f64, epsilon: f64) -> Option<Seg2> {
     if length <= epsilon * 10. {
         return None;
     }
-    let mean = points.iter().copied().fold(Vec2::ZERO, |a, b| a + b).divided_by(points.len() as f64);
+    let mean = points
+        .iter()
+        .copied()
+        .fold(Vec2::ZERO, |a, b| a + b)
+        .divided_by(points.len() as f64);
     let (mut xx, mut xy, mut yy, mut xq, mut yq) = (0., 0., 0., 0., 0.);
     for p in points {
         let d = *p - mean;
@@ -667,7 +884,10 @@ fn partial_arc(points: &[Vec2], tolerance: f64, epsilon: f64) -> Option<Seg2> {
     if !radius.is_finite() || radius <= epsilon {
         return None;
     }
-    let residual = points.iter().map(|p| (p.dist(center) - radius).abs()).fold(0., f64::max);
+    let residual = points
+        .iter()
+        .map(|p| (p.dist(center) - radius).abs())
+        .fold(0., f64::max);
     if residual > epsilon * 5. {
         return None;
     }
@@ -691,7 +911,12 @@ fn partial_arc(points: &[Vec2], tolerance: f64, epsilon: f64) -> Option<Seg2> {
         return None;
     }
     let start = det::atan2((first - center).y, (first - center).x);
-    Some(Seg2::Arc { center, radius, start, sweep })
+    Some(Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    })
 }
 
 /// Replace certified circular runs while keeping their actual endpoints and the remaining polygon edges.

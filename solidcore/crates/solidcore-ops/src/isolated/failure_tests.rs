@@ -22,7 +22,11 @@ fn a_refused_round_leaves_its_kernel_code_in_its_error() {
     assert_eq!(code_in(&format!("feature `Fillet1`: {e}")), Some(code));
     assert_eq!(code_in("sketch `Sketch1` failed: no profile"), None);
     let again = round_wall_top(1.8).unwrap_err();
-    assert_eq!(code_in(&again.to_string()), Some(code), "one failure, one code");
+    assert_eq!(
+        code_in(&again.to_string()),
+        Some(code),
+        "one failure, one code"
+    );
     clear();
     assert_eq!(last(), None);
 }

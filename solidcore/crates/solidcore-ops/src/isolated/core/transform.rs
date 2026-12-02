@@ -8,13 +8,18 @@
 //! (row-vector convention, `p' = p·A + t`); the fourth column is not read, so it is handed on
 //! as `(0, 0, 0, 1)`.
 
-use super::Body;
 use super::call::ops_as;
+use super::Body;
 use crate::isolated::{Error, Result};
 
 /// `smlib_brep_copy`: `SmApiBrepCopy`.
 pub(crate) fn copy(body: &Body) -> Result<Body> {
-    ops_as("SmApiBrepCopy", &[("brep", body)], super::blend::refused, || body.copy())
+    ops_as(
+        "SmApiBrepCopy",
+        &[("brep", body)],
+        super::blend::refused,
+        || body.copy(),
+    )
 }
 
 /// `smlib_brep_transform`: `SmBrep::Transform(matrix, TRUE)` on a copy of `body`. Every entry of
@@ -28,9 +33,14 @@ pub(crate) fn transform(body: &Body, matrix: &[[f64; 4]; 4]) -> Result<Body> {
     for (row, last) in affine.iter_mut().zip([0.0, 0.0, 0.0, 1.0]) {
         row[3] = last;
     }
-    ops_as("SmBrep::Transform", &[("brep", body)], super::blend::refused, || {
-        let moved = body.copy()?;
-        moved.transform(&affine)?;
-        Ok(moved)
-    })
+    ops_as(
+        "SmBrep::Transform",
+        &[("brep", body)],
+        super::blend::refused,
+        || {
+            let moved = body.copy()?;
+            moved.transform(&affine)?;
+            Ok(moved)
+        },
+    )
 }

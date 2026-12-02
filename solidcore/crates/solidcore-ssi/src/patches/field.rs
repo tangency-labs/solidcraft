@@ -743,10 +743,12 @@ impl Field<'_> {
                 [f.x, f.y, f.z]
             }
             Field::Algebraic(form) => form.foot(p),
-            Field::Local(piece, dir) => crate::patches::taylor::ray(piece, *dir, p, (0.5, 0.5, 0.0))
-                .map_or([f64::NAN; 3], |(_, _, l)| {
-                    [p[0] + l * dir[0], p[1] + l * dir[1], p[2] + l * dir[2]]
-                }),
+            Field::Local(piece, dir) => {
+                crate::patches::taylor::ray(piece, *dir, p, (0.5, 0.5, 0.0))
+                    .map_or([f64::NAN; 3], |(_, _, l)| {
+                        [p[0] + l * dir[0], p[1] + l * dir[1], p[2] + l * dir[2]]
+                    })
+            }
         }
     }
 

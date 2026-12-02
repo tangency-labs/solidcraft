@@ -5,8 +5,8 @@
 //! `_cylinder`, `_cone`, `_sphere`, `_torus`, `_nurbs`) for the surface/surface intersection are
 //! solidcore-ops' patches ([`super::ssi`]).
 
-use super::Body;
 use super::call::ops_as;
+use super::Body;
 use crate::isolated::ssi::Spec;
 use crate::isolated::{Error, Result};
 
@@ -25,32 +25,111 @@ fn ops_tool(spec: &Spec) -> Result<crate::split::Tool> {
     // given one and the y axis turned square to it in their plane, as the kernel's
     // constructors took the given axes
     let frame = |origin: [f64; 3], x: [f64; 3], y: [f64; 3]| -> Result<Frame> {
-        let [x_axis, y_axis] = crate::affine::orthonormal_axes(x, y).map_err(|_| Error::Argument)?;
-        Ok(Frame { origin, x_axis, y_axis })
+        let [x_axis, y_axis] =
+            crate::affine::orthonormal_axes(x, y).map_err(|_| Error::Argument)?;
+        Ok(Frame {
+            origin,
+            x_axis,
+            y_axis,
+        })
     };
     let rad = |d: [f64; 2]| [d[0].to_radians(), d[1].to_radians()];
     let (surface, domain) = match spec {
-        Spec::Plane { origin, xaxis, yaxis, u, v } => (R::Plane { origin: *origin, u_axis: *xaxis, v_axis: *yaxis }, [*u, *v]),
-        Spec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height } => {
-            (R::Cylinder { frame: frame(*origin, *xaxis, *yaxis)?, radius: *radius }, [rad(*angle_deg), *height])
-        }
-        Spec::Cone { apex, xaxis, yaxis, half_angle_deg, height } => (
-            R::Cone { frame: frame(*apex, *xaxis, *yaxis)?, radius_at_origin: 0.0, half_angle: half_angle_deg.to_radians() },
+        Spec::Plane {
+            origin,
+            xaxis,
+            yaxis,
+            u,
+            v,
+        } => (
+            R::Plane {
+                origin: *origin,
+                u_axis: *xaxis,
+                v_axis: *yaxis,
+            },
+            [*u, *v],
+        ),
+        Spec::Cylinder {
+            origin,
+            xaxis,
+            yaxis,
+            radius,
+            angle_deg,
+            height,
+        } => (
+            R::Cylinder {
+                frame: frame(*origin, *xaxis, *yaxis)?,
+                radius: *radius,
+            },
+            [rad(*angle_deg), *height],
+        ),
+        Spec::Cone {
+            apex,
+            xaxis,
+            yaxis,
+            half_angle_deg,
+            height,
+        } => (
+            R::Cone {
+                frame: frame(*apex, *xaxis, *yaxis)?,
+                radius_at_origin: 0.0,
+                half_angle: half_angle_deg.to_radians(),
+            },
             [[0.0, std::f64::consts::TAU], *height],
         ),
-        Spec::Sphere { center, xaxis, yaxis, radius, lon_deg, lat_deg } => {
-            (R::Sphere { frame: frame(*center, *xaxis, *yaxis)?, radius: *radius }, [rad(*lon_deg), rad(*lat_deg)])
-        }
-        Spec::Torus { center, xaxis, yaxis, major_radius, minor_radius, major_deg, minor_deg } => (
-            R::Torus { frame: frame(*center, *xaxis, *yaxis)?, major_radius: *major_radius, minor_radius: *minor_radius, tube_start: 0.0 },
+        Spec::Sphere {
+            center,
+            xaxis,
+            yaxis,
+            radius,
+            lon_deg,
+            lat_deg,
+        } => (
+            R::Sphere {
+                frame: frame(*center, *xaxis, *yaxis)?,
+                radius: *radius,
+            },
+            [rad(*lon_deg), rad(*lat_deg)],
+        ),
+        Spec::Torus {
+            center,
+            xaxis,
+            yaxis,
+            major_radius,
+            minor_radius,
+            major_deg,
+            minor_deg,
+        } => (
+            R::Torus {
+                frame: frame(*center, *xaxis, *yaxis)?,
+                major_radius: *major_radius,
+                minor_radius: *minor_radius,
+                tube_start: 0.0,
+            },
             [rad(*major_deg), rad(*minor_deg)],
         ),
-        Spec::Nurbs { nv, knots_u, knots_v, points, weights, .. } => {
-            let range = |k: &[f64]| [k.first().copied().unwrap_or(0.0), k.last().copied().unwrap_or(0.0)];
+        Spec::Nurbs {
+            nv,
+            knots_u,
+            knots_v,
+            points,
+            weights,
+            ..
+        } => {
+            let range = |k: &[f64]| {
+                [
+                    k.first().copied().unwrap_or(0.0),
+                    k.last().copied().unwrap_or(0.0),
+                ]
+            };
             let domain = [range(knots_u), range(knots_v)];
             let rows = points.chunks((*nv).max(1));
             let surface = match weights {
-                None => R::Spline { u_knots: knots_u.clone(), v_knots: knots_v.clone(), points: rows.map(<[_]>::to_vec).collect() },
+                None => R::Spline {
+                    u_knots: knots_u.clone(),
+                    v_knots: knots_v.clone(),
+                    points: rows.map(<[_]>::to_vec).collect(),
+                },
                 Some(w) => R::RationalSpline {
                     u_knots: knots_u.clone(),
                     v_knots: knots_v.clone(),
@@ -90,16 +169,27 @@ fn split_error(call: &'static str, e: crate::Error, detail: Option<String>) -> E
 /// left; and for each face how many faces it became besides itself
 /// ([`crate::split::split_faces`]). `None` when no face is split (`SMLIB_ERR_NO_CUT`), and
 /// [`Error::ToolStopsShort`] when none is but a tool ran into a face and ended inside it.
-pub(crate) fn split_faces(body: &Body, faces: &[usize], tools: &[&Spec]) -> Result<Option<(Body, Vec<usize>)>> {
+pub(crate) fn split_faces(
+    body: &Body,
+    faces: &[usize],
+    tools: &[&Spec],
+) -> Result<Option<(Body, Vec<usize>)>> {
     if faces.is_empty() || faces.len() > MAX_FACES || tools.is_empty() || tools.len() > MAX_TOOLS {
         return Err(Error::Argument);
     }
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal("smlib_split_faces: the body was left unfinished by an earlier panic".to_owned()));
+        return Err(Error::Internal(
+            "smlib_split_faces: the body was left unfinished by an earlier panic".to_owned(),
+        ));
     }
     let order = body.own_order();
-    let tools = tools.iter().map(|t| ops_tool(t)).collect::<Result<Vec<_>>>()?;
-    ops_as("smlib_split_faces", &[("brep", body)], split_error, || crate::split::split_faces(body, &order, faces, &tools))
+    let tools = tools
+        .iter()
+        .map(|t| ops_tool(t))
+        .collect::<Result<Vec<_>>>()?;
+    ops_as("smlib_split_faces", &[("brep", body)], split_error, || {
+        crate::split::split_faces(body, &order, faces, &tools)
+    })
 }
 
 /// `smlib_split_body`: the manifold solid `body` cut in two by the tool: the part behind the
@@ -109,10 +199,14 @@ pub(crate) fn split_faces(body: &Body, faces: &[usize], tools: &[&Spec]) -> Resu
 /// is no manifold solid is [`Error::NotSolid`].
 pub(crate) fn split_body(body: &Body, spec: &Spec) -> Result<Option<(Body, Body)>> {
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal("smlib_split_body: the body was left unfinished by an earlier panic".to_owned()));
+        return Err(Error::Internal(
+            "smlib_split_body: the body was left unfinished by an earlier panic".to_owned(),
+        ));
     }
     let tool = ops_tool(spec)?;
-    ops_as("smlib_split_body", &[("brep", body)], split_error, || crate::split::split_body(body, &tool))
+    ops_as("smlib_split_body", &[("brep", body)], split_error, || {
+        crate::split::split_body(body, &tool)
+    })
 }
 
 /// `smlib_split_body_by_sheet`: the manifold solid `body` cut in two by `sheet` as it is, its
@@ -120,15 +214,24 @@ pub(crate) fn split_body(body: &Body, spec: &Spec) -> Result<Option<(Body, Body)
 /// ([`crate::split::split_body_by_sheet`]). A sheet that does not divide the body is
 /// `None` (`SMLIB_ERR_NO_CUT`). A `sheet` that is no sheet, or a `face` out of range, is
 /// [`Error::Argument`].
-pub(crate) fn split_body_by_sheet(body: &Body, sheet: &Body, face: usize) -> Result<Option<(Body, Body)>> {
+pub(crate) fn split_body_by_sheet(
+    body: &Body,
+    sheet: &Body,
+    face: usize,
+) -> Result<Option<(Body, Body)>> {
     if std::ptr::eq(body, sheet) {
         return Err(Error::Argument);
     }
     if body.kernel_left_unfinished() || sheet.kernel_left_unfinished() {
-        return Err(Error::Internal("smlib_split_body_by_sheet: a body was left unfinished by an earlier panic".to_owned()));
+        return Err(Error::Internal(
+            "smlib_split_body_by_sheet: a body was left unfinished by an earlier panic".to_owned(),
+        ));
     }
     let order = sheet.own_order();
-    ops_as("smlib_split_body_by_sheet", &[("brep", body), ("sheet", sheet)], split_error, || {
-        crate::split::split_body_by_sheet(body, sheet, &order, face)
-    })
+    ops_as(
+        "smlib_split_body_by_sheet",
+        &[("brep", body), ("sheet", sheet)],
+        split_error,
+        || crate::split::split_body_by_sheet(body, sheet, &order, face),
+    )
 }

@@ -6,23 +6,37 @@
 use serde_json::json;
 
 use crate::isolated::trace;
-use crate::isolated::{Brep, Result, core};
+use crate::isolated::{core, Brep, Result};
 
 impl Brep {
     /// The faces sewn along the vertices and edges that coincide within `tolerance` mm, oriented
     /// outward where they close into a solid, else only made to agree across their shared edges;
     /// with whether the result is a closed solid.
     pub fn stitch(&self, tolerance: f64) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
-        trace::call("stitch", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        let r = core::merge::stitch(self.core(), tolerance)
+            .map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call(
+            "stitch",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"tolerance": tolerance}),
+        );
         r
     }
 
     /// [`Brep::stitch`] without raising the body's tolerance to cover the widest sewn item: the
     /// result keeps the tolerances SMLib's own stitch gives it.
     pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch_uncovered(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
-        trace::call("stitch_uncovered", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        let r = core::merge::stitch_uncovered(self.core(), tolerance)
+            .map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call(
+            "stitch_uncovered",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"tolerance": tolerance}),
+        );
         r
     }
 
@@ -30,7 +44,12 @@ impl Brep {
     /// (negative: against it). A closed solid is [`crate::isolated::Error::Argument`].
     pub fn offset_sheet(&self, distance: f64) -> Result<Brep> {
         let r = core::offset::offset_sheet(self.core(), distance).map(Brep::made_core);
-        trace::made("offset_sheet", &[self], &r, || json!({"distance": distance}));
+        trace::made(
+            "offset_sheet",
+            &[self],
+            &r,
+            || json!({"distance": distance}),
+        );
         r
     }
 }

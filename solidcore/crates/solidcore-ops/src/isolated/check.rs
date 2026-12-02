@@ -1,7 +1,7 @@
 //! SMLib's own validity check: `SmBrep::ValidatePointers`, then `AssertValid` over the whole
 //! topology graph. Tests run it on every SMLib result and every import.
 
-use crate::isolated::{Brep, Result, core};
+use crate::isolated::{core, Brep, Result};
 
 /// How many of SMLib's tests to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +45,11 @@ impl CheckReport {
 
 impl std::fmt::Display for CheckReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_valid() { f.write_str("valid") } else { write!(f, "{} failed tests:\n{}", self.failures, self.text) }
+        if self.is_valid() {
+            f.write_str("valid")
+        } else {
+            write!(f, "{} failed tests:\n{}", self.failures, self.text)
+        }
     }
 }
 
@@ -61,7 +65,12 @@ impl Brep {
     /// that covers it is proven to reach no topology it does not bound. Every other test is
     /// [`Brep::check`]'s.
     pub fn check_stitched(&self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_scoped(self.core(), level, false, crate::check::ValidityScope::Stitched)
+        core::check_scoped(
+            self.core(),
+            level,
+            false,
+            crate::check::ValidityScope::Stitched,
+        )
     }
 
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
@@ -71,7 +80,12 @@ impl Brep {
     /// (and those beside an edge it changed) and `edges` the edges it changed, it is the whole
     /// check's verdict on what the edit made, in the time those entities take; it proves nothing of
     /// the rest. An index past the faces or edges is [`crate::isolated::Error::Argument`].
-    pub fn check_local(&self, faces: &[usize], edges: &[usize], level: CheckLevel) -> Result<CheckReport> {
+    pub fn check_local(
+        &self,
+        faces: &[usize],
+        edges: &[usize],
+        level: CheckLevel,
+    ) -> Result<CheckReport> {
         core::check_local(self.core(), faces, edges, level)
     }
 
@@ -106,9 +120,16 @@ mod tests {
         let shared = stop.within(|| b.check(CheckLevel::All));
         assert!(shared.is_ok_and(|r| r.is_valid()));
         let owned = stop.within(|| mine.check_owned(CheckLevel::All));
-        assert!(matches!(owned, Err(crate::isolated::Error::Cancelled("check"))), "{owned:?}");
+        assert!(
+            matches!(owned, Err(crate::isolated::Error::Cancelled("check"))),
+            "{owned:?}"
+        );
         let mine = b.try_clone().unwrap();
-        assert!(mine.check_owned(CheckLevel::All).is_ok_and(|r| r.is_valid()), "no token, no stop");
+        assert!(
+            mine.check_owned(CheckLevel::All)
+                .is_ok_and(|r| r.is_valid()),
+            "no token, no stop"
+        );
     }
 
     /// The check of some faces and edges of a box passes at every level; an index past its faces
@@ -117,18 +138,31 @@ mod tests {
     fn a_local_check_of_a_box_passes() {
         let b = Brep::make_box([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
         for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
-            for (faces, edges) in [(&[0][..], &[][..]), (&[1, 2], &[0, 5]), (&[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])] {
+            for (faces, edges) in [
+                (&[0][..], &[][..]),
+                (&[1, 2], &[0, 5]),
+                (&[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ] {
                 let r = b.check_local(faces, edges, level).unwrap();
                 assert!(r.is_valid(), "{faces:?} {edges:?}, {level:?}: {r}");
             }
         }
-        assert!(matches!(b.check_local(&[6], &[], CheckLevel::All), Err(crate::isolated::Error::Argument)));
-        assert!(matches!(b.check_local(&[], &[12], CheckLevel::All), Err(crate::isolated::Error::Argument)));
+        assert!(matches!(
+            b.check_local(&[6], &[], CheckLevel::All),
+            Err(crate::isolated::Error::Argument)
+        ));
+        assert!(matches!(
+            b.check_local(&[], &[12], CheckLevel::All),
+            Err(crate::isolated::Error::Argument)
+        ));
         // a box's faces have square corners; a face past them is an argument error
         for f in 0..6 {
             assert!(b.face_flat_corners(f).unwrap().is_empty(), "face {f}");
         }
-        assert!(matches!(b.face_flat_corners(6), Err(crate::isolated::Error::Argument)));
+        assert!(matches!(
+            b.face_flat_corners(6),
+            Err(crate::isolated::Error::Argument)
+        ));
     }
 
     #[test]
@@ -162,8 +196,14 @@ mod tests {
     #[test]
     fn a_copy_and_a_native_file_round_trip_stay_valid() {
         let b = Brep::make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
-        assert!(b.try_clone().unwrap().check(CheckLevel::All).unwrap().is_valid());
-        let dir = std::env::temp_dir().join(format!("solidcraft-smlib-check-{}", std::process::id()));
+        assert!(b
+            .try_clone()
+            .unwrap()
+            .check(CheckLevel::All)
+            .unwrap()
+            .is_valid());
+        let dir =
+            std::env::temp_dir().join(format!("solidcraft-smlib-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("box.smb");
         b.write(&path, false).unwrap();

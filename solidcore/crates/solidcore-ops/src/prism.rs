@@ -1335,12 +1335,11 @@ pub fn planar_faces_on(
                     }
                 }
             }
-            let natural = measure::outward_is_natural(b, face).ok_or(
-                solidcore::SolidError::Unsupported {
+            let natural =
+                measure::outward_is_natural(b, face).ok_or(solidcore::SolidError::Unsupported {
                     operation: "planar_faces_on",
                     reason: "a face whose outward side is not decided",
-                },
-            )?;
+                })?;
             found
                 .borrow_mut()
                 .push((face, if natural { normal } else { -normal }));
@@ -1381,7 +1380,10 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     let frame = convert::plane(plane);
     read_body("plane_section_regions", body, |k, b| {
         let regions = section::plane_section_regions(k, b, &frame, tolerance)?;
-        Ok(regions.iter().map(convert::record_region2).collect::<Vec<_>>())
+        Ok(regions
+            .iter()
+            .map(convert::record_region2)
+            .collect::<Vec<_>>())
     })
 }
 

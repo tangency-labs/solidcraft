@@ -12,9 +12,11 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
+use solidcore_record::brep::history::{
+    Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side,
+};
 
-use crate::isolated::{Brep, Result, core};
+use crate::isolated::{core, Brep, Result};
 
 /// A result face as SMLib reports it: how it relates to its origins, and the (operand, face)
 /// pairs it came from, sorted.
@@ -69,7 +71,12 @@ impl Brep {
     /// result's [`Brep::history`].
     pub fn tagged(&self, operand: usize) -> Result<Brep> {
         let r = core::history::tag(self.core(), operand).map(Brep::made_core);
-        crate::isolated::trace::made("tagged", &[self], &r, || serde_json::json!({"operand": operand}));
+        crate::isolated::trace::made(
+            "tagged",
+            &[self],
+            &r,
+            || serde_json::json!({"operand": operand}),
+        );
         r
     }
 
@@ -85,19 +92,35 @@ impl Raw {
     /// order: operand k's through `operands[k]`, the result's through `result`. An edge with no
     /// origin is where its two faces meet; one bounding other than two faces, or a face new to
     /// the operation, has no origin at all.
-    pub fn history(&self, operands: &[Order], result: &Order) -> std::result::Result<History, Failed> {
+    pub fn history(
+        &self,
+        operands: &[Order],
+        result: &Order,
+    ) -> std::result::Result<History, Failed> {
         let bad = |what: &'static str| Failed(what);
         let map = |order: &[usize], i: usize| -> std::result::Result<usize, Failed> {
-            if order.is_empty() { Ok(i) } else { order.get(i).copied().ok_or(bad("an index lies outside its body's order")) }
+            if order.is_empty() {
+                Ok(i)
+            } else {
+                order
+                    .get(i)
+                    .copied()
+                    .ok_or(bad("an index lies outside its body's order"))
+            }
         };
         let operand = |k: usize| operands.get(k).ok_or(bad("an origin lies on no operand"));
         let face_origin = |(k, f): (usize, usize)| -> std::result::Result<FaceOrigin, Failed> {
             let o = operand(k)?;
-            Ok(FaceOrigin::Face { operand: k, face: map(&o.faces, f)? })
+            Ok(FaceOrigin::Face {
+                operand: k,
+                face: map(&o.faces, f)?,
+            })
         };
         // The result's faces and edges, each at its canonical place.
         let place = |order: &[usize], n: usize| -> std::result::Result<Vec<usize>, Failed> {
-            let at: Vec<usize> = (0..n).map(|i| map(order, i)).collect::<std::result::Result<_, _>>()?;
+            let at: Vec<usize> = (0..n)
+                .map(|i| map(order, i))
+                .collect::<std::result::Result<_, _>>()?;
             let distinct: BTreeSet<usize> = at.iter().copied().collect();
             if distinct.len() != n || at.iter().any(|c| *c >= n) {
                 return Err(bad("the result's order is no permutation"));
@@ -107,7 +130,13 @@ impl Raw {
         let fat = place(&result.faces, self.faces.len())?;
         // Each raw edge's record edges with the faces each bounds where it is split (`None`: as
         // SMLib has them); together a permutation of the result's edges.
-        let n_edges = self.edges.len() + result.pieces.len() - result.pieces.iter().map(|p| p.edge).collect::<BTreeSet<_>>().len();
+        let n_edges = self.edges.len() + result.pieces.len()
+            - result
+                .pieces
+                .iter()
+                .map(|p| p.edge)
+                .collect::<BTreeSet<_>>()
+                .len();
         let mut targets: Vec<(usize, usize, Option<&[usize]>)> = Vec::with_capacity(n_edges);
         for i in 0..self.edges.len() {
             let mut split = result.pieces.iter().filter(|p| p.edge == i).peekable();
@@ -118,27 +147,47 @@ impl Raw {
             }
         }
         let distinct: BTreeSet<usize> = targets.iter().map(|t| t.1).collect();
-        if targets.len() != n_edges || distinct.len() != n_edges || targets.iter().any(|t| t.1 >= n_edges) {
+        if targets.len() != n_edges
+            || distinct.len() != n_edges
+            || targets.iter().any(|t| t.1 >= n_edges)
+        {
             return Err(bad("the result's order is no permutation"));
         }
 
         let mut faces: Vec<Option<FaceProv>> = vec![None; self.faces.len()];
         for (f, at) in self.faces.iter().zip(&fat) {
-            let origins: BTreeSet<FaceOrigin> = f.origins.iter().map(|o| face_origin(*o)).collect::<std::result::Result<_, _>>()?;
-            faces[*at] = Some(FaceProv { origins: origins.into_iter().collect(), change: f.change });
+            let origins: BTreeSet<FaceOrigin> = f
+                .origins
+                .iter()
+                .map(|o| face_origin(*o))
+                .collect::<std::result::Result<_, _>>()?;
+            faces[*at] = Some(FaceProv {
+                origins: origins.into_iter().collect(),
+                change: f.change,
+            });
         }
-        let faces: Vec<FaceProv> = faces.into_iter().collect::<Option<_>>().ok_or(bad("the result's order is no permutation"))?;
+        let faces: Vec<FaceProv> = faces
+            .into_iter()
+            .collect::<Option<_>>()
+            .ok_or(bad("the result's order is no permutation"))?;
 
         let mut edges: Vec<Option<EdgeProv>> = vec![None; n_edges];
         for &(i, at, split) in &targets {
-            let e = self.edges.get(i).ok_or(bad("an edge lies outside the result"))?;
+            let e = self
+                .edges
+                .get(i)
+                .ok_or(bad("an edge lies outside the result"))?;
             let bounds: Vec<usize> = match split {
                 Some(faces) => faces.to_vec(),
                 None => {
                     let bounds: BTreeSet<usize> = e
                         .faces
                         .iter()
-                        .map(|f| fat.get(*f).copied().ok_or(bad("an edge lies on a face outside the result")))
+                        .map(|f| {
+                            fat.get(*f)
+                                .copied()
+                                .ok_or(bad("an edge lies on a face outside the result"))
+                        })
                         .collect::<std::result::Result<_, _>>()?;
                     bounds.into_iter().collect()
                 }
@@ -146,9 +195,18 @@ impl Raw {
             let origins = if e.origins.is_empty() {
                 // New: where its two faces meet, each side what that face came from. Between two
                 // pieces of one face (a split line) nothing met: it comes from nothing.
-                let side = |f: usize| faces.get(f).and_then(|p| Side::new(p.origins.iter().copied()));
+                let side = |f: usize| {
+                    faces
+                        .get(f)
+                        .and_then(|p| Side::new(p.origins.iter().copied()))
+                };
                 match bounds.as_slice() {
-                    [a, b] => side(*a).zip(side(*b)).filter(|(a, b)| a != b).map(|(a, b)| EdgeOrigin::meet(a, b)).into_iter().collect(),
+                    [a, b] => side(*a)
+                        .zip(side(*b))
+                        .filter(|(a, b)| a != b)
+                        .map(|(a, b)| EdgeOrigin::meet(a, b))
+                        .into_iter()
+                        .collect(),
                     _ => Vec::new(),
                 }
             } else {
@@ -157,15 +215,30 @@ impl Raw {
                     .iter()
                     .map(|(k, i)| {
                         let o = operand(*k)?;
-                        Ok(EdgeOrigin::Edge { operand: *k, edge: map(&o.edges, *i)? })
+                        Ok(EdgeOrigin::Edge {
+                            operand: *k,
+                            edge: map(&o.edges, *i)?,
+                        })
                     })
                     .collect::<std::result::Result<_, Failed>>()?;
                 set.into_iter().collect()
             };
-            *edges.get_mut(at).ok_or(bad("the result's order is no permutation"))? = Some(EdgeProv { faces: bounds, origins });
+            *edges
+                .get_mut(at)
+                .ok_or(bad("the result's order is no permutation"))? = Some(EdgeProv {
+                faces: bounds,
+                origins,
+            });
         }
-        let edges: Vec<EdgeProv> = edges.into_iter().collect::<Option<_>>().ok_or(bad("the result's order is no permutation"))?;
-        Ok(History { operands: operands.len(), faces, edges })
+        let edges: Vec<EdgeProv> = edges
+            .into_iter()
+            .collect::<Option<_>>()
+            .ok_or(bad("the result's order is no permutation"))?;
+        Ok(History {
+            operands: operands.len(),
+            faces,
+            edges,
+        })
     }
 }
 
@@ -180,15 +253,25 @@ impl Raw {
 /// the picked edge alone. A corner patch between several blends matches none of them and stays
 /// without origin. A face a blend took away whole lies under the blend face holding one of its edges.
 pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up: &[usize]) {
-    let kept: BTreeSet<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
+    let kept: BTreeSet<FaceOrigin> = h
+        .faces
+        .iter()
+        .flat_map(|f| f.origins.iter().copied())
+        .collect();
     let mut next_to: Vec<BTreeSet<FaceOrigin>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
         let gone = e.origins.iter().filter_map(|o| match o {
             EdgeOrigin::Edge { operand: 0, edge } => operand.get(*edge),
             _ => None,
         });
-        let gone: Vec<FaceOrigin> =
-            gone.flat_map(|p| p.faces.iter().map(|&face| FaceOrigin::Face { operand: 0, face })).filter(|o| !kept.contains(o)).collect();
+        let gone: Vec<FaceOrigin> = gone
+            .flat_map(|p| {
+                p.faces
+                    .iter()
+                    .map(|&face| FaceOrigin::Face { operand: 0, face })
+            })
+            .filter(|o| !kept.contains(o))
+            .collect();
         for f in &e.faces {
             if let Some(set) = next_to.get_mut(*f) {
                 set.extend(gone.iter().copied());
@@ -221,16 +304,35 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
         }
         let under = |e: &&usize| {
             operand.get(**e).is_some_and(|p| {
-                let [a, b] = p.faces.as_slice() else { return false };
-                let (a, b) = (FaceOrigin::Face { operand: 0, face: *a }, FaceOrigin::Face { operand: 0, face: *b });
-                around.contains(&a) && around.contains(&b) && !meeting.contains(&(a.min(b), a.max(b)))
+                let [a, b] = p.faces.as_slice() else {
+                    return false;
+                };
+                let (a, b) = (
+                    FaceOrigin::Face {
+                        operand: 0,
+                        face: *a,
+                    },
+                    FaceOrigin::Face {
+                        operand: 0,
+                        face: *b,
+                    },
+                );
+                around.contains(&a)
+                    && around.contains(&b)
+                    && !meeting.contains(&(a.min(b), a.max(b)))
             })
         };
         let mut edges: Vec<usize> = picked.iter().filter(under).copied().collect();
         if edges.is_empty() {
             edges = taken_up.iter().filter(under).copied().collect();
         }
-        f.origins = edges.into_iter().map(|e| FaceOrigin::Edge { operand: 0, edge: e }).collect();
+        f.origins = edges
+            .into_iter()
+            .map(|e| FaceOrigin::Edge {
+                operand: 0,
+                edge: e,
+            })
+            .collect();
     }
 }
 

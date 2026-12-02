@@ -10,8 +10,8 @@ use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::{Brep, Result};
 
-use super::geometry::{MeshPlane, normalize};
-use super::{MAX_BOUNDARY, MAX_TRIANGLES, TriMesh, extrusion, invalid, native};
+use super::geometry::{normalize, MeshPlane};
+use super::{extrusion, invalid, native, TriMesh, MAX_BOUNDARY, MAX_TRIANGLES};
 
 const MAX_ATTEMPTS: usize = 24;
 const MAX_DEPTH: usize = 8;
@@ -20,14 +20,27 @@ pub(super) const MAX_FACES: usize = 256;
 
 /// Start bounded shoulder decomposition with one shared cut budget and original-mesh circle hints.
 pub(super) fn reconstruct(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Brep>> {
-    recover(k, mesh, mesh, tolerance, 0, &[], &mut 0, &mut BTreeMap::new())
+    recover(
+        k,
+        mesh,
+        mesh,
+        tolerance,
+        0,
+        &[],
+        &mut 0,
+        &mut BTreeMap::new(),
+    )
 }
 
 /// Rank at most sixteen canonical face-normal directions by triangle area to bound the reconstruction search.
 pub(super) fn axes(mesh: &TriMesh) -> Vec<(Vec3, f64)> {
     let mut out = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
-        let (Some(a), Some(b), Some(c)) = (mesh.positions.get(a as usize), mesh.positions.get(b as usize), mesh.positions.get(c as usize)) else {
+        let (Some(a), Some(b), Some(c)) = (
+            mesh.positions.get(a as usize),
+            mesh.positions.get(b as usize),
+            mesh.positions.get(c as usize),
+        ) else {
             continue;
         };
         let cross = (*b - *a).cross(*c - *a);
@@ -37,7 +50,11 @@ pub(super) fn axes(mesh: &TriMesh) -> Vec<(Vec3, f64)> {
         if n.x < -1e-8 || (n.x.abs() <= 1e-8 && (n.y < -1e-8 || (n.y.abs() <= 1e-8 && n.z < 0.))) {
             n = -n;
         }
-        let key = ((n.x * 1e7).round() as i64, (n.y * 1e7).round() as i64, (n.z * 1e7).round() as i64);
+        let key = (
+            (n.x * 1e7).round() as i64,
+            (n.y * 1e7).round() as i64,
+            (n.z * 1e7).round() as i64,
+        );
         let e = out.entry(key).or_insert((n, 0.));
         e.1 += cross.length();
     }
@@ -56,11 +73,20 @@ pub(super) fn axes(mesh: &TriMesh) -> Vec<(Vec3, f64)> {
 /// Dependent constraint normals are discarded at this same physical bound before their
 /// residual is normalized: f32 angular noise must not become a new spatial constraint.
 /// No source point or certificate tolerance is changed.
-pub(super) fn shoulder_direction(axis: Vec3, shoulders: &[Vec3], size: f64, epsilon: f64) -> Option<Vec3> {
+pub(super) fn shoulder_direction(
+    axis: Vec3,
+    shoulders: &[Vec3],
+    size: f64,
+    epsilon: f64,
+) -> Option<Vec3> {
     let bound = epsilon * 3.;
     let mut direction = axis;
     for &normal in shoulders {
-        let aligned = if axis.dot(normal) < 0. { -normal } else { normal };
+        let aligned = if axis.dot(normal) < 0. {
+            -normal
+        } else {
+            normal
+        };
         if size * (aligned - axis).length() <= bound {
             direction = aligned;
             break;
@@ -104,12 +130,22 @@ fn recover(
     }
     let size = mesh.size();
     let epsilon = (size.max(1.) * 1e-7).min(tolerance * 0.01).max(1e-9);
-    let candidates: Vec<_> =
-        axes(mesh).into_iter().filter_map(|(axis, area)| shoulder_direction(axis, shoulders, size, epsilon).map(|axis| (axis, area))).collect();
+    let candidates: Vec<_> = axes(mesh)
+        .into_iter()
+        .filter_map(|(axis, area)| {
+            shoulder_direction(axis, shoulders, size, epsilon).map(|axis| (axis, area))
+        })
+        .collect();
     {
         for &(axis, _) in &candidates {
-            let key = ((axis.x * 1e6).round() as i64, (axis.y * 1e6).round() as i64, (axis.z * 1e6).round() as i64);
-            let circles = models.entry(key).or_insert_with(|| super::curves::hints(root, axis, tolerance, tolerance.min(1e-3) * 0.01));
+            let key = (
+                (axis.x * 1e6).round() as i64,
+                (axis.y * 1e6).round() as i64,
+                (axis.z * 1e6).round() as i64,
+            );
+            let circles = models.entry(key).or_insert_with(|| {
+                super::curves::hints(root, axis, tolerance, tolerance.min(1e-3) * 0.01)
+            });
             // A cut adds cap vertices, so a piece can match its polygonal caps without matching
             // a section from the original circle hints. None rejects that applicability before any
             // solid sweep. Failed certificates return None; kernel errors propagate.
@@ -129,15 +165,30 @@ fn recover(
     let mut cuts = Vec::new();
     let area = candidates.iter().map(|x| x.1).sum::<f64>();
     for &(axis, _) in candidates.iter().take(6) {
-        let lo = mesh.positions.iter().map(|p| p.dot(axis)).fold(f64::INFINITY, f64::min);
-        let hi = mesh.positions.iter().map(|p| p.dot(axis)).fold(f64::NEG_INFINITY, f64::max);
+        let lo = mesh
+            .positions
+            .iter()
+            .map(|p| p.dot(axis))
+            .fold(f64::INFINITY, f64::min);
+        let hi = mesh
+            .positions
+            .iter()
+            .map(|p| p.dot(axis))
+            .fold(f64::NEG_INFINITY, f64::max);
         let mut planes = Vec::new();
         for &[a, b, c] in &mesh.triangles {
-            let (Some(a), Some(b), Some(c)) = (mesh.positions.get(a as usize), mesh.positions.get(b as usize), mesh.positions.get(c as usize)) else {
+            let (Some(a), Some(b), Some(c)) = (
+                mesh.positions.get(a as usize),
+                mesh.positions.get(b as usize),
+                mesh.positions.get(c as usize),
+            ) else {
                 return Err(invalid("missing part vertex"));
             };
             let h = [a.dot(axis), b.dot(axis), c.dot(axis)];
-            if h.iter().copied().fold(f64::NEG_INFINITY, f64::max) - h.iter().copied().fold(f64::INFINITY, f64::min) <= epsilon {
+            if h.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - h.iter().copied().fold(f64::INFINITY, f64::min)
+                <= epsilon
+            {
                 let height = h.iter().sum::<f64>() / 3.;
                 if height > lo + epsilon * 8. && height < hi - epsilon * 8. {
                     planes.push((height, (*b - *a).cross(*c - *a).length()));
@@ -192,7 +243,17 @@ fn recover(
         let mut child_shoulders = shoulders.to_vec();
         child_shoulders.push(axis);
         for piece in &pieces {
-            let Some(body) = recover(k, piece, root, tolerance, depth + 1, &child_shoulders, attempts, models)? else {
+            let Some(body) = recover(
+                k,
+                piece,
+                root,
+                tolerance,
+                depth + 1,
+                &child_shoulders,
+                attempts,
+                models,
+            )?
+            else {
                 bodies.clear();
                 break;
             };
@@ -239,19 +300,34 @@ impl CutMesh {
     /// Reuse a cut vertex within epsilon across neighboring grid cells and report vertex-index overflow.
     fn point(&mut self, p: Vec3) -> Result<u32> {
         let e = self.epsilon;
-        let key = ((p.x / e).floor() as i64, (p.y / e).floor() as i64, (p.z / e).floor() as i64);
+        let key = (
+            (p.x / e).floor() as i64,
+            (p.y / e).floor() as i64,
+            (p.z / e).floor() as i64,
+        );
         for x in -1..=1 {
             for y in -1..=1 {
                 for z in -1..=1 {
-                    for &i in self.grid.get(&(key.0 + x, key.1 + y, key.2 + z)).into_iter().flatten() {
-                        if self.mesh.positions.get(i as usize).is_some_and(|q| q.distance(p) <= e) {
+                    for &i in self
+                        .grid
+                        .get(&(key.0 + x, key.1 + y, key.2 + z))
+                        .into_iter()
+                        .flatten()
+                    {
+                        if self
+                            .mesh
+                            .positions
+                            .get(i as usize)
+                            .is_some_and(|q| q.distance(p) <= e)
+                        {
                             return Ok(i);
                         }
                     }
                 }
             }
         }
-        let i = u32::try_from(self.mesh.positions.len()).map_err(|_| invalid("part vertex budget"))?;
+        let i =
+            u32::try_from(self.mesh.positions.len()).map_err(|_| invalid("part vertex budget"))?;
         self.mesh.positions.push(p);
         self.grid.entry(key).or_default().push(i);
         Ok(i)
@@ -273,8 +349,18 @@ impl CutMesh {
 }
 
 /// Clip to one half-space and cap its planar cut, refusing ambiguous, oversized or unclosed boundaries.
-fn half(mesh: &TriMesh, axis: Vec3, height: f64, positive: bool, epsilon: f64) -> Result<Option<TriMesh>> {
-    let mut out = CutMesh { mesh: TriMesh::default(), grid: BTreeMap::new(), epsilon };
+fn half(
+    mesh: &TriMesh,
+    axis: Vec3,
+    height: f64,
+    positive: bool,
+    epsilon: f64,
+) -> Result<Option<TriMesh>> {
+    let mut out = CutMesh {
+        mesh: TriMesh::default(),
+        grid: BTreeMap::new(),
+        epsilon,
+    };
     let sign = if positive { 1. } else { -1. };
     for t in &mesh.triangles {
         let mut points = Vec::new();
@@ -285,10 +371,16 @@ fn half(mesh: &TriMesh, axis: Vec3, height: f64, positive: bool, epsilon: f64) -
             let d = p.dot(axis) - height;
             // An ON vertex's signed distance stays exactly zero after projection: the rounded
             // dot product must not split a wall edge its coplanar shoulder keeps whole.
-            points.push(if d.abs() <= epsilon { (p - axis * d, 0.) } else { (p, d) });
+            points.push(if d.abs() <= epsilon {
+                (p - axis * d, 0.)
+            } else {
+                (p, d)
+            });
         }
         if points.iter().all(|(_, distance)| *distance == 0.) {
-            let (Some((a, _)), Some((b, _)), Some((c, _))) = (points.first(), points.get(1), points.get(2)) else {
+            let (Some((a, _)), Some((b, _)), Some((c, _))) =
+                (points.first(), points.get(1), points.get(2))
+            else {
                 return Ok(None);
             };
             if (*b - *a).cross(*c - *a).dot(axis) * sign < 0. && !out.triangle(*a, *b, *c)? {
@@ -297,7 +389,9 @@ fn half(mesh: &TriMesh, axis: Vec3, height: f64, positive: bool, epsilon: f64) -
             continue;
         }
         let mut polygon = Vec::new();
-        for ((a, distance_a), (b, distance_b)) in points.iter().zip(points.iter().cycle().skip(1)).take(3) {
+        for ((a, distance_a), (b, distance_b)) in
+            points.iter().zip(points.iter().cycle().skip(1)).take(3)
+        {
             let da = distance_a * sign;
             let db = distance_b * sign;
             if da >= 0. {
@@ -309,7 +403,12 @@ fn half(mesh: &TriMesh, axis: Vec3, height: f64, positive: bool, epsilon: f64) -
             }
         }
         polygon.dedup_by(|a, b| a.distance(*b) <= epsilon);
-        if polygon.len() > 2 && polygon.first().zip(polygon.last()).is_some_and(|(a, b)| a.distance(*b) <= epsilon) {
+        if polygon.len() > 2
+            && polygon
+                .first()
+                .zip(polygon.last())
+                .is_some_and(|(a, b)| a.distance(*b) <= epsilon)
+        {
             polygon.pop();
         }
         if let Some(&a) = polygon.first() {
@@ -332,10 +431,15 @@ fn half(mesh: &TriMesh, axis: Vec3, height: f64, positive: bool, epsilon: f64) -
         if uses.len() != 1 {
             return Ok(None);
         }
-        let (Some(pa), Some(pb)) = (out.mesh.positions.get(a as usize), out.mesh.positions.get(b as usize)) else {
+        let (Some(pa), Some(pb)) = (
+            out.mesh.positions.get(a as usize),
+            out.mesh.positions.get(b as usize),
+        ) else {
             return Ok(None);
         };
-        if (pa.dot(axis) - height).abs() > epsilon * 4. || (pb.dot(axis) - height).abs() > epsilon * 4. {
+        if (pa.dot(axis) - height).abs() > epsilon * 4.
+            || (pb.dot(axis) - height).abs() > epsilon * 4.
+        {
             return Ok(None);
         }
         let Some(&(u, v, _)) = uses.first() else {
@@ -382,10 +486,16 @@ fn half(mesh: &TriMesh, axis: Vec3, height: f64, positive: bool, epsilon: f64) -
             return Ok(None);
         };
         for [a, b, c] in triangles {
-            let (Some(&a), Some(&b), Some(&c)) = (ids.get(a as usize), ids.get(b as usize), ids.get(c as usize)) else {
+            let (Some(&a), Some(&b), Some(&c)) = (
+                ids.get(a as usize),
+                ids.get(b as usize),
+                ids.get(c as usize),
+            ) else {
                 return Ok(None);
             };
-            out.mesh.triangles.push(if positive { [a, c, b] } else { [a, b, c] });
+            out.mesh
+                .triangles
+                .push(if positive { [a, c, b] } else { [a, b, c] });
         }
     }
     if out.mesh.triangles.len() > MAX_TRIANGLES {
@@ -403,7 +513,10 @@ fn edge_map(mesh: &TriMesh) -> EdgeUses {
     let mut edges = EdgeUses::new();
     for (i, &[a, b, c]) in mesh.triangles.iter().enumerate() {
         for (a, b) in [(a, b), (b, c), (c, a)] {
-            edges.entry((a.min(b), a.max(b))).or_default().push((a, b, i));
+            edges
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push((a, b, i));
         }
     }
     edges
@@ -423,7 +536,9 @@ pub(super) fn orient(mesh: &mut TriMesh) {
                 continue;
             };
             for (a, b) in [(a, b), (b, c), (c, a)] {
-                let Some([(_, _, left), (_, _, right)]) = edges.get(&(a.min(b), a.max(b))).map(Vec::as_slice) else {
+                let Some([(_, _, left), (_, _, right)]) =
+                    edges.get(&(a.min(b), a.max(b))).map(Vec::as_slice)
+                else {
                     continue;
                 };
                 let other = if *left == i { *right } else { *left };
@@ -452,7 +567,9 @@ pub(super) fn orient(mesh: &mut TriMesh) {
 
 /// Require each mesh edge to have exactly two uses with opposite winding.
 fn closed(mesh: &TriMesh) -> bool {
-    edge_map(mesh).values().all(|v| matches!(v.as_slice(),[(a,b,_),(c,d,_)] if a==d && b==c))
+    edge_map(mesh)
+        .values()
+        .all(|v| matches!(v.as_slice(),[(a,b,_),(c,d,_)] if a==d && b==c))
 }
 /// Split edge-connected pieces with compact vertex indices, requiring two uses per edge and bounded component count.
 fn components(mesh: &TriMesh) -> Result<Option<Vec<TriMesh>>> {
@@ -502,7 +619,8 @@ fn components(mesh: &TriMesh) -> Result<Option<Vec<TriMesh>>> {
                     let Some(&p) = mesh.positions.get(v as usize) else {
                         return Ok(None);
                     };
-                    let j = u32::try_from(part.positions.len()).map_err(|_| invalid("component vertex budget"))?;
+                    let j = u32::try_from(part.positions.len())
+                        .map_err(|_| invalid("component vertex budget"))?;
                     part.positions.push(p);
                     remap.insert(v, j);
                     j

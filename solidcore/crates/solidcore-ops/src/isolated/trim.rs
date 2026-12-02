@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::isolated::sweeps::Curve;
 use crate::isolated::trace;
-use crate::isolated::{Brep, Result, core};
+use crate::isolated::{core, Brep, Result};
 
 /// How [`Brep::extend_sheet`] continues a surface past its side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +32,18 @@ impl Brep {
     /// nearest `points`. The kernel's intersection edges separate regions; picks use exact
     /// trimmed faces. The operands and their provenance are preserved.
     pub fn trim_sheet(&self, sheet: &Brep, points: &[[f64; 3]]) -> Result<Brep> {
-        let r = core::call::ops_on("trim_sheet", &[("brep", self.core()), ("sheet", sheet.core())], || {
-            crate::trim::trim_sheet(self.core(), sheet.core(), points)
-        })
+        let r = core::call::ops_on(
+            "trim_sheet",
+            &[("brep", self.core()), ("sheet", sheet.core())],
+            || crate::trim::trim_sheet(self.core(), sheet.core(), points),
+        )
         .map(Brep::made_core);
-        trace::made("trim_sheet", &[self, sheet], &r, || json!({"points": points}));
+        trace::made(
+            "trim_sheet",
+            &[self, sheet],
+            &r,
+            || json!({"points": points}),
+        );
         r
     }
 
@@ -46,11 +53,20 @@ impl Brep {
     /// The operands and their provenance are preserved. A cutter that separates no region is
     /// [`crate::isolated::Error::Refused`] with `CurveDoesNotCut`.
     pub fn split_sheet(&self, sheet: &Brep) -> Result<Vec<Brep>> {
-        let r = core::call::ops_as("split_sheet", &[("brep", self.core()), ("sheet", sheet.core())], trim_refusal, || {
-            crate::trim::split_sheet(self.core(), sheet.core())
-        })
+        let r = core::call::ops_as(
+            "split_sheet",
+            &[("brep", self.core()), ("sheet", sheet.core())],
+            trim_refusal,
+            || crate::trim::split_sheet(self.core(), sheet.core()),
+        )
         .map(|parts| parts.into_iter().map(Brep::made_core).collect::<Vec<_>>());
-        trace::call("split_sheet", &[self, sheet], &r, |o| o.iter().map(|b| b.id).collect(), || json!({}));
+        trace::call(
+            "split_sheet",
+            &[self, sheet],
+            &r,
+            |o| o.iter().map(|b| b.id).collect(),
+            || json!({}),
+        );
         r
     }
 
@@ -59,12 +75,20 @@ impl Brep {
     /// parameter box (a free-form surface's own, an analytic one's the box of the face's span; one
     /// all the way round closes on the surface's seam). The face alone, or
     /// with `in_place` the whole body with it replaced. Tags follow the face and its edges.
-    pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: bool, in_place: bool) -> Result<Brep> {
+    pub fn untrim_face(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        holes: Holes,
+        outer: bool,
+        in_place: bool,
+    ) -> Result<Brep> {
         let holes = match holes {
             Holes::All => None,
             Holes::At(at) => Some(at),
         };
-        let r = core::trim::untrim_face(self.core(), point, tolerance, holes, outer, in_place).map(Brep::made_core);
+        let r = core::trim::untrim_face(self.core(), point, tolerance, holes, outer, in_place)
+            .map(Brep::made_core);
         trace::made(
             "untrim_face",
             &[self],
@@ -78,8 +102,15 @@ impl Brep {
     /// `distance` past the side its edge nearest `point` (within `tolerance`) runs along, as
     /// `how` says: SMLib's extended surface over the grown box, the face and its sides carrying
     /// the tags of those they continue. A sheet of another shape is [`crate::isolated::Error::Unsupported`].
-    pub fn extend_sheet(&self, point: [f64; 3], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
-        let r = core::trim::extend_sheet(self.core(), point, tolerance, distance, how).map(Brep::made_core);
+    pub fn extend_sheet(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+    ) -> Result<Brep> {
+        let r = core::trim::extend_sheet(self.core(), point, tolerance, distance, how)
+            .map(Brep::made_core);
         trace::made("extend_sheet", &[self], &r, || {
             let how = match how {
                 Continuation::Natural => "natural",
@@ -103,11 +134,22 @@ impl Brep {
     /// face a chain bounds nothing on stays whole. Tags follow each face to its pieces. A chain that
     /// divides no face, a curve that lands on no face and a point as near one region as another are
     /// [`crate::isolated::Error::Refused`] with solidcore-ops' own refusal (`CurveDoesNotCut`, `Unsupported`).
-    pub fn trim_by_dropped_curves(&self, chains: &[Vec<Curve>], points: &[[f64; 3]], tolerance: f64) -> Result<Brep> {
-        let dropped: Vec<Vec<Curve>> = chains.iter().map(|chain| chain.iter().map(ops_curve).collect()).collect();
-        let r = core::call::ops_as("trim_by_dropped_curves", &[("brep", self.core())], trim_refusal, || {
-            crate::trim::trim_by_dropped_curves(self.core(), &dropped, points, tolerance)
-        })
+    pub fn trim_by_dropped_curves(
+        &self,
+        chains: &[Vec<Curve>],
+        points: &[[f64; 3]],
+        tolerance: f64,
+    ) -> Result<Brep> {
+        let dropped: Vec<Vec<Curve>> = chains
+            .iter()
+            .map(|chain| chain.iter().map(ops_curve).collect())
+            .collect();
+        let r = core::call::ops_as(
+            "trim_by_dropped_curves",
+            &[("brep", self.core())],
+            trim_refusal,
+            || crate::trim::trim_by_dropped_curves(self.core(), &dropped, points, tolerance),
+        )
         .map(Brep::made_core);
         trace::made(
             "trim_by_dropped_curves",
@@ -121,9 +163,15 @@ impl Brep {
 
 /// A dropped-curve trim's refusals an application words itself, carried as solidcore-ops types
 /// them; any other error as every call's ([`core::call::error`]).
-fn trim_refusal(call: &'static str, e: crate::Error, detail: Option<String>) -> crate::isolated::Error {
+fn trim_refusal(
+    call: &'static str,
+    e: crate::Error,
+    detail: Option<String>,
+) -> crate::isolated::Error {
     match e {
-        e @ (crate::Error::CurveDoesNotCut | crate::Error::Unsupported(_)) => crate::isolated::Error::Refused(e),
+        e @ (crate::Error::CurveDoesNotCut | crate::Error::Unsupported(_)) => {
+            crate::isolated::Error::Refused(e)
+        }
         e => core::call::error(call, e, detail),
     }
 }
@@ -132,10 +180,33 @@ fn trim_refusal(call: &'static str, e: crate::Error, detail: Option<String>) -> 
 fn ops_curve(c: &Curve) -> Curve {
     use crate::sweep::Curve as Ops;
     match c {
-        Curve::Line { start, end } => Ops::Line { start: *start, end: *end },
-        Curve::Arc { center, axis, reference, radius, start, end } => {
-            Ops::Arc { center: *center, axis: *axis, reference: *reference, radius: *radius, start: *start, end: *end }
-        }
-        Curve::Nurbs { degree, points, knots } => Ops::Nurbs { degree: *degree, points: points.clone(), knots: knots.clone() },
+        Curve::Line { start, end } => Ops::Line {
+            start: *start,
+            end: *end,
+        },
+        Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start,
+            end,
+        } => Ops::Arc {
+            center: *center,
+            axis: *axis,
+            reference: *reference,
+            radius: *radius,
+            start: *start,
+            end: *end,
+        },
+        Curve::Nurbs {
+            degree,
+            points,
+            knots,
+        } => Ops::Nurbs {
+            degree: *degree,
+            points: points.clone(),
+            knots: knots.clone(),
+        },
     }
 }

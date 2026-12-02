@@ -20,7 +20,13 @@ fn ssi_error(call: &'static str, e: crate::Error, detail: Option<String>) -> Err
     match (e, detail) {
         (Ops::Status(status), None) => Error::Status(status),
         (Ops::Unsupported(ops::CURVE_NOT_BSPLINE), None) => Error::Unsupported,
-        (Ops::Refused { reason: ops::POINT_NOT_FINITE, .. }, None) => Error::Solidcore(format!("{call}: {}", ops::POINT_NOT_FINITE)),
+        (
+            Ops::Refused {
+                reason: ops::POINT_NOT_FINITE,
+                ..
+            },
+            None,
+        ) => Error::Solidcore(format!("{call}: {}", ops::POINT_NOT_FINITE)),
         (e, detail) => super::call::error(call, e, detail),
     }
 }
@@ -28,18 +34,96 @@ fn ssi_error(call: &'static str, e: crate::Error, detail: Option<String>) -> Err
 /// `spec` as solidcore-ops' description: the same numbers.
 pub(crate) fn patch_spec(spec: &Spec) -> ops::PatchSpec {
     match spec.clone() {
-        Spec::Plane { origin, xaxis, yaxis, u, v } => ops::PatchSpec::Plane { origin, xaxis, yaxis, u, v },
-        Spec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height } => {
-            ops::PatchSpec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height }
-        }
-        Spec::Cone { apex, xaxis, yaxis, half_angle_deg, height } => ops::PatchSpec::Cone { apex, xaxis, yaxis, half_angle_deg, height },
-        Spec::Sphere { center, xaxis, yaxis, radius, lon_deg, lat_deg } => ops::PatchSpec::Sphere { center, xaxis, yaxis, radius, lon_deg, lat_deg },
-        Spec::Torus { center, xaxis, yaxis, major_radius, minor_radius, major_deg, minor_deg } => {
-            ops::PatchSpec::Torus { center, xaxis, yaxis, major_radius, minor_radius, major_deg, minor_deg }
-        }
-        Spec::Nurbs { degree, nu, nv, knots_u, knots_v, points, weights } => {
-            ops::PatchSpec::Nurbs { degree, nu, nv, knots_u, knots_v, points, weights }
-        }
+        Spec::Plane {
+            origin,
+            xaxis,
+            yaxis,
+            u,
+            v,
+        } => ops::PatchSpec::Plane {
+            origin,
+            xaxis,
+            yaxis,
+            u,
+            v,
+        },
+        Spec::Cylinder {
+            origin,
+            xaxis,
+            yaxis,
+            radius,
+            angle_deg,
+            height,
+        } => ops::PatchSpec::Cylinder {
+            origin,
+            xaxis,
+            yaxis,
+            radius,
+            angle_deg,
+            height,
+        },
+        Spec::Cone {
+            apex,
+            xaxis,
+            yaxis,
+            half_angle_deg,
+            height,
+        } => ops::PatchSpec::Cone {
+            apex,
+            xaxis,
+            yaxis,
+            half_angle_deg,
+            height,
+        },
+        Spec::Sphere {
+            center,
+            xaxis,
+            yaxis,
+            radius,
+            lon_deg,
+            lat_deg,
+        } => ops::PatchSpec::Sphere {
+            center,
+            xaxis,
+            yaxis,
+            radius,
+            lon_deg,
+            lat_deg,
+        },
+        Spec::Torus {
+            center,
+            xaxis,
+            yaxis,
+            major_radius,
+            minor_radius,
+            major_deg,
+            minor_deg,
+        } => ops::PatchSpec::Torus {
+            center,
+            xaxis,
+            yaxis,
+            major_radius,
+            minor_radius,
+            major_deg,
+            minor_deg,
+        },
+        Spec::Nurbs {
+            degree,
+            nu,
+            nv,
+            knots_u,
+            knots_v,
+            points,
+            weights,
+        } => ops::PatchSpec::Nurbs {
+            degree,
+            nu,
+            nv,
+            knots_u,
+            knots_v,
+            points,
+            weights,
+        },
     }
 }
 
@@ -83,7 +167,9 @@ pub(crate) fn intersect(a: &Tool, b: &Tool, method: Method, approx_tol: f64) -> 
         Method::Global => ops::Method::Global,
         Method::Advanced => ops::Method::Advanced,
     };
-    let found = ops_as("smlib_ssi", &[], ssi_error, || ops::intersect(a, b, method, tol))?;
+    let found = ops_as("smlib_ssi", &[], ssi_error, || {
+        ops::intersect(a, b, method, tol)
+    })?;
     Ok(SsiResult {
         curves: found
             .curves
@@ -97,6 +183,14 @@ pub(crate) fn intersect(a: &Tool, b: &Tool, method: Method, approx_tol: f64) -> 
                 uv_b: c.uv_b,
             })
             .collect(),
-        points: found.points.into_iter().map(|p| SsiPoint { xyz: p.xyz, uv_a: p.uv_a, uv_b: p.uv_b }).collect(),
+        points: found
+            .points
+            .into_iter()
+            .map(|p| SsiPoint {
+                xyz: p.xyz,
+                uv_a: p.uv_a,
+                uv_b: p.uv_b,
+            })
+            .collect(),
     })
 }

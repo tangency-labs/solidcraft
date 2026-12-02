@@ -4,8 +4,8 @@
 
 use std::path::Path;
 
-use super::Body;
 use super::call::{ops, ops_on};
+use super::Body;
 use crate::isolated::{Error, Result};
 
 fn io(what: &str, path: &Path, e: &std::io::Error) -> Error {

@@ -20,19 +20,19 @@
 // `x <= 0.0` would pass (as in `ssi`).
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-pub mod patches;
 pub mod curves;
 pub mod patch;
+pub mod patches;
 
 use std::fmt;
 
+use crate::patches::{densify, intersect_bodies, shapes, Options, Patch};
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
 use solidcore::surface::surface::p2::SurfaceIntersection;
 use solidcore::surface::surface::Surface;
 use solidcore::SolidError;
-use crate::patches::{densify, intersect_bodies, shapes, Options, Patch};
 
 /// The most a filled-in curve turns between points (radians) when the caller gives no
 /// angular tolerance, and the most it may turn when the caller gives a larger one: the

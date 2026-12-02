@@ -584,9 +584,16 @@ pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option
 /// The kernel's refusal of the point set.
 pub fn best_fit_plane(points: &[[f64; 3]], tol: f64) -> Result<Option<([f64; 3], [f64; 3])>> {
     use solidcore::geom::geom_utility::p1::PointSetType;
-    let kernel: Vec<Point3> = points.iter().map(|p| Point3::new(p[0], p[1], p[2])).collect();
-    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol).map_err(status)?;
-    Ok(matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered).then(|| (raw.point.to_array(), raw.normal.to_array())))
+    let kernel: Vec<Point3> = points
+        .iter()
+        .map(|p| Point3::new(p[0], p[1], p[2]))
+        .collect();
+    let raw = solidcore::geom::geom_utility::p2::best_fit_plane_to_points(&kernel, tol)
+        .map_err(status)?;
+    Ok(
+        matches!(raw.set_type, PointSetType::Planar | PointSetType::Scattered)
+            .then(|| (raw.point.to_array(), raw.normal.to_array())),
+    )
 }
 
 /// The finite point where the line meets a plane.

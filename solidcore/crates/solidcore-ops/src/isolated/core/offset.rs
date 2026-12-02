@@ -10,9 +10,9 @@
 //! that fails without saying why names where a face's outline touches itself, where one does
 //! (#18568).
 
-use super::Body;
-use super::blend::{Miss, points_ok, tolerance_ok};
+use super::blend::{points_ok, tolerance_ok, Miss};
 use super::call::ops_as;
+use super::Body;
 use crate::isolated::{Error, Result};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
@@ -21,7 +21,10 @@ pub(super) fn refused(error: crate::Error, diagnostic: String) -> Error {
     use crate::Error as Ops;
     // this crate words a named solid test as the bare NotSolid it always was
     if error.not_solid_test().is_some() {
-        return Error::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic };
+        return Error::RefusedWithDiagnostic {
+            refusal: Ops::NotSolid,
+            diagnostic,
+        };
     }
     match error {
         Ops::WallsTouch => Error::WallsTouch,
@@ -35,7 +38,10 @@ pub(super) fn refused(error: crate::Error, diagnostic: String) -> Error {
                 | crate::OffsetRefusal::DraftNeutralPlanePastApex,
             ..
         } => Error::Refused(error),
-        refusal => Error::RefusedWithDiagnostic { refusal, diagnostic },
+        refusal => Error::RefusedWithDiagnostic {
+            refusal,
+            diagnostic,
+        },
     }
 }
 
@@ -72,7 +78,9 @@ fn offset_error(call: &'static str, e: crate::Error, detail: Option<String>) -> 
         Ops::Internal(what) => Error::Internal(what),
         Ops::BlendsNotFollowed { exact, why } => Error::BlendsNotFollowed { exact, why },
         Ops::DraftCutsThrough { at, depth } => Error::DraftCutsThrough { at, depth },
-        Ops::Status(code) => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}"))),
+        Ops::Status(code) => {
+            Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}")))
+        }
         e => refused(e, detail.unwrap_or_default()),
     }
 }
@@ -80,8 +88,15 @@ fn offset_error(call: &'static str, e: crate::Error, detail: Option<String>) -> 
 /// The faces of `body` nearest `points` (each within `tolerance`), each once, in the order its
 /// first point picked it, as indices of the body's own list; a point that picks none, or is as
 /// near two faces, refused ([`face_miss`]).
-fn picked_faces(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<usize>> {
-    let each = ops_as(call, &[("brep", body)], offset_error, || crate::pick::faces(body, points, tolerance))?;
+fn picked_faces(
+    call: &'static str,
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+) -> Result<Vec<usize>> {
+    let each = ops_as(call, &[("brep", body)], offset_error, || {
+        crate::pick::faces(body, points, tolerance)
+    })?;
     let each = each.map_err(|m| {
         let e = face_miss(match m {
             crate::pick::Miss::None(point) => Miss::None(point),
@@ -101,7 +116,9 @@ fn picked_faces(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance:
 
 fn require_finished(call: &'static str, body: &Body) -> Result<()> {
     if body.kernel_left_unfinished() {
-        return Err(Error::Internal(format!("{call}: the body was left unfinished by an earlier panic")));
+        return Err(Error::Internal(format!(
+            "{call}: the body was left unfinished by an earlier panic"
+        )));
     }
     Ok(())
 }
@@ -116,7 +133,12 @@ fn working_copy(call: &'static str, body: &Body) -> Result<Body> {
 /// `smlib_shell`: the faces nearest `points` (each within `tolerance`) opened, the rest offset
 /// by `thickness` (negative: inward) into a wall; none gives a closed hollow body. An inward
 /// wall of a solid that leaves no cavity is [`Error::NoRoom`], refused before the shell.
-pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness: f64) -> Result<Body> {
+pub(crate) fn shell(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    thickness: f64,
+) -> Result<Body> {
     if !points_ok(points, true) || !tolerance_ok(tolerance) || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
@@ -131,17 +153,24 @@ pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result
     }
     const CALL: &str = "smlib_shell";
     require_finished(CALL, body)?;
-    let (w, order) = ops_as(CALL, &[("brep", body)], offset_error, || body.copy_with_order(&body.own_order()))?;
+    let (w, order) = ops_as(CALL, &[("brep", body)], offset_error, || {
+        body.copy_with_order(&body.own_order())
+    })?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
         crate::offset::shell_with(&w, &order, open, thickness, crate::Contract::Closed)
     }) {
         Ok(()) => Ok(w),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's
-        Err(e) if is_bare_failure(&e) => match ops_as(CALL, &[], offset_error, || w.outline_touch())? {
-            Some(at) => Err(Error::OutlineTouches { at, detail: e.to_string() }),
-            None => Err(e),
-        },
+        Err(e) if is_bare_failure(&e) => {
+            match ops_as(CALL, &[], offset_error, || w.outline_touch())? {
+                Some(at) => Err(Error::OutlineTouches {
+                    at,
+                    detail: e.to_string(),
+                }),
+                None => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
 }
@@ -151,14 +180,23 @@ pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result
 fn is_bare_failure(e: &Error) -> bool {
     matches!(
         e,
-        Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(crate::Error::OffsetRefused { .. })
+        Error::Status(_)
+            | Error::Solidcore(_)
+            | Error::NotSolid
+            | Error::Exception
+            | Error::Refused(crate::Error::OffsetRefused { .. })
     )
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved
 /// `distance` along their outward normals; faces moved in so far that the body leaves no
 /// material behind them are [`Error::NoRoom`].
-pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Body> {
+pub(crate) fn offset_faces(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distance: f64,
+) -> Result<Body> {
     if !points_ok(points, false) || !tolerance_ok(tolerance) || !distance_ok(distance) {
         return Err(Error::Argument);
     }
@@ -166,17 +204,27 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
     let picked = picked_faces(CALL, body, points, tolerance)?;
     let w = working_copy(CALL, body)?;
     let order = w.own_order();
-    ops_as(CALL, &[("brep", body)], offset_error, || crate::offset::offset_faces(&w, &order, &picked, distance))?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        crate::offset::offset_faces(&w, &order, &picked, distance)
+    })?;
     Ok(w)
 }
 
 /// Retrim the face numbered `face` in the tagged operand, carrying that order through the copy.
-pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Body, bool)> {
+pub(crate) fn transform_face(
+    body: &Body,
+    face: usize,
+    translate: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle: f64,
+) -> Result<(Body, bool)> {
     const CALL: &str = "smlib_transform_face";
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || {
         let (w, order) = body.copy_with_order(&body.own_order())?;
-        let changed = crate::offset::transform_face(&w, &order, face, translate, origin, axis, angle)?;
+        let changed =
+            crate::offset::transform_face(&w, &order, face, translate, origin, axis, angle)?;
         Ok((w, changed))
     })
 }
@@ -189,7 +237,9 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     }
     const CALL: &str = "smlib_thicken";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || crate::offset::thicken(&w, thickness, symmetric))?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        crate::offset::thicken(&w, thickness, symmetric)
+    })?;
     Ok(w)
 }
 
@@ -202,7 +252,9 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     }
     const CALL: &str = "smlib_offset_sheet";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || crate::offset::offset_sheet(&w, distance))?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        crate::offset::offset_sheet(&w, distance)
+    })?;
     Ok(w)
 }
 
@@ -217,7 +269,9 @@ pub(crate) fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<Bo
     }
     const CALL: &str = "smlib_offset_solid";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || crate::offset::offset_solid(&w, distance, round))?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        crate::offset::offset_solid(&w, distance, round)
+    })?;
     Ok(w)
 }
 
@@ -248,7 +302,9 @@ pub(crate) fn draft(
         || !direction_ok(pull)
         || !points_ok(points, false)
         || !tolerance_ok(tolerance)
-        || !neutral_origin.iter().all(|x| x.is_finite() && x.abs() <= 1e9)
+        || !neutral_origin
+            .iter()
+            .all(|x| x.is_finite() && x.abs() <= 1e9)
         || !angle.is_finite()
         || angle == 0.0
         || angle.abs() >= 1.5697963267948966
@@ -262,6 +318,16 @@ pub(crate) fn draft(
     let picked = picked_faces(CALL, body, points, tolerance)?;
     let w = working_copy(CALL, body)?;
     let order = w.own_order();
-    ops_as(CALL, &[("brep", body)], offset_error, || crate::offset::draft(&w, &order, &picked, neutral_origin, neutral_normal, pull, angle))?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        crate::offset::draft(
+            &w,
+            &order,
+            &picked,
+            neutral_origin,
+            neutral_normal,
+            pull,
+            angle,
+        )
+    })?;
     Ok(w)
 }

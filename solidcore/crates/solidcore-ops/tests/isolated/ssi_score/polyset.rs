@@ -5,13 +5,15 @@
 
 use std::collections::HashMap;
 
-use super::geom::{V3, linspace, norm, py_max, py_min, sub};
+use super::geom::{linspace, norm, py_max, py_min, sub, V3};
 
 /// numpy's `np.percentile(xs, q)` (linear interpolation).
 fn percentile(xs: &[f64], q: f64) -> f64 {
     let mut s = xs.to_vec();
     s.sort_by(f64::total_cmp);
-    let Some(&last) = s.last() else { return f64::NAN };
+    let Some(&last) = s.last() else {
+        return f64::NAN;
+    };
     let vi = (s.len() - 1) as f64 * (q / 100.0);
     let lo = vi.floor();
     let i = lo as usize;
@@ -19,11 +21,19 @@ fn percentile(xs: &[f64], q: f64) -> f64 {
     let b = s.get(i + 1).copied().unwrap_or(last);
     let t = vi - lo;
     let d = b - a;
-    if t >= 0.5 { b - d * (1.0 - t) } else { a + d * t }
+    if t >= 0.5 {
+        b - d * (1.0 - t)
+    } else {
+        a + d * t
+    }
 }
 
 fn key(p: V3, cell: f64) -> [i64; 3] {
-    [(p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64, (p[2] / cell).floor() as i64]
+    [
+        (p[0] / cell).floor() as i64,
+        (p[1] / cell).floor() as i64,
+        (p[2] / cell).floor() as i64,
+    ]
 }
 
 /// A set of polylines and points, hashed by segment for nearest-distance queries.
@@ -52,11 +62,22 @@ impl PolySet {
             a.push(p);
             b.push(p);
         }
-        let mut set = PolySet { a, b, cell: 0.0, table: HashMap::new(), coarse: Vec::new() };
+        let mut set = PolySet {
+            a,
+            b,
+            cell: 0.0,
+            table: HashMap::new(),
+            coarse: Vec::new(),
+        };
         if set.a.is_empty() {
             return set;
         }
-        let lens: Vec<f64> = set.a.iter().zip(&set.b).map(|(&a, &b)| norm(sub(b, a))).collect();
+        let lens: Vec<f64> = set
+            .a
+            .iter()
+            .zip(&set.b)
+            .map(|(&a, &b)| norm(sub(b, a)))
+            .collect();
         let lmax = lens.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let mut cell = percentile(&lens, 95.0) * 2.0;
         if 1e-300 > cell {
@@ -92,7 +113,11 @@ impl PolySet {
         let d = sub(b, a);
         let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         let qa = sub(q, a);
-        let t = if dd > 0.0 { (qa[0] * d[0] + qa[1] * d[1] + qa[2] * d[2]) / dd } else { 0.0 };
+        let t = if dd > 0.0 {
+            (qa[0] * d[0] + qa[1] * d[1] + qa[2] * d[2]) / dd
+        } else {
+            0.0
+        };
         let t = super::geom::clip(t, 0.0, 1.0);
         norm(sub(q, [a[0] + t * d[0], a[1] + t * d[1], a[2] + t * d[2]]))
     }
@@ -108,7 +133,11 @@ impl PolySet {
         for i in -1..=1 {
             for j in -1..=1 {
                 for l in -1..=1 {
-                    if let Some(c) = self.table.get(&[k[0].wrapping_add(i), k[1].wrapping_add(j), k[2].wrapping_add(l)]) {
+                    if let Some(c) = self.table.get(&[
+                        k[0].wrapping_add(i),
+                        k[1].wrapping_add(j),
+                        k[2].wrapping_add(l),
+                    ]) {
                         for &s in c {
                             let d = self.seg_dist(q, s as usize);
                             if !any || d < best {
@@ -121,7 +150,11 @@ impl PolySet {
             }
         }
         if best > self.cell {
-            let m = self.coarse.iter().map(|&c| norm(sub(c, q))).fold(f64::INFINITY, f64::min);
+            let m = self
+                .coarse
+                .iter()
+                .map(|&c| norm(sub(c, q)))
+                .fold(f64::INFINITY, f64::min);
             best = py_min(best, m);
         }
         best
@@ -172,7 +205,11 @@ pub fn seg_seg(p1: V3, q1: V3, p2: V3, q2: V3) -> f64 {
         } else {
             let b = dt(d1, d2);
             let den = a * e - b * b;
-            let s0 = if den > 1e-300 { cl((b * f - c * e) / den) } else { 0.0 };
+            let s0 = if den > 1e-300 {
+                cl((b * f - c * e) / den)
+            } else {
+                0.0
+            };
             let t0 = (b * s0 + f) / e;
             if t0 < 0.0 {
                 t = 0.0;
@@ -186,11 +223,16 @@ pub fn seg_seg(p1: V3, q1: V3, p2: V3, q2: V3) -> f64 {
             }
         }
     }
-    norm(sub([p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s], [p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t]))
+    norm(sub(
+        [p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s],
+        [p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t],
+    ))
 }
 
 fn max_seg(p: &[V3]) -> f64 {
-    p.windows(2).map(|w| norm(sub(w[1], w[0]))).fold(0.0, |m, x| if x > m { x } else { m })
+    p.windows(2)
+        .map(|w| norm(sub(w[1], w[0])))
+        .fold(0.0, |m, x| if x > m { x } else { m })
 }
 
 /// Min distance between polylines A and B: vertex query first, exact segment-segment distance
@@ -207,7 +249,9 @@ pub fn polyline_distance(a: &[V3], b: &[V3], set_b: &PolySet, tol: f64) -> f64 {
             k = i;
         }
     }
-    let Some(&d) = dv.get(k) else { return f64::INFINITY };
+    let Some(&d) = dv.get(k) else {
+        return f64::INFINITY;
+    };
     if d <= tol {
         return d;
     }
@@ -259,7 +303,10 @@ pub enum Item {
 
 /// Connected components of curves and points joined within `join_tol`.
 pub fn components(curves: &[Vec<V3>], points: &[V3], join_tol: f64) -> Vec<Vec<Item>> {
-    let items: Vec<Item> = (0..curves.len()).map(Item::Curve).chain((0..points.len()).map(Item::Point)).collect();
+    let items: Vec<Item> = (0..curves.len())
+        .map(Item::Curve)
+        .chain((0..points.len()).map(Item::Point))
+        .collect();
     let mut parent: Vec<usize> = (0..items.len()).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -273,8 +320,12 @@ pub fn components(curves: &[Vec<V3>], points: &[V3], join_tol: f64) -> Vec<Vec<I
         for j in i + 1..items.len() {
             let d = match (items[i], items[j]) {
                 (Item::Point(a), Item::Point(b)) => norm(sub(points[a], points[b])),
-                (Item::Curve(a), Item::Curve(b)) => polyline_distance(&curves[a], &curves[b], &sets[b], join_tol),
-                (Item::Curve(c), Item::Point(p)) | (Item::Point(p), Item::Curve(c)) => sets[c].query1(points[p]),
+                (Item::Curve(a), Item::Curve(b)) => {
+                    polyline_distance(&curves[a], &curves[b], &sets[b], join_tol)
+                }
+                (Item::Curve(c), Item::Point(p)) | (Item::Point(p), Item::Curve(c)) => {
+                    sets[c].query1(points[p])
+                }
             };
             if d <= join_tol {
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
@@ -337,12 +388,32 @@ pub fn free_ends(curves: &[Vec<V3>], join_tol: f64) -> Vec<usize> {
 /// The sorted component signature: `point` or `curve(free_ends=N)` per component.
 pub fn signature(curves: &[Vec<V3>], points: &[V3], join_tol: f64) -> Vec<String> {
     let comps = components(curves, points, join_tol);
-    let fe = if curves.is_empty() { Vec::new() } else { free_ends(curves, join_tol) };
+    let fe = if curves.is_empty() {
+        Vec::new()
+    } else {
+        free_ends(curves, join_tol)
+    };
     let mut sig: Vec<String> = comps
         .iter()
         .map(|comp| {
-            let cs: Vec<usize> = comp.iter().filter_map(|it| if let Item::Curve(k) = it { Some(*k) } else { None }).collect();
-            if cs.is_empty() { "point".to_string() } else { format!("curve(free_ends={})", cs.iter().map(|&k| fe[k]).sum::<usize>()) }
+            let cs: Vec<usize> = comp
+                .iter()
+                .filter_map(|it| {
+                    if let Item::Curve(k) = it {
+                        Some(*k)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if cs.is_empty() {
+                "point".to_string()
+            } else {
+                format!(
+                    "curve(free_ends={})",
+                    cs.iter().map(|&k| fe[k]).sum::<usize>()
+                )
+            }
         })
         .collect();
     sig.sort();
