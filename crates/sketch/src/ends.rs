@@ -68,7 +68,15 @@ fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
     // Lines, arcs and circles without building their segments: this runs for every point held
     // on a curve each time the sketch changes.
     match sk.curves.get(ci).map(|c| &c.kind) {
-        Some(&CurveKind::Line { a, b }) => sk.point(a).zip(sk.point(b)).is_some_and(|(a, b)| near(&Seg2::Line { a, b })),
+        // A line: the nearest point of the segment, by its parameter clamped to it, compared
+        // squared.
+        Some(&CurveKind::Line { a, b }) => sk.point(a).zip(sk.point(b)).is_some_and(|(a, b)| {
+            let (d, w) = (b - a, at - a);
+            let len2 = d.x * d.x + d.y * d.y;
+            let t = if len2 > 0.0 { ((w.x * d.x + w.y * d.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let (ex, ey) = (w.x - d.x * t, w.y - d.y * t);
+            ex * ex + ey * ey <= END_TOL * END_TOL
+        }),
         // A circle is drawn all the way round.
         Some(&CurveKind::Circle { c, r }) => sk.point(c).is_some_and(|c| (c.dist(at) - r.abs()).abs() <= END_TOL),
         Some(&CurveKind::Arc { c, a, b }) => match (sk.point(c), sk.point(a), sk.point(b)) {
@@ -170,6 +178,11 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             continue;
         }
         let g = find(&mut group, p);
+        // Only a place where exactly one profile curve ends can be loose: elsewhere the hold
+        // changes nothing, so the geometry below is skipped.
+        if ends_at.get(g).copied().unwrap_or(0) != 1 {
+            continue;
+        }
         if held.get(g).copied().unwrap_or(true) || on_drawn_curve(sk, p, target) {
             if let Some(h) = held.get_mut(g) {
                 *h = true;
