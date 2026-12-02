@@ -10925,9 +10925,9 @@ fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
     let bs = bodies(&mut s);
     let tubes: Vec<_> = bs.iter().filter(|b| b.0.starts_with("Tube")).collect();
     assert_eq!(tubes.len(), 2, "{bs:?}");
-    // The piece past the diagonal reaches the post's face (x = 525), 5 mm short of it.
+    // The piece past the diagonal runs on into the post between its flanges, to 5 mm short of its web (x = 547.75).
     let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
-    assert!(reach > 500.0 && reach < 550.0, "{bs:?}");
+    assert!((reach - 542.75).abs() < 1e-6, "{reach}: {bs:?}");
 }
 
 /// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
@@ -11038,4 +11038,28 @@ fn a_tube_notched_at_its_middle_is_still_fitted_to_by_later_frames() {
     for p in &posts {
         assert!(p.3[1] <= -301.0 || p.2[1] >= -186.0, "{} runs through the rail: {bs:?}", p.0);
     }
+}
+
+#[test]
+fn a_member_trimmed_past_its_middle_is_fitted_to_only_where_it_remains() {
+    // A bar on x = 0…400 trimmed back to x = 250…400 keeps its name and loses its middle: a later member fits to
+    // what is left of it (x = 300), not to the stock the trim took away (x = 100).
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bar"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rect = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let bar = made(&run(&mut s, "frame.member", json!({"sketch": "Bar", "profile": rect, "body_name": "Bar"})));
+    run(&mut s, "frame.trim", json!({"members": bar, "to": {"plane": {"origin": [250, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[100, -200], [100, 200]]}));
+    run(&mut s, "sketch.line", json!({"points": [[300, -200], [300, 200]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Cross", "profile": rect, "corner": "butt", "fit_ends": true, "body_name": "Cross"}));
+    let bs = bodies(&mut s);
+    let bar = bs.iter().find(|b| b.0 == "Bar").unwrap();
+    assert!((bar.2[0] - 250.0).abs() < 1e-6, "the bar is trimmed to x = 250: {bs:?}");
+    let crossing = |x: f64| bs.iter().filter(|b| b.0.starts_with("Cross") && (b.4[0] - x).abs() < 30.0).count();
+    assert_eq!(crossing(100.0), 1, "nothing is left of the bar at x = 100 to split it: {bs:?}");
+    assert_eq!(crossing(300.0), 2, "the bar at x = 300 splits it: {bs:?}");
 }
