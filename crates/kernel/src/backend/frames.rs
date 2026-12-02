@@ -6,7 +6,7 @@
 use solidcore_ops::Error;
 use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_features_frames::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
+use solidcraft_feature_frames::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
 use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 
 use super::Solidcore;

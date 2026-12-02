@@ -9,6 +9,6 @@ use super::Solidcore;
 
 impl HoleStacks for Solidcore {
     fn hole_stacks(&self, records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksRefused> {
-        solidcraft_features_holes::ops::hole_stacks::hole_stacks(records, o).map_err(|e| HoleStacksRefused(e.to_string()))
+        solidcraft_feature_holes::ops::hole_stacks::hole_stacks(records, o).map_err(|e| HoleStacksRefused(e.to_string()))
     }
 }

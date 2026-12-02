@@ -89,7 +89,7 @@ pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_features_frames::ops::tube_cope as ops;
+    use solidcraft_feature_frames::ops::tube_cope as ops;
 
     #[test]
     fn routed_copes_are_solidcores() {

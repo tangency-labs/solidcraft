@@ -45,14 +45,15 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
 pub const STAGE_A: &[&str] = &[
     "crates/develop",
-    "crates/features-cell-grid",
-    "crates/features-fabrication",
-    "crates/features-frames",
-    "crates/features-holes",
-    "crates/features-plastic",
-    "crates/features-shaft-spline",
-    "crates/features-weld",
-    "crates/mesh-fit",
+    "crates/feature-cell-grid",
+    "crates/feature-drawing",
+    "crates/feature-fabrication",
+    "crates/feature-frames",
+    "crates/feature-holes",
+    "crates/feature-plastic",
+    "crates/feature-shaft-spline",
+    "crates/feature-weld",
+    "crates/feature-mesh-fit",
 ];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
@@ -480,8 +481,8 @@ mod tests {
 
     #[test]
     fn stage_a_feature_crates_are_not_counted() {
-        let crates = [krate("crates/features-holes", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
-        let now = measure(&crates, &refs(&[("crates/features-holes", 17), ("crates/doc", 3)]));
+        let crates = [krate("crates/feature-holes", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[("crates/feature-holes", 17), ("crates/doc", 3)]));
         assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
         assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }

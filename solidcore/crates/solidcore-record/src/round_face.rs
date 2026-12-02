@@ -1,5 +1,5 @@
 //! What a body has on and past a round face of it, as data: the answers the kernel reads off the
-//! exact body (`solidcraft_features_shaft_spline::round_face`). Plain data: every reading, every tolerance and
+//! exact body (`solidcraft_feature_shaft_spline::round_face`). Plain data: every reading, every tolerance and
 //! every number in it is the kernel's.
 use serde::{Deserialize, Serialize};
 

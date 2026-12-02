@@ -7,7 +7,7 @@ use solidcore_record::shaft_spline::{
     SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
 use solidcore_record::{Plane, Vec3};
-use solidcraft_features_shaft_spline::ops::{round_face, shaft_spline};
+use solidcraft_feature_shaft_spline::ops::{round_face, shaft_spline};
 use solidcraft_kernel_api::shaft_spline::ShaftSplines;
 
 use super::Solidcore;

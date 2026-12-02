@@ -41,7 +41,7 @@ use solidcore::eval::geometry::{Curve, Surface};
 use solidcore::eval::query::{Face, Loop, Query, Record};
 use solidcore::eval::vec::{VecExt, v3};
 use solidcore::math::Vec3;
-use solidcraft_features_holes::hole_stacks::{edge_points, frame_axis};
+use solidcraft_feature_holes::hole_stacks::{edge_points, frame_axis};
 
 /// What [`analyse`] names in its refusals.
 const OP: &str = "machinability";

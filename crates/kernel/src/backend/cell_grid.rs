@@ -3,7 +3,7 @@
 
 use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 use solidcore_record::{Loop2, Region2};
-use solidcraft_features_cell_grid::ops::cell_grid as ops;
+use solidcraft_feature_cell_grid::ops::cell_grid as ops;
 use solidcraft_kernel_api::{CellGrid, CellGridLimits};
 
 use super::Solidcore;

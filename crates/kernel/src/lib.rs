@@ -622,8 +622,8 @@ pub use solidcore_ops::measure::{Straight, StraightBy};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
-pub use solidcraft_features_drawing::ops::section_reach as section;
-pub use solidcraft_features_drawing::ops::section_reach::{box_reach, hatch_origin};
+pub use solidcraft_feature_drawing::ops::section_reach as section;
+pub use solidcraft_feature_drawing::ops::section_reach::{box_reach, hatch_origin};
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
