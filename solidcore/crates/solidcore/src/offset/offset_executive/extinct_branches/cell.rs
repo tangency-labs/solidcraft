@@ -98,17 +98,6 @@ fn same(a: &Halfspace, b: &Halfspace) -> bool {
     a.outward == b.outward && a.origin == b.origin
 }
 
-pub(super) fn normal_defines_plane(normal: Vec3, x: Vec3, y: Vec3) -> bool {
-    let proof = || {
-        Some(
-            ex::is_zero(&checked(ex::dot(normal, x)?)?)
-                && ex::is_zero(&checked(ex::dot(normal, y)?)?)
-                && ex::sign(&checked(ex::det3(x, y, normal)?)?) > 0,
-        )
-    };
-    proof() == Some(true)
-}
-
 /// Certify a closed convex polyhedron from a simple source incidence complex.
 /// All analytic vertices are intersections of exactly three incident planes.
 /// Each facet's edges must strictly support all its other vertices; this also
