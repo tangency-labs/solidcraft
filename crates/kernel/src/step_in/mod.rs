@@ -524,6 +524,15 @@ struct Reader {
     solid_items: usize,
     /// The watch cancelled the import: the walk stops and the import fails.
     cancelled: bool,
+    /// The figures the file states for its parts (its geometric validation properties), checked
+    /// against the bodies read ([`Reader::check_stated`]).
+    stated: Vec<solidcore_step::validation::Stated>,
+    /// Where the file states figures: each product the walk read, at each place it read it, with
+    /// its definition, whether it places products of its own, its world placement and its solids
+    /// (planned-solid indices).
+    read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
+    /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
+    bodies_cut: bool,
 }
 
 impl Reader {
@@ -571,6 +580,9 @@ impl Reader {
             watch: None,
             solid_items: 0,
             cancelled: false,
+            stated: Vec::new(),
+            read_parts: Vec::new(),
+            bodies_cut: false,
         }
     }
 
@@ -1144,6 +1156,7 @@ impl Reader {
                             continue;
                         }
                         if self.bodies_so_far() >= MAX_BODIES {
+                            self.bodies_cut = true;
                             self.warn(format!("more than {MAX_BODIES} bodies: the rest are left out"));
                             return;
                         }
@@ -1470,14 +1483,93 @@ impl Reader {
     }
 
     fn product_name(&self, pd: u64) -> String {
-        let name = (|| {
-            let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
-            let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
-            let p = prod.params();
-            let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-            Some(n.trim().to_string())
-        })();
-        name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Import".into())
+        self.given_product_name(pd).unwrap_or_else(|| "Import".into())
+    }
+
+    /// The name (else the id) the file gives the product of definition `pd`; `None` when it
+    /// gives neither.
+    fn given_product_name(&self, pd: u64) -> Option<String> {
+        let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
+        let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
+        let p = prod.params();
+        let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
+        Some(n.trim().to_string()).filter(|n| !n.is_empty())
+    }
+
+    /// The figures the file states for its parts (its geometric validation properties) checked
+    /// against the bodies read, each part at the first place the walk read it: a warning about
+    /// the file for each part that measures otherwise, or whose figures could not be checked
+    /// ([`solidcore_step::validation::check`]). Bodies the file hides are not counted. Only the
+    /// bodies a figure covers are measured, each taken back into its part's coordinates by the
+    /// inverse of the place's world placement (so a placement that scales is undone too). A
+    /// file cut short at [`MAX_BODIES`] is not checked: its parts may be missing bodies unsaid.
+    fn check_stated(&mut self) {
+        use solidcore_step::validation::{Measured, Part, PartItem, check, covered};
+        if self.stated.is_empty() {
+            return;
+        }
+        if self.bodies_cut {
+            self.warn("the volume, area and centre the file states for its parts were not checked: not all of its bodies were read");
+            return;
+        }
+        let mut worlds: HashMap<u64, M4> = HashMap::new();
+        let parts: Vec<Part> = self
+            .read_parts
+            .iter()
+            .map(|(pd, assembly, world, planned)| {
+                worlds.entry(*pd).or_insert(*world);
+                let (bodies, items, left_out) = self.remap(planned);
+                let shown = bodies
+                    .iter()
+                    .zip(items)
+                    .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
+                    .map(|(b, item)| PartItem { item, body: Some(*b) });
+                let items = shown.chain(left_out.iter().map(|l| PartItem { item: l.item, body: None })).collect();
+                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
+            })
+            .collect();
+        // Each covered body in its part's coordinates (its part's first place is the one checked).
+        let mut world_of: HashMap<usize, M4> = HashMap::new();
+        for part in &parts {
+            let Some(world) = worlds.get(&part.definition) else { continue };
+            for k in part.items.iter().filter_map(|i| i.body) {
+                world_of.entry(k).or_insert(*world);
+            }
+        }
+        let wanted = covered(&self.stated, &parts);
+        let back: Vec<(usize, Option<Body>)> = wanted
+            .iter()
+            .filter_map(|k| Some((*k, self.bodies.get(*k)?)))
+            .map(|(k, b)| {
+                let world = world_of.get(&k).copied().unwrap_or(IDENTITY);
+                let own = if world == IDENTITY { Some(b.body.clone()) } else { crate::transform_matrix(&b.body, placement_inverse(&world)).ok() };
+                (k, own)
+            })
+            .collect();
+        let shown: Vec<(usize, &Body)> = back.iter().filter_map(|(k, b)| Some((*k, b.as_ref()?))).collect();
+        let masses = crate::measure_mass_many(&shown.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+        let measured: BTreeMap<usize, Measured> = shown
+            .iter()
+            .zip(masses)
+            .filter_map(|((k, b), m)| {
+                let m = m.ok()?;
+                let closed = self.bodies.get(*k).is_some_and(|i| i.closed);
+                Some((
+                    *k,
+                    Measured {
+                        volume: m.volume,
+                        area: m.area,
+                        shells: b.shell_count(),
+                        centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
+                        closed,
+                    },
+                ))
+            })
+            .collect();
+        let notes = check(&self.ex, &self.stated, &parts, &measured);
+        for note in notes {
+            self.warn(note);
+        }
     }
 
     /// Placement of a child occurrence in its parent.
@@ -1557,8 +1649,12 @@ impl Reader {
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
+        let children = self.children.get(&pd).cloned().unwrap_or_default();
+        if !self.stated.is_empty() {
+            self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
+        }
         node.bodies = bodies;
-        for nauo in self.children.get(&pd).cloned().unwrap_or_default() {
+        for nauo in children {
             let Some(child) = self.ex.get(nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id) else { continue };
             let child_own = self.pd_reps.get(&child).cloned().unwrap_or_default();
             let child_reps = self.rep_closure(&child_own);
@@ -1881,6 +1977,11 @@ impl StepReading {
         rd.solid_items = ex.entities.values().filter(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)).count();
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
+        // The figures the file states for its parts are about whole parts: a read of one body
+        // occurrence does not check them.
+        if body_index.is_none() {
+            rd.stated = solidcore_step::validation::read(&ex);
+        }
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2028,6 +2129,7 @@ impl StepReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
+        rd.check_stated();
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
         let ex = rd.ex.clone();
