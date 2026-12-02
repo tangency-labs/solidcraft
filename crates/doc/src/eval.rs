@@ -17412,7 +17412,9 @@ fn transform_pattern_copy(kind: &FeatureKind, body: &Body, matrix: Mat) -> Resul
     kernel::transform_matrix(body, matrix).map_err(|e| match (e, kind) {
         (kernel::KernelError::CoordinateCeiling, FeatureKind::Pattern { pattern, .. }) => {
             let message = match pattern {
-                crate::PatternKind::Rectangular { .. } | crate::PatternKind::Path { .. } => PATTERN_SPACING_COORDINATE_RANGE,
+                crate::PatternKind::Rectangular { .. } | crate::PatternKind::Path { .. } | crate::PatternKind::Face { .. } => {
+                    PATTERN_SPACING_COORDINATE_RANGE
+                }
                 crate::PatternKind::Circular { .. } => PATTERN_CIRCULAR_COORDINATE_RANGE,
             };
             DocError::Invalid(message.into())

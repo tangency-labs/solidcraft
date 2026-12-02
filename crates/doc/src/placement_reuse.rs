@@ -307,6 +307,9 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
         },
+        // Pattern on Face reads faces, and may read avoided and attracting geometry, of any body:
+        // the ordinary evaluator.
+        crate::PatternKind::Face { .. } => false,
     }
 }
 
