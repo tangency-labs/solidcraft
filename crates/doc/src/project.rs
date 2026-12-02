@@ -5293,17 +5293,17 @@ mod exact_loop_tests {
     /// curve's own end, which is moved onto the vertex, and the outline closes.
     #[test]
     fn a_curved_edge_read_as_a_line_off_its_vertex_still_closes_its_face() {
+        use solidcraft_kernel::api::record::brep as rec;
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
         let mut brep = solid.record().clone();
-        let point = |rec: &solidcore_record::brep::Brep, v: u32| {
-            let p = rec.vertices[v as usize].point;
+        let point = |r: &rec::Brep, v: u32| {
+            let p = r.vertices[v as usize].point;
             Vec3::new(p[0], p[1], p[2])
         };
         let e = (0..brep.edges.len())
             .find(|e| {
                 let edge = &brep.edges[*e];
-                matches!(edge.curve, solidcore_record::brep::Curve::Line { .. })
-                    && edge.vertices.iter().all(|v| (point(&brep, *v).z - 10.).abs() < 1e-9)
+                matches!(edge.curve, rec::Curve::Line { .. }) && edge.vertices.iter().all(|v| (point(&brep, *v).z - 10.).abs() < 1e-9)
             })
             .unwrap();
         let [s, t] = brep.edges[e].vertices.map(|v| point(&brep, v));
@@ -5311,7 +5311,7 @@ mod exact_loop_tests {
         let start = s + Vec3::new(-along.y, along.x, 0.).normalized().unwrap() * 4e-3;
         let [a, b] = brep.edges[e].interval;
         let edge = &mut brep.edges[e];
-        edge.curve = solidcore_record::brep::Curve::Spline {
+        edge.curve = rec::Curve::Spline {
             knots: vec![a, a, a, a, b, b, b, b],
             points: (0..4).map(|k| start + (t - start) * (f64::from(k) / 3.)).map(|p| [p.x, p.y, p.z]).collect(),
         };
