@@ -936,7 +936,7 @@ pub enum SlotSkip {
     /// the slot (relief design 4.1).
     BitTooWide,
     /// `reliefs_meet`: two corners' reliefs meet on a wall of the slot; a smaller bit or a
-    /// T-bone on the other side leaves room (relief design 4.1).
+    /// T-bone on the other side may leave room (relief design 4.1).
     ReliefsMeet,
 }
 

@@ -283,7 +283,7 @@ fn slot_skip_text(skip: &kernel_ts::SlotSkip) -> String {
         S::UnevenFarSide => "the slot plate steps under its slot".into(),
         S::NoFarSide => "no flat far face of the slot plate lies under its slot".into(),
         S::BitTooWide => "the router bit is wider than its slot".into(),
-        S::ReliefsMeet => "its slot's corner reliefs would meet; a smaller bit or a T-bone on the other side leaves room".into(),
+        S::ReliefsMeet => "its slot's corner reliefs would meet; try a smaller bit or the T-bones on the other sides".into(),
     }
 }
 
@@ -880,6 +880,8 @@ mod tests {
         assert!(slot_skip_text(&kernel_ts::SlotSkip::OverHole { web: 0.25 }).contains("0.25 mm from a hole"));
         assert!(slot_skip_text(&kernel_ts::SlotSkip::BitTooWide).contains("wider than its slot"));
         assert!(slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("smaller bit"));
+        // Both sides can meet (a 4 mm bit on a 6.2 x 6.3 slot), so the text suggests, never promises.
+        assert!(!slot_skip_text(&kernel_ts::SlotSkip::ReliefsMeet).contains("leaves room"));
         assert!(tab_skip_text(&kernel_ts::TabSkip::TooShort { length: -1.0 }).contains("too short"));
     }
 
