@@ -1790,6 +1790,38 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         }
     }
 
+    // An end that is fixed, or held on a point no curve uses, leaves that point where it is and
+    // the line takes a new end (#25266).
+    if held_by_a_point(sk, end) {
+        let mut detached = sk.clone();
+        let new = detached.add_point(q, None)?;
+        if let Some(line) = detached.curves.get_mut(ci) {
+            line.kind.map_points(&|p| if p == end { new } else { p });
+        }
+        // An id naming this line's own end goes on naming it: the point left behind takes the
+        // new one.
+        let named_for_line = detached
+            .points
+            .get(end)
+            .zip(detached.curves.get(ci))
+            .is_some_and(|(p, line)| p.id.strip_prefix(line.id.as_str()).is_some_and(|role| role == ".start" || role == ".end"));
+        if named_for_line {
+            let ids = detached.points.get(end).zip(detached.points.get(new)).map(|(a, b)| (a.id.clone(), b.id.clone()));
+            if let Some((own, fresh)) = ids {
+                if let Some(p) = detached.points.get_mut(end) {
+                    p.id = fresh;
+                }
+                if let Some(p) = detached.points.get_mut(new) {
+                    p.id = own;
+                }
+            }
+        }
+        if let Some(moved) = move_end(&mut detached, new, q, stop, cutter)? {
+            *sk = detached;
+            return Ok(moved);
+        }
+    }
+
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
     // extension is a new line from it.
     let end_is_held = sk.constraints.iter().any(|c| holds(&c.kind, end)) || {
@@ -1814,6 +1846,24 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         Some(moved) => Ok(moved),
         None => add_line_extension(sk, end, q, stop, cutter),
     }
+}
+
+/// Whether point `end` stays put for its own sake: it is fixed, or coincident with points no
+/// curve uses, and no other constraint (a dimension of the line, say) speaks of it.
+fn held_by_a_point(sk: &Sketch, end: usize) -> bool {
+    use solidcraft_sketch::ConstraintKind::*;
+    let bare = |p: usize| !sk.curves.iter().any(|c| uses(c, p));
+    let mut held = sk.points.get(end).is_some_and(|p| p.fixed);
+    for constraint in &sk.constraints {
+        match constraint.kind {
+            Fix { p } if p == end => held = true,
+            Coincident { p, q } if (p == end && bare(q)) || (q == end && bare(p)) => held = true,
+            PointOnCurve { p, .. } if p == end => {}
+            ref kind if kind.refers_to_point(end) => return false,
+            _ => {}
+        }
+    }
+    held
 }
 
 /// Whether constraint `kind` holds point `end` where Extend would have to move it.

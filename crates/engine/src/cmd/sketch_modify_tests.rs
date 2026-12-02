@@ -1455,6 +1455,24 @@ fn extend_lengthens_a_line_whose_end_is_only_held_on_a_circle() {
 }
 
 #[test]
+fn extend_lengthens_a_line_ending_on_a_fixed_point_and_leaves_the_point() {
+    // #25266: a line from the origin to a fixed point is itself lengthened; the point stays.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[20,-10],[20,10]],"connect":false,"infer":false}));
+    let l1 = ids(&run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"connect":false,"infer":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{l1}.end")]}));
+    let before = sketch(&s);
+    let old = before.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    run(&mut s, "sketch.extend", json!({"curve": l1, "at": [9,0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), before.curves.len(), "no second line");
+    let end = sk.resolve_point(&format!("{l1}.end")).expect("l1's end");
+    assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(20.0, 0.0)) < 1e-6), "{:?}", sk.point(end));
+    assert!(sk.points.iter().any(|p| p.pos.dist(Vec2::new(10.0, 0.0)) < 1e-9), "the fixed point stays");
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p } if p == old)) && old != end, "still fixed, no longer the end");
+}
+
+#[test]
 fn extend_from_a_held_end_is_pinned_to_the_curve_it_stops_on() {
     // The end being extended carries geometry (another line meets it there), so the extension is
     // a new line. It stops in the middle of a third curve: the new end point is held on that
