@@ -388,7 +388,9 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     assert_eq!(tops.len(), 1, "one top face");
     let names = crate::naming::names(&body);
     assert!(names.verified(tops[0]), "the top face's name follows exact history: {:?}", names.faces);
-    let target = doc.lineage_face_target(&body, tops[0], solidcore_record::Vec3::new(10.0, 0.0, 25.0)).expect("a sketch can attach to the top face");
+    let target = doc
+        .lineage_face_target(&body, tops[0], solidcraft_kernel::api::record::Vec3::new(10.0, 0.0, 25.0))
+        .expect("a sketch can attach to the top face");
 
     // A taller part: the attachment finds the top face at its new height.
     let taller = doc_of(35.0);

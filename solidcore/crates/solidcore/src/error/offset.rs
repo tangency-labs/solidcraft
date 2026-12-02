@@ -602,7 +602,10 @@ pub enum OffsetFailure {
     /// right body cuts `side` back to a new boundary (a notch passed by a drafted side), a
     /// change of topology the local operation does not make (solidcraft#18252). Proved for a
     /// cone or cylinder beside a cone or cylinder, their axes parallel up to rounding, by their
-    /// sections square to the axes ([`crate::offset::offset_executive::reach::local_extension_reach`]).
+    /// sections square to the axes, and for a plane beside a cone or cylinder at a corner of
+    /// three faces whose two planes' line misses the quadric, by the plane's function over the
+    /// quadric's points near the vertex
+    /// ([`crate::offset::offset_executive::reach::local_extension_reach`]).
     /// Refused before anything changes.
     SideMissesFace {
         /// The moved face, of the operation's input.
@@ -1390,6 +1393,7 @@ impl OffsetFailure {
             | Self::FaceuseHasNoShell { .. }
             | Self::FaceuseNotGiven
             | Self::FollowedBlendIncomplete
+            | Self::InvalidValue(_)
             | Self::LocalFaceNotListed
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellHasNoRegion { .. }
@@ -1399,18 +1403,19 @@ impl OffsetFailure {
             | Self::VertexNotGiven => ErrorKind::InvalidInput,
             Self::EdgeVanishes { .. } => ErrorKind::OffsetEdgeVanishes,
             // neither a defect nor a refusal: the failure keeps the error of the step that
-            // failed, which decides (`SolidError::is_defect`, `is_refusal`)
+            // failed, which decides (`SolidError::is_defect`, `is_refusal`); the phrase causes
+            // `Failed` and `Inconsistent` are neither either
             Self::FaceDomainUnresolved
+            | Self::Failed(_)
             | Self::GapCornerBlendNotMade { .. }
+            | Self::Inconsistent(_)
             | Self::VertexArcsNotOneSphere => ErrorKind::Failed,
-            Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
-                ErrorKind::of_status(self.comparison_status())
-            }
             Self::Folds { .. }
             | Self::NotCertified { .. }
             | Self::TubeFolds { .. }
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
         }
     }
@@ -2041,6 +2046,18 @@ impl crate::SolidError {
 mod tests {
     use super::*;
     use crate::SolidError;
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn offset_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (OffsetFailure::Failed("x"), ErrorKind::Failed),
+            (OffsetFailure::Inconsistent("x"), ErrorKind::Failed),
+            (OffsetFailure::InvalidValue("x"), ErrorKind::InvalidInput),
+            (OffsetFailure::Missing("x"), ErrorKind::Missing),
+        ]);
+    }
 
     /// The offset failures that replaced a bare status or a stage failure keep its status and
     /// operation, and answer as the status did; their class is their own (a defect's is

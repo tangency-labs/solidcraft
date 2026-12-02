@@ -157,6 +157,12 @@ pub struct Caches {
     /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     pub(crate) uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
+    /// Not upstream (#25037): content-keyed memo of per-face tight bounding boxes
+    /// (`query::face::bounds_memo::FaceBoxMemo`), so unchanged faces after a local boolean reuse
+    /// their exact tight box instead of re-measuring every face from scratch. Shared as
+    /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
+    /// changes no result, only speed.
+    pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -203,6 +209,7 @@ impl Default for Caches {
             trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
+            face_box_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -1606,6 +1613,13 @@ pub struct Kernel {
     /// shortcuts never change a result, only the time; `false` builds and runs
     /// everything in full, to check that.
     pub memoize_curve_caches: bool,
+    /// Not upstream: "Certify geometry" (`true` by default, every proof as before). Off, the
+    /// operations that build approximations of a definition (a blend's net, a corner patch, an
+    /// offset sheet) decide their refinement by sampling the definition instead of proving the
+    /// bound, mark what they build uncertified, and a record's stated bound is taken as it is
+    /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
+    /// call; the kernel never changes it.
+    pub certify_geometry: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -1775,6 +1789,7 @@ pub struct SharedMemos {
     trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
+    face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
 }
 
 impl Clone for SharedMemos {
@@ -1788,6 +1803,7 @@ impl Clone for SharedMemos {
             trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
+            face_box_memo: Arc::clone(&self.face_box_memo),
         }
     }
 }
@@ -1805,6 +1821,7 @@ impl Kernel {
             trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
+            face_box_memo: Arc::clone(&self.caches.face_box_memo),
         }
     }
 
@@ -1818,6 +1835,19 @@ impl Kernel {
         self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
+        self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+    }
+
+    /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
+    #[must_use]
+    pub fn face_box_memo_stats(&self) -> (usize, u64, u64) {
+        crate::query::face::bounds_memo::stats(self)
+    }
+
+    /// Diagnostic `(entries, hits, misses)` of the per-curve tight bounding-box memo (#25037).
+    #[must_use]
+    pub fn curve_box_memo_stats(&self) -> (usize, u64, u64) {
+        crate::query::face::bounds_memo::curve_stats(self)
     }
 }
 
@@ -1832,6 +1862,7 @@ impl Kernel {
             caches: Caches {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
+                face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
@@ -1841,6 +1872,7 @@ impl Kernel {
             context: context.metadata_copy(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
+            certify_geometry: k.certify_geometry,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -1905,6 +1937,13 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
+    /// [`Kernel::certify_geometry`].
+    #[must_use]
+    pub const fn uncertified(&self) -> bool {
+        !self.certify_geometry
+    }
+
     /// Creates a kernel from options.
     #[must_use]
     pub fn new(options: &KernelOptions) -> Self {
@@ -1915,6 +1954,7 @@ impl Kernel {
             context: Context::default(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
+            certify_geometry: true,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

@@ -2493,6 +2493,20 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.prefs_window.shell.open = true;
         }
     }
+    // "Certify geometry": a click turns it over; the row says whether it is on.
+    let certify = app.session.doc.certify_geometry;
+    let label = if certify { tr!("browser.certify_geometry_on") } else { tr!("browser.certify_geometry_off") };
+    let tip = tr!("browser.certify_geometry_tip");
+    if node_row(
+        rows,
+        Spec { key: "certify_geometry", ..Default::default() },
+        Row { depth: depth + 1, icon: "settings", label, tip: Some(tip), ..Default::default() },
+    )
+    .clicked
+        && let Err(e) = app.run("document.certify_geometry", json!({ "on": !certify }))
+    {
+        app.set_status(e, true);
+    }
     let params = format!("Parameters ({})", app.session.doc.params.len());
     if node_row(rows, Spec { key: "params", ..Default::default() }, Row { depth: depth + 1, icon: "params", label: &params, ..Default::default() })
         .clicked
@@ -3367,7 +3381,7 @@ fn arrange(doc: &solidcraft_engine::doc::Document, comp: u64, folder: &str, pref
             }
         }
         let count = rows.iter().map(Row::count).sum();
-        Some(cache::Group { id, key: format!("{prefix}/g{id}"), label: format!("{} ({count})", g.name), count, rows })
+        Some(cache::Group { id, key: format!("{prefix}/g{id}"), label: g.name.clone(), count, rows })
     }
     let order = doc.ordered_entries(comp, folder, None);
     // Groups first, so an item in a group is never also listed loose.
@@ -3609,12 +3623,14 @@ fn folder_level(
         let gopen = is_open(app, gkey, start_open);
         let gshown = !app.session.folder_hidden(gkey);
         let group_faded = faded || !gshown;
-        let label = if render {
-            app.session.doc.browser_groups.iter().find(|g| g.id == id).map_or(group.label.as_str(), |g| g.name.as_str())
+        let label = group.label.as_str();
+        // Keep the group's exact name in the label and show its item count in the muted
+        // trailing count column, so a two-item group does not look like a duplicate "(2)" rename (#25301).
+        let count = if render {
+            if !gopen { tr!("render.tree_more", count = &group.count.to_string()) } else { String::new() }
         } else {
-            &group.label
+            group.count.to_string()
         };
-        let count = if render && !gopen { tr!("render.tree_more", count = &group.count.to_string()) } else { String::new() };
         // The top of the row puts the drop before the group; the rest puts it inside.
         let level_of = app.session.doc.group_level(id);
         let fits = |d: &ItemDrag, parent_level: usize| {
@@ -3650,6 +3666,10 @@ fn folder_level(
                 ..Default::default()
             },
         );
+        // Stable handle for automation when a group and one of its items share a name.
+        if let Some(rect) = r.rect {
+            crate::scenario::publish_handle(&format!("row:group:{id}"), rect.center());
+        }
         // Dragging a group row moves the group; a press on its arrow or eye is not a drag.
         if r.drag_started {
             rows.drag_with(vec![node_id(gkey)], Some(Payload::new(ItemDrag { comp, folder: fstatic, keys: Vec::new(), groups: vec![id] })));
