@@ -11,12 +11,19 @@
     clippy::redundant_closure,
     clippy::panic
 )] // a test's fixtures
+use solidcore::eval::Frame;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::Point2;
+use solidcore::offset::offset_executive::p1::OffsetExecutive;
+use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
 use solidcore::primitive::api_primitives as primitives;
+use solidcore::prism::extrude::extrude_region;
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::edge::NotificationStores;
 use solidcore::topology::integrity;
 use solidcore::{Brep, Vec3};
 use solidcore_convert::brep::{to_kernel, to_kernel_body, to_record, Order, Unsupported};
@@ -999,6 +1006,70 @@ fn analytic_records_carry_labels_on_their_forms() {
     }
 }
 
+/// A circle or ellipse edge whose label is off its NURBS form is read as that form, and the body
+/// is still read (#23062): the rims of the cylinder above, labelled as circles and as ellipses
+/// of equal radii, read back as those labels; with each label made 1e-9 larger than its form,
+/// each rim reads as its form with no label, and the record is otherwise the same.
+#[test]
+fn a_conic_edge_off_its_form_reads_as_its_nurbs() {
+    let mut k = kernel();
+    let mut b = primitives::create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+    // the cylinder of radius 2 and height 5
+    let solid = 20.0 * core::f64::consts::PI;
+    let v = volume(&k, &mut b);
+    assert!((v - solid).abs() <= 1e-9 * solid, "{v}");
+    let (circles, _) = to_record(&mut k, &mut b).unwrap();
+    let rims: Vec<usize> = (0..circles.edges.len())
+        .filter(|&i| {
+            matches!(circles.edges[i].curve, Curve::Circle { .. })
+                && circles.edges[i].nurbs.is_some()
+        })
+        .collect();
+    assert_eq!(rims.len(), 2);
+    let mut ellipses = circles.clone();
+    for &i in &rims {
+        if let Curve::Circle { frame, radius } = &circles.edges[i].curve {
+            ellipses.edges[i].curve = Curve::Ellipse {
+                frame: frame.clone(),
+                radii: [*radius; 2],
+            };
+        }
+    }
+    // the rims as their forms, under no label
+    let mut forms = circles.clone();
+    for &i in &rims {
+        let e = &mut forms.edges[i];
+        e.curve = e.nurbs.take().unwrap();
+    }
+    let read = |k: &mut Kernel, name: &str, r: &Record| {
+        r.validate_built().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (mut back, order) = to_kernel(k, r, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        order_is_total(&order, r, &back);
+        valid(k, &mut back);
+        let v = volume(k, &mut back);
+        assert!((v - solid).abs() <= 1e-9 * solid, "{name}: {solid} -> {v}");
+        to_record(k, &mut back)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .0
+    };
+    for (name, r) in [("circles", &circles), ("ellipses", &ellipses)] {
+        assert_eq!(read(&mut k, name, r), *r, "{name}: on their forms");
+        let mut off = r.clone();
+        for &i in &rims {
+            match &mut off.edges[i].curve {
+                Curve::Circle { radius, .. } => *radius += 1e-9,
+                Curve::Ellipse { radii, .. } => {
+                    for x in radii {
+                        *x += 1e-9;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(read(&mut k, name, &off), forms, "{name}: off their forms");
+    }
+}
+
 /// Uses that go to the kernel bare (without their record pcurves) come back with the kernel's
 /// own trims: on the square sheet, the very lines its record had.
 #[test]
@@ -1603,4 +1674,126 @@ fn a_tolerance_whose_zone_underflows_is_refused() {
         to_kernel(&mut k, &r, true),
         Err(Unsupported::Invalid(_))
     ));
+}
+
+/// An elliptic cylinder: the extrusion of a 2a by 2b ellipse (four conic walls), `h` high.
+fn elliptic_cylinder(k: &mut Kernel, a: f64, b: f64, h: f64) -> Brep {
+    let q = Point2::new;
+    let corners = [q(a, 0.0), q(0.0, b), q(-a, 0.0), q(0.0, -b)];
+    let outer = Loop2 {
+        segs: (0..4)
+            .map(|i| Seg2::Conic {
+                a: corners[i],
+                apex: corners[i] + corners[(i + 1) % 4],
+                b: corners[(i + 1) % 4],
+                w: std::f64::consts::FRAC_1_SQRT_2,
+            })
+            .collect(),
+    };
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    extrude_region(
+        k,
+        &frame,
+        &Region2 {
+            outer,
+            holes: Vec::new(),
+        },
+        0.0,
+        h,
+    )
+    .unwrap()
+}
+
+/// An elliptic cylinder (40 by 15, 10 high) offset as a whole body by 2 out and by 2 in, under its
+/// least radius of curvature (b^2 / a = 5.6): the kernel's offset keeps each wall as an implicit
+/// offset surface, which the record writes as its certified net within the face's approximation
+/// tolerance, keeping the offset as its definition, and reads back to the same record.
+#[test]
+fn an_implicit_offset_wall_goes_round_as_its_certified_net() {
+    for d in [2.0, -2.0] {
+        let mut k = kernel();
+        let mut body = elliptic_cylinder(&mut k, 40.0, 15.0, 10.0);
+        let options = OffsetOptions {
+            distance: d,
+            extend_convex_edges: true,
+            merge_results: true,
+        };
+        let mut offset = offset_brep_simple(&mut k, &mut body, options).unwrap();
+        let (record, _) = to_record(&mut k, &mut offset).unwrap_or_else(|e| panic!("d = {d}: {e}"));
+        let definitions = record
+            .faces
+            .iter()
+            .filter(|f| {
+                matches!(&f.surface, Surface::Blend { definition }
+                if matches!(
+                    definition.as_ref(),
+                    solidcore_record::brep::blend::BlendDefinition::Offset(_)
+                ))
+            })
+            .count();
+        assert!(definitions > 0, "d = {d}: the walls keep their offset");
+        let (mut back, _) =
+            to_kernel(&mut k, &record, true).unwrap_or_else(|e| panic!("d = {d}: {e}"));
+        let (again, _) = to_record(&mut k, &mut back).unwrap_or_else(|e| panic!("d = {d}: {e}"));
+        // the faces' surfaces, definitions and nets, bit for bit: the part this change is about.
+        // The edges' fitted pcurves are the kernel's own trims and move by rounding on a second
+        // write (SolidCraft #21927: a record that does not settle on a second write); that is
+        // outside the offset definition and is not compared here.
+        let faces = |r: &solidcore_record::brep::Brep| {
+            r.faces
+                .iter()
+                .map(|f| (f.surface.clone(), f.nurbs.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(faces(&again), faces(&record), "d = {d}");
+    }
+}
+
+/// A face whose tolerance is below the certified bound of its offset net is refused by name: the
+/// net is within its bound of the definition, and the record states no bound above the face's own
+/// tolerance.
+#[test]
+fn an_offset_net_with_a_bound_above_the_face_tolerance_is_refused_by_name() {
+    let mut k = kernel();
+    let mut body = elliptic_cylinder(&mut k, 40.0, 15.0, 10.0);
+    let options = OffsetOptions {
+        distance: 2.0,
+        extend_convex_edges: true,
+        merge_results: true,
+    };
+    let mut offset = offset_brep_simple(&mut k, &mut body, options).unwrap();
+    // the walls become their certified nets, as a shell or a thicken leaves them
+    let (mut records, mut attributes) = (
+        solidcore::topology::topology::NotifyRecords::new(),
+        AttributeStore::default(),
+    );
+    OffsetExecutive::replace_implicit_offsets(
+        &mut k,
+        &mut offset,
+        1e-5,
+        &mut NotificationStores {
+            records: &mut records,
+            attributes: &mut attributes,
+            key_of: &solidcore::topology::loopuse::notify_ref,
+        },
+    )
+    .unwrap();
+    let faces = solidcore::topology::brep::p1::faces(&offset, None).unwrap();
+    for &f in &faces {
+        solidcore::topology::face::p3::set_tolerance(&mut offset, f, 1e-5, false, false).unwrap();
+    }
+    // a face tolerance at the operation's, the bound's: the walls are written
+    to_record(&mut k, &mut offset).unwrap();
+    for &f in &faces {
+        solidcore::topology::face::p3::set_tolerance(&mut offset, f, 1e-12, false, false).unwrap();
+    }
+    let error = to_record(&mut k, &mut offset).unwrap_err().to_string();
+    assert!(
+        error.contains("an offset's certified bound is above the face's tolerance"),
+        "{error}"
+    );
 }

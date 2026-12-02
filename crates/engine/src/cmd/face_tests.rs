@@ -3,10 +3,11 @@
 mod annular_samples;
 
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use std::f64::consts::PI;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -564,6 +565,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
         "{:?}",
         certificate_of(&s, floor)
     );
+}
+
+/// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
+/// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
+/// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the
+/// dome's base, so the body's top is at 10 + h and its volume
+/// 1000 pi / 3 - pi (5 - t)^2 (10 - t + h) - pi (5 - h)^2 (10 + h) / 3: 124 pi at 1 mm,
+/// 662 pi / 3 at 2 mm. It was cut flat at the dome's base (top at 10). The dome's zone that
+/// stays is a face of the body: a point on it picks a sphere face of area 30 pi at 1 mm.
+#[test]
+fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_its_inner_wall() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 15], [0, 0], [5, 0], [5, 10]]}));
+    let through = [5.0 * (PI / 4.0).cos(), 10.0 + 5.0 * (PI / 4.0).sin()];
+    run(&mut s, "sketch.arc.three_point", json!({"start": [5, 10], "through": through, "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "body_name": "Cap"}));
+    run(&mut s, "parameters.add", json!({"name": "wall", "expression": "1 mm"}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 15]], "thickness": "wall", "direction": "inside", "tangent_chain": false}));
+    for (wall, volume, top) in [("1 mm", 124.0 * PI, 13.0), ("2 mm", 662.0 * PI / 3.0, 14.0), ("1 mm", 124.0 * PI, 13.0)] {
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": wall}));
+        let (v, t) = volume_and_top(&mut s);
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{wall}: {:?}", s.model.results);
+        assert!((v - volume).abs() < 1e-6 * volume && (t - top).abs() < 1e-6, "wall {wall}: {v} {t}");
+    }
+    // a point of the dome's zone, 1.5 above its base
+    let measured = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Cap", "point": [22.75_f64.sqrt(), 0, 11.5]}]}));
+    let zone = &measured["items"][0];
+    // the zone of a sphere r 5 between two parallels 3 apart: 2 pi 5 3
+    assert!(zone["surface"] == "sphere" && (zone["area_mm2"].as_f64().unwrap() - 30.0 * PI).abs() < 1e-6, "{measured}");
 }
 
 /// Two boxes touching flush at Y=0: "Big" (40 × 30 × 20 from the origin, made first) and
@@ -1155,8 +1187,20 @@ fn an_older_face_extrude_saved_by_its_outline_curves_opens_as_the_whole_face() {
     let curves: Vec<String> = sk.curves.iter().map(|curve| curve.id.clone()).collect();
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     file["features"][index]["profiles"] = json!({"type": "curves", "loops": [curves]});
-    let pending: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|name| name != "face-extrude-whole-face").collect();
-    file["format_pending"] = json!(pending);
+    // A file of the format this change is in, with every other change of that format and without
+    // this one: while it is pending that is the format dev builds write, after a release folds it
+    // the folded number (running the format's other steps too would rewrite this build's output).
+    let formats = &solidcraft_doc::format::DESIGN.formats;
+    let change = "face-extrude-whole-face";
+    let (version, parts) = formats
+        .folded
+        .iter()
+        .copied()
+        .find(|(_, parts)| parts.iter().any(|part| part.name == change))
+        .unwrap_or((formats.current(), formats.pending));
+    let others: Vec<&str> = parts.iter().map(|part| part.name).filter(|name| *name != change).collect();
+    file["format"] = json!(solidcraft_doc::format::format_string(version));
+    file["format_pending"] = json!(others);
     let mut reopened = Session::new(Document::from_json(&file.to_string()).unwrap());
     let FeatureKind::Extrude { profiles, .. } = &reopened.doc.features[index].kind else { panic!("extrude") };
     assert!(matches!(profiles, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{profiles:?}");
@@ -1257,4 +1301,69 @@ fn a_face_extrude_whose_face_outline_cant_be_read_again_fails_instead_of_keeping
     // Only Base is left: 40 x 30 x 20.
     let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
     assert!((got - 24_000.0).abs() < 1e-6, "{got}");
+}
+
+#[test]
+fn a_face_extrude_keeps_its_face_when_a_cut_put_before_it_only_touches_the_face() {
+    // #6065: a cut put earlier in the timeline whose tool only touches the top face (drawn on it,
+    // extruded away from the body) removes nothing, yet leaves the top face no longer told apart
+    // from the tool's cap on its plane. The face is unchanged, so the pad on it is still built.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [5, 5, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 20]}, "name": "Tool"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tool", "distance": 10, "operation": "cut", "name": "Air cut"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    s.refresh();
+    let result = |id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    assert!(result(sketch).error.is_none(), "{:?}", result(sketch));
+    assert!(result(pad).error.is_none(), "{:?}", result(pad));
+    // Base and the pad on its whole top: 40 x 30 x (20 + 10).
+    let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((got - 36_000.0).abs() < 1e-6, "{got}");
+}
+
+#[test]
+fn a_face_extrude_is_lost_when_a_cut_put_before_it_only_touches_the_face_and_the_face_changes_radius() {
+    // Found again at its saved point, a face must be the face the sketch holds. A disc's radius is
+    // kept on its circle, not on a point (the centre stays): the same edges it is not.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [0, 0, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 20]}, "name": "Tool"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tool", "distance": 10, "operation": "cut", "name": "Air cut"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    s.refresh();
+    let result = |s: &Session, id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    // The face is as it was: the disc 10 round, 20 and 10 tall.
+    assert!(result(&s, sketch).error.is_none(), "{:?}", result(&s, sketch).error);
+    assert!(result(&s, pad).error.is_none(), "{:?}", result(&s, pad).error);
+    let want = 30.0 * PI * 100.0;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // 12 round: the circle's centre has not moved, its radius has. The face is not the same one.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    s.refresh();
+    let sketch_result = result(&s, sketch);
+    let failed = sketch_result.error.unwrap_or_else(|| panic!("a face of another radius was taken for unchanged: {:?}", sketch_result.warning));
+    assert!(failed.contains("is lost"), "{failed}");
 }

@@ -145,12 +145,15 @@ pub(crate) fn exported(s: &Session, bodies: &[String]) -> Option<Vec<u8>> {
 }
 
 /// `scene` over transparent pixels, by the renderer the host installed (the GPU), or by the CPU
-/// rasterizer in a process with none (a headless run), so that every save has its picture.
+/// rasterizer in a process with none (a headless run), so that every save has its picture. A GPU
+/// picture that fails, even by a panic inside wgpu, only leaves the save
+/// without its picture (#24983).
 fn draw(mut scene: Scene, camera: &Camera, [width, height]: [usize; 2]) -> Option<Vec<u8>> {
     let rgba = match crate::capture::installed() {
         Some(renderer) => {
             let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-            crate::capture::rgba_transparent_with(Some(&*renderer), &mut scene, camera, w, h).ok()?.rgba
+            let picture = || crate::capture::rgba_transparent_with(Some(&*renderer), &mut scene, camera, w, h);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(picture)).ok()?.ok()?.rgba
         }
         None => solidcraft_viewport::render_transparent(&scene, camera, width, height).rgba,
     };
@@ -200,14 +203,32 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         let channel = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
         let color = s.doc.body_color(body).map_or(crate::view::colors::BODY, |[r, g, b]| Rgb(channel(r), channel(g), channel(b)));
         let face_colors =
-            s.doc.face_colors(body).into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]))).collect();
+            s.doc.face_colors(body).into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
         let opacity = s.doc.model_body_opacity(body) as f32;
         for (i, edge) in mesh.edges.iter().enumerate() {
             if mesh.shaded_edge_visible(i) {
-                scene.lines.push(SceneLine { points: edge.clone(), color: crate::view::colors::EDGE, alpha: 1.0, width: EDGE_WIDTH, on_top: false });
+                scene.lines.push(SceneLine {
+                    points: edge.clone(),
+                    color: crate::view::colors::EDGE,
+                    alpha: 1.0,
+                    width: EDGE_WIDTH,
+                    on_top: false,
+                    motion_slot: 0,
+                });
             }
         }
-        scene.meshes.push(SceneMesh { mesh, color, face_colors, opacity, shown, closed: body.is_closed(), hatch: Default::default(), values: None });
+        scene.meshes.push(SceneMesh {
+            mesh,
+            color,
+            face_colors,
+            finish: None,
+            opacity,
+            shown,
+            closed: body.is_closed(),
+            hatch: Default::default(),
+            values: None,
+            motion_slot: 0,
+        });
     }
     if scene.meshes.is_empty() && exported.is_none() {
         scene.lines = sketch_lines(s)?;

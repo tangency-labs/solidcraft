@@ -1061,7 +1061,7 @@ mod checkbox_in_use {
                     if name == "preferences" {
                         // Find the redesigned Layout checkbox by its current visible label.
                         crate::prefs::open_at(&mut app, crate::prefs::PAGE_LAYOUT);
-                        app.prefs_window.shell.filter = app.tr("prefs.layout_page.active_commands").to_string();
+                        app.prefs_window.shell.filter = app.tr_by_id("prefs.layout_page.active_commands").to_string();
                     }
                     let mut textures = HashMap::new();
                     let mut final_output = None;
@@ -1467,9 +1467,16 @@ fn host_name_guard_finds_tab_names_and_command_ids_but_skips_tests() {
 const KIT_MESSAGE_PREFIXES: &[&str] = &["color.", "navbar.custom.", "search.", "ui."];
 
 /// The message ids (`area.thing`) of SolidCraft's English catalog outside the kit's vocabulary:
-/// labels the kit must take from the host as data.
+/// labels the kit must take from the host as data. The shared catalogue's ids
+/// (`crates/ui-text/locales/en.json`, the words of the kit's Preferences pages) are the kit's own:
+/// every host gets them with the kit.
 fn host_message_ids() -> std::collections::BTreeSet<String> {
-    all_message_ids().into_iter().filter(|key| !KIT_MESSAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix))).collect()
+    let shared: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).expect("the shared English catalogue is a JSON object");
+    all_message_ids()
+        .into_iter()
+        .filter(|key| !KIT_MESSAGE_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) && !shared.contains_key(key))
+        .collect()
 }
 
 #[test]
@@ -1511,8 +1518,8 @@ fn message_id_guard_finds_host_ids_but_skips_kit_vocabulary_and_tests() {
     let names = host_message_ids();
     assert!(names.contains("prefs.blur_off") && !names.contains("ui.undo") && !names.contains("Invert"));
     let source = r#"
-        fn host() -> &'static str { solidcraft_ui_text::tr("prefs.blur_off") }
-        fn kit() -> &'static str { solidcraft_ui_text::tr("ui.undo") }
+        fn host() -> &'static str { solidcraft_ui_text::tr_by_id("prefs.blur_off") }
+        fn kit() -> &'static str { solidcraft_ui_text::tr_by_id("ui.undo") }
         fn handle() -> String { format!("prefs:blur_cost:{}", "ai.prefs.pointer_preview_hidden") }
         #[cfg(test)]
         mod tests { fn sample() -> &'static str { "sketch_text.bold" } }

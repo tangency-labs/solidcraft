@@ -11,9 +11,7 @@ pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> 
     let value = if state.size_by_leg { &state.size.z } else { &state.size.a };
     let value = crate::ui_kit::parse_number(value).filter(|v| *v > 0.0)?;
     let (letter, value) = if state.size_by_leg { ("a", value / std::f64::consts::SQRT_2) } else { ("z", value * std::f64::consts::SQRT_2) };
-    value.is_finite().then(|| {
-        solidcraft_ui_text::format("ui.weld.size.equal_leg", &[("letter", tr(&format!("ui.weld.dim.{letter}"))), ("value", &format!("{value:.3}"))])
-    })
+    value.is_finite().then(|| tr!("ui.weld.size.equal_leg", letter = tr(&format!("ui.weld.dim.{letter}")), value = &format!("{value:.3}")))
 }
 
 fn follow_equal_leg(state: &mut WeldPanelState, by_leg: bool) {
@@ -37,13 +35,13 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut 
             kit::segmented(
                 &mut control,
                 &mut selected,
-                &[tr("ui.weld.dim.a"), tr("ui.weld.dim.z")],
+                &[tr!("ui.weld.dim.a"), tr!("ui.weld.dim.z")],
                 kit::Segments { small: true, compact: true, ..Default::default() },
             );
             state.size_by_leg = selected == 1;
         }
         if state.weld_type == WeldType::Butt {
-            kit::row(ui, tr("ui.weld.groove"), |ui| {
+            kit::row(ui, tr!("ui.weld.groove"), |ui| {
                 let ids = solidcraft_engine::doc::weld::GROOVES;
                 let shape = ids.get(state.groove).copied().unwrap_or("v");
                 kit::dropdown_menu(ui, "groove", tr(&format!("ui.weld.groove.{shape}")), |ui| {
@@ -63,7 +61,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut 
             kit::segmented(
                 ui,
                 &mut selected,
-                &[tr("ui.weld.penetration.full"), tr("ui.weld.penetration.partial")],
+                &[tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")],
                 kit::Segments { compact: true, ..Default::default() },
             );
             state.partial_penetration = selected == 1;

@@ -111,7 +111,7 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
 - **The agent switcher** under the title picks the agent for this conversation; switching stops
   the one running. When an ACP agent reports **configuration options** (including OpenCode V2),
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
-  supported select options, wrapping when space is tight. Hover a selector for its full label and
+  supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
@@ -408,7 +408,7 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
   Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, OpenRouter
+  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, OpenRouter
   `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
@@ -537,6 +537,13 @@ load servers you configured for them:
 - **One undo per message:** everything the agent changes while answering one message becomes
   a single undo step, named after your message. The conversation shows *N changes, one undo
   step* with **Undo these changes** while nothing else has happened since.
+- **Review a hole before cutting:** ask the Assistant to propose a simple hole on an existing
+  body and show it before applying. The review card lets you adjust the position, diameter and
+  depth in millimetres. Leave depth empty for a through hole. The viewport shows the proposed
+  cut without changing the design. **Apply** uses the values shown in the preview, and **Cancel**
+  dismisses the proposal. Changes to the design or a switch to another tab invalidate the review.
+  The Assistant requests this with a standalone `execute` call for `assistant.review_hole`, with
+  `{target, position: [x,y,z], diameter, depth?}`. It returns the ordinary Hole result after Apply.
 - **Show in model:** when a message adds or edits features, its changes card counts them.
   In a Model view, choose **Show in model** to highlight the features whose edits still match
   the Assistant's changes. **Hide highlight** clears the highlight. Closing Assistant,

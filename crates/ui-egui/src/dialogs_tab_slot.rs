@@ -118,7 +118,7 @@ fn summary_args(reply: &Value) -> Vec<(&'static str, Vec<(&'static str, String)>
 /// One row with a tooltip over the whole of it (label and field).
 fn tipped(ui: &mut egui::Ui, tip: &str, row: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
     let row = ui.scope(row);
-    row.response.backing_on_hover_text(solidcraft_ui_text::tr(tip));
+    row.response.backing_on_hover_text(solidcraft_ui_text::tr_by_id(tip));
     row.inner
 }
 
@@ -126,7 +126,7 @@ pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<St
     let tabs = crate::selection::items(inputs, 0).body_names();
     let slots = crate::selection::items(inputs, 1).body_names();
     if tabs.is_empty() || slots.is_empty() {
-        return Err(app.tr("error.tab_slot_plates").into());
+        return Err(tr!(app, "error.tab_slot_plates").into());
     }
     // Edit Feature keeps each stored pick (its key and near point) in `extra`: a plate still
     // picked is sent back as it was, so its tools keep their names; a new one is a plain name.

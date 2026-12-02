@@ -13,7 +13,7 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use solidcore_tess::Mesh;
 use solidcore_tess::TessPlan;
@@ -52,13 +52,16 @@ pub fn depth_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// web) and the offscreen ones ([`depth_features`]).
 pub const INDIRECT_DRAWS: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
 
-/// The window device's request on `adapter`: egui-wgpu's own (`base`) with two targeted changes.
+/// The window device's request on `adapter`: egui-wgpu's own (`base`) with targeted changes.
 /// - Limits: only an adapter that can't meet `base`'s limits gets them lowered to what it offers.
 ///   Older drivers (Debian 11's Mesa 20.3: 2 colour attachments where wgpu's defaults ask for 8)
 ///   were refused a device, so no window opened (#22158). Every other adapter keeps `base`'s
 ///   limits exactly.
 /// - Features: `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` where the adapter has it, so the scene
-///   can use the 2x and 8x sample counts the adapter supports (WebGPU only guarantees 1x and 4x).
+///   can use the 2x and 8x sample counts the adapter supports (WebGPU only guarantees 1x and 4x),
+///   and [`FLOAT_DEPTH_STENCIL`] (`DEPTH32FLOAT_STENCIL8`) where the adapter has it, so close
+///   perspective views of large assemblies keep 32-bit float reversed-depth precision instead of
+///   falling back to 24-bit standard depth.
 pub fn window_device_request(adapter: &wgpu::Adapter, base: wgpu::DeviceDescriptor<'static>) -> wgpu::DeviceDescriptor<'static> {
     let offered = adapter.limits();
     let required_limits = if base.required_limits.check_limits(&offered) {
@@ -66,7 +69,8 @@ pub fn window_device_request(adapter: &wgpu::Adapter, base: wgpu::DeviceDescript
     } else {
         base.required_limits.clone().or_worse_values_from(&offered)
     };
-    let required_features = base.required_features | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let required_features =
+        base.required_features | (adapter.features() & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | FLOAT_DEPTH_STENCIL));
     wgpu::DeviceDescriptor { required_limits, required_features, ..base }
 }
 
@@ -91,8 +95,29 @@ fn popped(f: impl std::future::Future<Output = Option<wgpu::Error>>) -> Option<w
 }
 
 /// Error scopes catching what GPU work may raise (popped by [`caught`]).
-fn error_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
-    [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f))
+fn error_scopes(device: &wgpu::Device) -> ErrorScopes {
+    ErrorScopes(
+        [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f)).into(),
+    )
+}
+
+/// Error scopes that pop last-pushed first however they end: popped by [`caught`], or dropped by
+/// an early return (`?`). wgpu panics on a scope popped out of order, and an array of guards drops
+/// first-pushed first, so a refused buffer between push and pop failed the whole command, a
+/// save included (#24983).
+struct ErrorScopes(Vec<wgpu::ErrorScopeGuard>);
+
+impl ErrorScopes {
+    /// The scopes, last-pushed first; none are left to pop on drop.
+    fn take(&mut self) -> impl Iterator<Item = wgpu::ErrorScopeGuard> {
+        std::mem::take(&mut self.0).into_iter().rev()
+    }
+}
+
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        self.take().for_each(drop);
+    }
 }
 
 /// The error to report from several that scopes caught: running out of memory when any scope
@@ -119,8 +144,10 @@ pub fn describe_error(error: &wgpu::Error) -> String {
 }
 
 /// The error the scopes caught ([`preferred_error`]), described.
-fn caught(scopes: [wgpu::ErrorScopeGuard; 3]) -> Option<String> {
-    preferred_error(scopes.into_iter().rev().filter_map(|scope| popped(scope.pop()))).as_ref().map(describe_error)
+fn caught(mut scopes: ErrorScopes) -> Option<String> {
+    // All popped before choosing, so none is left to drop out of order.
+    let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
+    preferred_error(errors).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,

@@ -360,7 +360,7 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
         if shown.is_empty() {
             // Emboss has no New Body to choose instead.
             let refusal = if emboss { "dialog.no_shown_body_show_one" } else { "dialog.no_shown_body" };
-            return Err(solidcraft_ui_text::tr(refusal).to_string());
+            return Err(solidcraft_ui_text::tr_by_id(refusal).to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(shown.clone()));

@@ -2,6 +2,8 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+pub use solidcore::error::dome::{DomeRefusal, DomeShape};
+use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
@@ -104,7 +106,7 @@ pub enum Error {
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
-    Dome(solidcore::topology::brep::dome::DomeRefusal),
+    Dome(DomeRefusal),
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -197,7 +199,7 @@ pub enum Error {
     Profile(solidcore::prism::profile::ProfileRefusal),
     /// A frame-stock path or its section the kernel refuses, including the curve index
     /// when its exact path checks name one.
-    FrameMember(solidcore::sweep::member::Refusal),
+    FrameMember(solidcore::error::frame_member::Refusal),
     /// The geometry has no value where one is needed (the kernel's `Degenerate`): a normal
     /// at a pole or an apex, a zero-length vector, a collapsed edge.
     Degenerate,
@@ -276,6 +278,17 @@ pub enum Error {
         v: usize,
         /// The certified bound of their distance.
         gap: f64,
+    },
+    /// A boundary surface (`crate::network::boundary_surface`) the kernel refuses, naming its
+    /// curves.
+    Boundary(solidcore::nurbs::network::NetworkSurfaceRefusal),
+    /// A curve of a boundary surface (`crate::network::boundary_surface`) the kernel cannot
+    /// make: the curve as the caller gave it, and why.
+    BoundarySource {
+        /// The curve.
+        curve: solidcore::nurbs::network::CurveId,
+        /// Why it cannot be made.
+        problem: solidcore::nurbs::network::sources::SourceRefusal,
     },
     /// A change to a curve that would move it farther than the tolerance asked (a knot
     /// removed, its degree lowered): the kernel's certified bound of how far it would move.
@@ -470,7 +483,8 @@ pub enum Error {
     },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
-    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry): why, and the face it names, by
+    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
+    /// refuses, [`OffsetRefusal::NotExtended`]): why, and the face it names, by
     /// its record index where the call takes the body's [`crate::Order`] (else by its index
     /// among the body's faces), when it names one the body holds.
     OffsetRefused {
@@ -492,6 +506,8 @@ pub enum Error {
         /// The kernel's statement of it.
         phrase: String,
     },
+    /// A datum construction refused, and why: its typed refusal ([`crate::datum::DatumRefusal`]).
+    Datum(crate::datum::DatumRefusal),
 }
 
 /// What failed, as stable data: the same failure always gives the same code, compared as plain
@@ -607,6 +623,7 @@ impl Error {
             Error::BlendsNotFollowed { .. } => "BlendsNotFollowed",
             Error::DraftCutsThrough { .. } => "DraftCutsThrough",
             Error::Profile(..) => "Profile",
+            Error::Datum(..) => "Datum",
             Error::FrameMember(..) => "FrameMember",
             Error::Degenerate => "Degenerate",
             Error::UnsureRegion { .. } => "UnsureRegion",
@@ -617,6 +634,8 @@ impl Error {
             Error::BoundaryGap { .. } => "BoundaryGap",
             Error::NoCrossing { .. } => "NoCrossing",
             Error::NetworkGap { .. } => "NetworkGap",
+            Error::Boundary(_) => "Boundary",
+            Error::BoundarySource { .. } => "BoundarySource",
             Error::PastTolerance { .. } => "PastTolerance",
             Error::TooFar { .. } => "TooFar",
             Error::OffsetPastTolerance { .. } => "OffsetPastTolerance",
@@ -676,7 +695,9 @@ pub enum OpenLoop {
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
-/// `OffsetFailure` names it. More reasons get names of their own, so match it with a wildcard.
+/// `OffsetFailure` names it, or its refusal to extend a face's surface
+/// ([`OffsetRefusal::NotExtended`]). More reasons get names of their own, so match it with a
+/// wildcard.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OffsetRefusal {
@@ -767,9 +788,40 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// The moved face's new surface and a face beside it that stays (`side`) have no common
+    /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
+    /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
+    /// the moved one there, and it would have to be cut back, a change of topology the
+    /// operation does not make (solidcraft#18252). `side` and `vertex` by their record
+    /// indices, `None` where the call's order does not hold them.
+    SideMissesFace {
+        /// The face beside it.
+        side: Option<usize>,
+        /// The end of their edge.
+        vertex: Option<usize>,
+        /// How far from the vertex they are proved to have no common point.
+        clear: f64,
+    },
+    /// Where a face the shell opens is tangent to a closed face (a round's tangent edge on the
+    /// open face), the offset edges on the two sides of the step between them do not both end
+    /// on their curves within tolerance: a feature that crosses the tangent edge (a hole or a
+    /// boss) moves an end there, and that end, found where the open face and the round's offset
+    /// meet tangentially, lies off the edge's curve.
+    TangentGapUncertified,
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A face's surface cannot be extended past its edges as far as the faces beside it need
+    /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
+    /// B-spline's weight would not stay positive within the distance, a sphere would run past
+    /// its pole, a cone past its apex, a length was not measured). `largest` is an extension
+    /// the kernel found to work, where it names one; not proved the largest.
+    NotExtended {
+        /// Why the kernel refuses the extension.
+        refusal: ExtendRefusal,
+        /// An extension that works, where the kernel names one.
+        largest: Option<f64>,
+    },
     /// The body built fails what the input did not: what.
     Unsound {
         /// What the built body fails.
@@ -862,13 +914,69 @@ impl std::fmt::Display for OffsetRefusal {
                     "a gap in its offset's loops cannot be bridged within tolerance"
                 )
             }
+            OffsetRefusal::SideMissesFace {
+                side,
+                vertex,
+                clear,
+            } => write!(
+                f,
+                "{} beside it never meets its new surface within {} of {}, where their \
+                 edge ends: no extension of that face reaches it there, and the offset does \
+                 not cut the face back",
+                named("face", *side, "a face"),
+                down_to_4_places(*clear),
+                named("vertex", *vertex, "a vertex")
+            ),
+            OffsetRefusal::TangentGapUncertified => write!(
+                f,
+                "where it is tangent to an open face, an end of its offset edge lies off the edge's \
+                 curve by more than tolerance"
+            ),
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
+            OffsetRefusal::NotExtended { refusal, largest } => {
+                let why = match refusal {
+                    ExtendRefusal::WeightVanishes => "a weight of its B-spline would not stay positive",
+                    ExtendRefusal::PastPole => "it would run past a sphere's pole",
+                    ExtendRefusal::PastApex => "it would run past a cone's apex",
+                    ExtendRefusal::OverATurn => "it would run over a full turn",
+                    ExtendRefusal::NotExact => {
+                        "its length across the side could not be measured to the kernel's stop"
+                    }
+                    ExtendRefusal::LengthNotMet => "the extended length is not certified",
+                    _ => "the kernel refuses the extension",
+                };
+                write!(
+                    f,
+                    "a face's surface cannot be extended past its edges as far as the faces \
+                     beside it need to meet it: {why}"
+                )?;
+                match largest {
+                    Some(l) => write!(f, "; an extension of {} works", down_to_4_places(*l)),
+                    None => Ok(()),
+                }
+            }
             OffsetRefusal::Unsound { what } => write!(f, "{what}"),
             OffsetRefusal::Phrase { phrase, .. } => f.write_str(phrase),
         }
+    }
+}
+
+/// "face 3" for a record index, else `none` ("a face").
+fn named(kind: &str, index: Option<usize>, none: &str) -> String {
+    index.map_or_else(|| none.to_owned(), |i| format!("{kind} {i}"))
+}
+
+/// A proved distance bound for a message, cut to 4 decimal places: written to 12 places, then
+/// truncated, which rounds a non-negative bound down, so the shorter claim still holds. The text
+/// is the same on every platform, where the full value's last digit is not.
+fn down_to_4_places(bound: f64) -> String {
+    let full = format!("{bound:.12}");
+    match full.find('.') {
+        Some(dot) => full.get(..dot + 5).unwrap_or(&full).to_owned(),
+        None => full,
     }
 }
 
@@ -1023,9 +1131,9 @@ pub enum FitKind {
     Scale,
     /// A chord round's width.
     Chord,
-    /// A bead's leg: from its joint to its toe ([`crate::bead`]).
+    /// A bead's leg: from its joint to its toe (`solidcraft_features_weld::ops::bead`).
     Leg,
-    /// A bead's sagitta: how far the middle of its arc stands off the chord ([`crate::bead`]).
+    /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcraft_features_weld::ops::bead`).
     Sagitta,
 }
 
@@ -1104,6 +1212,7 @@ impl std::fmt::Display for Error {
             }
             Error::Status(s) => write!(f, "solidcore failed (status {s})"),
             Error::Dome(refusal) => write!(f, "{refusal}"),
+            Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
@@ -1252,6 +1361,11 @@ impl std::fmt::Display for Error {
                 f,
                 "the network's u-curve {u} and v-curve {v} are up to {gap} apart where they cross"
             ),
+            Error::Boundary(r) => write!(f, "the boundary surface is refused: {r:?}"),
+            Error::BoundarySource { curve, problem } => write!(
+                f,
+                "a curve of the boundary surface cannot be made: {curve:?}: {problem:?}"
+            ),
             Error::PastTolerance { bound } => {
                 write!(f, "the change would move the curve by up to {bound}")
             }
@@ -1370,7 +1484,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Noted for the call running on this thread ([`crate::session::noted`]), so a refusal of it
 /// keeps the kernel's [`FailureCode`].
 #[must_use]
-pub(crate) fn status(e: SolidError) -> Error {
+pub fn status(e: SolidError) -> Error {
     let (kind, operation, class) = (e.kind(), e.operation(), e.class());
     crate::session::noted_as(kind.code(), operation, class, typed(e))
 }
@@ -1381,6 +1495,9 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
+    if let Some(d) = e.datum_failure() {
+        return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
+    }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
@@ -1486,5 +1603,23 @@ mod not_one_foot_tests {
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
         );
+    }
+}
+
+#[cfg(test)]
+mod datum_tests {
+    use super::{status, Error};
+    use crate::datum::DatumRefusal;
+    use solidcore::error::datum::DatumFailure;
+    use solidcore::error::{Failure, Reason};
+
+    #[test]
+    fn a_datum_refusal_arrives_typed() {
+        let e = Failure::new(
+            "geom::datum::test",
+            Reason::Datum(DatumFailure::ParallelPlanes),
+        )
+        .into_error();
+        assert_eq!(status(e), Error::Datum(DatumRefusal::ParallelPlanes));
     }
 }
