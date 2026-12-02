@@ -21,6 +21,7 @@
 //! Not upstream (SolidCraft's sheet-metal bead, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart).
+use crate::data::{Bead, BeadFace, BeadForm, BeadOutline, BeadPart, BeadSection, FormEdge, FormFace, FormSurface};
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fold::Fold;
@@ -49,40 +50,6 @@ pub const MIN_BEND_RISE: f64 = 1e-6;
 const CONTACT_TOL: f64 = 1e-9;
 /// How far a crease traced at the most pieces may still be off before the bead is refused (mm).
 const CREASE_REFUSED: f64 = 1e-4;
-
-/// A bead's section and end ramps.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BeadSection {
-    /// From the face it stands out of to its crown on that side.
-    pub depth: f64,
-    /// Across, between the flanks' virtual sharps on that face.
-    pub width: f64,
-    /// The flanks' angle to the face (radians).
-    pub angle: f64,
-    /// The inner radius of the bends at the base.
-    pub base_radius: f64,
-    /// The inner radius of the bends at the crown.
-    pub crown_radius: f64,
-    /// Along the centreline, from an end's virtual sharp on the face to the virtual sharp where
-    /// the ramp reaches the crown.
-    pub end_length: f64,
-}
-
-/// A bead on a planar panel, in the panel's chart.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bead {
-    /// The panel it is pressed into.
-    pub panel: usize,
-    /// The centreline's start, where the first end ramp's virtual sharp meets the face.
-    pub a: Vec2,
-    /// The centreline's end.
-    pub b: Vec2,
-    /// It stands out of the panel's far face (the one a thickness into the material), else out of
-    /// its near face (the sheet's surface).
-    pub far: bool,
-    /// Its section.
-    pub section: BeadSection,
-}
 
 /// Why a bead cannot be made, with what would fit. An application words it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,67 +131,6 @@ pub enum BeadAgainst {
     Around,
 }
 
-/// What a face of a bead is: its crown, or the `piece`th piece of its profile from the base (0:
-/// the base bend, 1: the flank or the end ramp, 2: the crown bend), across it on its left or right
-/// (seen from the sheet's surface, looking from the centreline's start to its end) or along it at
-/// its start or end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BeadPart {
-    /// The crown.
-    Crown,
-    /// A piece of the section across it.
-    Across {
-        /// On the centreline's left.
-        left: bool,
-        /// Which piece, from the base.
-        piece: usize,
-    },
-    /// A piece of an end ramp.
-    Along {
-        /// At the centreline's start.
-        start: bool,
-        /// Which piece, from the base.
-        piece: usize,
-    },
-}
-
-/// A face of a bead: its part, on the skin that continues the sheet's surface (`top`) or the
-/// other one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BeadFace {
-    /// Which part of the skin.
-    pub part: BeadPart,
-    /// On the skin that continues the sheet's surface.
-    pub top: bool,
-}
-
-/// An edge of a bead's face in space.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FormEdge {
-    /// A straight line.
-    Line {
-        /// Its start.
-        a: Vec3,
-        /// Its end.
-        b: Vec3,
-    },
-    /// A circular arc through `mid`.
-    Arc {
-        /// Its start.
-        a: Vec3,
-        /// Its end.
-        b: Vec3,
-        /// A point between them.
-        mid: Vec3,
-    },
-    /// A chain of cubic Bézier pieces: their control points, each piece's last shared with the
-    /// next one's first.
-    Chain {
-        /// The control points.
-        ctrl: Vec<Vec3>,
-    },
-}
-
 impl FormEdge {
     /// The same edge run the other way.
     #[must_use]
@@ -235,74 +141,6 @@ impl FormEdge {
             FormEdge::Chain { ctrl } => FormEdge::Chain { ctrl: ctrl.iter().rev().copied().collect() },
         }
     }
-}
-
-/// The surface a bead's face lies on.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FormSurface {
-    /// The plane of its loop.
-    Plane,
-    /// The circular arc from `a` through `mid` to `b`, swept along `dir`.
-    Extruded {
-        /// The arc's start.
-        a: Vec3,
-        /// The arc's end.
-        b: Vec3,
-        /// A point of the arc between them.
-        mid: Vec3,
-        /// The sweep.
-        dir: Vec3,
-    },
-}
-
-/// A face of a bead in space: its loop (the right way round about the way out), its surface, a
-/// point on it and the way out of the material there, and what it is.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FormFace {
-    /// Its loop.
-    pub edges: Vec<FormEdge>,
-    /// Its surface.
-    pub surface: FormSurface,
-    /// A point on it.
-    pub point: Vec3,
-    /// The way out of the material at `point`.
-    pub out: Vec3,
-    /// What it is.
-    pub face: BeadFace,
-}
-
-/// What a bead does to the folded solid: the footprint its panel's faces leave open (its corners
-/// in the flat, clockwise as a cell's holes run, and its middle) and the bead's faces that close
-/// it, in space.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BeadForm {
-    /// The footprint's corners in the flat, clockwise.
-    pub open: [Vec2; 4],
-    /// The footprint's middle in the flat.
-    pub centre: Vec2,
-    /// The bead's 26 faces.
-    pub faces: Vec<FormFace>,
-}
-
-/// A bead in the flat: its footprint, its centreline, its crown, and how a note along it is
-/// written.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BeadOutline {
-    /// The footprint's corners in the flat, counter-clockwise.
-    pub footprint: [Vec2; 4],
-    /// The centreline's start and end in the flat.
-    pub start: Vec2,
-    /// The centreline's end in the flat.
-    pub end: Vec2,
-    /// The crown's width between its virtual sharps.
-    pub crown_width: f64,
-    /// The crown line's length between the end ramps.
-    pub crown_length: f64,
-    /// The angle of a note written along the centreline (radians, in (−π/2, π/2], so it reads
-    /// left to right or upward).
-    pub note_angle: f64,
-    /// The unit vector across the note, toward where it stands beside the centreline.
-    pub note_side: Vec2,
 }
 
 /// One piece of a profile in (u, h): u from the footprint's edge inward, h out of the face the
