@@ -11,7 +11,7 @@ use std::sync::Arc;
 use egui::{Pos2, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
-use solidcraft_engine::doc::{Document, Mat, ModelState};
+use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
 use solidcraft_engine::{AutomaticExplode, Session};
 
 use crate::SolveApp;
@@ -115,6 +115,8 @@ pub enum Mo {
         study: Option<String>,
         steps: String,
         tracks: Vec<Track>,
+        configs: Vec<solidcraft_engine::doc::motion::StudyConfigKey>,
+        params: Vec<solidcraft_engine::doc::motion::StudyParamKey>,
         step: f64,
         playing: bool,
         /// Playback starts over at the end (else it stops there).
@@ -127,6 +129,8 @@ pub enum Mo {
         error: Option<String>,
         /// The chart and the collision check by the timeline.
         analysis: Box<plot::Analysis>,
+        /// Display-only model/world cache for configuration and parameter keyframes.
+        preview: Box<StudyPreview>,
     },
     Explode {
         name: String,
@@ -148,6 +152,52 @@ pub struct ExplodePreview {
     model: Arc<ModelState>,
     layout: Option<AutomaticExplode>,
     attempted_scale: Option<u64>,
+}
+
+type ModelStateKey = (Option<String>, Vec<(String, String)>);
+const MAX_PREVIEW_STATES: usize = 16;
+
+/// Display-only cache for studies with configuration or parameter keyframes: rebuilt once per
+/// distinct `(active_config, active_params)` state while joint keyframes scrub over it.
+#[derive(Clone, Debug, Default)]
+pub struct StudyPreview {
+    base_doc: Option<Arc<Document>>,
+    base_model: Option<Arc<ModelState>>,
+    base_token: Option<u64>,
+    states: BTreeMap<ModelStateKey, (Arc<Document>, Model)>,
+    shown_doc: Option<Arc<Document>>,
+    shown_world: Option<Arc<ModelState>>,
+}
+
+impl StudyPreview {
+    fn clear_shown(&mut self) -> bool {
+        self.shown_doc.take().is_some() | self.shown_world.take().is_some()
+    }
+
+    fn clear(&mut self) -> bool {
+        self.base_doc = None;
+        self.base_model = None;
+        self.base_token = None;
+        self.states.clear();
+        self.clear_shown()
+    }
+}
+
+/// The placed world shown by the open Motion Study dialog when it previews configuration or
+/// parameter keyframes, `None` when the viewport should draw the live session.
+pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
+        return None;
+    };
+    preview.shown_world.clone()
+}
+
+/// The document matching [`preview_world`] for appearance and scene-key lookups.
+pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
+    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
+        return None;
+    };
+    preview.shown_doc.clone()
 }
 
 impl Mo {
@@ -190,6 +240,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 study: None,
                 steps: "100".into(),
                 tracks: Vec::new(),
+                configs: Vec::new(),
+                params: Vec::new(),
                 step: 0.0,
                 playing: false,
                 looping: true,
@@ -198,6 +250,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 saved: None,
                 error: None,
                 analysis: Box::default(),
+                preview: Box::default(),
             },
             // A point to plot, and the parts to check for collisions (each optional).
             vec![
@@ -324,10 +377,19 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
     Ok((m.id, m.name.clone(), m.steps.to_string(), tracks))
 }
 
+fn study_model_keys(
+    s: &Session,
+    id: u64,
+) -> (Vec<solidcraft_engine::doc::motion::StudyConfigKey>, Vec<solidcraft_engine::doc::motion::StudyParamKey>) {
+    s.doc.assembly.studies.iter().find(|m| m.id == id).map_or_else(Default::default, |m| (m.configs.clone(), m.params.clone()))
+}
+
 /// What the Motion Study dialog opens on when the control channel's `ui.start` passes `params`:
 /// `study` (an id or a name), opened to edit.
 pub fn preset(s: &Session, k: &mut Mo, p: &Value) -> Result<(), String> {
-    let Mo::MotionStudy { name, study, steps, tracks, shown, .. } = k else { return Err("not a Motion Study dialog".into()) };
+    let Mo::MotionStudy { name, study, steps, tracks, configs, params, shown, preview, .. } = k else {
+        return Err("not a Motion Study dialog".into());
+    };
     let o = p.as_object().ok_or("`params` must be an object")?;
     if let Some(key) = o.keys().find(|k| k.as_str() != "study") {
         return Err(format!("unknown param `{key}` (Motion Study takes study)"));
@@ -339,12 +401,22 @@ pub fn preset(s: &Session, k: &mut Mo, p: &Value) -> Result<(), String> {
         None => return Ok(()),
     };
     let (id, n, st, t) = study_tracks(s, &key, id_first)?;
-    (*study, *name, *steps, *tracks, *shown) = (Some(id.to_string()), n, st, t, None);
+    let (c, pk) = study_model_keys(s, id);
+    (*study, *name, *steps, *tracks, *configs, *params, *shown) = (Some(id.to_string()), n, st, t, c, pk, None);
+    preview.clear();
     Ok(())
 }
 
 /// The study command's parameters.
-pub fn study_params(s: &Session, name: &str, study: Option<&str>, steps: &str, tracks: &[Track]) -> Result<Value, String> {
+pub fn study_params(
+    s: &Session,
+    name: &str,
+    study: Option<&str>,
+    steps: &str,
+    tracks: &[Track],
+    configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
+    model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
+) -> Result<Value, String> {
     let steps: u32 = steps.trim().parse().map_err(|_| "steps must be a whole number".to_string())?;
     let keys: Vec<Value> = tracks
         .iter()
@@ -364,10 +436,16 @@ pub fn study_params(s: &Session, name: &str, study: Option<&str>, steps: &str, t
             Ok(obj)
         })
         .collect::<Result<_, &str>>()?;
-    if keys.is_empty() {
+    if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
         return Err("add a key for a joint first".into());
     }
     let mut p = json!({"name": name, "steps": steps, "keys": keys});
+    if !configs.is_empty() {
+        p["configs"] = json!(configs);
+    }
+    if !model_params.is_empty() {
+        p["params"] = json!(model_params);
+    }
     // The id as a number: a study may be named like another's id.
     if let Some(st) = study {
         p["study"] = st.parse::<u64>().map_or_else(|_| json!(st), |id| json!(id));
@@ -463,7 +541,12 @@ fn restore(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>) {
 pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     let Kind::Motion(k) = &mut d.kind else { return };
     match k {
-        Mo::MotionStudy { saved, .. } => restore(app, saved),
+        Mo::MotionStudy { saved, preview, .. } => {
+            if preview.clear() {
+                app.session.revision += 1;
+            }
+            restore(app, saved);
+        }
         // OK shows the new view itself (explode.show).
         Mo::Explode { saved, .. } if !applied => restore(app, saved),
         _ => {}
@@ -499,6 +582,97 @@ fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Ma
     let shown = &sc.doc.assembly.poses;
     let poses = (shown != &app.session.doc.assembly.poses).then(|| shown.clone());
     Ok((moved(base, &app.session, &sc), poses))
+}
+
+fn design_token_hash(app: &SolveApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let token = app.session.design_token();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token.document_id.hash(&mut h);
+    token.revision.hash(&mut h);
+    h.finish()
+}
+
+/// Evaluates a study with configuration/parameter keyframes on a scratch copy, caching the rebuilt
+/// `(Document, Model)` per distinct `(active_config, active_params)` state and solving only joint
+/// poses while scrubbing within that cached state.
+fn study_model_preview(
+    app: &SolveApp,
+    params: &Value,
+    configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
+    model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
+    step: u32,
+    preview: &mut StudyPreview,
+) -> Result<(Arc<Document>, Arc<ModelState>), String> {
+    let live_model = app.session.model.state();
+    let live_token = design_token_hash(app);
+    if !preview.base_doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &app.session.doc))
+        || !preview.base_model.as_ref().is_some_and(|m| Arc::ptr_eq(m, &live_model))
+        || preview.base_token != Some(live_token)
+    {
+        preview.base_doc = Some(app.session.doc.clone());
+        preview.base_model = Some(live_model);
+        preview.base_token = Some(live_token);
+        preview.states.clear();
+    }
+    let mut sorted_configs = configs.to_vec();
+    sorted_configs.sort_by_key(|c| c.step);
+    let mut sorted_params = model_params.to_vec();
+    sorted_params.sort_by_key(|p| p.step);
+    let probe = solidcraft_engine::doc::motion::MotionStudy {
+        id: 0,
+        name: String::new(),
+        steps: 0,
+        keys: Vec::new(),
+        configs: sorted_configs,
+        params: sorted_params,
+    };
+    let state_key = (probe.active_config_at(f64::from(step)).map(str::to_string), probe.active_params_at(f64::from(step)));
+    if !preview.states.contains_key(&state_key) {
+        let matches_live = state_key.1.is_empty()
+            && match state_key.0.as_deref() {
+                None => true,
+                Some(cfg) => app.session.doc.configs.active.as_deref() == Some(cfg) && app.session.doc.configuration_matches(),
+            };
+        let entry = if matches_live {
+            (app.session.doc.clone(), app.session.model.clone())
+        } else {
+            let mut model_req = params.clone();
+            if let Some(obj) = model_req.as_object_mut() {
+                obj.insert("keys".into(), json!([]));
+            }
+            let mut sc = app.session.scratch();
+            sc.pending_moves.clear();
+            sc.pending_poses = None;
+            let id = scratch_study(&mut sc, &model_req)?;
+            sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+            (sc.doc.clone(), sc.model.clone())
+        };
+        if preview.states.len() >= MAX_PREVIEW_STATES
+            && let Some(oldest) = preview.states.keys().next().cloned()
+        {
+            preview.states.remove(&oldest);
+        }
+        preview.states.insert(state_key.clone(), entry);
+    }
+    let (cached_doc, cached_model) = preview.states.get(&state_key).ok_or_else(|| "missing cached preview state".to_string())?;
+    let mut sc = app.session.scratch();
+    sc.doc = cached_doc.clone();
+    sc.model = cached_model.clone();
+    sc.pending_moves.clear();
+    sc.pending_poses = None;
+    let has_keys = params.get("keys").and_then(Value::as_array).is_some_and(|keys| !keys.is_empty());
+    if has_keys {
+        let mut pose_req = params.clone();
+        if let Some(obj) = pose_req.as_object_mut() {
+            obj.insert("configs".into(), json!([]));
+            obj.insert("params".into(), json!([]));
+        }
+        let id = scratch_study(&mut sc, &pose_req)?;
+        sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+    }
+    let world = sc.world_state().map_err(|e| e.to_string())?;
+    Ok((sc.doc.clone(), world))
 }
 
 /// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
@@ -692,7 +866,26 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
 
 /// The Motion Study rows; true when Enter was pressed in a value.
 fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput], t: Tokens) -> bool {
-    let Mo::MotionStudy { name, study, steps, tracks, step, playing, looping, speed, shown, saved, error, analysis } = k else { return false };
+    let Mo::MotionStudy {
+        name,
+        study,
+        steps,
+        tracks,
+        configs,
+        params: model_params,
+        step,
+        playing,
+        looping,
+        speed,
+        shown,
+        saved,
+        error,
+        analysis,
+        preview,
+    } = k
+    else {
+        return false;
+    };
     let mut enter = false;
     // An existing study opens to edit (and to chart); New makes another from these keys.
     // By id: two studies may share a name.
@@ -704,9 +897,21 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         choice_row(ui, "Study", "ms_study", &mut pick, &labels);
         if pick != was {
             match pick.checked_sub(1).and_then(|i| studies.get(i)).map(|(id, _)| study_tracks(&app.session, id, true)) {
-                Some(Ok((id, n, st, t))) => (*study, *name, *steps, *tracks, *shown, *playing) = (Some(id.to_string()), n, st, t, None, false),
+                Some(Ok((id, n, st, t))) => {
+                    let (c, pk) = study_model_keys(&app.session, id);
+                    (*study, *name, *steps, *tracks, *configs, *model_params, *shown, *playing) =
+                        (Some(id.to_string()), n, st, t, c, pk, None, false);
+                    if preview.clear() {
+                        app.session.revision += 1;
+                    }
+                }
                 Some(Err(e)) => app.set_status(e, true),
-                None => *study = None,
+                None => {
+                    *study = None;
+                    if preview.clear() {
+                        app.session.revision += 1;
+                    }
+                }
             }
         }
     }
@@ -782,7 +987,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         ui.ctx().request_repaint();
     }
     // The chart and the collision check, by the timeline.
-    let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks);
+    let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     plot::rows(app, ui, analysis, &study_now, step, playing, total, inputs);
     // Tracks: a row per keyed joint value, its keys on a strip under the steps.
     let now = step.round() as u32;
@@ -866,7 +1071,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         });
     });
     // Show the pose at this step (again when the step, the keys, or the design change).
-    let params = study_params(&app.session, name, study.as_deref(), steps, tracks);
+    let params = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     if export {
         match &params {
             Ok(p) => export_animation(app, p.clone(), name),
@@ -883,16 +1088,33 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         h.finish()
     };
     if *shown != Some((u64::from(now), key)) {
-        // The moves from before the dialog showed anything (it keeps them in `saved`).
-        let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
-        match params.and_then(|p| study_pose(app, &p, now, base)) {
-            Ok((m, poses)) => {
-                display(app, saved, m);
-                // With the moves, under the one view revision `display` counts.
-                app.session.pending_poses = poses;
-                *error = None;
+        if !configs.is_empty() || !model_params.is_empty() {
+            match params.and_then(|p| study_model_preview(app, &p, configs, model_params, now, preview)) {
+                Ok((doc, world)) => {
+                    restore(app, saved);
+                    app.session.pending_poses = None;
+                    preview.shown_doc = Some(doc);
+                    preview.shown_world = Some(world);
+                    app.session.revision += 1;
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
             }
-            Err(e) => *error = Some(e),
+        } else {
+            if preview.clear_shown() {
+                app.session.revision += 1;
+            }
+            // The moves from before the dialog showed anything (it keeps them in `saved`).
+            let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
+            match params.and_then(|p| study_pose(app, &p, now, base)) {
+                Ok((m, poses)) => {
+                    display(app, saved, m);
+                    // With the moves, under the one view revision `display` counts.
+                    app.session.pending_poses = poses;
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
+            }
         }
         *shown = Some((u64::from(now), key));
     }
@@ -954,8 +1176,8 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
             }
             vec![("contact.create".into(), json!({"name": name, "occurrences": occs}))]
         }
-        Mo::MotionStudy { name, study, steps, tracks, .. } => {
-            vec![("motion.study".into(), study_params(&app.session, name, study.as_deref(), steps, tracks)?)]
+        Mo::MotionStudy { name, study, steps, tracks, configs, params, .. } => {
+            vec![("motion.study".into(), study_params(&app.session, name, study.as_deref(), steps, tracks, configs, params)?)]
         }
         Mo::Explode { name, scale, .. } => {
             vec![("explode.create".into(), json!({"name": name, "scale": scale})), ("explode.show".into(), json!({ "view": name }))]
@@ -1128,6 +1350,8 @@ mod tests {
                     study: None,
                     steps: "10".into(),
                     tracks: vec![],
+                    configs: vec![],
+                    params: vec![],
                     step: 0.0,
                     playing: false,
                     looping: true,
@@ -1136,6 +1360,7 @@ mod tests {
                     saved,
                     error: None,
                     analysis: Box::default(),
+                    preview: Box::default(),
                 }
             } else {
                 Mo::Explode { name: "E".into(), scale: 1.0, preview: None, saved, error: None }
@@ -1641,12 +1866,12 @@ mod tests {
         .unwrap();
         let tracks =
             vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (30, "90 deg".into())], easings: Vec::new(), curves: Vec::new() }];
-        let p = study_params(&s, "Study1", None, "60", &tracks).unwrap();
+        let p = study_params(&s, "Study1", None, "60", &tracks, &[], &[]).unwrap();
         assert_eq!(p["steps"], 60);
         assert_eq!(p["keys"][0]["joint"], s.doc.assembly.joints[0].id);
         assert_eq!(p["keys"][0]["points"], json!([[0, "0 deg"], [30, "90 deg"]]));
-        assert!(study_params(&s, "S", None, "x", &tracks).is_err());
-        assert!(study_params(&s, "S", None, "10", &[]).is_err());
+        assert!(study_params(&s, "S", None, "x", &tracks, &[], &[]).is_err());
+        assert!(study_params(&s, "S", None, "10", &[], &[], &[]).is_err());
     }
 
     #[test]
@@ -1679,7 +1904,7 @@ mod tests {
         let (id, name, steps, tracks) = study_tracks(&s, "Parametric", false).unwrap();
         assert_eq!(tracks[0].points[1].1, "swing");
         assert_eq!(tracks[1].points[1].1, "stroke");
-        let p = study_params(&s, &name, Some(&id.to_string()), &steps, &tracks).unwrap();
+        let p = study_params(&s, &name, Some(&id.to_string()), &steps, &tracks, &[], &[]).unwrap();
         s.execute("motion.study", &p).unwrap();
         s.execute("parameters.change", &json!({"name": "swing", "expression": "90 deg"})).unwrap();
         s.execute("parameters.change", &json!({"name": "stroke", "expression": "30 mm"})).unwrap();
@@ -1733,7 +1958,6 @@ mod tests {
         h.frame();
         assert_eq!(h.app.session.revision, rev_after);
     }
-
     #[test]
     fn track_insert_and_remove_point_keep_segment_easings_and_curves_aligned() {
         use solidcraft_engine::doc::motion::StudyEasing;
@@ -1779,5 +2003,111 @@ mod tests {
         assert_eq!(tr.curves, vec![Some("30 deg + t * 30 deg".into())]);
         tr.remove_point(10);
         assert!(tr.easings.is_empty() && tr.curves.is_empty());
+    }
+
+    #[test]
+    fn motion_study_preview_swaps_config_geometry_and_restores_on_close() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "span", "expression": "50 mm"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Frame"})).unwrap();
+        h.app.run("solid.box", json!({"length": "span", "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let extra = h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 20, 0]})).unwrap();
+        let extra_id = extra["feature"].as_u64().unwrap();
+        let extra_name = h.app.session.doc.features.iter().find(|f| f.id == extra_id).unwrap().name.clone();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let frame_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("Frame:")).unwrap().id;
+        h.app.run("occurrence.ground", json!({"occurrence": frame_id, "grounded": true})).unwrap();
+        h.app
+            .run(
+                "joint.create",
+                json!({
+                    "type": "revolute",
+                    "name": "Hinge",
+                    "a": {"occurrence": "Frame:1", "face": [5, 5, 10]},
+                    "b": {"occurrence": "Arm:1", "face": [5, 5, 10]}
+                }),
+            )
+            .unwrap();
+
+        // Configure two rows with distinct frame sizes and suppressed feature visibility.
+        h.app.run("config.configure", json!({"params": ["span"], "features": [&extra_name]})).unwrap();
+        let suppress_key = format!("suppress:{extra_name}");
+        h.app.run("config.row", json!({"name": "Large", "values": {"param:span": "50 mm", &suppress_key: false}})).unwrap();
+        h.app.run("config.row", json!({"name": "Small", "values": {"param:span": "20 mm", &suppress_key: true}})).unwrap();
+        h.app.run("config.activate", json!({"row": "Large"})).unwrap();
+
+        h.app
+            .run(
+                "motion.study",
+                json!({
+                    "name": "Resize",
+                    "steps": 50,
+                    "keys": [{"joint": "Hinge", "points": [[0, 0], [50, 90]]}],
+                    "configs": [{"step": 0, "config": "Small"}, {"step": 50, "config": "Large"}]
+                }),
+            )
+            .unwrap();
+
+        let world_bounds = |app: &SolveApp| {
+            let w = crate::open_meshing::shown_world(app);
+            let max_x = w.bodies.iter().filter_map(|b| b.body.exact_bounds().ok()).map(|b3| b3.max.x).fold(f64::NEG_INFINITY, f64::max);
+            (w.bodies.len(), max_x)
+        };
+        let (live_count, live_max_x) = world_bounds(&h.app);
+        assert_eq!(live_count, 3);
+        assert!((live_max_x - 50.0).abs() < 1e-6, "live doc should be Large (50 mm), got {live_max_x}");
+
+        h.app.start("motion.study");
+        {
+            let k = &mut h.app.dialog.as_mut().unwrap().kind;
+            let Kind::Motion(mo) = k else { panic!("no Motion Study dialog") };
+            preset(&h.app.session, mo, &json!({"study": "Resize"})).unwrap();
+        }
+        h.frame();
+
+        // Step 0 previews Small: 20 mm body mesh and suppressed extra body without mutating live doc.
+        let (small_count, small_max_x) = world_bounds(&h.app);
+        assert_eq!(small_count, 2, "Small config suppresses Extra body");
+        assert!((small_max_x - 20.0).abs() < 1e-6, "expected 20 mm Small preview, got {small_max_x}");
+        assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Large"));
+        assert!(h.app.session.pending_moves.is_empty());
+
+        // Step 50 swaps back to Large geometry and unsuppresses Extra body.
+        {
+            let Kind::Motion(Mo::MotionStudy { step, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else {
+                panic!("no Motion Study dialog");
+            };
+            *step = 50.0;
+        }
+        h.frame();
+        let (large_count, large_max_x) = world_bounds(&h.app);
+        assert_eq!(large_count, 3, "Large config unsuppresses Extra body");
+        assert!((large_max_x - 50.0).abs() < 1e-6, "expected 50 mm Large preview, got {large_max_x}");
+
+        // Scrubbing back to step 0 hits the Small cache cleanly.
+        {
+            let Kind::Motion(Mo::MotionStudy { step, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else {
+                panic!("no Motion Study dialog");
+            };
+            *step = 0.0;
+        }
+        h.frame();
+        assert_eq!(world_bounds(&h.app).0, 2);
+        let Kind::Motion(Mo::MotionStudy { preview, .. }) = &h.app.dialog.as_ref().unwrap().kind else {
+            panic!("no Motion Study dialog");
+        };
+        assert_eq!(preview.states.len(), 2, "expected cached Small and Large states");
+
+        // Closing restores live viewport world and clears preview state.
+        crate::dialogs::cancel(&mut h.app);
+        assert!(preview_world(&h.app).is_none());
+        assert!(preview_doc(&h.app).is_none());
+        let (restored_count, restored_max_x) = world_bounds(&h.app);
+        assert_eq!(restored_count, 3);
+        assert!((restored_max_x - 50.0).abs() < 1e-6);
     }
 }
