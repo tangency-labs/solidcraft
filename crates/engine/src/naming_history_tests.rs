@@ -3,8 +3,9 @@
 //! names, or says it could not. It never quietly attaches to another face, which is what finding
 //! names again by sampling geometry could do.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::Session;
@@ -165,6 +166,57 @@ fn edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there() {
     change(&mut s, "channel_floor", "5 mm");
     assert_eq!(error(&s, "Chamfer"), None);
     assert_eq!(chamfered(&s), [true; 3]);
+}
+
+/// The design of [`edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there`]
+/// (its channel joining the pockets' floors) with its chamfer on one edge only, stored as
+/// `edge_name` and picked at `pick`, opened again.
+fn pocket_chamfer_reopened(edge_name: &str, pick: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, -5], "p1": [9, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12, "name": "Row"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ChannelSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [33, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "ChannelSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Channel"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[18, 0, 5]], "distance": 1, "name": "Chamfer"}));
+    let (block, pocket) = (id(&s, "Block"), id(&s, "Pocket"));
+    let edge_name = edge_name.replace("{block}", &block.to_string()).replace("{pocket}", &pocket.to_string());
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let chamfer = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Chamfer").expect("the chamfer");
+    chamfer["edge_names"] = json!([edge_name]);
+    chamfer["edges"] = json!([pick]);
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// A design saved before #22623 can number pieces of an edge past the last one a build makes
+/// now: where a boolean left a counterbore's rim in fifteen pieces, each named for the top and
+/// the counterbore's wall and told apart only by a number along where they lie, the boolean now
+/// merges what it cut apart and leaves fewer, and a chamfer saved on piece 14 found no edge.
+/// Three pocket edges between the block's front wall and the floor a channel joins stand in for
+/// the rim's pieces here: a chamfer saved on edge `~7` of them, picked partway along the middle
+/// pocket's edge, chamfers that edge, the one its pick lies on, and no other. A pick on none of
+/// them, or on an edge between other faces, says nothing, and the chamfer asks for its edge again.
+#[test]
+fn a_numbered_edge_past_the_last_piece_is_the_piece_its_pick_lies_on() {
+    let chamfered = |s: &Session| [6.0, 17.0, 30.0].map(|x| !solid_at(s, [x, 0.2, 4.8]));
+    let saved = "F{block}:side:l1|F{pocket}:top~7";
+
+    let s = pocket_chamfer_reopened(saved, [17.0, 0.0, 5.0]);
+    assert_eq!(error(&s, "Chamfer"), None);
+    assert_eq!(chamfered(&s), [false, true, false]);
+
+    // Between the pockets, on the front wall's top edge (another pair of faces), and in the
+    // middle of the front wall (on no edge): nothing tells which piece was meant.
+    for pick in [[12.0, 0.0, 10.0], [12.0, 0.0, 7.0]] {
+        let s = pocket_chamfer_reopened(saved, pick);
+        assert!(reselect(&s, "Chamfer").is_some_and(|name| name.ends_with("~7")), "{pick:?}: {:?}", error(&s, "Chamfer"));
+        assert_eq!(chamfered(&s), [false; 3], "{pick:?}");
+    }
 }
 
 #[test]
@@ -1032,6 +1084,143 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
     let (com, cylinders) = lid_rounds(&turned, &[]);
     assert!((com - 20.453).abs() < 1e-3, "centre of mass z {com}");
     assert!(at_z(&cylinders, 18.59), "{cylinders:?}");
+}
+
+/// #23819: a placement of another body cannot change which saved lid edge is rounded.
+#[test]
+fn an_unrelated_body_mirror_does_not_disable_a_saved_rounds_repick() {
+    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let (expected, _) = lid_rounds(&base, &[]);
+    for before in [44, 45] {
+        let mut script = base.clone();
+        let commands = script["commands"].as_array_mut().unwrap();
+        let at = commands.iter().position(|c| c["params"]["feature"]["id"] == before).unwrap();
+        commands.insert(
+            at,
+            json!({"command": "timeline.add", "params": {"feature": {
+            "centred": true, "corner": [200.0, 0.0, 5.0], "height": "10", "id": 90,
+            "length": "10", "name": "Dummy", "operation": "new_body", "body_names": ["Dummy"],
+            "suppressed": false, "type": "box", "width": "10"}}}),
+        );
+        commands.insert(
+            at + 1,
+            json!({"command": "timeline.add", "params": {"feature": {
+            "bodies": ["Dummy"], "body_names": ["Dummy (2)"], "features": [], "id": 91,
+            "name": "DummyMirror", "plane": {"name": "YZ", "type": "origin"}, "suppressed": false, "type": "mirror"}}}),
+        );
+        let (actual, _) = lid_rounds(&script, &[]);
+        // The disjoint dummy and its copy contribute no material to Lid: its exact mass
+        // moment and volume, hence their ratio, must equal the run without those bodies.
+        assert!((actual - expected).abs() < 1e-9, "before {before}: {actual} != {expected}");
+    }
+}
+
+/// A placement of the picked body still overrides a saved box that happens not to change.
+#[test]
+fn the_lids_own_move_still_disables_a_saved_rounds_repick() {
+    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let (expected, _) = lid_rounds(&base, &[]);
+    let mut turned = lid_round_at(&base, "F44:side:l1|F44:top#2", [0.0, -37.1, 23.4]);
+    let commands = turned["commands"].as_array_mut().unwrap();
+    let at = commands.iter().position(|c| c["params"]["feature"]["id"] == 45).unwrap();
+    commands.insert(
+        at,
+        json!({"command": "timeline.add", "params": {"feature": {
+        "bodies": ["Lid"], "id": 50, "name": "TurnLid", "translate": ["0", "0", "0"], "rotate_axis": [0.0, 1.0, 0.0],
+        "origin": ["0", "0", "20.4 mm"], "angle": "180 deg", "suppressed": false, "type": "move"}}}),
+    );
+    let (actual, _) = lid_rounds(&turned, &[]);
+    // Rotation about z=20.4 maps each mass element's z to 40.8-z, so its centroid
+    // is the reflection of the base run's top round when the stored name follows the body.
+    assert!((actual - (40.8 - expected)).abs() < 1e-9, "{actual} != {}", 40.8 - expected);
+}
+
+/// A rod (radius 3 about y 15, z 10, from x 10 to 30) through a plate joined over it, from z 8 to
+/// 12: the plate's extrude has a start offset, so both its caps are `top`, and they border faces of
+/// the same features, so they are told apart only by where they lie (`#1` at z 8, `#2` at z 12),
+/// as are the rod's side above the plate and below it. Each cap meets the rod's side along two
+/// lines (`~1`, `~2`, at y 15 -/+ sqrt(5)); the upper cap meets only the side above the plate. A
+/// round on the upper cap's line at y 15 + sqrt(5) (its middle at x 20), as built now ("Round").
+/// Returns the session, the plate's and the round's feature ids.
+fn rod_through_offset_plate() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "RodSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 10], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RodSketch", "distance": 20, "start_offset": 10, "name": "Rod", "body_name": "Part"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PlateSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "PlateSketch", "distance": 4, "start_offset": 8, "operation": "join", "targets": ["Part"], "name": "Plate"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [rod_line(1.0)], "radius": 1, "name": "Round"}));
+    let (plate, round) = (id(&s, "Plate"), id(&s, "Round"));
+    (s, plate, round)
+}
+
+/// The middle of the line where the rod of [`rod_through_offset_plate`] leaves the plate's upper
+/// cap, on the side of `side` (+1: y 15 + sqrt(5), -1: y 15 - sqrt(5)).
+fn rod_line(side: f64) -> [f64; 3] {
+    [20.0, 15.0 + side * 5f64.sqrt(), 12.0]
+}
+
+/// The design of [`rod_through_offset_plate`] saved with its round's edge stored as `edge_name`
+/// and picked at `pick`, opened again.
+fn rod_round_reopened(s: &Session, edge_name: &str, pick: [f64; 3]) -> Session {
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").expect("the round");
+    round["edge_names"] = json!([edge_name]);
+    round["edges"] = json!([pick]);
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// #22418: a design saved by a build that numbered an extrude's two like-named caps the other way
+/// round (the flange of #18324, saved by 0.43.0, whose two `bottom` caps trade numbers since
+/// #21762) stores a round on the upper cap's edge with the lower cap's number. The lower cap does
+/// not meet the face on the edge's other side, so that name finds no edge at all, where #22230's
+/// name found the other cap's edge. On the body it was picked on, the pick, on the one edge named
+/// alike but for its faces' numbers, decides; a pick on an edge named otherwise (the other line,
+/// `~1` for `~2`) still asks for the edge again.
+#[test]
+fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
+    let (mut s, plate, round) = rod_through_offset_plate();
+    assert_eq!(error(&s, "Round"), None);
+    let stored = s.doc.find_feature("Round").unwrap().edge_names.first().cloned().unwrap_or_default();
+    let (upper, lower) = (format!("F{plate}:top#2"), format!("F{plate}:top#1"));
+    assert!((stored.starts_with(&format!("{upper}|")) || stored.contains(&format!("|{upper}~"))) && stored.ends_with("~2"), "{stored}");
+    // Rounded on the upper cap's line, not the lower's: a point 0.05 from the line along the
+    // bisector of the corner, which the round (radius 1) fills out to 1 / sin(half) - 1, about
+    // 0.095. The rod's wall leaves the cap leaning back over the rod at acos(2 / 3) to the cap's
+    // plane (its normal there is (sqrt(5), 2) / 3 in y, z), so the corner outside it opens
+    // 180 deg - acos(2 / 3). The lower cap's line is the mirror image in z 10.
+    let half = (std::f64::consts::PI - (2.0f64 / 3.0).acos()) / 2.0;
+    let [x, y, z] = rod_line(1.0);
+    let (up, down) = ([x, y + 0.05 * half.cos(), z + 0.05 * half.sin()], [x, y + 0.05 * half.cos(), 20.0 - z - 0.05 * half.sin()]);
+    let rounded = |s: &Session| solid_at(s, up) && !solid_at(s, down);
+    assert!(rounded(&s), "{:?}", names(&s, "Part"));
+    assert!(names(&s, "Part").iter().any(|(n, _)| *n == format!("F{round}:blend({stored})")), "{:?}", names(&s, "Part"));
+    // Before the round (the edge it rounds still there), no edge has the name with the lower
+    // cap's number.
+    let saved = stored.replacen(&format!("{upper}|"), &format!("{lower}|"), 1).replacen(&format!("|{upper}~"), &format!("|{lower}~"), 1);
+    assert_ne!(saved, stored);
+    run(&mut s, "timeline.roll_to", json!({"feature": "Plate"}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Part"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    let edge_names: Vec<&str> = edges["edges"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(edge_names.contains(&stored.as_str()) && !edge_names.contains(&saved.as_str()), "{saved} in {edge_names:?}");
+
+    // Saved with the lower cap's number, picked on the edge: the round is on that edge again.
+    let reopened = rod_round_reopened(&s, &saved, rod_line(1.0));
+    assert_eq!(error(&reopened, "Round"), None);
+    assert!(rounded(&reopened), "{:?}", names(&reopened, "Part"));
+    assert!(has_volume(&reopened, "Part", volume_of(&s, "Part")), "{} {}", volume_of(&reopened, "Part"), volume_of(&s, "Part"));
+
+    // The same name picked on the other line (`~1`): named otherwise, so the pick does not decide.
+    let elsewhere = rod_round_reopened(&s, &saved, rod_line(-1.0));
+    assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(saved.as_str()));
 }
 
 /// The volumes of the design's bodies, by name.

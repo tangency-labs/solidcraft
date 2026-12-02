@@ -3,6 +3,7 @@
 //! mesh keeps an edge from a point to itself; the face's outline still closes into one profile.
 
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use super::*;
 
@@ -43,9 +44,13 @@ fn a_sketch_on_either_end_of_a_rounded_loft_takes_the_whole_face() {
     }
 }
 
-/// #17016: the report's cyclic C2 fit splines have twelve loft wall faces. A 1 mm
-/// round at the cylinder's foot crosses the narrow top face's two neighbouring joints.
-/// Replaying the commands keeps the actual spline solve, loft and geometry pick in scope.
+/// #17016: a 1 mm round at the foot of a cylinder joined to the report's loft through six cyclic
+/// C2 fit splines. Replaying the commands keeps the actual spline solve, loft and geometry pick
+/// in scope. The loft's wall used to be twelve faces, one per span, meeting in creases, and the
+/// round crossed two of their joints; each spline is now one curve for the loft (#17014), so the
+/// wall is one face: 1 wall, 2 caps, the cylinder's side and its top are 5 faces (16 before:
+/// twelve walls in place of one). A round crossing joints between narrow wall faces is no longer
+/// tested here: this loft has none.
 #[test]
 fn a_cylinder_foot_round_on_the_reported_six_section_loft_builds() {
     let mut s = Session::default();
@@ -101,14 +106,14 @@ fn a_cylinder_foot_round_on_the_reported_six_section_loft_builds() {
     let state = s.model.state();
     let body = &state.body("LoftBody").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
-    assert_eq!(body.face_count(), 16, "the reported loft and boss must retain twelve wall faces");
+    assert_eq!(body.face_count(), 5, "one loft wall, two caps, the cylinder's side and top");
     drop(state);
     run(&mut s, "solid.fillet", json!({"edges": [[6, 0, 33]], "radius": 1, "name": "Foot", "body": "LoftBody"}));
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
     let body = &state.body("LoftBody").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
-    assert!(body.face_count() > 16, "the round must add its own faces");
+    assert!(body.face_count() > 5, "the round must add its own faces");
     // A concave foot round fills the gap between its two supports.
     assert!(volume(&mut s) > before);
     let bytes = crate::io::write_design_container(&s.doc).unwrap();

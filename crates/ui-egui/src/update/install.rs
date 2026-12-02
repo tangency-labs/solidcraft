@@ -15,15 +15,17 @@
 //!   install adds `ALLUSERS=2 MSIINSTALLPERUSER=1`, so the update stays in the user's own context.
 //! - Windows portable `.zip` / standalone `.exe`: the running `solidcraft.exe` is renamed to
 //!   `solidcraft.exe.old` (Windows allows renaming a running executable), the new one takes its
-//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start.
+//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
+//!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
+//!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
 //! - macOS: the `.dmg` is verified and opened; the user drags the app to Applications. The
 //!   bundle is never replaced in place from the background.
 //! - Flatpak, Snap, `.deb`, `.rpm`, `.tar.gz`: never replaced; the window shows the command.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -44,7 +46,7 @@ const MAX_UNZIPPED: u64 = 1 << 30;
 
 /// The host's HTTPS download to a file: calls `progress(done, total)` as it goes and stops when
 /// that returns false.
-pub type HttpDownload = Arc<dyn Fn(&str, &Path, &dyn Fn(u64, Option<u64>) -> bool) -> Result<(), FetchError> + Send + Sync>;
+pub use solidcraft_engine::plugin::github::HttpDownload;
 
 /// How an installation is updated in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +57,8 @@ pub enum Method {
     Msi { per_user: bool },
     /// Swap the running executable (at this path) for the portable zip's one.
     PortableZip(PathBuf),
-    /// Swap the running executable (at this path) for the downloaded `.exe`.
+    /// Swap the running executable (at this path) for the downloaded `.exe`, or for the
+    /// `solidcraft.exe` in the downloaded portable zip.
     Exe(PathBuf),
     /// Open the downloaded disk image.
     Dmg,
@@ -160,7 +163,7 @@ impl Progress {
     pub fn message(&self) -> String {
         let selected = self.selected.lock().unwrap_or_else(|e| e.into_inner());
         match selected.as_ref() {
-            None => solidcraft_ui_text::tr("update.refresh_checking").to_string(),
+            None => tr!("update.refresh_checking").to_string(),
             Some((release, fallback)) => solidcraft_ui_text::format(
                 if *fallback { "update.refresh_fallback" } else { "update.refresh_selected" },
                 &[("version", release.version())],
@@ -299,6 +302,17 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
             std::fs::rename(package, target).map_err(|e| format!("replacing {}: {e}", target.display()))?;
             Ok(Outcome::Restart(target.clone()))
         }
+        Method::Exe(exe) if is_zip(package) => {
+            let new = sibling(exe, ".new")?;
+            if !unzip_one(package, "solidcraft.exe", &new)? {
+                return Err("the portable zip has no solidcraft.exe".into());
+            }
+            let _ = std::fs::remove_file(package);
+            swap(exe, &new).inspect_err(|_| {
+                let _ = std::fs::remove_file(&new);
+            })?;
+            Ok(Outcome::Restart(exe.clone()))
+        }
         Method::Exe(exe) => {
             swap(exe, package)?;
             Ok(Outcome::Restart(exe.clone()))
@@ -367,6 +381,12 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
     // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
     let _ = std::fs::remove_file(&old);
     Ok(())
+}
+
+/// Whether `path` starts like a zip archive (an `.exe` starts with `MZ`).
+fn is_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"PK\x03\x04"
 }
 
 /// Copy the zip entry whose file name is `name` (in any folder) to `to`. False: no such entry.

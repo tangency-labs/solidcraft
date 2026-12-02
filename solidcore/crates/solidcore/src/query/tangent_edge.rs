@@ -160,22 +160,26 @@
 //! `max over the arc of u . k` is bounded twice: from below by the arc's two ends (their
 //! enclosures' lower ends), or by `|k_p|` (`k_p` the projection of `k` on the arc's plane)
 //! where `k_p`'s direction is proved inside the arc; from above by `|k|` unless `k_p`'s
-//! direction is proved outside the arc, and then by the two ends. A piece whose lower bound
-//! times `d` is at least 1 is a fold; one whose upper bound times `d` is below 1 is regular;
-//! any other is halved, at most `MAX_TUBE_HALVINGS` times and to at most `MAX_TUBE_PIECES`
-//! pieces an edge, and is undecided past them. A piece whose normals or speed are not proved
-//! non-zero has no bound and is halved likewise. Where the normals are within rounding of one
-//! line (`1 - g^2`, `g = u_a . u_c`, not proved positive), the arc is short only if `g` is proved
-//! positive: then its ends plus `|k| sqrt(1 - g^2)` bound it from above; else (the normals near
+//! direction is proved outside the arc, and then by the two ends (never past `|k|`). A piece
+//! whose lower bound times `d` is at least 1 is a fold; one whose upper bound times `d` is below
+//! 1 is regular; any other is halved, at most `MAX_TUBE_HALVINGS` times and to at most
+//! `MAX_TUBE_PIECES` pieces an edge, and is undecided past them. `u . k <= |k|` for every unit
+//! `u`, so the upper bound `|k|` needs neither the normals nor a blend's margin: a piece where
+//! a use's normal is not read or not proved non-zero over it (its enclosure too wide: a ball's
+//! net is of degree 42 along a cubic edge), or where a blend's margin is not bounded or too wide
+//! for its arc, keeps `|k|` with no lower bound, and is regular where `d |k| < 1`. A piece whose
+//! speed is not proved non-zero has no bound and is halved likewise. Where the normals are
+//! within rounding of one line (`1 - g^2`, `g = u_a . u_c`, not proved positive), the arc is
+//! short only if `g` is proved positive: then its ends plus `|k| sqrt(1 - g^2)` bound it from above; else (the normals near
 //! opposite, the arc near a half circle) only `|k|` does. The normals are the face uses' on
 //! the side of the edge use the offset builds from (their mates' turned round, when the edge's
 //! first use is on the other side). A blend's net only approximates its definition: where a
 //! use carries a margin `m` (the angle within which its definition's normal lies of its net's,
 //! as above), every point of the definition's arc lies within `2 m / (cos(theta / 2) - m)` of
 //! the net's arc (`cos(theta / 2) = sqrt((1 + g) / 2)`, the arcs matched by their chords'
-//! points), so both bounds widen by `|k|` times that; a piece whose margin is too loose is
-//! halved, and one whose definition is not enclosed is undecided. A fold names the largest radius at which the
-//! tube is proved not to fold (only the tube: other defects can appear at or near it):
+//! points), so both bounds widen by `|k|` times that; a piece whose margin is too loose, and
+//! not regular by `|k|`, is halved, and one whose definition is not enclosed, and not regular by
+//! `|k|`, is undecided. A fold names the largest radius at which the tube is proved not to fold (only the tube: other defects can appear at or near it):
 //! with `L` the largest lower bound over the pieces proved to fold, no radius past `U = 1 / L`
 //! is regular (the tube folds there on that piece), and `U <= d`; the same decision is run at
 //! `U (1 - 2^-j)` for `j` = 8 down to 1, and the first proved regular is named, none if none is.
@@ -2751,14 +2755,16 @@ pub enum TubeRegularity {
 }
 
 /// `[lower, upper]` of `max over the arc of u . k` on the piece `s` of the edge, times the
-/// sign: `None` where it has no bound (a speed or a normal not proved non-zero, or an
-/// evaluation that failed). Module docs.
+/// sign, with a blend's `margin` (`None` where it is not bounded over the piece): `None` where
+/// the edge's derivatives are not enclosed or its speed is not proved non-zero; `(-inf, |k|)`
+/// where only `|k|` bounds it (the margin not bounded, a use's normal not read or not proved
+/// non-zero, or a blend's arc too wide for its margin). Module docs.
 fn tube_bounds(
     cn: &NurbsCurve,
     pair: &Pair,
     sigma: Ivl,
     s: Ivl,
-    margin: f64,
+    margin: Option<f64>,
 ) -> Option<(f64, f64)> {
     let one = Ivl::from(1.0);
     let ders = curve_derivs_over(cn, s, 2, None).ok()?;
@@ -2772,11 +2778,20 @@ fn tube_bounds(
     // k = (c'' - (c'' . c') c' / |c'|^2) / |c'|^2
     let along = dot(c2, c1) / speed2;
     let kv = scale(sub3(c2, scale(c1, along)), one / speed2);
-    let fa = pair.a.f(s).ok()?;
-    let fc = pair.c.f(s).ok()?;
+    let kmag = norm(kv);
+    // every unit u has u . k <= |k|, on the net's arc and on a blend's definition's alike: that
+    // upper bound needs neither the normals nor the margin, so a piece without them keeps it,
+    // with no lower bound (module docs)
+    let unbounded_below = Some((f64::NEG_INFINITY, kmag.hi));
+    let Some(margin) = margin else {
+        return unbounded_below;
+    };
+    let (Ok(fa), Ok(fc)) = (pair.a.f(s), pair.c.f(s)) else {
+        return unbounded_below;
+    };
     let (na, nc) = (norm(fa), norm(fc));
     if !na.is_positive() || !nc.is_positive() {
-        return None;
+        return unbounded_below;
     }
     let ua = scale(fa, sigma / na);
     let uc = scale(fc, sigma / nc);
@@ -2785,25 +2800,25 @@ fn tube_bounds(
     let det = one - g * g;
     let ends_lo = ea.lo.max(ec.lo);
     let ends_hi = ea.hi.max(ec.hi);
-    let kmag = norm(kv);
     // a blend's definition arc lies within `widen / |k|` of its net's (module docs)
     let widen = if margin > 0.0 {
         let half = (one + g) * Ivl::from(0.5);
         if !half.is_positive() {
-            return None;
+            return unbounded_below;
         }
         let w = half.sqrt() - Ivl::from(margin);
         if !w.is_positive() {
-            return None;
+            return unbounded_below;
         }
         (Ivl::from(2.0 * margin) / w * Ivl::from(kmag.hi)).hi
     } else {
         0.0
     };
+    // and no upper bound is past |k|
     let widened = |(lo, hi): (f64, f64)| {
         Some((
             (Ivl::from(lo) - Ivl::from(widen)).lo,
-            (Ivl::from(hi) + Ivl::from(widen)).hi,
+            (Ivl::from(hi) + Ivl::from(widen)).hi.min(kmag.hi),
         ))
     };
     if !det.is_positive() {
@@ -2813,7 +2828,7 @@ fn tube_bounds(
             return widened((ends_lo, (Ivl::from(ends_hi.max(0.0)) + rest).hi));
         }
         // the normals near opposite: the arc is near a half circle, and may hold k's direction
-        return widened((ends_lo, kmag.hi.max(ends_hi)));
+        return widened((ends_lo, kmag.hi));
     }
     // k_p = alpha u_a + beta u_c, its direction inside the arc where both are positive
     let alpha = (ea - g * ec) / det;
@@ -2861,23 +2876,18 @@ fn tube_run(
             k.check_cancelled(OP)?;
         }
         count += 1;
-        // a blend's margin over the piece (module docs): none for other faces
-        let margin = if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        // a blend's margin over the piece (module docs): none for other faces; where it is not
+        // bounded only |k| bounds the piece, and where it is not enclosed no halving helps
+        let (margin, enclosed) = if pair.a.definition.is_some() || pair.c.definition.is_some() {
             match pair.margin(k, a, z)? {
-                Margin::Bounded(m) => Some(m),
-                Margin::Loose => None,
-                Margin::NotEnclosed => {
-                    if regular_only {
-                        return Ok(TubeRun::Undecided);
-                    }
-                    undecided = true;
-                    continue;
-                }
+                Margin::Bounded(m) => (Some(m), true),
+                Margin::Loose => (None, true),
+                Margin::NotEnclosed => (None, false),
             }
         } else {
-            Some(0.0)
+            (Some(0.0), true)
         };
-        let bounds = margin.and_then(|m| tube_bounds(cn, pair, sigma, Ivl::new(a, z), m));
+        let bounds = tube_bounds(cn, pair, sigma, Ivl::new(a, z), margin);
         match bounds {
             Some((lo, _)) if (di * Ivl::from(lo)).lo >= 1.0 => {
                 if regular_only {
@@ -2887,6 +2897,12 @@ fn tube_run(
                 least = least.max(lo);
             }
             Some((_, hi)) if (di * Ivl::from(hi)).hi < 1.0 => {}
+            _ if !enclosed => {
+                if regular_only {
+                    return Ok(TubeRun::Undecided);
+                }
+                undecided = true;
+            }
             _ => {
                 let m = 0.5 * (a + z);
                 if depth < MAX_TUBE_HALVINGS

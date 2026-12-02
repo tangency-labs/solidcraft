@@ -1307,6 +1307,7 @@ pub(crate) fn make_face_with_curve_owners_at_vertices(
         &mut ed::NotifyState::from_env(env),
         &mut out,
         true,
+        false,
     )?;
     Ok(out)
 }
@@ -1401,6 +1402,46 @@ fn make_face_with_curves_impl(
         state,
         &mut out,
         true,
+        false,
+    )?;
+    Ok(out)
+}
+
+/// [`make_face_with_curves`] with strict vertex matching (`0.0` extra tolerance on top of
+/// `vertex_tolerance(v)`, i.e. `zone_tol` rather than `2 * zone_tol`), so valid narrow faces
+/// whose edges lie in `(zone_tol, 2 * zone_tol]` do not collapse adjacent vertices.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_face_with_curves_strict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    input: FaceCurvesInput,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    orientation: OrientType,
+    crv_on_surf: Option<bool>,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<NewFace> {
+    let mut transfer = p6::FaceSurfaceTransfer::new(surface);
+    let mut out = NewFace::default();
+    make_face_with_curves_transfer_impl(
+        k,
+        b,
+        region,
+        input,
+        &mut transfer,
+        uv_domain,
+        orientation,
+        crv_on_surf,
+        this_face,
+        &[],
+        false,
+        &mut Vec::new(),
+        &mut ed::NotifyState::from_env(env),
+        &mut out,
+        true,
+        true,
     )?;
     Ok(out)
 }
@@ -1436,6 +1477,7 @@ pub(crate) fn make_face_with_curves_transfer(
         &mut ed::NotifyState::from_env(env),
         out,
         false,
+        false,
     )
 }
 
@@ -1456,6 +1498,7 @@ fn make_face_with_curves_transfer_impl(
     state: &mut ed::NotifyState<'_>,
     out: &mut NewFace,
     legacy: bool,
+    strict_vertex_tol: bool,
 ) -> Result<()> {
     curve_owners.clear();
     let FaceCurvesInput {
@@ -1674,7 +1717,16 @@ fn make_face_with_curves_transfer_impl(
                     index,
                     distance: 0.0,
                 },
-                _ => find_first_vertex_within_tol_to_pnt(b, &vertices, start_pt, zone_tol)?,
+                // With `strict_vertex_tol`, pass `0.0` so `find_first_vertex_within_tol_to_pnt`
+                // compares against `vertex_tolerance(v)` (`zone_tol`) rather than `2 * zone_tol`,
+                // keeping valid edges in `(zone_tol, 2 * zone_tol]` from collapsing onto adjacent
+                // vertices.
+                _ => find_first_vertex_within_tol_to_pnt(
+                    b,
+                    &vertices,
+                    start_pt,
+                    if strict_vertex_tol { 0.0 } else { zone_tol },
+                )?,
             };
             if !vertices.is_empty() && !m.found {
                 if m.distance < zone_tol * LOOP_GAP_ZONES {
@@ -1723,7 +1775,12 @@ fn make_face_with_curves_transfer_impl(
                     distance: 0.0,
                 }
             } else {
-                find_first_vertex_within_tol_to_pnt(b, &vertices, end_pt, zone_tol)?
+                find_first_vertex_within_tol_to_pnt(
+                    b,
+                    &vertices,
+                    end_pt,
+                    if strict_vertex_tol { 0.0 } else { zone_tol },
+                )?
             };
             if jj + 1 == n && !me.found {
                 if me.distance < zone_tol * 100.0 {

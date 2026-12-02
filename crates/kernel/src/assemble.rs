@@ -10,6 +10,8 @@
 //! and holes clockwise there; [`Assembly::finish`] stores them relative to the surface's natural
 //! normal, as the record does.
 
+use std::collections::BTreeMap;
+
 use solidcore_ops::pcurve::{EdgeUse, pcurves_within};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{
@@ -74,6 +76,8 @@ pub(crate) struct Assembly {
     pub edges: Vec<AEdge>,
     /// `None`: a face taken away.
     pub faces: Vec<Option<AFace>>,
+    /// Vertex loops by face, each with its original position among the face's loops.
+    vertex_loops: BTreeMap<usize, Vec<(usize, u32)>>,
     /// The source's regions, by shell index (shells keep their indices; a shell left with no
     /// face is dropped).
     regions: Vec<Region>,
@@ -93,7 +97,17 @@ impl Assembly {
     /// assembly are the record's). Only face shells: a record with wire or vertex shells is not
     /// rebuilt here.
     pub(crate) fn from_record(b: &Brep) -> Result<Assembly> {
+        let assembly = Self::keeping_vertex_loops(b)?;
+        if !assembly.vertex_loops.is_empty() {
+            return Err(invalid("a vertex loop"));
+        }
+        Ok(assembly)
+    }
+
+    /// Take a record apart for an edit that preserves vertex loops on surviving faces.
+    pub(crate) fn keeping_vertex_loops(b: &Brep) -> Result<Assembly> {
         let mut faces: Vec<Option<AFace>> = vec![None; b.faces.len()];
+        let mut vertex_loops: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
         for (s, shell) in b.shells.iter().enumerate() {
             let Shell::Faces { faces: uses, wires } = shell else { return Err(invalid("a wire or vertex shell")) };
             if !wires.is_empty() {
@@ -102,8 +116,14 @@ impl Assembly {
             for of in uses {
                 let f = b.faces.get(of.face as usize).ok_or_else(|| invalid("face reference"))?;
                 let mut loops = Vec::with_capacity(f.loops.len());
-                for l in &f.loops {
-                    let Loop::Edges { edges } = l else { return Err(invalid("a vertex loop")) };
+                for (position, l) in f.loops.iter().enumerate() {
+                    let edges = match l {
+                        Loop::Edges { edges } => edges,
+                        Loop::Vertex { vertex } => {
+                            vertex_loops.entry(of.face as usize).or_default().push((position, *vertex));
+                            continue;
+                        }
+                    };
                     let mut lp: Vec<AUse> = edges.iter().map(|u| AUse { edge: u.edge, forward: u.forward, given: Some(u.pcurve.clone()) }).collect();
                     // Stored about the natural normal; the assembly sees loops from outside.
                     if !of.forward {
@@ -142,7 +162,22 @@ impl Assembly {
                 of: Vec::new(),
             })
             .collect();
-        Ok(Assembly { tolerance: b.tolerance, vertices: b.vertices.clone(), edges, faces, regions: b.regions.clone(), shells: b.shells.len() })
+        Ok(Assembly {
+            tolerance: b.tolerance,
+            vertices: b.vertices.clone(),
+            edges,
+            faces,
+            vertex_loops,
+            regions: b.regions.clone(),
+            shells: b.shells.len(),
+        })
+    }
+
+    /// Move the vertex loops of a face into the face it joined.
+    pub(crate) fn move_vertex_loops(&mut self, from: usize, into: usize) {
+        if let Some(loops) = self.vertex_loops.remove(&from) {
+            self.vertex_loops.entry(into).or_default().extend(loops);
+        }
     }
 
     /// A new vertex at `p`.
@@ -366,13 +401,16 @@ impl Assembly {
         let on = nurbs.as_ref().unwrap_or(&f.surface);
         let pcurves = pcurves_within(on, &uses, self.tolerance, kept).map_err(|e| invalid(format!("face {i}: {e}")))?;
         let domain = domain_of(on, &pcurves, kept).ok_or_else(|| invalid(format!("face {i}: no parameter box")))?;
-        let stored = loops
-            .iter()
-            .zip(&pcurves)
-            .map(|(l, pc)| Loop::Edges {
-                edges: l.iter().zip(pc).map(|(u, pcurve)| OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.clone() }).collect(),
-            })
-            .collect();
+        let mut edge_loops = loops.iter().zip(&pcurves).map(|(l, pc)| Loop::Edges {
+            edges: l.iter().zip(pc).map(|(u, pcurve)| OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.clone() }).collect(),
+        });
+        let mut stored = Vec::new();
+        for &(position, vertex) in self.vertex_loops.get(&i).into_iter().flatten() {
+            let preceding = position.saturating_sub(stored.len());
+            stored.extend(edge_loops.by_ref().take(preceding));
+            stored.push(Loop::Vertex { vertex });
+        }
+        stored.extend(edge_loops);
         Ok(Face { nurbs, surface: f.surface.clone(), domain, loops: stored })
     }
 }

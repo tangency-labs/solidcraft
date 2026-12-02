@@ -112,7 +112,20 @@ form_case!(scale, "sketch.scale", ["Factor"]);
 form_case!(offset, "sketch.offset", ["Direction", "Distance", "Instances"]);
 form_case!(mirror, "sketch.mirror", []);
 form_case!(move_copy, "sketch.move", ["Position", "Angle"]);
-form_case!(rectangular_pattern, "sketch.pattern.rectangular", ["Quantity", "Spacing", "Alignment", "Quantity 2", "Spacing 2", "Alignment 2"]);
+form_case!(
+    rectangular_pattern,
+    "sketch.pattern.rectangular",
+    [
+        "ui.pattern_distance_type",
+        "ui.quantity",
+        "ui.spacing",
+        "pattern.alignment",
+        "ui.pattern_distance_type_2",
+        "ui.quantity_2",
+        "ui.spacing_2",
+        "pattern.alignment_2"
+    ]
+);
 form_case!(circular_pattern, "sketch.pattern.circular", ["Quantity", "Total angle", "Alignment"]);
 form_case!(fillet, "sketch.fillet", ["Radius"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
@@ -174,7 +187,7 @@ fn equation_curve_window_gives_the_variable_its_ranges_unit() {
     *start = "a".into();
     *end = "3 * a".into();
     h.settle();
-    let handle = format!("dialog:{}", solidcraft_ui_text::tr("ui.equation_variable_unit"));
+    let handle = format!("dialog:{}", solidcraft_ui_text::tr_by_id("ui.equation_variable_unit"));
     h.step(&json!({"click": {"handle": handle}})).unwrap();
     h.settle();
     let Some(Kind::SketchModify(Mod::Equation { range_unit, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("no equation window") };
@@ -698,17 +711,17 @@ fn rectangular_pattern_quantity_arrows_keep_both_directions_within_the_copy_limi
         other => panic!("not a sketch pattern window: {other:?}"),
     };
     let (one, _) = counts(&h);
-    h.step(&json!({"click":{"handle":"dialog:Quantity 2 up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity_2 up"}})).unwrap();
     assert_eq!(counts(&h), (one.clone(), "2".into()));
     if let Some(Kind::SketchModify(Mod::PatternRect { count, count2, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         (*count, *count2) = ("250".into(), "2".into());
     }
     h.frames(2);
     // 250 × 2 is the 500 copies a sketch pattern makes at most.
-    h.step(&json!({"click":{"handle":"dialog:Quantity up"}})).unwrap();
-    h.step(&json!({"click":{"handle":"dialog:Quantity 2 up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity up"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity_2 up"}})).unwrap();
     assert_eq!(counts(&h), ("250".into(), "2".into()));
-    h.step(&json!({"click":{"handle":"dialog:Quantity down"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.quantity down"}})).unwrap();
     assert_eq!(counts(&h), ("249".into(), "2".into()));
 }
 
@@ -1381,4 +1394,95 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     assert!(h.app.dialog.is_none());
     let (text, _, error) = h.app.status.clone().expect("Project says what it added");
     assert!(!error && text.contains("8 curves"), "{text}");
+}
+
+/// When the Sketch Palette is in Construction mode, Project starts with Construction ticked.
+/// Unticking it projects normal geometry without changing the palette's Construction mode.
+#[test]
+fn project_dialog_starts_with_construction_from_palette_and_override_produces_normal() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    crate::sketch_palette::set_mode(&mut h.app, 1);
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+
+    let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
+    assert!(matches!(d.kind, Kind::SketchProject { construction: true, .. }), "starts ticked in Construction mode");
+
+    // Unticking Construction overrides this projection only; the palette stays in Construction mode.
+    h.step(&json!({"click":{"handle":"dialog:Construction"}})).unwrap();
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchProject { construction: false, .. }));
+    assert_eq!(crate::sketch_palette::mode(&h.app), 1, "palette stays in Construction mode");
+
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| !c.construction), "explicitly unticked Construction makes normal curves");
+    assert_eq!(crate::sketch_palette::mode(&h.app), 1, "palette still in Construction mode after OK");
+    crate::sketch_palette::set_mode(&mut h.app, 0);
+}
+
+/// Switching the Sketch Palette line mode while Project or Intersect is open updates the
+/// dialog's Construction checkbox to match.
+#[test]
+fn project_and_intersect_dialogs_follow_palette_line_mode_changes() {
+    for (cmd, body) in [("sketch.project", "Plate"), ("sketch.intersect", "Post")] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":body})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+        crate::sketch_palette::set_mode(&mut h.app, 1);
+        h.app.session.selection = vec![Sel::Body { name: body.into() }];
+        h.app.start(cmd);
+        h.frames(4);
+
+        let is_construction = |app: &crate::SolveApp| match &app.dialog.as_ref().unwrap().kind {
+            Kind::SketchProject { construction, .. } | Kind::SketchIntersect { construction, .. } => *construction,
+            other => panic!("unexpected dialog {other:?}"),
+        };
+        assert!(is_construction(&h.app), "{cmd}: starts ticked when palette is Construction");
+
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+        assert!(!is_construction(&h.app), "{cmd}: unticks when palette switches to Normal");
+
+        crate::sketch_palette::set_mode(&mut h.app, 1);
+        assert!(is_construction(&h.app), "{cmd}: ticks when palette switches back to Construction");
+
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+
+        let sketch = h.app.session.active_sketch.expect("sketch stays active");
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        assert!(!sk.curves.is_empty(), "{cmd}: curves created");
+        assert!(sk.curves.iter().all(|c| !c.construction), "{cmd}: Normal mode produces normal curves");
+    }
+}
+
+/// Centerline mode still turns projected lines into centerlines (#9945), although the Project
+/// dialog always sends its Construction checkbox.
+#[test]
+fn project_in_centerline_mode_makes_centerlines() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    crate::sketch_palette::set_mode(&mut h.app, 2);
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| c.centerline), "Centerline mode makes the projected lines centerlines: {:?}", sk.curves);
+    crate::sketch_palette::set_mode(&mut h.app, 0);
 }

@@ -7,6 +7,8 @@
 //! |-------------------------------------------------------|--------------------------------|
 //! | [`intersect_curves`], [`CurveIntersections`]          | `SmApiIntersectCurves`         |
 //! | [`curve_crossings`]                                   | (not upstream)                 |
+//! | [`curve_contacts`], [`CurveContacts`]                 | (not upstream)                 |
+//! | `crossings_with_kind` (private)                       | (not upstream)                 |
 //! | [`curve_plane_crossings`]                             | (not upstream)                 |
 //! | [`curve_plane_section`], [`PlaneSection`]             | (not upstream)                 |
 //! | [`intersect_surfaces`]                                | `SmApiIntersectSurfaces`       |
@@ -101,7 +103,7 @@ const OP_CURVE_FACE: &str = "intersect::api_intersectors::intersect_curve_face";
 const OP_CURVE_BREP: &str = "intersect::api_intersectors::intersect_curve_brep";
 
 /// `SmApiIntersectCurves`' fixed tolerance (`dTol`).
-const CURVE_TOLERANCE: f64 = 0.001;
+pub(crate) const CURVE_TOLERANCE: f64 = 0.001;
 
 /// `SmApiIntersectFaces`' and `SmApiIntersectBreps`' angle tolerance (`dAngTol`, degrees).
 const ANGLE_TOLERANCE_DEG: f64 = 20.0;
@@ -210,6 +212,86 @@ pub fn curve_crossings(
     along: Option<Vec3>,
     tolerance: f64,
 ) -> Result<Vec<(f64, f64)>> {
+    Ok(
+        crossings_with_kind(k, curve1, interval1, curve2, interval2, along, tolerance)?
+            .into_iter()
+            .map(|(t1, t2, _)| (t1, t2))
+            .collect(),
+    )
+}
+
+/// Not upstream: where `curve1` over `interval1` and `curve2` over `interval2` meet within
+/// `tolerance`, as [`curve_crossings`] finds them, told apart: the points where they meet (a
+/// crossing, or a touch the curve intersection places where they are nearest and proves is
+/// their only contact there), each by its parameter on both curves, in their order along
+/// `curve1`; and the stretches the intersection keeps as ranges (an overlap, or a contact it
+/// cannot tell from one), each by its two ends' parameters on both curves. A point at either
+/// end of a stretch is the stretch's.
+///
+/// # Errors
+///
+/// Those of [`curve_crossings`].
+pub fn curve_contacts(
+    k: &Kernel,
+    curve1: &Curve,
+    interval1: &Extent1d,
+    curve2: &Curve,
+    interval2: &Extent1d,
+    tolerance: f64,
+) -> Result<CurveContacts> {
+    let mut contacts = CurveContacts::default();
+    let mut points = Vec::new();
+    for (t1, t2, end) in
+        crossings_with_kind(k, curve1, interval1, curve2, interval2, None, tolerance)?
+    {
+        match end {
+            None => points.push((t1, t2)),
+            Some(end) => contacts.stretches.push([(t1, t2), end]),
+        }
+    }
+    // a point at either end of a stretch is the stretch's (at its start the crossings
+    // already merged it)
+    let mut ends = Vec::new();
+    for &[_, (e1, e2)] in &contacts.stretches {
+        ends.push((curve1.evaluate_point(k, e1)?, curve2.evaluate_point(k, e2)?));
+    }
+    for (t1, t2) in points {
+        let (p1, p2) = (curve1.evaluate_point(k, t1)?, curve2.evaluate_point(k, t2)?);
+        if !ends
+            .iter()
+            .any(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance)
+        {
+            contacts.points.push((t1, t2));
+        }
+    }
+    Ok(contacts)
+}
+
+/// [`curve_contacts`]'s answer: the points where two curves meet and the stretches where they
+/// run together, by their parameters on both curves (`(t1, t2)`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CurveContacts {
+    /// The points, in their order along the first curve.
+    pub points: Vec<(f64, f64)>,
+    /// Each stretch's start and end.
+    pub stretches: Vec<[(f64, f64); 2]>,
+}
+
+/// A crossing by its parameters on both curves, with the end of its range where it starts one.
+type Crossing = (f64, f64, Option<(f64, f64)>);
+
+/// [`curve_crossings`]'s crossings, each with the end of its range where the intersection
+/// found it as the start of one (also where a point and a range's start are one place), `None`
+/// for a point.
+fn crossings_with_kind(
+    k: &Kernel,
+    curve1: &Curve,
+    interval1: &Extent1d,
+    curve2: &Curve,
+    interval2: &Extent1d,
+    along: Option<Vec3>,
+    tolerance: f64,
+) -> Result<Vec<Crossing>> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(SolidError::invalid_input(
             OP_CROSSINGS,
@@ -246,20 +328,31 @@ pub fn curve_crossings(
     )?;
     let mut found = Vec::new();
     for sol in solutions.as_slice() {
-        found.push((sol.start.param(0)?, sol.start.param(1)?));
+        let end = if sol.solution_type == SolutionType::RangeOfValues {
+            Some((sol.end.param(0)?, sol.end.param(1)?))
+        } else {
+            None
+        };
+        found.push((sol.start.param(0)?, sol.start.param(1)?, end));
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // a closed curve's seam is met at both its ends: one crossing, at the first
-    let mut out: Vec<(f64, f64)> = Vec::new();
+    // a closed curve's seam is met at both its ends: one crossing, at the first. A place met
+    // as a point and as a range's start (within the tolerance on both curves) is the range's,
+    // whichever sorted first: an overlap's end is not a touch
+    let mut out: Vec<Crossing> = Vec::new();
     let mut kept: Vec<(Point3, Point3)> = Vec::new();
-    for (t1, t2) in found {
+    for (t1, t2, end) in found {
         let (p1, p2) = (c1.evaluate_point(k, t1)?, c2.evaluate_point(k, t2)?);
         let seen = kept
             .iter()
-            .any(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance);
-        if !seen {
+            .position(|(q1, q2)| p1.distance(*q1) <= tolerance && p2.distance(*q2) <= tolerance);
+        if let Some(first) = seen.and_then(|i| out.get_mut(i)) {
+            if first.2.is_none() {
+                first.2 = end;
+            }
+        } else {
             kept.push((p1, p2));
-            out.push((t1, t2));
+            out.push((t1, t2, end));
         }
     }
     Ok(out)
@@ -1536,6 +1629,39 @@ mod tests {
             .map(|p| Point3::new(p[0], p[1], p[2]))
             .collect();
         Curve::from(crate::primitive::api_curves::create_curve(&points).unwrap())
+    }
+
+    /// Two segments of one line that overlap from x = 4 to x = 10 meet in one stretch, by both
+    /// its ends, and in no point (the points at the stretch's ends are the stretch's); two
+    /// segments that cross at (5, 0, 0) meet in that one point and no stretch.
+    #[test]
+    fn curve_contacts_tell_points_from_stretches() {
+        let k = Kernel::default();
+        let a = curve(&[[0., 0., 0.], [3., 0., 0.], [7., 0., 0.], [10., 0., 0.]]);
+        let b = curve(&[[4., 0., 0.], [7., 0., 0.], [11., 0., 0.], [14., 0., 0.]]);
+        let (ia, ib) = (a.natural_interval(), b.natural_interval());
+        let met = curve_contacts(&k, &a, &ia, &b, &ib, 1e-6).unwrap();
+        assert!(met.points.is_empty(), "{met:?}");
+        assert_eq!(met.stretches.len(), 1, "{met:?}");
+        let [(s1, _), (e1, _)] = met.stretches[0];
+        let (s, e) = (
+            a.evaluate_point(&k, s1).unwrap(),
+            a.evaluate_point(&k, e1).unwrap(),
+        );
+        let mut xs = [s.x, e.x];
+        xs.sort_by(f64::total_cmp);
+        assert!(
+            (xs[0] - 4.0).abs() < 1e-6 && (xs[1] - 10.0).abs() < 1e-6,
+            "{xs:?}"
+        );
+
+        let c = curve(&[[5., -5., 0.], [5., -2., 0.], [5., 2., 0.], [5., 5., 0.]]);
+        let ic = c.natural_interval();
+        let met = curve_contacts(&k, &a, &ia, &c, &ic, 1e-6).unwrap();
+        assert!(met.stretches.is_empty(), "{met:?}");
+        assert_eq!(met.points.len(), 1, "{met:?}");
+        let p = a.evaluate_point(&k, met.points[0].0).unwrap();
+        assert!(p.distance(Point3::new(5., 0., 0.)) < 1e-6, "{p:?}");
     }
 
     /// Two curves in planes 4 apart meet nowhere in space; seen along the planes' normal they

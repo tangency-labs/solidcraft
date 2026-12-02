@@ -28,13 +28,13 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, dashed: &mut bool, tolerance: &mu
             }
         });
     });
-    crate::ui_kit::text(ui, app.tr("dxf.zero"), crate::ui_kit::Text::Note("zero"));
+    crate::ui_kit::text(ui, tr!(app, "dxf.zero"), crate::ui_kit::Text::Note("zero"));
     // DxfOrigin sets the zero point the same way.
     let zero_locked = app.policy.locks("view_dxf_zero");
     crate::policy::row_below(ui, zero_locked, |ui| {
         ui.vertical(|ui| {
             for (value, key, label) in [(false, "zero_target", "dxf.zero_target"), (true, "zero_origin", "dxf.zero_origin")] {
-                let r = crate::ui_kit::list_picker(ui, key, app.tr(label), *zero_origin == value);
+                let r = crate::ui_kit::list_picker(ui, key, app.tr_by_id(label), *zero_origin == value);
                 crate::scenario::publish_handle(&format!("dialog:dxf:{key}"), r.rect.center());
                 if r.clicked() && !zero_locked {
                     *zero_origin = value;
@@ -42,7 +42,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, dashed: &mut bool, tolerance: &mu
             }
         });
     });
-    crate::ui_kit::text(ui, app.tr("dxf.zero_help"), crate::ui_kit::Text::Note("zero help"));
+    crate::ui_kit::text(ui, tr!(app, "dxf.zero_help"), crate::ui_kit::Text::Note("zero help"));
     // DxfTolerance sets the tolerance the same way.
     crate::policy::row_below(ui, app.policy.locks("view_dxf_tolerance"), |ui| {
         form_row(ui, "dxf.tolerance", |ui| {
@@ -57,7 +57,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, dashed: &mut bool, tolerance: &mu
     );
     crate::ui_kit::text(ui, app.tr_label("dxf.tolerance_help"), crate::ui_kit::Text::Note("tolerance"));
     if !crate::viewport::section_planes(app).is_empty() {
-        crate::ui_kit::text(ui, app.tr("dxf.sectioned"), crate::ui_kit::Text::Note("sectioned"));
+        crate::ui_kit::text(ui, tr!(app, "dxf.sectioned"), crate::ui_kit::Text::Note("sectioned"));
     }
 }
 
@@ -224,7 +224,7 @@ mod tests {
         h.frames(3);
         h.app.start("file.export_view_dxf");
         h.frames(3);
-        let note = h.app.tr("dxf.sectioned").to_string();
+        let note = tr!(h.app, "dxf.sectioned").to_string();
         assert!(h.widget(&note).is_some(), "the dialog says the view is exported cut");
         export_to(&mut h, "cut.dxf");
         let (lo, hi) = entity_bounds(&std::fs::read_to_string(h.dir.join("cut.dxf")).unwrap());

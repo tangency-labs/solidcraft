@@ -65,3 +65,50 @@ fn infinite_mode_draws_infinite_lines() {
     let c = sk.curves.get(sk.curve_index(&id).unwrap()).unwrap();
     assert!(c.infinite && c.construction, "{c:?}");
 }
+
+/// Where each whole dash of the drawn line starts, as a distance along the line from its first
+/// defining point (0, 0): the scene's dashing of every drawn piece, cut to the view.
+fn dash_starts(h: &Harness) -> (Vec<f64>, f64) {
+    let rect = h.app.viewport.rect.unwrap();
+    let proj = projection(&h.app, rect);
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let i = ss.sketch.curve_index("inf").unwrap();
+    let unit = solidcraft_engine::view::grid_step(h.app.cam.half_height()).0;
+    let dash = 0.3 * unit;
+    let mut starts = Vec::new();
+    for part in super::curve_parts(&ss.sketch, i, &ss.plane, &proj, 1.0) {
+        let phase = crate::sketch_display::dash_phase(&ss.sketch, i, &ss.plane, &part);
+        for (a, b) in crate::viewport::sketch_segments(&part, 1, unit, phase) {
+            // `a` is where the dash begins in the direction the line is drawn.
+            // A dash cut short by the view's edge is not whole; it starts at the edge.
+            if (a.dist(b) - dash).abs() < 1e-6 * unit {
+                starts.push(ss.plane.to_local(a).x);
+            }
+        }
+    }
+    starts.sort_by(f64::total_cmp);
+    (starts, unit)
+}
+
+#[test]
+fn its_dashes_stay_put_on_the_line_while_the_view_pans() {
+    let mut h = short_infinite_line();
+    let (before, unit) = dash_starts(&h);
+    let period = 0.5 * unit;
+    assert!(before.len() > 4, "{before:?}");
+    // Pan by a distance that is no whole number of dash periods along the line.
+    let (right, up, _) = h.app.cam.basis();
+    h.app.cam.target += right * (period * 3.37) + up * (period * 1.21);
+    h.settle();
+    let (after, unit_after) = dash_starts(&h);
+    assert_eq!(unit, unit_after, "a pan must not change the dash length");
+    // Every whole dash starts a whole number of periods from the line's point, either way it is
+    // drawn, so a dash seen before and after the pan is in the same place on the line.
+    for s in before.iter().chain(&after) {
+        let off = s.rem_euclid(period).min(period - s.rem_euclid(period));
+        assert!(off < 1e-6 * unit, "dash at {s} is {off} off the pattern (period {period})");
+    }
+    let shared = before.iter().filter(|s| after.iter().any(|t| (*s - t).abs() < 1e-6 * unit)).count();
+    assert!(shared > 2, "the pan must keep dashes it still shows where they were: {before:?} vs {after:?}");
+}

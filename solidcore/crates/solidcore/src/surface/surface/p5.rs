@@ -1906,6 +1906,19 @@ impl Surface {
             remove_uv_trim_curves_of: core::mem::take(&mut st.trims),
         };
 
+        // Not upstream (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic`,
+        // where only one of the two is analytic, only it covers (an extension of the other
+        // is no surface of the part)
+        let only = if k.caches.cover_spline_by_analytic.get() {
+            match (self.is_analytic()?, other.is_analytic()?) {
+                (true, false) => Some(false),
+                (false, true) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let may = |covering_is_other: bool| only.is_none_or(|o| o == covering_is_other);
         let is_plane = |s: &Self| matches!(s.kind(), SurfaceKind::Plane(_));
         // SM_CAST_PTR(SmBSplineSurface, ..): every kind derived from it (a plane, tried
         // before, a cone, sphere, torus or surface of revolution or extrusion)
@@ -1916,31 +1929,35 @@ impl Surface {
         // Favor SmPlanes:
         if is_plane(self) {
             tried0 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                false,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(false)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    false,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, false));
             }
         }
         if is_plane(other) {
             tried1 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                true,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(true)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    true,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, true));
             }
         }
@@ -1948,31 +1965,35 @@ impl Surface {
         // Next look for bilinear.
         if !tried0 && self.is_bilinear(k) {
             tried0 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                false,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(false)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    false,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, false));
             }
         }
         if !tried1 && other.is_bilinear(k) {
             tried1 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                true,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(true)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    true,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, true));
             }
         }
@@ -1980,31 +2001,35 @@ impl Surface {
         // Next, favor SmBSplineSurfaces.
         if !tried0 && is_bspline(self)? {
             tried0 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                false,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(false)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    false,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, false));
             }
         }
         if !tried1 && is_bspline(other)? {
             tried1 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                true,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(true)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    true,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, true));
             }
         }
@@ -2012,32 +2037,36 @@ impl Surface {
         // No special cases.
         if !tried0 {
             tried0 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                false,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(false)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    false,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, false));
             }
         }
         let _ = tried0;
         if !tried1 {
             tried1 = true;
-            if try_cover(
-                k,
-                &mut st,
-                self,
-                other,
-                true,
-                tol,
-                want_merged,
-                &mut context,
-            )? {
+            if may(true)
+                && try_cover(
+                    k,
+                    &mut st,
+                    self,
+                    other,
+                    true,
+                    tol,
+                    want_merged,
+                    &mut context,
+                )?
+            {
                 return Ok(done(&mut st, true));
             }
         }

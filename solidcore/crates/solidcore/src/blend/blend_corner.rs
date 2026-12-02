@@ -86,6 +86,7 @@ pub mod separate_ends;
 pub mod setback;
 pub mod support_ball;
 pub mod swept;
+pub mod tight_corner;
 
 const OP_CLASSIFY: &str = "blend::blend_corner::classify";
 const OP_EXACT: &str = "blend::blend_corner::exact_mitre_curve";
@@ -252,6 +253,10 @@ pub enum BlendCornerEvent {
     /// the seam onto the cylinder until it touches the third face: a torus and the corner
     /// ball's sphere ([`support_ball`]).
     SupportBall,
+    /// Not the fork's (#17346 / solidcore#2546): a Join flanking a tighter same-convexity
+    /// vertical corner cylinder (`r < R`) between two planar walls square to the base plane,
+    /// bridged by an exact `TightCorner` rational biquadratic patch ([`tight_corner`]).
+    TightCornerJoin,
 }
 
 /// `SmBlendEnd` (the fork's 53c47b8): how an End ends, chosen when the corner is made.
@@ -270,6 +275,12 @@ pub enum BlendEnd {
     /// `SM_BEND_AT_SMOOTH` (smlib 41a39ec): its edge runs on tangentially into an edge not
     /// blended, cut square to the edge there ([`end`]).
     AtSmooth,
+    /// Not the fork's: an End on its end face whose rail on one
+    /// face never reaches that face's side edge (the side edge dips towards the round and
+    /// turns back short of the rail, so the round run on past the vertex would never leave
+    /// the part through the end face). Cut square to its edge at the vertex, with the cap
+    /// of `AtSmooth` ([`end::cap_end_whose_rail_misses_side_edge`]).
+    Capped,
 }
 
 /// `SmBlendTurn`: a Turn's two modes.
@@ -334,7 +345,13 @@ impl BlendCorner {
     /// section ([`FilletCorner::make_join_topology`]).
     #[must_use]
     pub fn is_join(self) -> bool {
-        self.event == BlendCornerEvent::Join || self.is_cliff_join()
+        self.event == BlendCornerEvent::Join || self.is_cliff_join() || self.is_tight_corner_join()
+    }
+
+    /// Whether this Join flanks a tight-corner bridge ([`tight_corner`]; #17346 / solidcore#2546).
+    #[must_use]
+    pub fn is_tight_corner_join(self) -> bool {
+        self.event == BlendCornerEvent::TightCornerJoin
     }
 
     /// Whether the shared section lies on the continued supports at a tangent cliff.
@@ -353,6 +370,15 @@ impl BlendCorner {
     #[must_use]
     pub fn is_end_on_end_face(self) -> bool {
         self.event == BlendCornerEvent::End && self.end == BlendEnd::OnEndFace
+    }
+
+    /// An End cut by a plane through its vertex, whose patch is that cap
+    /// ([`FilletCorner::end_cap`](crate::blend::fillet_corner::p3::FilletCorner::end_cap)):
+    /// at a smooth vertex, or where a rail never reaches its side edge ([`BlendEnd::Capped`]).
+    #[must_use]
+    pub fn has_end_cap(self) -> bool {
+        self.event == BlendCornerEvent::End
+            && matches!(self.end, BlendEnd::AtSmooth | BlendEnd::Capped)
     }
 
     /// `IsClosedJoin` (the fork's 543d25a): a Join of one closed blended edge meeting
@@ -663,7 +689,7 @@ pub(crate) fn foot_on_surface(
 
 /// `sm_BernsteinProduct21`: the product of two polynomials in Bernstein form on [0, 1], of
 /// degrees 2 (`q`) and 1 (`l`): the cubic's Bernstein coefficients.
-fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
+pub(crate) fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
     [
         q[0] * l[0],
         (q[0] * l[1] + 2.0 * q[1] * l[0]) / 3.0,
@@ -679,7 +705,7 @@ fn foot(p: Point3, plane: &BlendQuadric) -> Point3 {
 
 /// A rational B-spline of one span (`SmBSplineCurve::CreateCanonical`, end
 /// multiplicities `degree + 1` on `knots`).
-fn rational_span(
+pub(crate) fn rational_span(
     dim: u64,
     degree: usize,
     points: &[Point3],

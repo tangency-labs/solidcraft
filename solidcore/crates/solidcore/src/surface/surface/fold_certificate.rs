@@ -10,6 +10,7 @@
 //! | [`certify_no_fold`]   | none     |
 //! | [`FoldCertificate`]   | none     |
 //! | [`NotProvedReason`]   | none     |
+//! | `NetNormals` (crate)  | none     |
 //!
 //! **What is proved.** A fold of the continuation is where its normal `N = Du x Dv`
 //! vanishes (the map stops being an immersion there), or where `N` reverses across the
@@ -43,6 +44,10 @@
 //! cell wide) only the computed `N . d >= -E` is shown: a zero of `N` there (an
 //! even-order zero of `N . d` up to `1 / 16` of a cell off the face, for one), or a
 //! reversal within `2 E`, is not excluded.
+//!
+//! **The normal's angle.** The same polynomial normals, in a cone per piece, give
+//! `NetNormals` (for `query::face_normal_angle`): a proved interval of the angle between a
+//! direction and a B-spline net's normal over a domain (see its docs).
 //!
 //! **What is not proved.** That the continuation does not come back over the face
 //! without folding (a revolution swept past a full turn, a sheet curling round onto
@@ -105,6 +110,7 @@ use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
@@ -680,8 +686,23 @@ fn net_certificate(
     extra: f64,
     split_v: bool,
 ) -> Result<FoldCertificate> {
-    let centre = domain.evaluate(0.5, 0.5);
-    let not = |reason| FoldCertificate::NotProved { uv: centre, reason };
+    match form_of(nurb, extra, split_v)? {
+        Ok(form) => certify_pieces(k, &form, natural, domain),
+        Err(reason) => Ok(FoldCertificate::NotProved {
+            uv: domain.evaluate(0.5, 0.5),
+            reason,
+        }),
+    }
+}
+
+/// The polynomial pieces' data ([`Form`]) of the NURBS net `nurb`, `extra` and `split_v` as
+/// in [`net_certificate`]; why not, where the net has none here.
+fn form_of(
+    nurb: &NlSurface,
+    extra: f64,
+    split_v: bool,
+) -> Result<core::result::Result<Form, NotProvedReason>> {
+    let not = Err;
     let (p, q) = (nurb.p(), nurb.q());
     let mut rational = false;
     let mut net_size = 0.0_f64;
@@ -847,7 +868,7 @@ fn net_certificate(
         c0_lines,
         split_v,
     };
-    certify_pieces(k, &form, natural, domain)
+    Ok(Ok(form))
 }
 
 /// A rectangle `[x0, x1] x [y0, y1]` of STEP parameters.
@@ -1286,6 +1307,342 @@ fn certify_pieces(
     Ok(FoldCertificate::Proved)
 }
 
+/// The half angle (radians) below which a piece of [`NetNormals::interval`] is not split
+/// further: its cone is then within this of the piece's own normals.
+pub(crate) const FINE_ANGLE: f64 = 0.02;
+
+/// The most times a piece of [`NetNormals`] is split (a span's piece is then `1 / 256` of
+/// it across).
+const ANGLE_SPLITS: usize = 8;
+
+/// The operation path of [`NetNormals`]' cancel polls.
+const OP_ANGLE: &str = "surface::fold_certificate::NetNormals";
+
+/// The least `N . a` a piece's cone is read from: below it a coefficient is near the
+/// subnormal range, where the rounding bounds above do not hold.
+const LEAST_ALONG: f64 = f64::MIN_POSITIVE / f64::EPSILON;
+
+/// A B-spline net's normals `Du x Dv` in cones, piece by piece, for the angle between them
+/// and a direction (`query::face_normal_angle`). The net is first scaled by a power of two
+/// to its largest magnitude in `[1, 2)`: exact, a rational net's surface is unchanged and a
+/// polynomial net is scaled about the origin, so every normal keeps its direction and sense;
+/// a net stored far below or above 1 (a homogeneous net scaled by a tiny weight) then has no
+/// normal coefficient that underflows or overflows. On a piece, the normal's components are
+/// the polynomials [`normal_on`] gives, each coefficient within its bound `E`
+/// ([`Net::bounds`]) of the exact one. With `a` the unit direction of the computed normal at
+/// the piece's centre, every exact normal `N` of the piece has `N . a >= m` (the least
+/// coefficient of `N . a` less its `E`) and `|N x a| <= P` (each component of `N x a` is `N`
+/// dotted with a vector of `a`'s components, bounded by its largest coefficient magnitude
+/// plus its `E`; their length taken as the largest times the length of the quotients, so no
+/// square underflows), so it lies within `h = atan(P / m)` of `a` when `m > 0` (the tangent
+/// of the angle between `N` and `a` is `|N x a| / N . a`). A normal that vanishes on a piece
+/// (a pole, a collapsed side) has no such `m`: no cone, nothing proved.
+pub(crate) struct NetNormals {
+    form: Form,
+}
+
+/// A [`Form`]'s patch intervals, and the pieces of a domain cut at them.
+struct Spans {
+    u: Vec<[f64; 2]>,
+    v: Vec<[f64; 2]>,
+}
+
+impl Spans {
+    fn of(form: &Form) -> Self {
+        Self {
+            u: form
+                .patches
+                .iter()
+                .filter_map(|c| c.first().map(|p| p.u))
+                .collect(),
+            v: form
+                .patches
+                .first()
+                .map(|c| c.iter().map(|p| p.v).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// `domain` cut at the spans' ends; empty for a domain not finite or of no width.
+    fn rects(&self, domain: &Extent2d) -> Vec<Rect> {
+        let (lo, hi) = (domain.min(), domain.max());
+        if !(lo.x.is_finite()
+            && lo.y.is_finite()
+            && hi.x.is_finite()
+            && hi.y.is_finite()
+            && above(hi.x, lo.x)
+            && above(hi.y, lo.y))
+        {
+            return Vec::new();
+        }
+        let ubreaks: Vec<f64> = self.u.iter().flat_map(|s| *s).collect();
+        let vbreaks: Vec<f64> = self.v.iter().flat_map(|s| *s).collect();
+        let mut out = Vec::new();
+        for x in cuts(lo.x, hi.x, &ubreaks) {
+            for y in cuts(lo.y, hi.y, &vbreaks) {
+                out.push(Rect { x, y });
+            }
+        }
+        out
+    }
+
+    /// The cone of the normals on the piece `r` ([`piece_cone`]); `None` where none is
+    /// proved (no patch, a weight not proved positive, a normal not proved away from 0).
+    fn cone(&self, form: &Form, r: &Rect, b: &Binomials) -> Result<Option<(Vec3, f64)>> {
+        let m = r.centre();
+        let Some(patch) = form
+            .patches
+            .get(span_of(&self.u, m.x))
+            .and_then(|col| col.get(span_of(&self.v, m.y)))
+        else {
+            return Ok(None);
+        };
+        let Some(n) = normal_on(form, patch, r, b)? else {
+            return Ok(None);
+        };
+        piece_cone(form, &n, b)
+    }
+}
+
+impl Rect {
+    /// Whether it holds `uv` (closed).
+    fn holds(&self, uv: Point2) -> bool {
+        (self.x[0]..=self.x[1]).contains(&uv.x) && (self.y[0]..=self.y[1]).contains(&uv.y)
+    }
+}
+
+impl NetNormals {
+    /// The normals of the NURBS net `nurb` ([`NetNormals`]); `extra` bounds, per coefficient,
+    /// how far the net may be from the exact net of the surface (as in [`net_certificate`]),
+    /// `split_v` whether the normal depends on `v` ([`Form::split_v`]). `None` where the net
+    /// has no form here ([`form_of`]): a 2D net, a weight not positive, degrees too high, a
+    /// coefficient not finite or of no size.
+    ///
+    /// # Errors
+    ///
+    /// Those of the scaled net's construction and the Bezier extraction.
+    pub(crate) fn of(nurb: &NlSurface, extra: f64, split_v: bool) -> Result<Option<Self>> {
+        let mut size = 0.0_f64;
+        for row in nurb.rows() {
+            for c in row {
+                if c.z == NOZ {
+                    return Ok(None);
+                }
+                let w = if c.w == NOW { 0.0 } else { c.w.abs() };
+                size = size.max(c.x.abs()).max(c.y.abs()).max(c.z.abs()).max(w);
+            }
+        }
+        // `2^-e` for `size` in `[2^e, 2^(e + 1))`, from the biased exponent
+        let biased = (size.to_bits() >> 52) & 0x7ff;
+        if !(size.is_finite() && (1..=2045).contains(&biased) && extra.is_finite()) {
+            return Ok(None);
+        }
+        let scale = f64::from_bits((2046 - biased) << 52);
+        let rows = nurb
+            .rows()
+            .map(|row| {
+                row.iter()
+                    .map(|c| {
+                        let w = if c.w == NOW { NOW } else { c.w * scale };
+                        CPoint::new(c.x * scale, c.y * scale, c.z * scale, w)
+                    })
+                    .collect()
+            })
+            .collect();
+        let scaled = NlSurface::new(
+            rows,
+            nurb.p(),
+            nurb.q(),
+            nurb.u_knots().to_vec(),
+            nurb.v_knots().to_vec(),
+        )?;
+        // the scaling is exact but for a coefficient it takes below the normal range
+        let extra = extra * scale + f64::MIN_POSITIVE;
+        Ok(form_of(&scaled, extra, split_v)?
+            .ok()
+            .map(|form| Self { form }))
+    }
+
+    /// Whether the unit `outward` runs against `Du x Dv` at `uv`, a point of `domain`
+    /// (`outward` the face's outward normal there, up to its rounding): the piece of
+    /// `domain` that holds `uv`, quartered towards it until its cone is no wider than
+    /// [`FINE_ANGLE`], at most [`ANGLE_SPLITS`] times, holds `Du x Dv` at `uv` within its
+    /// half angle of its axis `a`, so `outward . a` is near `+1` or `-1`: its sign is the
+    /// sense. `None` where no cone is proved there, or `|outward . a|` is not above a half.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation, and those of the pieces' constructions.
+    pub(crate) fn reversed_at(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        uv: Point2,
+        outward: Vec3,
+    ) -> Result<Option<bool>> {
+        let b = Binomials::new();
+        let spans = Spans::of(&self.form);
+        let Some(mut r) = spans.rects(domain).into_iter().find(|r| r.holds(uv)) else {
+            return Ok(None);
+        };
+        for depth in 0..=ANGLE_SPLITS {
+            k.check_cancelled(OP_ANGLE)?;
+            if let Some((a, h)) = spans.cone(&self.form, &r, &b)? {
+                if h <= FINE_ANGLE || depth == ANGLE_SPLITS {
+                    let along = a.dot(outward);
+                    return Ok((along.is_finite() && along.abs() > 0.5).then_some(along < 0.0));
+                }
+            }
+            let Some(next) = r.splits(true).into_iter().find(|q| q.holds(uv)) else {
+                return Ok(None);
+            };
+            r = next;
+        }
+        Ok(None)
+    }
+
+    /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between the
+    /// unit `d` and the normal `Du x Dv` (its opposite when `reversed`) at every point of
+    /// `domain`: the hull of the pieces' intervals, each the angle between the piece's axis
+    /// (in that sense) and `d`, rounded down and up, less and plus its half angle. The domain
+    /// is cut at the patches' spans; a piece is split (quartered, or halved across the
+    /// generator where the normal does not depend on `v`) while no cone is proved, or while
+    /// its half angle is above [`FINE_ANGLE`] and its interval would widen the hull so far,
+    /// at most [`ANGLE_SPLITS`] times. `None` for a domain or direction not finite, a piece
+    /// of the last split without a cone, or past the work bound.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation, and those of the pieces' constructions.
+    pub(crate) fn interval(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        reversed: bool,
+        d: Vec3,
+    ) -> Result<Option<[f64; 2]>> {
+        if !(d.x.is_finite() && d.y.is_finite() && d.z.is_finite()) {
+            return Ok(None);
+        }
+        let form = &self.form;
+        let b = Binomials::new();
+        let spans = Spans::of(form);
+        let mut stack: Vec<(Rect, usize)> =
+            spans.rects(domain).into_iter().map(|r| (r, 0)).collect();
+        if stack.is_empty() {
+            return Ok(None);
+        }
+        let pi = core::f64::consts::PI;
+        let (mut lo, mut hi) = (pi, 0.0_f64);
+        let mut work = 0_usize;
+        while let Some((r, depth)) = stack.pop() {
+            k.check_cancelled(OP_ANGLE)?;
+            work = work.saturating_add(1);
+            if work > form.max_pieces {
+                return Ok(None);
+            }
+            let last = depth >= ANGLE_SPLITS;
+            match spans.cone(form, &r, &b)? {
+                Some((a, h)) => {
+                    let a = if reversed { a * -1.0 } else { a };
+                    let theta = det::atan2(a.cross(d).length(), a.dot(d));
+                    if !theta.is_finite() {
+                        return Ok(None);
+                    }
+                    let up = theta * (1.0 + gamma(8)) + gamma(8) + h;
+                    let down = theta * (1.0 - gamma(8)) - gamma(8) - h;
+                    // a piece that can widen neither end is not split
+                    if last || h <= FINE_ANGLE || (up <= hi && down >= lo) {
+                        hi = hi.max(up);
+                        lo = lo.min(down);
+                    } else {
+                        stack.extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
+                    }
+                }
+                None if last => return Ok(None),
+                None => {
+                    stack.extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
+                }
+            }
+        }
+        Ok(Some([lo.max(0.0), hi.min(pi)]))
+    }
+}
+
+/// The cone about `a`, the unit direction of the computed normal `n` at the piece's
+/// centre, that holds every exact normal of the piece: `(a, h)`, its half angle `h` in
+/// radians below a quarter turn, rounding included ([`NetNormals`]); `None` where none is
+/// proved.
+fn piece_cone(form: &Form, n: &[Net; 3], b: &Binomials) -> Result<Option<(Vec3, f64)>> {
+    let [nx, ny, nz] = n;
+    let a = Vec3::new(
+        nx.v.eval(0.5, 0.5),
+        ny.v.eval(0.5, 0.5),
+        nz.v.eval(0.5, 0.5),
+    );
+    let len = a.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let a = a / len;
+    // the largest exact `|f|` of the net `f`: each coefficient's magnitude plus its bound
+    let largest = |f: &Net| {
+        let mut top = 0.0_f64;
+        for (&x, &e) in f.v.coefficients().iter().zip(&f.bounds(form.levels)) {
+            if !(x.is_finite() && e.is_finite()) {
+                return None;
+            }
+            top = top.max((x.abs() + e) * (1.0 + gamma(1)));
+        }
+        Some(top)
+    };
+    // the least exact `N . a`: each computed coefficient less its bound, and the
+    // subtraction's own rounding
+    let along = Net::combine(n, a, b)?;
+    let mut least = f64::INFINITY;
+    for (&x, &e) in along
+        .v
+        .coefficients()
+        .iter()
+        .zip(&along.bounds(form.levels))
+    {
+        if !(x.is_finite() && e.is_finite()) {
+            return Ok(None);
+        }
+        least = least.min((x - e) - gamma(2) * (x.abs() + e));
+    }
+    // the largest exact `|N x a|`: its components are `N` dotted with exact vectors of
+    // `a`'s components (copies and negations)
+    let mut tops = Vec::new();
+    for v in [
+        Vec3::new(0.0, a.z, -a.y),
+        Vec3::new(-a.z, 0.0, a.x),
+        Vec3::new(a.y, -a.x, 0.0),
+    ] {
+        let Some(top) = largest(&Net::combine(n, v, b)?) else {
+            return Ok(None);
+        };
+        tops.push(top);
+    }
+    // their length, as the largest times the length of the quotients (each at most 1): a
+    // square that underflows is then below the rounding the factor covers
+    let big = tops.iter().copied().fold(0.0_f64, f64::max);
+    let across = if above(big, 0.0) {
+        let s: f64 = tops.iter().map(|&t| (t / big) * (t / big)).sum();
+        big * s.sqrt() * (1.0 + gamma(8))
+    } else {
+        0.0
+    };
+    if !(least.is_finite() && across.is_finite() && above(least, LEAST_ALONG)) {
+        return Ok(None);
+    }
+    let h = det::atan(across / least) * (1.0 + gamma(8)) + gamma(8);
+    if !above(core::f64::consts::FRAC_PI_2, h) {
+        return Ok(None);
+    }
+    Ok(Some((a, h)))
+}
+
 /// Closed-form certificates of the analytic kinds. In their STEP parameters (`u` the
 /// angle about the axis, `v` the latitude, height or minor angle; angles in degrees)
 /// `Du x Dv = lambda(v) n(u, v)` with `n` a normal field that never vanishes:
@@ -1454,5 +1811,164 @@ mod tests {
         assert_eq!(verdict(&net(1e-20, 1.0, 1.0), 10, true), Verdict::Precision);
         assert_eq!(verdict(&net(-1.0, 1.0, 1.0), 10, true), Verdict::Fails);
         assert_eq!(verdict(&net(-1.0, 1.0, 1.0), 10, false), Verdict::Fails);
+    }
+
+    /// The normals of the NURBS net `rows` (homogeneous points), degrees `p`, `q`.
+    fn normals(rows: Vec<Vec<CPoint>>, p: usize, q: usize, uk: &[f64], vk: &[f64]) -> NetNormals {
+        let nurb = NlSurface::new(rows, p, q, uk.to_vec(), vk.to_vec()).unwrap();
+        NetNormals::of(&nurb, 0.0, true).unwrap().unwrap()
+    }
+
+    /// `rows` with every homogeneous coordinate times `s` (a non-rational net's points:
+    /// the net scaled about the origin).
+    fn scaled(rows: &[Vec<CPoint>], s: f64) -> Vec<Vec<CPoint>> {
+        rows.iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| {
+                        let w = if c.w == NOW { NOW } else { c.w * s };
+                        CPoint::new(c.x * s, c.y * s, c.z * s, w)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `2^-e`, exactly.
+    fn two_to_minus(e: u64) -> f64 {
+        f64::from_bits((1023 - e) << 52)
+    }
+
+    /// The paraboloid `z = x^2 + y^2` over `[-a, a]^2`, an exact biquadratic Bezier net
+    /// (normal `Du x Dv = (-2 x, -2 y, 1)`).
+    fn paraboloid(a: f64) -> Vec<Vec<CPoint>> {
+        let xs = [-a, 0.0, a];
+        let zs = [a * a, -a * a, a * a];
+        xs.iter()
+            .zip(zs)
+            .map(|(&x, zx)| {
+                xs.iter()
+                    .zip(zs)
+                    .map(|(&y, zy)| CPoint::new(x, y, zx + zy, NOW))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The paraboloid's normals: from `+z` they turn `0` to `atan(2 a sqrt 2)` (at the
+    /// corners), reversed the same from `-z`; from `+x` a quarter turn less to more
+    /// `atan(2 a)`. Each interval holds its closed form and is within `0.05` of it; the
+    /// sense at the middle is read from an outward normal along `+z` or `-z`, and none from
+    /// one square to the net. Scaled to `2^-1000` (its normal's coefficients near `2^-2000`
+    /// were it not rescaled) the intervals are the same.
+    #[test]
+    fn a_paraboloid_s_normal_interval_holds_its_closed_form() {
+        let k = Kernel::default();
+        let a = 0.25;
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = normals(paraboloid(a), 2, 2, &knots, &knots);
+        let tiny = normals(
+            scaled(&paraboloid(a), two_to_minus(1000)),
+            2,
+            2,
+            &knots,
+            &knots,
+        );
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let pi = core::f64::consts::PI;
+        let corner = det::atan(2.0 * a * 2.0_f64.sqrt());
+        let side = det::atan(2.0 * a);
+        for (reversed, d, exact) in [
+            (false, Vec3::new(0.0, 0.0, 1.0), [0.0, corner]),
+            (true, Vec3::new(0.0, 0.0, -1.0), [0.0, corner]),
+            (false, Vec3::new(0.0, 0.0, -1.0), [pi - corner, pi]),
+            (
+                false,
+                Vec3::new(1.0, 0.0, 0.0),
+                [0.5 * pi - side, 0.5 * pi + side],
+            ),
+        ] {
+            let got = net.interval(&k, &domain, reversed, d).unwrap().unwrap();
+            let [lo, hi] = got;
+            assert!(
+                (exact[0] - 0.05..=exact[0]).contains(&lo),
+                "{d:?}: {got:?} {exact:?}"
+            );
+            assert!(
+                (exact[1]..=exact[1] + 0.05).contains(&hi),
+                "{d:?}: {got:?} {exact:?}"
+            );
+            assert_eq!(tiny.interval(&k, &domain, reversed, d).unwrap(), Some(got));
+        }
+        let mid = Point2::new(0.5, 0.5);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(net.reversed_at(&k, &domain, mid, up).unwrap(), Some(false));
+        assert_eq!(
+            net.reversed_at(&k, &domain, mid, up * -1.0).unwrap(),
+            Some(true)
+        );
+        let square = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(net.reversed_at(&k, &domain, mid, square).unwrap(), None);
+    }
+
+    /// The half cylinder of radius 1 about z: two rational quadratic quarter arcs, `(1, 0)`
+    /// to `(-1, 0)`, extruded 1 along z (normal radial, outward).
+    fn half_cylinder() -> Vec<Vec<CPoint>> {
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |x: f64, y: f64, wt: f64| {
+            vec![
+                CPoint::new(x * wt, y * wt, 0.0, wt),
+                CPoint::new(x * wt, y * wt, wt, wt),
+            ]
+        };
+        vec![
+            row(1.0, 0.0, 1.0),
+            row(1.0, 1.0, w),
+            row(0.0, 1.0, 1.0),
+            row(-1.0, 1.0, w),
+            row(-1.0, 0.0, 1.0),
+        ]
+    }
+
+    /// The rational branch: over `u` in `[0.25, 0.5]` (45 to 90 degrees) the half cylinder's
+    /// normals are `0` to 45 degrees from `+y`; over the whole half (0 to 180 degrees) they
+    /// are `0` to pi from `+x`, and the interval is exactly that (#23138 review: the old test
+    /// let `None` pass). The same surface in a scaled homogeneous form (#23138, the review
+    /// bot: its cross terms' squares underflow unscaled): every coordinate times `2^-600`
+    /// gives the same intervals, times `1e-200` (rounded) intervals that still hold the
+    /// closed form.
+    #[test]
+    fn a_rational_cylinder_s_normal_interval_holds_its_closed_form() {
+        let k = Kernel::default();
+        let pi = core::f64::consts::PI;
+        let uk = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let vk = [0.0, 0.0, 1.0, 1.0];
+        let eighth = Extent2d::from_bounds(0.25, 0.0, 0.5, 1.0);
+        let half = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let net = normals(half_cylinder(), 2, 1, &uk, &vk);
+        let got = net.interval(&k, &eighth, false, y).unwrap().unwrap();
+        let exact = core::f64::consts::FRAC_PI_4;
+        assert!(
+            got[0] == 0.0 && (exact..=exact + 0.05).contains(&got[1]),
+            "{got:?}"
+        );
+        assert_eq!(net.interval(&k, &half, false, x).unwrap(), Some([0.0, pi]));
+        let exact_scale = normals(scaled(&half_cylinder(), two_to_minus(600)), 2, 1, &uk, &vk);
+        assert_eq!(
+            exact_scale.interval(&k, &eighth, false, y).unwrap(),
+            Some(got)
+        );
+        let rounded = normals(scaled(&half_cylinder(), 1e-200), 2, 1, &uk, &vk);
+        let near = rounded.interval(&k, &eighth, false, y).unwrap().unwrap();
+        assert!(
+            near[0] == 0.0 && (exact..=exact + 0.05).contains(&near[1]),
+            "{near:?}"
+        );
+        assert_eq!(
+            rounded.interval(&k, &half, false, x).unwrap(),
+            Some([0.0, pi])
+        );
     }
 }

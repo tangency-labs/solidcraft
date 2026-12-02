@@ -159,6 +159,17 @@
 //!   decided, or two feet apart, is refused by name ([`gn_enclose_over`]). A rational
 //!   circle's doubled quarter knot is such a line (`C^0` by count, `C^1` only to rounding).
 //!   Every other box takes the fork's one solve unchanged.
+//! - **The contraction's norm (not the fork's, tangency-labs/solidcraft#13692).** The fork
+//!   requires the plain row sums of `C = I - Y J` below 1. The four unknowns can be on
+//!   scales thousands apart (a torus's parameters a whole turn per unit beside a plane's in
+//!   millimetres), and those row sums then add an entry in millimetres per turn to one in
+//!   turns per turn: they stay over 1 on every piece, however short, and nothing is proved.
+//!   Where they are not below 1, `C` is measured in the maximum norm scaled by the
+//!   unknowns' own scales (the columns of the Jacobian `Y` inverts,
+//!   [`crate::geom::krawczyk::contraction_in`]) where that is smaller, and the feet's
+//!   coefficients are bounded in the same norm ([`crate::geom::krawczyk::radii_in`]).
+//!   Krawczyk's theorem holds in any norm, so a piece proved either way is proved; where
+//!   the plain row sums are below 1 nothing changes, bit for bit.
 //! - **Indices.** Knots and nets are read by checked indices (a knot or a coordinate
 //!   outside reads NaN, which shows in the result); the fork's indices stay inside.
 
@@ -177,7 +188,7 @@ use super::tay::{
 use super::taylor_model::Tm;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
-use crate::geom::krawczyk::{contraction, k_operator};
+use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
 pub(crate) use crate::geom::nurbs_enclosure::{
     at1, below_continuity, knot_cuts, partials_hull, partials_over_piece, pw_at, Shift, IZ,
 };
@@ -292,7 +303,7 @@ pub fn curve_derivs_over(
     ld: usize,
     piece: Option<usize>,
 ) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, None)
+    derivs_over(cn, s, ld, piece, CurveShift::None)
 }
 
 /// [`curve_derivs_over`] of the curve moved by `−about`: the derivatives of `C − about`,
@@ -312,17 +323,47 @@ pub fn curve_derivs_over_about(
     piece: Option<usize>,
     about: [f64; 3],
 ) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, Some(about))
+    derivs_over(cn, s, ld, piece, CurveShift::About(about))
 }
 
-/// [`curve_derivs_over`], of the curve moved by `−about` where given
-/// ([`curve_derivs_over_about`]).
+/// [`curve_derivs_over`], the rational quotient on each non-degenerate piece taken about the
+/// curve's point at the piece's middle `o` and added back to `D[0]` (`(C − o) + o`), with no
+/// extra basis evaluation. On a rational curve far from the origin every derivative is far
+/// narrower than from the origin (as [`nurbs_partials_within_span_centred`] centres a
+/// surface's partials); a single-point interval (`a == b`), or a piece where `o` is not
+/// finite, is enclosed identically to [`curve_derivs_over`].
+///
+/// # Errors
+///
+/// As [`curve_derivs_over`].
+pub fn curve_derivs_over_centred(
+    cn: &NurbsCurve,
+    s: Ivl,
+    ld: usize,
+    piece: Option<usize>,
+) -> Result<Vec<V3<Ivl>>> {
+    derivs_over(cn, s, ld, piece, CurveShift::Middle)
+}
+
+/// The point the rational quotient of [`derivs_over`] is taken about.
+#[derive(Clone, Copy)]
+enum CurveShift {
+    /// The origin: the derivatives of `C`.
+    None,
+    /// `about`: the derivatives of `C − about` ([`curve_derivs_over_about`]).
+    About([f64; 3]),
+    /// Each non-degenerate piece's midpoint `o`, added back to `D[0]`
+    /// ([`curve_derivs_over_centred`]).
+    Middle,
+}
+
+/// [`curve_derivs_over`], the quotient taken about the point `shift` names.
 fn derivs_over(
     cn: &NurbsCurve,
     s: Ivl,
     ld: usize,
     piece: Option<usize>,
-    about: Option<[f64; 3]>,
+    shift: CurveShift,
 ) -> Result<Vec<V3<Ivl>>> {
     let k0 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.lo));
     let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
@@ -369,15 +410,31 @@ fn derivs_over(
                 z = z + nj * Ivl::from(pw_at(&cn.pw, li + 2));
                 w = w + nj * Ivl::from(pw_at(&cn.pw, li + 3));
             }
-            if let Some([ox, oy, oz]) = about {
-                // (A − o w): the homogeneous form of C − o
-                x = x - Ivl::from(ox) * w;
-                y = y - Ivl::from(oy) * w;
-                z = z - Ivl::from(oz) * w;
-            }
             if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
                 *ad = V3 { x, y, z };
                 *wd = w;
+            }
+        }
+        let (about, add_back) = match shift {
+            CurveShift::None => (None, false),
+            CurveShift::About(o) => (Some(o), false),
+            CurveShift::Middle if a == b => (None, false),
+            CurveShift::Middle => {
+                // The curve's point at the piece's middle, as doubles: any finite point is
+                // sound, and this makes C − o smallest over [a, b].
+                let a0 = at1(&am, 0, VZ);
+                let w0 = at1(&wm, 0, IZ).mid();
+                let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
+                let finite = o.iter().all(|x| x.is_finite());
+                (finite.then_some(o), finite)
+            }
+        };
+        if let Some([ox, oy, oz]) = about {
+            for (ad, &w) in am.iter_mut().zip(&wm) {
+                // (A − o w): the homogeneous form of C − o
+                ad.x = ad.x - Ivl::from(ox) * w;
+                ad.y = ad.y - Ivl::from(oy) * w;
+                ad.z = ad.z - Ivl::from(oz) * w;
             }
         }
         let dt = Ivl::new(a, b) - Ivl::from(m);
@@ -422,6 +479,14 @@ fn derivs_over(
                     y: v.y / w0,
                     z: v.z / w0,
                 };
+            }
+        }
+        if let (true, Some([ox, oy, oz])) = (add_back, about) {
+            // C = (C − o) + o, rounded outward
+            if let Some(c0) = cv.first_mut() {
+                c0.x = c0.x + Ivl::from(ox);
+                c0.y = c0.y + Ivl::from(oy);
+                c0.z = c0.z + Ivl::from(oz);
             }
         }
         for (r, c) in rd.iter_mut().zip(&cv) {
@@ -1894,6 +1959,9 @@ fn enclose_over_cells(
     let mut y = [[0.0_f64; 4]; 4];
     let mut cm = [[IZ; 4]; 4];
     let mut q = f64::INFINITY;
+    // the norm q is taken in: the maximum norm (`None`), or scaled by the unknowns' own
+    // scales (#13692, [`contraction_in`])
+    let mut scales: Option<[f64; 4]> = None;
     let mut proved = false;
     // G at the box's centre (which the iterations keep) for every s in the span
     let sg = {
@@ -1919,7 +1987,7 @@ fn enclose_over_cells(
         );
         let jm = jac.map(|row| row.map(Ivl::mid));
         y = gn_try!(inverse4(&jm), Inner::Unproved);
-        (cm, q) = contraction(&y, &jac);
+        (cm, q, scales) = contraction_in(&y, &jac, &jm);
         let kk = k_operator(&xm, &y, &sg, &cm, &bx_);
         let verdict = classify_k(&kk, &bx_);
         let inside = q < 1.0 && verdict == KVerdict::Inside;
@@ -2015,10 +2083,11 @@ fn enclose_over_cells(
         else {
             break;
         };
-        let Ok(yc) = inverse4(&jac.map(|row| row.map(Ivl::mid))) else {
+        let jmc = jac.map(|row| row.map(Ivl::mid));
+        let Ok(yc) = inverse4(&jmc) else {
             break;
         };
-        let (cc, qc) = contraction(&yc, &jac);
+        let (cc, qc, sc) = contraction_in(&yc, &jac, &jmc);
         let contracts = qc < 1.0;
         if !contracts {
             break;
@@ -2042,6 +2111,7 @@ fn enclose_over_cells(
         y = yc;
         cm = cc;
         q = qc;
+        scales = sc;
         bx_ = next;
         let shrank = width(&bx_) < 0.9 * w0;
         if !shrank {
@@ -2088,28 +2158,27 @@ fn enclose_over_cells(
                     continue;
                 }
                 let mut yr = [IZ; 4];
-                let mut rho = 0.0_f64;
                 for (yrr, yrow) in yr.iter_mut().zip(&y) {
                     let mut v = IZ;
                     for (&yrc, gc) in yrow.iter().zip(sg) {
                         v = v - Ivl::from(yrc) * gc.at(i, k);
                     }
                     *yrr = v;
-                    rho = cmax(rho, v.mag());
                 }
                 // 1 - q rounded down: the quotient rounded up is then at least the exact one
                 let gap = round_down(1.0 - q);
                 if !gap.is_finite() || gap <= 0.0 {
                     return Ok(Inner::Unproved);
                 }
-                rho = round_up(rho / gap);
-                if !rho.is_finite() {
+                // |x| <= rho per unknown, in the norm q was taken in (#13692)
+                let rho = radii_in(&yr.map(Ivl::mag), gap, scales.as_ref());
+                if !rho.iter().all(|r| r.is_finite()) {
                     return Ok(Inner::Unproved);
                 }
                 for ((sxr, &yrr), crow) in sx.iter_mut().zip(&yr).zip(&cm) {
                     let mut v = yrr;
-                    for &crc in crow {
-                        v = v + crc * Ivl::new(-rho, rho);
+                    for (&crc, &rc) in crow.iter().zip(&rho) {
+                        v = v + crc * Ivl::new(-rc, rc);
                     }
                     sxr.set(i, k, v);
                 }
@@ -6154,6 +6223,116 @@ mod tests {
         assert!(median > 100.0, "{median}");
     }
 
+    /// A ball on a torus's flat rim (#13692): the half torus of radii 1500 and 400 above the
+    /// plane z = 0, a ball of radius 56 in the corner between the plane and the inner
+    /// wall. Its centre line is the circle of radius `1500 - sqrt(344^2 - 56^2)` at height
+    /// 56, the plane's foot its point at z = 0 and the torus's foot `T + 400 (m - T) /
+    /// 344` (T the tube's centre beside m). The torus's parameters run a whole turn per
+    /// unit, the plane's in millimetres: the feet's Jacobian has columns of about 7000 and
+    /// 1 side by side, so `I - Y J`'s plain row sums add millimetres per turn to turns per
+    /// turn and are over 1 on every piece, however short (the certificate refused every
+    /// piece and the levels ran to 2^6 pieces, each taking the feet's Taylor models). In
+    /// the norm that weighs each unknown by its own scale the contraction is far below 1:
+    /// the piece is proved, and its feet's enclosure holds the feet solved in floating
+    /// point along it.
+    #[test]
+    fn a_ball_on_a_torus_rim_is_enclosed_in_its_unknowns_own_scales() {
+        use crate::surface::torus::{Torus, TorusOptions};
+        let k = Kernel::default();
+        let (major, minor, r) = (1500.0, 400.0, 56.0);
+        let rho = major - crate::geom::vector3d::sqrt((minor - r) * (minor - r) - r * r);
+        let fp = Surface::from(Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-3000.0, -3000.0, 3000.0, 3000.0),
+        ));
+        let mut torus = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            major,
+            minor,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(&k).unwrap();
+        let ft = Surface::from(torus);
+        let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, r), Vec3::X, Vec3::Y);
+        let leader = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            rho,
+            10.0,
+            80.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let feet = |s: f64| {
+            let m = leader.evaluate_point(s).unwrap();
+            let radial = Vec3::new(m.x, m.y, 0.0) * (1.0 / det::hypot(m.x, m.y));
+            let tube = radial * major;
+            [
+                Vec3::new(m.x, m.y, 0.0),
+                tube + (m - tube) * (minor / (minor - r)),
+            ]
+        };
+        let (n0, n1) = (nurbs(&k, &fp), nurbs(&k, &ft));
+        // the torus's parameters run a whole turn per unit, the plane's in millimetres
+        let turn = |n: &Nurbs| (n.u[n.u.len() - 1] - n.u[0], n.v[n.v.len() - 1] - n.v[0]);
+        assert!(turn(&n1).0 <= 1.0 + 1e-12, "{:?}", turn(&n1));
+        assert!(turn(&n0).0 >= 6000.0 - 1e-9, "{:?}", turn(&n0));
+        // the sides: the centre off the plane along +z, and off the torus as its normal
+        // there says
+        let [_, fm] = feet(0.5);
+        let (cu, cv) = nearest_uv(&n1, fm);
+        let pc = nurbs_partials(
+            &n1,
+            span(&n1.u, n1.p, n1.nu, cu),
+            span(&n1.v, n1.q, n1.nv, cv),
+            cu,
+            cv,
+            1,
+        );
+        let nrm = vec3(pc.at(1, 0)).cross(vec3(pc.at(0, 1)));
+        let out = leader.evaluate_point(0.5).unwrap() - fm;
+        let side = [1.0, if nrm.dot(out) > 0.0 { 1.0 } else { -1.0 }];
+        let rr = [r, r];
+        let faces = [&fp, &ft];
+        let station_at = |s: f64| {
+            let [a, b] = feet(s);
+            let (pu, pv) = nearest_uv(&n0, a);
+            let (u, v) = nearest_uv(&n1, b);
+            station(&k, faces, &leader, s, [pu, pv, u, v], rr, side)
+        };
+        let ln = NurbsCurve::of(&leader).unwrap();
+        // pieces of the centre line from about 18 mm down to under a millimetre
+        for len in [1.0e-2, 1.0e-3, 2.0e-4] {
+            let (sa, sb) = (0.5, 0.5 + len);
+            let (a, b) = (station_at(sa), station_at(sb));
+            let order = 4 + TAYLOR;
+            let e = gn_enclose(&k, [&n0, &n1], &ln, &a, &b, rr, side, 1, order, None, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("the feet over [{sa}, {sb}] are not proved"));
+            // the enclosure holds the feet solved along the piece
+            for i in 0..=20 {
+                let s = sa + (sb - sa) * f64::from(i) / 20.0;
+                let st = station_at(s);
+                for (q, (xs, xe)) in st.x.iter().zip(&e.x).enumerate() {
+                    let (x, iv) = (xs.at(0, 0), xe.at(0, 0));
+                    let slack = 1e-9 * (1.0 + x.abs());
+                    assert!(
+                        iv.lo - slack <= x && x <= iv.hi + slack,
+                        "s {s}: x{q} {x} outside {iv:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A span whose least values are over the target (not the fork's). A ball of radius 1
     /// rolled round a cylinder of radius 3 standing on a plane, over the middle half of a 70
     /// degree arc of its centre line: the plane's foot is the centre's `(x, y)`, so the
@@ -6433,9 +6612,11 @@ mod tests {
             station(&k, faces, &leader, s, [l.x, l.y, u, v], rr, side)
         };
         // the span cut as `gn_certify_span` cuts it, `2^level` equal pieces, the level
-        // raised to `SPAN_MAX_LEVEL` until every piece is proved. At level 0 (0.02 long)
-        // Krawczyk's test fails (`gn_enclose` proves nothing) with the foot inside the cone
-        // (a cone twice as tall) as at its end: the span's length, not the end. Past the end
+        // raised to `SPAN_MAX_LEVEL` until every piece is proved. At level 0 (0.02 long) the
+        // plain row sums of `I - Y J` are over 1 (the cone's parameters a turn per unit
+        // beside the plane's lengths), and the span is proved in the unknowns' own scales
+        // (#13692; before it, only from level 1, with the foot inside the cone as at its
+        // end: the norm, not the end). Past the end
         // the box is enclosed on the cone's own generator (`nurbs_partials_over_box_ending`,
         // which `partials_on` takes for a definition's box too), the end span continued.
         let (s0, s1) = (0.4, 0.42);
@@ -6476,7 +6657,7 @@ mod tests {
             }
         }
         let (level, es) = proved.expect("proved by SPAN_MAX_LEVEL");
-        assert!(level >= 1, "the 0.02 span is proved at level 0");
+        assert_eq!(level, 0, "the 0.02 span is proved at level {level}");
         for (at, e) in &es {
             for s in [at.s.lo, at.s.hi] {
                 let (l, c) = (lpt(s), foot_c(s));

@@ -2,6 +2,9 @@
 //!
 //! Upstream: `source/SMLib/src/SmFilletExecutive.cpp`, tagging and `MergeBrep` (3480–3530).
 //! Session-owned marker handles preserve the native stack scope across this component stop.
+//! Not upstream (WR-24294): the intermediate body's infinite region is merged onto the
+//! region the trim's opening lies in ([`opening_region`]), not always the target's
+//! infinite region, so a fillet on the edges of a cavity is stitched in the cavity.
 
 use super::original_trim::OriginalSurfaceDeletion;
 use super::{
@@ -92,6 +95,7 @@ impl FilletTagMergeAccess<FilletObject> for MergeAccess<'_, '_> {
             if target_serial != self.0.target_serial || source_serial == target_serial {
                 return Err(invalid("merge operand identity is not authoritative"));
             }
+            let outside = opening_region(self.0.target)?;
             let destination_key = |entity| p3::topology_ref(target_serial, entity);
             let source_key = |entity| p3::topology_ref(source_serial, entity);
             let mut env = crate::topology::edge::NotifyEnv {
@@ -112,9 +116,43 @@ impl FilletTagMergeAccess<FilletObject> for MergeAccess<'_, '_> {
                 None,
                 None,
                 true,
+                outside,
             )
         })?
     }
+}
+
+/// (not upstream, WR-24294) The region of `target` the fillet faces are merged into: the
+/// one the trim's opening lies in. Deleting the trimmed-off pieces of the original faces
+/// joins the two regions on each side of every piece, keeping the void
+/// (`topology::brep::p3`'s face deletion), so the faces round the opening have both sides
+/// in that void: the infinite region for edges on the outer shell, a cavity's region for
+/// edges on the shell of a cavity. The fillet body's infinite region, the side its faces
+/// turn to the void, is mapped onto it, so the stitch finds the fillet faces' vertices and
+/// the opening's in one region. Upstream maps it onto the infinite region always, and the
+/// stitch of a fillet inside a cavity then fails (its vertices share no region). An opening
+/// whose edges lie in more than one region, or none, is mapped as upstream.
+fn opening_region(target: &crate::topology::Brep) -> Result<Option<crate::topology::RegionId>> {
+    use crate::topology::edgeuse::p1 as eu1;
+    let mut region = None;
+    for edge in p1::edges(target, None)? {
+        if !eu1::edge_is_lamina(target, edge)? {
+            continue;
+        }
+        let Some(edgeuse) = eu1::primary_edgeuse(target, edge)? else {
+            continue;
+        };
+        let Some(shell) = eu1::shell(target, edgeuse)? else {
+            continue;
+        };
+        let here = eu1::shell_region(target, shell)?;
+        match region {
+            None => region = Some(here),
+            Some(seen) if seen != here => return Ok(None),
+            Some(_) => {}
+        }
+    }
+    Ok(region.flatten())
 }
 
 pub(super) fn destroy_tags(objects: &mut SessionObjects<'_>, tags: &[FilletObject]) -> Result<()> {

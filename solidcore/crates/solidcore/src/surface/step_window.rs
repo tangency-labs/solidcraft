@@ -1024,15 +1024,28 @@ fn curve_nurb(curve: &Curve) -> Result<NurbCurve> {
         operation: OP,
         reason: "an edge curve without an exact NURB",
     };
-    let nurb = match curve.kind() {
+    exact_nurb(curve)?.ok_or_else(none)
+}
+
+/// The NURB of `curve` where it has one exactly, `None` where it has none.
+fn exact_nurb(curve: &Curve) -> Result<Option<NurbCurve>> {
+    Ok(match curve.kind() {
         CurveKind::BSpline(b) => b.gw_nurb().cloned(),
         CurveKind::Ellipse(e) => e.base().gw_nurb().cloned(),
         CurveKind::Parabola(p) => p.base().gw_nurb().cloned(),
         CurveKind::Hyperbola(h) => h.base().gw_nurb().cloned(),
         CurveKind::Line(l) => l.base_with_nurb()?.gw_nurb().cloned(),
         _ => None,
-    };
-    nurb.ok_or_else(none)
+    })
+}
+
+/// Whether `curve` has an exact NURB: the boundary curves the window reads
+/// ([`crate::surface::step_seam::seam_into_widest_gap`]'s), any other refused.
+///
+/// # Errors
+/// Those of making a line's NURB.
+pub(crate) fn has_exact_nurb(curve: &Curve) -> Result<bool> {
+    Ok(exact_nurb(curve)?.is_some())
 }
 
 /// The de Casteljau split of Bernstein (or homogeneous) coefficients at `s`.

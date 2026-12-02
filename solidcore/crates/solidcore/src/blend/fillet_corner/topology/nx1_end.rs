@@ -15,7 +15,8 @@
 //! yields its status code (1001, 1007) as the radius (#21908). The gap checks of a multi-neighbour end
 //! face (vertex and side-edge geometry, extended-surface coincidence), the last statements of
 //! `MakeCornerTopology`, are returned as an [`Nx1GapCheck`] for the caller, which
-//! holds the corner table and solver store they need, to run before anything else.
+//! holds the corner table and solver store they need, to run before anything else; the
+//! coincidence is tested only where a cap edge runs along the other side edge.
 //! The end face at a tangent side is extended `CInfinity` and that side's cap edge is
 //! `OnExtendEdge` (WR-600, the fork's tangency-labs/smlib@856b54e). At a multi-neighbour
 //! end face whose side edges are both cliff edges, the end face is the side face whose
@@ -1079,7 +1080,9 @@ fn rail_ends_on_end_face(
 /// face: `CalcCornerVertGeom`, `CalcCornerEdgeGeom` of the two new side edges (statuses
 /// ignored) and, when the end face's extended surface was kept, its
 /// `SimpleCoincidenceChecker` against the other side edge, clearing
-/// `m_bExtendedSurfacePatch` when they are not coincident. The caller runs them right
+/// `m_bExtendedSurfacePatch` when they are not coincident (not upstream: only where a cap
+/// edge runs along the other side edge; the cap meets it only at the vertex otherwise,
+/// solidcore#3330). The caller runs them right
 /// after the topology returns, before anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nx1GapCheck {
