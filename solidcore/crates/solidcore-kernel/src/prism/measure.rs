@@ -1789,9 +1789,6 @@ fn frame_from_normal(origin: Point3, n: Vec3) -> Option<Frame> {
     })
 }
 
-/// Whether the recorded pick point (which was on the original face before offset) lies at
-/// the expected signed distance from the face's current plane, projects inside the face's 2D
-/// bounds (bounding circle from area/centroid), and the face's normal is consistent with
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]

@@ -1299,7 +1299,7 @@ mod tests {
         let body = &state.bodies[0];
 
         // Find the offset face: after offsetting the -Y face (y=0) by 5mm in -Y direction,
-        // the face moves to y=-5. Search face planes for one at y â‰ˆ -5.
+        // the face moves to y=-5. Search face planes for one at y ≈ -5.
         let tolerance = (body.body.size() * 1e-3).max(1e-3);
         let mut offset_idx = None;
         if let Ok(faces) = body.body.faces(tolerance) {
@@ -1313,7 +1313,7 @@ mod tests {
                 }
             }
         }
-        let idx = offset_idx.expect("should find the offset face at y â‰ˆ -5");
+        let idx = offset_idx.expect("should find the offset face at y ≈ -5");
 
         let picked = body.body.planar_face(idx).unwrap();
 
@@ -1368,7 +1368,7 @@ mod tests {
         assert_eq!(state.bodies.len(), 1);
         let body = &state.bodies[0];
 
-        // Find the offset face (y â‰ˆ -5)
+        // Find the offset face (y ≈ -5)
         let tolerance = (body.body.size() * 1e-3).max(1e-3);
         let mut offset_idx = None;
         if let Ok(faces) = body.body.faces(tolerance) {
@@ -1382,7 +1382,7 @@ mod tests {
                 }
             }
         }
-        let idx = offset_idx.expect("should find the offset face at y â‰ˆ -5");
+        let idx = offset_idx.expect("should find the offset face at y ≈ -5");
 
         let picked = body.body.planar_face(idx).unwrap();
 
@@ -1457,7 +1457,7 @@ mod tests {
 
         // Find a face on the SAME body that is NOT the offset's output.
         // The +Y face is at y=40 (box height 30, so y goes from 0 to 30... wait, the box
-        // is 50x40x30, so y goes from 0 to 40). Find a face at y â‰ˆ 40.
+        // is 50x40x30, so y goes from 0 to 40). Find a face at y ≈ 40.
         let tolerance = (body.body.size() * 1e-3).max(1e-3);
         let mut other_idx = None;
         if let Ok(faces) = body.body.faces(tolerance) {
@@ -1471,7 +1471,7 @@ mod tests {
                 }
             }
         }
-        let idx = other_idx.expect("should find a non-offset face on the same body at y â‰ˆ 40");
+        let idx = other_idx.expect("should find a non-offset face on the same body at y ≈ 40");
 
         let picked = body.body.planar_face(idx).unwrap();
 
