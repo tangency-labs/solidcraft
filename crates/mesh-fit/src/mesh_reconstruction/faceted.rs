@@ -14,8 +14,7 @@ use solidcore::math::Vec3;
 use solidcore::query::poly::{PolyBrep, PolyEdgeId};
 use solidcore::query::poly_properties::poly_brep_compute_volume;
 use solidcore::topology::brep::is_manifold_solid;
-use solidcore::topology::brep::validation::{CheckLevel, check_brep, reported_face};
-use solidcore::topology::{face, vertex};
+use solidcore::topology::brep::validation::{CheckLevel, check_brep};
 use solidcore::{Brep, Result};
 
 use super::geometry::{MeshPlane, normalize};
@@ -177,21 +176,11 @@ fn validate(k: &mut Kernel, body: &mut Brep) -> std::result::Result<(), Reconstr
     } else {
         return Ok(());
     };
-    let detail = reports.reports().iter().find(|report| !report.ok && !report.is_warning()).map(|report| {
-        let mut message = format!("{}: {}", report.name, report.format_log_message());
-        if let Some(face) = reported_face(report) {
-            message.push_str(&format!(" (rebuilt face {}", u64::from(face.index()) + 1));
-            if let Some(point) = face::p4::vertices(body, face, None, false, None)
-                .ok()
-                .and_then(|vertices| vertices.first().copied())
-                .and_then(|vertex| vertex::point(body, vertex).ok())
-            {
-                message.push_str(&format!(", boundary vertex ({:.6}, {:.6}, {:.6}) mm", point.x, point.y, point.z));
-            }
-            message.push(')');
-        }
-        message
-    });
+    let detail = reports
+        .reports()
+        .iter()
+        .find(|report| !report.ok && !report.is_warning())
+        .map(|report| solidcore_ops::faceted::format_validity_failure(body, report));
     Err(ReconstructionError::FacetedValidity { check: stage, detail })
 }
 

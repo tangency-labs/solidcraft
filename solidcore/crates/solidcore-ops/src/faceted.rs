@@ -8,13 +8,37 @@
 //! to its requested accuracy, at a cost that grows with the faces' count: seconds for a mesh of
 //! a few thousand facets, which Convert Mesh rebuilds as such a body.
 
+use solidcore::geom::assert_array::AssertReport;
 use solidcore::math::Point3;
 use solidcore::query::poly::{PolyBrep, PolyEdgeId};
 use solidcore::query::poly_properties::poly_brep_compute_volume;
+use solidcore::topology::brep::validation::reported_face;
+use solidcore::topology::{face, vertex};
 use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 
 use crate::error::Result;
 use crate::session;
+
+/// Describe a failed check on rebuilt facets and identify its face when available.
+#[must_use]
+pub fn format_validity_failure(body: &solidcore::Brep, report: &AssertReport) -> String {
+    let mut message = format!("{}: {}", report.name, report.format_log_message());
+    if let Some(face) = reported_face(report) {
+        message.push_str(&format!(" (rebuilt face {}", u64::from(face.index()) + 1));
+        if let Some(point) = face::p4::vertices(body, face, None, false, None)
+            .ok()
+            .and_then(|vertices| vertices.first().copied())
+            .and_then(|vertex| vertex::point(body, vertex).ok())
+        {
+            message.push_str(&format!(
+                ", boundary vertex ({:.6}, {:.6}, {:.6}) mm",
+                point.x, point.y, point.z
+            ));
+        }
+        message.push(')');
+    }
+    message
+}
 
 /// The volume of the record `b` when it is a faceted solid: every face a plane, every edge a
 /// line between its two vertices, used by exactly two faces once each way as the shells'
