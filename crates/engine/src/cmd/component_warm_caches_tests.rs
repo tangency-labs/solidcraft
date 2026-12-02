@@ -211,7 +211,8 @@ fn skips_signed_and_readonly_containers_cleanly() {
     std::fs::write(&signed_path, &signed_bytes).unwrap();
 
     save_box_part(&ro_path, 25, false);
-    let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+    let orig_perms = std::fs::metadata(&ro_path).unwrap().permissions();
+    let mut perms = orig_perms.clone();
     perms.set_readonly(true);
     std::fs::set_permissions(&ro_path, perms).unwrap();
 
@@ -224,10 +225,8 @@ fn skips_signed_and_readonly_containers_cleanly() {
 
     let res = run(&mut top, "component.warm_caches", json!({"include_active": false}));
 
-    // Restore writable permission so tempdir cleans up cleanly on all platforms.
-    let mut restore_perms = std::fs::metadata(&ro_path).unwrap().permissions();
-    restore_perms.set_readonly(false);
-    std::fs::set_permissions(&ro_path, restore_perms).unwrap();
+    // Restore original permission so tempdir cleans up cleanly on all platforms.
+    std::fs::set_permissions(&ro_path, orig_perms).unwrap();
 
     assert_eq!(res["cached_count"], 1, "{res}");
     assert_eq!(res["skipped_count"], 2, "{res}");
