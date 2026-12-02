@@ -1704,7 +1704,23 @@ fn pair_loops(
             ));
         }
         let (lo, hi) = pinned_bounds(m, n, &pins);
-        walk(&g, s, &lo, &hi).ok_or_else(unpaired)?
+        match walk(&g, s, &lo, &hi) {
+            Some(w) => w,
+            // A strip with a path always has one: named by its pins, never an invariant.
+            None => {
+                let pin = |r: usize| a.mark(r).pin.unwrap_or(0);
+                let first = pins.first().map_or(0, |p| pin(p.0));
+                let second = pins.get(1).map_or(first, |p| pin(p.0));
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftConnectorsCross {
+                        first,
+                        second,
+                        section,
+                    },
+                ));
+            }
+        }
     } else if cells > MAX_CELLS {
         banded_walk(&g, true, MAX_CELLS)?
     } else {
@@ -2352,8 +2368,8 @@ pub struct SectionPoint {
 }
 
 /// A connector of the matched sections ([`match_loft_section_runs`]): one of those given, or a
-/// pair of vertices the match found by itself (each section's vertex there is one of its own
-/// and pairs, on every section that is not a full circle).
+/// column of vertices the match found by itself (a hard vertex of its own on at least one
+/// section that is not a full circle, or every vertex with circles only).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShownConnector {
     /// The connector given (its place in the list), `None` for one the match found.
@@ -2404,6 +2420,22 @@ fn crossing(a: Label, b: Label, section: usize) -> SolidError {
         },
     };
     SolidError::sweep(OP, failure)
+}
+
+/// The refusal of two points that meet on `section` and not on the section they are paired
+/// with: two connectors coincide; a connector and a rail cross.
+fn meeting(a: Label, b: Label, section: usize) -> SolidError {
+    match (a, b) {
+        (Label::Connector(x), Label::Connector(y)) => SolidError::sweep(
+            OP,
+            SweepFailure::LoftConnectorsCoincide {
+                first: x.min(y),
+                second: x.max(y),
+                section,
+            },
+        ),
+        _ => crossing(a, b, section),
+    }
 }
 
 /// Where the point `p` of section `s` lies along the section's loop as the match winds it
@@ -2598,8 +2630,32 @@ fn pinned_loop(
         .iter()
         .map(|c| c.iter().map(|x| x.0).collect())
         .collect();
+    // Two cuts of one piece at one parameter: two connectors at one point of this section.
+    for c in &cuts {
+        let same = c.windows(2).find(|w| match w {
+            [a, b] => !(b.0 > a.0),
+            _ => false,
+        });
+        if let Some(&[a, b]) = same {
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftConnectorsCoincide {
+                    first: a.1.min(b.1),
+                    second: a.1.max(b.1),
+                    section,
+                },
+            ));
+        }
+    }
     if !ts.iter().all(|t| valid_cuts(t)) {
-        return Err(unpaired());
+        // (a cut at a piece's end snapped to its vertex above; the order was proved)
+        return Err(SolidError::sweep(
+            OP,
+            SweepFailure::LoftConnectorOffSection {
+                connector: cuts.iter().flatten().map(|x| x.1).next().unwrap_or(0),
+                section,
+            },
+        ));
     }
     let hard: Vec<Vec<bool>> = cuts.iter().map(|c| vec![true; c.len()]).collect();
     let marks: Vec<Vec<Mark>> = cuts
@@ -2684,6 +2740,14 @@ fn circle_pinned(
     };
     // The pins in order round the followed loop, their angles along the travel unwrapped to
     // increase within one turn: otherwise two of them cross.
+    // How far round the followed loop a place `x` is, as `checked_points` measures it.
+    let lengths: Vec<f64> = followed.segs.iter().map(length).collect();
+    let total: f64 = lengths.iter().sum();
+    let along = |x: f64| -> f64 {
+        let e = (x.floor().max(0.0) as usize).min(n - 1);
+        let t = (x - e as f64).clamp(0.0, 1.0);
+        lengths.iter().take(e).sum::<f64>() + followed.segs.get(e).map_or(0.0, |s| length_to(s, t))
+    };
     let mut order: Vec<Pin> = pins.to_vec();
     order.sort_by(|a, b| a.x.total_cmp(&b.x));
     let mut kept: Vec<Pin> = Vec::new();
@@ -2696,13 +2760,19 @@ fn circle_pinned(
         };
         let first = kept.first().map_or(last.angle, |f| f.angle);
         let step = (q.angle - last.angle).rem_euclid(TAU);
-        let same_x = (q.x - last.x).abs() <= 1e-12;
-        if same_x && step.min(TAU - step) <= MIN_SWEEP {
+        // One place, on either section, within the zone tolerance along the loop.
+        let gap = (along(q.x) - along(last.x)).abs();
+        let same_here = gap.min(total - gap) < MIN_EDGE;
+        let same_there = radius.abs() * step.min(TAU - step) < MIN_EDGE;
+        if same_here && same_there {
             // One place pinned twice (a rail through a connector's point).
             continue;
         }
+        if same_here || same_there {
+            return Err(meeting(last.label, q.label, section));
+        }
         q.angle = last.angle + step;
-        if same_x || step <= MIN_SWEEP || q.angle >= first + TAU - MIN_SWEEP {
+        if q.angle >= first + TAU - MIN_SWEEP {
             return Err(crossing(last.label, q.label, section));
         }
         kept.push(q);
@@ -2719,13 +2789,14 @@ fn circle_pinned(
             None => (kept.len() - 1, xi + nf, true),
         };
         let p = kept.get(from).copied().unwrap_or(tail);
-        let (qx, qa) = match kept.get(from + 1) {
-            Some(q) => (q.x, q.angle),
-            None => (head.x + nf, head.angle + TAU),
+        let (qx, qa, ql) = match kept.get(from + 1) {
+            Some(q) => (q.x, q.angle, q.label),
+            None => (head.x + nf, head.angle + TAU, head.label),
         };
         let span = today_at(qx) - today_at(p.x);
         if !(span > 0.0 && span.is_finite()) {
-            return Err(unpaired());
+            // Two pins today's breaks put at one angle: the strip between them has no room.
+            return Err(crossing(p.label, ql, section));
         }
         let phi = p.angle + (today_at(x) - today_at(p.x)) * (qa - p.angle) / span;
         turned.push(if wrapped { phi - TAU } else { phi });
@@ -2739,7 +2810,8 @@ fn circle_pinned(
         .all(|(a, b)| b - a > MIN_SWEEP)
         || !(hi - lo < TAU - MIN_SWEEP)
     {
-        return Err(unpaired());
+        // Breaks pressed together past the least arc between pins too close for them.
+        return Err(crossing(head.label, tail.label, section));
     }
     let segs: Vec<Seg2> = (0..n)
         .filter_map(|i| {
@@ -2820,13 +2892,15 @@ fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Opti
 /// own start); that start is a feature, and it pairs with the start it was found beside (one
 /// vertex pair, no lone vertex beside a corner). The sections come back started at a feature,
 /// and the matched `joins` say which segments go on the run of the one before: where no
-/// section has a feature. With no `joins`, the sections match exactly as [`match_loft_sections`] matches them.
+/// section has a feature. With no `joins`, the sections match exactly as
+/// [`match_loft_sections`] matches them.
 ///
 /// `connectors` are points the walls must join: each one point on every section, in loft
 /// order. Each point is a hard vertex of its section (a vertex within 1e-5 along the loop of
 /// it, the zone tolerance, otherwise a cut of its piece), and the points of one connector
-/// pair: between two connectors the vertices pair as without them, within that strip; a full circle's breaks keep
-/// the connector's point and spread between the points at the shares of today's angles.
+/// pair: between two connectors the vertices pair as without them, within that strip; a full
+/// circle's breaks keep the connector's point and spread between the points at the shares of
+/// today's angles.
 /// Connectors meeting on every section are one. Connectors that each run through a vertex of
 /// the match without them (within 1e-5 on every section) leave it as it is: the match is that
 /// one, with them named.
@@ -3352,13 +3426,17 @@ fn shown_connectors(
         if connector.is_none() && !pairs {
             continue;
         }
-        let points = out
+        // Display data: a vertex no given segment holds is not shown, never a failure.
+        let Some(points) = out
             .iter()
             .map(|(si, t)| {
                 let given = sections.get(*si).map_or(&[][..], |s| s.segs.as_slice());
-                section_point(given, t, k).ok_or_else(unpaired)
+                section_point(given, t, k)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
         shown.push(ShownConnector {
             connector,
             vertex: k,
@@ -5097,5 +5175,107 @@ mod tests {
         for c in 0..2 {
             assert!(m.shown.iter().any(|s| s.connector == Some(c)), "{:?}", m.shown);
         }
+    }
+
+    /// The column of the matched sections whose vertices lie at `points` (one per section).
+    fn column_at(m: &[MatchedSection], points: &[(f64, f64)]) -> Option<usize> {
+        let n = m[0].segs.len();
+        (0..n).find(|&k| {
+            m.iter()
+                .zip(points)
+                .all(|(s, q)| near(s.segs[k].start(), *q))
+        })
+    }
+
+    /// Two connectors on two squares, the first inside a side of each (so neither section's
+    /// first pinned vertex is its vertex 0, and the pairing turns the first loop to it and
+    /// back), the second at a corner of each: both pairs end up in one column each.
+    #[test]
+    fn connectors_inside_sides_pair_through_the_turned_walk() {
+        let big = poly(&[(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0)]);
+        let small = poly(&[(30.0, -30.0), (30.0, 30.0), (-30.0, 30.0), (-30.0, -30.0)]);
+        let given = [at(0.0, big), at(40.0, small)];
+        let point = |piece, fraction| SectionPoint { piece, fraction };
+        let connectors = [
+            vec![point(1, 0.3), point(1, 0.7)],
+            vec![point(3, 0.0), point(3, 0.0)],
+        ];
+        let m = match_loft_section_runs(&given, &[], &connectors, &[], 100).unwrap();
+        sound(&m.sections);
+        let first = column_at(&m.sections, &[(20.0, 50.0), (-12.0, 30.0)]);
+        let second = column_at(&m.sections, &[(-50.0, -50.0), (-30.0, -30.0)]);
+        assert!(first.is_some() && second.is_some(), "{:?}", m.sections);
+        for (c, k) in [(0, first), (1, second)] {
+            assert!(
+                m.shown.iter().any(|s| s.connector == Some(c) && Some(s.vertex) == k),
+                "{:?}",
+                m.shown
+            );
+        }
+    }
+
+    /// Two connectors from a square's opposite corners to a circle drawn clockwise (one arc
+    /// from 0, sweep -2 pi), at -10 and 150 degrees: the circle is wound the square's way, its
+    /// breaks keep both points, and the two corners between land at their shares of today's
+    /// angles between the pins (70 and 250 degrees).
+    #[test]
+    fn two_connectors_on_a_circle_drawn_the_other_way() {
+        let square = poly(&[(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0)]);
+        let circle = vec![Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 30.0,
+            start: 0.0,
+            sweep: -2.0 * PI,
+        }];
+        let given = [at(0.0, square), at(40.0, circle)];
+        let point = |piece, fraction| SectionPoint { piece, fraction };
+        let connectors = [
+            vec![point(0, 0.0), point(0, 10.0 / 360.0)],
+            vec![point(2, 0.0), point(0, 210.0 / 360.0)],
+        ];
+        let m = match_loft_section_runs(&given, &[], &connectors, &[], 100).unwrap();
+        sound(&m.sections);
+        let (sq, ci) = (&m.sections[0], &m.sections[1]);
+        assert_eq!(ci.segs.len(), 4);
+        for (corner, degrees) in [
+            ((50.0, -50.0), -10.0),
+            ((50.0, 50.0), 70.0),
+            ((-50.0, 50.0), 150.0),
+            ((-50.0, -50.0), 250.0),
+        ] {
+            let k = starts(sq).iter().position(|q| near(*q, corner)).unwrap();
+            let c = ci.segs[k].start();
+            assert!((len(c) - 30.0).abs() < 1e-9);
+            assert!(
+                apart(angle(c), f64::to_radians(degrees)) < 1e-9,
+                "{corner:?} runs to {c:?}"
+            );
+        }
+    }
+
+    /// Connector points that are not points of their sections get the typed refusal naming the
+    /// connector and the section: a fraction that is not a number, too few points, a piece
+    /// past the section's.
+    #[test]
+    fn hostile_connector_points_are_refused_by_name() {
+        let given = square_and_circle();
+        let point = |piece, fraction| SectionPoint { piece, fraction };
+        let off = |connectors: &[Vec<SectionPoint>], section: usize| {
+            let e = match_loft_section_runs(&given, &[], connectors, &[], 100).unwrap_err();
+            assert!(
+                matches!(
+                    e.failure().map(|f| &f.reason),
+                    Some(crate::error::Reason::Sweep(SweepFailure::LoftConnectorOffSection {
+                        connector: 0,
+                        section: s,
+                    })) if *s == section
+                ),
+                "{e:?}"
+            );
+        };
+        off(&[vec![point(0, f64::NAN), point(0, 0.5)]], 0);
+        off(&[vec![point(0, 0.0)]], 1);
+        off(&[vec![point(9, 0.0), point(0, 0.5)]], 0);
+        off(&[vec![point(0, 0.0), point(0, 1.5)]], 1);
     }
 }

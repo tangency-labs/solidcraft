@@ -23,6 +23,8 @@ use solidcore::math::det;
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
 
+mod common;
+
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
@@ -3807,4 +3809,143 @@ fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
         (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
     });
     assert!(joined, "no edge joins the given starts");
+}
+
+/// Creases along the connector edges of a sheet lofted through a circle (z = 0), a closed
+/// spline (z = 10) and a square (z = 20), four runs each meeting at the square's corners
+/// (10, 10)-wise: the circle's quarters and the spline's four cubics are tangent there, the
+/// square has its corners. Each connector runs straight up (its three points share x and y), so
+/// the walls' tangent planes at a station differ only in their tangents along the sections.
+///
+/// The spline's tangents at the joints are turned 30 degrees from the circle's and its cubics
+/// leave and reach them at very different speeds (handle lengths 3 to 14), so their speed
+/// ratios there (0.6 to 1.17) differ from the circle's (1). The joints are matched among the
+/// circle and the spline (tangent there) and the square is left as it is: with `L_k(u)` the
+/// across basis of section `k` (`S(u, v) = sum L_k(u) Q_k(v)`, `L_k(u_m) = delta`), the walls'
+/// tangents either side are `S_v- = sum L_k Q_k'-` and `S_v+ = tau S_v- + L_s(u) E`, `tau` the
+/// matched ratio and `E = Q_s'+ - tau Q_s'-` the square's corner, so the walls meet at
+/// `angle(S_v-, tau S_v- + L_s(u) E)` (both horizontal here). At the circle and the spline
+/// `L_s = 0`: no crease. At the square the corner's 90 degrees. Ruled across (degree 1), `L_s`
+/// is 0 on the whole span between the circle and the spline: no crease there at all. Quadratic
+/// across, `L_s` is the square's Lagrange quadratic, about -1/8 half way between the circle and
+/// the spline, and the crease there is about atan(|L_s E| / |S_v|) (some degrees): the profile
+/// is printed, not asserted, as no construction of the global skin removes it.
+#[test]
+fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
+    use solidcore::topology::edge;
+    use solidcore_ops::sweep::{loft_runs, LoftCurve, LoftRunSection};
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let joints = [[10.0, -10.0], [10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0]];
+    let next = |k: usize| joints[(k + 1) % 4];
+    // The circle of radius 10 sqrt 2 through the joints, in rational quarters.
+    let apexes = [[20.0, 0.0], [0.0, 20.0], [-20.0, 0.0], [0.0, -20.0]];
+    let circle: Vec<LoftCurve> = (0..4)
+        .map(|k| {
+            let (a, b, m) = (joints[k], next(k), apexes[k]);
+            LoftCurve {
+                degree: 2,
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![
+                    [a[0], a[1], 0.0, 1.0],
+                    [c * m[0], c * m[1], 0.0, c],
+                    [b[0], b[1], 0.0, 1.0],
+                ],
+            }
+        })
+        .collect();
+    // The spline through the joints, its tangents turned 30 degrees, its handles uneven.
+    let tangent = |k: usize| {
+        let phi = (-45.0 + 90.0 * k as f64 + 90.0 + 30.0_f64).to_radians();
+        [det::cos(phi), det::sin(phi)]
+    };
+    let (out, back) = ([3.0, 14.0, 4.0, 12.0], [12.0, 4.0, 13.0, 5.0]);
+    let spline: Vec<LoftCurve> = (0..4)
+        .map(|k| {
+            let (a, b) = (joints[k], next(k));
+            let (ta, tb) = (tangent(k), tangent((k + 1) % 4));
+            LoftCurve {
+                degree: 3,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![
+                    [a[0], a[1], 10.0, 1.0],
+                    [a[0] + out[k] * ta[0], a[1] + out[k] * ta[1], 10.0, 1.0],
+                    [b[0] - back[k] * tb[0], b[1] - back[k] * tb[1], 10.0, 1.0],
+                    [b[0], b[1], 10.0, 1.0],
+                ],
+            }
+        })
+        .collect();
+    let square: Vec<LoftCurve> = (0..4)
+        .map(|k| {
+            let (a, b) = (joints[k], next(k));
+            LoftCurve {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![[a[0], a[1], 20.0, 1.0], [b[0], b[1], 20.0, 1.0]],
+            }
+        })
+        .collect();
+    let sections: Vec<LoftRunSection> = [circle, spline, square]
+        .into_iter()
+        .map(|pieces| LoftRunSection {
+            pieces,
+            joins: vec![false; 4],
+        })
+        .collect();
+    let runs = loft_runs(&sections, true, true).unwrap();
+    let curves: Vec<Vec<Curve>> = runs
+        .iter()
+        .map(|s| {
+            s.iter()
+                .map(|r| Curve::Nurbs {
+                    degree: r.curve.degree,
+                    points: r
+                        .curve
+                        .points
+                        .iter()
+                        .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]])
+                        .collect(),
+                    knots: r.curve.knots.clone(),
+                })
+                .collect()
+        })
+        .collect();
+    for degree in [1, 2] {
+        let (body, _) = loft_sheet(&curves, degree).unwrap();
+        let (k, b) = common::kernel_copy(&body);
+        // (height, angle in degrees) at 21 stations of every edge running up between walls
+        let mut profile: Vec<(f64, f64)> = Vec::new();
+        for &e in b.edge_list() {
+            if edge::faces(&b, e, None).unwrap().len() != 2 {
+                continue;
+            }
+            let curve = edge::curve(&b, e).unwrap().unwrap();
+            let interval = edge::interval(&b, e).unwrap();
+            let at = |t: f64| curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+            if (at(0.0).z - at(1.0).z).abs() < 1e-6 {
+                continue;
+            }
+            for i in 0..=20 {
+                let p = at(f64::from(i) / 20.0);
+                profile.push((p.z, common::wall_angle(&k, &b, e, p).to_degrees()));
+            }
+        }
+        profile.sort_by(|x, y| x.0.total_cmp(&y.0));
+        eprintln!(
+            "degree {degree}: the walls' angle along the connectors (z, degrees): {profile:?}"
+        );
+        let (mut at_smooth, mut at_corner) = (0, 0);
+        for &(z, angle) in &profile {
+            if z.abs() < 1e-7 || (z - 10.0).abs() < 1e-7 {
+                at_smooth += 1;
+                assert!(angle < 1e-6, "degree {degree}: {angle} degrees at z = {z}");
+            } else if (z - 20.0).abs() < 1e-7 {
+                at_corner += 1;
+                assert!((angle - 90.0).abs() < 1e-6, "degree {degree}: {angle} at the square");
+            } else if degree == 1 && z < 10.0 {
+                assert!(angle < 1e-6, "ruled: {angle} degrees at z = {z}, between smooth ones");
+            }
+        }
+        assert!(at_smooth > 0 && at_corner > 0, "{profile:?}");
+    }
 }

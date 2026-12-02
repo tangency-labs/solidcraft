@@ -2050,6 +2050,10 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         F::LoftEndFolds { first: true, .. } => {
             "the loft's walls may fold with the angle and strength at the first section: lower the strength or the angle"
         }
+        F::LoftEndAngleWithHoles { .. } => "an angle at a loft end whose sections have holes",
+        F::LoftEndDegree { .. } => {
+            "an angle or strength at a loft end needs the cubic loft across its sections"
+        }
         F::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }

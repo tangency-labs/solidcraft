@@ -739,11 +739,13 @@ impl PrimitiveCreation {
         // Not upstream: an angle or a strength at an end conditions both ends of the free skin
         // once it is built. An angle turns about one loop's tangent: not with holes.
         let leaves = leaves_of(ends)?;
-        if leaves.is_some_and(|l| l.iter().any(|l| l.angle != 0.0)) && layer_count > 1 {
-            return Err(SolidError::invalid_input(
-                OP,
-                "an angle at a loft end whose sections have holes",
-            ));
+        if let Some([first, last]) = leaves.map(|l| l.map(|l| l.angle != 0.0)) {
+            if (first || last) && layer_count > 1 {
+                return Err(SolidError::sweep(
+                    OP,
+                    crate::error::sweep::SweepFailure::LoftEndAngleWithHoles { first, last },
+                ));
+            }
         }
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
@@ -837,6 +839,16 @@ impl PrimitiveCreation {
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.
         if let Some(leaves) = leaves {
+            // The conditioned skin is cubic: today's must be the cubic one too, or the default
+            // would not be today's loft.
+            let sections = layer_curves.first().map_or(0, Vec::len);
+            let across = sections.saturating_sub(1);
+            if degree.min(across) != across.min(3) {
+                return Err(SolidError::sweep(
+                    OP,
+                    crate::error::sweep::SweepFailure::LoftEndDegree { degree, sections },
+                ));
+            }
             for ((surface, maps), curves) in surfaces.iter_mut().zip(&layer_curves) {
                 (*surface, *maps) = skinned_surface_leaving(
                     curves,

@@ -1,6 +1,6 @@
 //! Helpers the fillet test binaries share: the fix set, entity indices read back through the
 //! kernel, and bodies the kernel builds turned into ops bodies.
-#![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing)] // test helpers
+#![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, UpstreamFixes};
@@ -105,4 +105,29 @@ pub fn vertex_at(b: &Body, p: [f64; 3]) -> usize {
             (q.x - p[0]).abs() + (q.y - p[1]).abs() + (q.z - p[2]).abs() < 1e-9
         })
         .unwrap()
+}
+
+/// The angle (radians, 0 to pi / 2) between the two faces of the edge `e` at its point `p`:
+/// between their exact surface normals at the surface points nearest `p`, either way round.
+/// Stations along an edge measure a crease along it.
+///
+/// # Panics
+///
+/// When `e` has not two faces, as a test helper does.
+pub fn wall_angle(k: &Kernel, b: &Brep, e: EdgeId, p: Vec3) -> f64 {
+    use solidcore::math::det;
+    use solidcore::nurbs::knots::Side;
+    use solidcore::query::api_queries::surface_closest_point;
+    use solidcore::topology::{edge, face::p2 as face};
+    let normal = |f: FaceId| {
+        let s = face::surface(b, f).unwrap().unwrap();
+        let uv = surface_closest_point(k, s, p).unwrap().uvs[0];
+        s.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap()
+    };
+    let faces = edge::faces(b, e, None).unwrap();
+    let [f, g] = faces.as_slice() else {
+        panic!("edge at {p:?} has {} faces", faces.len());
+    };
+    let (n, m) = (normal(*f), normal(*g));
+    det::atan2(n.cross(m).length(), n.dot(m).abs())
 }

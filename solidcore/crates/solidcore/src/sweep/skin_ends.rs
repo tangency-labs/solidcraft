@@ -59,7 +59,7 @@ use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
-use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve, Planarity};
+use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve};
 use crate::nurbs::crv_fit::p1::{DataDir, ParamMethod};
 use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
 use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
@@ -739,13 +739,6 @@ fn winding(c: &Curve, n: Vec3) -> Option<f64> {
 fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Result<Vec<CPoint>> {
     let off = || SolidError::sweep(OP_LEAVE, SweepFailure::LoftEndAngleOffPlane { end });
     let flat = || SolidError::sweep(OP_LEAVE, SweepFailure::LoftEndTurnedFlat { end });
-    let normal = match section.is_planar(MODEL_TOL) {
-        Ok(Planarity {
-            flat: true,
-            plane: Some((_, n)),
-        }) => n.unitize().map_err(|_| off())?,
-        _ => return Err(off()),
-    };
     let cpts = section.cpts();
     if cpts.len() != field.len() {
         return Err(SolidError::invalid_input(
@@ -764,26 +757,17 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
             (l3 - at * l.w) * (1.0 / w)
         }
     };
-    // The plane's normal towards the loft: the side today's skin leaves to.
-    let height: f64 = field
-        .iter()
-        .zip(cpts)
-        .map(|(l, p)| euclid(l, p).dot(normal))
-        .sum();
-    let n = if height > 0.0 {
-        normal
-    } else if height < 0.0 {
-        -normal
-    } else {
-        return Err(flat());
-    };
-    let closed = section.is_closed();
-    let counter = if closed {
-        winding(section, n).filter(|a| *a != 0.0).ok_or_else(off)? > 0.0
-    } else {
-        true
-    };
-    let outward = |t: Vec3| if counter { t.cross(n) } else { n.cross(t) };
+    let points: Vec<Vec3> = cpts.iter().map(|p| point(p).0).collect();
+    let leaves: Vec<Vec3> = field.iter().zip(cpts).map(|(l, p)| euclid(l, p)).collect();
+    let frame = AngleFrame::of(&points, &leaves, section.is_closed(), |n| {
+        winding(section, n)
+    })
+    .map_err(|e| match e {
+        FrameFailure::OffPlane => off(),
+        FrameFailure::Flat => flat(),
+    })?;
+    let n = frame.n;
+    let outward = |t: Vec3| frame.outward(t);
     let in_plane = |t: Vec3| (t - n * t.dot(n)).unitize().ok();
     let (cos, sin) = (det::cos(angle), det::sin(angle));
     let inside = |l: Vec3, t: Vec3| {
@@ -847,6 +831,10 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
             }
             (a, b) => inside(ll, b.or(a).ok_or_else(off)?),
         };
+        // One rule for every point: the turned direction leaves into the loft.
+        if !(turned.dot(n) > 0.0) {
+            return Err(flat());
+        }
         let (at, w) = point(cp);
         let back = if l.w == NOW {
             CPoint::new(turned.x, turned.y, turned.z, NOW)
@@ -1161,71 +1149,114 @@ fn end_frame(
             leaves.push(if l.w == NOW { l3 } else { (l3 - at * l.w) * (1.0 / w) });
         }
     }
-    let normal = plane_of(&points).and_then(|plane| {
-        let height: f64 = leaves.iter().map(|l| l.dot(plane)).sum();
-        if height > 0.0 {
-            Some(plane)
-        } else if height < 0.0 {
-            Some(-plane)
-        } else {
-            None
-        }
-    });
-    let outward = match normal {
-        Some(n) => {
-            let counter = if closed {
-                // Twice the area the section sweeps about `n`, along the skin's parameter.
-                let mut area = 0.0;
-                let origin = points.first().copied().unwrap_or(point);
-                for patch in patches {
-                    let mut knots = vec![patch.v.0];
-                    let (v0, v1) = patch.v;
-                    knots.extend(
-                        patch
-                            .nurb
-                            .v_knots()
-                            .iter()
-                            .copied()
-                            .filter(|t| *t > v0 && *t < v1),
-                    );
-                    knots.push(patch.v.1);
-                    for pair in knots.windows(2) {
-                        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
-                            continue;
-                        };
-                        if !(b > a) {
-                            continue;
-                        }
-                        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-                        for (x, w) in GAUSS_8 {
-                            let t = mid + half * x;
-                            let d = patch.nurb.derivs(u, t, side, Side::Left, false, 0, 1)?;
-                            let (Some(q), Some(dq)) = (
-                                d.first().and_then(|r| r.first()).copied(),
-                                d.first().and_then(|r| r.get(1)).copied(),
-                            ) else {
-                                continue;
-                            };
-                            area += w * half * (q - origin).cross(dq).dot(n);
-                        }
-                    }
+    // Twice the area the section sweeps about a normal, along the skin's parameter.
+    let swept = |n: Vec3| -> Option<f64> {
+        let mut area = 0.0;
+        let origin = points.first().copied().unwrap_or(point);
+        for patch in patches {
+            let (v0, v1) = patch.v;
+            let mut knots = vec![v0];
+            knots.extend(
+                patch
+                    .nurb
+                    .v_knots()
+                    .iter()
+                    .copied()
+                    .filter(|t| *t > v0 && *t < v1),
+            );
+            knots.push(v1);
+            for pair in knots.windows(2) {
+                let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+                    continue;
+                };
+                if !(b > a) {
+                    continue;
                 }
-                area > 0.0
-            } else {
-                true
-            };
-            Some(if counter { tangent.cross(n) } else { n.cross(tangent) })
+                let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+                for (x, w) in GAUSS_8 {
+                    let t = mid + half * x;
+                    let d = patch.nurb.derivs(u, t, side, Side::Left, false, 0, 1).ok()?;
+                    let row = d.first()?;
+                    let (q, dq) = (*row.first()?, *row.get(1)?);
+                    area += w * half * (q - origin).cross(dq).dot(n);
+                }
+            }
         }
-        None => None,
+        area.is_finite().then_some(area)
     };
+    let frame = AngleFrame::of(&points, &leaves, closed, swept).ok();
     Ok(EndFrame {
         foot: point,
         leaving,
         speed: speed * range,
         tangent,
-        normal,
-        outward: outward.and_then(|o| o.unitize().ok()),
+        normal: frame.as_ref().map(|f| f.n),
+        outward: frame
+            .as_ref()
+            .and_then(|f| f.outward(tangent).unitize().ok()),
     })
+}
+
+/// Why an end section has no frame for an angle ([`AngleFrame::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameFailure {
+    /// Its control points do not lie in one plane (within `MODEL_TOL`), or a closed section
+    /// sweeps no area about its normal.
+    OffPlane,
+    /// Today's skin leaves along the plane, on the whole: no side towards the loft.
+    Flat,
+}
+
+/// The frame an end's angle turns in, one for the build ([`turned_field`]) and the handles
+/// ([`end_frame`]): the section plane's unit normal towards the loft and the section's winding
+/// about it.
+#[derive(Debug, Clone, Copy)]
+struct AngleFrame {
+    /// The plane's unit normal on the side today's skin leaves to.
+    n: Vec3,
+    /// Whether the section winds counter-clockwise about `n` (an open section counts as one).
+    counter: bool,
+}
+
+impl AngleFrame {
+    /// The frame of an end section from its control points `points` (in the plane of
+    /// [`plane_of`]), today's leaving derivative at each, into the loft (`leaves`, summed for the
+    /// side), whether it closes, and `winding`, twice the area it sweeps about a normal.
+    fn of(
+        points: &[Vec3],
+        leaves: &[Vec3],
+        closed: bool,
+        winding: impl Fn(Vec3) -> Option<f64>,
+    ) -> std::result::Result<Self, FrameFailure> {
+        let plane = plane_of(points).ok_or(FrameFailure::OffPlane)?;
+        let height: f64 = leaves.iter().map(|l| l.dot(plane)).sum();
+        let n = if height > 0.0 {
+            plane
+        } else if height < 0.0 {
+            -plane
+        } else {
+            return Err(FrameFailure::Flat);
+        };
+        let counter = if closed {
+            winding(n)
+                .filter(|a| *a != 0.0)
+                .ok_or(FrameFailure::OffPlane)?
+                > 0.0
+        } else {
+            true
+        };
+        Ok(Self { n, counter })
+    }
+
+    /// The section's outward normal in its plane at the unit tangent `t` (along the section's
+    /// parameter): `t × n` counter-clockwise (and for an open section), `n × t` otherwise.
+    fn outward(&self, t: Vec3) -> Vec3 {
+        if self.counter {
+            t.cross(self.n)
+        } else {
+            self.n.cross(t)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1542,23 +1573,35 @@ mod tests {
 
     /// Both ends at angle 0 and strength 1 give today's skin: it lies in the space of the
     /// conditioned one (cubic on the knots of `knot_vector_end_derivs` at today's parameters)
-    /// and meets the same conditions. Rational sections at uneven heights, 2, 3 and 5 of them
-    /// (today's skin of degree 1, 2 and 3).
+    /// and meets the same conditions. Today's skin is the production one
+    /// (`BSplineSurface::create_skinned_surface`, as the loft builds it) and the conditioned one
+    /// its production wrapper. Rational sections at uneven heights, 2, 3 and 5 of them (today's
+    /// skin of degree 1, 2 and 3).
     #[test]
     fn default_leaves_give_todays_skin() {
+        use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
         let all = [(0.0, 2.0), (3.0, 2.5), (5.0, 1.5), (9.0, 3.0), (10.0, 2.0)];
+        let k = crate::kernel::Kernel::default();
         for count in [2, 3, 5] {
-            let cs: Vec<Curve> = all[..count].iter().map(|&(z, r)| quarter(z, r)).collect();
-            let today = natural(&cs);
-            let s = skin_leaving(
-                &mut cs.clone(),
-                &today,
-                [Leave::default(); 2],
-                0.0,
-                None,
-                None,
+            let cs: Vec<BSplineCurve> = all[..count]
+                .iter()
+                .map(|&(z, r)| BSplineCurve::from_gw_nurb(3, &quarter(z, r)))
+                .collect();
+            let today = BSplineSurface::create_skinned_surface(
+                &k,
+                &cs,
+                SkinnedSurfaceOptions {
+                    approx_tol: 0.0,
+                    degree: 3,
+                    deriv_surfs: Some([None, None]),
+                    ..Default::default()
+                },
             )
             .unwrap();
+            let (s, _) =
+                skinned_surface_leaving(&cs, &today, [Leave::default(); 2], 0.0, None, false)
+                    .unwrap();
+            let (s, today) = (s.gw_nurb().unwrap(), today.gw_nurb().unwrap());
             assert_eq!(s.degrees().0, 3);
             for i in 0..=10 {
                 for j in 0..=10 {
@@ -1639,5 +1682,65 @@ mod tests {
                 "{out:?}: {left:?} {was:?}"
             );
         }
+    }
+
+    /// The mirror of [`an_angle_turns_a_square_end_about_its_sides`] at the last section: a
+    /// circle of radius 30 (z = 0) lofted to the 100 x 100 square (z = 80), the square end at
+    /// 30 degrees and strength 1.5. At the middle of the side x = 50 the skin leaves the square
+    /// into the loft (down) turned by exactly 30 degrees outward from today's, and the part of
+    /// that derivative square to the side is 1.5 times today's: the angle's sign and the
+    /// strength act at the last section as at the first.
+    #[test]
+    fn a_leave_at_the_last_section_acts_as_at_the_first() {
+        let (r, c) = (30.0, std::f64::consts::FRAC_1_SQRT_2);
+        let rim = |x: f64, y: f64| CPoint::new(r * x, r * y, 0.0, 1.0);
+        let apex = |x: f64, y: f64| CPoint::new(r * x, r * y, 0.0, c);
+        let circle = Curve::new(
+            vec![
+                rim(c, -c),
+                apex(1.0, 0.0),
+                rim(c, c),
+                apex(0.0, 1.0),
+                rim(-c, c),
+                apex(-1.0, 0.0),
+                rim(-c, -c),
+                apex(0.0, -1.0),
+                rim(c, -c),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let square = Curve::new(
+            [(50.0, -50.0), (50.0, 50.0), (-50.0, 50.0), (-50.0, -50.0), (50.0, -50.0)]
+                .iter()
+                .map(|&(x, y)| CPoint::new(x, y, 80.0, NOW))
+                .collect(),
+            1,
+            vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+        )
+        .unwrap();
+        let cs = vec![circle, square];
+        let today = natural(&cs);
+        let turn = 30f64.to_radians();
+        let leaves = [
+            Leave::default(),
+            Leave {
+                angle: turn,
+                strength: 1.5,
+            },
+        ];
+        let s = skin_leaving(&mut cs.clone(), &today, leaves, 0.0, None, None).unwrap();
+        // Into the loft at the last section: down, against the derivative across.
+        let into = |surface: &Surface| {
+            -surface.derivs(1.0, 0.125, Side::Right, Side::Left, false, 1, 1).unwrap()[1][0]
+        };
+        let (now, was) = (into(&s), into(&today));
+        let (down, east) = (-UP, Vec3::new(1.0, 0.0, 0.0));
+        let tilt = |d: Vec3| det::atan2(d.dot(east), d.dot(down));
+        assert!((tilt(now) - tilt(was) - turn).abs() < 1e-9, "{now:?} {was:?}");
+        // Square to the side (the side runs along y).
+        let across = |d: Vec3| Vec3::new(d.x, 0.0, d.z).length();
+        assert!((across(now) - 1.5 * across(was)).abs() < 1e-9 * across(was), "{now:?} {was:?}");
     }
 }

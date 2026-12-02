@@ -306,6 +306,25 @@ pub enum SweepFailure {
         /// Whether the last section's leave is not the default.
         last: bool,
     },
+    /// A loft end with an angle whose sections have holes: the angle turns about one loop's
+    /// tangent, outward, which a hole's loop does not define the same way.
+    /// [`ErrorKind::InvalidInput`].
+    LoftEndAngleWithHoles {
+        /// Whether the first section has an angle.
+        first: bool,
+        /// Whether the last section has an angle.
+        last: bool,
+    },
+    /// A loft end with an angle or a strength on a loft whose degree across the sections is
+    /// below the cubic one (`min(sections - 1, 3)`): the conditioned skin is cubic, and today's
+    /// skin of a lower degree is not in its space, so the default would not be the loft as it
+    /// is. [`ErrorKind::InvalidInput`].
+    LoftEndDegree {
+        /// The loft's degree across the sections.
+        degree: usize,
+        /// The number of sections.
+        sections: usize,
+    },
     /// Loft sections whose match ([`crate::sweep::loft_sections`]) would give a section
     /// `segments` segments, more than the caller's bound `most`.
     LoftMatchTooLarge {
@@ -483,6 +502,8 @@ impl SweepFailure {
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
             | Self::LoftEndFolds { .. }
+            | Self::LoftEndAngleWithHoles { .. }
+            | Self::LoftEndDegree { .. }
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
             | Self::MergeOfTwoSweptEntities { .. }
@@ -548,6 +569,8 @@ impl SweepFailure {
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
             | Self::LoftEndFolds { .. }
+            | Self::LoftEndAngleWithHoles { .. }
+            | Self::LoftEndDegree { .. }
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
             Self::BaseGeometryBuildsNothing
@@ -595,6 +618,8 @@ impl SweepFailure {
                 | Self::LoftEndAngleOffPlane { .. }
                 | Self::LoftEndTurnedFlat { .. }
                 | Self::LoftEndFolds { .. }
+                | Self::LoftEndAngleWithHoles { .. }
+                | Self::LoftEndDegree { .. }
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
                 | Self::FaceSweptIntoBody { .. }
@@ -879,6 +904,18 @@ impl core::fmt::Display for SweepFailure {
                     "the loft's walls are not proved free of folds with the angle and strength at {ends}: lower the strength or the angle"
                 )
             }
+            Self::LoftEndAngleWithHoles { first, last } => {
+                let ends = match (first, last) {
+                    (true, true) => "both end sections",
+                    (true, false) => "the first section",
+                    (false, _) => "the last section",
+                };
+                write!(f, "an angle at {ends} of a loft whose sections have holes")
+            }
+            Self::LoftEndDegree { degree, sections } => write!(
+                f,
+                "an angle or strength at a loft end needs the cubic loft across its {sections} sections, not degree {degree}"
+            ),
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,
                 "matching loft sections would give a section {segments} segments, more than the {most} allowed"
