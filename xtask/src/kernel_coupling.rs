@@ -460,8 +460,8 @@ mod tests {
 
     #[test]
     fn stage_a_feature_crates_are_not_counted() {
-        let crates = [krate("crates/features-plastic", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
-        let now = measure(&crates, &refs(&[("crates/features-plastic", 17), ("crates/doc", 3)]));
+        let crates = [krate("crates/features-holes", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[("crates/features-holes", 17), ("crates/doc", 3)]));
         assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
         assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }
