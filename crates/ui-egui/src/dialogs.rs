@@ -1607,6 +1607,9 @@ impl Dialog {
             }
         };
         recall(app, &mut d);
+        if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
+            set_thin(&mut d.inputs, true);
+        }
         crate::op_auto::start_new_body(app, &mut d);
         // Patterns of features picked in the timeline: the objects are features. Construction
         // planes, axes and points stand for their geometry (e.g. a mirror plane or pattern axis),
@@ -1791,6 +1794,32 @@ impl Dialog {
             });
             if *cmd == "solid.coil" && d.inputs.first().and_then(|input| input.items.first()).is_some_and(|sel| matches!(sel, Sel::Plane { .. })) {
                 *at = None;
+            }
+        }
+        // Ordinary Extrude cannot use open curves. Keep the opening selection for Thin when
+        // it identifies one sketch and there is no explicit profile or face pick.
+        if let Kind::Extrude { thin, smart, .. } = &mut d.kind
+            && let Some(input) = d.inputs.first_mut()
+            && input.items.is_empty()
+        {
+            let curves: Vec<_> = preselection
+                .into_iter()
+                .filter_map(|sel| match sel {
+                    Sel::SketchCurve { .. } => Some(sel),
+                    Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(&id, sketch, s.active_sketch)),
+                    _ => None,
+                })
+                .collect();
+            if !curves.is_empty()
+                && let Some(sketch) = picks_sketch_in(s, &curves, None)
+                && let Some(sketch) = crate::open_meshing::session_world(s).sketch(sketch)
+                && curves.curve_ids().iter().all(|id| sketch.sketch.curve_index(id).is_some())
+            {
+                if *thin {
+                    input.items = curves;
+                } else {
+                    smart.thin_preselection = curves;
+                }
             }
         }
         // With nothing pre-selected, a single profile in the sketch being used is taken (#684:

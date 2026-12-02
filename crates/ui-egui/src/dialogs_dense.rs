@@ -818,6 +818,17 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                 }
                 if *thin != was_thin {
                     set_thin(&mut d.inputs, *thin);
+                    if *thin {
+                        let curves = std::mem::take(&mut smart.thin_preselection);
+                        // An automatic profile is provisional. A profile the user picked or
+                        // cleared after opening takes priority over the opening curves.
+                        if !curves.is_empty()
+                            && !d.profile_selection_changed
+                            && let Some(input) = d.inputs.first_mut()
+                        {
+                            input.items = curves;
+                        }
+                    }
                 }
                 if *thin {
                     choice_row(ui, "Wall Location", "ex_wall", wall_side, &WALL_LABELS);
