@@ -1,7 +1,7 @@
 //! The print bridge, the first kind of manufacturing intent (FDM): a one-layer floor in a hole
 //! that would print unsupported (a counterbore printed upside down, a hole opening onto a ledge
 //! above, the round roof of a horizontal hole). The search is exact geometry
-//! ([`solidcraft_kernel::print_bridges`]) along the design's print direction; the floor is the
+//! ([`solidcraft_print_bridges::print_bridges`]) along the design's print direction; the floor is the
 //! a whole layer thick: it starts on the step plane (or at the roof's strip plane) and its top
 //! snaps up to the next layer boundary at or above the plane plus the layer height, the
 //! boundaries being multiples of the layer height from the body's lowest point along the print
@@ -14,8 +14,8 @@ use std::sync::Arc;
 use solidcraft_doc::{Document, FabricationMode, IntentSetup, IntentValue, ModelBody};
 use solidcraft_io::Format;
 use solidcraft_kernel::EdgeCurveKind;
-use solidcraft_kernel::api::hole_stacks::{Finding, Kind};
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_print_bridges::{Finding, Kind};
 
 use super::{Ctx, Entry, ExportCopy, IntentKind, OverlayShape, Solids, Suggestion};
 
@@ -195,6 +195,42 @@ fn far_end(b: &ModelBody, floor: &Floor, n: [f64; 3]) -> Option<f64> {
     best
 }
 
+/// The height (along the unit normal `n` of the floor's plane) of the far end of the counterbore
+/// under a step, which is where the two layers of a criss-cross bridge stop at the bottom: the
+/// nearest circular edge below the step that is coaxial with the hole and `big` (the counterbore's
+/// radius) wide, which is the counterbore's rim on the bed. `None` where there is none.
+fn near_end(b: &ModelBody, floor: &Floor, n: [f64; 3], big: f64) -> Option<f64> {
+    let (o, r) = (arr(floor.finding.plane.origin), floor.finding.radius);
+    let step = dot(o, n);
+    let tol = 1e-4 * (1.0 + r);
+    let mut best: Option<f64> = None;
+    for i in 0..b.body.edge_count() {
+        let Some((c, axis, radius)) = whole_circle(b, i) else { continue };
+        let off = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
+        let along = dot(off, n);
+        let across = (dot(off, off) - along * along).max(0.0).sqrt();
+        if dot(axis, n).abs() > 1.0 - 1e-6 && across <= tol && (radius - big).abs() <= tol && along < -tol {
+            let h = step + along;
+            best = Some(best.map_or(h, |x: f64| x.max(h)));
+        }
+    }
+    best
+}
+
+/// Where the second layer of a criss-cross bridge ends, above the floor's plane (in mm, never
+/// negative): the layer boundary at or above the step. The two layers stand under it, in the
+/// counterbore, the second ending there and the first under the second. A plane not square to the
+/// print direction has no grid: its layers end on the plane.
+fn stack_top(floor: &Floor, direction: [f64; 3], layer: f64) -> f64 {
+    let (x, y) = (arr(floor.finding.plane.x), arr(floor.finding.plane.y));
+    let Some(n) = unit(cross(x, y)) else { return 0.0 };
+    if unit(direction).is_none_or(|d| dot(d, n) < 1.0 - 1e-6) {
+        return 0.0;
+    }
+    let step = dot(arr(floor.finding.plane.origin), n);
+    (floor_span(step - layer, layer, floor.bed).1 - step).max(0.0)
+}
+
 /// The style an item takes: what the design saved for it in the FDM mode, else criss-cross for a
 /// step whose hole is at least [`CRISS_CROSS_MIN_LINE_WIDTHS`] line widths (the profile's
 /// `line_width`) across, else the floor.
@@ -213,14 +249,21 @@ pub fn style_of(doc: &Document, e: &Entry, floor: &Floor, line_width: f64) -> St
 }
 
 /// What a floor is made of: its solids, the radius of the outline they are drawn within, and
-/// their total height along the print direction. A floor is one whole layer extruded from its
-/// plane; criss-cross is two slabs, each snapped to the layer grid as the floor is (the second
-/// one layer on top of the first), where the first is the counterbore's outline less a slot as
-/// wide as the hole and the second the outline less a square the size of the hole. Criss-cross
-/// falls back to the floor where there is no counterbore outline to build on.
+/// where they lie along the print direction, from the floor's plane. A floor is one whole layer
+/// extruded up from its plane; criss-cross is two slabs in the counterbore under the step, on the
+/// layer grid, the second ending at the layer boundary at or above the step and the first one
+/// layer under it. The first is the counterbore's outline less a slot as wide as the hole and
+/// the second the outline less a square the size of the hole, so each bridges from the
+/// counterbore's wall and the hole stays open. Criss-cross falls back to the floor where there is
+/// no counterbore outline to build on.
 struct Made {
     bodies: Vec<solidcraft_kernel::Body>,
     outline: f64,
+    /// Where the lowest slab starts, from the plane (mm; negative for a criss-cross).
+    from: f64,
+    /// Where the first slab of a criss-cross ends and the second starts.
+    middle: Option<f64>,
+    /// Where the top slab ends, from the plane.
     height: f64,
     style: Style,
 }
@@ -231,7 +274,7 @@ fn slabs(floor: &Floor, body: Option<&ModelBody>, style: Style, direction: [f64;
     let outer = if style == Style::CrissCross { body.and_then(|b| outer_radius(b, floor)) } else { None };
     let Some(big) = outer else {
         let bodies = solidcraft_kernel::extrude(plane, std::slice::from_ref(&floor.finding.profile), 0.0, first).map_err(|e| e.to_string())?;
-        return Ok(Made { bodies, outline: floor.finding.radius, height: first, style: Style::Floor });
+        return Ok(Made { bodies, outline: floor.finding.radius, from: 0.0, middle: None, height: first, style: Style::Floor });
     };
     let r = floor.finding.radius;
     let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
@@ -249,9 +292,13 @@ fn slabs(floor: &Floor, body: Option<&ModelBody>, style: Style, direction: [f64;
     let (c0, c1, c2, c3) = (corner(-r, -r), corner(r, -r), corner(r, r), corner(-r, r));
     let square = Loop2 { segs: vec![line(c0, c1), line(c1, c2), line(c2, c3), line(c3, c0)] };
     let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, big), holes: vec![square] };
-    let mut bodies = solidcraft_kernel::extrude(plane, &[pad(1.0), pad(-1.0)], 0.0, first).map_err(|e| e.to_string())?;
-    bodies.extend(solidcraft_kernel::extrude(plane, &[ring], first, first + layer).map_err(|e| e.to_string())?);
-    Ok(Made { bodies, outline: big, height: first + layer, style })
+    // The counterbore is under the step: the layers stand there, the second ending on the layer
+    // boundary at or above the step plane, so the opening they bridge is the counterbore's.
+    let top = stack_top(floor, direction, layer);
+    let (low, middle) = (top - 2.0 * layer, top - layer);
+    let mut bodies = solidcraft_kernel::extrude(plane, &[pad(1.0), pad(-1.0)], low, middle).map_err(|e| e.to_string())?;
+    bodies.extend(solidcraft_kernel::extrude(plane, &[ring], middle, top).map_err(|e| e.to_string())?);
+    Ok(Made { bodies, outline: big, from: low, middle: Some(middle), height: top, style })
 }
 
 /// A plane through `centre` with normal `n` (unit), and a circle of `radius` in it as a profile.
@@ -313,7 +360,7 @@ impl IntentKind for PrintBridge {
             if b.body.is_mesh() {
                 continue;
             }
-            let found = solidcraft_kernel::print_bridges(b.body.record(), fdm.direction).map_err(|e| e.to_string())?;
+            let found = solidcraft_print_bridges::print_bridges(b.body.record(), fdm.direction).map_err(|e| e.to_string())?;
             if found.is_empty() {
                 continue;
             }
@@ -422,21 +469,34 @@ impl IntentKind for PrintBridge {
             return None;
         }
         let step = dot(arr(floor.finding.plane.origin), n);
-        let far = far_end(body, floor, n)?;
-        let layers =
-            if style_of(cx.doc, entry, floor, cx.profile.line_width) == Style::CrissCross && outer_radius(body, floor).is_some() { 2.0 } else { 1.0 };
-        let stack = |h: f64| floor_span(step, h, floor.bed).1 + (layers - 1.0) * h;
-        let fits = |h: f64| stack(h) <= far + ON_THE_GRID;
+        // A criss-cross bridge stands in the counterbore under the step, its two layers between the
+        // counterbore's far end below (the bed, for one that opens there) and the layer boundary
+        // at or above the step; a floor rises from the step to the far end of the narrow hole.
+        let criss = style_of(cx.doc, entry, floor, cx.profile.line_width) == Style::CrissCross;
+        let counterbore = if criss { outer_radius(body, floor) } else { None };
+        let (layers, anchor, room) = match counterbore {
+            Some(big) => {
+                let near = near_end(body, floor, n, big).or(floor.bed)?;
+                (2.0, step, step - near)
+            }
+            None => {
+                let far = far_end(body, floor, n)?;
+                (1.0, far, far - step)
+            }
+        };
+        let fits = |h: f64| match counterbore {
+            Some(_) => floor_span(step - h, h, floor.bed).1 - 2.0 * h >= anchor - room - ON_THE_GRID,
+            None => floor_span(step, h, floor.bed).1 <= anchor + ON_THE_GRID,
+        };
         if fits(layer) {
             return None;
         }
         // The largest layer height that does fit: the candidates are the heights that put a
-        // layer boundary on the far end (counted from the bed) or fill the room exactly.
-        let room = far - step;
+        // layer boundary on the anchor (counted from the bed) or fill the room exactly.
         let bed = floor.bed.unwrap_or(step);
         let mut best = 0.0_f64;
         let mut candidates = vec![room / layers];
-        candidates.extend((1..=MAX_LAYERS_TO_TRY).map(|k| (far - bed) / k as f64));
+        candidates.extend((1..=MAX_LAYERS_TO_TRY).map(|k| (anchor - bed) / k as f64));
         for h in candidates {
             // Down to a nanometre, never up: the value must itself fit.
             let h = (h * 1e6).floor() / 1e6;
@@ -444,12 +504,13 @@ impl IntentKind for PrintBridge {
                 best = h;
             }
         }
-        let wall_note = if layers > 1.0 { "a two-layer floor with layers" } else { "a one-layer floor with a layer" };
+        let (wall_note, between) = if layers > 1.0 {
+            ("a two-layer floor with layers", "in the counterbore under the step")
+        } else {
+            ("a one-layer floor with a layer", "between the step and the end of the hole")
+        };
         Some((
-            format!(
-                "no print bridge at `{wall}`: {wall_note} of {layer} mm does not fit between the step and the end of the hole ({} mm of room)",
-                round(room)
-            ),
+            format!("no print bridge at `{wall}`: {wall_note} of {layer} mm does not fit {between} ({} mm of room)", round(room)),
             (best > 0.0).then_some(best),
         ))
     }
@@ -477,11 +538,8 @@ impl IntentKind for PrintBridge {
         // slabs of a criss-cross).
         let mut shapes = vec![OverlayShape::Solid(Solids(solids))];
         if let Some(n) = unit(cross(arr(floor.finding.plane.x), arr(floor.finding.plane.y))) {
-            let first = thickness(floor, fdm.direction, layer);
-            let mut offsets = vec![0.0, made.height];
-            if made.style == Style::CrissCross {
-                offsets.push(first);
-            }
+            let mut offsets = vec![made.from, made.height];
+            offsets.extend(made.middle);
             for offset in offsets {
                 let points = ring(floor, n, offset, made.outline);
                 if points.len() >= 3 {

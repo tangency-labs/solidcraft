@@ -559,7 +559,6 @@ pub use route::plan_cell_grid;
 pub use route::plan_sketch_cell_grid;
 pub use route::planar;
 pub use route::points;
-pub use route::print_bridges;
 pub use route::profiles;
 pub use route::projection;
 pub use route::query;

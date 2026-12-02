@@ -586,6 +586,8 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
 /// the file includes that setup's intent, as the screen shows it. One line says so, with a box to
 /// write the plain design instead (this export only, never remembered).
 fn intent_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
+    // The view's switch may have changed since the dialog opened: the line follows it.
+    k.intent = crate::export_intent::applies(app);
     if !k.intent {
         return;
     }
@@ -794,6 +796,26 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         p["manufacturing_intent"] = json!(true);
     }
     Ok(vec![("file.save_mesh".into(), p)])
+}
+
+/// [`commands`] with manufacturing intent decided now, from the view and the active setup as
+/// they are, not as they were when the dialog opened. `plain` stays the per-export override.
+pub fn commands_now(app: &SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let mut out = commands(k, inputs)?;
+    let include = crate::export_intent::applies(app) && !k.plain;
+    for (id, p) in out.iter_mut() {
+        if !matches!(id.as_str(), "file.save_mesh" | "file.send_to_slicer") {
+            continue;
+        }
+        if let Some(map) = p.as_object_mut() {
+            if include {
+                map.insert("manufacturing_intent".to_string(), json!(true));
+            } else {
+                map.remove("manufacturing_intent");
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Save and Send need at least one body.

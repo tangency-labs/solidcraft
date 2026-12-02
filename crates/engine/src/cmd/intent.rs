@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("MODEL", "MANUFACTURING")
         .contract(&SET_CONTRACT)
         .output(crate::schema::output_schema_for::<SetResult>)
-        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); setup?: read the intent as this setup (id or name; default the active one, required: an item is read in a process) → {item} (print bridges carry `style`: floor | criss_cross): auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
+        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); setup?: read the intent as this setup (id or name; default the active one, required: an item is read in a process) → {item} (print bridges carry `style`: floor | criss_cross): auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers in the counterbore under the step, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
     CommandSpec::new("intent.show", "Show Manufacturing Intent", crate::checked!("intent.show", show))
         .icon("select")
         .at("MODEL", "MANUFACTURING")
@@ -384,7 +384,12 @@ pub(crate) fn apply_setup(
             ),
         ));
     }
-    let added = intent::apply_on_copy(&s.doc, state, &covered, format, setup).map_err(|e| bad(cmd, e))?;
+    // An empty list means every body to `apply_on_copy`; here it means none were covered.
+    let added = if covered.is_empty() {
+        intent::Added::default()
+    } else {
+        intent::apply_on_copy(&s.doc, state, &covered, format, setup).map_err(|e| bad(cmd, e))?
+    };
     Ok(Applied { entries, covered, added, lost })
 }
 
@@ -758,11 +763,26 @@ fn move_from_hole(s: &mut Session, p: &Value) -> Result<Value> {
     let done = (|| -> Result<Vec<Entry>> {
         let setup = s.doc.manufacturing_intent.setup(&setup_id).cloned().ok_or_else(|| bad(cmd, "the setup is gone"))?;
         let world = s.world_state()?;
-        let found = report(s, cmd, &world, Some(&setup), Some("print_bridge"))?;
+        // Every body the hole cuts is looked at, not only the ones the setup covers: the flag
+        // took the layers out of all of them.
+        let whole = IntentSetup { target: SetupTarget::Design, ..setup.clone() };
+        let found = report(s, cmd, &world, Some(&whole), Some("print_bridge"))?;
         let prefix = format!("F{id}:");
         let mine: Vec<&Entry> = found.iter().filter(|f| f.target.first().is_some_and(|t| t.starts_with(&prefix))).collect();
         if mine.is_empty() {
             return Err(bad(cmd, "no print bridge is found at the hole once its layers are taken out of the model: nothing was changed"));
+        }
+        let mut left: Vec<&str> = mine.iter().filter(|e| !setup.target.includes(&e.body)).map(|e| e.body.as_str()).collect();
+        left.sort_unstable();
+        left.dedup();
+        if !left.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "the hole also cuts {}, which the setup does not cover, and it would lose its printing layers with no print bridge: use a setup for the whole design; nothing was changed",
+                    left.iter().map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ")
+                ),
+            ));
         }
         let value = ValueChange::Set(FabricationMode::Fdm, IntentValue::Text { value: "criss_cross".into() });
         for e in &mine {

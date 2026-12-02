@@ -37,7 +37,6 @@ pub mod pcurve;
 pub mod plan;
 pub mod planar_tensor;
 pub mod pole;
-pub mod print_bridges;
 pub mod query;
 pub mod ray_spline;
 pub mod ray_tensor;

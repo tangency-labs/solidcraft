@@ -193,7 +193,7 @@ pub(super) fn edge_points(curve: Option<&Curve>, interval: [f64; 2]) -> Option<(
 
 /// Whether a face's material lies outside its surface: its shell then reads it against the
 /// natural normal, which points away from the axis of a cylinder or cone.
-pub(super) fn material_outside(forward: Option<bool>) -> bool {
+fn material_outside(forward: Option<bool>) -> bool {
     forward == Some(false)
 }
 
@@ -413,7 +413,7 @@ pub(super) fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
 /// looser than the face's own boundary, so the loops' pcurves' control points bound it too
 /// (a spline or rational spline lies within its control points' `v`, held inside the domain):
 /// the tighter of the two holds. A face with no loops takes its domain.
-pub(super) fn frame_extent(f: &Face) -> Option<[f64; 2]> {
+fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     let (d0, d1) = (f.domain[1][0], f.domain[1][1]);
     if !(d0.is_finite() && d1.is_finite() && d0 < d1) {
         return None;

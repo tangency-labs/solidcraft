@@ -6347,6 +6347,7 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-panel-layout",
+ "solidcraft-print-bridges",
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
@@ -6577,6 +6578,14 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-print-bridges"
+version = "0.53.0"
+dependencies = [
+ "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
 

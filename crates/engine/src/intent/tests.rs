@@ -107,6 +107,75 @@ impl IntentKind for Flaky {
 
 static FLAKY: Flaky = Flaky;
 
+/// A test-only CNC kind whose search refuses a body named `Huge` (as the kernel does a body past
+/// its face limit) and finds one thing on every other body.
+struct Picky;
+
+impl IntentKind for Picky {
+    fn id(&self) -> &'static str {
+        "picky"
+    }
+
+    fn modes(&self) -> &'static [FabricationMode] {
+        &[FabricationMode::Cnc]
+    }
+
+    fn value_modes(&self) -> &'static [FabricationMode] {
+        &[]
+    }
+
+    fn detect(&self, cx: &Ctx) -> Result<Vec<Suggestion>, String> {
+        if cx.state.bodies.iter().any(|b| b.name == "Huge") {
+            return Err("the body Huge has too many faces".to_string());
+        }
+        Ok(cx.state.bodies.iter().map(|b| suggestion(b.name.clone(), b.definition_name().to_string(), "Picky:1".to_string())).collect())
+    }
+
+    fn overlay(&self, _: &Ctx, _: &Entry) -> Vec<OverlayShape> {
+        Vec::new()
+    }
+
+    fn apply_on_copy(&self, _: &Document, _: &IntentSetup, _: &[&Entry], _: Format, _: &mut ExportCopy) {}
+}
+
+static PICKY: Picky = Picky;
+
+/// A test-only CNC kind that finds more things on the first body than a design keeps items.
+struct Many;
+
+impl IntentKind for Many {
+    fn id(&self) -> &'static str {
+        "many"
+    }
+
+    fn modes(&self) -> &'static [FabricationMode] {
+        &[FabricationMode::Cnc]
+    }
+
+    fn value_modes(&self) -> &'static [FabricationMode] {
+        &[]
+    }
+
+    fn detect(&self, cx: &Ctx) -> Result<Vec<Suggestion>, String> {
+        let Some(b) = cx.state.bodies.first() else { return Ok(Vec::new()) };
+        Ok((0..solidcraft_doc::manufacturing_intent::MAX_ITEMS + 5)
+            .map(|n| suggestion(b.name.clone(), b.definition_name().to_string(), format!("Many:{n}")))
+            .collect())
+    }
+
+    fn overlay(&self, _: &Ctx, _: &Entry) -> Vec<OverlayShape> {
+        Vec::new()
+    }
+
+    fn apply_on_copy(&self, _: &Document, _: &IntentSetup, _: &[&Entry], _: Format, _: &mut ExportCopy) {}
+}
+
+static MANY: Many = Many;
+
+fn suggestion(instance: String, body: String, face: String) -> Suggestion {
+    Suggestion { instance, body, target: vec![face], faces: vec![0], variant: "thing".to_string(), at: None, radius_mm: None, data: Arc::new(()) }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -171,4 +240,44 @@ fn an_item_the_kind_refuses_is_left_out_alone_and_reported_and_the_rest_applies(
         "the refusal is reported: {r}"
     );
     assert_eq!(r["applied"], 1, "{r}");
+}
+
+#[test]
+fn a_setup_for_one_body_never_searches_the_others() {
+    super::register_for_test(&PICKY);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Huge"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Plate only", "process": "cnc", "body": "Plate"}));
+    let r = run(&mut s, "intent.detect", json!({"kind": "picky"}));
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(1), "{r}");
+    run(&mut s, "intent.setup.add", json!({"name": "Whole", "process": "cnc"}));
+    assert!(s.execute("intent.detect", &json!({"kind": "picky", "setup": "Whole"})).is_err(), "a whole-design setup searches every body");
+}
+
+#[test]
+fn a_saved_item_is_still_checked_when_the_search_fills_the_item_limit() {
+    super::register_for_test(&MANY);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Mill", "process": "cnc"}));
+    let item = |face: &str| solidcraft_doc::IntentItem {
+        id: format!("many:Block:{face}"),
+        kind: "many".to_string(),
+        target: solidcraft_doc::IntentTarget { body: "Block".to_string(), faces: vec![face.to_string()] },
+        state: solidcraft_doc::IntentState::On,
+        values: std::collections::BTreeMap::new(),
+        visible: true,
+    };
+    let last = format!("Many:{}", solidcraft_doc::manufacturing_intent::MAX_ITEMS + 4);
+    let doc = Arc::make_mut(&mut s.doc);
+    doc.manufacturing_intent.items.push(item("Gone:1"));
+    doc.manufacturing_intent.items.push(item(&last));
+    let world = s.world_state().expect("state");
+    let setup = s.doc.active_setup().cloned().expect("a setup");
+    let entries = super::report(&s.doc, &world, &setup, Some("many")).expect("a report");
+    let lost = super::lost(&entries);
+    assert_eq!(lost.len(), 1, "the detached item is lost even though the list is full");
+    assert_eq!(lost[0].target.first().map(String::as_str), Some("Gone:1"));
+    assert!(entries.iter().all(|e| e.target.first() != Some(&last) || e.detected), "a found but unlisted item is not lost");
 }

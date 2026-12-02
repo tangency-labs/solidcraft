@@ -651,6 +651,41 @@ fn save_as_mesh_shows_the_intent_line_in_full() {
     assert!(line.width() > 100.0 && line.height() >= 10.0, "{line:?}");
 }
 
+/// The export asks the view as it is when the file is written, not as it was when the dialog
+/// opened: turning the intent off (or on) after opening changes what is requested.
+#[test]
+fn save_as_mesh_follows_the_views_intent_switch_after_the_dialog_opens() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.app.start("file.save_mesh");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"row:Plate"}})).unwrap();
+    let asks = |h: &Harness| {
+        let d = h.app.dialog.as_ref().expect("the dialog is open");
+        crate::dialogs::apply_commands(&h.app, d).expect("commands")[0].1.get("manufacturing_intent").cloned()
+    };
+    assert_eq!(asks(&h), Some(json!(true)));
+    h.app.intent_shown.set(false);
+    assert_eq!(asks(&h), None, "intent was turned off after the dialog opened");
+    h.app.intent_shown.set(true);
+    assert_eq!(asks(&h), Some(json!(true)));
+}
+
+/// The intent is drawn whether the highlight is built fresh or taken from its cache (a zoom with
+/// nothing hovered reuses it): the bridge does not disappear on the second frame.
+#[test]
+fn the_intent_is_drawn_on_the_cached_highlight_too() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.frames(3);
+    let first = crate::viewport::build_highlight(&h.app);
+    let again = crate::viewport::build_highlight(&h.app);
+    assert!(!first.trans.is_empty(), "the intent is drawn");
+    assert_eq!(first.trans.len(), again.trans.len(), "and again from the cache");
+}
+
 #[test]
 fn origin_axes_display_menu_and_preferences_share_an_opt_in_setting() {
     let mut h = Harness::new();

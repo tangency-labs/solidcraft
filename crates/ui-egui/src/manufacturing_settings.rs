@@ -3,11 +3,14 @@
 //! body) and, for FDM, a profile (print direction, layer height, line width, minimum wall). One
 //! is active: the view's "Show manufacturing intent" draws its intent, and this window edits it.
 //! OK applies the edits and the choice of the active setup (`intent.setup.set` and
-//! `intent.setup.activate`, each an undo step); Cancel and the close button change nothing.
+//! `intent.setup.activate`, each an undo step); Cancel and the close button change nothing: edits
+//! to a setup stay drafts, kept by setup id while another is chosen, until OK.
 //! Adding, removing and exporting from a setup are actions that run at once
 //! (`intent.setup.add`, `intent.setup.remove`, `intent.setup.export`). Export from setup always
 //! applies its setup; File > Export includes the active setup's intent only while the view shows
 //! it (`export_intent`).
+
+use std::collections::BTreeMap;
 
 use serde_json::json;
 use solidcraft_engine::doc::{FabricationMode, IntentSetup, SetupTarget};
@@ -26,6 +29,18 @@ enum Act {
     Remove,
     Export,
     ExportAnyway,
+}
+
+/// The fields of one setup as typed: its draft until OK.
+#[derive(Clone)]
+struct Fields {
+    name: String,
+    process: usize,
+    layer_height: String,
+    line_width: String,
+    min_wall: String,
+    direction: usize,
+    target: usize,
 }
 
 /// What is being typed; the setups themselves live in the document.
@@ -48,6 +63,8 @@ pub struct ManufacturingSettings {
     direction: usize,
     /// 0 for the whole design, else 1 + the place of the body in `bodies`.
     target: usize,
+    /// The edits to setups that were left for another (by setup id), applied at OK.
+    drafts: BTreeMap<String, Fields>,
     /// The bodies a setup can be for (definition names).
     bodies: Vec<String>,
     /// The name of the setup the Add button makes.
@@ -75,6 +92,7 @@ pub fn open(app: &mut SolveApp) {
         min_wall: String::new(),
         direction: 0,
         target: 0,
+        drafts: BTreeMap::new(),
         bodies: Vec::new(),
         new_name: String::new(),
         error: None,
@@ -90,14 +108,42 @@ pub fn close(app: &mut SolveApp) {
     app.manufacturing_settings = None;
 }
 
-/// Put the values of setup number `at` (0: none) into the fields.
+/// The id of the setup the fields were loaded from.
+fn loaded_id(app: &SolveApp, d: &ManufacturingSettings) -> Option<String> {
+    d.loaded.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)).map(|s| s.id.clone())
+}
+
+/// Keep the fields as the draft of the setup they were loaded from.
+fn stash(app: &SolveApp, d: &mut ManufacturingSettings) {
+    if let Some(id) = loaded_id(app, d) {
+        let f = Fields {
+            name: d.name.clone(),
+            process: d.process,
+            layer_height: d.layer_height.clone(),
+            line_width: d.line_width.clone(),
+            min_wall: d.min_wall.clone(),
+            direction: d.direction,
+            target: d.target,
+        };
+        d.drafts.insert(id, f);
+    }
+}
+
+/// Put the values of setup number `at` (0: none) into the fields: its draft when it has one, else
+/// what the design saves. The fields of the setup shown until now are kept as its draft.
 fn load(app: &SolveApp, d: &mut ManufacturingSettings, at: usize) {
+    stash(app, d);
     d.active = at;
     d.loaded = at;
     d.bodies = app.session.world_state().map(|w| w.bodies.iter().map(|b| b.definition_name().to_string()).collect()).unwrap_or_default();
     d.bodies.sort();
     d.bodies.dedup();
     let Some(setup) = at.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)) else { return };
+    if let Some(f) = d.drafts.get(&setup.id).cloned() {
+        (d.name, d.process, d.layer_height, d.line_width, d.min_wall, d.direction, d.target) =
+            (f.name, f.process, f.layer_height, f.line_width, f.min_wall, f.direction, f.target);
+        return;
+    }
     d.name = setup.name.clone();
     d.process = FabricationMode::ALL.iter().position(|m| *m == setup.process).unwrap_or(0);
     d.direction = AXES.iter().position(|a| *a == setup.profile.direction).unwrap_or(AXES.len());
@@ -114,10 +160,9 @@ fn millimetres(text: &str) -> Option<f64> {
     text.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// Apply the edited fields to the setup they were loaded from: one `intent.setup.set`, only when
-/// something differs.
-fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
-    let Some(was) = d.loaded.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)).cloned() else { return true };
+/// Apply one setup's edited fields: one `intent.setup.set`, only when something differs.
+fn commit(app: &mut SolveApp, id: &str, d: &Fields, bodies: &[String]) -> Result<(), String> {
+    let Some(was) = app.session.doc.manufacturing_intent.setup(id).cloned() else { return Ok(()) };
     let process = FabricationMode::ALL.get(d.process).copied().unwrap_or_default();
     let mut params = json!({"setup": was.id});
     let mut changed = false;
@@ -129,7 +174,7 @@ fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
         params["process"] = json!(process.name());
         changed = true;
     }
-    let want_body = d.target.checked_sub(1).and_then(|i| d.bodies.get(i)).cloned().unwrap_or_default();
+    let want_body = d.target.checked_sub(1).and_then(|i| bodies.get(i)).cloned().unwrap_or_default();
     let had_body = match &was.target {
         SetupTarget::Design => String::new(),
         SetupTarget::Body { body } => body.clone(),
@@ -140,8 +185,7 @@ fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
     }
     if process == FabricationMode::Fdm {
         let (Some(layer), Some(line), Some(wall)) = (millimetres(&d.layer_height), millimetres(&d.line_width), millimetres(&d.min_wall)) else {
-            d.error = Some(solidcraft_ui_text::tr_by_id("error.intent_layer").to_string());
-            return false;
+            return Err(solidcraft_ui_text::tr_by_id("error.intent_layer").to_string());
         };
         let direction = AXES.get(d.direction).copied().unwrap_or(was.profile.direction);
         if direction != was.profile.direction {
@@ -159,18 +203,48 @@ fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
             }
         }
     }
-    if changed && let Err(e) = app.run("intent.setup.set", params) {
-        d.error = Some(e);
-        return false;
+    if changed {
+        app.run("intent.setup.set", params)?;
     }
-    true
+    Ok(())
+}
+
+/// Apply the edits to the setup being shown, now (an export writes the saved setup).
+fn apply_fields(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
+    stash(app, d);
+    let Some(id) = loaded_id(app, d) else { return true };
+    let Some(f) = d.drafts.get(&id).cloned() else { return true };
+    match commit(app, &id, &f, &d.bodies) {
+        Ok(()) => {
+            d.drafts.remove(&id);
+            true
+        }
+        Err(e) => {
+            d.error = Some(e);
+            false
+        }
+    }
 }
 
 /// Apply the edits and the choice of the active setup; the window stays open with the reason
 /// when they are refused.
 fn apply(app: &mut SolveApp, d: &mut ManufacturingSettings) -> bool {
-    if !apply_fields(app, d) {
-        return false;
+    stash(app, d);
+    for (id, f) in d.drafts.clone() {
+        match commit(app, &id, &f, &d.bodies) {
+            Ok(()) => {
+                d.drafts.remove(&id);
+            }
+            Err(e) => {
+                // Show the setup that was refused, with the reason.
+                let intent = &app.session.doc.manufacturing_intent;
+                if let Some(at) = intent.setups.iter().position(|s| s.id == id) {
+                    d.active = at + 1;
+                }
+                d.error = Some(e);
+                return false;
+            }
+        }
     }
     let intent = &app.session.doc.manufacturing_intent;
     let wanted = d.active.checked_sub(1).and_then(|i| intent.setups.get(i)).map(|s| s.id.clone());
@@ -235,9 +309,6 @@ fn act(app: &mut SolveApp, d: &mut ManufacturingSettings, what: Act) {
     let id = d.loaded.checked_sub(1).and_then(|i| app.session.doc.manufacturing_intent.setups.get(i)).map(|s| s.id.clone());
     match what {
         Act::Add => {
-            if !apply_fields(app, d) {
-                return;
-            }
             let n = app.session.doc.manufacturing_intent.setups.len() + 1;
             let name = match d.new_name.trim() {
                 "" => solidcraft_ui_text::tr_by_id("ui.intent.setup_default").replace("{n}", &n.to_string()),
@@ -256,6 +327,8 @@ fn act(app: &mut SolveApp, d: &mut ManufacturingSettings, what: Act) {
             let Some(id) = id else { return };
             match app.run("intent.setup.remove", json!({"setup": id})) {
                 Ok(_) => {
+                    d.drafts.remove(&id);
+                    d.loaded = usize::MAX;
                     let intent = &app.session.doc.manufacturing_intent;
                     let at = intent.active_setup.as_deref().and_then(|id| intent.setups.iter().position(|s| s.id == id)).map_or(0, |i| i + 1);
                     load(app, d, at);
@@ -284,15 +357,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if d.uid != app.session.uid {
         return;
     }
-    // Another setup was chosen: its values replace the fields (the edits to the last one are
-    // applied first, so none is lost).
+    // Another setup was chosen: its values replace the fields (the edits to the last one stay
+    // as its draft until OK).
     if d.active != d.loaded {
         let wanted = d.active;
-        if apply_fields(app, &mut d) {
-            load(app, &mut d, wanted);
-        } else {
-            d.active = d.loaded;
-        }
+        load(app, &mut d, wanted);
     }
     let title = solidcraft_ui_text::tr_by_id("ui.intent.manufacturing");
     let window = ui_kit::Window::new(egui::Id::unique("sc_manufacturing_settings"), "settings", title).fields();
@@ -357,4 +426,34 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     app.manufacturing_settings = Some(d);
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{apply, load, open};
+    use crate::scenario::Harness;
+
+    /// An edit to a setup stays a draft while another is chosen and is applied by OK only: Cancel
+    /// (dropping the window) leaves the design as it was.
+    #[test]
+    fn edits_wait_for_ok_across_a_change_of_setup() {
+        let mut h = Harness::new();
+        h.app.run("intent.setup.add", json!({"name": "A", "process": "fdm"})).unwrap();
+        h.app.run("intent.setup.add", json!({"name": "B", "process": "cnc"})).unwrap();
+        let saved = h.app.session.doc.to_json();
+        open(&mut h.app);
+        let mut d = h.app.manufacturing_settings.take().expect("the window is open");
+        load(&h.app, &mut d, 1);
+        d.name = "A renamed".to_string();
+        load(&h.app, &mut d, 2);
+        assert_eq!(d.name, "B", "the other setup's own values");
+        load(&h.app, &mut d, 1);
+        assert_eq!(d.name, "A renamed", "the draft comes back");
+        assert_eq!(h.app.session.doc.to_json(), saved, "nothing is saved before OK");
+        load(&h.app, &mut d, 2);
+        assert!(apply(&mut h.app, &mut d), "{:?}", d.error);
+        assert_eq!(h.app.session.doc.manufacturing_intent.setups[0].name, "A renamed");
+    }
 }

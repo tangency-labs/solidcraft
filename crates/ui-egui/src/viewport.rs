@@ -8610,6 +8610,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         sc.hover_instanced = cached.hover_instanced;
         sc.hover_body = cached.hover_body;
         sc.selected_instanced = cached.selected_instanced;
+        // The intent is not in the cache: it is drawn on this path too, or it vanishes on a zoom.
+        crate::dialogs_intent::scene(app, &mut sc);
         return sc;
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };

@@ -226,6 +226,19 @@ fn a_setup_for_one_body_leaves_the_others_out() {
     assert_eq!(s.doc.manufacturing_intent.setups[1].target, solidcraft_doc::SetupTarget::Design);
 }
 
+#[test]
+fn renaming_a_body_renames_the_setup_target_that_names_it() {
+    let mut s = plate(true);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Spare"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Plate only", "process": "fdm", "body": "Plate"}));
+    run(&mut s, "body.rename", json!({"body": "Plate", "name": "Slab"}));
+    let setups = &s.doc.manufacturing_intent.setups;
+    assert_eq!(setups[0].target, solidcraft_doc::SetupTarget::Design, "a whole-design setup stays");
+    assert_eq!(setups[1].target, solidcraft_doc::SetupTarget::Body { body: "Slab".to_string() });
+    run(&mut s, "body.rename", json!({"body": "Spare", "name": "Other"}));
+    assert_eq!(s.doc.manufacturing_intent.setups[1].target, solidcraft_doc::SetupTarget::Body { body: "Slab".to_string() });
+}
+
 /// The positions of every object of a 3MF the export wrote.
 fn objects(path: &std::path::Path) -> Vec<Vec<f64>> {
     let bytes = std::fs::read(path).expect("the 3MF was written");
@@ -369,6 +382,20 @@ fn file_export_with_manufacturing_intent_matches_the_setup_export_and_the_screen
     assert!(s.execute("file.export", &json!({"path": with.to_string_lossy(), "manufacturing_intent": "yes"})).is_err());
 }
 
+/// A setup for one body covers none of the bodies asked for: the export writes them as they are,
+/// not every body's intent (an empty covered list is not "all").
+#[test]
+fn an_export_of_bodies_the_setup_does_not_cover_adds_nothing() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 60, 0], "operation": "new", "body_name": "Spare"}));
+    run(&mut s, "intent.setup.set", json!({"body": "Plate"}));
+    let spare = dir.path().join("spare.3mf");
+    run(&mut s, "file.export", json!({"path": spare.to_string_lossy(), "manufacturing_intent": true, "bodies": ["Spare"]}));
+    assert_eq!(objects(&spare).len(), 1, "the plate's floor is not added to the spare alone");
+}
+
 #[test]
 fn file_export_with_manufacturing_intent_and_no_active_setup_is_plain() {
     let dir = tempfile::tempdir().expect("a temp folder");
@@ -472,9 +499,10 @@ fn a_lost_item_stops_the_setup_export_unless_export_anyway() {
     assert_eq!(ok["lost"], json!([]), "{ok}");
 }
 
-/// A counterbore's floor must fit between the step (z = 4) and the far end of the narrow hole (the
-/// plate's top, z = 10): the criss-cross default is two layers, so 5 mm layers (the grid puts the
-/// first at 4 to 10) leave no room for the second, and the status names a layer height that does fit.
+/// A counterbore's criss-cross layers must fit in the counterbore under the step (z = 4, the
+/// counterbore reaching down to the bed at z = 0): the default is two layers, so 5 mm layers (the
+/// grid puts the second's top at 5) leave no room for them, and the status names a layer height
+/// that does fit.
 #[test]
 fn a_counterbore_floor_that_does_not_fit_before_the_far_end_of_the_hole_no_longer_fits() {
     let mut s = plate(true);
@@ -679,7 +707,7 @@ fn a_floor_fills_one_whole_layer_on_the_grid() {
     }
 }
 
-/// The criss-cross bridge: two layers over the counterbore, no drilling. The first is the
+/// The criss-cross bridge: two layers in the counterbore under the step, no drilling. The first is the
 /// counterbore's outline (radius 5.5) less a slot as wide as the hole (radius 3), the second the
 /// outline less a square the hole's diameter on a side; the step is on the grid (z = 4), so each
 /// is 0.2 mm thick.
@@ -709,6 +737,29 @@ fn a_criss_cross_bridge_has_the_slot_and_the_square_openings() {
     run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "value": {"mode": "fdm"}}));
     run(&mut s, "intent.setup.set", json!({"line_width": 3.5}));
     assert_eq!(added(&mut s).1, 1, "a floor, the hole is under two line widths");
+}
+
+/// The criss-cross layers stand in the counterbore, under the step (z = 4), where they close the
+/// opening the ledge would bridge; above the step the plate is solid round the hole and they would
+/// add nothing. The layers are 0.2 mm thick on the grid, so the two lie between 3.6 and 4, the
+/// first (a slot's two half moons) under the second.
+#[test]
+fn the_criss_cross_layers_stand_in_the_counterbore_under_the_step() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    from_setup(&mut s, dir.path(), "criss.3mf", json!({}));
+    let objs = objects(&dir.path().join("criss.3mf"));
+    let (plate_zs, layers): (Vec<_>, Vec<_>) = objs.iter().partition(|zs| zs.iter().any(|z| *z > 4.0 + 1e-6));
+    assert_eq!(plate_zs.len(), 1, "the plate alone rises past the step: {objs:?}");
+    assert!(layers.len() >= 2, "the layers are separate solids: {objs:?}");
+    let (lo, hi) = layers.iter().flat_map(|zs| zs.iter()).fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(*z), h.max(*z)));
+    assert!(near(lo, 3.6) && near(hi, 4.0), "the layers lie between 3.6 and 4: {lo} to {hi}");
+    // Off the grid (a step at 3.3 in 0.2 mm layers), the second layer ends on the boundary above the step.
+    let mut off = plate_with(true, 3.3, 6.0);
+    from_setup(&mut off, dir.path(), "off.3mf", json!({}));
+    let objs = objects(&dir.path().join("off.3mf"));
+    let hi = objs.iter().filter(|zs| zs.iter().all(|z| *z <= 3.5 + 1e-6)).flat_map(|zs| zs.iter().copied()).fold(f64::MIN, f64::max);
+    assert!(near(hi, 3.4), "the layer boundary at or above 3.3 is 3.4: {hi}");
 }
 
 /// The default style follows the hole's size: a hole under two line widths across (0.9 mm) gets
@@ -847,6 +898,20 @@ fn move_from_hole_turns_the_flag_into_an_on_criss_cross_item_and_undoes_in_one_s
     assert!(s.doc.to_json().contains("\"bridge\""), "the flag is back");
     assert!(close(plate_volume(&s), old_volume), "the layers are cut again");
     assert!(s.doc.manufacturing_intent.is_default(), "the setup and the item are gone");
+}
+
+/// A setup that does not cover the body the hole cuts is refused: that body would lose its
+/// printing layers with no print bridge to give them back.
+#[test]
+fn move_from_hole_refuses_a_setup_that_does_not_cover_the_body_it_cuts() {
+    let mut s = old_plate(json!({}), true);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Spare"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Spare only", "process": "fdm", "body": "Spare"}));
+    let id = hole_id(&s);
+    let before = s.doc.to_json();
+    let refused = s.execute("intent.move_from_hole", &json!({"feature": id})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("does not cover") && refused.contains("nothing was changed"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "the design is as it was");
 }
 
 /// With an FDM setup already there, it takes the item (and is made active); a hole without a

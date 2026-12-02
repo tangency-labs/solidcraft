@@ -33,7 +33,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, FabricationMode, FdmSettings, IntentSetup, IntentState, IntentValue, ModelBody, ModelState};
+use solidcraft_doc::{Document, FabricationMode, FdmSettings, IntentSetup, IntentState, IntentValue, ModelBody, ModelState, SetupTarget};
 use solidcraft_io::Format;
 
 pub mod print_bridge;
@@ -387,7 +387,16 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
             continue;
         }
         let mut matched: BTreeSet<(String, String)> = BTreeSet::new();
-        for s in k.detect(&cx)? {
+        // Only the bodies the setup covers are searched: the kernel is never asked about the others.
+        let found = match &setup.target {
+            SetupTarget::Design => k.detect(&cx)?,
+            SetupTarget::Body { .. } => {
+                let mut scoped = state.clone();
+                scoped.bodies.retain(|b| setup.target.includes(b.definition_name()));
+                k.detect(&Ctx { state: &scoped, ..Ctx::of(doc, state, setup) })?
+            }
+        };
+        for s in found {
             if !setup.target.includes(&s.body) {
                 continue;
             }
@@ -396,6 +405,11 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
             let choice = saved.map_or(IntentState::Auto, |x| x.state);
             let visible = saved.is_none_or(|x| x.visible);
             matched.insert((s.body.clone(), first));
+            // The limit caps what is listed from the search; the saved items below are still
+            // checked, and one whose thing was found but not listed is not lost.
+            if out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
+                continue;
+            }
             let mut entry = Entry {
                 kind: k.id().to_string(),
                 instance: s.instance.clone(),
@@ -414,9 +428,6 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
             }
             entry.style = k.style(&cx, &entry);
             out.push(entry);
-            if out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
-                return Ok(out);
-            }
         }
         for x in intent.items.iter().filter(|x| x.kind == k.id() && (x.target.body.is_empty() || setup.target.includes(&x.target.body))) {
             let first = x.target.faces.first().cloned().unwrap_or_default();

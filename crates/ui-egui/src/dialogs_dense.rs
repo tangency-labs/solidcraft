@@ -1067,7 +1067,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             if *kind == 1 && !opts.legacy_bridge.is_empty() && d.editing.is_some() {
                 let note = tr!("ui.hole_legacy_bridge", layer = &opts.legacy_bridge);
                 ui_kit::text(ui, &note, ui_kit::Text::Hint("legacy_bridge"));
-                if ui_kit::button(ui, tr("cmd.intent.move_from_hole"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!("cmd.intent.move_from_hole"), ui_kit::Button::Normal).clicked() {
                     d.extra.insert("move_bridge_to_intent".into(), json!(true));
                 }
             }

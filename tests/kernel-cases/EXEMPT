@@ -295,12 +295,15 @@ inspect.where_used                reads the link information of designs on disk,
 inspect.zebra                     display analysis: shading
 intent.detect                     read-only query on exact geometry: crates/engine/src/cmd/intent_tests.rs
 intent.list                       read-only query: crates/engine/src/cmd/intent_tests.rs
+intent.move_from_hole             moves an older design's counterbore bridge into the saved intent, one undo step: crates/engine/src/cmd/intent_tests.rs
 intent.set                        manufacturing intent saved in the design, no body changes: crates/engine/src/cmd/intent_tests.rs
 intent.setup.activate             manufacturing intent saved in the design, no body changes: crates/engine/src/cmd/intent_tests.rs
 intent.setup.add                  manufacturing intent saved in the design, no body changes: crates/engine/src/cmd/intent_tests.rs
 intent.setup.export               writes a file from an export copy, the design and bodies unchanged: crates/engine/src/cmd/intent_tests.rs
 intent.setup.remove               manufacturing intent saved in the design, no body changes: crates/engine/src/cmd/intent_tests.rs
 intent.setup.set                  manufacturing intent saved in the design, no body changes: crates/engine/src/cmd/intent_tests.rs
+intent.setups                     read-only query of the saved setups: crates/ui-egui/src/view_home_tests.rs
+intent.show                       a view setting, not saved, no body changes: crates/ui-egui/src/view_home_tests.rs
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 joint.origin_frame                URDF frame flag on a joint origin: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 layout.apply                      application panel layout; no geometry (engine/UI/MCP tests)

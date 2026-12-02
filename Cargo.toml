@@ -23,6 +23,8 @@ craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
+# Print bridges: the one-layer floors a hole needs, found on a record through the kernel interface
+solidcraft-print-bridges = { path = "crates/print-bridges" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
