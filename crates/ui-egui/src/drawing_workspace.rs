@@ -441,6 +441,18 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         print::start(app);
         return true;
     }
+    // Balloon Each Part balloons the view selected on the sheet shown; the command needs that view (#13067).
+    if id == "drawing.balloon.auto" && active(app) && app.session.open_drawing.is_some() {
+        match crate::drawing_sheet_page::selected_drawing_view(app) {
+            Some(view) => {
+                if let Err(error) = app.run(id, serde_json::json!({"view": solidcraft_engine::doc::ids::encode(view)})) {
+                    app.set_status(error, true);
+                }
+            }
+            None => app.set_status(tr!(app, "ui.drawing_balloon_auto.select_view").to_string(), true),
+        }
+        return true;
+    }
     if !active(app) || !can_open_options(id) {
         return false;
     }

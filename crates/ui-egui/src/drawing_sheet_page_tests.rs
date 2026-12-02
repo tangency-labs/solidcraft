@@ -3117,3 +3117,33 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     assert_eq!(shows(&h), solidcraft_engine::doc::drawing_view::Shows::All);
     assert_eq!(hidden_bodies(&h, view), Some(Vec::new()), "and leaves nothing out");
 }
+
+/// The ribbon's Balloon Each Part acts on the view selected on the sheet shown (#13067): one balloon for the one
+/// part, in one undo step. With no view selected it adds nothing, and the status line asks for one.
+#[test]
+fn the_ribbons_balloon_each_part_balloons_the_selected_view() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Bracket"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(view["view"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let balloons = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.len();
+    h.app.start("drawing.balloon.auto");
+    h.frames(2);
+    assert_eq!(balloons(&h), 0, "nothing selected, nothing added");
+    let asked = tr!(h.app, "ui.drawing_balloon_auto.select_view").to_string();
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, _)| *text == asked), "{:?}", h.app.status);
+    let drawing = h.app.session.open_drawing.unwrap();
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: view }];
+    let steps = h.app.session.undo.len();
+    h.app.start("drawing.balloon.auto");
+    h.frames(2);
+    assert_eq!(balloons(&h), 1, "status {:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+}

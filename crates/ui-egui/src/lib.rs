@@ -6156,6 +6156,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "browser.visibility",
     "component.move_features",
     "component.relink",
+    "drawing.balloon.auto",
     "drawing.sketch.create",
     "occurrence.properties",
     "select.filter",
