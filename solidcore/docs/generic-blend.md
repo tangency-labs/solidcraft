@@ -644,7 +644,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
   pocket floor's edge along it), the two faces are given their surface turned into the
   widest gap they leave round the axis and joined across the split, as the shell joins them
-  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). The
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Pieces asked at different sizes,
+  or chamfered along different sides, stay apart: joined, they are one edge, which takes one
+  size and runs along one face. The
   unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
   leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,

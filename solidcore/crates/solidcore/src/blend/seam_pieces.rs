@@ -55,7 +55,9 @@
 //! split's two), the two asked at one reach and
 //! one of them proved no longer than it ([`Curve::proved_length_at_most`]). A chain whose
 //! pieces at a seam are all longer, or asked at different sizes (joined, they are one edge,
-//! which takes one size), is blended as before: the Join at the seam holds.
+//! which takes one size), or chamfered along different sides (one along the seam's face, the
+//! other along the face across: one edge runs along one face), is blended as before: the Join
+//! at the seam holds.
 //!
 //! Deviations: not a port. No recursion.
 //!
@@ -82,7 +84,9 @@ const LENGTH_PIECES: usize = 256;
 /// The chain `edges` of a blend taken off the seams of closed faces where a seam's vertex cuts
 /// off a piece of the chain no longer than the blend reaches there (module docs), in `b`.
 /// `reach` is how far the blend of each edge reaches (its largest size; a round's radius): one
-/// for every edge, or one an edge. `Some` where a seam was moved, with each edge
+/// for every edge, or one an edge. `along` is, for a chamfer, the face each edge's first
+/// distance runs along, one an edge (a face of the edge); empty for a blend without sides.
+/// `Some` where a seam was moved, with each edge
 /// of the chain as it is on `b` now, and its place in `edges`: an edge the turn left, or the
 /// edge that took its place, between the same two faces and through its middle (a closed edge
 /// of the chain on the face, a whole circle, split at the new seam and joined again at the old
@@ -96,10 +100,10 @@ const LENGTH_PIECES: usize = 256;
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `reach` that is not finite or not positive, or that is
-/// neither one nor one an edge; those of the topology walks, the seam and tangency tests, the
-/// length enclosure, [`seam_into_widest_gap`] and [`turn_seam`]; a cancellation; those of
-/// copying `b` for a join. After an error `b` may have a seam moved: the caller works on a
-/// copy.
+/// neither one nor one an edge, or an `along` neither empty nor one an edge; those of the
+/// topology walks, the seam and tangency tests, the length enclosure, [`seam_into_widest_gap`]
+/// and [`turn_seam`]; a cancellation; those of copying `b` for a join. After an error `b` may
+/// have a seam moved: the caller works on a copy.
 ///
 /// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 pub fn chain_off_short_seam_pieces(
@@ -107,8 +111,9 @@ pub fn chain_off_short_seam_pieces(
     b: &mut Brep,
     edges: &[EdgeId],
     reach: &[f64],
+    along: &[FaceId],
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
-    let Pieces { faces, splits } = pieces(k, b, edges, reach)?;
+    let Pieces { faces, splits } = pieces(k, b, edges, reach, along)?;
     if faces.is_empty() && splits.is_empty() {
         return Ok(None);
     }
@@ -155,14 +160,24 @@ pub fn chain_off_short_seam_pieces(
         }
         moved = true;
     }
+    // the chain as the joins left it: a piece a join took out is the edge that runs over it now
+    let live: Vec<EdgeId> = if moved {
+        on_b_now(k, b, edges, &marks, &joined)?
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect()
+    } else {
+        edges.to_vec()
+    };
     for f in faces {
+        let f = joined_into(&joined, f);
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
         };
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
-            turned_about_axis(k, b, f, edges)?
+            turned_about_axis(k, b, f, &live)?
         } else {
-            spline_seam_in_gap(k, b, f, edges)?
+            spline_seam_in_gap(k, b, f, &live)?
         };
         let Some(turned) = turned else {
             continue;
@@ -173,6 +188,23 @@ pub fn chain_off_short_seam_pieces(
     if !moved {
         return Ok(None);
     }
+    Ok(Some(on_b_now(k, b, edges, &marks, &joined)?))
+}
+
+/// Each chain edge of `edges` as it is on `b` now, with its place in `edges` (as
+/// [`chain_off_short_seam_pieces`] returns them): an edge still on `b`, or the edge between its
+/// faces `marks` (followed through the joins `joined`) through its middle; one taken out by a
+/// join that another chain edge's place already holds is left out.
+///
+/// # Errors
+/// Those of the topology walks and the closest point.
+fn on_b_now(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    marks: &[(Vec<FaceId>, Option<Point3>)],
+    joined: &[(FaceId, FaceId)],
+) -> Result<Vec<(usize, EdgeId)>> {
     let now = b.edge_list().to_vec();
     let mut left: Vec<(usize, EdgeId)> = Vec::new();
     let mut gone = Vec::new();
@@ -187,7 +219,7 @@ pub fn chain_off_short_seam_pieces(
         let Some((on, Some(at))) = marks.get(i) else {
             continue;
         };
-        let mut on: Vec<FaceId> = on.iter().map(|&f| joined_into(&joined, f)).collect();
+        let mut on: Vec<FaceId> = on.iter().map(|&f| joined_into(joined, f)).collect();
         on.sort();
         for &x in &now {
             if left.iter().any(|&(_, y)| y == x) {
@@ -207,7 +239,7 @@ pub fn chain_off_short_seam_pieces(
         }
     }
     left.sort_by_key(|&(i, _)| i);
-    Ok(Some(left))
+    Ok(left)
 }
 
 /// The face that face `f` is part of after the joins `joined` (each face a join took out and
@@ -247,7 +279,7 @@ pub fn short_seam_piece_faces(
     edges: &[EdgeId],
     reach: &[f64],
 ) -> Result<Vec<FaceId>> {
-    let Pieces { mut faces, splits } = pieces(k, b, edges, reach)?;
+    let Pieces { mut faces, splits } = pieces(k, b, edges, reach, &[])?;
     for split in splits {
         faces.extend(split.faces);
     }
@@ -268,11 +300,23 @@ struct Pieces {
 ///
 /// # Errors
 /// As [`short_seam_piece_faces`].
-fn pieces(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: &[f64]) -> Result<Pieces> {
+fn pieces(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    reach: &[f64],
+    along: &[FaceId],
+) -> Result<Pieces> {
     if !(reach.len() == 1 || reach.len() == edges.len()) {
         return Err(SolidError::invalid_input(
             OP,
             "reach neither one nor one an edge",
+        ));
+    }
+    if !(along.is_empty() || along.len() == edges.len()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "along neither empty nor one an edge",
         ));
     }
     if !reach.iter().all(|r| r.is_finite() && *r > 0.0) {
@@ -301,14 +345,27 @@ fn pieces(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: &[f64]) -> Result<P
                 },
             };
             // two pieces joined are one edge, which takes one size
-            let Some(reach) = edges
-                .iter()
-                .position(|&x| x == n)
-                .and_then(reach_of)
-                .filter(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()))
+            let Some(j) = edges.iter().position(|&x| x == n) else {
+                continue;
+            };
+            let Some(reach) =
+                reach_of(j).filter(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()))
             else {
                 continue;
             };
+            // and runs along one face: the pieces' sides are the same face, or the split's two
+            let one_side = match (along.get(i), along.get(j)) {
+                (Some(p), Some(q)) => {
+                    p == q
+                        || split
+                            .as_ref()
+                            .is_some_and(|s| s.faces.contains(p) && s.faces.contains(q))
+                }
+                _ => true,
+            };
+            if !one_side {
+                continue;
+            }
             if !(no_longer_than(k, b, e, reach)? || no_longer_than(k, b, n, reach)?) {
                 continue;
             }

@@ -3287,7 +3287,7 @@ fn off_short_seam_pieces(
                 .unwrap_or(a)
         })
         .collect();
-    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes) {
+    match chain_off_short_seam_pieces(k, &mut c, &picks, sizes, &[]) {
         Ok(Some(kept)) => Ok(Some(OffSeamPieces {
             body: c,
             kept,
@@ -4566,8 +4566,10 @@ fn chamfer_sides_impl(
             let on = edge::faces(b, e, None)?;
             across.push(on.contains(&f).then(|| on.into_iter().find(|&x| x != f)));
         }
+        // pieces chamfered along different sides stay apart: joined, one edge runs along one
+        // face
         let off = if across.iter().all(Option::is_some) {
-            chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach))
+            chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach), &faces)
         } else {
             Ok(None)
         };
