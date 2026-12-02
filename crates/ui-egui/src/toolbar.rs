@@ -719,8 +719,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     };
     // Home hides the document. Actions that need it are disabled there.
     let shown = design_shown(app);
-    let drawing = crate::drawing_workspace::active(app);
-    let open_drawing = drawing && app.session.open_drawing.is_some();
+    let open_drawing = crate::drawing_workspace::active(app) && app.session.open_drawing.is_some();
     // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
     let (new_key, open_key, save_key) =
         (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
@@ -819,11 +818,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     if !plugin_exports.is_empty() {
         exports.push(sub("file.menu.additional_formats", tr!(app, "file_menu.additional_formats"), "export", plugin_exports));
     }
-    if drawing {
-        rows.push(row("drawing.export", tr!(app, "ui.drawing_export.export"), &key("drawing.export"), "export", shown && open_drawing));
-    } else {
-        rows.push(sub("file.menu.export", tr!(app, "file_menu.export"), "export", exports));
+    if open_drawing {
+        rows.push(row("drawing.export", &format!("{}…", tr!(app, "ui.drawing_export.title")), &key("drawing.export"), "export", shown));
     }
+    rows.push(sub("file.menu.export", tr!(app, "file_menu.export"), "export", exports));
     rows.push(row(
         "file.send_to_slicer",
         tr!(app, "cmd.file_send_to_slicer"),

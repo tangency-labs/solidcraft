@@ -18,6 +18,7 @@ const FORMATS: [(&str, &str, &str); 4] = [
     ("ui.drawing_export.png", "png", "png"),
     ("ui.drawing_export.dxf", "dxf", "dxf"),
 ];
+pub(super) const DXF_FORMAT: usize = 3;
 
 /// The panel's choices, kept while it is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,7 +194,15 @@ pub(super) mod tests {
                 h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
             }
             h.frames(3);
-            let handle = if from_start { "home:export" } else { "menu:Export…" };
+            let handle = if from_start {
+                h.step(&json!({"click":{"handle":"home:export"}})).unwrap();
+                h.frames(3);
+                assert!(crate::scenario::rect_of("home:export:json").is_some());
+                "home:export:drawing"
+            } else {
+                assert!(h.widget("Export").is_some());
+                "menu:Export Drawing…"
+            };
             h.step(&json!({"click":{"handle":handle}})).unwrap();
             h.frames(3);
             assert!(!h.app.home.open);
@@ -216,6 +225,13 @@ pub(super) mod tests {
                 assert!(bytes.starts_with(b"%PDF-"));
             }
         }
+
+        h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:Export"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:CAD & 2D"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:Current View as DXF…"}})).unwrap();
+        assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Export));
+        assert_eq!(params(h.app.drawing_workspace.export.unwrap(), active_sheet(&h.app))["format"], "dxf");
     }
 
     /// Drawing Review › Output › Export opens its panel; PDF is the first format, and with All
