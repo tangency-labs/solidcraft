@@ -2646,7 +2646,7 @@ const CURSOR_REACH: f32 = 32.0;
 
 /// The widest the hovered glyph's label text may be in `bounds`: the view less the label's
 /// 3-pixel padding on each side (#10794).
-fn glyph_label_wrap_width(bounds: egui::Rect) -> f32 {
+pub(crate) fn glyph_label_wrap_width(bounds: egui::Rect) -> f32 {
     (bounds.width() - 6.0).max(1.0)
 }
 

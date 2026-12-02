@@ -53,7 +53,7 @@
 use std::sync::Arc;
 
 use crate::blend::blend_corner::mixed::algebra::{self, Crv, Side, V4};
-use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+use crate::blend::blend_corner::tight_spec::TightCornerSpec;
 use crate::blend::blend_setback::{
     containment_kept, fill_hole_counted, Face, Fill, FillStats, Round,
 };
