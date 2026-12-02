@@ -1653,6 +1653,13 @@ pub enum FeatureKind {
         /// Hole keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_surface_start: bool,
+        /// A direction that leaves the face the hole starts on is mirrored into that face, as
+        /// every hole did in designs saved before an explicit direction was kept. The format
+        /// upgrade sets it on those holes so they drill as they did; new holes leave it off,
+        /// drill where their direction says, and Edit Hole keeps it. The last release does not
+        /// know the field: it mirrors every such direction, as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mirror_outward: bool,
         /// Where `depth` and a counterbore's `cb_depth` are measured from: the entry face (the
         /// default, as before) or the hole's `position` along its axis (#21556).
         #[serde(default, skip_serializing_if = "HoleMeasure::is_default")]
@@ -4527,6 +4534,11 @@ pub enum HoleKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Tip angle")]
         tip_angle: Option<Expr>,
+        /// Optional cylindrical access pocket above the countersink cone, from the entry face down
+        /// to the cone's rim; absent (or 0): the cone starts at the entry face.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Head clearance")]
+        head_clearance: Option<Expr>,
     },
 }
 

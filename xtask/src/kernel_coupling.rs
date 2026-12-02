@@ -40,6 +40,22 @@ pub const ALLOWLIST: &str = "xtask/kernel-coupling.txt";
 /// The crates on the kernel side of the interface, which may name solidcore.
 const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "crates/kernel/services"];
 
+/// The feature crates in stage A of the feature-maths move: each holds maths that left solidcore and
+/// still calls it directly, so the ratchet does not count it. Stage B ports a crate onto
+/// `crates/kernel-api` and takes it off this list, which only shrinks.
+pub const STAGE_A: &[&str] = &[
+    "crates/develop",
+    "crates/features-cell-grid",
+    "crates/features-drawing",
+    "crates/features-fabrication",
+    "crates/features-frames",
+    "crates/features-holes",
+    "crates/features-plastic",
+    "crates/features-shaft-spline",
+    "crates/features-weld",
+    "crates/mesh-fit",
+];
+
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
 /// reference count reads solidcore's own crate names, so a renamed key would hide its uses. Each
 /// is an error; the crate uses the dependency under its own name instead.
@@ -65,7 +81,8 @@ pub fn renamed(meta: &serde_json::Value, root: &std::path::Path) -> Vec<String> 
 
 /// Whether a crate path is an app crate.
 pub fn is_app_crate(path: &str) -> bool {
-    !(path == "solidcore"
+    !(STAGE_A.contains(&path)
+        || path == "solidcore"
         || path.starts_with("solidcore/")
         || path == "vendor"
         || path.starts_with("vendor/")
@@ -440,6 +457,14 @@ mod tests {
                 .map(|d| Dep { name: (*d).to_owned(), kind: DepKind::Normal, workspace: false, from_solidcore: d.starts_with("solidcore") })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn stage_a_feature_crates_are_not_counted() {
+        let crates = [krate("crates/features-plastic", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[("crates/features-plastic", 17), ("crates/doc", 3)]));
+        assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
+        assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }
 
     fn refs(pairs: &[(&str, usize)]) -> BTreeMap<String, usize> {

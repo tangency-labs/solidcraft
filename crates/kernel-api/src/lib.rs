@@ -33,10 +33,10 @@ pub use solidcore_record as record;
 pub mod affine;
 pub mod cell_grid;
 pub mod curves;
-pub mod develop;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod foot_blend;
 pub mod frames;
 pub mod hatch;
 pub mod held;
@@ -45,6 +45,7 @@ pub mod mesh;
 pub mod modelling;
 pub mod planar;
 pub mod points;
+pub mod probe;
 pub mod profiles;
 pub mod projection;
 pub mod query;
@@ -64,6 +65,7 @@ pub use curves::{CurveRefused, CurveSample, Curves};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
+pub use foot_blend::FootBlends;
 pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 pub use held::{Certainty, Rigor};
 pub use held::{
@@ -78,10 +80,11 @@ pub use modelling::{
 };
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
+pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
-pub use regions::Regions;
+pub use regions::{RegionPlace, Regions};
 pub use runtime::{ErrorClass, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use shaft_spline::ShaftSplines;
@@ -148,7 +151,7 @@ pub enum OpKind {
     /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
-    /// ([`develop::Develop`]).
+    /// (`solidcraft_develop::api::Develop`).
     Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,
