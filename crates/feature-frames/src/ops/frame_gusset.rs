@@ -9,7 +9,7 @@ use solidcore_record::{Plane, Region2, Seg2, Vec3};
 use solidcore_ops::error::status;
 use solidcore_ops::{BooleanOp, Error, Result};
 
-pub use solidcore_record::frame::{Dimensions, Placement, Prepared, SupportData, SupportFrames};
+pub use crate::frame_data::{Dimensions, Placement, Prepared, SupportData, SupportFrames};
 
 /// Exact support material with its captured placement.
 pub struct Support(geometry::Face);

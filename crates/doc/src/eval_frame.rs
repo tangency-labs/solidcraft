@@ -3278,11 +3278,11 @@ fn round_record(
     profile: &MemberProfile,
     at: Vec2,
     turn: f64,
-    path: &[solidcore_record::frame::PieceData],
+    path: &[solidcraft_feature_frames::frame_data::PieceData],
     straight_frame: Option<(Plane, f64)>,
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
     use crate::frame_cope::{Bounds, RoundMember, Terminal};
-    use solidcore_record::frame::Segment;
+    use solidcraft_feature_frames::frame_data::Segment;
     use solidcraft_kernel::tube_cope;
     let MemberProfile::Library { profile } = profile else { return Ok(None) };
     let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };

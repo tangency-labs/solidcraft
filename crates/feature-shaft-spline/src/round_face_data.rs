@@ -1,9 +1,9 @@
 //! What a body has on and past a round face of it, as data: the answers the kernel reads off the
-//! exact body (`solidcraft_feature_shaft_spline::round_face`). Plain data: every reading, every tolerance and
+//! exact body (`crate::round_face`). Plain data: every reading, every tolerance and
 //! every number in it is the kernel's.
 use serde::{Deserialize, Serialize};
 
-use crate::Plane;
+use cad_values::Plane;
 
 /// How far a body reaches in a seat's frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

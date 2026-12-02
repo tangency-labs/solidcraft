@@ -14,7 +14,7 @@ use solidcore_convert as convert;
 use solidcore_record::{Plane, Vec2, Vec3};
 
 pub use crate::prism_member::{MAX_REACH, Refusal};
-pub use solidcore_record::frame::{Axis, Cut, End, Extent, MemberData, Side};
+pub use crate::frame_data::{Axis, Cut, End, Extent, MemberData, Side};
 
 /// A frame member laid out: its section's plane at the line's start (the profile's own origin
 /// at the plane's origin, its normal along the line), its line and its section's box.

@@ -15,7 +15,7 @@ use solidcore_ops::query::kernel_record;
 /// diameter ranges.
 const MAX_HOLES: usize = 100_000;
 
-pub use solidcore_record::hole_stacks::{Layer, Lone, Options, Slot, Stack, Stacks};
+pub use crate::hole_stacks_data::{Layer, Lone, Options, Slot, Stack, Stacks};
 
 /// The hole stacks among bodies' records: every set of coaxial holes through two or more
 /// touching bodies, and the holes in no stack. Each record's bores — its round holes and

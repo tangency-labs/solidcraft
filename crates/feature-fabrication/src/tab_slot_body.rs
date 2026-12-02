@@ -1,16 +1,16 @@
 //! Tab and Slot calls (tabs on one flat plate T that fit slots cut in another flat plate S where
-//! T meets S square): solidcore's plan and its cut ([`solidcraft_feature_fabrication::ops::plate_contact`]), each inside
+//! T meets S square): solidcore's plan and its cut ([`crate::ops::plate_contact`]), each inside
 //! [`guard`], with the bodies made back into this crate's [`Body`]. Computes nothing itself.
 
-pub use solidcraft_feature_fabrication::ops::plate_contact::{
+pub use crate::ops::plate_contact::{
     Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotRelief, SlotSkip, StretchPlan, StretchSkip, TabPlan,
     TabSkip, TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
 };
 
-use solidcraft_feature_fabrication::ops::plate_contact::PlateBody as _;
+use crate::ops::plate_contact::PlateBody as _;
 
-use crate::body::Body;
-use crate::{KernelError, Result, guard};
+use solidcraft_kernel::body::Body;
+use solidcraft_kernel::{KernelError, Result, guard};
 
 /// What the guard and the messages name.
 const WHAT: &str = "tab and slot";
@@ -37,7 +37,7 @@ fn kernel_error(e: solidcore_ops::Error) -> KernelError {
 }
 
 /// One plate as solidcore-ops' body: refused for a mesh body or one the kernel cannot take.
-fn ops_of(b: &Body, name: &str) -> Result<crate::body::OpsForm> {
+fn ops_of(b: &Body, name: &str) -> Result<solidcraft_kernel::body::OpsForm> {
     if b.is_mesh() {
         return Err(KernelError::Invalid(format!("{WHAT}: the {name} plate is a mesh body, not a solid")));
     }
@@ -45,7 +45,7 @@ fn ops_of(b: &Body, name: &str) -> Result<crate::body::OpsForm> {
 }
 
 /// Both plates as solidcore-ops' bodies: refused for a mesh body or one the kernel cannot take.
-fn ops_pair(tab: &Body, slot: &Body) -> Result<(crate::body::OpsForm, crate::body::OpsForm)> {
+fn ops_pair(tab: &Body, slot: &Body) -> Result<(solidcraft_kernel::body::OpsForm, solidcraft_kernel::body::OpsForm)> {
     Ok((ops_of(tab, "tab")?, ops_of(slot, "slot")?))
 }
 
@@ -88,7 +88,7 @@ pub fn cut(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Re
 /// In face order; empty for a mesh body or a body with no planar face.
 #[must_use]
 pub fn slot_planes(slot: &Body, tol: f64) -> Vec<Plane> {
-    solidcraft_feature_fabrication::ops::plate_contact::distinct_face_planes((0..slot.face_count()).filter_map(|i| slot.planar_face(i)), tol)
+    crate::ops::plate_contact::distinct_face_planes((0..slot.face_count()).filter_map(|i| slot.planar_face(i)), tol)
 }
 
 /// The joint plane P of the tab plate `tab` on the slot plate `slot` (design 5.3): of `slot`'s
@@ -104,11 +104,11 @@ pub fn joint_plane(tab: &Body, slot: &Body, near: Option<solidcore_record::Vec3>
     let (t, s) = ops_pair(tab, slot)?;
     let (t, s) = (&t.0, &s.0);
     let planes = slot_planes(slot, tol);
-    let near = near.map(|q| solidcraft_feature_fabrication::ops::plate_contact::Point3::new(q.x, q.y, q.z));
+    let near = near.map(|q| crate::ops::plate_contact::Point3::new(q.x, q.y, q.z));
     guard(WHAT, || t.plate_pair_near(s, &planes, near, tol).map_err(kernel_error))
 }
 
-/// One feature's joints in pick order (design 5.7, [`solidcraft_feature_fabrication::ops::plate_contact::tab_slot_tool_faces`]):
+/// One feature's joints in pick order (design 5.7, [`crate::ops::plate_contact::tab_slot_tool_faces`]):
 /// each `(t, s, p)` names the tab and slot plate by index into `plates` and P. The answer: per
 /// joint `None` (made) or why it is skipped (the pair's skip, `meets_other_plate_joint`,
 /// `other_direction`), and per plate the tool faces its boolean takes over the made joints. No
@@ -122,7 +122,7 @@ pub fn joints(plates: &[&Body], joints: &[(usize, usize, Plane)], spec: TabSlotS
     let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
     guard(WHAT, || {
         let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        solidcraft_feature_fabrication::ops::plate_contact::tab_slot_tool_faces(&owned, joints, spec, tol).map_err(kernel_error)
+        crate::ops::plate_contact::tab_slot_tool_faces(&owned, joints, spec, tol).map_err(kernel_error)
     })
 }
 
@@ -141,7 +141,7 @@ pub fn joints_each(
     let ops = plates.iter().map(|b| ops_of(b, "joint")).collect::<Result<Vec<_>>>()?;
     guard(WHAT, || {
         let owned = ops.iter().map(|b| b.0.copy().map_err(kernel_error)).collect::<Result<Vec<_>>>()?;
-        solidcraft_feature_fabrication::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error)
+        crate::ops::plate_contact::tab_slot_tool_faces_each(&owned, joints, specs, tol).map_err(kernel_error)
     })
 }
 
@@ -155,9 +155,9 @@ mod tests {
 
     /// Fixture F (design 16): Bottom (0,0,0)-(160,100,6), Wall (20,30,6)-(140,36,66) on its top.
     fn fixture_f() -> (Body, Body, Plane) {
-        let bottom = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
-        let wall = crate::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
-        (wall, bottom, Plane { normal: solidcraft_feature_fabrication::ops::plate_contact::Vec3::Z, offset: 6.0 })
+        let bottom = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(160.0, 100.0, 6.0)).unwrap();
+        let wall = solidcraft_kernel::box_solid(Vec3::new(20.0, 30.0, 6.0), Vec3::new(140.0, 36.0, 66.0)).unwrap();
+        (wall, bottom, Plane { normal: crate::ops::plate_contact::Vec3::Z, offset: 6.0 })
     }
 
     fn spec(layout: Layout, width: f64, end_distance: f64) -> TabSlotSpec {
@@ -178,7 +178,7 @@ mod tests {
     }
 
     fn volume(b: &Body) -> f64 {
-        crate::measure::measure_mass(b).unwrap().volume
+        solidcraft_kernel::measure::measure_mass(b).unwrap().volume
     }
 
     fn one_lump_checked(b: &Body) {
@@ -237,7 +237,7 @@ mod tests {
         let (wall, bottom, p) = fixture_f();
         let s = spec(Layout::Count(3), 20.0, 10.0);
         let pos = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
-        let mesh = crate::mesh_body(&pos, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&pos, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
         assert!(mesh.is_mesh());
         assert!(matches!(plan(&mesh, &bottom, p, s, TOL), Err(KernelError::Invalid(_))));
         assert!(matches!(plan(&wall, &mesh, p, s, TOL), Err(KernelError::Invalid(_))));
@@ -259,10 +259,10 @@ mod tests {
         assert!((q.normal.dot(p.normal) - 1.0).abs() < 1e-9 && (q.offset - p.offset).abs() < 1e-9, "{q:?}");
         let (q, _) = joint_plane(&wall, &bottom, Some(Vec3::new(80.0, 33.0, 6.0)), TOL).unwrap().unwrap();
         assert!((q.offset - p.offset).abs() < 1e-9, "{q:?}");
-        let lifted = crate::box_solid(Vec3::new(20.0, 30.0, 10.0), Vec3::new(140.0, 36.0, 70.0)).unwrap();
+        let lifted = solidcraft_kernel::box_solid(Vec3::new(20.0, 30.0, 10.0), Vec3::new(140.0, 36.0, 70.0)).unwrap();
         assert!(joint_plane(&lifted, &bottom, None, TOL).unwrap().is_err());
         let pos = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
-        let mesh = crate::mesh_body(&pos, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&pos, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
         assert!(matches!(joint_plane(&wall, &mesh, None, TOL), Err(KernelError::Invalid(_))));
     }
 

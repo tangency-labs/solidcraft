@@ -1,10 +1,10 @@
 //! Entry-face rise and run-on column re-entry queries forwarded to `solidcore-ops` / `solidcore`.
 
 use solidcore_record::Vec3;
-use solidcraft_feature_holes::ops::entry_rise as ops;
+use crate::ops::entry_rise as ops;
 use solidcraft_geom::PlaneGeom;
 
-use crate::{Body, FaceLabel, FaceSurface, PointClass};
+use solidcraft_kernel::{Body, FaceLabel, FaceSurface, PointClass};
 
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -139,7 +139,7 @@ fn curved_entry_rise(
     bb: Option<([f64; 3], [f64; 3])>,
     tol: f64,
 ) -> f64 {
-    if let Some(surf) = crate::face_surface(body, face) {
+    if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
         return analytic_entry_rise(body, face, to_ops_surface(&surf), position, foot, normal, reach, bb, tol);
     }
     let Some(face_n) = entry_face_outward_normal(body, face, foot, None) else {
@@ -180,7 +180,7 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
     }
     let mut best = 0.0_f64;
     for face in 0..body.face_count() {
-        match crate::face_label(body, face) {
+        match solidcraft_kernel::face_label(body, face) {
             FaceLabel::Plane => {
                 let Some(fp) = body.planar_face(face) else { continue };
                 let Some(rise) = ops::planar_if_on_plane(arr(fp.origin), arr(fp.normal()), arr(position), arr(normal), reach, tol) else {
@@ -207,7 +207,7 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
                 }
             }
             FaceLabel::Other => {
-                if let Some(surf) = crate::face_surface(body, face) {
+                if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
                     if let FaceSurface::Plane { normal: fn_n, point } = surf {
                         let Some(rise) = ops::planar_if_on_plane(arr(point), arr(fn_n.vec()), arr(position), arr(normal), reach, tol) else {
                             continue;

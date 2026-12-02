@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use solidcore_record::round_face::End;
-use solidcore_record::shaft_spline::{
+use solidcraft_feature_shaft_spline::round_face_data::End;
+use solidcraft_feature_shaft_spline::shaft_spline_data::{
     ChamferSection, ChamferSize, CutterSection, EndChamfer, LoopPiece, OutlinePiece as Piece, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,
     SpaceSection, ToothOutline as Outline, ToothRole as Role,
 };

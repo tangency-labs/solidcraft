@@ -8,7 +8,7 @@
 //! kernel plans, and the plan comes back as the record's. It computes no geometric quantity.
 //!
 //! Every function that can refuse returns its refusal as data: a [`SplineRefusal`] (the number of
-//! the spline it is about, as a [`solidcore_record::shaft_spline::SplineQuantity`], and the
+//! the spline it is about, as a [`crate::shaft_spline_data::SplineQuantity`], and the
 //! refusal's own numbers), a [`SeatRefusal`] or a [`ChamferRefusal`]. A client words a refusal
 //! for its users and maps the quantity to its own parameter.
 
@@ -16,7 +16,7 @@ use crate as kernel;
 use crate::convert::shaft_spline as convert;
 use crate::shaft_spline as planner;
 use solidcore_convert::{plane as to_frame, record_plane, record_vec3, vec3};
-use solidcore_record::shaft_spline::{
+use crate::shaft_spline_data::{
     AxisGap, ChamferRefusal, ChamferSection, ChordGap, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,
     SpaceSection, SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
@@ -235,7 +235,7 @@ pub fn points_apart(a: [f64; 2], b: [f64; 2]) -> f64 {
 ///
 /// # Errors
 ///
-/// The kernel's refusal: [`solidcore_record::shaft_spline::PlanRefusal::NotAProfile`] for a curve
+/// The kernel's refusal: [`crate::shaft_spline_data::PlanRefusal::NotAProfile`] for a curve
 /// that is not fitted or not a spline.
 pub fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<OutlineLoop, SplineRefusal> {
     kernel::section::outline_loop(outline.teeth, outline.pitch_angle, &convert::tooth(&outline.tooth), outline.most_radius, turn, outline.tolerance)
@@ -306,7 +306,7 @@ pub fn chamfer_plane(plane: &Plane, inward: f64, seam: f64) -> Plane {
 mod tests {
     use super::*;
     use solidcore_record::Seg2;
-    use solidcore_record::shaft_spline::{OutlinePiece, PlanRefusal, SplineForm, SplineMake, SplineMaster, SplineQuantity, ToothRole, ToothWhy};
+    use crate::shaft_spline_data::{OutlinePiece, PlanRefusal, SplineForm, SplineMake, SplineMaster, SplineQuantity, ToothRole, ToothWhy};
 
     /// A straight-sided spline of six teeth, 28 over 23 mm, 6 mm wide: a shaft and its hub.
     fn straight() -> SplineNumbers {

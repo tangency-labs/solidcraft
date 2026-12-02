@@ -3,7 +3,7 @@
 //! the meaning of each number, every check and every outline are the kernel's.
 use serde::{Deserialize, Serialize};
 
-use crate::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 /// The kind of teeth of a shaft spline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

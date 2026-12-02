@@ -3,7 +3,7 @@
 //! cope ([`Cope`]) and the cope unwrapped as a 1:1 template ([`Template`]). Plain data: the cope is
 //! the kernel's, through solidcore-ops' `tube_cope`.
 
-use crate::Vec3;
+use cad_values::Vec3;
 
 /// A tube's straight end: the original path endpoint, the unit direction into the stock, the
 /// section's unit `x` and `y` there (`y = axis × x`), and the straight length from the endpoint.

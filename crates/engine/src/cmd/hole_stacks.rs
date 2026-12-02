@@ -106,14 +106,14 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let out = solidcraft_kernel::hole_stacks(
         &records,
-        &solidcore_record::hole_stacks::Options { touching: o.touching, axis_tolerance: o.axis_tolerance, slots: o.slots, diameters: o.diameters },
+        &solidcraft_feature_holes::hole_stacks_data::Options { touching: o.touching, axis_tolerance: o.axis_tolerance, slots: o.slots, diameters: o.diameters },
     )
     .map_err(|e| bad(cmd, e.to_string()))?;
     let name = |i: usize| names.get(i).map(String::as_str).unwrap_or_default();
     // Millimetres to a nanometre (and no negative zero): readable output, far finer than any fit.
     let round = |x: f64| (x * 1e6).round() / 1e6 + 0.0;
     let round3 = |v: solidcore_record::Vec3| [round(v.x), round(v.y), round(v.z)];
-    let slot = |s: solidcore_record::hole_stacks::Slot| SlotOut { length_mm: round(s.length), along: round3(s.along) };
+    let slot = |s: solidcraft_feature_holes::hole_stacks_data::Slot| SlotOut { length_mm: round(s.length), along: round3(s.along) };
     let stacks = out
         .stacks
         .iter()

@@ -4,7 +4,7 @@
 //! the query is the kernel's, through solidcore-ops' `hole_stacks`.
 use serde::{Deserialize, Serialize};
 
-use crate::Vec3;
+use cad_values::Vec3;
 
 /// What shapes the stacks: the gaps and offsets that hold, and which bores count.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

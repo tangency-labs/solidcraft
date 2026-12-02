@@ -5,8 +5,8 @@
 use crate::round_face as k;
 use crate::seat as kseat;
 use solidcore_record::brep::{Brep, Curve, Loop, Surface};
-use solidcore_record::round_face::{End, Extent, GrowBlock, RoundFaceRefusal};
-use solidcore_record::shaft_spline::SeatFrame;
+use crate::round_face_data::{End, Extent, GrowBlock, RoundFaceRefusal};
+use crate::shaft_spline_data::SeatFrame;
 
 use solidcore_convert::{frame, plane, record_plane, vec3};
 

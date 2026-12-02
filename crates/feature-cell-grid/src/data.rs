@@ -5,7 +5,7 @@
 //! field, the lattice and the clipping are the kernel's.
 use serde::{Deserialize, Serialize};
 
-use crate::{Loop2, Vec2};
+use cad_values::{Loop2, Vec2};
 
 /// What a cell looks like. Every shape has its inscribed diameter `size`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

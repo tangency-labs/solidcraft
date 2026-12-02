@@ -3,8 +3,8 @@
 //! numbers, what a caller needs of an outline to cut it, where a seat lies on a round face, and how
 //! the stretch past a round face's end is carried.
 
-use solidcore_record::round_face::End;
-use solidcore_record::shaft_spline::{
+use crate::round_face_data::End;
+use crate::shaft_spline_data::{
     AxisGap, ChamferRefusal, ChamferSection, CutterSection, EndChamfer, OutlineLoop, RoundFace, SeatFrame, SeatRefusal, SpaceRegion, SpaceSection,
     SplineNumbers, SplinePlan, SplineRefusal, ToothOutline,
 };
@@ -12,14 +12,11 @@ use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::shaft_spline::ShaftSplines;
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 /// The kernel that plans shaft splines.
 fn kernel() -> Solidcore {
-    match which(OpKind::ShaftSpline) {
-        Which::Solidcore => Solidcore,
-    }
+    Solidcore
 }
 
 /// What the numbers make: the shaft's outline and the hub's, the numbers they come to, the master
@@ -199,7 +196,7 @@ pub fn points_apart(a: [f64; 2], b: [f64; 2]) -> f64 {
 ///
 /// # Errors
 ///
-/// The kernel's refusal: `solidcore_record::shaft_spline::PlanRefusal::NotAProfile` for a curve
+/// The kernel's refusal: `crate::shaft_spline_data::PlanRefusal::NotAProfile` for a curve
 /// that is not fitted or not a spline.
 pub fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<OutlineLoop, SplineRefusal> {
     kernel().outline_loop(outline, turn)
@@ -299,7 +296,7 @@ pub fn end_carried(end: &End, from: f64, to: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_feature_shaft_spline::ops::{round_face as rf, shaft_spline as ops};
+    use crate::ops::{round_face as rf, shaft_spline as ops};
 
     #[test]
     fn routed_shaft_splines_are_solidcores() {
