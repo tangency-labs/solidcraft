@@ -97,8 +97,8 @@ SolidCraft compares the answer with its own version on your computer.
   answers in the shape of GitHub's `releases/latest` (the minimal JSON is in
   [Your own update feed](managed-deployment.md#your-own-update-feed)). Then the request above
   goes to that address instead of GitHub, with the same `User-Agent`. Packages are still
-  verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check asks
-  GitHub and the log says so.
+  verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check fails
+  (the log says so) and tries again at the next check; GitHub is never asked.
 
 Builds you compile yourself, the Flatpak and the browser app never check, and Preferences shows
 no check controls for them. The browser app updates itself: reload the page to get the latest

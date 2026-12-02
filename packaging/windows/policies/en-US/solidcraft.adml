@@ -156,7 +156,7 @@ In Preferences the setting shows as set by the organization. The person's own ch
 
 Enabled: enter the address, for example https://updates.example.org/solidcraft/latest.json. It must answer in the shape of GitHub's releases/latest: tag_name, optional prerelease and draft flags, and assets, each with name and browser_download_url, including SHA256SUMS.txt. Up to 2048 characters on one line. Addresses with a user name or password, and addresses that do not start with https://, are ignored.
 
-SolidCraft still checks every downloaded package against SHA256SUMS.txt from the same answer. If the feed does not answer, or its answer is unusable, that check asks GitHub instead and the log says so.
+SolidCraft still checks every downloaded package against SHA256SUMS.txt from the same answer. If the feed does not answer, or its answer is unusable, that check fails (the log says so) and tries again at the next check. GitHub is never asked.
 
 Disabled or Not configured: SolidCraft asks GitHub. Check for updates set to Disabled still turns all checks off.
 

@@ -1532,7 +1532,7 @@ fn without_a_feed_the_check_asks_github_exactly_as_before() {
 }
 
 #[test]
-fn a_failed_feed_makes_this_check_ask_github() {
+fn a_failed_feed_fails_the_check_and_github_is_never_asked() {
     for (case, feed) in [
         ("network error", Err(FetchError::Failed("no route".into()))),
         ("not 200", Err(FetchError::Failed("HTTP 503".into()))),
@@ -1544,8 +1544,8 @@ fn a_failed_feed_makes_this_check_ask_github() {
     ] {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let get = fetcher(feed, br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
-        assert_eq!(fetch_latest(None, Some(&get), Some(FEED)).unwrap().tag, "v9.9.9", "{case}");
-        assert_eq!(*asked.lock().unwrap(), [FEED, LATEST_API], "{case}: the feed first, then GitHub");
+        assert!(fetch_latest(None, Some(&get), Some(FEED)).is_err(), "{case}: the feed's failure is reported");
+        assert_eq!(*asked.lock().unwrap(), [FEED], "{case}: GitHub is never asked");
     }
 }
 

@@ -796,14 +796,14 @@ pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Fetch the same bounded feed for automatic checks and an explicit installation. With the
-/// organization's `feed_url` (policy `UpdateFeedUrl`) that feed is asked first; when it fails
-/// for any reason, this check uses GitHub's `releases/latest` and logs one line saying so.
+/// organization's `feed_url` (policy `UpdateFeedUrl`) only that feed is asked; when it fails for
+/// any reason (down, unusable answer, no `SHA256SUMS.txt`) the check fails with one log line and
+/// GitHub is never asked. The next check tries the feed again.
 fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&str>) -> Result<Release, FetchError> {
     if let (None, Some(url), Some(get)) = (feed, feed_url, http) {
-        match get(url).and_then(|body| Release::parse_feed(&body)) {
-            Ok(release) => return Ok(release),
-            Err(e) => log::warn!("update feed {url} failed ({e}); this check asks GitHub instead"),
-        }
+        return get(url)
+            .and_then(|body| Release::parse_feed(&body))
+            .inspect_err(|e| log::warn!("update feed {url} failed ({e}); this check fails and is retried at the next check"));
     }
     use std::io::Read;
     let body = match (feed, http) {

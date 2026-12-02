@@ -177,7 +177,7 @@ pub struct Net {
     pub get: super::HttpGet,
     pub download: HttpDownload,
     pub feed: Option<PathBuf>,
-    /// The organization's update feed (policy `UpdateFeedUrl`), asked before GitHub.
+    /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
     pub feed_url: Option<String>,
 }
 
@@ -216,8 +216,9 @@ pub fn run(
     // The organization's feed is authoritative when it answers: its release is installed when it
     // is newer than this build (even if older than the one shown: the administrator may have
     // rolled back). A release the feed offered is never swapped for one from GitHub, which the
-    // organization has not approved and the user has not seen: when the feed fails, the shown
-    // release stays. Only a release GitHub offered is refreshed from GitHub.
+    // organization has not approved and the user has not seen. When a feed is set and fails, the
+    // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
+    // is refreshed from GitHub.
     let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
         Ok(latest) if latest.from_feed => {
             if !super::is_newer(&latest.tag, super::current_version()) {
@@ -228,6 +229,7 @@ pub fn run(
         Ok(_) if release.from_feed => (release.clone(), true),
         Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
+        Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),
     };
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));

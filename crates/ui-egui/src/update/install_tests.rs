@@ -499,7 +499,7 @@ mod feed {
         // is not newer than the release shown), and nothing is ever installed from the feed.
         let (result, asked, downloaded, target) = update(Ok(feed_json(false)), String::new(), "feed-nosums");
         assert!(result.is_err(), "no checksum list, no installation");
-        assert_eq!(asked[..2], [FEED.to_string(), crate::update::LATEST_API.to_string()]);
+        assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
         assert!(asked.iter().all(|u| !u.starts_with(HOME)), "nothing is fetched from the feed's server");
         assert!(downloaded.is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
@@ -527,7 +527,7 @@ mod feed {
     }
 
     #[test]
-    fn a_feed_release_is_never_replaced_by_a_github_release_when_the_feed_fails() {
+    fn a_feed_down_at_update_now_fails_the_install_and_github_is_never_asked() {
         // The window shows the feed's release; the feed is down at Update now; GitHub lists a newer one.
         let sums = format!("{}  {NAME}\n", hex(b"new")).into_bytes();
         let shown = Release::parse_feed(&feed_json(true)).unwrap();
@@ -541,9 +541,9 @@ mod feed {
             },
             "feed-then-github",
         );
-        assert!(result.is_ok(), "{result:?}");
-        let (chosen, fallback) = progress.selection().unwrap();
-        assert_eq!((chosen.tag.as_str(), fallback, chosen.from_feed), ("v10.0.0", true, true), "the release the user confirmed");
+        let message = result.unwrap_err();
+        assert!(message.contains("update feed failed"), "{message}");
+        assert!(progress.selection().is_none(), "nothing was selected");
     }
 
     #[test]
@@ -566,10 +566,10 @@ mod feed {
     }
 
     #[test]
-    fn a_failed_feed_falls_back_to_github_for_that_check() {
+    fn a_failed_feed_fails_the_install_and_github_is_never_asked() {
         let (result, asked, downloaded, target) = update(Err(FetchError::Failed("no route".into())), String::new(), "feed-down");
         assert!(result.is_err() && downloaded.is_empty());
-        assert_eq!(asked[..2], [FEED.to_string(), crate::update::LATEST_API.to_string()]);
+        assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
 }

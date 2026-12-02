@@ -195,15 +195,15 @@ The address must answer a plain `GET` over https with JSON in the shape of GitHu
   match is deleted and nothing changes.
 
 If the feed cannot be reached, answers with anything but `200`, is not JSON of this shape, or
-lacks assets, that one check asks GitHub's `releases/latest` instead, and SolidCraft's log has one
-line saying the feed failed. The next check tries the feed first again. With `UpdateFeedUrl`
+lacks assets, that check fails, the same as any other failed check, and SolidCraft's log has one
+line saying the feed failed. GitHub is never asked while `UpdateFeedUrl` is set. The next check
+tries the feed again. With `UpdateFeedUrl`
 not set, SolidCraft asks GitHub as before. `CheckForUpdates` = `0` still turns every check off,
 the feed's included.
 
 **Update now** asks the feed again. If the feed answers, its release is what gets installed (a
-rolled-back feed wins over the release the window showed). If the feed fails after the window
-offered its release, that release is installed as offered: a newer GitHub release is never
-substituted for it.
+rolled-back feed wins over the release the window showed). If the feed fails, the install fails
+with a plain message and nothing changes; GitHub is never asked.
 
 ## A theme for everyone
 
