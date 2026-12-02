@@ -658,9 +658,9 @@ fn save_as_mesh_follows_the_views_intent_switch_after_the_dialog_opens() {
     let mut h = Harness::new();
     plate_with_a_bridge(&mut h);
     h.app.intent_shown.set(true);
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
     h.app.start("file.save_mesh");
     h.frames(4);
-    h.step(&json!({"click":{"handle":"row:Plate"}})).unwrap();
     let asks = |h: &Harness| {
         let d = h.app.dialog.as_ref().expect("the dialog is open");
         crate::dialogs::apply_commands(&h.app, d).expect("commands")[0].1.get("manufacturing_intent").cloned()
