@@ -59,6 +59,7 @@ pub mod curve_plane;
 pub mod curve_sweep;
 pub mod cylinder_wall;
 pub mod datum;
+pub mod developable;
 pub mod dxf;
 pub mod edge_contacts;
 pub mod endpoint_incidence;

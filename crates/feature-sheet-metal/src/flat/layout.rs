@@ -10,14 +10,14 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::chart::{Flatten, arc_as_conics};
 use super::fold::Wrap;
-use super::hermite;
+use solidcraft_kernel::developables as hermite;
 use solidcraft_math::prelude::*;
 use solidcraft_math::Box2;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, FlatPanel, Joint, JointKind, JointRefusal, Lap, Mismatch, Panel, PanelRefusal,
     Refusal, Relief, Rigid2, Rip, RuleRefusal, Sheet, Surface, Tail, Trim, Zone,
 };
-use solidcore::eval::{Curve, Frame};
+use solidcore_record::brep::{Curve, Frame};
 use cad_values::{Vec2, Vec3};
 use cad_values::{Loop2, Region2, Seg2};
 
@@ -355,7 +355,7 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
         Seg2::Arc { center, radius, start, sweep } => {
             let mut pts = vec![s.start(), s.end()];
             // Any way of some length, however small: along one of none, the ends answer.
-            for w in ways.iter().filter(|w| w.len() > 0.0).map(|w| w / w.len()) {
+            for w in ways.iter().filter(|w| w.len() > 0.0).map(|w| *w / w.len()) {
                 pts.extend([w, -w].into_iter().filter(|d| on_arc(*d, start, sweep)).map(|d| center + d * radius));
             }
             pts
@@ -1281,7 +1281,7 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
     if !qa.iter().copied().collect::<Box2>().inflated(margin).meets(&qb.iter().copied().collect::<Box2>()) {
         return true;
     }
-    let Some(across) = (e - s).normalized().map(Vec2Geom::perp) else {
+    let Some(across) = (e - s).normalized().map(|v| v.perp()) else {
         return false;
     };
     let side = |p: &Vec2| (*p - s).dot(across);

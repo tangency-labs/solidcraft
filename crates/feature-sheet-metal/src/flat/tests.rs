@@ -91,7 +91,7 @@ fn bracket(b: Bend) -> Sheet {
 #[test]
 fn a_rigid_motion_maps_every_kind_of_segment_exactly() {
     let m = Rigid2::onto(Vec2::new(1.0, 2.0), Vec2::new(3.0, 4.0), Vec2::new(-5.0, 0.5), Vec2::new(-1.0, 2.0)).unwrap_or(Rigid2::IDENTITY);
-    let mut p = [Vec2::ZERO; solidcore::prism::profile::MAX_BEZIER_CTRL];
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     for (i, q) in p.iter_mut().take(5).enumerate() {
         *q = Vec2::new(i as f64, (i * i) as f64 * 0.3);
     }
@@ -1546,7 +1546,7 @@ fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
     // The hole through the base as a cut-out: two half circles round it, clockwise.
     let Some((_, outline)) = &cut[0] else { panic!("the hole through the base") };
     assert_eq!(outline.segs.len(), 2);
-    assert!(outline.signed_area().is_ok_and(|a| (a.value + PI).abs() < 1e-9));
+    assert!((outline.signed_area() + PI).abs() < 1e-9);
     assert!(outline.segs.iter().all(|g| matches!(g, Seg2::Arc { center, radius, sweep, .. }
         if center.dist(base) < 1e-12 && (radius - 1.0).abs() < 1e-12 && (sweep + PI).abs() < 1e-12)));
     let pair = |dx: f64| [((base, 1.0), 9, true), ((base + Vec2::new(dx, 0.0), 1.0), 7, true)];

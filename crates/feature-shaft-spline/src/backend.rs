@@ -8,7 +8,7 @@ use crate::shaft_spline_data::{
 };
 use solidcore_record::{Plane, Vec3};
 use crate::ops::{round_face, shaft_spline};
-use solidcraft_kernel_api::shaft_spline::ShaftSplines;
+use crate::api::ShaftSplines;
 
 use solidcraft_kernel::backend::Solidcore;
 

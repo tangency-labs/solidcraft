@@ -32,6 +32,7 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod curves;
+pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
@@ -56,6 +57,7 @@ pub mod topology;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SquareFaceLevel};
 pub use curves::{CurveRefused, CurveSample, Curves};
+pub use developables::{Developables, FlatMap, FlatRefusal};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
@@ -153,6 +155,9 @@ pub enum OpKind {
     Affine,
     /// Curves queried and splines fitted ([`Curves`]).
     Curves,
+    /// Developable surfaces laid flat, and curves carried into the flat by proved cubic pieces
+    /// ([`Developables`]).
+    Developables,
     /// Screw threads from the catalogue: its series and sizes, the limits of size of every class,
     /// and the tap drills ([`Threads`]).
     Threads,
@@ -198,6 +203,7 @@ impl OpKind {
         OpKind::Projection,
         OpKind::Affine,
         OpKind::Curves,
+        OpKind::Developables,
         OpKind::Threads,
         OpKind::Dxf,
         OpKind::Sections,
@@ -234,6 +240,7 @@ impl OpKind {
             OpKind::Projection => "projection",
             OpKind::Affine => "affine",
             OpKind::Curves => "curves",
+            OpKind::Developables => "developables",
             OpKind::Threads => "threads",
             OpKind::Dxf => "dxf",
             OpKind::Sections => "sections",

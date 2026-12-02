@@ -1,11 +1,11 @@
 //! The frame-member trim workflow's decisions (`frame_trim`): which end each target moves, two targets on one
 //! end refused, a member no target meets refused, and the kernel's refusals passed on with the
-//! target they are about. The geometry itself is the kernel's (`crate::prism_member`).
+//! target they are about. The geometry itself is the kernel's (`solidcraft_feature_frames::prism_member`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
 use solidcore_record::{Plane, Vec2, Vec3};
-use crate::ops::frame_trim::{Cut, End, Member, Refusal, Side, Target, TrimRefusal, axis, extent, trim};
+use solidcraft_feature_frames::ops::frame_trim::{Cut, End, Member, Refusal, Side, Target, TrimRefusal, axis, extent, trim};
 
 /// A 45 × 45 bar centred on the line from `a` to `b` along +x, its section in y and z.
 fn rail(a: f64, b: f64) -> Member {
@@ -76,7 +76,7 @@ fn the_kernels_refusal_names_the_target_it_is_about() {
 
 #[test]
 fn a_members_data_makes_it_again_and_other_data_is_refused() {
-    use crate::ops::frame_trim::MemberData;
+    use solidcraft_feature_frames::ops::frame_trim::MemberData;
     for m in [rail(100.0, 300.0), post()] {
         let data = m.data();
         let again = Member::from_data(&data).unwrap();
