@@ -673,7 +673,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "MODIFY",
         promoted: 4,
-        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.lighten", "solid.press_pull", "sheet.convert", "solid.tab_slot"],
+        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull", "solid.lighten", "sheet.convert", "solid.tab_slot"],
     },
     Section {
         tab: "MODEL",
@@ -2258,7 +2258,7 @@ mod tests {
         for (panel, expected) in [
             ("SKETCH", vec!["sketch.create", "sketch.brush_3d"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
-            ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.lighten"]),
+            ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull"]),
             ("ARRANGE", vec!["solid.move", "solid.mirror", "solid.pattern.rectangular"]),
             ("CONSTRUCT", vec!["construct.plane", "construct.axis", "construct.point"]),
         ] {
