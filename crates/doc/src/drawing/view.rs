@@ -540,6 +540,8 @@ pub struct ResolvedView {
     pub flat: Option<FlatOf>,
     /// A detail view's region of its parent, on the parent's plane: none for any other view.
     pub detail: Option<Boundary>,
+    /// Whether a detail view draws its region's outline round itself: never inherited.
+    pub border: bool,
     /// How far the view itself is turned on its sheet, in degrees anticlockwise: never inherited.
     pub rotation: f64,
 }
@@ -971,6 +973,7 @@ impl Drawing {
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
             flat,
             detail,
+            border: matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { border: true, .. })),
             // The view's own, as its cut is: the views made from it aren't turned.
             rotation: chain.first().map_or(0.0, |view| view.rotation),
         })
